@@ -386,7 +386,18 @@ impl Archive {
         check(program.id == npdm.program_id, "its main.npdm is of another program")?;
         let build = nso::Header::read(&**exefs.get("main").ok_or_else(missing)?)?.build_id;
         check(snapshot.build_id.is_none_or(|id| id == build), "its main is of another version")?;
-        Ok(Title { program_id: program.id, version: snapshot.version, exefs, romfs, control })
+        let application = &self.catalog.applications[snapshot.application as usize];
+        let or_empty = |text: &Option<String>| text.clone().unwrap_or_default();
+        Ok(Title {
+            program_id: program.id,
+            version: snapshot.version,
+            name: or_empty(&application.title),
+            publisher: or_empty(&application.publisher),
+            display_version: or_empty(&snapshot.display_version),
+            exefs,
+            romfs,
+            control,
+        })
     }
 
     fn control(&self, snapshot: &Snapshot) -> Result<FileTree> {
