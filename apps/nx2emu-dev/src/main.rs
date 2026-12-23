@@ -5,13 +5,18 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "use: nx2emu-dev mount FILE     what is in a .nx or .nup file";
+const USAGE: &str = "\
+use: nx2emu-dev mount FILE     what is in a .nx or .nup file
+     nx2emu-dev verify FILE    reads all of it and checks every byte";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments[..] {
         ["mount", file] => mount(Path::new(file)),
+        ["verify", file] => nx2_core::verify(Path::new(file))
+            .map(|()| println!("every checksum is right"))
+            .map_err(|why| why.to_string()),
         _ => Err(USAGE.into()),
     };
     match result {
