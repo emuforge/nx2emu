@@ -119,6 +119,9 @@ impl KernelCalls for FakeKernel {
     fn is_signalled(&self, event: EventId) -> bool {
         self.flags[&event].0.load(Ordering::Relaxed)
     }
+    fn on_signalled(&mut self, _event: EventId, _f: Box<dyn Fn() + Send + Sync>) {
+        unreachable!("no service here listens to the game's signals")
+    }
     fn close_event(&mut self, event: EventId) {
         self.names.remove(event);
         self.flags.remove(&event).expect("the event is open");
@@ -212,6 +215,7 @@ impl<T: Interface> Probe<T> {
             data,
             copied,
             moved: &[],
+            objects: &[],
             buffers,
             pid: Some(PID),
         };

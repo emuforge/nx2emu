@@ -294,6 +294,7 @@ mod tests {
                     data: &[],
                     copied: &[],
                     moved: &[],
+                    objects: &[],
                     buffers: &[],
                     pid: None,
                 };

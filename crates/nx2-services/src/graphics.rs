@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nx2_gpu::{GpuPort, Syncpoints};
+use nx2_gpu::{GpuPort, SYNCPOINTS, Syncpoints};
 use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Object, Reply, Signal};
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, PAddr, ResultCode};
@@ -20,8 +20,6 @@ use crate::gpu_session::GpuSession;
 use crate::nvdrv::DriverSession;
 use crate::saves::lock;
 
-/// Syncpoints of the graphics processor.
-const SYNCPOINTS: u32 = 192;
 /// Bytes of an answer that is all zeros.
 pub(crate) const ZEROS: usize = 128;
 /// Slots of a syncpoint session. The driver's own limit for command 1 is the same.
@@ -784,6 +782,7 @@ mod tests {
             data: &waits_for(0, 9, 2),
             copied: &[],
             moved: &[],
+            objects: &[],
             buffers: &[],
             pid: None,
         };
