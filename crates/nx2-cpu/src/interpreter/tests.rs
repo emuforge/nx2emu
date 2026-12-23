@@ -172,12 +172,12 @@ fn multiplication_division_and_shifts() {
 
 #[test]
 fn bits_and_bytes() {
-    let bytes = 0xf1f2_f3f4_f5f6_f7f8;
+    let bytes = 0x0102_0304_0506_0708;
     gives((0x5ac00020, "rbit w0, w1"), [0, 1, 0, 0], 0x8000_0000);
-    gives((0xdac00c20, "rev x0, x1"), [0, bytes, 0, 0], 0xf8f7_f6f5_f4f3_f2f1);
-    gives((0xdac00820, "rev32 x0, x1"), [0, bytes, 0, 0], 0xf4f3_f2f1_f8f7_f6f5);
-    gives((0xdac00420, "rev16 x0, x1"), [0, bytes, 0, 0], 0xf2f1_f4f3_f6f5_f8f7);
-    gives((0x5ac00820, "rev w0, w1"), [0, bytes, 0, 0], 0xf8f7_f6f5);
+    gives((0xdac00c20, "rev x0, x1"), [0, bytes, 0, 0], 0x0807_0605_0403_0201);
+    gives((0xdac00820, "rev32 x0, x1"), [0, bytes, 0, 0], 0x0403_0201_0807_0605);
+    gives((0xdac00420, "rev16 x0, x1"), [0, bytes, 0, 0], 0x0201_0403_0605_0807);
+    gives((0x5ac00820, "rev w0, w1"), [0, bytes, 0, 0], 0x0807_0605);
     gives((0x5ac01020, "clz w0, w1"), [0, 0xf << 32, 0, 0], 32);
     gives((0xdac01020, "clz x0, x1"), [0, 1, 0, 0], 63);
     gives((0xdac01420, "cls x0, x1"), [0, u64::MAX, 0, 0], 63);
