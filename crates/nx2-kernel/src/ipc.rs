@@ -67,6 +67,8 @@ pub enum Object {
     },
     /// Shared or transfer memory.
     Memory(MemoryId),
+    /// A session with one of the services, by its [`Session::token`].
+    Session(u64),
     /// Something else, or a handle that is not valid.
     Other(u32),
 }
@@ -84,6 +86,8 @@ pub struct Request<'a> {
     pub copied: &'a [Object],
     /// Handles that the caller gives away.
     pub moved: &'a [Object],
+    /// Sessions that are named as objects of the caller's domain.
+    pub objects: &'a [Object],
     /// Its buffers, in the message's order: pointers in, mapped in, mapped out, mapped both ways, pointers out.
     pub buffers: &'a [Buffer],
     /// The caller's process number, when it was sent.
@@ -160,6 +164,9 @@ pub trait KernelCalls {
     fn clear(&mut self, event: EventId);
     /// Whether an event is signalled.
     fn is_signalled(&self, event: EventId) -> bool;
+    /// Calls `f` each time that the game signals the event, until the event is closed. `f` is short and does not wait. Of
+    /// the kernel it may only use [`Signal::signal`].
+    fn on_signalled(&mut self, event: EventId, f: Box<dyn Fn() + Send + Sync>);
     /// Closes an event that a service made.
     fn close_event(&mut self, event: EventId);
     /// New shared memory that the service writes and the caller maps.
@@ -187,7 +194,8 @@ pub trait KernelCalls {
 
 /// Signals one event from any thread.
 pub trait Signal: Send + Sync {
-    /// Signals it.
+    /// Signals it. It never waits, also when the same thread is answering a request or is in [`KernelCalls::on_signalled`]'s
+    /// function, and it does nothing for an event that is closed.
     fn signal(&self);
 }
 
@@ -197,6 +205,10 @@ pub trait Session: Send {
     fn name(&self) -> &'static str;
     /// The command's name, for the log, or `None` when it is not known.
     fn command_name(&self, protocol: Protocol, command: u32) -> Option<&'static str>;
+    /// A number that tells this session from others, for services that are given their own sessions back.
+    fn token(&self) -> u64 {
+        0
+    }
     /// Answers a request.
     fn request(&mut self, request: &Request<'_>, kernel: &mut dyn KernelCalls) -> Outcome;
     /// The last handle was closed.
