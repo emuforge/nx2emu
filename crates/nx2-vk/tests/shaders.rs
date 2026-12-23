@@ -1,7 +1,8 @@
 //! Runs our own compute programs on a Vulkan device and in the evaluator, and compares what they write.
 //!
 //! `NX2_VULKAN_DEVICE` is the number of the device. Without it a software device is taken when there is one, so that a
-//! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes.
+//! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
+//! `NX2_SHADER_FIRST` the number of the first, to run one again.
 
 use ash::vk;
 use nx2_shader::eval::{self, Memory, Place};
@@ -237,9 +238,13 @@ fn split_fused(program: &mut Program) {
 fn is_near(name: &str, x: f32, y: f32, steps: u32) -> bool {
     match name {
         "SIN" | "COS" => (x - y).abs() <= 1.0 / 2048.0,
+        // A device without modes for denormals may give zero for one.
+        "EX2" if y == 0.0 => x < f32::MIN_POSITIVE,
         "EX2" => f64::from(steps) <= 3.0 + 2.0 * f64::from(x).log2().abs(),
         // The logarithm of a denormal is not defined where the device flushes them.
         "LG2" => steps <= 3 || (x - y).abs() <= 1.0 / 2_097_152.0 || x < -126.0,
+        // A device that rounds the product first may keep a denormal one, which `split_fused` flushes.
+        "FFMA" => steps <= 1 && x.abs() < 1e-36,
         "RCP" => steps <= 3,
         "RSQ" => steps <= 2,
         "SQRT" => steps <= 5,
@@ -514,8 +519,12 @@ impl Drop for Gpu {
     }
 }
 
-fn rounds(standard: u32) -> u32 {
-    std::env::var("NX2_SHADER_ROUNDS").map_or(standard, |text| text.parse().expect("a number"))
+fn rounds(standard: u32) -> std::ops::Range<u32> {
+    let number = |name, otherwise| {
+        std::env::var(name).map_or(otherwise, |text| text.parse().expect("a number"))
+    };
+    let first = number("NX2_SHADER_FIRST", 0);
+    first..first + number("NX2_SHADER_ROUNDS", standard)
 }
 
 /// Translates, validates, and runs on both sides. `None` for the device's words where there is no device.
@@ -631,13 +640,13 @@ fn integer_instruction(random: &mut Random, to: u32) -> String {
 
 /// Compares many programs, and stops at the first that differs.
 fn compare_all(
-    rounds: u32,
+    rounds: std::ops::Range<u32>,
     seed: u64,
     mut make: impl FnMut(&mut Random) -> (String, World),
 ) -> (u32, u32) {
     let gpu = Gpu::new();
     let (mut structured, mut unstructured) = (0, 0);
-    for round in 0..rounds {
+    for round in rounds {
         let mut random = Random(seed + u64::from(round));
         let (text, world) = make(&mut random);
         let (translation, expected, found) = both(gpu.as_ref(), &world);
@@ -821,7 +830,7 @@ fn floats() {
     let mut near: BTreeMap<&str, u32> = BTreeMap::new();
     let mut twice = 0;
     let mut worst: BTreeMap<String, (u32, String)> = BTreeMap::new();
-    for round in 0..rounds(12) {
+    for round in rounds(12) {
         let mut random = Random(3000 + u64::from(round));
         let r = &mut random;
         let mut text = START.to_string();

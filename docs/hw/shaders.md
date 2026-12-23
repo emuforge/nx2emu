@@ -1,7 +1,8 @@
 # Shader instructions
 
 The graphics processor runs programs of 128-bit instructions, of the generation that NVIDIA calls shader model 86.
-`nx2_shader::isa` reads them, prints them and makes them from text. Nothing translates them to SPIR-V yet.
+`nx2_shader::isa` reads them, prints them and makes them from text. `nx2_shader::translate` makes SPIR-V of compute
+programs that use integers, 32-bit floats, branches, constant buffers and global memory.
 
 ## An instruction
 
@@ -65,8 +66,47 @@ This reaches 323 opcodes. What it does not reach rests on Lichii alone, or on th
 handle is in a constant buffer. The same is true of some fields of instructions that it does reach, among them the carry of
 `IMAD`, `RELU` and `BF16` of the half precision instructions, and the scale of `FMUL`.
 
+## The translation
+
+| Step | File | What it does |
+|---|---|---|
+| Lift | `lift.rs` | Follows branches from the entry, and turns registers and predicates into values that are written once |
+| Pointers | `pointers.rs` | Follows each global address back to one pointer in a constant buffer. That pointer names a storage buffer |
+| Structure | `structure.rs` | Turns blocks and branches into nested ifs, loops and exits, along dominators |
+| Write | `spirv.rs` | Writes SPIR-V 1.3 |
+
+- **Guards.** A register that is written under a guard becomes a choice between the new and the old value. A load or a
+  store under a guard becomes a branch, as its address may not be valid otherwise.
+- **Structure.** What a loop leads to stands behind the loop, so that invocations meet there again. A jump out of several
+  constructs sets a variable, and each construct on the way passes it on.
+- **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
+  blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
+- **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
+  has no such mode, integer instructions do it.
+- **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
+  program adds the rest.
+
+`eval.rs` runs the intermediate form in plain Rust. `crates/nx2-vk/tests/shaders.rs` makes random programs, runs them there
+and on a Vulkan device, and compares what they write. Integers, additions, products, comparisons and conversions have to
+be the same bit for bit, except that one NaN is as good as another, and -0 as 0. For functions that the hardware approximates,
+the limit is the Vulkan specification's.
+
+That shows that a translation does what the intermediate form says. It does not show that an instruction was read
+rightly. What instructions do is from NAK's constant folding where it has it (`ir.rs`), and else from Lichii.
+
+Guesses:
+
+- `F2I` of NaN is 0, as in Lichii.
+- Of -0 and 0, `FMNMX` takes -0 as the smaller one. Hosts do not promise that.
+- Registers that a program reads before it writes them are 0.
+
 ## Missing
 
+- All stages but compute, textures, images, attributes, shared and local memory, atomics, barriers, and what compares or
+  exchanges values between lanes.
+- `CALL.REL`, `RET.REL` and `BRX`.
+- Floats of 16 and 64 bits, arithmetic that does not round to the nearest, and the scale of `FMUL`.
+- A global address that can come from several pointers, and a constant buffer that a uniform register names.
 - The ray tracing instructions.
 - Jumps and calls to an absolute address.
 - What the unexplained fields do.
