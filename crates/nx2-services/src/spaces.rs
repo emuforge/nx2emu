@@ -43,11 +43,20 @@ struct Memory {
     spaces: BTreeSet<u32>,
 }
 
+/// A part of a memory in a space.
+#[derive(Clone, Copy)]
+struct Map {
+    end: u64,
+    memory: u32,
+    /// Where the part starts in the memory.
+    offset: u64,
+}
+
 #[derive(Default)]
 struct Space {
     id: Option<SpaceId>,
-    /// What is mapped, by first address: the end, and the memory's handle.
-    maps: BTreeMap<u64, (u64, u32)>,
+    /// What is mapped, by first address.
+    maps: BTreeMap<u64, Map>,
 }
 
 impl Space {
@@ -56,16 +65,17 @@ impl Space {
         let before = self.maps.range(..range.start).next_back().map(|(start, _)| *start);
         let inside = self.maps.range(range.clone()).map(|(start, _)| *start);
         for start in before.into_iter().chain(inside).collect::<Vec<_>>() {
-            let (end, memory) = self.maps[&start];
-            if end <= range.start {
+            let map = self.maps[&start];
+            if map.end <= range.start {
                 continue;
             }
             self.maps.remove(&start);
             if start < range.start {
-                self.maps.insert(start, (range.start, memory));
+                self.maps.insert(start, Map { end: range.start, ..map });
             }
-            if end > range.end {
-                self.maps.insert(range.end, (end, memory));
+            if map.end > range.end {
+                let offset = map.offset + (range.end - start);
+                self.maps.insert(range.end, Map { offset, ..map });
             }
         }
     }
@@ -87,6 +97,23 @@ impl State {
         let space = self.spaces.get_mut(&number).ok_or(codes::NOT_THERE)?;
         Ok((space.id.ok_or(codes::NOT_THERE)?, space))
     }
+}
+
+/// Where memory of a game is in main memory, from its first to its last address.
+pub(crate) fn pieces(
+    caller: &AddressSpace,
+    first: u64,
+    last: u64,
+) -> Result<Vec<(PAddr, u64)>, ResultCode> {
+    let mut pieces: Vec<(PAddr, u64)> = Vec::new();
+    for at in pages(first, last)?.step_by(PAGE as usize) {
+        let page = caller.translate(VAddr(at)).ok_or(codes::NOT_MAPPED)?;
+        match pieces.last_mut() {
+            Some((start, length)) if start.0 + *length == page.0 => *length += PAGE,
+            _ => pieces.push((page, PAGE)),
+        }
+    }
+    Ok(pieces)
 }
 
 /// The part of the pieces from `skip` on, `left` bytes long.
@@ -166,16 +193,8 @@ impl Spaces {
         first: u64,
         last: u64,
     ) -> Result<u32, ResultCode> {
-        let range = pages(first, last)?;
-        let size = range.end - range.start;
-        let mut pieces: Vec<(PAddr, u64)> = Vec::new();
-        for at in range.step_by(PAGE as usize) {
-            let page = caller.translate(VAddr(at)).ok_or(codes::NOT_MAPPED)?;
-            match pieces.last_mut() {
-                Some((start, length)) if start.0 + *length == page.0 => *length += PAGE,
-                _ => pieces.push((page, PAGE)),
-            }
-        }
+        let pieces = pieces(caller, first, last)?;
+        let size = pieces.iter().map(|(_, length)| length).sum();
         let state = &mut *lock(&self.state);
         if state.memories.len() >= MOST_MEMORIES {
             return Err(codes::NO_ROOM);
@@ -193,11 +212,11 @@ impl Spaces {
         let mut left = Vec::new();
         for number in memory.spaces {
             let Ok((id, space)) = state.space(number) else { continue };
-            space.maps.retain(|start, (end, of)| {
-                if *of == handle {
-                    self.gpu.unmap(id, GpuVa(*start), *end - *start, false);
+            space.maps.retain(|start, map| {
+                if map.memory == handle {
+                    self.gpu.unmap(id, GpuVa(*start), map.end - *start, false);
                 }
-                *of != handle
+                map.memory != handle
             });
             left.push(id);
         }
@@ -240,7 +259,7 @@ impl Spaces {
         let parts = parts(&memory.pieces, offset, size);
         let (id, space) = state.space(space)?;
         space.cut(&range);
-        space.maps.insert(range.start, (range.end, handle));
+        space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
         let mut at = GpuVa(range.start);
         for (start, length) in parts {
             self.gpu.map(id, at, start, length, MapFlags::default());
@@ -272,6 +291,58 @@ impl Spaces {
         } else {
             f();
         }
+    }
+
+    /// Where a part of the memory is.
+    pub fn part(
+        &self,
+        handle: u32,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<(PAddr, u64)>, ResultCode> {
+        if size == 0 || !self.has(handle, offset, size) {
+            return Err(if self.has(handle, 0, 0) { codes::BAD_SIZE } else { codes::NOT_THERE });
+        }
+        let state = lock(&self.state);
+        let memory = state.memories.get(&handle).ok_or(codes::NOT_THERE)?;
+        Ok(parts(&memory.pieces, offset, size))
+    }
+
+    /// Where a part of some pieces of memory is mapped in one go, in one space or in any. The first such place.
+    pub fn find(
+        &self,
+        number: Option<u32>,
+        pieces: &[(PAddr, u64)],
+        offset: u64,
+        size: u64,
+    ) -> Option<(SpaceId, GpuVa)> {
+        let wanted = parts(pieces, offset, size);
+        let (first, _) = *wanted.first()?;
+        if wanted.iter().map(|(_, length)| length).sum::<u64>() != size {
+            return None;
+        }
+        let state = lock(&self.state);
+        let spaces = state.spaces.iter().filter(|(n, _)| number.is_none_or(|wanted| wanted == **n));
+        for (id, space) in spaces.filter_map(|(_, space)| Some((space.id?, space))) {
+            for (start, map) in &space.maps {
+                let Some(memory) = state.memories.get(&map.memory) else { continue };
+                // Where the first byte is in that memory.
+                let mut at = 0;
+                for (piece, length) in &memory.pieces {
+                    let inside = first.0.wrapping_sub(piece.0);
+                    if inside < *length && at + inside >= map.offset {
+                        let place = start + (at + inside - map.offset);
+                        if place + size <= map.end
+                            && parts(&memory.pieces, at + inside, size) == wanted
+                        {
+                            return Some((id, GpuVa(place)));
+                        }
+                    }
+                    at += length;
+                }
+            }
+        }
+        None
     }
 
     /// Whether the memory has the range.

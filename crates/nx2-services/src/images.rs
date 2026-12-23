@@ -1,0 +1,477 @@
+//! Pictures that a game makes for the display: the graphics server's memory and images.
+//!
+//! The commands and the 16 words that describe an image are from Lichii, which has them from what games send.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use nx2_gpu::{Layer, SYNCPOINTS, SpaceId, Syncpoints};
+use nx2_mem::AddressSpace;
+use nx2_types::{Fence, GpuVa, PAddr, ResultCode};
+
+use crate::framework::Call;
+use crate::saves::lock;
+use crate::spaces::{Spaces, codes};
+
+/// Pieces of memory, and images, that a session of the server can have.
+const MOST: usize = 0x1_0000;
+
+/// A request's words. The addresses in them are not at multiples of 8.
+pub(crate) fn words<const N: usize>(call: &Call<'_>) -> Result<[u32; N], ResultCode> {
+    let mut params = call.params();
+    let mut words = [0; N];
+    for word in &mut words {
+        *word = params.u32()?;
+    }
+    Ok(words)
+}
+
+/// Two words as one number, the low one first.
+pub(crate) fn long(words: &[u32], at: usize) -> u64 {
+    u64::from(words[at]) | u64::from(words[at + 1]) << 32
+}
+
+/// What the game asks for: always 0, how the tiles lie (2 is in blocks), the size less one, always 0, the block's height,
+/// 64 bytes of a row, the format, and one of two kinds of blocks. The rest is 0.
+pub(crate) type Wish = [u32; 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes from one row to the next.
+    pub pitch: u64,
+    pub block_height_log2: u32,
+    pub bytes_per_pixel: u32,
+    pub size: u64,
+    pub alignment: u64,
+}
+
+impl Shape {
+    pub fn new(wish: &Wish) -> Self {
+        let (width, height) = ((wish[2] & 0xffff) + 1, (wish[2] >> 16) + 1);
+        // Format 5 has 16 bits for each color.
+        let bytes_per_pixel = if wish[6] == 5 { 8 } else { 4 };
+        let least = u64::from(width * bytes_per_pixel).next_multiple_of(64);
+        let asked = u64::from(wish[5]) * 64;
+        let fits = wish[4] <= 8 && (least..=4096 * 64).contains(&asked);
+        let (pitch, block_height_log2) = if fits { (asked, wish[4]) } else { (least, 7) };
+        let rows = 1 << block_height_log2;
+        let size = pitch * u64::from(height).next_multiple_of(rows);
+        // Games put images of the known kinds at any page of their memory.
+        let known = fits
+            && wish[4] >= 3
+            && (wish[0], wish[1], wish[3]) == (0, 2, 0)
+            && matches!((wish[6], wish[7]), (1 | 4, 1 | 2))
+            && wish[8..].iter().all(|word| *word == 0);
+        let alignment = if known { 0x1000 } else { (64 * rows).max(0x1000) };
+        Self { width, height, pitch, block_height_log2, bytes_per_pixel, size, alignment }
+    }
+
+    /// Bytes of `count` images, of which there is at least one.
+    pub fn bytes(&self, count: u32) -> Result<u64, ResultCode> {
+        self.size.checked_mul(count.max(1).into()).ok_or(codes::BAD_SIZE)
+    }
+}
+
+struct Memory {
+    size: u64,
+    /// Where it is in main memory, once the game said so.
+    pieces: Vec<(PAddr, u64)>,
+}
+
+/// Images that lie one after the other in a piece of memory. Each has a number, and the first has that of the pool.
+struct Pool {
+    wish: Wish,
+    shape: Shape,
+    count: u32,
+    memory: u32,
+}
+
+#[derive(Default)]
+struct State {
+    memories: BTreeMap<u32, Memory>,
+    last_memory: u32,
+    pools: BTreeMap<u32, Pool>,
+    last_image: u32,
+}
+
+/// An image, as the game asked for it, and where it is.
+pub(crate) struct Image {
+    pub wish: Wish,
+    pub shape: Shape,
+    pub offset: u64,
+    pieces: Vec<(PAddr, u64)>,
+}
+
+impl Image {
+    /// A graphics address of the image, in one space or in any.
+    pub fn address(&self, spaces: &Spaces, space: Option<u32>) -> Option<(SpaceId, GpuVa)> {
+        spaces.find(space, &self.pieces, self.offset, self.shape.size)
+    }
+
+    /// The image as a layer. `shown` is the size less one of the part that the game drew, or 0 for all of it.
+    pub fn layer(&self, spaces: &Spaces, shown: u32) -> Option<Layer> {
+        let (space, address) = self.address(spaces, None)?;
+        let Shape { width, height, pitch, block_height_log2, bytes_per_pixel, .. } = self.shape;
+        let (right, bottom) = ((shown & 0xffff) + 1, (shown >> 16) + 1);
+        let part = shown != 0 && right <= width && bottom <= height;
+        let (right, bottom) = if part { (right, bottom) } else { (width, height) };
+        Some(Layer {
+            address,
+            space,
+            width,
+            height,
+            stride: (pitch / u64::from(bytes_per_pixel)) as u32,
+            format: self.wish[6],
+            block_height_log2,
+            crop: [0, 0, right, bottom],
+        })
+    }
+}
+
+/// What a session of the server has, for its display sessions too.
+#[derive(Default)]
+pub(crate) struct Images(Mutex<State>);
+
+impl Images {
+    pub fn add_memory(&self, size: u64) -> Result<u32, ResultCode> {
+        let state = &mut *lock(&self.0);
+        if state.memories.len() >= MOST {
+            return Err(codes::NO_ROOM);
+        }
+        state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
+        state.memories.insert(state.last_memory, Memory { size, pieces: Vec::new() });
+        Ok(state.last_memory)
+    }
+
+    pub fn remove_memory(&self, id: u32) -> Result<(), ResultCode> {
+        lock(&self.0).memories.remove(&id).map(|_| ()).ok_or(codes::NOT_THERE)
+    }
+
+    fn bind(&self, id: u32, pieces: Vec<(PAddr, u64)>) -> Result<(), ResultCode> {
+        let state = &mut *lock(&self.0);
+        let memory = state.memories.get_mut(&id).ok_or(codes::NOT_THERE)?;
+        if pieces.iter().map(|(_, size)| size).sum::<u64>() < memory.size {
+            return Err(codes::BAD_SIZE);
+        }
+        memory.pieces = pieces;
+        Ok(())
+    }
+
+    /// Memory of the caller becomes that of `id`.
+    pub fn bind_own(
+        &self,
+        id: u32,
+        caller: &AddressSpace,
+        (first, size): (u64, u64),
+    ) -> Result<(), ResultCode> {
+        let last = first.checked_add(size).and_then(|end| end.checked_sub(1));
+        self.bind(id, crate::spaces::pieces(caller, first, last.ok_or(codes::BAD_SIZE)?)?)
+    }
+
+    /// A part of what the graphics processor was given becomes the memory of `id`.
+    pub fn bind_part(
+        &self,
+        id: u32,
+        spaces: &Spaces,
+        (handle, offset, size): (u32, u64, u64),
+    ) -> Result<(), ResultCode> {
+        self.bind(id, spaces.part(handle, offset, size)?)
+    }
+
+    pub fn add_pool(&self, wish: Wish, count: u32, memory: u32) -> Result<u32, ResultCode> {
+        let state = &mut *lock(&self.0);
+        if !state.memories.contains_key(&memory) {
+            return Err(codes::NOT_THERE);
+        }
+        let count = count.max(1);
+        let there: usize = state.pools.values().map(|pool| pool.count as usize).sum();
+        let last = state.last_image.checked_add(count).ok_or(codes::NO_ROOM)?;
+        if there + count as usize > MOST {
+            return Err(codes::NO_ROOM);
+        }
+        let first = std::mem::replace(&mut state.last_image, last) + 1;
+        let shape = Shape::new(&wish);
+        state.pools.insert(first, Pool { wish, shape, count, memory });
+        Ok(first)
+    }
+
+    pub fn remove_pool(&self, first: u32) -> Result<(), ResultCode> {
+        lock(&self.0).pools.remove(&first).map(|_| ()).ok_or(codes::NOT_THERE)
+    }
+
+    pub fn image(&self, id: u32) -> Result<Image, ResultCode> {
+        let state = lock(&self.0);
+        let (first, pool) = state.pools.range(..=id).next_back().ok_or(codes::NOT_THERE)?;
+        let index = id - first;
+        if index >= pool.count {
+            return Err(codes::NOT_THERE);
+        }
+        let memory = state.memories.get(&pool.memory);
+        Ok(Image {
+            wish: pool.wish,
+            shape: pool.shape,
+            offset: u64::from(index) * pool.shape.size,
+            pieces: memory.map(|memory| memory.pieces.clone()).unwrap_or_default(),
+        })
+    }
+}
+
+/// The fences of a display session's buffers. A syncpoint goes up by one for each picture whose buffer is free again, in the
+/// order in which they were presented.
+pub(crate) struct Releases {
+    syncpoints: Arc<dyn Syncpoints>,
+    id: u32,
+    /// The value for the last picture, and which of the ones that are still out are done.
+    state: Mutex<(u32, VecDeque<bool>)>,
+}
+
+impl Releases {
+    pub fn new(syncpoints: Arc<dyn Syncpoints>) -> Result<Arc<Self>, ResultCode> {
+        let id = syncpoints.allocate().ok_or(codes::NO_ROOM)?;
+        let state = Mutex::new((syncpoints.value(id), VecDeque::new()));
+        Ok(Arc::new(Self { syncpoints, id, state }))
+    }
+
+    /// A fence for the next picture, and what reaches it.
+    pub fn next(self: &Arc<Self>) -> (Fence, Box<dyn FnOnce() + Send>) {
+        let state = &mut *lock(&self.state);
+        state.0 = state.0.wrapping_add(1);
+        state.1.push_back(false);
+        let value = state.0;
+        let all = self.clone();
+        (Fence { id: self.id, value }, Box::new(move || all.done(value)))
+    }
+
+    fn done(&self, value: u32) {
+        let mut free = 0;
+        {
+            let (last, out) = &mut *lock(&self.state);
+            let behind = last.wrapping_sub(value) as usize;
+            let index = out.len() - 1 - behind;
+            out[index] = true;
+            while out.front() == Some(&true) {
+                out.pop_front();
+                free += 1;
+            }
+        }
+        (0..free).for_each(|_| self.syncpoints.increment(self.id));
+    }
+}
+
+impl Drop for Releases {
+    fn drop(&mut self) {
+        self.syncpoints.free(self.id);
+    }
+}
+
+/// A fence of a request, which names a syncpoint by the inverse of its number. Any other number is none.
+pub(crate) fn fence(id: u32, value: u32) -> Option<Fence> {
+    (!id < SYNCPOINTS).then_some(Fence { id: !id, value })
+}
+
+#[cfg(test)]
+mod tests {
+    use nx2_gpu::Present;
+
+    use super::*;
+    use crate::display::DisplaySession;
+    use crate::graphics::{Graphics, GraphicsServer};
+    use crate::testing::{AT, Counters, FakeGpu, FakeKernel, Probe};
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// Two images of 64 by 32 pixels with a row of 0x140 bytes: 0x2800 bytes each.
+    const WISH: Wish = [0, 2, 0x1f_003f, 0, 3, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn shapes() {
+        let shape = |change: &[(usize, u32)]| {
+            let mut wish = WISH;
+            change.iter().for_each(|(at, value)| wish[*at] = *value);
+            let s = Shape::new(&wish);
+            (s.pitch, s.block_height_log2, s.size, s.alignment)
+        };
+        assert_eq!(shape(&[]), (0x140, 3, 0x2800, 0x1000));
+        // A screen of 2560 by 1440.
+        assert_eq!(shape(&[(2, 0x59f_09ff), (4, 7), (5, 160)]), (0x2800, 7, 0xf0_0000, 0x1000));
+        // 16 bits for each color, and a row that is too short for it: the shape is ours then.
+        assert_eq!(shape(&[(6, 5), (5, 8)]), (0x200, 3, 0x4000, 0x1000));
+        assert_eq!(shape(&[(6, 5)]), (0x200, 7, 0x1_0000, 0x2000));
+        assert_eq!(shape(&[(5, 4097)]), (0x100, 7, 0x8000, 0x2000));
+        // A kind of image that is not known.
+        assert_eq!(shape(&[(4, 8), (9, 1)]), (0x140, 8, 0x1_4000, 0x4000));
+    }
+
+    struct Setup {
+        kernel: FakeKernel,
+        gpu: Arc<FakeGpu>,
+        spaces: Arc<Spaces>,
+        server: Probe<GraphicsServer>,
+        display: Probe<DisplaySession>,
+    }
+
+    fn setup() -> Setup {
+        let mut kernel = FakeKernel::new();
+        let gpu = Arc::new(FakeGpu::default());
+        let graphics = Graphics::new(gpu.clone());
+        let spaces = graphics.spaces.clone();
+        let mut server = Probe::new(GraphicsServer::new(graphics)).tipc();
+        let display = server.hands(&mut kernel, 305, &[0; 8]);
+        Setup { kernel, gpu, spaces, server, display: display.tipc() }
+    }
+
+    fn present(image: u32, shown: u32, fence: Option<(u32, u32)>) -> Vec<u8> {
+        let mut words = [0; 23];
+        words[3] = image;
+        words[5] = shown;
+        if let Some((id, value)) = fence {
+            (words[20], words[22]) = (!id, value);
+        }
+        bytes(&words)
+    }
+
+    /// What a present answers when its fence is this one.
+    fn answer(id: u32, value: u32) -> Vec<u8> {
+        bytes(&[0x7fff, 0, !id, 0, value, 0])
+    }
+
+    /// The commands of a recorded game's start, in its order.
+    #[test]
+    fn from_memory_to_the_display() {
+        let Setup { mut kernel, gpu, spaces, mut server, mut display } = setup();
+        let kernel = &mut kernel;
+        let count = |more: &[u32]| [bytes(&WISH), bytes(more)].concat();
+        server.gives(kernel, 435, &count(&[2]), &0x5000_u64.to_le_bytes());
+        server.gives(kernel, 1510, &count(&[2]), &bytes(&[0x5000, 0, 0x1000, 0]));
+        server.gives(kernel, 111, &bytes(&[3, 0x5000, 0]), &bytes(&[1]));
+        let handle = spaces.add_memory(&kernel.space, AT, AT + 0x7fff).expect("mapped");
+        let part = |id, size, handle, offset| {
+            bytes(&[id, AT as u32, (AT >> 32) as u32, size, 0, handle, offset, 0])
+        };
+        server.gives(kernel, 429, &count(&[2, 1]), &bytes(&[1]));
+        server.gives(kernel, 315, &bytes(&[2]), &[]);
+        display.fails(kernel, 229, &present(1, 0, None), codes::NOT_MAPPED);
+        for (id, size, handle, offset, code) in [
+            (9, 0x5000, handle, 0, codes::NOT_THERE),
+            (1, 0x5000, 99, 0, codes::NOT_THERE),
+            (1, 0x5000, handle, 0x4000, codes::BAD_SIZE),
+            (1, 0x4000, handle, 0, codes::BAD_SIZE),
+        ] {
+            server.fails(kernel, 423, &part(id, size, handle, offset), code);
+        }
+        server.gives(kernel, 423, &part(1, 0x5000, handle, 0x2000), &[]);
+        display.fails(kernel, 229, &present(1, 0, None), codes::NOT_MAPPED);
+
+        let number = spaces.number().expect("there is room");
+        let space = spaces.create(40);
+        spaces.map(number, (0x1000_0000, 0x1000_7fff), handle, 0).expect("it fits");
+        // The first page is another one's now. What is behind it is where it was.
+        spaces.map(number, (0x1000_0000, 0x1000_0fff), handle, 0x7000).expect("it fits");
+        display.gives(kernel, 229, &present(1, 0, Some((5, 7))), &answer(1, 1));
+        display.gives(kernel, 229, &present(2, 0xf_001f, None), &answer(1, 2));
+        let presents = std::mem::take(&mut *lock(&gpu.presents));
+        let layer = |at, crop| Layer {
+            address: GpuVa(at),
+            space,
+            width: 64,
+            height: 32,
+            stride: 80,
+            format: 1,
+            block_height_log2: 3,
+            crop,
+        };
+        let shown: Vec<_> = presents.iter().map(|p| (p.layers.clone(), p.fences.clone())).collect();
+        let expected = [
+            (vec![layer(0x1000_2000, [0, 0, 64, 32])], vec![Fence { id: 5, value: 7 }]),
+            (vec![layer(0x1000_4800, [0, 0, 32, 16])], vec![]),
+        ];
+        assert_eq!(shown, expected);
+
+        // Queried and mapped: the second image.
+        let mut words = [0; 37];
+        words[2] = 0x2800;
+        words[4..7].copy_from_slice(&[1, 2, 0x1f_003f]);
+        (words[8], words[9], words[12], words[13], words[15]) = (3, 5, 1, 1, 0x2800);
+        server.gives(kernel, 428, &bytes(&[2]), &bytes(&words));
+        words[0] = 0x1000_4800;
+        server.gives(kernel, 426, &bytes(&[2, 0, number, 1]), &bytes(&words));
+        server.fails(kernel, 426, &bytes(&[2, 0, number + 1, 1]), codes::NOT_MAPPED);
+        server.gives(kernel, 427, &bytes(&[2]), &[]);
+
+        for command in [315, 428, 430] {
+            server.fails(kernel, command, &bytes(&[3]), codes::NOT_THERE);
+        }
+        server.gives(kernel, 112, &bytes(&[1]), &[]);
+        display.fails(kernel, 229, &present(1, 0, None), codes::NOT_MAPPED);
+        server.gives(kernel, 430, &bytes(&[1]), &[]);
+        display.fails(kernel, 229, &present(1, 0, None), codes::NOT_THERE);
+        server.fails(kernel, 429, &count(&[1, 1]), codes::NOT_THERE);
+    }
+
+    /// Memory of the game that it names by its address, also when it is mapped under another handle.
+    #[test]
+    fn own_memory() {
+        let Setup { mut kernel, gpu, spaces, mut server, mut display } = setup();
+        let kernel = &mut kernel;
+        server.gives(kernel, 111, &bytes(&[3, 0x2800, 0]), &bytes(&[1]));
+        let own = |at: u64, size| bytes(&[1, at as u32, (at >> 32) as u32, size, 0]);
+        server.fails(kernel, 114, &own(AT + 0x3000, 0x2000), codes::BAD_SIZE);
+        server.fails(kernel, 114, &own(AT + 0x3000, 0), codes::BAD_SIZE);
+        server.gives(kernel, 114, &own(AT + 0x3000, 0x3000), &[]);
+        server.gives(kernel, 429, &[bytes(&WISH), bytes(&[1, 1])].concat(), &bytes(&[1]));
+        let handle = spaces.add_memory(&kernel.space, AT + 0x1000, AT + 0x7fff).expect("mapped");
+        let number = spaces.number().expect("there is room");
+        let _ = spaces.create(40);
+        spaces.map(number, (0x2000_0000, 0x2000_5fff), handle, 0x1000).expect("it fits");
+        display.gives(kernel, 229, &present(1, 0, None), &answer(1, 1));
+        let presents = std::mem::take(&mut *lock(&gpu.presents));
+        assert_eq!(presents[0].layers[0].address, GpuVa(0x2000_1000));
+        // A mapping that ends inside of it.
+        spaces.map(number, (0x2000_3000, 0x2000_3fff), handle, 0).expect("it fits");
+        display.fails(kernel, 229, &present(1, 0, None), codes::NOT_MAPPED);
+    }
+
+    #[test]
+    fn a_buffer_is_free_when_the_display_is_done_with_it() {
+        let counters = Arc::new(Counters::default());
+        counters.increment(1);
+        let releases = Releases::new(counters.clone()).expect("one is free");
+        let [first, second, third] = [(); 3].map(|()| releases.next());
+        assert_eq!([first.0, second.0, third.0].map(|f| (f.id, f.value)), [(1, 2), (1, 3), (1, 4)]);
+        assert_eq!(counters.value(1), 1);
+        first.1();
+        assert_eq!(counters.value(1), 2);
+        // Out of order: nothing may say that the second is free before it is.
+        third.1();
+        assert_eq!(counters.value(1), 2);
+        drop(releases);
+        assert_eq!(counters.taken(), 1);
+        second.1();
+        assert_eq!((counters.value(1), counters.taken()), (4, 0));
+    }
+
+    /// The display's session is closed while a picture is still shown.
+    #[test]
+    fn the_last_picture() {
+        let Setup { mut kernel, gpu, spaces, mut server, display } = setup();
+        let mut display = display;
+        let kernel = &mut kernel;
+        let handle = spaces.add_memory(&kernel.space, AT, AT + 0x2fff).expect("mapped");
+        let number = spaces.number().expect("there is room");
+        let _ = spaces.create(40);
+        spaces.map(number, (0x1000_0000, 0x1000_2fff), handle, 0).expect("it fits");
+        server.gives(kernel, 111, &bytes(&[3, 0x2800, 0]), &bytes(&[1]));
+        server.gives(kernel, 423, &bytes(&[1, 0, 0, 0x3000, 0, handle, 0, 0]), &[]);
+        server.gives(kernel, 429, &[bytes(&WISH), bytes(&[1, 1])].concat(), &bytes(&[1]));
+        display.gives(kernel, 229, &present(1, 0, None), &answer(1, 1));
+        drop(display);
+        assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (1, 0));
+        let Present { released, .. } = lock(&gpu.presents).pop().expect("one");
+        released();
+        assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (0, 1));
+    }
+}

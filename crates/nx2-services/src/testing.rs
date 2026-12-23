@@ -444,6 +444,8 @@ pub struct FakeGpu {
     names: Mutex<Table<SpaceKind>>,
     spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
     channels: Mutex<Vec<FakeChannel>>,
+    /// Pictures that were handed in and that nobody took yet.
+    pub presents: Mutex<Vec<Present>>,
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
@@ -557,8 +559,8 @@ impl GpuPort for FakeGpu {
             Ok(())
         })
     }
-    fn present(&self, _: Present) {
-        unreachable!()
+    fn present(&self, present: Present) {
+        self.presents.lock().expect("no test failed in it").push(present);
     }
     fn map_syncpoints(&self, id: SpaceId, at: GpuVa) {
         let mut spaces = self.spaces.lock().expect("no test failed in it");
