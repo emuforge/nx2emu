@@ -87,11 +87,9 @@ impl DisplaySession {
             call.journal.once(format!("image {} is shown and has no graphics address", words[3]));
             return Err(codes::NOT_MAPPED.into());
         };
-        for (what, value) in [
-            ("flags", words[6]),
-            ("a number of refreshes other than one", (words[10] >> 16).saturating_sub(1)),
-            ("a wish for the times of its steps", words[16] & 0xf),
-        ] {
+        for (what, value) in
+            [("flags", words[6]), ("a wish for the times of its steps", words[16] & 0xf)]
+        {
             if value != 0 {
                 call.journal.once(format!("a present has {what}, which does nothing yet"));
             }
@@ -105,6 +103,7 @@ impl DisplaySession {
         gpu.present(Present {
             layers: vec![layer],
             fences: fence(words[20], words[22]).into_iter().collect(),
+            refreshes: words[10] >> 16,
             released: Box::new(move || {
                 drop(hold);
                 released();

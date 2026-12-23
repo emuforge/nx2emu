@@ -196,19 +196,16 @@ impl Channel {
             return Err(codes::BAD_SIZE);
         }
         let entries: Vec<_> = entries.iter().map(|entry| u64::from_le_bytes(*entry)).collect();
-        let (channel, space) = self.bound.filter(|_| self.has_list).ok_or(codes::BAD_STATE)?;
+        let (channel, _) = self.bound.filter(|_| self.has_list).ok_or(codes::BAD_STATE)?;
         let syncpoints = self.spaces.gpu.syncpoints();
         let wait =
             (flags & WAIT != 0 && !given.reached(syncpoints.value(given.id))).then_some(given);
         let wait = wait.as_slice();
-        self.spaces.gpu.submit(channel, &entries, wait).map_err(|_| codes::BAD_STATE)?;
+        // The lists do not raise the syncpoint themselves: the driver does it after them.
+        let raise = [(self.syncpoint, steps)];
+        let raise = if steps == 0 { &[][..] } else { &raise };
+        self.spaces.gpu.submit(channel, &entries, wait, raise).map_err(|_| codes::BAD_STATE)?;
         self.goal = self.goal.wrapping_add(steps);
-        if steps != 0 {
-            // The lists do not raise the syncpoint themselves: the driver does it after them.
-            let id = self.syncpoint;
-            let raise = move || (0..steps).for_each(|_| syncpoints.increment(id));
-            self.spaces.gpu.after(space, Box::new(raise));
-        }
         let fence = self.fence();
         data.put(12, &[0, fence[0], fence[1]])
     }

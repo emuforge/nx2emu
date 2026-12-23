@@ -183,7 +183,13 @@ impl GpuPort for NoGpu {
     fn close_channel(&self, channel: u32) {
         self.state().channels.remove(&channel);
     }
-    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError> {
+    fn submit(
+        &self,
+        channel: u32,
+        entries: &[u64],
+        wait: &[Fence],
+        _: &[(u32, u32)],
+    ) -> Result<(), SubmitError> {
         let state = self.state();
         let space = *state.channels.get(&channel).ok_or(SubmitError::NoChannel)?;
         let space = state.spaces.get(&space).ok_or(SubmitError::NoSpace)?;
@@ -261,15 +267,15 @@ mod tests {
         gpu.unmap(space, GpuVa(0x2004), 0xffc, false);
         memory.write(PAddr(0x3ffc), 0x2001_0000u32);
         memory.write(PAddr(0x8000), 0xb197u32);
-        assert_eq!(gpu.submit(channel + 1, &[], &[]), Err(SubmitError::NoChannel));
+        assert_eq!(gpu.submit(channel + 1, &[], &[], &[]), Err(SubmitError::NoChannel));
         assert!(gpu.wanted.get().is_none());
-        assert_eq!(gpu.submit(channel, &[0, 3 << 42 | 0x1ffc], &[]), Ok(()));
+        assert_eq!(gpu.submit(channel, &[0, 3 << 42 | 0x1ffc], &[], &[]), Ok(()));
         let shown = gpu.wanted.get().unwrap();
         assert!(shown.contains("2 entries, 0 fences"), "{shown}");
         assert!(shown.contains("3 words at 0x1ffc: 20010000 0000b197 nothing"), "{shown}");
         gpu.destroy_space(space);
         assert_ne!(gpu.create_space(40), space);
-        assert_eq!(gpu.submit(channel, &[], &[]), Err(SubmitError::NoSpace));
+        assert_eq!(gpu.submit(channel, &[], &[], &[]), Err(SubmitError::NoSpace));
     }
 
     #[test]

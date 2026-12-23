@@ -598,13 +598,27 @@ impl GpuPort for FakeGpu {
     fn close_channel(&self, channel: u32) {
         self.channel(channel, |c| assert!(std::mem::replace(&mut c.open, false)));
     }
-    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError> {
+    fn submit(
+        &self,
+        channel: u32,
+        entries: &[u64],
+        wait: &[Fence],
+        raise: &[(u32, u32)],
+    ) -> Result<(), SubmitError> {
         self.channel(channel, |c| {
             assert!(c.open);
             if !self.spaces.lock().expect("no test failed in it").contains_key(&c.space) {
                 return Err(SubmitError::NoSpace);
             }
             c.lists.push((entries.to_vec(), wait.to_vec()));
+            // They are done when the test lets the space work.
+            let (counters, raise) = (self.syncpoints(), raise.to_vec());
+            let work = move || {
+                for (id, by) in raise {
+                    (0..by).for_each(|_| counters.increment(id));
+                }
+            };
+            self.give(c.space, Work::Call(Box::new(work)));
             Ok(())
         })
     }
