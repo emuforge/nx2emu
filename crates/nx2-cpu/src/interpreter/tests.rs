@@ -530,3 +530,41 @@ fn a_run_ends_with_what_the_kernel_has_to_do() {
     let fault = Fault { address: VAddr(0x2000), kind: FaultKind::Execute };
     assert_eq!(cpu.run(&mut thread, 10), Exit::MemoryFault(fault));
 }
+
+/// Words of every operation with random fields, registers and flags. What the decoder knows is done, but for register
+/// numbers for which the manual fixes no result. Random system registers are nearly all ones that a program has not.
+#[test]
+fn every_operation_is_written() {
+    let space = space();
+    let cpu = Interpreter::new(space, Arc::new(Still));
+    let mut state = 1_u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    let mut done = std::collections::HashMap::new();
+    for word in crate::decoder::samples(&mut random, 2000) {
+        let mut t = ThreadContext {
+            sp: DATA + 0x800,
+            pc: CODE,
+            nzcv: random() as u32 & 0xf000_0000,
+            fpcr: random() as u32 & 0x07c8_0000,
+            ..Default::default()
+        };
+        // Half of the registers are addresses that can be used, and the others are anything.
+        t.x = std::array::from_fn(|_| match random() {
+            value if value & 1 == 0 => DATA + (value >> 8 & 0xff0),
+            value => value,
+        });
+        t.v = std::array::from_fn(|_| u128::from(random()) << 64 | u128::from(random()));
+        let count = done.entry(decode(word).unwrap()).or_insert(0);
+        match cpu.step(&mut t, word) {
+            Err(Exit::Undefined(_)) => {}
+            _ => *count += 1,
+        }
+    }
+    done.retain(|op, count| *count == 0 && !matches!(op, Op::Mrs | Op::Msr));
+    assert!(done.is_empty(), "{:?}", done.keys());
+}

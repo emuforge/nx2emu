@@ -686,6 +686,21 @@ pub fn decode(word: u32) -> Option<Op> {
     candidates(word).find(|row| row.matches(word)).map(|row| row.op)
 }
 
+/// Words of every row, `count` for each of its patterns, with random bits in the fields.
+#[cfg(test)]
+pub fn samples(random: &mut impl FnMut() -> u64, count: usize) -> Vec<u32> {
+    let mut words = Vec::new();
+    for row in ROWS {
+        for pattern in row.patterns {
+            words.extend((0..count).filter_map(|_| {
+                let word = random() as u32 & !pattern.mask | pattern.value;
+                row.matches(word).then_some(word)
+            }));
+        }
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

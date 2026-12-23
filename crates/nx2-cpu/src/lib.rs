@@ -7,6 +7,7 @@
 
 mod context;
 mod decoder;
+mod float;
 mod interpreter;
 
 use std::sync::Arc;
