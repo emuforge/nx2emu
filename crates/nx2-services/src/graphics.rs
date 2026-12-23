@@ -6,21 +6,24 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nx2_gpu::Syncpoints;
+use nx2_gpu::{GpuPort, Syncpoints};
 use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Object, Reply, Signal};
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, PAddr, ResultCode};
 
+use crate::display::DisplaySession;
 use crate::framework::{
     Answer, Call, Command, Halt, Interface, Out, done, event, fixed, guess, named, open, real,
     results,
 };
+use crate::gpu_session::GpuSession;
+use crate::nvdrv::DriverSession;
 use crate::saves::lock;
 
 /// Syncpoints of the graphics processor.
 const SYNCPOINTS: u32 = 192;
 /// Bytes of an answer that is all zeros.
-const ZEROS: usize = 128;
+pub(crate) const ZEROS: usize = 128;
 /// Slots of a syncpoint session. The driver's own limit for command 1 is the same.
 const SLOTS: u32 = 0x400;
 
@@ -32,16 +35,48 @@ pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
 /// What all sessions of the graphics server share. A handle that is cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Graphics {
+    pub gpu: Arc<dyn GpuPort>,
+    pub refresh: Arc<Refresh>,
     syncpoints: Arc<dyn Syncpoints>,
     pages: Arc<Pages>,
 }
 
 impl Graphics {
-    pub fn new(syncpoints: Arc<dyn Syncpoints>) -> Self {
+    pub fn new(gpu: Arc<dyn GpuPort>) -> Self {
+        let syncpoints = gpu.syncpoints();
         let pages = Arc::new(Pages::default());
         let watched = pages.clone();
         syncpoints.watch(Some(Arc::new(move |id, value| watched.raise(id, value))));
-        Self { syncpoints, pages }
+        let refresh = Arc::new(Refresh::default());
+        let (events, watched) = (refresh.clone(), pages.clone());
+        gpu.on_refresh(Some(Arc::new(move |_| {
+            events.signal();
+            watched.look();
+        })));
+        Self { gpu, refresh, syncpoints, pages }
+    }
+}
+
+/// The events that are signalled at each refresh of the display, by who has them.
+#[derive(Default)]
+pub(crate) struct Refresh(Mutex<Vec<(Owner, Arc<dyn Signal>)>>);
+
+/// A session's number, and that of its event.
+type Owner = (u64, u32);
+
+impl Refresh {
+    pub fn add(&self, owner: Owner, signal: Arc<dyn Signal>) {
+        let mut all = lock(&self.0);
+        if all.iter().all(|(o, _)| *o != owner) {
+            all.push((owner, signal));
+        }
+    }
+    pub fn remove(&self, owner: Owner) {
+        lock(&self.0).retain(|(o, _)| *o != owner);
+    }
+    fn signal(&self) {
+        let all: Vec<_> = lock(&self.0).iter().map(|(_, signal)| signal.clone()).collect();
+        all.iter().for_each(|signal| signal.signal());
     }
 }
 
@@ -53,6 +88,15 @@ struct Pages {
 }
 
 impl Pages {
+    /// Answers waits that began when their syncpoint had its last value already, as no increment comes for them.
+    fn look(&self) {
+        let pages = lock(&self.all);
+        let heard: Vec<_> =
+            pages.iter().filter(|p| p.answer(None)).map(|p| p.answered.clone()).collect();
+        drop(pages);
+        heard.iter().for_each(|signal| signal.signal());
+    }
+
     /// Writes a new value, then answers the waits of the page. Runs before anybody else hears of the value.
     fn raise(&self, id: u32, value: u32) {
         let mut heard = Vec::new();
@@ -193,7 +237,13 @@ impl GraphicsServer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
     fn driver(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(DriverSession, call)
+        handle(DriverSession::new(self.graphics.gpu.clone()), call)
+    }
+    fn display(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(DisplaySession::new(self.graphics.refresh.clone()), call)
+    }
+    fn processor(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(GpuSession::default(), call)
     }
     fn syncpoints(&mut self, call: &mut Call<'_>) -> Answer {
         let session = SyncpointSession {
@@ -283,7 +333,7 @@ impl Interface for GraphicsServer {
         named(215, "Unknown215"),
         fixed(301, "CheckPermission301", 0, 0, Self::nothing),
         named(303, "Unknown303"),
-        named(305, "OpenViSession (guessed)"),
+        guess(305, "OpenViSession", 8, 0, Self::display),
         named(311, "CreateFeatureImagePool311"),
         named(312, "DestroyFeatureImagePool312"),
         named(314, "DestroyNativeWindowAliasImagePool"),
@@ -302,7 +352,7 @@ impl Interface for GraphicsServer {
         named(428, "QueryNativeImage"),
         named(429, "CreateNativeImage"),
         named(430, "DestroyNativeImage"),
-        named(434, "AttachGpuAddressSpace"),
+        fixed(434, "AttachGpuAddressSpace", 4, 0, Self::nothing),
         named(435, "CalculateNativeImageSize"),
         named(436, "Unknown436"),
         named(461, "Unknown461"),
@@ -315,7 +365,7 @@ impl Interface for GraphicsServer {
         named(468, "Unknown468"),
         named(493, "Unknown493"),
         fixed(494, "CheckPermission494", 0, 0, Self::nothing),
-        named(497, "OpenGpuSession (guessed)"),
+        guess(497, "OpenGpuSession", 8, 0, Self::processor),
         named(601, "CameraInitialize (guessed)"),
         named(602, "OpenCameraContext (guessed)"),
         named(603, "Unknown603"),
@@ -375,35 +425,6 @@ impl Interface for GraphicsServer {
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         self.detach(kernel);
     }
-}
-
-/// The driver's server, with the commands of `nvdrv` in the older form.
-pub struct DriverSession;
-
-impl DriverSession {
-    fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
-        done()
-    }
-}
-
-impl Interface for DriverSession {
-    const NAME: &'static str = "graphics driver server";
-    const CMIF: &'static [Command<Self>] = &[
-        named(0, "Open"),
-        named(1, "Ioctl"),
-        named(2, "Close"),
-        named(3, "Initialize"),
-        named(4, "QueryEvent"),
-        named(5, "MapSharedMem"),
-        named(6, "GetStatus"),
-        named(7, "SetAruidForTest"),
-        named(8, "SetAruid"),
-        named(9, "DumpGraphicsMemoryInfo"),
-        named(10, "InitializeDevtools"),
-        named(11, "Ioctl2"),
-        named(12, "Ioctl3"),
-        fixed(13, "SetGraphicsFirmwareMemoryMarginEnabled", 0, 0, Self::nothing),
-    ];
 }
 
 /// The syncpoint server. It names a syncpoint by the inverse of its number.
@@ -524,14 +545,14 @@ mod tests {
     use nx2_kernel::ipc::{Outcome, Protocol, Request};
 
     use super::*;
-    use crate::testing::{Counters, FakeKernel, Probe};
+    use crate::testing::{Counters, FakeGpu, FakeKernel, Probe};
 
     const PERMISSIONS: [u32; 12] =
         [301, 401, 402, 403, 494, 801, 1101, 1102, 1501, 1502, 1503, 1601];
 
     fn graphics() -> (Arc<Counters>, Graphics) {
-        let counters = Arc::new(Counters::default());
-        (counters.clone(), Graphics::new(counters))
+        let gpu = Arc::new(FakeGpu::default());
+        (gpu.counters.clone(), Graphics::new(gpu))
     }
 
     fn server(graphics: Graphics) -> Probe<GraphicsServer> {
@@ -572,15 +593,15 @@ mod tests {
             server.gives(kernel, command, &[], &[]);
         }
         server.fails(kernel, 11, &[], results::UNKNOWN);
-        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
-        driver.gives(kernel, 13, &[1], &[]);
-        driver.fails(kernel, 0, &[], results::UNKNOWN_COMMAND);
-        driver.all_tried(kernel);
+        let _: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
         server.gives(kernel, 201, &[], &[]);
         server.gives(kernel, 115, b"features", b"features");
         for command in PERMISSIONS {
             server.gives(kernel, command, &[], &[]);
         }
+        let _: Probe<GpuSession> = server.hands(kernel, 497, &[0; 8]);
+        let _: Probe<DisplaySession> = server.hands(kernel, 305, &[0; 8]);
+        server.gives(kernel, 434, &[1, 0, 0, 0], &[]);
         server.gives(kernel, 5, &[], &[]);
         let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
         let ([_, page], _) = attach(&mut server, kernel);
@@ -608,7 +629,8 @@ mod tests {
     #[test]
     fn whoever_waits_wakes_with_the_new_value_on_the_page() {
         let kernel = &mut FakeKernel::new();
-        let (counters, graphics) = graphics();
+        let gpu = Arc::new(FakeGpu::default());
+        let (counters, graphics) = (gpu.counters.clone(), Graphics::new(gpu.clone()));
         let mut server = server(graphics);
         let mut session: Probe<SyncpointSession> = server.hands(kernel, 202, &[]).tipc();
         let ([client, page], [_, answered]) = attach(&mut server, kernel);
@@ -645,6 +667,13 @@ mod tests {
         main.write(bits[0], 1_u64 << 7);
         counters.increment(7);
         assert!(kernel.is_signalled(answered) && !early.load(Ordering::Relaxed));
+        // One that begins after the last increment is answered at the next refresh, and only once.
+        kernel.clear(answered);
+        main.write(bits[0], 0_u64);
+        gpu.refresh();
+        assert!(kernel.is_signalled(answered));
+        kernel.clear(answered);
+        gpu.refresh();
         // The next one is not armed again, and another syncpoint is not its own.
         kernel.clear(answered);
         counters.increment(8);
@@ -739,7 +768,8 @@ mod tests {
     fn a_late_signal_does_not_end_the_next_wait() {
         let kernel = &mut FakeKernel::new();
         let slow = Arc::new(Slow::default());
-        let graphics = Graphics::new(slow.clone());
+        let gpu = FakeGpu { syncpoints: Some(slow.clone()), ..FakeGpu::default() };
+        let graphics = Graphics::new(Arc::new(gpu));
         let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
         let event = session.event(kernel, 22, &[0; 4]);
         session.gives(kernel, 201, &waits_for(0, 9, 1), &[]);
