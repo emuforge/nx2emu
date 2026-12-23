@@ -29,12 +29,14 @@ too slow to play with.
 succeeds when the value in memory is still the one that was loaded, also when another core has written the same value in
 between. An address with anything in its top byte, such as a tag, is a fault here for a load, a store or an instruction
 fetch. A processor that is set up to ignore that byte does the access. How the console sets it up is not known.
+`AddressSpace::tagged` says when a fault is only for that reason.
 
 ## Memory
 
 - **Main memory is one mapping of the host**, and an address space is a table with an entry for each page of 4 KiB. The
   interpreter and the system's services look a page up and then use main memory's own mapping, which never goes away. So
   an access is not disturbed when another thread unmaps the page at that moment: it is done as if it had come before.
+  **A known difference:** such a write can reach main memory just after unmapping has ended. The console waits for it.
 - Mappings are kept as ranges. The host only gives memory for pages that are written.
 - **Exchanges** of 1 to 16 bytes are one operation of the host, also against plain stores and exchanges of other sizes.
   A plain load or store of 16 bytes is two of 8.
@@ -56,6 +58,12 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 - Tests have instructions with results worked out by hand, published values for CRC, AES and SHA, and comparisons with
   the host's arithmetic.
 - `cargo run --release -p nx2-cpu --example speed` measures the interpreter with a small loop.
+
+- **Order between threads:** 26 small programs (`crates/nx2-jit/tests/litmus`) run on two to four threads. Which results
+  are allowed is read from Arm's own model, `aarch64.cat` in herdtools7. The interpreter shows none that is not allowed
+  in 25 of them, and is stricter than Arm: a load never overtakes a store. **The 26th is a known difference:** STXR
+  works after another thread has stored the same value that was there. On an Arm processor it fails. A program sees
+  this only when it relies on STXR to notice a value that has changed and changed back.
 
 ### One instruction at a time, against something else
 

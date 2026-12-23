@@ -11,8 +11,8 @@ mod tests;
 #[cfg(test)]
 mod vector_tests;
 
-use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, OnceLock};
 
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
@@ -32,6 +32,17 @@ impl Interpreter {
     pub fn new(space: AddressSpace, clock: Arc<dyn Clock>) -> Self {
         Self { space, clock, halt: Halt::default() }
     }
+}
+
+/// Sees each instruction before it is done.
+pub type Observer = Box<dyn Fn(&AddressSpace, &ThreadContext, u32) + Send + Sync>;
+
+static OBSERVER: OnceLock<Observer> = OnceLock::new();
+
+/// For development tools that count or record what a program does: from now on, every interpreter of this process calls
+/// `observer`. It can be set once.
+pub fn observe(observer: Observer) {
+    assert!(OBSERVER.set(observer).is_ok(), "there is an observer already");
 }
 
 /// `count` bits of `word` from bit `low`.
@@ -156,6 +167,7 @@ impl Interpreter {
 
 impl Cpu for Interpreter {
     fn run(&mut self, thread: &mut ThreadContext, budget: u64) -> Exit {
+        let observer = OBSERVER.get();
         for _ in 0..budget {
             if self.halt.take() {
                 break;
@@ -163,6 +175,9 @@ impl Cpu for Interpreter {
             let mut word = [0; 4];
             if let Err(fault) = self.space.fetch(VAddr(thread.pc), &mut word) {
                 return Exit::MemoryFault(fault);
+            }
+            if let Some(observer) = observer {
+                observer(&self.space, thread, u32::from_le_bytes(word));
             }
             match self.step(thread, u32::from_le_bytes(word)) {
                 Ok(next) => thread.pc = next,

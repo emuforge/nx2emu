@@ -13,6 +13,10 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-cpu = { path = "../nx2-cpu" }
 
+# What follows up to the next heading is not for the vectors example, and pack.sh leaves it out.
+[dev-dependencies]
+nx2-core = { path = "../nx2-core" }
+
 # For the vectors example, which runs instructions on an Arm host.
 [target.'cfg(target_arch = "aarch64")'.dev-dependencies]
 libc = "0.2"

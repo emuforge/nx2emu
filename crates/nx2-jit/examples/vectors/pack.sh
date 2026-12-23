@@ -11,6 +11,7 @@ cd "$work/vectors"
 cp "$root"/{Cargo.lock,COPYING} .
 sed 's|, "apps/\*"||' "$root/Cargo.toml" > Cargo.toml
 for name in types mem cpu jit; do cp -r "$root/crates/nx2-$name" crates/; done
+sed -i '/^\[dev-dependencies\]/,/^$/d' crates/nx2-jit/Cargo.toml
 cargo metadata --format-version 1 >/dev/null # Takes the crates of the other parts out of Cargo.lock.
 cargo vendor > .cargo/config.toml 2>/dev/null
 tar -C "$work" -czf "$tar" vectors

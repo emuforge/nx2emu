@@ -18,7 +18,7 @@ use nx2_types::VAddr;
 
 pub use context::{Exclusive, ThreadContext};
 pub use decoder::{Op, decode, patterns};
-pub use interpreter::Interpreter;
+pub use interpreter::{Interpreter, Observer, observe};
 
 /// Why [`Cpu::run`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
