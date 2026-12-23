@@ -46,11 +46,8 @@ impl Graphics {
         let watched = pages.clone();
         syncpoints.watch(Some(Arc::new(move |id, value| watched.raise(id, value))));
         let refresh = Arc::new(Refresh::default());
-        let (events, watched) = (refresh.clone(), pages.clone());
-        gpu.on_refresh(Some(Arc::new(move |_| {
-            events.signal();
-            watched.look();
-        })));
+        let events = refresh.clone();
+        gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
         Self { gpu, refresh, syncpoints, pages }
     }
 }
@@ -90,13 +87,16 @@ struct Pages {
 }
 
 impl Pages {
-    /// Answers waits that began when their syncpoint had its last value already, as no increment comes for them.
-    fn look(&self) {
+    /// Answers the waits of one page. Its client asks for this after it began one, as no increment comes when the
+    /// syncpoint had its last value already.
+    fn look(&self, number: u64) {
         let pages = lock(&self.all);
-        let heard: Vec<_> =
-            pages.iter().filter(|p| p.answer(None)).map(|p| p.answered.clone()).collect();
+        let page = pages.iter().find(|page| page.number == number);
+        let heard = page.filter(|page| page.answer(None)).map(|page| page.answered.clone());
         drop(pages);
-        heard.iter().for_each(|signal| signal.signal());
+        if let Some(signal) = heard {
+            signal.signal();
+        }
     }
 
     /// Writes a new value, then answers the waits of the page. Runs before anybody else hears of the value.
@@ -215,7 +215,7 @@ pub struct GraphicsServer {
 struct Attached {
     number: u64,
     memory: [MemoryId; 2],
-    /// The one that the client signals, and the one that it waits for.
+    /// The one that the client signals when it begins a wait, and the one that it waits for.
     events: [EventId; 2],
 }
 
@@ -290,6 +290,8 @@ impl GraphicsServer {
                 page.set(id, value);
             }
         }
+        let pages = self.graphics.pages.clone();
+        call.kernel.on_signalled(events[0], Box::new(move || pages.look(number)));
         self.attached = Some(Attached { number, memory, events });
         let copies = vec![Give::WritableEvent(events[0]), Give::Event(events[1])];
         Ok(Reply { copies, ..Reply::ok() })
@@ -635,7 +637,7 @@ mod tests {
         let (counters, graphics) = (gpu.counters.clone(), Graphics::new(gpu.clone()));
         let mut server = server(graphics);
         let mut session: Probe<SyncpointSession> = server.hands(kernel, 202, &[]).tipc();
-        let ([client, page], [_, answered]) = attach(&mut server, kernel);
+        let ([client, page], [asked, answered]) = attach(&mut server, kernel);
         let main = kernel.space.memory().clone();
         let value = PAddr(page.0 + 0x40 + 7 * 8);
 
@@ -669,15 +671,15 @@ mod tests {
         main.write(bits[0], 1_u64 << 7);
         counters.increment(7);
         assert!(kernel.is_signalled(answered) && !early.load(Ordering::Relaxed));
-        // One that begins after the last increment is answered at the next refresh, and only once.
+        // One that begins after the last increment is answered as soon as the client asks.
         kernel.clear(answered);
         main.write(bits[0], 0_u64);
-        gpu.refresh();
+        kernel.game_signals(asked);
         assert!(kernel.is_signalled(answered));
+        // Nothing is left to answer, and another syncpoint is not its own.
         kernel.clear(answered);
-        gpu.refresh();
-        // The next one is not armed again, and another syncpoint is not its own.
-        kernel.clear(answered);
+        kernel.game_signals(asked);
+        assert!(!kernel.is_signalled(answered));
         counters.increment(8);
         assert!(!kernel.is_signalled(answered));
     }

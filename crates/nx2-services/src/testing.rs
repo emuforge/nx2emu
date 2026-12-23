@@ -35,6 +35,7 @@ impl Clock for FakeClock {
 }
 
 type Look = Box<dyn Fn() + Send>;
+type Heard = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Flag(AtomicBool, Mutex<Option<Look>>);
@@ -54,6 +55,7 @@ pub struct FakeKernel {
     clock: Arc<dyn Clock>,
     names: Table<EventKind>,
     flags: HashMap<EventId, Arc<Flag>>,
+    heard: HashMap<EventId, Heard>,
     memories: Table<MemoryKind>,
     pieces: HashMap<MemoryId, Vec<(PAddr, u64)>>,
     next: u64,
@@ -76,6 +78,7 @@ impl FakeKernel {
             time,
             names: Table::default(),
             flags: HashMap::new(),
+            heard: HashMap::new(),
             memories: Table::default(),
             pieces: HashMap::new(),
             next: 0x1_0000,
@@ -89,6 +92,13 @@ impl FakeKernel {
     /// Calls `look` at each signal of the event.
     pub fn on_signal(&self, event: EventId, look: Look) {
         *self.flags[&event].1.lock().expect("no test failed in it") = Some(look);
+    }
+    /// The game signals an event.
+    pub fn game_signals(&self, event: EventId) {
+        self.flags[&event].signal();
+        if let Some(heard) = self.heard.get(&event) {
+            heard();
+        }
     }
     pub fn events(&self) -> usize {
         self.flags.len()
@@ -119,10 +129,12 @@ impl KernelCalls for FakeKernel {
     fn is_signalled(&self, event: EventId) -> bool {
         self.flags[&event].0.load(Ordering::Relaxed)
     }
-    fn on_signalled(&mut self, _event: EventId, _f: Box<dyn Fn() + Send + Sync>) {
-        unreachable!("no service here listens to the game's signals")
+    fn on_signalled(&mut self, event: EventId, f: Heard) {
+        assert!(self.flags.contains_key(&event));
+        self.heard.insert(event, f);
     }
     fn close_event(&mut self, event: EventId) {
+        self.heard.remove(&event);
         self.names.remove(event);
         self.flags.remove(&event).expect("the event is open");
     }
@@ -174,6 +186,8 @@ pub fn memory(kernel: &FakeKernel, offset: u64, size: usize) -> Vec<u8> {
 pub struct Probe<T> {
     pub session: Box<dyn Session>,
     pub journal: Journal,
+    /// Sessions that come with every request, as objects of a domain.
+    pub objects: Vec<Object>,
     protocol: Protocol,
     tried: HashSet<u32>,
     kind: PhantomData<T>,
@@ -190,6 +204,7 @@ impl<T: Interface> Probe<T> {
         Self {
             session,
             journal,
+            objects: Vec::new(),
             protocol: Protocol::Cmif,
             tried: HashSet::new(),
             kind: PhantomData,
@@ -215,7 +230,7 @@ impl<T: Interface> Probe<T> {
             data,
             copied,
             moved: &[],
-            objects: &[],
+            objects: &self.objects,
             buffers,
             pid: Some(PID),
         };
