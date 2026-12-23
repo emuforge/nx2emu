@@ -175,6 +175,7 @@ name = "nx2-mem"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "libc",
  "nx2-types",
 ]
 

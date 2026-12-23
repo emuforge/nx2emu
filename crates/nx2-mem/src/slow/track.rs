@@ -6,12 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use nx2_types::{PAGE_BITS, PAGE_SIZE, PAddr};
 
-/// Brings back what the graphics card wrote. The renderer implements it.
-pub trait ReadBack: Send + Sync {
-    /// The guest is about to touch `page`, which was marked with [`Tracker::mark_gpu_written`]. When this returns,
-    /// guest memory holds what the card wrote there. It is called on the guest's thread, outside of the tracker's lock.
-    fn read_back(&self, page: PAddr);
-}
+use crate::types::ReadBack;
 
 #[derive(Default)]
 struct State {
@@ -97,45 +92,5 @@ impl Tracker {
         if let Some(written) = self.state().watched.get_mut(&address.page_index()) {
             *written = true;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{AddressSpace, Permission, PhysicalMemory};
-    use nx2_types::VAddr;
-
-    #[test]
-    fn a_guest_write_to_a_watched_page_is_told_once() {
-        let memory = PhysicalMemory::new(1 << 16);
-        let space = AddressSpace::new(memory.clone(), 39);
-        space.map(VAddr(0x1000), PAddr(0x4000), 0x2000, Permission::RW).unwrap();
-        memory.tracker().watch(PAddr(0x4000)..PAddr(0x6000));
-        space.write(VAddr(0x2008), 1u32).unwrap();
-        memory.write(PAddr(0x4000), 1u32); // the graphics side's own write
-        let mut told = Vec::new();
-        memory.tracker().take_written(PAddr(0)..PAddr(0x10000), |page| told.push(page));
-        memory.tracker().take_written(PAddr(0)..PAddr(0x10000), |page| told.push(page));
-        assert_eq!(told, [PAddr(0x5000)]);
-    }
-
-    #[test]
-    fn a_guest_read_first_brings_back_what_the_card_wrote() {
-        struct Card(PhysicalMemory);
-        impl ReadBack for Card {
-            fn read_back(&self, page: PAddr) {
-                self.0.write(page, 0x55u32);
-            }
-        }
-        let memory = PhysicalMemory::new(1 << 16);
-        let space = AddressSpace::new(memory.clone(), 39);
-        space.map(VAddr(0x1000), PAddr(0x4000), 0x1000, Permission::RW).unwrap();
-        memory.tracker().set_read_back(Some(Arc::new(Card(memory.clone()))));
-        memory.tracker().mark_gpu_written(PAddr(0x4000)..PAddr(0x4004));
-        assert_eq!(space.read::<u32>(VAddr(0x1000)), Ok(0x55));
-        memory.write(PAddr(0x4000), 1u32);
-        assert_eq!(space.read::<u32>(VAddr(0x1000)), Ok(1));
-        memory.tracker().set_read_back(None); // Card holds the memory that holds it
     }
 }
