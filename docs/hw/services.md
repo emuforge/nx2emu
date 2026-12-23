@@ -820,9 +820,13 @@ In the shorter form of messages (TIPC).
 | 32 | DuplicateNativeEvent | 4 | 0 | works |
 | 51 | Unknown51 | 0 | 128 | guess |
 | 101 | Unknown101 | 0 | 128 | guess |
+| 103 | QueryDisplayRefreshRate | 8 | 8 | fixed |
+| 104 | QueryDisplayHdrStatus | 8 | 12 | fixed |
+| 105 | QueryDisplayHdrPaperWhite | 8 | 4 | fixed |
 | 111 | Unknown111 | 0 | 128 | guess |
 | 201 | Unknown201 | 0 | 128 | guess |
 | 212 | GetLayerBufferBits | 8 | 8 | guess |
+| 228 | CancelClientBuffer | 8 | 24 | works |
 | 229 | PresentClientBuffer | 92 | 24 | works |
 | 251 | Unknown251 | 0 | 128 | guess |
 | 261 | BindDisplayVsyncEvent | 12 | 0 | works |
@@ -837,8 +841,9 @@ In the shorter form of messages (TIPC).
 | 270 | UnbindDisplayBufferMaxResolutionEvent | 12 | 0 | works |
 | 271 | BindDisplayModeCapabilityEvent | 12 | 0 | works |
 | 272 | UnbindDisplayModeCapabilityEvent | 12 | 0 | works |
+| 351 | Unknown351 | 0 | 128 | guess |
 
-None: 13 Unknown13, 53 GetRecordedTimestamps, 102 Unknown102, 103 QueryDisplayRefreshRate, 104 QueryDisplayHdrStatus, 105 QueryDisplayHdrPaperWhite, 106 GetBufferMaxResolution, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 228 CancelClientBuffer, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 301 SetDisplayModeCapability, 302 Unknown302, 351 Unknown351, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
+None: 13 Unknown13, 53 GetRecordedTimestamps, 102 Unknown102, 106 GetBufferMaxResolution, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 301 SetDisplayModeCapability, 302 Unknown302, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
 
 ## syncpoint server
 
