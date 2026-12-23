@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr};
 
-use crate::track::Tracker;
+use super::Tracker;
 
 const WORDS: usize = (PAGE_SIZE / 8) as usize;
 pub(crate) type Page = [AtomicU64; WORDS];
