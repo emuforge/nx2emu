@@ -1,15 +1,18 @@
-//! Stands in for the graphics processor until there is one. Its counters count, and everything else ends the run.
+//! Stands in for the graphics processor until there is one. Its counters count, the display refreshes, and
+//! everything else ends the run.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SubmitError, Syncpoints, Watcher};
-use nx2_types::{Fence, GpuVa, PAddr};
+use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints, Watcher};
+use nx2_types::{Clock, Fence, GpuVa, PAddr, Table};
 
 /// How many counters there are.
 const COUNTERS: usize = nx2_gpu::SYNCPOINTS as usize;
 
 type Call = Box<dyn FnOnce() + Send>;
+type Refresh = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct State {
     values: Vec<u32>,
@@ -91,14 +94,21 @@ impl Syncpoints for Counters {
 /// No graphics processor.
 pub struct NoGpu {
     counters: Arc<Counters>,
+    refresh: Mutex<Option<Refresh>>,
+    clock: Arc<dyn Clock>,
     /// The first call that needed one.
     pub wanted: Arc<OnceLock<String>>,
 }
 
 impl NoGpu {
     /// Counters, and nothing else.
-    pub fn new() -> Self {
-        Self { counters: Arc::new(Counters::new()), wanted: Arc::default() }
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            counters: Arc::new(Counters::new()),
+            refresh: Mutex::default(),
+            wanted: Arc::default(),
+        }
     }
 
     fn end(&self, call: &str) {
@@ -111,8 +121,8 @@ impl GpuPort for NoGpu {
         self.counters.clone()
     }
     fn create_space(&self, _bits: u32) -> SpaceId {
-        // Only the front end can make the number that this gives.
-        panic!("create_space: the graphics processor is not there yet");
+        self.end("create_space");
+        Table::default().insert(SpaceKind)
     }
     fn destroy_space(&self, _space: SpaceId) {
         self.end("destroy_space");
@@ -125,6 +135,9 @@ impl GpuPort for NoGpu {
     }
     fn set_kind(&self, _: SpaceId, _: GpuVa, _: u64, _: u8) {
         self.end("set_kind");
+    }
+    fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
+        self.end("map_syncpoints");
     }
     fn after(&self, _: SpaceId, _: Call) {
         self.end("after");
@@ -150,8 +163,21 @@ impl GpuPort for NoGpu {
     fn present(&self, _: Present) {
         self.end("present");
     }
-    fn on_refresh(&self, _: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
-        self.end("on_refresh");
+    fn on_refresh(&self, f: Option<Refresh>) {
+        // The thread of the one before ends when nothing has its function any more.
+        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
+        *refresh = f;
+        let Some(f) = &*refresh else { return };
+        let (f, clock) = (Arc::downgrade(f), self.clock.clone());
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for number in 1u32.. {
+                let next = Duration::from_secs(1) * number / 60;
+                std::thread::sleep(next.saturating_sub(start.elapsed()));
+                let Some(f) = f.upgrade() else { return };
+                f(clock.ticks());
+            }
+        });
     }
 }
 

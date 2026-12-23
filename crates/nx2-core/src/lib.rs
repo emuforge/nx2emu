@@ -55,7 +55,8 @@ impl Machine {
         let name = format!("nx2emu-saves-{}-{number}", std::process::id());
         let temporary = options.saves.is_none().then(|| Temporary(std::env::temp_dir().join(name)));
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
-        let gpu = no_gpu::NoGpu::new();
+        let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
+        let gpu = no_gpu::NoGpu::new(clock.clone());
         let wanted = gpu.wanted.clone();
         let services = Console::new(nx2_services::Config {
             gpu: Arc::new(gpu),
@@ -70,7 +71,7 @@ impl Machine {
             memory: PhysicalMemory::new(MEMORY_SIZE),
             cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
             services: Box::new(services),
-            clock: Arc::new(HostClock(Instant::now())),
+            clock,
             strict: options.strict,
             trace: options.trace,
         });
