@@ -233,7 +233,9 @@ mod tests {
         let (mut first, mut second) = (new(), new());
         first.event(kernel, 31, &[0; 4]);
         let event = second.event(kernel, 31, &[0; 4]);
+        assert_eq!(graphics.refresh.count(), 2);
         first.session.close(kernel);
+        assert_eq!(graphics.refresh.count(), 1);
         gpu.refresh();
         assert!(kernel.is_signalled(event));
     }
