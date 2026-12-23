@@ -4,7 +4,13 @@
 //! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
 #![forbid(unsafe_code)]
 
+pub mod eval;
+pub mod ir;
 pub mod isa;
+pub mod lift;
+mod pointers;
+mod spirv;
+mod structure;
 
 use std::fmt;
 
@@ -85,12 +91,21 @@ pub struct HostProfile {
     pub int8: bool,
     /// 64-bit atomics on buffers.
     pub int64_atomics: bool,
-    /// Subgroups of 32 can be asked for.
+    /// Subgroups can be fixed at 32 invocations for the compute, task and mesh stages.
     pub subgroup32: bool,
     /// Descriptors can be indexed with a value that differs between invocations.
     pub nonuniform_indexing: bool,
     /// Images can be read without naming their format.
     pub formatless_reads: bool,
+    /// 32-bit floats can keep denormals (`shaderDenormPreserveFloat32`).
+    pub denormals_kept: bool,
+    /// 32-bit floats can flush denormals to zero (`shaderDenormFlushToZeroFloat32`).
+    pub denormals_flushed: bool,
+    /// 32-bit floats keep the sign of zero, infinities and what is not a number
+    /// (`shaderSignedZeroInfNanPreserveFloat32`).
+    pub special_floats_kept: bool,
+    /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
+    pub storage_alignment: u32,
     /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
     pub cooperative_matrix: Option<[u32; 3]>,
 }
@@ -105,7 +120,8 @@ pub enum Resource {
         /// Bytes used, from the start.
         size: u32,
     },
-    /// Memory behind a pointer in a constant buffer.
+    /// Memory behind a pointer in a constant buffer. The binding starts at the pointer's address rounded down to
+    /// [`HostProfile::storage_alignment`].
     StorageBuffer {
         /// The pointer's bank.
         bank: u32,
@@ -153,6 +169,10 @@ pub struct Translation {
     pub outputs: u128,
     /// Generic inputs, in the same way.
     pub inputs: u128,
+    /// The program is only right in subgroups of 32 invocations.
+    pub needs_subgroup32: bool,
+    /// Blocks that run in a loop with a switch, as their control flow has no structure. 0 when it has one.
+    pub unstructured_blocks: u32,
 }
 
 /// Why a program cannot be translated.
@@ -196,6 +216,10 @@ pub fn translate(
     environment: &mut dyn Environment,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
-    let _ = (environment, host);
-    Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")))
+    if stage != Stage::Compute {
+        return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
+    }
+    let program = lift::lift(environment)?;
+    let pointers = pointers::find(&program, environment)?;
+    spirv::write(&program, &pointers, environment.compute(), host)
 }
