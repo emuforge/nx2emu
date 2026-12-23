@@ -75,19 +75,17 @@ a computer without network.
 For another emulator, `make`, `inputs`, `pack` and `compare` do the same with files: see the top of
 `crates/nx2-jit/examples/vectors/main.rs`.
 
-**On an Apple M2** (82,944 cases of 258 operations, seeds 1 to 3) all floating point, with half precision and the flags in
-FPSR, all other vector instructions, integers, loads and stores give the same as the interpreter. 404 cases do not
-count, as they had their address in a register that the program needs itself. What differs:
+**On an Apple M2** (212,495 cases of 251 operations, seeds 1 and 2) all floating point, with half precision and the flags
+in FPSR, all other vector instructions, integers, loads and stores give the same as the interpreter. 779 cases differ:
 
-| Where | The M2 | The interpreter |
-|---|---|---|
-| Memory tagging | does not have it | tags are 0 |
-| PACGA | a value from its secret key | a guess |
-| XPACI, XPACD, XPACLRI | make the top bits those of a valid address | leave the pointer as it is, which is the same for every valid address |
-| IC IVAU | faults for an address that is not mapped | does nothing |
-| MSR FPCR | keeps bits 8 to 12 and 15, which turn on traps, and 16 to 18, 20 and 21 | they stay 0 |
+| Where | Cases | The M2 | The interpreter |
+|---|---|---|---|
+| PACGA | 483 | a value from its secret key | a guess |
+| XPACI, XPACD, XPACLRI | 187 | make the top bits those of a valid address | leave the pointer as it is, which is the same for every valid address |
+| MSR FPCR | 97 | keeps bits 8 to 12 and 15, which turn on traps, and 16 to 18, 20 and 21 | they stay 0 |
+| IC IVAU with XZR | 12 | faults, as nothing is mapped at address 0 | does nothing |
 
-**Not proven on any Arm processor:** memory tagging, signed pointers, branches, system calls, and exclusive stores that
+**Not proven on any Arm processor:** memory tagging, which the M2 does not have, signed pointers, branches, system calls, and exclusive stores that
 succeed, as each case is one instruction and no load comes before it.
 
 **Compared with dynarmic** as it is in Lichii: 444,000 cases, seeds 1 to 4. dynarmic does not have half precision in most
