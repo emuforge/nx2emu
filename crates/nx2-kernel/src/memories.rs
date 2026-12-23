@@ -1,6 +1,7 @@
 //! Memory with a handle: shared memory of a service, and transfer memory of the program.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nx2_mem::{Permission, PhysicalMemory};
 use nx2_types::{PAGE_SIZE, PAddr, Table, VAddr};
@@ -9,7 +10,7 @@ use crate::handles::Target;
 use crate::ipc::{MemoryId, MemoryKind};
 use crate::machine::Machine;
 use crate::memory::APPLICATION_POOL;
-use crate::pages::Pool;
+use crate::pages::{Holds, Pool};
 use crate::results::*;
 
 /// Stretches of main memory: where, and how many bytes.
@@ -37,9 +38,9 @@ pub struct Memories {
 }
 
 impl Memories {
-    pub fn new(memory: PhysicalMemory) -> Self {
+    pub fn new(memory: PhysicalMemory, holds: Arc<Holds>) -> Self {
         let end = memory.size();
-        let system = Pool::new(memory, APPLICATION_POOL, end);
+        let system = Pool::new(memory, APPLICATION_POOL, end, holds);
         Self { names: Table::default(), all: HashMap::new(), system }
     }
 

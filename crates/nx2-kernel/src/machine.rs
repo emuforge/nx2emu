@@ -33,7 +33,7 @@ pub struct Machine {
 impl Machine {
     pub fn new(config: Config, process: Process, threads: Threads, mail: Arc<Mail>) -> Self {
         let events = Events::new(mail);
-        let memories = Memories::new(config.memory.clone());
+        let memories = Memories::new(config.memory.clone(), process.memory.holds.clone());
         let sessions = Sessions::default();
         Self {
             config,

@@ -371,6 +371,9 @@ impl KernelCalls for Machine {
     fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]) {
         self.memories.give_back(pieces);
     }
+    fn hold_pages(&mut self, pieces: &[(nx2_types::PAddr, u64)]) -> Box<dyn Send + Sync> {
+        self.process.memory.holds.hold(pieces)
+    }
     fn keep_memory(&mut self, memory: MemoryId) {
         self.memories.keep(memory);
     }
