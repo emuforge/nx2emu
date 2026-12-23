@@ -799,8 +799,11 @@ In the shorter form of messages (TIPC).
 | 211 | NormalMapGpuMemory4K | 64 | 0 | guess |
 | 212 | NormalModifyMemoryKind4K | 36 | 4 | guess |
 | 213 | NormalUnmapGpuMemory4K | 28 | 0 | guess |
+| 214 | CreateSparseRegion | 40 | 0 | guess |
+| 215 | DestroySparseRegion | 28 | 0 | guess |
+| 216 | ExecuteSparseMapRequests | 28 | 8 | guess |
 
-None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
 
 ## display session
 

@@ -368,9 +368,9 @@ mod tests {
 
         let number = spaces.number().expect("there is room");
         let space = spaces.create(40);
-        spaces.map(number, (0x1000_0000, 0x1000_7fff), handle, 0).expect("it fits");
+        spaces.map(number, (0x1000_0000, 0x1000_7fff), handle, (0, 0)).expect("it fits");
         // The first page is another one's now. What is behind it is where it was.
-        spaces.map(number, (0x1000_0000, 0x1000_0fff), handle, 0x7000).expect("it fits");
+        spaces.map(number, (0x1000_0000, 0x1000_0fff), handle, (0x7000, 0)).expect("it fits");
         display.gives(kernel, 229, &present(1, 0, Some((5, 7))), &answer(1, 1));
         display.gives(kernel, 229, &present(2, 0xf_001f, None), &answer(1, 2));
         let presents = std::mem::take(&mut *lock(&gpu.presents));
@@ -426,12 +426,12 @@ mod tests {
         let handle = spaces.add_memory(&kernel.space, AT + 0x1000, AT + 0x7fff).expect("mapped");
         let number = spaces.number().expect("there is room");
         let _ = spaces.create(40);
-        spaces.map(number, (0x2000_0000, 0x2000_5fff), handle, 0x1000).expect("it fits");
+        spaces.map(number, (0x2000_0000, 0x2000_5fff), handle, (0x1000, 0)).expect("it fits");
         display.gives(kernel, 229, &present(1, 0, None), &answer(1, 1));
         let presents = std::mem::take(&mut *lock(&gpu.presents));
         assert_eq!(presents[0].layers[0].address, GpuVa(0x2000_1000));
         // A mapping that ends inside of it.
-        spaces.map(number, (0x2000_3000, 0x2000_3fff), handle, 0).expect("it fits");
+        spaces.map(number, (0x2000_3000, 0x2000_3fff), handle, (0, 0)).expect("it fits");
         display.fails(kernel, 229, &present(1, 0, None), codes::NOT_MAPPED);
     }
 
@@ -463,7 +463,7 @@ mod tests {
         let handle = spaces.add_memory(&kernel.space, AT, AT + 0x2fff).expect("mapped");
         let number = spaces.number().expect("there is room");
         let _ = spaces.create(40);
-        spaces.map(number, (0x1000_0000, 0x1000_2fff), handle, 0).expect("it fits");
+        spaces.map(number, (0x1000_0000, 0x1000_2fff), handle, (0, 0)).expect("it fits");
         server.gives(kernel, 111, &bytes(&[3, 0x2800, 0]), &bytes(&[1]));
         server.gives(kernel, 423, &bytes(&[1, 0, 0, 0x3000, 0, handle, 0, 0]), &[]);
         server.gives(kernel, 429, &[bytes(&WISH), bytes(&[1, 1])].concat(), &bytes(&[1]));

@@ -412,10 +412,13 @@ impl Syncpoints for Counters {
 /// Something that a space has still to do.
 enum Work {
     Map(GpuVa, PAddr, u64, MapFlags),
-    Unmap(GpuVa, u64),
+    Unmap(GpuVa, u64, bool),
     Kind(GpuVa, u64, u8),
     Call(Box<dyn FnOnce() + Send>),
 }
+
+/// Where a page is that reads as zero.
+pub const SPARSE: PAddr = PAddr(u64::MAX);
 
 /// A space and its pages, as the graphics processor sees them now.
 struct FakeSpace {
@@ -490,11 +493,17 @@ impl FakeGpu {
         };
         for work in space.work.drain(..) {
             match work {
-                Work::Map(at, physical, size, flags) => space
-                    .pages
-                    .extend(pages(at, size).map(|(page, n)| (page, (physical.add(n), flags.kind)))),
-                Work::Unmap(at, size) => pages(at, size).for_each(|(page, _)| {
+                Work::Map(at, physical, size, flags) => {
+                    space.pages.extend(pages(at, size).map(|(page, n)| {
+                        let at = if flags.sparse { SPARSE } else { physical.add(n) };
+                        (page, (at, flags.kind))
+                    }))
+                }
+                Work::Unmap(at, size, sparse) => pages(at, size).for_each(|(page, _)| {
                     space.pages.remove(&page);
+                    if sparse {
+                        space.pages.insert(page, (SPARSE, 0));
+                    }
                 }),
                 Work::Kind(at, size, kind) => pages(at, size).for_each(|(page, _)| {
                     if let Some(page) = space.pages.get_mut(&page) {
@@ -538,8 +547,7 @@ impl GpuPort for FakeGpu {
         self.give(id, Work::Map(at, physical, size, flags));
     }
     fn unmap(&self, id: SpaceId, at: GpuVa, size: u64, sparse: bool) {
-        assert!(!sparse);
-        self.give(id, Work::Unmap(at, size));
+        self.give(id, Work::Unmap(at, size, sparse));
     }
     fn open_channel(&self, space: SpaceId) -> u32 {
         let mut channels = self.channels.lock().expect("no test failed in it");
