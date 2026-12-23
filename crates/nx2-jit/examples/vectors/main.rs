@@ -9,6 +9,9 @@
 //!
 //! `pack.sh` beside this file makes a folder of only what this needs, for a computer without network.
 //!
+//! `vectors litmus RESULTS` runs the programs of `tests/litmus` with several threads on the processor, for up to two
+//! seconds each, and says which orders it showed.
+//!
 //! For another emulator, `make` writes the cases with the interpreter's own results, `inputs` writes the state before each
 //! (an instruction, four bytes of nothing and a [`State`]), and `pack` turns the states after them into such a file, which
 //! `compare` reads:
@@ -24,6 +27,9 @@
 //! and what changed. One instruction runs from [`CODE`], with one page of memory at [`DATA`]. X18 is 0 and X28 is [`STATE`]
 //! in every case, and no instruction changes them: macOS keeps the first for itself, and the native code needs the second.
 
+#[cfg(target_arch = "aarch64")]
+#[path = "../../tests/litmus/programs.rs"]
+mod litmus;
 #[cfg(target_arch = "aarch64")]
 mod native;
 
@@ -566,6 +572,20 @@ fn main() {
             println!("{source}");
             std::io::Write::write_all(&mut file, &out).expect("the file is written");
         }
-        _ => panic!("run (on Arm), make, inputs, pack or compare: see the top of main.rs"),
+        #[cfg(target_arch = "aarch64")]
+        Some("litmus") => {
+            let mut lines = String::new();
+            for litmus in litmus::ALL {
+                let (rounds, shown) = native::run_litmus(litmus);
+                let wrong = if litmus.allowed || shown == 0 { "" } else { ": NOT ALLOWED" };
+                let line = format!("{shown:8} of {rounds:8} {}{wrong}\n", litmus.name);
+                print!("{line}");
+                lines += &line;
+            }
+            std::fs::write(text(1), lines).expect("the file is written");
+        }
+        _ => {
+            panic!("run and litmus (on Arm), make, inputs, pack or compare: see the top of main.rs")
+        }
     }
 }
