@@ -658,7 +658,9 @@ const fn bucket(word: u32) -> usize {
 }
 
 /// For each bucket, the rows that a word in it can match: a range of the second list.
-static INDEX: LazyLock<(Vec<(u16, u16)>, Vec<u16>)> = LazyLock::new(|| {
+type Index = (Vec<(u16, u16)>, Vec<u16>);
+
+static INDEX: LazyLock<Index> = LazyLock::new(|| {
     let (fixed, mut ranges, mut rows) = (0x1fe0_fc00, Vec::new(), Vec::new());
     for n in 0..1 << 14 {
         let word = n >> 6 << 21 | (n & 0x3f) << 10;
