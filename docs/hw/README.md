@@ -7,3 +7,5 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 
 - [Game files](game-files.md): `.nx`, `.nup`, `main.npdm` and NSO
 - [The kernel](kernel.md): memory, threads and system calls
+- [The services](services.md): each interface with its commands, and what the answers rest on
+- [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked

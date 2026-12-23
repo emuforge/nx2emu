@@ -22,14 +22,14 @@ report its problems here, and not to them.
 
 | Part | Authors | License | Used for |
 |---|---|---|---|
-| [dynarmic](https://github.com/merryhime/dynarmic), as changed in Lichii | merryhime and contributors; Eden and Lichii for later files | 0BSD, and GPL-3.0-or-later for files the forks added | the A64 decoder, its semantics and the x86-64 recompiler |
+| [dynarmic](https://github.com/merryhime/dynarmic), as changed in Lichii | merryhime and contributors; Eden and Lichii for later files | 0BSD, and GPL-3.0-or-later for files the forks added | the A64 decoder's bit patterns, the list and values of system registers, memory tags and pointer authentication (from files that are GPL-3.0-or-later) |
 | [nxformat](https://github.com/fab918/nxformat) 1.0.3 | fab918 | MIT (`crates/nx2-formats/LICENSE-nxformat`) | the `.nx` reader, and 27 of its test files |
 
 ## Others
 
 | What | Authors | License | Used for |
 |---|---|---|---|
-| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` | Collabora, Ltd. and contributors | MIT | how shader instructions are encoded |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` and `ir.rs` at `f725b21c8d5c0e3498ff119969902a69f859c844` | Collabora, Ltd. (2022) and contributors | MIT | how shader instructions are encoded. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's encoder to compare with ours |
 | [open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc) | NVIDIA | MIT | classes and methods of the graphics engines |
 | Arm Architecture Reference Manual, Vulkan and SPIR-V specifications | Arm, Khronos | documents, read for facts | the processor and the host's graphics |
 

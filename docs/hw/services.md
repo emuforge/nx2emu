@@ -1,0 +1,578 @@
+# The services
+
+A game asks the console's services for almost everything, by messages with a command's number.
+nx2emu answers them itself, in `crates/nx2-services`. This page is written from the tables that also answer the
+games and name the calls in the log, and a test fails when it is not current. To write it again:
+
+```sh
+NX2_WRITE_DOCS=1 cargo test -p nx2-services page
+```
+
+The numbers, names and layouts are from Lichii, and so are its marks "(guessed)". Nothing on this page was
+compared with a console.
+
+| The answer | What it means |
+|---|---|
+| works | It does what the command is for, as far as this console has it: one player, no network, no add-ons, and UTC as its time zone. |
+| fixed | It is a constant, or success with nothing done. |
+| guess | What the command means is a guess too. |
+| none | Only its name is known. It is logged once and answered with error 2010-0221, and with `strict` the machine has to stop there. |
+
+A request with fewer bytes than the command's parameters is answered with error 2010-0202. Both of these errors
+are from public descriptions of the message format.
+
+## sm:
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Initialize | 0 | 0 | fixed |
+| 1 | GetService | 8 | 0 | works |
+
+None: 2 RegisterService, 3 UnregisterService, 4 DetachClient.
+
+The same commands work in the shorter form of messages (TIPC).
+
+## set
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetLanguageCode | 0 | 8 | works |
+| 1 | GetAvailableLanguageCodes | 0 | 4 | works |
+| 2 | MakeLanguageCode | 4 | 8 | works |
+| 3 | GetAvailableLanguageCodeCount | 0 | 4 | works |
+| 4 | GetRegionCode | 0 | 4 | works |
+| 5 | GetAvailableLanguageCodes2 | 0 | 4 | works |
+| 6 | GetAvailableLanguageCodeCount2 | 0 | 4 | works |
+| 8 | GetQuestFlag | 0 | 1 | works |
+| 11 | GetDeviceNickName | 0 | 0 | works |
+
+None: 7 GetKeyCodeMap, 9 GetKeyCodeMap2, 10 GetFirmwareVersionForDebug, 12 GetKeyCodeMapByPort, 13 Unknown13, 14 Unknown14, 15 Unknown15, 16 Unknown16, 17 Unknown17.
+
+## apm
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenSession | 0 | 0 | works |
+| 1 | GetPerformanceMode | 0 | 4 | works |
+| 6 | IsCpuOverclockEnabled | 0 | 1 | fixed |
+
+## apm:ISession
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | SetPerformanceConfiguration | 8 | 0 | works |
+| 1 | GetPerformanceConfiguration | 4 | 4 | works |
+| 2 | SetCpuOverclockEnabled | 1 | 0 | fixed |
+
+## lm
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenLogger | 0 | 0 | works |
+
+## ILogger
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Log | 0 | 0 | works |
+| 1 | SetDestination | 4 | 0 | works |
+
+None: 2 TransmitHashedLog, 3 DevNotify, 11 Unknown11.
+
+## time:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetStandardUserSystemClock | 0 | 0 | works |
+| 1 | GetStandardNetworkSystemClock | 0 | 0 | works |
+| 2 | GetStandardSteadyClock | 0 | 0 | works |
+| 3 | GetTimeZoneService | 0 | 0 | works |
+| 4 | GetStandardLocalSystemClock | 0 | 0 | works |
+| 5 | GetEphemeralNetworkSystemClock | 0 | 0 | works |
+| 20 | GetSharedMemoryNativeHandle | 0 | 0 | works |
+| 50 | SetStandardSteadyClockInternalOffset | 8 | 0 | works |
+| 51 | GetStandardSteadyClockRtcValue | 0 | 8 | works |
+| 100 | IsStandardUserSystemClockAutomaticCorrectionEnabled | 0 | 1 | fixed |
+| 101 | SetStandardUserSystemClockAutomaticCorrectionEnabled | 1 | 0 | works |
+| 102 | GetStandardUserSystemClockInitialYear | 0 | 4 | fixed |
+| 200 | IsStandardNetworkSystemClockAccuracySufficient | 0 | 1 | fixed |
+| 201 | GetStandardUserSystemClockAutomaticCorrectionUpdatedTime | 0 | 24 | works |
+| 300 | CalculateMonotonicSystemClockBaseTimePoint | 32 | 8 | works |
+| 400 | GetClockSnapshot | 1 | 0 | works |
+| 401 | GetClockSnapshotFromSystemClockContext | 72 | 0 | works |
+| 500 | CalculateStandardUserSystemClockDifferenceByUser | 0 | 8 | works |
+| 501 | CalculateSpanBetween | 0 | 8 | works |
+
+## ISystemClock
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetCurrentTime | 0 | 8 | works |
+| 1 | SetCurrentTime | 8 | 0 | works |
+| 2 | GetSystemClockContext | 0 | 32 | works |
+| 3 | SetSystemClockContext | 32 | 0 | works |
+| 4 | GetOperationEventReadableHandle | 0 | 0 | works |
+
+## ISteadyClock
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetCurrentTimePoint | 0 | 24 | works |
+| 2 | GetTestOffset | 0 | 8 | fixed |
+| 3 | SetTestOffset | 8 | 0 | works |
+| 100 | GetRtcValue | 0 | 8 | works |
+| 101 | IsRtcResetDetected | 0 | 1 | works |
+| 102 | GetSetupResultValue | 0 | 4 | works |
+| 200 | GetInternalOffset | 0 | 8 | works |
+
+## ITimeZoneService
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetDeviceLocationName | 0 | 36 | works |
+| 1 | SetDeviceLocationName | 36 | 0 | works |
+| 2 | GetTotalLocationNameCount | 0 | 4 | works |
+| 3 | LoadLocationNameList | 4 | 4 | works |
+| 6 | GetDeviceLocationNameAndUpdatedTime | 0 | 64 | works |
+| 7 | SetDeviceLocationNameWithTimeZoneRule | 36 | 0 | works |
+| 8 | ParseTimeZoneBinary | 0 | 0 | works |
+| 20 | GetDeviceLocationNameOperationEventReadableHandle | 0 | 0 | works |
+| 101 | ToCalendarTimeWithMyRule | 8 | 32 | works |
+| 202 | ToPosixTimeWithMyRule | 8 | 4 | works |
+
+None: 4 LoadTimeZoneRule, 5 GetTimeZoneRuleVersion, 100 ToCalendarTime, 201 ToPosixTime.
+
+## appletOE
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenApplicationProxy | 8 | 0 | works |
+| 10 | OpenApplicationProxy (Switch 2) | 8 | 0 | works |
+
+None: 2000 Unknown2000.
+
+## IApplicationProxy
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetCommonStateGetter | 0 | 0 | works |
+| 1 | GetSelfController | 0 | 0 | works |
+| 2 | GetWindowController | 0 | 0 | works |
+| 3 | GetAudioController | 0 | 0 | works |
+| 4 | GetDisplayController | 0 | 0 | works |
+| 10 | GetProcessWindingController | 0 | 0 | works |
+| 11 | GetLibraryAppletCreator | 0 | 0 | works |
+| 20 | GetApplicationFunctions | 0 | 0 | works |
+| 40 | Nx2Getter40 | 0 | 0 | guess |
+| 50 | Nx2Getter50 | 0 | 0 | guess |
+| 60 | GetGraphicsScaleController (Switch 2) | 0 | 0 | guess |
+| 70 | Nx2Getter70 | 0 | 0 | guess |
+| 80 | Nx2Getter80 | 0 | 0 | guess |
+| 90 | Nx2Getter90 | 0 | 0 | guess |
+| 1000 | GetDebugFunctions | 0 | 0 | works |
+
+## ICommonStateGetter
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetEventHandle | 0 | 0 | works |
+| 1 | ReceiveMessage | 0 | 4 | works |
+| 5 | GetOperationMode | 0 | 1 | works |
+| 6 | GetPerformanceMode | 0 | 4 | works |
+| 8 | GetBootMode | 0 | 1 | fixed |
+| 9 | GetCurrentFocusState | 0 | 1 | works |
+| 10 | RequestToAcquireSleepLock | 0 | 0 | works |
+| 11 | ReleaseSleepLock | 0 | 0 | works |
+| 12 | ReleaseSleepLockTransiently | 0 | 0 | works |
+| 13 | GetAcquiredSleepLockEvent | 0 | 0 | works |
+| 30 | GetHomeButtonReaderLockAccessor | 0 | 0 | works |
+| 31 | GetReaderLockAccessorEx | 4 | 0 | works |
+| 32 | GetWriterLockAccessorEx | 4 | 0 | works |
+| 50 | IsVrModeEnabled | 0 | 1 | works |
+| 51 | SetVrModeEnabled | 1 | 0 | works |
+| 52 | SetLcdBacklighOffEnabled | 1 | 0 | fixed |
+| 53 | BeginVrModeEx | 0 | 0 | works |
+| 54 | EndVrModeEx | 0 | 0 | works |
+| 55 | IsInControllerFirmwareUpdateSection | 0 | 1 | fixed |
+| 60 | GetDefaultDisplayResolution | 0 | 8 | works |
+| 61 | GetDefaultDisplayResolutionChangeEvent | 0 | 0 | works |
+| 62 | GetHdcpAuthenticationState | 0 | 4 | fixed |
+| 63 | GetHdcpAuthenticationStateChangeEvent | 0 | 0 | fixed |
+| 66 | SetCpuBoostMode | 4 | 0 | works |
+| 68 | GetBuiltInDisplayType | 0 | 4 | fixed |
+| 80 | PerformSystemButtonPressingIfInFocus | 4 | 0 | fixed |
+| 100 | SetHandlingHomeButtonShortPressedEnabled | 1 | 0 | fixed |
+| 120 | GetAppletLaunchedHistory | 0 | 4 | works |
+| 130 | EnableStartupLogoDisappearedMessage | 0 | 0 | works |
+| 200 | GetOperationModeSystemInfo | 0 | 4 | fixed |
+| 300 | GetSettingsPlatformRegion | 0 | 4 | fixed |
+| 610 | Unknown610 | 8 | 0 | guess |
+| 611 | Unknown611 | 1 | 0 | guess |
+| 900 | SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled | 0 | 0 | fixed |
+| 1000 | BeginVrMode3d | 0 | 0 | works |
+| 1001 | EndVrMode3d | 0 | 0 | works |
+| 1002 | IsVrModeEnabled3d | 0 | 1 | works |
+| 1003 | GetVrLaboGoggleViewport | 0 | 16 | fixed |
+| 1004 | GetPanelPhysicalSizeForSpecificTitle | 0 | 8 | fixed |
+| 1005 | GetPanelResolutionForSpecificTitle | 0 | 8 | fixed |
+
+None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCradleStatus, 14 GetWakeupCount, 15 Unknown15, 20 PushToGeneralChannel, 40 GetCradleFwVersion, 59 SetVrPositionForDebug, 64 SetTvPowerStateMatchingMode, 65 GetApplicationIdByContentActionName, 67 CancelCpuBoostMode, 90 SetPerformanceConfigurationChangedNotification, 91 GetCurrentPerformanceConfiguration, 110 OpenMyGpuErrorHandler, 310 Unknown310, 320 Unknown320, 400 ActivateMigrationService, 401 DeactivateMigrationService, 500 DisableSleepTillShutdown, 501 SuppressDisablingSleepTemporarily, 502 IsSleepEnabled, 503 IsDisablingSleepSuppressed, 600 SetHidInputMagnificationForApplication, 650 Unknown650, 651 Unknown651, 910 GetLaunchRequiredTick, 2000 Unknown2000, 2010 Unknown2010.
+
+## ILockAccessor
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | TryLock | 1 | 1 | works |
+| 2 | Unlock | 0 | 0 | works |
+| 3 | GetEvent | 0 | 0 | works |
+| 4 | IsLocked | 0 | 1 | works |
+
+## ISelfController
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Exit | 0 | 0 | works |
+| 1 | LockExit | 0 | 0 | works |
+| 2 | UnlockExit | 0 | 0 | works |
+| 3 | EnterFatalSection | 0 | 0 | works |
+| 4 | LeaveFatalSection | 0 | 0 | works |
+| 9 | GetLibraryAppletLaunchableEvent | 0 | 0 | works |
+| 10 | SetScreenShotPermission | 4 | 0 | fixed |
+| 11 | SetOperationModeChangedNotification | 1 | 0 | works |
+| 12 | SetPerformanceModeChangedNotification | 1 | 0 | works |
+| 13 | SetFocusHandlingMode | 3 | 0 | works |
+| 14 | SetRestartMessageEnabled | 1 | 0 | works |
+| 15 | SetScreenShotAppletIdentityInfo | 16 | 0 | fixed |
+| 16 | SetOutOfFocusSuspendingEnabled | 1 | 0 | works |
+| 19 | SetAlbumImageOrientation | 4 | 0 | fixed |
+| 50 | SetHandlesRequestToDisplay | 1 | 0 | fixed |
+| 51 | ApproveToDisplay | 0 | 0 | fixed |
+| 60 | OverrideAutoSleepTimeAndDimmingTime | 16 | 0 | fixed |
+| 61 | SetMediaPlaybackState | 1 | 0 | fixed |
+| 62 | SetIdleTimeDetectionExtension | 4 | 0 | works |
+| 63 | GetIdleTimeDetectionExtension | 0 | 4 | works |
+| 65 | ReportUserIsActive | 0 | 0 | fixed |
+| 67 | IsIlluminanceAvailable | 0 | 1 | fixed |
+| 68 | SetAutoSleepDisabled | 1 | 0 | works |
+| 69 | IsAutoSleepDisabled | 0 | 1 | works |
+| 72 | SetInputDetectionPolicy | 4 | 0 | fixed |
+| 90 | GetAccumulatedSuspendedTickValue | 0 | 8 | fixed |
+| 91 | GetAccumulatedSuspendedTickChangedEvent | 0 | 0 | fixed |
+| 100 | SetAlbumImageTakenNotificationEnabled | 1 | 0 | fixed |
+| 120 | SaveCurrentScreenshot | 4 | 0 | fixed |
+| 130 | SetRecordVolumeMuted | 1 | 0 | fixed |
+| 230 | Unknown230 | 4 | 2 | guess |
+| 240 | Unknown240 | 4 | 0 | guess |
+
+None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2000 GetGraphicsSystemSession (Switch 2, guessed), 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
+
+## IWindowController
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetAppletResourceUserId | 0 | 8 | works |
+| 2 | GetAppletResourceUserIdOfCallerApplet | 0 | 8 | works |
+| 10 | AcquireForegroundRights | 0 | 0 | fixed |
+| 11 | ReleaseForegroundRights | 0 | 0 | fixed |
+| 12 | RejectToChangeIntoBackground | 0 | 0 | fixed |
+| 20 | SetAppletWindowVisibility | 1 | 0 | fixed |
+| 21 | SetAppletGpuTimeSlice | 8 | 0 | fixed |
+
+None: 0 CreateWindow.
+
+## IAudioController
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | SetExpectedMasterVolume | 8 | 0 | works |
+| 1 | GetMainAppletExpectedMasterVolume | 0 | 4 | works |
+| 2 | GetLibraryAppletExpectedMasterVolume | 0 | 4 | works |
+| 3 | ChangeMainAppletMasterVolume | 16 | 0 | works |
+| 4 | SetTransparentVolumeRate | 4 | 0 | fixed |
+
+None: 5 Unknown5.
+
+## IDisplayController
+
+Nothing is answered yet.
+
+None: 0 GetLastForegroundCaptureImage, 1 UpdateLastForegroundCaptureImage, 2 GetLastApplicationCaptureImage, 3 GetCallerAppletCaptureImage, 4 UpdateCallerAppletCaptureImage, 5 GetLastForegroundCaptureImageEx, 6 GetLastApplicationCaptureImageEx, 7 GetCallerAppletCaptureImageEx, 8 TakeScreenShotOfOwnLayer, 9 CopyBetweenCaptureBuffers, 10 AcquireLastApplicationCaptureBuffer, 11 ReleaseLastApplicationCaptureBuffer, 12 AcquireLastForegroundCaptureBuffer, 13 ReleaseLastForegroundCaptureBuffer, 14 AcquireCallerAppletCaptureBuffer, 15 ReleaseCallerAppletCaptureBuffer, 16 AcquireLastApplicationCaptureBufferEx, 17 AcquireLastForegroundCaptureBufferEx, 18 AcquireCallerAppletCaptureBufferEx, 19 Unknown19, 20 ClearCaptureBuffer, 21 ClearAppletTransitionBuffer, 22 AcquireLastApplicationCaptureSharedBuffer, 23 ReleaseLastApplicationCaptureSharedBuffer, 24 AcquireLastForegroundCaptureSharedBuffer, 25 ReleaseLastForegroundCaptureSharedBuffer, 26 AcquireCallerAppletCaptureSharedBuffer, 27 ReleaseCallerAppletCaptureSharedBuffer, 28 TakeScreenShotOfOwnLayerEx.
+
+## IProcessWindingController
+
+Nothing is answered yet.
+
+None: 0 GetLaunchReason, 11 OpenCallingLibraryApplet, 21 PushContext, 22 PopContext, 23 CancelWindingReservation, 30 WindAndDoReserved, 40 ReserveToStartAndWaitAndUnwindThis, 41 ReserveToStartAndWait.
+
+## ILibraryAppletCreator
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 10 | CreateStorage | 8 | 0 | works |
+
+None: 0 CreateLibraryApplet, 1 TerminateAllLibraryApplets, 2 AreAnyLibraryAppletsLeft, 3 CreateLibraryAppletEx, 11 CreateTransferMemoryStorage, 12 CreateHandleStorage.
+
+## IStorage
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Open | 0 | 0 | works |
+
+None: 1 OpenTransferStorage.
+
+## IStorageAccessor
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSize | 0 | 8 | works |
+| 10 | Write | 8 | 0 | works |
+| 11 | Read | 8 | 0 | works |
+
+## IApplicationFunctions
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | PopLaunchParameter | 4 | 0 | works |
+| 21 | GetDesiredLanguage | 0 | 8 | works |
+| 22 | SetTerminateResult | 4 | 0 | works |
+| 23 | GetDisplayVersion | 0 | 16 | works |
+| 29 | GetCacheStorageMax | 0 | 16 | works |
+| 30 | BeginBlockingHomeButtonShortAndLongPressed | 8 | 0 | fixed |
+| 31 | EndBlockingHomeButtonShortAndLongPressed | 0 | 0 | fixed |
+| 32 | BeginBlockingHomeButton | 8 | 0 | fixed |
+| 33 | EndBlockingHomeButton | 0 | 0 | fixed |
+| 40 | NotifyRunning | 0 | 1 | works |
+| 50 | GetPseudoDeviceId | 0 | 16 | fixed |
+| 60 | SetMediaPlaybackStateForApplication | 1 | 0 | fixed |
+| 65 | IsGamePlayRecordingSupported | 0 | 1 | works |
+| 66 | InitializeGamePlayRecording | 8 | 0 | fixed |
+| 67 | SetGamePlayRecordingState | 4 | 0 | fixed |
+| 90 | EnableApplicationCrashReport | 1 | 0 | fixed |
+| 100 | InitializeApplicationCopyrightFrameBuffer | 16 | 0 | fixed |
+| 101 | SetApplicationCopyrightImage | 20 | 0 | fixed |
+| 102 | SetApplicationCopyrightVisibility | 1 | 0 | fixed |
+| 110 | QueryApplicationPlayStatistics | 0 | 4 | fixed |
+| 111 | QueryApplicationPlayStatisticsByUid | 16 | 4 | fixed |
+| 121 | ClearUserChannel | 0 | 0 | fixed |
+| 123 | GetPreviousProgramIndex | 0 | 4 | works |
+| 130 | GetGpuErrorDetectedSystemEvent | 0 | 0 | works |
+| 140 | GetFriendInvitationStorageChannelEvent | 0 | 0 | works |
+| 141 | TryPopFromFriendInvitationStorageChannel | 0 | 0 | works |
+| 150 | GetNotificationStorageChannelEvent | 0 | 0 | works |
+| 160 | GetHealthWarningDisappearedSystemEvent | 0 | 0 | works |
+| 210 | GetOperationModeRefreshEvent (guessed) | 0 | 0 | guess |
+| 320 | Unknown320 | 0 | 2 | guess |
+| 321 | Unknown321 | 0 | 1 | guess |
+| 330 | Unknown330 | 0 | 1 | guess |
+| 1001 | PrepareForJit | 0 | 0 | fixed |
+
+None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplicationAndPushAndRequestToStartForQuest, 12 CreateApplicationAndRequestToStart, 13 CreateApplicationAndRequestToStartForQuest, 14 CreateApplicationWithAttributeAndPushAndRequestToStartForQuest, 15 CreateApplicationWithAttributeAndRequestToStartForQuest, 20 EnsureSaveData, 24 GetLaunchStorageInfoForDebug, 25 ExtendSaveData, 26 GetSaveDataSize, 27 CreateCacheStorage, 28 GetSaveDataSizeMax, 34 SelectApplicationLicense, 35 GetDeviceSaveDataSizeMax, 36 GetLimitedApplicationLicense, 37 GetLimitedApplicationLicenseUpgradableEvent, 68 RequestFlushGamePlayingMovieForDebug, 70 RequestToShutdown, 71 RequestToReboot, 72 RequestToSleep, 80 ExitAndRequestToShowThanksMessage, 112 Unknown112, 113 Unknown113, 120 ExecuteProgram, 122 UnpopToUserChannel, 124 EnableApplicationAllThreadDumpOnCrash, 131 SetDelayTimeToAbortOnGpuError, 151 TryPopFromNotificationStorageChannel, 170 SetHdcpAuthenticationActivated, 180 GetLaunchRequiredVersion, 181 UpgradeLaunchRequiredVersion, 190 SendServerMaintenanceOverlayNotification, 200 GetLastApplicationExitReason, 220 Unknown220, 230 Unknown230, 300 CreateMovieWriter, 310 Unknown310, 500 StartContinuousRecordingFlushForDebug, 1000 CreateMovieMaker, 2000 Unknown2000.
+
+## IGraphicsScaleController (guessed)
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 10 | GetCurrentGraphicsScale (guessed) | 0 | 12 | guess |
+| 1050 | SetGraphicsScaleChangedNotificationEnabled (guessed) | 1 | 0 | guess |
+
+## IDebugFunctions
+
+Nothing is answered yet.
+
+None: 0 NotifyMessageToHomeMenuForDebug, 1 OpenMainApplication, 10 PerformSystemButtonPressing, 20 InvalidateTransitionLayer, 30 RequestLaunchApplicationWithUserAndArgumentForDebug, 31 RequestLaunchApplicationByApplicationLaunchInfoForDebug, 40 GetAppletResourceUsageInfo, 50 AddSystemProgramIdAndAppletIdForDebug, 51 AddOperationConfirmedLibraryAppletIdForDebug, 100 SetCpuBoostModeForApplet, 101 CancelCpuBoostModeForApplet, 110 PushToAppletBoundChannelForDebug, 111 TryPopFromAppletBoundChannelForDebug, 120 AlarmSettingNotificationEnableAppEventReserve, 121 AlarmSettingNotificationDisableAppEventReserve, 122 AlarmSettingNotificationPushAppEventNotify, 130 FriendInvitationSetApplicationParameter, 131 FriendInvitationClearApplicationParameter, 132 FriendInvitationPushApplicationParameter, 140 RestrictPowerOperationForSecureLaunchModeForDebug, 200 CreateFloatingLibraryAppletAccepterForDebug, 300 TerminateAllRunningApplicationsForDebug, 900 GetGrcProcessLaunchedSystemEvent.
+
+## acc:u0
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetUserCount | 0 | 4 | works |
+| 1 | GetUserExistence | 16 | 1 | works |
+| 2 | ListAllUsers | 0 | 0 | works |
+| 3 | ListOpenUsers | 0 | 0 | works |
+| 4 | GetLastOpenedUser | 0 | 16 | works |
+| 5 | GetProfile | 16 | 0 | works |
+| 50 | IsUserRegistrationRequestPermitted | 0 | 1 | fixed |
+| 51 | TrySelectUserWithoutInteractionDeprecated | 1 | 16 | works |
+| 52 | TrySelectUserWithoutInteraction | 1 | 16 | works |
+| 60 | ListOpenContextStoredUsers | 0 | 0 | works |
+| 100 | InitializeApplicationInfo | 8 | 0 | fixed |
+| 101 | GetBaasAccountManagerForApplication | 16 | 0 | works |
+| 131 | ListOpenContextStoredUsers | 0 | 0 | works |
+| 140 | InitializeApplicationInfoRestricted | 8 | 0 | fixed |
+| 141 | ListQualifiedUsers | 0 | 0 | works |
+| 150 | IsUserAccountSwitchLocked | 0 | 1 | works |
+| 160 | InitializeApplicationInfoV2 | 8 | 0 | fixed |
+
+None: 6 GetProfileDigest, 99 DebugActivateOpenContextRetention, 102 AuthenticateApplicationAsync, 103 CheckNetworkServiceAvailabilityAsync, 110 StoreSaveDataThumbnail, 111 ClearSaveDataThumbnail, 120 CreateGuestLoginRequest, 130 LoadOpenContext.
+
+## IProfile
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Get | 0 | 56 | works |
+| 1 | GetBase | 0 | 56 | works |
+
+None: 10 GetImageSize, 11 LoadImage, 20 Unknown20, 21 Unknown21, 30 Unknown30.
+
+## IManagerForApplication
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CheckAvailability | 0 | 0 | fixed |
+| 1 | GetAccountId | 0 | 8 | fixed |
+| 160 | StoreOpenContext | 0 | 0 | fixed |
+| 170 | LoadNetworkServiceLicenseKindAsync | 0 | 0 | works |
+
+None: 2 EnsureIdTokenCacheAsync, 3 LoadIdTokenCacheDeprecated, 4 LoadIdTokenCache, 130 GetNintendoAccountUserResourceCacheForApplication, 136 GetNintendoAccountUserResourceCache, 150 CreateAuthorizationRequest.
+
+## IAsyncNetworkServiceLicenseKindContext
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSystemEvent | 0 | 0 | works |
+| 1 | Cancel | 0 | 0 | works |
+| 2 | HasDone | 0 | 1 | works |
+| 3 | GetResult | 0 | 0 | works |
+| 100 | GetNetworkServiceLicenseKind | 0 | 4 | works |
+
+## aoc:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 2 | CountAddOnContent | 8 | 4 | works |
+| 3 | ListAddOnContent | 16 | 4 | works |
+| 5 | GetAddOnContentBaseId | 8 | 8 | works |
+| 7 | PrepareAddOnContent | 16 | 0 | fixed |
+| 8 | GetAddOnContentListChangedEvent | 0 | 0 | works |
+| 10 | GetAddOnContentListChangedEventWithProcessId | 8 | 0 | works |
+| 11 | NotifyMountAddOnContent | 0 | 0 | fixed |
+| 12 | NotifyUnmountAddOnContent | 0 | 0 | fixed |
+| 50 | CheckAddOnContentMountStatus | 0 | 0 | fixed |
+| 100 | CreateEcPurchasedEventManager | 0 | 0 | works |
+| 101 | CreatePermanentEcPurchasedEventManager | 0 | 0 | works |
+
+None: 0 CountAddOnContentByApplicationId, 1 ListAddOnContentByApplicationId, 4 GetAddOnContentBaseIdByApplicationId, 6 PrepareAddOnContentByApplicationId, 9 GetAddOnContentLostErrorCode, 13 IsAddOnContentMountedForDebug, 110 CreateContentsServiceManager, 200 SetRequiredAddOnContentsOnContentsAvailabilityTransition, 300 SetupHostAddOnContent, 301 GetRegisteredAddOnContentPath, 302 UpdateCachedList.
+
+## IPurchaseEventManager
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | SetDefaultDeliveryTarget | 8 | 0 | fixed |
+| 1 | SetDeliveryTarget | 8 | 0 | fixed |
+| 2 | GetPurchasedEvent | 0 | 0 | works |
+| 3 | PopPurchasedProductInfo | 0 | 0 | works |
+| 4 | PopPurchasedProductInfoWithUid | 0 | 0 | works |
+
+## nifm:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 4 | CreateGeneralServiceOld | 0 | 0 | works |
+| 5 | CreateGeneralService | 8 | 0 | works |
+
+## IGeneralService
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetClientId | 0 | 0 | fixed |
+| 4 | CreateRequest | 4 | 0 | works |
+| 12 | GetCurrentIpAddress | 0 | 4 | fixed |
+| 15 | GetCurrentIpConfigInfo | 0 | 22 | fixed |
+| 17 | IsWirelessCommunicationEnabled | 0 | 1 | works |
+| 18 | GetInternetConnectionStatus | 0 | 3 | works |
+| 20 | IsEthernetCommunicationEnabled | 0 | 1 | works |
+| 21 | IsAnyInternetRequestAccepted | 0 | 1 | works |
+| 22 | IsAnyForegroundRequestAccepted | 0 | 1 | works |
+| 25 | GetSsidListVersion | 0 | 4 | fixed |
+| 33 | ConfirmSystemAvailability | 0 | 0 | fixed |
+| 34 | SetBackgroundRequestEnabled | 0 | 0 | fixed |
+
+None: 2 CreateScanRequest, 5 GetCurrentNetworkProfile, 6 EnumerateNetworkInterfaces, 7 EnumerateNetworkProfiles, 8 GetNetworkProfile, 9 SetNetworkProfile, 10 RemoveNetworkProfile, 11 GetScanDataOld, 13 GetCurrentAccessPointOld, 14 CreateTemporaryNetworkProfile, 16 SetWirelessCommunicationEnabled, 19 SetEthernetCommunicationEnabled, 23 PutToSleep, 24 WakeUp, 26 SetExclusiveClient, 27 GetDefaultIpSetting, 28 SetDefaultIpSetting, 29 SetWirelessCommunicationEnabledForTest, 30 SetEthernetCommunicationEnabledForTest, 31 GetTelemetorySystemEventReadableHandle, 32 GetTelemetryInfo, 35 GetScanData, 36 GetCurrentAccessPoint, 37 Shutdown, 38 GetAllowedChannels, 39 NotifyApplicationSuspended, 40 SetAcceptableNetworkTypeFlag, 41 GetAcceptableNetworkTypeFlag, 42 NotifyConnectionStateChanged, 43 SetWowlDelayedWakeTime, 44 IsWiredConnectionAvailable, 45 IsNetworkEmulationFeatureEnabled, 46 SelectActiveNetworkEmulationProfileIdForDebug, 47 GetScanData, 50 IsRewriteFeatureEnabled, 51 CreateRewriteRule, 52 DestroyRewriteRule, 101 Unknown101.
+
+## IRequest
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetRequestState | 0 | 4 | works |
+| 1 | GetResult | 0 | 0 | works |
+| 2 | GetSystemEventReadableHandles | 0 | 0 | works |
+| 3 | Cancel | 0 | 0 | fixed |
+| 4 | Submit | 0 | 0 | works |
+| 6 | SetRequirementPreset | 4 | 0 | fixed |
+| 11 | SetConnectionConfirmationOption | 1 | 0 | fixed |
+| 21 | GetAppletInfo | 0 | 12 | fixed |
+
+None: 5 SetRequirement, 8 SetPriority, 9 SetNetworkProfileId, 10 SetRejectable, 12 SetPersistent, 13 SetInstant, 14 SetSustainable, 15 SetRawPriority, 16 SetGreedy, 17 SetSharable, 18 SetRequirementByRevision, 19 GetRequirement, 20 GetRevision, 22 GetAdditionalInfo, 23 SetKeptInSleep, 24 RegisterSocketDescriptor, 25 UnregisterSocketDescriptor, 26 GetNetworkAccessStatus.
+
+## prepo:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 10100 | SaveReportOld | 8 | 0 | works |
+| 10101 | SaveReportWithUserOld | 24 | 0 | works |
+| 10102 | SaveReportOld2 | 8 | 0 | works |
+| 10103 | SaveReportWithUserOld2 | 24 | 0 | works |
+| 10104 | SaveReportOld3 | 8 | 0 | works |
+| 10105 | SaveReportWithUserOld3 | 24 | 0 | works |
+| 10106 | SaveReport | 8 | 0 | works |
+| 10107 | SaveReportWithUser | 24 | 0 | works |
+| 10200 | RequestImmediateTransmission | 0 | 0 | fixed |
+| 10300 | GetTransmissionStatus | 0 | 4 | fixed |
+| 10400 | GetSystemSessionId | 0 | 8 | fixed |
+| 10500 | Unknown10500 | 0 | 0 | guess |
+
+None: 20100 SaveSystemReport, 20101 SaveSystemReportWithUser, 20102 SaveSystemReport, 20103 SaveSystemReportWithUser, 20200 SetOperationMode, 30100 ClearStorage, 30200 ClearStatistics, 30300 GetStorageUsage, 30400 GetStatistics, 30401 GetThroughputHistory, 30500 GetLastUploadError, 30600 GetApplicationUploadSummary, 40100 IsUserAgreementCheckEnabled, 40101 SetUserAgreementCheckEnabled, 50100 ReadAllApplicationReportFiles, 90100 ReadAllReportFiles, 90101 Unknown90101, 90102 Unknown90102, 90200 GetStatistics, 90201 GetThroughputHistory, 90300 GetLastUploadError.
+
+## prepo:IAsyncContext
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSystemEvent | 0 | 0 | works |
+| 1 | Cancel | 0 | 0 | works |
+| 2 | Done | 0 | 4 | guess |
+| 3 | Done | 0 | 4 | guess |
+
+## friend:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateFriendService | 0 | 0 | works |
+| 1 | CreateNotificationService | 16 | 0 | works |
+
+None: 2 CreateDaemonSuspendSessionService.
+
+## IFriendService
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetCompletionEvent | 0 | 0 | works |
+| 1 | Cancel | 0 | 0 | works |
+| 10100 | GetFriendListIds | 40 | 4 | works |
+| 10101 | GetFriendList | 40 | 4 | works |
+| 10120 | CheckFriendListAvailability | 16 | 1 | fixed |
+| 10400 | GetBlockedUserListIds | 0 | 4 | works |
+| 10420 | CheckBlockedUserListAvailability | 16 | 1 | fixed |
+| 10601 | DeclareCloseOnlinePlaySession | 16 | 0 | fixed |
+| 10610 | UpdateUserPresence | 0 | 0 | fixed |
+| 10700 | GetPlayHistoryRegistrationKey | 24 | 0 | fixed |
+| 20100 | GetFriendCount | 16 | 4 | works |
+| 20101 | GetNewlyFriendCount | 16 | 4 | works |
+| 20200 | GetReceivedFriendRequestCount | 16 | 8 | works |
+| 22010 | GetReceivedFriendInvitationCountCache | 0 | 4 | works |
+
+None: 10102 UpdateFriendInfo, 10110 GetFriendProfileImage, 10111 GetFriendProfileImageWithImageSize, 10121 EnsureFriendListAvailable, 10200 SendFriendRequestForApplication, 10211 AddFacedFriendRequestForApplication, 10421 EnsureBlockedUserListAvailable, 10500 GetProfileList, 10501 GetProfileListV2, 10600 DeclareOpenOnlinePlaySession, 10701 GetPlayHistoryRegistrationKeyWithNetworkServiceAccountId, 10702 AddPlayHistory, 11000 GetProfileImageUrl, 11001 GetProfileImageUrlV2, 20102 GetFriendDetailedInfo, 20103 SyncFriendList, 20104 RequestSyncFriendList, 20105 GetFriendListForViewerV1, 20106 UpdateFriendInfoForViewerV1, 20107 GetFriendDetailedInfoV2, 20108 GetFriendListForViewerV2, 20109 UpdateFriendInfoForViewerV2, 20110 LoadFriendSettingV1, 20111 LoadFriendSettingV2, 20201 GetFriendRequestListV1, 20202 GetFriendRequestListV2, 20203 GetFriendRequestReceivedNotificationCount, 20300 GetFriendCandidateList, 20301 GetNintendoNetworkIdInfo, 20302 GetSnsAccountLinkage, 20303 GetSnsAccountProfile, 20304 GetSnsAccountFriendList, 20400 GetBlockedUserListV1, 20401 SyncBlockedUserList, 20402 GetBlockedUserListV2, 20500 GetProfileExtraListV1, 20501 GetRelationship, 20502 GetProfileExtraListV2, 20600 GetUserPresenceViewV1, 20601 GetUserPresenceViewV2, 20700 GetPlayHistoryListV1, 20701 GetPlayHistoryStatistics, 20702 GetPlayHistoryListV2, 20800 LoadUserSettingV1, 20801 SyncUserSetting, 20802 LoadUserSettingV2, 20900 RequestListSummaryOverlayNotification, 21000 GetExternalApplicationCatalog, 22000 GetReceivedFriendInvitationListV1, 22001 GetReceivedFriendInvitationDetailedInfoV1, 22002 GetReceivedFriendInvitationListV2, 22003 GetReceivedFriendInvitationDetailedInfoV2, 30100 DropFriendNewlyFlags, 30101 DeleteFriend, 30110 DropFriendNewlyFlag, 30120 ChangeFriendFavoriteFlag, 30121 ChangeFriendOnlineNotificationFlag, 30130 SetFriendNote, 30131 RequestUploadPendingNote, 30190 RequestSyncLocalUpdates, 30200 SendFriendRequest, 30201 SendFriendRequestWithApplicationInfoV1, 30202 CancelFriendRequest, 30203 AcceptFriendRequest, 30204 RejectFriendRequest, 30205 ReadFriendRequest, 30210 GetFacedFriendRequestRegistrationKey, 30211 AddFacedFriendRequest, 30212 CancelFacedFriendRequest, 30213 GetFacedFriendRequestProfileImage, 30214 GetFacedFriendRequestProfileImageFromPath, 30215 SendFriendRequestWithExternalApplicationCatalogId, 30216 ResendFacedFriendRequest, 30217 SendFriendRequestWithNintendoNetworkIdInfo, 30218 SendFriendRequestWithApplicationInfoV2, 30300 GetSnsAccountLinkPageUrl, 30301 UnlinkSnsAccount, 30400 BlockUser, 30401 BlockUserWithApplicationInfoV1, 30402 UnblockUser, 30403 BlockUserWithApplicationInfoV2, 30500 GetProfileExtraFromFriendCodeV1, 30501 GetProfileExtraFromFriendCodeV2, 30700 DeletePlayHistory, 30701 AddPlayHistoryWithApplication, 30810 ChangePresencePermission, 30811 ChangeFriendRequestReception, 30812 ChangePlayLogPermission, 30820 IssueFriendCode, 30830 ClearPlayLog, 30900 SendFriendInvitationV1, 30901 SendFriendInvitationV2, 30910 ReadFriendInvitation, 30911 ReadAllFriendInvitations, 31000 OpenUser, 40100 DeleteFriendListCache, 40400 DeleteBlockedUserListCache, 49900 DeleteNetworkServiceAccountCache.
+
+## INotificationService
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetEvent | 0 | 0 | works |
+| 1 | Clear | 0 | 0 | works |
+| 2 | Pop | 0 | 16 | works |
+
+## Services that are only opened
+
+A game can connect to these, and each of their commands is an error:
+`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `fsp-srv`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+
+`bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

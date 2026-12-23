@@ -4,6 +4,8 @@
 //! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
 #![forbid(unsafe_code)]
 
+pub mod isa;
+
 use std::fmt;
 
 /// The stage a program is for.
@@ -164,6 +166,8 @@ pub enum Error {
         bits: u128,
         /// Its name, when that is known.
         name: Option<&'static str>,
+        /// The bits of it that are not understood. Zero for an instruction that is only not written yet.
+        unknown: u128,
     },
     /// Something else, in words.
     Other(String),
@@ -172,12 +176,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Instruction { offset, bits, name } => {
-                write!(
-                    f,
-                    "{} at {offset:#x} ({bits:032x}) is not supported",
-                    name.unwrap_or("an unknown instruction")
-                )
+            Self::Instruction { offset, bits, name, unknown } => {
+                let name = name.unwrap_or("an unknown instruction");
+                write!(f, "{name} at {offset:#x} ({bits:032x}) is not supported")?;
+                if *unknown != 0 {
+                    write!(f, ": the bits {unknown:032x} are not understood")?;
+                }
+                Ok(())
             }
             Self::Other(what) => f.write_str(what),
         }
