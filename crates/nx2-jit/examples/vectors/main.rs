@@ -1,10 +1,13 @@
 //! Runs single instructions on something else than our own code, and compares the results with the interpreter's.
 //!
-//! On an Arm computer (macOS or Linux), one command runs them on its processor, writes the results and compares them:
+//! On an Arm computer (macOS or Linux), one command runs them on its processor and writes the results. It takes seconds,
+//! and leaves out what the processor does not have. `compare` reads the file on any computer:
 //!
 //! ```text
 //! cargo run --release -p nx2-jit --example vectors -- run RESULTS [CASES [SEED]]
 //! ```
+//!
+//! `pack.sh` beside this file makes a folder of only what this needs, for a computer without network.
 //!
 //! For another emulator, `make` writes the cases with the interpreter's own results, `inputs` writes the state before each
 //! (an instruction, four bytes of nothing and a [`State`]), and `pack` turns the states after them into such a file, which
@@ -193,7 +196,7 @@ impl Random {
 /// Whether the operation uses memory through a register, and where the number of that register is.
 fn address_field(op: Op) -> Option<u32> {
     match op {
-        Op::DcZva | Op::DcClean => Some(0),
+        Op::DcZva | Op::DcClean | Op::IcIvau => Some(0),
         Op::Ldxr
         | Op::Stxr
         | Op::Ldxp
@@ -335,6 +338,10 @@ impl Ours {
             return None;
         }
         let field = address_field(op);
+        // X18 and X28 have the same values in every case, and so cannot have an address.
+        if field.is_some_and(|field| matches!(word >> field & 31, 18 | 28)) {
+            return None;
+        }
         let middle = DATA + 0x800;
         let base = match field {
             None => u64::MAX,
@@ -384,7 +391,15 @@ impl Ours {
     }
 }
 
-const MAGIC: &[u8; 8] = b"nx2 vec1";
+const MAGIC: &[u8; 8] = b"nx2 vec2";
+
+/// A file starts with a text that says where the results are from.
+fn header(source: &str) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.extend((source.len() as u32).to_le_bytes());
+    out.extend(source.as_bytes());
+    out
+}
 
 fn write_record(out: &mut Vec<u8>, case: &Case, after: &State) {
     let before = case.before();
@@ -404,10 +419,13 @@ fn write_record(out: &mut Vec<u8>, case: &Case, after: &State) {
     }
 }
 
-fn read_file(path: &str) -> Vec<(Case, State)> {
+fn read_file(path: &str) -> (String, Vec<(Case, State)>) {
     let bytes = std::fs::read(path).expect("a results file");
     let mut at = Reader(&bytes);
     assert_eq!(&at.take::<8>(), MAGIC, "{path} is no results file");
+    let (source, rest) = at.0[4..].split_at(at.u32() as usize);
+    let source = String::from_utf8_lossy(source).into_owned();
+    at.0 = rest;
     let mut records = Vec::new();
     while !at.0.is_empty() {
         let case = Case { word: at.u32(), seed: at.u64(), base: at.u64() };
@@ -421,7 +439,7 @@ fn read_file(path: &str) -> Vec<(Case, State)> {
         after.status = status.into();
         records.push((case, after));
     }
-    records
+    (source, records)
 }
 
 /// Prints where the interpreter differs, by operation, with some examples of each.
@@ -504,8 +522,8 @@ fn main() {
     match arguments.first().map(String::as_str) {
         Some("make") => {
             let mut ours = Ours::new();
-            let mut out = MAGIC.to_vec();
-            let cases = ours.cases(number(2, 64) as usize, number(3, 1));
+            let mut out = header("our interpreter");
+            let cases = ours.cases(number(2, 250) as usize, number(3, 1));
             for case in &cases {
                 let after = ours.run(case.word, &case.before()).0;
                 write_record(&mut out, case, &after);
@@ -515,7 +533,7 @@ fn main() {
         }
         Some("inputs") => {
             let mut out = Vec::new();
-            for (case, _) in read_file(text(1)) {
+            for (case, _) in read_file(text(1)).1 {
                 out.extend(u64::from(case.word).to_le_bytes());
                 out.extend(case.before().to_bytes());
             }
@@ -523,32 +541,27 @@ fn main() {
         }
         Some("pack") => {
             let states = std::fs::read(text(2)).expect("the states");
-            let mut out = MAGIC.to_vec();
-            let records = read_file(text(1));
+            let mut out = header("another emulator");
+            let records = read_file(text(1)).1;
             assert_eq!(states.len(), records.len() * STATE_BYTES, "a state for each case");
             for ((case, _), state) in records.iter().zip(states.as_chunks::<STATE_BYTES>().0) {
                 write_record(&mut out, case, &State::from_bytes(state));
             }
             std::fs::write(text(3), out).expect("the file is written");
         }
-        Some("compare") => compare(&read_file(text(1)), number(2, 1) as usize),
+        Some("compare") => {
+            let (source, records) = read_file(text(1));
+            println!("Compared with {source}");
+            compare(&records, number(2, 1) as usize);
+        }
         #[cfg(target_arch = "aarch64")]
         Some("run") => {
-            let cases = Ours::new().cases(number(2, 64) as usize, number(3, 1));
-            let mut native = native::Native::new();
-            let mut out = MAGIC.to_vec();
-            // Where a branch goes cannot be seen from the instruction after it.
-            let branch = |case: &&Case| {
-                matches!(
-                    decode(case.word),
-                    Some(Op::B | Op::BCond | Op::Cbz | Op::Tbz | Op::BranchReg)
-                )
-            };
-            for case in cases.iter().filter(|case| !branch(case)) {
-                write_record(&mut out, case, &native.run(case.word, &case.before()));
-            }
-            std::fs::write(text(1), out).expect("the file is written");
-            compare(&read_file(text(1)), 1);
+            // It stops here, and not after the work, when the file cannot be written.
+            let mut file = std::fs::File::create(text(1)).expect("the file can be written");
+            let cases = Ours::new().cases(number(2, 250) as usize, number(3, 1));
+            let (source, out) = native::run_all(&cases);
+            println!("{source}");
+            std::io::Write::write_all(&mut file, &out).expect("the file is written");
         }
         _ => panic!("run (on Arm), make, inputs, pack or compare: see the top of main.rs"),
     }

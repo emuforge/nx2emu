@@ -47,22 +47,36 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 
 The `vectors` example of `nx2-jit` makes cases for each bit pattern except SVC and BRK, with random and chosen
 registers, flags, rounding modes and memory. A seed always gives the same cases. On an Arm computer with macOS or Linux,
-this runs them on its own processor and prints where the interpreter differs:
+the first line runs them on its own processor, and the second shows on any computer where the interpreter differs:
 
 ```sh
 cargo run --release -p nx2-jit --example vectors -- run RESULTS
+cargo run --release -p nx2-jit --example vectors -- compare RESULTS 3
 ```
 
-RESULTS is a file of about 1.4 MB, which `vectors compare RESULTS` reads on any computer. Branches are not run this way.
-An instruction that the processor does not have is listed as "is undefined there".
+RESULTS says what the processor has, what was not run and why, and which instructions it refused. Branches, WFE and WFI
+are never run this way. `crates/nx2-jit/examples/vectors/pack.sh vectors.tar` packs only the crates that this needs, for
+a computer without network.
 
 For another emulator, `make`, `inputs`, `pack` and `compare` do the same with files: see the top of
 `crates/nx2-jit/examples/vectors/main.rs`.
 
+**On an Apple M2** (82,944 cases of 258 operations, seeds 1 to 3) all floating point, with half precision and the flags in
+FPSR, all other vector instructions, integers, loads and stores give the same as the interpreter. 404 cases do not
+count, as they had their address in a register that the program needs itself. What differs:
+
+| Where | The M2 | The interpreter |
+|---|---|---|
+| Memory tagging | does not have it | tags are 0 |
+| PACGA | a value from its secret key | a guess |
+| XPACI, XPACD, XPACLRI | make the top bits those of a valid address | leave the pointer as it is, which is the same for every valid address |
+| IC IVAU | faults for an address that is not mapped | does nothing |
+| MSR FPCR | keeps bits 8 to 12 and 15, which turn on traps, and 16 to 18, 20 and 21 | they stay 0 |
+
 **Compared with dynarmic** as it is in Lichii: 444,000 cases, seeds 1 to 4. dynarmic does not have half precision in most
 operations, SQRDMLAH, SQRDMLSH, SETF8, SETF16, SUBP, SB and DC CVADP, so 15% of the cases say nothing. In the others, all
 registers, flags and memory are the same, except for these. In each, Arm's published pseudocode (December 2022) says what
-the interpreter does:
+the interpreter does, and for DC ZVA and FPSR the M2 does the same:
 
 | Where | dynarmic | The pseudocode |
 |---|---|---|
@@ -78,4 +92,3 @@ the interpreter does:
 | FPSR, estimates, maximum and minimum | IXC, or IOC for a quiet NaN | IOC for signaling NaNs and roots of negative numbers, DZC for 0 |
 
 The differences in FPSR are 13,145 cases. They were sorted by kind, and one or two of a kind were worked through by hand.
-Nothing has run on an Arm processor yet.
