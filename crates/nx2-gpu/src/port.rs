@@ -94,7 +94,7 @@ pub trait GpuPort: Send + Sync {
     fn syncpoints(&self) -> Arc<dyn Syncpoints>;
     /// A new address space of 2^`bits` bytes.
     fn create_space(&self, bits: u32) -> SpaceId;
-    /// Takes it away.
+    /// Takes it away. Work that was handed in is still done, and its number is not used again.
     fn destroy_space(&self, space: SpaceId);
     /// Maps memory, over whatever was there. In order with the command lists of all channels. With [`MapFlags::sparse`],
     /// `physical` means nothing.
@@ -108,6 +108,7 @@ pub trait GpuPort: Send + Sync {
     /// Changes the page kind of what is mapped in the range. In order with the command lists.
     fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8);
     /// Calls `f` once all work and mapping that was handed in for the space before is done, on any thread.
+    /// A space that is taken away keeps this promise: `f` is called when its last work is done, or at once after that.
     fn after(&self, space: SpaceId, f: Box<dyn FnOnce() + Send>);
     /// Opens a channel, and returns its number.
     fn open_channel(&self, space: SpaceId) -> u32;

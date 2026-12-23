@@ -115,8 +115,6 @@ struct Construct {
     /// Where its end leads.
     follow: Vec<Target>,
     merge: Id,
-    /// For a loop: its first block, and where it goes round.
-    again: Option<(usize, Id)>,
     /// What passes through on its way further out.
     pending: BTreeSet<Target>,
     left: bool,
@@ -456,22 +454,12 @@ impl Writer<'_> {
                 Node::Before { block, body, leaves } => {
                     let follow = following(follow, last, Some(Target::Behind(*block)));
                     if *leaves {
-                        // A switch with one way is what can be left from inside of other constructs.
-                        let (merge, only, zero) = (self.id(), self.id(), self.number(0));
-                        self.enter(&follow, merge, None);
-                        self.plain(op::SelectionMerge, &[merge, 0]);
-                        self.plain(op::Switch, &[zero, only]);
-                        self.start(only);
-                        let open = self.nodes(body, &follow)?;
-                        if open {
-                            self.branch(merge);
-                        }
-                        self.leave(open)?
+                        self.can_leave(body, &follow)?
                     } else {
                         self.nodes(body, &follow)?
                     }
                 }
-                Node::Loop(block, body) => {
+                Node::Loop { block, body, turns } => {
                     let follow = following(follow, last, None);
                     let [head, inside, again, merge] = [self.id(), self.id(), self.id(), self.id()];
                     self.branch(head);
@@ -480,8 +468,16 @@ impl Writer<'_> {
                     self.plain(op::LoopMerge, &[merge, again, 0]);
                     self.branch(inside);
                     self.start(inside);
-                    self.enter(&follow, merge, Some((*block, again)));
-                    if self.nodes(body, &[Target::Again(*block)])? {
+                    self.enter(&follow, merge);
+                    // Only the body's end goes to `again`. Mesa 25.0's compiler for Intel merges an exit at that end into
+                    // the loop's last instruction, and then a way back from elsewhere ends the loop.
+                    let back = [Target::Again(*block)];
+                    let open = if *turns {
+                        self.can_leave(body, &back)?
+                    } else {
+                        self.nodes(body, &back)?
+                    };
+                    if open {
                         self.branch(again);
                     }
                     self.start(again);
@@ -496,6 +492,20 @@ impl Writer<'_> {
         Ok(true)
     }
 
+    /// Nodes in a switch with one way, which can be left from inside of other constructs.
+    fn can_leave(&mut self, nodes: &[Node], follow: &[Target]) -> Result<bool, Error> {
+        let (merge, only, zero) = (self.id(), self.id(), self.number(0));
+        self.enter(follow, merge);
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::Switch, &[zero, only]);
+        self.start(only);
+        let open = self.nodes(nodes, follow)?;
+        if open {
+            self.branch(merge);
+        }
+        self.leave(open)
+    }
+
     fn merge(&mut self, label: Id, open: bool) -> bool {
         self.start(label);
         if !open {
@@ -504,9 +514,9 @@ impl Writer<'_> {
         open
     }
 
-    fn enter(&mut self, follow: &[Target], merge: Id, again: Option<(usize, Id)>) {
+    fn enter(&mut self, follow: &[Target], merge: Id) {
         let (follow, pending) = (follow.to_vec(), BTreeSet::new());
-        self.constructs.push(Construct { follow, merge, again, pending, left: false });
+        self.constructs.push(Construct { follow, merge, pending, left: false });
     }
 
     /// Ends the innermost construct, and sends on what only passes through.
@@ -545,13 +555,6 @@ impl Writer<'_> {
     }
 
     fn jump(&mut self, target: Target) -> Result<(), Error> {
-        let round = self.constructs.iter().rev().find_map(|construct| construct.again);
-        if let Some((block, again)) = round
-            && target == Target::Again(block)
-        {
-            self.branch(again);
-            return Ok(());
-        }
         let error = || Error::Other(format!("a jump to {target:?} is in no construct"));
         let construct = self.constructs.last_mut().ok_or_else(error)?;
         let merge = construct.merge;

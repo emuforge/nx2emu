@@ -48,16 +48,60 @@ loop, so a thread that waits is an entry in a table and takes no thread of the h
   (`global_scheduler_context.cpp`).
 - The console has eight cores. The two that programs do not get stand for the first two when a program names them.
 
+## Waiting
+
+A look at a value and the wait for it happen under one lock, which every system call has. So a signal comes either
+before the look or after the wait has begun, and none is lost.
+
+- **Locks.** A lock is a word with its owner's handle, and bit 30 says that others wait. The kernel is only asked
+  then. `ArbitrateUnlock` gives the lock to the most urgent thread that waits, and to that one the others that do.
+- **Priority inheritance.** The owner of a lock is as urgent as the most urgent thread that waits for it, and so is
+  the owner of a lock that this one waits for (`k_thread.cpp`).
+- **Condition variables.** A thread that is signalled takes its lock in the kernel, or goes on to wait for the
+  lock's owner. It keeps its time limit there (`k_condition_variable.cpp`).
+- **Addresses.** `WaitForAddress` and `SignalToAddress`, with the 64-bit form of the Switch 2
+  (`k_address_arbiter.cpp`).
+- **Objects.** `WaitSynchronization` waits for events, threads and the process. An event stays signalled until it is
+  cleared.
+- A wait with a time limit ends two ticks after it, as in Lichii.
+
+Something outside of the kernel, such as the graphics processor, signals an event without that lock. It leaves the
+event's number for core 0 and wakes that core.
+
+## Messages
+
+A thread writes a message into its own storage, or into a buffer, and `SendSyncRequest` gives it to the service of
+the session. The service answers at once. When it cannot, it names an event: the thread waits for that event, and
+then makes the same system call again.
+
+- Both forms are read: the older one with a header in its data, and the shorter one whose command is in the type.
+  An answer in the shorter form has one word for the result (row N22).
+- A session can become a domain, which has several objects under one handle. A copy of a session has the same
+  objects.
+- The objects of a session are closed with the last copy of it.
+- After a message that closes a session, `SendSyncRequest` gives "session closed" (123), as in Lichii.
+- Shared memory and all that services take is in the part of main memory that applications do not get.
+- A service can hold pages of main memory until its work is done, as the graphics processor needs it. When the program
+  gives such a page back, its queries count it as free. Nothing gets it, and nothing clears it, before the last hold
+  ends. If only held pages are left, a call that needs memory gives "out of memory" (104).
+- Transfer memory is locked, with the permission that the program asked for, until its handle is closed and no service
+  keeps it.
+
 ## What is there
 
 - **Memory:** `SetHeapSize`, `SetMemoryPermission`, `SetMemoryAttribute`, `SetGpuMemoryAttribute`, `MapMemory`,
-  `UnmapMemory`, `MapPhysicalMemory`, `UnmapPhysicalMemory`, `QueryMemory`.
+  `UnmapMemory`, `MapPhysicalMemory`, `UnmapPhysicalMemory`, `QueryMemory`, `MapSharedMemory`, `UnmapSharedMemory`,
+  `CreateTransferMemory`.
 - **Threads:** `CreateThread`, `StartThread`, `ExitThread`, `SleepThread`, priorities, core masks, `GetThreadId`,
   `GetCurrentProcessorNumber`, `GetSystemTick`.
+- **Waiting:** `ArbitrateLock`, `ArbitrateUnlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`,
+  `WaitForAddress`, `SignalToAddress`, `WaitSynchronization`, `CancelSynchronization`, `CreateEvent`, `SignalEvent`,
+  `ClearEvent`, `ResetSignal`.
+- **Messages:** `ConnectToNamedPort`, `SendSyncRequest`, `SendSyncRequestWithUserBuffer`.
 - **The rest:** `GetInfo`, `CloseHandle`, `GetProcessId`, `OutputDebugString`, `Break`, `ExitProcess`.
 
-Events, locks, waits, messages, shared memory and code that a program makes are not there yet. A call that is
-missing is logged once with its number and name. With `strict` the run ends there, and without it the program gets
+Code that a program makes, `MapTransferMemory` and sessions that a program makes itself are not there yet. A call that
+is missing is logged once with its number and name. With `strict` the run ends there, and without it the program gets
 the error "not implemented" (33).
 
 ## Differences from the console
@@ -65,3 +109,6 @@ the error "not implemented" (33).
 - `SleepThread` with -2 does the same as with -1.
 - The system calls that a program's metadata allows are read, and not enforced.
 - 32-bit programs are refused.
+- An answer does not say how much was written to each pointer buffer. Lichii does not either.
+- Pointer buffers inside the message itself are not read.
+- A request for an object that a domain does not have gets the error 261 of module 10, which is a guess.

@@ -25,10 +25,23 @@ too slow to play with.
 | Memory tagging | all tags are 0 |
 | FCADD, FCMLA, SHA-3, SHA-512, SM3, SM4 | missing |
 
-**Not modelled:** the alignment check of the stack pointer, ignored top bytes of addresses, and WFE and YIELD as
-anything but NOP. An exclusive store succeeds when the value in memory is still the one that was loaded, also when
-another core has written the same value in between. A 16-byte exchange is not atomic against plain stores of another
-core.
+**Not modelled:** the alignment check of the stack pointer, and WFE and YIELD as anything but NOP. An exclusive store
+succeeds when the value in memory is still the one that was loaded, also when another core has written the same value in
+between. An address with anything in its top byte, such as a tag, is a fault here for a load, a store or an instruction
+fetch. A processor that is set up to ignore that byte does the access. How the console sets it up is not known.
+
+## Memory
+
+- **Main memory is one mapping of the host**, and an address space is a table with an entry for each page of 4 KiB. The
+  interpreter and the system's services look a page up and then use main memory's own mapping, which never goes away. So
+  an access is not disturbed when another thread unmaps the page at that moment: it is done as if it had come before.
+- Mappings are kept as ranges. The host only gives memory for pages that are written.
+- **Exchanges** of 1 to 16 bytes are one operation of the host, also against plain stores and exchanges of other sizes.
+  A plain load or store of 16 bytes is two of 8.
+- **For a recompiler**, `AddressSpace::host_view` reserves the whole 39-bit space in the host and maps the same memory
+  there, with the guest's permissions. A page that the renderer watches cannot be written there, and one that only the
+  graphics card has cannot be read, so generated code faults and does the access the slow way. Nothing uses it yet.
+- This needs Linux on x86-64. Everywhere else a slow version with safe code runs, and the tests compare the two.
 
 ## Where the facts are from
 
@@ -42,6 +55,7 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
   LLVM's disassembler.
 - Tests have instructions with results worked out by hand, published values for CRC, AES and SHA, and comparisons with
   the host's arithmetic.
+- `cargo run --release -p nx2-cpu --example speed` measures the interpreter with a small loop.
 
 ### One instruction at a time, against something else
 
@@ -61,17 +75,18 @@ a computer without network.
 For another emulator, `make`, `inputs`, `pack` and `compare` do the same with files: see the top of
 `crates/nx2-jit/examples/vectors/main.rs`.
 
-**On an Apple M2** (82,944 cases of 258 operations, seeds 1 to 3) all floating point, with half precision and the flags in
-FPSR, all other vector instructions, integers, loads and stores give the same as the interpreter. 404 cases do not
-count, as they had their address in a register that the program needs itself. What differs:
+**On an Apple M2** (212,495 cases of 251 operations, seeds 1 and 2) all floating point, with half precision and the flags
+in FPSR, all other vector instructions, integers, loads and stores give the same as the interpreter. 779 cases differ:
 
-| Where | The M2 | The interpreter |
-|---|---|---|
-| Memory tagging | does not have it | tags are 0 |
-| PACGA | a value from its secret key | a guess |
-| XPACI, XPACD, XPACLRI | make the top bits those of a valid address | leave the pointer as it is, which is the same for every valid address |
-| IC IVAU | faults for an address that is not mapped | does nothing |
-| MSR FPCR | keeps bits 8 to 12 and 15, which turn on traps, and 16 to 18, 20 and 21 | they stay 0 |
+| Where | Cases | The M2 | The interpreter |
+|---|---|---|---|
+| PACGA | 483 | a value from its secret key | a guess |
+| XPACI, XPACD, XPACLRI | 187 | make the top bits those of a valid address | leave the pointer as it is, which is the same for every valid address |
+| MSR FPCR | 97 | keeps bits 8 to 12 and 15, which turn on traps, and 16 to 18, 20 and 21 | they stay 0 |
+| IC IVAU with XZR | 12 | faults, as nothing is mapped at address 0 | does nothing |
+
+**Not proven on any Arm processor:** memory tagging, which the M2 does not have, signed pointers, branches, system calls, and exclusive stores that
+succeed, as each case is one instruction and no load comes before it.
 
 **Compared with dynarmic** as it is in Lichii: 444,000 cases, seeds 1 to 4. dynarmic does not have half precision in most
 operations, SQRDMLAH, SQRDMLSH, SETF8, SETF16, SUBP, SB and DC CVADP, so 15% of the cases say nothing. In the others, all
