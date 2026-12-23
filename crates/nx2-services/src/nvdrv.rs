@@ -443,6 +443,7 @@ mod tests {
             data: &[],
             copied: &[],
             moved: &[],
+            objects: &[],
             buffers: &[buffer(0, 9, In, false)],
             pid: None,
         };

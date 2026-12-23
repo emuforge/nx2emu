@@ -102,6 +102,9 @@ pub trait GpuPort: Send + Sync {
     /// Takes a mapping away, in order with the command lists. `sparse` leaves the range reserved, so that reads give zero.
     /// Without it the range is empty, also where it was sparse.
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool);
+    /// Puts the page of syncpoint values at `at`, read-only: a read of the 4 bytes at `4 * id` gives the value of that
+    /// syncpoint at that time, and a semaphore acquire there waits for it. Writes do nothing. A space has one such page.
+    fn map_syncpoints(&self, space: SpaceId, at: GpuVa);
     /// Changes the page kind of what is mapped in the range. In order with the command lists.
     fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8);
     /// Calls `f` once all work and mapping that was handed in for the space before is done, on any thread.

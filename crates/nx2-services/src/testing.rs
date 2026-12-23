@@ -432,6 +432,9 @@ impl GpuPort for FakeGpu {
     fn present(&self, _: Present) {
         unreachable!()
     }
+    fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
+        unreachable!()
+    }
     fn set_kind(&self, _: SpaceId, _: GpuVa, _: u64, _: u8) {
         unreachable!()
     }
