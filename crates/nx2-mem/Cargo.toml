@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 nx2-types = { path = "../nx2-types" }
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = "1"
 
 [lints]
 workspace = true
