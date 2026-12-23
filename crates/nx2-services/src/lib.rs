@@ -22,6 +22,7 @@ mod control;
 mod framework;
 mod friends;
 mod fsp;
+mod graphics;
 mod language;
 mod lm;
 mod nifm;
@@ -150,7 +151,8 @@ impl Console {
             tree: config.romfs,
             image: config.romfs_image,
         };
-        let shared = am::Shared { files, applet: applet.clone(), control, profile };
+        let graphics = graphics::Graphics::new(config.gpu.syncpoints());
+        let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
-use crate::{acc, am, aoc, apm, friends, fsp, lm, nifm, ports, prepo, set, sm, time};
+use crate::{acc, am, aoc, apm, friends, fsp, graphics, lm, nifm, ports, prepo, set, sm, time};
 
 const INTRO: &str = "\
 # The services
@@ -118,6 +118,8 @@ fn write() -> String {
     section::<fsp::Directory>(p);
     section::<fsp::SaveList>(p);
     section::<fsp::TransferProhibiter>(p);
+    section::<graphics::GraphicsServer>(p);
+    section::<graphics::SyncpointSession>(p);
     page.push_str("\n## Services that are only opened\n\n");
     page.push_str("A game can connect to these, and each of their commands is an error:\n");
     let names: Vec<_> = ports::NOT_WRITTEN.iter().map(|n| format!("`{n}`")).collect();
@@ -187,4 +189,6 @@ fn every_table_is_in_order() {
     sorted::<fsp::FileSystem>();
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
+    sorted::<graphics::GraphicsServer>();
+    sorted::<graphics::SyncpointSession>();
 }

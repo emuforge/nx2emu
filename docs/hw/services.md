@@ -263,8 +263,9 @@ None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCra
 | 130 | SetRecordVolumeMuted | 1 | 0 | fixed |
 | 230 | Unknown230 | 4 | 2 | guess |
 | 240 | Unknown240 | 4 | 0 | guess |
+| 2000 | GetGraphicsSystemSession (Switch 2) | 0 | 0 | guess |
 
-None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2000 GetGraphicsSystemSession (Switch 2, guessed), 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
+None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
 
 ## IWindowController
 
@@ -666,6 +667,34 @@ None: 5 OperateRange, 6 OperateRangeWithBuffer.
 ## ISaveDataTransferProhibiter
 
 Nothing is answered yet.
+
+## graphics server
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 4 | Boot (Switch 2) | 0 | 0 | guess |
+| 5 | Unknown5 | 0 | 0 | guess |
+| 101 | Unknown101 | 0 | 0 | guess |
+| 202 | OpenSyncptSession | 0 | 0 | guess |
+| 204 | AttachSyncptMemory | 8 | 0 | guess |
+
+None: 11 RegisterClientHandle, 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindNativeMemory, 115 QueryGrantedFeatures, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 201 CheckPermission201, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 301 CheckPermission301, 303 Unknown303, 305 OpenViSession (guessed), 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 314 DestroyNativeWindowAliasImagePool, 315 CreateNativeWindowAliasImagePool, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 401 CheckPermission401, 402 CheckPermission402, 403 CheckPermission403, 423 BindNativeGpuMemory, 424 Unknown424, 425 Unknown425, 426 MapNativeImage, 427 UnmapNativeImage, 428 QueryNativeImage, 429 CreateNativeImage, 430 DestroyNativeImage, 434 AttachGpuAddressSpace, 435 CalculateNativeImageSize, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 494 CheckPermission494, 497 OpenGpuSession (guessed), 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 801 CheckPermission801, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1101 CheckPermission1101, 1102 CheckPermission1102, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1402 OpenNvsrvSession (guessed), 1501 CheckPermission1501, 1502 CheckPermission1502, 1503 CheckPermission1503, 1510 CalculateRequirements, 1601 CheckPermission1601, 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+
+## syncpoint server
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Handshake | 8 | 8 | works |
+| 1 | GetCount | 0 | 4 | guess |
+| 21 | Unknown21 | 4 | 128 | guess |
+| 22 | GetSlotEvent | 4 | 0 | guess |
+| 103 | QueryCounter | 4 | 12 | works |
+| 201 | RequestSlotEvent | 20 | 0 | guess |
+| 202 | CancelSlotEvent | 4 | 0 | guess |
 
 ## Services that are only opened
 

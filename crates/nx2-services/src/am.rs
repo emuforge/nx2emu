@@ -12,6 +12,7 @@ use crate::framework::{
     results,
 };
 use crate::fsp::Files;
+use crate::graphics::{Graphics, GraphicsServer, handle};
 use crate::saves::{Which, codes, lock};
 use crate::{Profile, apm, language};
 
@@ -25,6 +26,7 @@ const NO_LANGUAGE: ResultCode = ResultCode::new(15, 300);
 #[derive(Clone)]
 pub(crate) struct Shared {
     pub files: Files,
+    pub graphics: Graphics,
     pub applet: Applet,
     pub control: Control,
     pub profile: Profile,
@@ -58,7 +60,7 @@ impl ApplicationProxy {
         call.session(CommonState { applet: self.0.applet.clone(), locks: Arc::default() })
     }
     fn own(&mut self, call: &mut Call<'_>) -> Answer {
-        call.session(SelfController(self.0.applet.clone()))
+        call.session(SelfController(self.0.applet.clone(), self.0.graphics.clone()))
     }
     fn window(&mut self, call: &mut Call<'_>) -> Answer {
         call.session(WindowController(self.1))
@@ -375,9 +377,12 @@ impl Interface for LockAccessor {
 }
 
 /// `ISelfController`.
-pub struct SelfController(Applet);
+pub struct SelfController(Applet, Graphics);
 
 impl SelfController {
+    fn graphics(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(GraphicsServer::new(self.1.clone()), call)
+    }
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
     }
@@ -524,7 +529,7 @@ impl Interface for SelfController {
         guess(230, "Unknown230", 4, 2, Self::unknown_230),
         guess(240, "Unknown240", 4, 0, Self::nothing),
         named(1000, "GetDebugStorageChannel"),
-        named(2000, "GetGraphicsSystemSession (Switch 2, guessed)"),
+        guess(2000, "GetGraphicsSystemSession (Switch 2)", 0, 0, Self::graphics),
         named(2100, "Unknown2100"),
         named(2200, "Unknown2200"),
         named(2300, "Unknown2300"),
@@ -1172,7 +1177,7 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let applet = shared().applet;
         let messages = applet.event(Happening::Message, kernel).0;
-        let mut own = Probe::new(SelfController(applet.clone()));
+        let mut own = Probe::new(SelfController(applet.clone(), shared().graphics));
         assert!(kernel.is_signalled(messages));
         // Not told of its focus, there is no message.
         own.gives(kernel, 13, &[0, 0, 0], &[]);
@@ -1231,7 +1236,7 @@ mod tests {
         own.gives(kernel, 90, &[], &[0; 8]);
         own.event(kernel, 91, &[]);
         own.gives(kernel, 230, &[0; 4], &[0; 4]);
-        own.fails(kernel, 2000, &[], results::UNKNOWN_COMMAND);
+        let _: Probe<GraphicsServer> = own.hands(kernel, 2000, &[]);
         own.all_tried(kernel);
     }
 
