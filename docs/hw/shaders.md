@@ -80,11 +80,12 @@ handle is in a constant buffer. The same is true of some fields of instructions 
 - **Structure.** What a loop leads to stands behind the loop, so that invocations meet there again. A jump out of several
   constructs sets a variable, and each construct on the way passes it on.
 - **One way back in each loop.** Only the end of a loop's body goes to its continue block. A way back from inside an `if`
-  leaves a switch around the body, and gets to that end. This is for all devices, and it avoids a fault in Mesa 25.0.7's compiler for Intel:
-  `fs_nir_emit_loop` merges an exit at the end of a loop into the loop's `while` instruction and does not look for a
-  `continue`. Invocations that continued then leave the loop. The test `two_loops` is the smallest program that shows it.
-  Loops without such a way back are the same as without this rule. On an Arc A750, 300 random programs with nested loops take 9% more
-  instructions with it, and 300 with random branches 0.1%.
+  leaves a switch around the body, and gets to that end. This is for all devices, and it avoids a fault in Mesa's compiler for
+  Intel: `fs_nir_emit_loop` merges an exit at the end of a loop into the loop's `while` instruction and does not look for
+  a `continue`. Invocations that continued then leave the loop. It was seen in Mesa 25.0.7 on an Arc A750. Other versions were not
+  looked at. The test `two_loops` is the smallest program that shows it.
+- **What that costs.** The driver makes the switch a loop of one round. Of 1,140 random programs with nested loops, 782 have such a
+  way back, and on the A750 they take 10% more instructions, and 34% at most. The others are the same as without the rule.
 - **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
   blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
 - **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
