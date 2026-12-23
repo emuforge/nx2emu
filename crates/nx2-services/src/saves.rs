@@ -8,6 +8,10 @@
 //!
 //! A commit writes the data that changed under new numbers, then a new index beside the old one, and puts it in its place in
 //! one step. Until then the old save is whole, and after it the new one is.
+//!
+//! A commit of several saves writes all the new indexes first, and then a list of the saves as `joint` in the program's
+//! folder, in one step. From then on the new saves hold: whoever finds the list puts the indexes in their places that are not
+//! there yet, before anything else is done with a save, and takes the list away.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -388,12 +392,92 @@ impl Volume {
     }
 }
 
+/// The list of the saves that are committed together, and its first line.
+const JOINT: &str = "joint";
+const JOINT_LINE: &str = "nx2emu joint commit 1";
+
+/// Commits several saves of one program: after it the disk has all of them as the game has them, or all as before.
+pub(crate) fn commit_all(volumes: &mut [MutexGuard<'_, Volume>]) -> io::Result<()> {
+    let to_do: Vec<_> = volumes.iter().filter(|v| v.changed && v.disk.is_some()).collect();
+    let disks: Vec<&Disk> = to_do.iter().filter_map(|v| v.disk.as_ref()).collect();
+    if let [first, _, ..] = disks[..] {
+        let program = first.program()?;
+        if disks.iter().any(|disk| disk.folder.parent() != Some(program)) {
+            return Err(io::ErrorKind::CrossesDevices.into());
+        }
+        finish_joint(program, &|| first.step())?;
+        let mut unused = Vec::new();
+        let mut list = format!("{JOINT_LINE}\n");
+        for (volume, disk) in to_do.iter().zip(&disks) {
+            unused.push(disk.prepare(&volume.nodes, volume.sizes)?);
+            let name = disk.folder.file_name().and_then(|name| name.to_str());
+            let _ = writeln!(list, "{}", name.ok_or(io::ErrorKind::InvalidData)?);
+        }
+        let _ = writeln!(list, "end {}", disks.len());
+        let new = format!("{JOINT}.new");
+        remove(&program.join(&new))?;
+        write_new(&program.join(&new), list.as_bytes(), &|| first.step())?;
+        first.step()?;
+        fs::rename(program.join(&new), program.join(JOINT))?;
+        // The new saves hold from here on. When the rest fails, whoever needs one of them next does it again.
+        let finished = first.step().and_then(|()| sync_folder(program));
+        if finished.and_then(|()| finish_joint(program, &|| first.step())).is_ok() {
+            disks.iter().zip(unused).for_each(|(disk, unused)| disk.tidy(unused));
+        }
+    } else {
+        // One step is enough for one.
+        for volume in &mut *volumes {
+            volume.commit()?;
+        }
+    }
+    volumes.iter_mut().for_each(|volume| volume.changed = false);
+    Ok(())
+}
+
+/// Finishes a commit of several saves that has its list on the disk.
+fn finish_joint(program: &Path, step: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    let bad = || io::Error::from(io::ErrorKind::InvalidData);
+    let list = match read_own(&program.join(JOINT)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        list => String::from_utf8(list?).map_err(|_| bad())?,
+    };
+    let names = list.strip_prefix(JOINT_LINE).and_then(|rest| rest.strip_prefix('\n'));
+    let (names, count) = names.and_then(|rest| rest.split_once("end ")).ok_or_else(bad)?;
+    let names: Vec<_> = names.lines().collect();
+    let whole = count.strip_suffix('\n').is_some_and(|count| count.parse() == Ok(names.len()));
+    if !whole || names.iter().any(|name| Which::of_folder(name).is_none()) {
+        return Err(bad());
+    }
+    for name in names {
+        let folder = program.join(name);
+        if !fs::symlink_metadata(&folder)?.is_dir() {
+            return Err(bad());
+        }
+        step()?;
+        match fs::symlink_metadata(folder.join("index.new")) {
+            // It is in its place already.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(new) if new.is_file() => {
+                fs::rename(folder.join("index.new"), folder.join("index"))?;
+            }
+            new => return Err(new.err().unwrap_or_else(bad)),
+        }
+        step()?;
+        sync_folder(&folder)?;
+    }
+    step()?;
+    fs::remove_file(program.join(JOINT))?;
+    // Without this, a power cut could bring the list back when a later commit has begun its own index.
+    step()?;
+    sync_folder(program)
+}
+
 /// The folder of one save.
 struct Disk {
     folder: PathBuf,
     /// Steps until the test pulls the plug.
     #[cfg(test)]
-    plug: std::cell::Cell<Option<u32>>,
+    plug: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
 
 const FIRST_LINE: &str = "nx2emu save 1";
@@ -424,6 +508,27 @@ fn sync_folder(path: &Path) -> io::Result<()> {
     if cfg!(unix) { fs::File::open(path)?.sync_all() } else { Ok(()) }
 }
 
+/// Removes a file that may be there.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a file that is not there yet, until it is on the disk.
+fn write_new(path: &Path, data: &[u8], step: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    step()?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let (first, second) = data.split_at(data.len() / 2);
+    step()?;
+    file.write_all(first)?;
+    step()?;
+    file.write_all(second)?;
+    step()?;
+    file.sync_all()
+}
+
 fn number_of(name: &str) -> Option<u64> {
     name.strip_prefix('b')?.parse().ok()
 }
@@ -433,32 +538,24 @@ impl Disk {
         Self {
             folder,
             #[cfg(test)]
-            plug: std::cell::Cell::new(None),
+            plug: None,
         }
     }
 
     fn step(&self) -> io::Result<()> {
         #[cfg(test)]
-        if let Some(left) = self.plug.get() {
-            self.plug.set(Some(left.saturating_sub(1)));
-            if left == 0 {
+        if let Some(plug) = &self.plug {
+            use std::sync::atomic::Ordering::Relaxed;
+            if plug.try_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_err() {
                 return Err(io::Error::other("the test pulled the plug"));
             }
         }
         Ok(())
     }
 
-    fn write_new(&self, name: &str, data: &[u8]) -> io::Result<()> {
-        self.step()?;
-        let mut file =
-            fs::OpenOptions::new().write(true).create_new(true).open(self.folder.join(name))?;
-        let (first, second) = data.split_at(data.len() / 2);
-        self.step()?;
-        file.write_all(first)?;
-        self.step()?;
-        file.write_all(second)?;
-        self.step()?;
-        file.sync_all()
+    /// The folder of the program.
+    fn program(&self) -> io::Result<&Path> {
+        self.folder.parent().ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
     /// The numbers that are taken.
@@ -471,6 +568,25 @@ impl Disk {
     }
 
     fn commit(&self, nodes: &BTreeMap<String, Node>, sizes: (u64, u64)) -> io::Result<()> {
+        finish_joint(self.program()?, &|| self.step())?;
+        let unused = self.prepare(nodes, sizes)?;
+        self.step()?;
+        fs::rename(self.folder.join("index.new"), self.folder.join("index"))?;
+        // The new save holds from here on. What is left is only to tidy up, and the next commit does it again.
+        let _ = self.step().and_then(|()| sync_folder(&self.folder));
+        self.tidy(unused);
+        Ok(())
+    }
+
+    fn tidy(&self, unused: Vec<u64>) {
+        for number in unused {
+            let _ =
+                self.step().and_then(|()| fs::remove_file(self.folder.join(format!("b{number}"))));
+        }
+    }
+
+    /// Writes the new data, and the index that names it as `index.new`. Returns the numbers that it does not need.
+    fn prepare(&self, nodes: &BTreeMap<String, Node>, sizes: (u64, u64)) -> io::Result<Vec<u64>> {
         own_folder(&self.folder)?;
         let there = self.numbers()?;
         let mut next = there.iter().max().map_or(1, |n| n + 1);
@@ -489,7 +605,8 @@ impl Disk {
                     let Content::Memory(bytes) = &data.content else {
                         return Err(io::ErrorKind::InvalidData.into());
                     };
-                    self.write_new(&format!("b{next}"), bytes)?;
+                    let path = self.folder.join(format!("b{next}"));
+                    write_new(&path, bytes, &|| self.step())?;
                     data.number = Some(next);
                     next += 1;
                     next - 1
@@ -504,22 +621,11 @@ impl Disk {
             let _ = writeln!(index, "f {number} {size} {path}");
         }
         let _ = writeln!(index, "end {}", nodes.len());
-        match fs::remove_file(self.folder.join("index.new")) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        self.write_new("index.new", index.as_bytes())?;
+        remove(&self.folder.join("index.new"))?;
+        write_new(&self.folder.join("index.new"), index.as_bytes(), &|| self.step())?;
         self.step()?;
         sync_folder(&self.folder)?;
-        self.step()?;
-        fs::rename(self.folder.join("index.new"), self.folder.join("index"))?;
-        // The new save holds from here on. What is left is only to tidy up, and the next commit does it again.
-        let _ = self.step().and_then(|()| sync_folder(&self.folder));
-        for number in there.into_iter().filter(|n| !used.contains(n)) {
-            let _ =
-                self.step().and_then(|()| fs::remove_file(self.folder.join(format!("b{number}"))));
-        }
-        Ok(())
+        Ok(there.into_iter().filter(|n| !used.contains(n)).collect())
     }
 
     /// Reads a save, or `None` when no commit was ever finished here.
@@ -644,6 +750,7 @@ impl Saves {
                 }
             }
         }
+        finish_joint(&self.folder(), &|| Ok(()))?;
         let volume = Disk::new(self.folder().join(name)).load()?;
         Ok(volume.map(|volume| self.share(which, volume)))
     }
@@ -684,6 +791,8 @@ impl Saves {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
 
     /// A folder for one test, which goes away with it.
@@ -691,7 +800,6 @@ pub(crate) mod tests {
 
     impl Scratch {
         pub fn new() -> Self {
-            use std::sync::atomic::{AtomicU32, Ordering};
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!("nx2-services-{}-{number}", std::process::id());
@@ -797,11 +905,9 @@ pub(crate) mod tests {
             lock(&save).delete_file("b").expect("it is there");
             write(&save, "c", b"new c");
             let after = all(&save);
-            if let Some(disk) = &lock(&save).disk {
-                disk.plug.set(Some(step));
-            }
+            let plug = plug(&[&save], step);
             let finished = lock(&save).commit().is_ok();
-            let left = lock(&save).disk.as_ref().and_then(|d| d.plug.get());
+            let left = plug.load(Ordering::Relaxed);
             drop(save);
 
             let mut saves = Saves::new(folder.0.clone(), 7);
@@ -816,11 +922,118 @@ pub(crate) mod tests {
             // What was left behind is in nobody's way.
             write(&save, "d", b"later");
             lock(&save).commit().expect("it is written");
-            if left != Some(0) {
+            if left != 0 {
                 break;
             }
         }
         assert!(old > 10 && new > 2, "{old} {new}");
+    }
+
+    /// Lets the disks of the saves do so many steps together, and none after them.
+    fn plug(saves: &[&Shared], steps: u32) -> Arc<AtomicU32> {
+        let plug = Arc::new(AtomicU32::new(steps));
+        for save in saves {
+            if let Some(disk) = &mut lock(save).disk {
+                disk.plug = Some(plug.clone());
+            }
+        }
+        plug
+    }
+
+    fn commit_both(saves: [&Shared; 2]) -> io::Result<()> {
+        commit_all(&mut saves.map(|save| lock(save)))
+    }
+
+    #[test]
+    fn after_a_kill_at_any_step_all_saves_are_old_or_all_are_new() {
+        let (mut old, mut new) = (0, 0);
+        for step in 0.. {
+            let folder = Scratch::new();
+            let open = |saves: &mut Saves| {
+                [Which::Device, PLAYER].map(|w| saves.ensure(w, (0, 0)).expect("it is whole"))
+            };
+            let mut saves = Saves::new(folder.0.clone(), 7);
+            let [a, b] = open(&mut saves);
+            write(&a, "a", b"old a");
+            write(&b, "b", b"old b");
+            commit_both([&a, &b]).expect("it is written");
+            let before = [&a, &b].map(all);
+            write(&a, "a", b"new a");
+            lock(&b).delete_file("b").expect("it is there");
+            write(&b, "c", b"new c");
+            let after = [&a, &b].map(all);
+            let plug = plug(&[&a, &b], step);
+            let finished = commit_both([&a, &b]).is_ok();
+            let left = plug.load(Ordering::Relaxed);
+            assert_eq!([&a, &b].map(|v| lock(v).changed), [!finished; 2]);
+            drop((a, b));
+
+            // Only one of them is opened and committed first, and the other one is looked at later.
+            for turn in [0, 1] {
+                let mut saves = Saves::new(folder.0.clone(), 7);
+                let which = [Which::Device, PLAYER][(step as usize + turn) % 2];
+                let save = saves.open(which).expect("it can be read").expect("it is there");
+                let index = usize::from(which == PLAYER);
+                let expected = if finished { &after } else { &before };
+                assert_eq!(all(&save), expected[index], "step {step}, {which:?}");
+                write(&save, "d", b"later");
+                lock(&save).commit().expect("it is written");
+            }
+            if finished {
+                new += 1
+            } else {
+                old += 1
+            }
+            if left != 0 {
+                break;
+            }
+        }
+        assert!(old > 20 && new > 5, "{old} {new}");
+    }
+
+    #[test]
+    fn a_later_commit_finishes_the_one_of_several_saves() {
+        let folder = Scratch::new();
+        let mut saves = Saves::new(folder.0.clone(), 7);
+        let [a, b] = [Which::Device, PLAYER].map(|w| saves.ensure(w, (0, 0)).expect("made"));
+        let list = folder.0.join("0000000000000007").join(JOINT);
+        for step in 0.. {
+            assert!(step < 200, "no commit is cut off after its list");
+            write(&a, "a", format!("a {step}").as_bytes());
+            write(&b, "b", format!("b {step}").as_bytes());
+            plug(&[&a, &b], step);
+            let done = commit_both([&a, &b]).is_ok();
+            plug(&[&a, &b], u32::MAX);
+            if done && list.exists() {
+                break;
+            }
+        }
+        // The same program goes on, with a list that still has work.
+        let expected = all(&b);
+        write(&a, "a", b"later");
+        lock(&a).commit().expect("it is written");
+        assert!(!list.exists());
+        drop((a, b));
+        let mut saves = Saves::new(folder.0.clone(), 7);
+        let [a, b] = [Which::Device, PLAYER].map(|w| saves.ensure(w, (0, 0)).expect("whole"));
+        assert_eq!((&*all(&a)[0].1, all(&b)), (&b"later"[..], expected));
+    }
+
+    #[test]
+    fn a_damaged_list_of_saves_is_an_error_and_is_left_alone() {
+        let folder = Scratch::new();
+        let open = || Saves::new(folder.0.clone(), 7).open(Which::Device);
+        Saves::new(folder.0.clone(), 7).ensure(Which::Device, (0, 0)).expect("it is made");
+        let list = folder.0.join("0000000000000007").join(JOINT);
+        for damaged in ["", "device\nend 1\n", "device\n", "device\nend 2\n", "../x\nend 1\n"] {
+            let first = if damaged.starts_with("device\nend 1") { "other" } else { JOINT_LINE };
+            let damaged = format!("{first}\n{damaged}");
+            fs::write(&list, &damaged).expect("it can be written");
+            assert!(open().is_err(), "{damaged}");
+            assert_eq!(fs::read_to_string(&list).expect("it is there"), damaged);
+        }
+        fs::write(&list, format!("{JOINT_LINE}\ndevice\nend 1\n")).expect("it can be written");
+        assert!(open().expect("it is whole").is_some() && !list.exists());
     }
 
     /// Runs in a process of its own, which the next test kills.
@@ -829,14 +1042,16 @@ pub(crate) mod tests {
     fn commits_until_it_is_killed() {
         let Some(folder) = std::env::var_os("NX2_KILLED_SAVE") else { return };
         let mut saves = Saves::new(folder.into(), 7);
+        let other = saves.ensure(Which::Device, (0, 0)).expect("it is made");
         let save = saves.ensure(PLAYER, (0, 0)).expect("it is made");
         let mut round = 0_u32;
         loop {
             round += 1;
             for file in 0..4 {
-                write(&save, &format!("{file}"), &round.to_le_bytes().repeat(5000));
+                let save = if file == 0 { &other } else { &save };
+                write(save, &format!("{file}"), &round.to_le_bytes().repeat(5000));
             }
-            lock(&save).commit().expect("it is written");
+            commit_both([&other, &save]).expect("it is written");
         }
     }
 
@@ -861,8 +1076,9 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(wait));
             child.kill().expect("it runs");
             child.wait().expect("it ends");
-            let save = Saves::new(folder.0.clone(), 7).open(PLAYER).expect("it can be read");
-            let files = all(&save.expect("it is there"));
+            let mut saves = Saves::new(folder.0.clone(), 7);
+            let both = [PLAYER, Which::Device].map(|w| saves.open(w).expect("it can be read"));
+            let files = both.map(|save| all(&save.expect("it is there"))).concat();
             let first = &files[0].1;
             assert_eq!((files.len(), first.len()), (4, 20000));
             assert!(files.iter().all(|(_, data)| data == first));

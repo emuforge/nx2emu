@@ -19,6 +19,7 @@ use crate::framework::{
 use crate::gpu_session::GpuSession;
 use crate::nvdrv::DriverSession;
 use crate::saves::lock;
+use crate::spaces::Spaces;
 
 /// Bytes of an answer that is all zeros.
 pub(crate) const ZEROS: usize = 128;
@@ -33,8 +34,8 @@ pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
 /// What all sessions of the graphics server share. A handle that is cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Graphics {
-    pub gpu: Arc<dyn GpuPort>,
     pub refresh: Arc<Refresh>,
+    pub spaces: Arc<Spaces>,
     syncpoints: Arc<dyn Syncpoints>,
     pages: Arc<Pages>,
 }
@@ -46,12 +47,9 @@ impl Graphics {
         let watched = pages.clone();
         syncpoints.watch(Some(Arc::new(move |id, value| watched.raise(id, value))));
         let refresh = Arc::new(Refresh::default());
-        let (events, watched) = (refresh.clone(), pages.clone());
-        gpu.on_refresh(Some(Arc::new(move |_| {
-            events.signal();
-            watched.look();
-        })));
-        Self { gpu, refresh, syncpoints, pages }
+        let events = refresh.clone();
+        gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
+        Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages }
     }
 }
 
@@ -90,13 +88,16 @@ struct Pages {
 }
 
 impl Pages {
-    /// Answers waits that began when their syncpoint had its last value already, as no increment comes for them.
-    fn look(&self) {
+    /// Answers the waits of one page. Its client asks for this after it began one, as no increment comes when the
+    /// syncpoint had its last value already.
+    fn look(&self, number: u64) {
         let pages = lock(&self.all);
-        let heard: Vec<_> =
-            pages.iter().filter(|p| p.answer(None)).map(|p| p.answered.clone()).collect();
+        let page = pages.iter().find(|page| page.number == number);
+        let heard = page.filter(|page| page.answer(None)).map(|page| page.answered.clone());
         drop(pages);
-        heard.iter().for_each(|signal| signal.signal());
+        if let Some(signal) = heard {
+            signal.signal();
+        }
     }
 
     /// Writes a new value, then answers the waits of the page. Runs before anybody else hears of the value.
@@ -215,7 +216,7 @@ pub struct GraphicsServer {
 struct Attached {
     number: u64,
     memory: [MemoryId; 2],
-    /// The one that the client signals, and the one that it waits for.
+    /// The one that the client signals when it begins a wait, and the one that it waits for.
     events: [EventId; 2],
 }
 
@@ -239,13 +240,13 @@ impl GraphicsServer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
     fn driver(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(DriverSession::new(self.graphics.gpu.clone()), call)
+        handle(DriverSession::new(self.graphics.spaces.clone()), call)
     }
     fn display(&mut self, call: &mut Call<'_>) -> Answer {
         handle(DisplaySession::new(self.graphics.refresh.clone()), call)
     }
     fn processor(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(GpuSession::default(), call)
+        handle(GpuSession::new(self.graphics.spaces.clone()), call)
     }
     fn syncpoints(&mut self, call: &mut Call<'_>) -> Answer {
         let session = SyncpointSession {
@@ -290,6 +291,8 @@ impl GraphicsServer {
                 page.set(id, value);
             }
         }
+        let pages = self.graphics.pages.clone();
+        call.kernel.on_signalled(events[0], Box::new(move || pages.look(number)));
         self.attached = Some(Attached { number, memory, events });
         let copies = vec![Give::WritableEvent(events[0]), Give::Event(events[1])];
         Ok(Reply { copies, ..Reply::ok() })
@@ -544,10 +547,11 @@ impl Interface for SyncpointSession {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use nx2_kernel::ipc::{Outcome, Protocol, Request};
+    use nx2_kernel::ipc::{Direction, Outcome, Protocol, Request};
+    use nx2_types::VAddr;
 
     use super::*;
-    use crate::testing::{Counters, FakeGpu, FakeKernel, Probe};
+    use crate::testing::{AT, Counters, FakeGpu, FakeKernel, Probe, buffer};
 
     const PERMISSIONS: [u32; 12] =
         [301, 401, 402, 403, 494, 801, 1101, 1102, 1501, 1502, 1503, 1601];
@@ -627,6 +631,40 @@ mod tests {
         server.all_tried(kernel);
     }
 
+    /// The number comes from one session, the space from another, and the memory from a third.
+    #[test]
+    fn a_game_maps_memory_in_the_space_of_the_driver() {
+        let kernel = &mut FakeKernel::new();
+        let port = Arc::new(FakeGpu::default());
+        let mut server = server(Graphics::new(port.clone()));
+        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
+        let mut gpu: Probe<GpuSession> = server.hands(kernel, 497, &[0; 8]).tipc();
+        let mut jobs: Probe<GpuSession> = gpu.hands(kernel, 22, &[]).tipc();
+        gpu.gives(kernel, 33, &[], &[1, 0, 0, 0]);
+        server.gives(kernel, 434, &[1, 0, 0, 0], &[]);
+        kernel.space.copy_in(VAddr(AT), b"/dev/nvhost-as-gpu\0").expect("mapped");
+        let path = [buffer(0, 19, Direction::In, false)];
+        driver.gives_with(kernel, 0, &[], &path, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        kernel.space.copy_in(VAddr(AT), &[0; 40]).expect("mapped");
+        let parameters = [buffer(0, 40, Direction::In, false)];
+        let allocate = [1, 0, 0, 0, 0x09, 0x41, 0x28, 0x40];
+        driver.gives_with(kernel, 1, &allocate, &parameters, &[0; 4]);
+
+        let ends = [AT, AT + 0x1fff].map(u64::to_le_bytes).concat();
+        jobs.gives(kernel, 101, &ends, &[1, 0, 0, 0]);
+        let mut map = [0; 64];
+        map[0] = 1;
+        map[4..20]
+            .copy_from_slice(&[0x21_0000_0000, 0x21_0000_1fff_u64].map(u64::to_le_bytes).concat());
+        (map[20], map[60]) = (1, 5);
+        jobs.gives(kernel, 211, &map, &[]);
+        let done = gpu.event(kernel, 12, &[5, 0, 0, 0]);
+        assert!(kernel.is_signalled(done));
+        let [(space, 40)] = port.spaces()[..] else { panic!("one space of 40 bits") };
+        port.work(space);
+        assert_eq!(port.page(space, 0x21_0000_1000), Some((PAddr(0x1000), 0)));
+    }
+
     /// Looks at the page at the moment when it is signalled.
     #[test]
     fn whoever_waits_wakes_with_the_new_value_on_the_page() {
@@ -635,7 +673,7 @@ mod tests {
         let (counters, graphics) = (gpu.counters.clone(), Graphics::new(gpu.clone()));
         let mut server = server(graphics);
         let mut session: Probe<SyncpointSession> = server.hands(kernel, 202, &[]).tipc();
-        let ([client, page], [_, answered]) = attach(&mut server, kernel);
+        let ([client, page], [asked, answered]) = attach(&mut server, kernel);
         let main = kernel.space.memory().clone();
         let value = PAddr(page.0 + 0x40 + 7 * 8);
 
@@ -669,15 +707,15 @@ mod tests {
         main.write(bits[0], 1_u64 << 7);
         counters.increment(7);
         assert!(kernel.is_signalled(answered) && !early.load(Ordering::Relaxed));
-        // One that begins after the last increment is answered at the next refresh, and only once.
+        // One that begins after the last increment is answered as soon as the client asks.
         kernel.clear(answered);
         main.write(bits[0], 0_u64);
-        gpu.refresh();
+        kernel.game_signals(asked);
         assert!(kernel.is_signalled(answered));
+        // Nothing is left to answer, and another syncpoint is not its own.
         kernel.clear(answered);
-        gpu.refresh();
-        // The next one is not armed again, and another syncpoint is not its own.
-        kernel.clear(answered);
+        kernel.game_signals(asked);
+        assert!(!kernel.is_signalled(answered));
         counters.increment(8);
         assert!(!kernel.is_signalled(answered));
     }
@@ -770,7 +808,7 @@ mod tests {
     fn a_late_signal_does_not_end_the_next_wait() {
         let kernel = &mut FakeKernel::new();
         let slow = Arc::new(Slow::default());
-        let gpu = FakeGpu { syncpoints: Some(slow.clone()), ..FakeGpu::default() };
+        let gpu = FakeGpu::with(slow.clone());
         let graphics = Graphics::new(Arc::new(gpu));
         let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
         let event = session.event(kernel, 22, &[0; 4]);

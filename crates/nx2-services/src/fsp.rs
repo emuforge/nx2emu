@@ -1,15 +1,17 @@
 //! `fsp-srv`: the game's own files, and its saves. How saves are kept is in [`crate::saves`].
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use nx2_formats::{File, FileTree};
+use nx2_kernel::ipc::Object;
 use nx2_types::ResultCode;
 
 use crate::control::Control;
 use crate::framework::{
-    Answer, Call, Command, Interface, Out, Params, done, fixed, named, real, results,
+    Answer, Call, Command, Interface, Out, Params, done, fixed, named, real, results, token,
 };
-use crate::saves::{Entry, Saves, Shared, Volume, Which, codes, lock, normalize};
+use crate::saves::{Entry, Saves, Shared, Volume, Which, codes, commit_all, lock, normalize};
 
 /// The game's files. A handle that is cheap to clone.
 #[derive(Clone)]
@@ -18,6 +20,16 @@ pub(crate) struct Files {
     pub control: Control,
     pub tree: FileTree,
     pub image: Option<File>,
+    pub systems: Systems,
+}
+
+/// The file systems that the game has open, by the numbers of their sessions.
+#[derive(Clone, Default)]
+pub(crate) struct Systems(Arc<Mutex<BTreeMap<u64, System>>>);
+
+struct System {
+    volume: Weak<Mutex<Volume>>,
+    read_only: bool,
 }
 
 impl Files {
@@ -117,7 +129,7 @@ impl FileService {
     }
     fn own_files(&mut self, call: &mut Call<'_>) -> Answer {
         let volume = Volume::of_game(&self.files.tree);
-        call.session(FileSystem { volume: Arc::new(Mutex::new(volume)), read_only: true })
+        call.session(FileSystem::new(&self.files.systems, Arc::new(Mutex::new(volume)), true))
     }
     fn sd_card(&mut self, _: &mut Call<'_>) -> Answer {
         Err(codes::NO_SD_CARD.into())
@@ -155,13 +167,16 @@ impl FileService {
             Which::Account(_) | Which::Device => unnamed && self.make_saves,
         };
         let volume = self.files.open(which, make, call)?;
-        call.session(FileSystem { volume, read_only: false })
+        call.session(FileSystem::new(&self.files.systems, volume, false))
     }
     fn open_save_to_read(&mut self, call: &mut Call<'_>) -> Answer {
         let mut params = call.params();
         let _space = params.bytes::<1>(1)?;
         let volume = self.files.open(self.attribute(&mut params)?.which, false, call)?;
-        call.session(FileSystem { volume, read_only: true })
+        call.session(FileSystem::new(&self.files.systems, volume, true))
+    }
+    fn commits(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(MultiCommitManager { systems: self.files.systems.clone(), all: Vec::new() })
     }
     fn cache_size(&mut self, call: &mut Call<'_>) -> Answer {
         let index = u16::try_from(call.params().u32()?).map_err(|_| codes::BAD_ARGUMENT)?;
@@ -344,7 +359,7 @@ impl Interface for FileService {
         fixed(1006, "OutputAccessLogToSdCard", 0, 0, Self::nothing),
         fixed(1011, "GetProgramIndexForAccessLog", 0, 8, Self::log_index),
         fixed(1016, "FlushAccessLogOnSdCard", 0, 0, Self::nothing),
-        named(1200, "OpenMultiCommitManager"),
+        real(1200, "OpenMultiCommitManager", 0, 0, Self::commits),
     ];
 }
 
@@ -413,6 +428,53 @@ impl Interface for DataStorage {
 pub struct FileSystem {
     volume: Shared,
     read_only: bool,
+    token: u64,
+    systems: Systems,
+}
+
+impl Drop for FileSystem {
+    fn drop(&mut self) {
+        lock(&self.systems.0).remove(&self.token);
+    }
+}
+
+/// `IMultiCommitManager`: one commit for several saves.
+pub struct MultiCommitManager {
+    systems: Systems,
+    all: Vec<Shared>,
+}
+
+impl MultiCommitManager {
+    /// The game names a file system that it has open: as an object of its domain, or with a handle.
+    fn add(&mut self, call: &mut Call<'_>) -> Answer {
+        let request = call.request;
+        let mut given = request.objects.iter().chain(request.moved).chain(request.copied);
+        let Some(Object::Session(token)) = given.next() else {
+            return Err(codes::BAD_ARGUMENT.into());
+        };
+        let systems = lock(&self.systems.0);
+        let system = systems.get(token).ok_or(codes::BAD_ARGUMENT)?;
+        if system.read_only {
+            return Err(codes::NO_WRITING.into());
+        }
+        let volume = system.volume.upgrade().ok_or(codes::BAD_ARGUMENT)?;
+        // Two sessions can have the same save open.
+        if !self.all.iter().any(|v| Arc::ptr_eq(v, &volume)) {
+            self.all.push(volume);
+        }
+        done()
+    }
+    fn commit(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut volumes: Vec<_> = self.all.iter().map(|volume| lock(volume)).collect();
+        commit_all(&mut volumes).map_err(|error| failed(call, &error))?;
+        done()
+    }
+}
+
+impl Interface for MultiCommitManager {
+    const NAME: &'static str = "IMultiCommitManager";
+    const CMIF: &'static [Command<Self>] =
+        &[real(1, "Add", 0, 0, Self::add), real(2, "Commit", 0, 0, Self::commit)];
 }
 
 /// A path in a buffer, up to its 0.
@@ -422,6 +484,12 @@ fn path(call: &Call<'_>, index: usize) -> Result<String, ResultCode> {
 }
 
 impl FileSystem {
+    fn new(systems: &Systems, volume: Shared, read_only: bool) -> Self {
+        let token = token();
+        let system = System { volume: Arc::downgrade(&volume), read_only };
+        lock(&systems.0).insert(token, system);
+        Self { volume, read_only, token, systems: systems.clone() }
+    }
     fn change(&self) -> Result<MutexGuard<'_, Volume>, ResultCode> {
         if self.read_only { Err(codes::NO_WRITING) } else { Ok(lock(&self.volume)) }
     }
@@ -544,6 +612,9 @@ impl Interface for FileSystem {
         named(15, "QueryEntry"),
         fixed(16, "GetFileSystemAttribute", 0, 0xc0, Self::limits),
     ];
+    fn token(&self) -> u64 {
+        self.token
+    }
 }
 
 const READ: u32 = 1;
@@ -767,6 +838,59 @@ mod tests {
     }
 
     #[test]
+    fn one_commit_for_several_saves() {
+        let (kernel, folder) = (&mut FakeKernel::new(), Scratch::new());
+        let mut fsp = service(&folder);
+        let mut commits: Probe<MultiCommitManager> = fsp.opens(kernel, 1200, &[]);
+        commits.gives(kernel, 2, &[], &[]);
+        let which = [space_and(0, 1, 0), space_and(0, 3, 0)];
+        let mut saves = which.clone().map(|w| fsp.opens::<FileSystem>(kernel, 51, &w));
+        // The same save again, and one that nobody adds.
+        let again: Probe<FileSystem> = fsp.opens(kernel, 51, &which[0]);
+        let cache = space_and(0, 5, 1);
+        let mut other: Probe<FileSystem> = fsp.opens(kernel, 51, &cache);
+        for fs in saves.iter_mut().chain([&mut other]) {
+            write_file(fs, kernel, "/a", b"data");
+        }
+        let object = |fs: &Probe<FileSystem>| Object::Session(fs.session.token());
+        assert_ne!(object(&saves[0]), object(&again));
+        for given in [object(&saves[0]), object(&again)] {
+            commits.objects = vec![given];
+            commits.gives(kernel, 1, &[], &[]);
+        }
+        // Without a domain, it comes as a handle.
+        commits.objects.clear();
+        let handle = [object(&saves[1])];
+        assert_eq!(commits.full(kernel, 1, &[], &[], &handle).result, ResultCode::SUCCESS);
+
+        let own: Probe<FileSystem> = fsp.opens(kernel, 2, &[]);
+        let gone = object(&again);
+        drop(again);
+        for (given, code) in [
+            (object(&own), codes::NO_WRITING),
+            (gone, codes::BAD_ARGUMENT),
+            (Object::Session(0), codes::BAD_ARGUMENT),
+            (Object::Other(1), codes::BAD_ARGUMENT),
+        ] {
+            commits.objects = vec![given];
+            commits.fails(kernel, 1, &[], code);
+        }
+        commits.gives(kernel, 2, &[], &[]);
+        commits.all_tried(kernel);
+        drop((saves, other, fsp));
+
+        let mut fsp = service(&folder);
+        for (which, expected) in
+            [(&which[0], Ok(())), (&which[1], Ok(())), (&cache, Err(codes::NOT_FOUND))]
+        {
+            let mut fs: Probe<FileSystem> = fsp.opens(kernel, 51, which);
+            let path = paths(kernel, ["/a"]);
+            let result = fs.full(kernel, 7, &[], &path, &[]).result;
+            assert_eq!(result, expected.err().unwrap_or_default());
+        }
+    }
+
+    #[test]
     fn a_save_is_written_committed_and_read_again() {
         let (kernel, folder) = (&mut FakeKernel::new(), Scratch::new());
         let mut fsp = service(&folder);
@@ -969,6 +1093,7 @@ mod tests {
         let _: Probe<FileSystem> = fsp.opens(kernel, 53, &space_and(0, 3, 0));
         let _: Probe<TransferProhibiter> = fsp.opens(kernel, 83, &[0; 8]);
         let _: Probe<DataStorage> = fsp.opens(kernel, 200, &[]);
+        let _: Probe<MultiCommitManager> = fsp.opens(kernel, 1200, &[]);
         for command in [202, 203] {
             fsp.fails(kernel, command, &[0; 16], codes::TARGET_NOT_FOUND);
         }
