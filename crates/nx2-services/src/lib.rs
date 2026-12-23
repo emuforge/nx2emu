@@ -18,6 +18,7 @@ mod aoc;
 mod apm;
 mod applet;
 mod background;
+mod channel;
 mod control;
 mod display;
 mod framework;

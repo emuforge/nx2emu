@@ -758,10 +758,11 @@ None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindN
 | 2 | Close | 4 | 4 | works |
 | 3 | Initialize | 0 | 4 | fixed |
 | 4 | QueryEvent | 8 | 4 | works |
+| 11 | Ioctl2 | 8 | 4 | works |
 | 12 | Ioctl3 | 8 | 4 | works |
 | 13 | SetGraphicsFirmwareMemoryMarginEnabled | 0 | 0 | fixed |
 
-None: 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2.
+None: 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools.
 
 ## graphics processor session
 
