@@ -12,7 +12,8 @@ use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, PAddr, ResultCode};
 
 use crate::framework::{
-    Answer, Call, Command, Halt, Interface, Out, done, event, guess, named, open, real, results,
+    Answer, Call, Command, Halt, Interface, Out, done, event, fixed, guess, named, open, real,
+    results,
 };
 use crate::saves::lock;
 
@@ -162,6 +163,7 @@ impl Page {
 pub struct GraphicsServer {
     graphics: Graphics,
     attached: Option<Attached>,
+    registered: bool,
 }
 
 struct Attached {
@@ -173,11 +175,25 @@ struct Attached {
 
 impl GraphicsServer {
     pub(crate) fn new(graphics: Graphics) -> Self {
-        Self { graphics, attached: None }
+        Self { graphics, attached: None, registered: false }
     }
 
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
+    }
+    /// It takes a handle once. What the handle is for is not known.
+    fn register(&mut self, _: &mut Call<'_>) -> Answer {
+        if std::mem::replace(&mut self.registered, true) {
+            return Err(results::UNKNOWN.into());
+        }
+        done()
+    }
+    /// Of the features that the game asks for, all are granted.
+    fn features(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
+    }
+    fn driver(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(DriverSession, call)
     }
     fn syncpoints(&mut self, call: &mut Call<'_>) -> Answer {
         let session = SyncpointSession {
@@ -240,13 +256,13 @@ impl Interface for GraphicsServer {
     const TIPC: &'static [Command<Self>] = &[
         guess(4, "Boot (Switch 2)", 0, 0, Self::nothing),
         guess(5, "Unknown5", 0, 0, Self::nothing),
-        named(11, "RegisterClientHandle"),
+        fixed(11, "RegisterClientHandle", 0, 0, Self::register),
         guess(101, "Unknown101", 0, 0, Self::nothing),
         named(111, "CreateNativeMemory"),
         named(112, "DestroyNativeMemory"),
         named(113, "Unknown113"),
         named(114, "BindNativeMemory"),
-        named(115, "QueryGrantedFeatures"),
+        fixed(115, "QueryGrantedFeatures", 8, 8, Self::features),
         named(120, "Unknown120"),
         named(121, "Unknown121"),
         named(122, "Unknown122"),
@@ -257,7 +273,7 @@ impl Interface for GraphicsServer {
         named(131, "Unknown131"),
         named(133, "Unknown133"),
         named(187, "Unknown187"),
-        named(201, "CheckPermission201"),
+        fixed(201, "CheckPermission201", 0, 0, Self::nothing),
         guess(202, "OpenSyncptSession", 0, 0, Self::syncpoints),
         guess(204, "AttachSyncptMemory", 8, 0, Self::attach),
         named(211, "Unknown211"),
@@ -265,7 +281,7 @@ impl Interface for GraphicsServer {
         named(213, "Unknown213"),
         named(214, "Unknown214"),
         named(215, "Unknown215"),
-        named(301, "CheckPermission301"),
+        fixed(301, "CheckPermission301", 0, 0, Self::nothing),
         named(303, "Unknown303"),
         named(305, "OpenViSession (guessed)"),
         named(311, "CreateFeatureImagePool311"),
@@ -275,9 +291,9 @@ impl Interface for GraphicsServer {
         named(321, "CreateFeatureImagePool321"),
         named(361, "GetFeatureCpuImageDescriptor361"),
         named(391, "CalculateFeatureImagePoolSize391"),
-        named(401, "CheckPermission401"),
-        named(402, "CheckPermission402"),
-        named(403, "CheckPermission403"),
+        fixed(401, "CheckPermission401", 0, 0, Self::nothing),
+        fixed(402, "CheckPermission402", 0, 0, Self::nothing),
+        fixed(403, "CheckPermission403", 0, 0, Self::nothing),
         named(423, "BindNativeGpuMemory"),
         named(424, "Unknown424"),
         named(425, "Unknown425"),
@@ -298,7 +314,7 @@ impl Interface for GraphicsServer {
         named(467, "Unknown467"),
         named(468, "Unknown468"),
         named(493, "Unknown493"),
-        named(494, "CheckPermission494"),
+        fixed(494, "CheckPermission494", 0, 0, Self::nothing),
         named(497, "OpenGpuSession (guessed)"),
         named(601, "CameraInitialize (guessed)"),
         named(602, "OpenCameraContext (guessed)"),
@@ -308,7 +324,7 @@ impl Interface for GraphicsServer {
         named(614, "Unknown614"),
         named(615, "CreateFeatureImagePool615"),
         named(691, "CalculateFeatureImagePoolSize691"),
-        named(801, "CheckPermission801"),
+        fixed(801, "CheckPermission801", 0, 0, Self::nothing),
         named(802, "Unknown802"),
         named(803, "Unknown803"),
         named(811, "CreateFeatureImagePool811"),
@@ -332,8 +348,8 @@ impl Interface for GraphicsServer {
         named(1011, "Unknown1011"),
         named(1012, "Unknown1012"),
         named(1091, "Unknown1091"),
-        named(1101, "CheckPermission1101"),
-        named(1102, "CheckPermission1102"),
+        fixed(1101, "CheckPermission1101", 0, 0, Self::nothing),
+        fixed(1102, "CheckPermission1102", 0, 0, Self::nothing),
         named(1111, "SetFeatureVersion"),
         named(1112, "Unknown1112"),
         named(1113, "Unknown1113"),
@@ -344,12 +360,12 @@ impl Interface for GraphicsServer {
         named(1211, "CreateChatImagePool (guessed)"),
         named(1212, "DestroyFeatureImagePool1212"),
         named(1291, "CalculateChatImagePoolSize (guessed)"),
-        named(1402, "OpenNvsrvSession (guessed)"),
-        named(1501, "CheckPermission1501"),
-        named(1502, "CheckPermission1502"),
-        named(1503, "CheckPermission1503"),
+        guess(1402, "OpenNvsrvSession", 0, 0, Self::driver),
+        fixed(1501, "CheckPermission1501", 0, 0, Self::nothing),
+        fixed(1502, "CheckPermission1502", 0, 0, Self::nothing),
+        fixed(1503, "CheckPermission1503", 0, 0, Self::nothing),
         named(1510, "CalculateRequirements"),
-        named(1601, "CheckPermission1601"),
+        fixed(1601, "CheckPermission1601", 0, 0, Self::nothing),
         named(1602, "Unknown1602"),
         named(1603, "Unknown1603"),
         named(1611, "CreateFeatureImagePool1611"),
@@ -359,6 +375,13 @@ impl Interface for GraphicsServer {
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         self.detach(kernel);
     }
+}
+
+/// The driver's server. None of its commands is known.
+pub struct DriverSession;
+
+impl Interface for DriverSession {
+    const NAME: &'static str = "graphics driver server";
 }
 
 /// The syncpoint server. It names a syncpoint by the inverse of its number.
@@ -481,6 +504,9 @@ mod tests {
     use super::*;
     use crate::testing::{Counters, FakeKernel, Probe};
 
+    const PERMISSIONS: [u32; 12] =
+        [301, 401, 402, 403, 494, 801, 1101, 1102, 1501, 1502, 1503, 1601];
+
     fn graphics() -> (Arc<Counters>, Graphics) {
         let counters = Arc::new(Counters::default());
         (counters.clone(), Graphics::new(counters))
@@ -519,9 +545,19 @@ mod tests {
             counters.increment(3);
         }
         let mut server = server(graphics);
-        for command in [4, 5, 101] {
+        // The first commands of a game, in the order in which one was seen to send them.
+        for command in [4, 11, 101] {
             server.gives(kernel, command, &[], &[]);
         }
+        server.fails(kernel, 11, &[], results::UNKNOWN);
+        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]).tipc();
+        driver.fails(kernel, 0, &[], results::UNKNOWN_COMMAND);
+        server.gives(kernel, 201, &[], &[]);
+        server.gives(kernel, 115, b"features", b"features");
+        for command in PERMISSIONS {
+            server.gives(kernel, command, &[], &[]);
+        }
+        server.gives(kernel, 5, &[], &[]);
         let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
         let ([_, page], _) = attach(&mut server, kernel);
         let words: Vec<u32> =

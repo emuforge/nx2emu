@@ -119,6 +119,7 @@ fn write() -> String {
     section::<fsp::SaveList>(p);
     section::<fsp::TransferProhibiter>(p);
     section::<graphics::GraphicsServer>(p);
+    section::<graphics::DriverSession>(p);
     section::<graphics::SyncpointSession>(p);
     page.push_str("\n## Services that are only opened\n\n");
     page.push_str("A game can connect to these, and each of their commands is an error:\n");
