@@ -148,6 +148,7 @@ dependencies = [
 name = "nx2-jit"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nx2-cpu",
  "nx2-mem",
  "nx2-types",

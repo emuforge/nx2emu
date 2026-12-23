@@ -5,6 +5,7 @@ the picture, sound, cartridges or discs, and controllers. Each
 one says what the part does, how nx2emu emulates it, where its facts are from, and what
 is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 
+- [The processor](processor.md): what the interpreter does, and how it is checked
 - [Game files](game-files.md): `.nx`, `.nup`, `main.npdm` and NSO
 - [The services](services.md): each interface with its commands, and what the answers rest on
 - [Saves](saves.md): how they are kept, and what a commit does
