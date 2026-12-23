@@ -379,6 +379,7 @@ impl SelfController {
     }
     fn exit(&mut self, call: &mut Call<'_>) -> Answer {
         self.0.state().exited = true;
+        call.kernel.exit_process();
         call.journal.say("the game ends itself");
         done()
     }
@@ -1140,9 +1141,9 @@ mod tests {
         own.gives(kernel, 1, &[], &[]);
         assert!(applet.exit_locked());
         own.gives(kernel, 2, &[], &[]);
-        assert!(!applet.exit_locked() && !applet.exited());
+        assert!(!applet.exit_locked() && !applet.exited() && !kernel.ended);
         own.gives(kernel, 0, &[], &[]);
-        assert!(applet.exited());
+        assert!(applet.exited() && kernel.ended);
         own.gives(kernel, 3, &[], &[]);
         own.gives(kernel, 4, &[], &[]);
         own.fails(kernel, 4, &[], FATAL_SECTIONS);

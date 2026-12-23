@@ -42,6 +42,8 @@ pub use language::LANGUAGES;
 pub struct Config {
     /// The graphics processor.
     pub gpu: Arc<dyn GpuPort>,
+    /// The program's number.
+    pub program_id: u64,
     /// The game's data.
     pub romfs: FileTree,
     /// Its control data.
@@ -151,7 +153,7 @@ impl Console {
         }
     }
 
-    /// What the services have to say, and where `strict` stopped.
+    /// What the services have to say.
     #[must_use]
     pub fn journal(&self) -> &Journal {
         &self.journal
@@ -225,7 +227,7 @@ fn test_console() -> Console {
     let control = FileTree([("control.nacp".to_owned(), Arc::new(data) as _)].into());
     let gpu = Arc::new(testing::NoGpu);
     let (romfs, saves) = (FileTree::default(), std::path::PathBuf::new());
-    Console::new(Config { gpu, romfs, control, saves, strict: false })
+    Console::new(Config { gpu, program_id: 0x1234, romfs, control, saves, strict: false })
 }
 
 #[cfg(test)]
@@ -263,10 +265,13 @@ mod tests {
                     buffers: &[],
                     pid: None,
                 };
-                let Outcome::Reply(reply) = session.request(&request, kernel) else {
-                    panic!("it waits")
-                };
-                assert_eq!(reply.result, framework::results::UNKNOWN_COMMAND);
+                match session.request(&request, kernel) {
+                    Outcome::Reply(reply) if !strict => {
+                        assert_eq!(reply.result, framework::results::UNKNOWN_COMMAND);
+                    }
+                    Outcome::Stop(why) if strict => assert!(why.ends_with("is not answered")),
+                    _ => panic!("strict: {strict}"),
+                }
             }
             assert_eq!(
                 journal.take_lines(),
@@ -276,8 +281,6 @@ mod tests {
                     "set 0 (TIPC): unknown is not answered",
                 ]
             );
-            let stop = journal.stop().map(|s| (s.interface, s.command, s.name));
-            assert_eq!(stop, strict.then_some(("set", 7, Some("GetKeyCodeMap"))));
         }
     }
 

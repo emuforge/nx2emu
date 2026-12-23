@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use nx2_kernel::ipc::{KernelCalls, Outcome, Protocol, Reply, Request, Session};
+use nx2_kernel::ipc::{KernelCalls, Outcome, Protocol, Request, Session};
 use nx2_types::ResultCode;
 
-use crate::framework::{Interface, Journal, Unanswered, open, results};
+use crate::framework::{Interface, Journal, Unanswered, open};
 
 const ALREADY_REGISTERED: ResultCode = ResultCode::new(21, 4);
 const NOT_REGISTERED: ResultCode = ResultCode::new(21, 7);
@@ -85,8 +85,7 @@ impl Session for NotWritten {
             protocol: request.protocol,
             command: request.command,
             name: None,
-        });
-        Outcome::Reply(Reply::error(results::UNKNOWN_COMMAND))
+        })
     }
 }
 

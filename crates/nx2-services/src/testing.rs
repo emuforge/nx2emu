@@ -51,6 +51,8 @@ pub struct FakeKernel {
     memories: Table<MemoryKind>,
     pieces: HashMap<MemoryId, Vec<(PAddr, u64)>>,
     next: u64,
+    /// Whether a service ended the process.
+    pub ended: bool,
 }
 
 impl FakeKernel {
@@ -69,6 +71,7 @@ impl FakeKernel {
             memories: Table::default(),
             pieces: HashMap::new(),
             next: 0x1_0000,
+            ended: false,
         }
     }
     pub fn seconds_pass(&self, seconds: u64) {
@@ -86,7 +89,7 @@ impl KernelCalls for FakeKernel {
     fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
-    fn create_event(&mut self, _manual: bool) -> EventId {
+    fn create_event(&mut self) -> EventId {
         let event = self.names.insert(EventKind);
         self.flags.insert(event, Arc::new(Flag(AtomicBool::new(false))));
         event
@@ -122,6 +125,18 @@ impl KernelCalls for FakeKernel {
     }
     fn allocate_system(&mut self, _size: u64) -> Result<Vec<(PAddr, u64)>, ResultCode> {
         unreachable!("no service here takes memory of the system")
+    }
+    fn free_system(&mut self, _pieces: &[(PAddr, u64)]) {
+        unreachable!("no service here takes memory of the system")
+    }
+    fn keep_memory(&mut self, _memory: MemoryId) {
+        unreachable!("no service here keeps the game's memory")
+    }
+    fn release_memory(&mut self, _memory: MemoryId) {
+        unreachable!("no service here keeps the game's memory")
+    }
+    fn exit_process(&mut self) {
+        self.ended = true;
     }
 }
 
@@ -188,6 +203,7 @@ impl<T: Interface> Probe<T> {
         match self.session.request(&request, kernel) {
             Outcome::Reply(reply) => reply,
             Outcome::Pending(_) => panic!("{} {command} waits", T::NAME),
+            Outcome::Stop(why) => panic!("{why}"),
         }
     }
 
@@ -301,6 +317,21 @@ impl GpuPort for NoGpu {
         unreachable!()
     }
     fn present(&self, _: Present) {
+        unreachable!()
+    }
+    fn set_kind(&self, _: SpaceId, _: GpuVa, _: u64, _: u8) {
+        unreachable!()
+    }
+    fn after(&self, _: SpaceId, _: Box<dyn FnOnce() + Send>) {
+        unreachable!()
+    }
+    fn on_channel_error(&self, _: u32, _: Box<dyn FnOnce() + Send>) {
+        unreachable!()
+    }
+    fn time(&self) -> u64 {
+        unreachable!()
+    }
+    fn on_refresh(&self, _: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
         unreachable!()
     }
 }

@@ -155,7 +155,6 @@ impl std::fmt::Display for Unanswered {
 struct Pages {
     seen: HashSet<Unanswered>,
     lines: VecDeque<String>,
-    stop: Option<Unanswered>,
 }
 
 /// What the services have to say to the developer. A handle that is cheap to clone.
@@ -192,22 +191,16 @@ impl Journal {
         self.pages().lines.drain(..).collect()
     }
 
-    /// With `strict`, the first command that nothing answered. The machine has to stop there.
-    #[must_use]
-    pub fn stop(&self) -> Option<Unanswered> {
-        self.pages().stop
-    }
-
-    pub(crate) fn unanswered(&self, what: Unanswered) {
-        let mut pages = self.pages();
-        if self.strict {
-            pages.stop.get_or_insert(what);
-        }
-        let new = pages.seen.insert(what);
-        drop(pages);
+    /// What becomes of a command that nothing answers: an error for the game, or the end with `strict`.
+    pub(crate) fn unanswered(&self, what: Unanswered) -> Outcome {
+        let new = self.pages().seen.insert(what);
         if new {
             self.say(what.to_string());
         }
+        if self.strict {
+            return Outcome::Stop(what.to_string());
+        }
+        Outcome::Reply(Reply::error(results::UNKNOWN_COMMAND))
     }
 }
 
@@ -234,13 +227,12 @@ impl<T: Interface> Session for Open<T> {
     fn request(&mut self, request: &Request<'_>, kernel: &mut dyn KernelCalls) -> Outcome {
         let command = find::<T>(request.protocol, request.command);
         let Some((command, (_, handler))) = command.and_then(|c| Some((c, c.handler?))) else {
-            self.journal.unanswered(Unanswered {
+            return self.journal.unanswered(Unanswered {
                 interface: T::NAME,
                 protocol: request.protocol,
                 command: request.command,
                 name: command.map(|c| c.name),
             });
-            return Outcome::Reply(Reply::error(results::UNKNOWN_COMMAND));
         };
         if request.data.len() < command.input {
             self.journal.say(format!(
@@ -522,7 +514,7 @@ impl<K: PartialEq> Events<K> {
         if let Some((_, event)) = self.0.iter().find(|(k, _)| *k == key) {
             return (*event, false);
         }
-        let event = kernel.create_event(true);
+        let event = kernel.create_event();
         self.0.push((key, event));
         (event, true)
     }
@@ -551,7 +543,7 @@ mod tests {
             Out::new().bool(flag).i64(long).u8(byte).reply()
         }
         fn wait(&mut self, call: &mut Call<'_>) -> Answer {
-            Err(Halt::Wait(call.kernel.create_event(true)))
+            Err(Halt::Wait(call.kernel.create_event()))
         }
         fn copy(&mut self, call: &mut Call<'_>) -> Answer {
             let data = call.read(0)?;

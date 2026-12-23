@@ -28,6 +28,9 @@ pub enum SubmitError {
     NoSpace,
 }
 
+/// Gets the number and the new value of a syncpoint.
+pub type Watcher = Arc<dyn Fn(u32, u32) + Send + Sync>;
+
 /// The counters that the processor and the graphics processor both wait on. Every method can be called from any thread.
 pub trait Syncpoints: Send + Sync {
     /// Takes a free one, or `None` when all are used.
@@ -36,8 +39,11 @@ pub trait Syncpoints: Send + Sync {
     fn free(&self, id: u32);
     /// Its value now.
     fn value(&self, id: u32) -> u32;
-    /// Adds one.
+    /// Adds one. Fences can be raised with this from any thread, as for an image that is free again.
     fn increment(&self, id: u32);
+    /// Calls `f` with the number and the new value of each increment, before anything that waits for it hears of it.
+    /// One at a time for each syncpoint. `f` is short and does not wait.
+    fn watch(&self, f: Option<Watcher>);
     /// Calls `f` once when the fence is reached, on the thread that reaches it, or now when it is already. `f` is short
     /// and does not wait. The number takes it back with [`Syncpoints::cancel`].
     fn on_reached(&self, fence: Fence, f: Box<dyn FnOnce() + Send>) -> u64;
@@ -74,6 +80,8 @@ pub struct Present {
     pub fences: Vec<Fence>,
     /// Called once the images can be written again, on any thread.
     pub released: Box<dyn FnOnce() + Send>,
+    /// Called with the time when the picture is first on the display, in ticks of the console's clock, on any thread.
+    pub shown: Box<dyn FnOnce(u64) + Send>,
 }
 
 /// The graphics processor, as the services see it. No method waits for work to be done.
@@ -84,16 +92,28 @@ pub trait GpuPort: Send + Sync {
     fn create_space(&self, bits: u32) -> SpaceId;
     /// Takes it away.
     fn destroy_space(&self, space: SpaceId);
-    /// Maps memory, over whatever was there. In order with the command lists of all channels.
+    /// Maps memory, over whatever was there. In order with the command lists of all channels. With [`MapFlags::sparse`],
+    /// `physical` means nothing.
     fn map(&self, space: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags);
-    /// Takes a mapping away. `sparse` leaves the range reserved, so that reads give zero.
+    /// Takes a mapping away, in order with the command lists. `sparse` leaves the range reserved, so that reads give zero.
+    /// Without it the range is empty, also where it was sparse.
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool);
+    /// Changes the page kind of what is mapped in the range. In order with the command lists.
+    fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8);
+    /// Calls `f` once all work and mapping that was handed in for the space before is done, on any thread.
+    fn after(&self, space: SpaceId, f: Box<dyn FnOnce() + Send>);
     /// Opens a channel, and returns its number.
     fn open_channel(&self, space: SpaceId) -> u32;
     /// Closes it. Work that was handed in is still done.
     fn close_channel(&self, channel: u32);
     /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached.
     fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError>;
+    /// Calls `f` when a channel cannot go on: its command list did something that is not allowed.
+    fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>);
+    /// The graphics processor's time in nanoseconds, as its reports give it.
+    fn time(&self) -> u64;
     /// Hands in a picture.
     fn present(&self, present: Present);
+    /// Calls `f` at each refresh of the display, with the time in ticks of the console's clock.
+    fn on_refresh(&self, f: Option<Arc<dyn Fn(u64) + Send + Sync>>);
 }

@@ -201,7 +201,7 @@ impl Applet {
         if let Some(known) = state.known.iter().find(|k| k.what == what) {
             return (known.event, false);
         }
-        let event = kernel.create_event(true);
+        let event = kernel.create_event();
         let signal = kernel.signaller(event);
         state.known.push(Known { what, event, signal });
         drop(state);
