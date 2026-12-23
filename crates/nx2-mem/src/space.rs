@@ -202,6 +202,11 @@ impl AddressSpace {
         })
     }
 
+    /// Whether `size` bytes can be accessed for `kind`, without doing it.
+    pub fn check(&self, at: VAddr, size: usize, kind: FaultKind) -> Result<(), Fault> {
+        self.each_page(at, size, kind, |_, _| {})
+    }
+
     /// Reads one value.
     pub fn read<T: Pod>(&self, at: VAddr) -> Result<T, Fault> {
         let mut value = T::zeroed();
@@ -334,6 +339,11 @@ mod tests {
         assert_eq!(space.write(BASE.add(0xffc), 0u64), Err(fault(0x1000, FaultKind::Write)));
         assert_eq!(space.read::<u64>(BASE.add(0x1ffc)), Err(fault(0x2000, FaultKind::Read)));
         assert_eq!(space.fetch(BASE, &mut [0; 4]), Err(fault(0, FaultKind::Execute)));
+        assert_eq!(
+            space.check(BASE.add(0xff8), 16, FaultKind::Write),
+            Err(fault(0x1000, FaultKind::Write))
+        );
+        assert_eq!(space.check(BASE.add(0xff8), 16, FaultKind::Read), Ok(()));
     }
 
     #[test]

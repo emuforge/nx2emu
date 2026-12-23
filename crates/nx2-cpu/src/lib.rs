@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod context;
+mod decoder;
 mod interpreter;
 
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use nx2_mem::Fault;
 use nx2_types::VAddr;
 
 pub use context::{Exclusive, ThreadContext};
+pub use decoder::{Op, decode};
 pub use interpreter::Interpreter;
 
 /// Why [`Cpu::run`] returned.

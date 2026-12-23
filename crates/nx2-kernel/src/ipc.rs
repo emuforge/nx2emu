@@ -98,6 +98,8 @@ pub enum Give {
     WritableEvent(EventId),
     /// A handle for memory.
     Memory(MemoryId),
+    /// A session of its own, with a copied handle. The graphics server's sessions are given like this.
+    Session(Box<dyn Session>),
 }
 
 /// An answer.
@@ -138,6 +140,8 @@ pub enum Outcome {
     Reply(Reply),
     /// Ask again when this event is signalled. The caller's thread waits until then.
     Pending(EventId),
+    /// The machine stops here with [`crate::Stopped::Unknown`], and the caller gets no answer. For `strict`.
+    Stop(String),
 }
 
 /// What the kernel does for a service while it answers.
@@ -146,8 +150,8 @@ pub trait KernelCalls {
     fn memory(&self) -> &AddressSpace;
     /// Time.
     fn clock(&self) -> &Arc<dyn Clock>;
-    /// A new event. One that is not `manual` is cleared by the wait that it ends.
-    fn create_event(&mut self, manual: bool) -> EventId;
+    /// A new event. It stays signalled until it is cleared.
+    fn create_event(&mut self) -> EventId;
     /// What signals an event later, from any thread.
     fn signaller(&self, event: EventId) -> Arc<dyn Signal>;
     /// Signals an event now.
@@ -164,10 +168,21 @@ pub trait KernelCalls {
         size: u64,
         caller_writes: bool,
     ) -> Result<MemoryId, ResultCode>;
-    /// Where memory with a handle is in main memory, in pieces of address and size.
+    /// Where memory with a handle is in main memory, in pieces of address and size. They stay valid while the service keeps
+    /// the memory, from [`KernelCalls::keep_memory`] to [`KernelCalls::release_memory`].
     fn memory_pieces(&self, memory: MemoryId) -> Vec<(nx2_types::PAddr, u64)>;
     /// Memory of the system's part, for what a service keeps for the game, in pieces.
+    ///
+    /// [`KernelCalls::free_system`] gives them back.
     fn allocate_system(&mut self, size: u64) -> Result<Vec<(nx2_types::PAddr, u64)>, ResultCode>;
+    /// Gives back what [`KernelCalls::allocate_system`] gave.
+    fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]);
+    /// Keeps memory that came with a request, also after the caller closes its handle.
+    fn keep_memory(&mut self, memory: MemoryId);
+    /// Ends that.
+    fn release_memory(&mut self, memory: MemoryId);
+    /// Ends the process once the request is answered.
+    fn exit_process(&mut self);
 }
 
 /// Signals one event from any thread.
