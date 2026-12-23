@@ -11,6 +11,7 @@ use nx2_gpu::{GpuPort, SpaceId};
 use nx2_kernel::ipc::{Give, KernelCalls, Reply};
 
 use crate::framework::{Answer, Call, Command, Events, Interface, Out, done, fixed, named, real};
+use crate::spaces::{END, Spaces};
 
 /// The driver's own results.
 mod codes {
@@ -32,7 +33,7 @@ enum Device {
 
 /// The driver's server, with the commands of `nvdrv` in the older form.
 pub struct DriverSession {
-    gpu: Arc<dyn GpuPort>,
+    spaces: Arc<Spaces>,
     devices: BTreeMap<u32, Device>,
     next: u32,
     events: Events<(u32, u32)>,
@@ -99,13 +100,12 @@ fn characteristics() -> [u32; 0x34] {
     words
 }
 
-/// The last graphics address that a game may use, and the bits of the space around it.
-const END: u64 = 0xc0_0000_0000;
+/// The bits of the largest address space.
 const MOST_BITS: u32 = 49;
 
 impl DriverSession {
-    pub(crate) fn new(gpu: Arc<dyn GpuPort>) -> Self {
-        Self { gpu, devices: BTreeMap::new(), next: 1, events: Events::default() }
+    pub(crate) fn new(spaces: Arc<Spaces>) -> Self {
+        Self { spaces, devices: BTreeMap::new(), next: 1, events: Events::default() }
     }
 
     fn open(&mut self, call: &mut Call<'_>) -> Answer {
@@ -129,7 +129,7 @@ impl DriverSession {
     fn close_device(&mut self, call: &mut Call<'_>) -> Answer {
         let device = self.devices.remove(&call.params().u32()?);
         if let Some(Device::Space(Some(space))) = device {
-            self.gpu.destroy_space(space);
+            self.spaces.destroy(space);
         }
         Out::new().u32(if device.is_some() { codes::OK } else { codes::NOT_IMPLEMENTED }).reply()
     }
@@ -163,8 +163,10 @@ impl DriverSession {
         let mut data = Data { parameters, extra: vec![0; extra] };
         let result = match self.devices.get_mut(&number) {
             None => Some(Err(codes::NOT_IMPLEMENTED)),
-            Some(Device::Processor) => processor(&*self.gpu, ioctl as u16, &mut data),
-            Some(Device::Space(space)) => address_space(&*self.gpu, space, ioctl as u16, &mut data),
+            Some(Device::Processor) => processor(&*self.spaces.gpu, ioctl as u16, &mut data),
+            Some(Device::Space(space)) => {
+                address_space(&self.spaces, space, ioctl as u16, &mut data)
+            }
         };
         let Some(result) = result else {
             let (group, number) = (char::from((ioctl >> 8) as u8), ioctl & 0xff);
@@ -245,7 +247,7 @@ fn processor(gpu: &dyn GpuPort, ioctl: u16, data: &mut Data) -> Said {
 }
 
 fn address_space(
-    gpu: &dyn GpuPort,
+    spaces: &Spaces,
     space: &mut Option<SpaceId>,
     ioctl: u16,
     data: &mut Data,
@@ -257,7 +259,7 @@ fn address_space(
         if space.is_some() {
             return Err(codes::BAD_STATE);
         }
-        *space = Some(gpu.create_space(bits));
+        *space = Some(spaces.create(bits));
         Ok(())
     })
 }
@@ -293,7 +295,7 @@ impl Interface for DriverSession {
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         for device in std::mem::take(&mut self.devices).into_values() {
             if let Device::Space(Some(space)) = device {
-                self.gpu.destroy_space(space);
+                self.spaces.destroy(space);
             }
         }
         self.events.close(kernel);
@@ -311,7 +313,7 @@ mod tests {
     use crate::testing::{AT, FakeGpu, FakeKernel, Probe, buffer, memory};
 
     fn session() -> Probe<DriverSession> {
-        Probe::new(DriverSession::new(Arc::new(FakeGpu::default())))
+        Probe::new(DriverSession::new(Arc::new(Spaces::new(Arc::new(FakeGpu::default())))))
     }
 
     /// Opens a device, and returns its number and the result.
@@ -387,11 +389,11 @@ mod tests {
         assert_eq!(d.journal.take_lines(), ["driver call 'G' 0xaa (0xc00447aa)"]);
     }
 
-    /// Without the space itself, as only `nx2-gpu` can make a number for one.
     #[test]
     fn an_address_space_that_is_asked_for() {
         let kernel = &mut FakeKernel::new();
-        let mut driver = session();
+        let gpu = Arc::new(FakeGpu::default());
+        let mut driver = Probe::new(DriverSession::new(Arc::new(Spaces::new(gpu.clone()))));
         let d = &mut driver;
         device(d, kernel, "/dev/nvhost-as-gpu");
         let allocate = |big_page: u32, end: u64| {
@@ -402,13 +404,22 @@ mod tests {
             assert_eq!(result, codes::BAD_VALUE);
         }
         assert_eq!(send(d, kernel, (1, 0x4018_4109), &[0; 6], 0).0, codes::BAD_PARAMETER);
-        for (end, bits) in [(0, 40), (0x80_0000_0000, 40), (1 << 41, 41), (1 << 49, 49)] {
-            let words = allocate(0x1_0000, end);
-            let parameters = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(space_bits(&Data { parameters, extra: vec![] }), Ok(bits));
+        for (number, (end, bits)) in
+            (2..).zip([(1 << 49, 49), (1 << 41, 41), (0x80_0000_0000, 40), (0, 40)])
+        {
+            device(d, kernel, "/dev/nvhost-as-gpu");
+            for result in [codes::OK, codes::BAD_STATE] {
+                let words = allocate(0x1_0000, end);
+                assert_eq!(send(d, kernel, (number, 0x4028_4109), &words, 0).0, result);
+            }
+            assert_eq!(gpu.spaces().len(), usize::from(number) - 1);
+            assert_eq!(gpu.spaces().last().map(|(_, bits)| *bits), Some(bits));
         }
-        d.gives(kernel, 2, &[1, 0, 0, 0], &[0; 4]);
-        d.gives(kernel, 2, &[1, 0, 0, 0], &[1, 0, 0, 0]);
+        d.gives(kernel, 2, &[2, 0, 0, 0], &[0; 4]);
+        d.gives(kernel, 2, &[2, 0, 0, 0], &[1, 0, 0, 0]);
+        assert_eq!(gpu.spaces().len(), 3);
+        d.session.close(kernel);
+        assert!(gpu.spaces().is_empty());
     }
 
     #[test]
@@ -436,7 +447,7 @@ mod tests {
     fn an_unknown_device_stops_a_strict_console() {
         let kernel = &mut FakeKernel::new();
         kernel.space.copy_in(VAddr(AT), b"/dev/none").expect("mapped");
-        let driver = DriverSession::new(Arc::new(FakeGpu::default()));
+        let driver = DriverSession::new(Arc::new(Spaces::new(Arc::new(FakeGpu::default()))));
         let request = Request {
             protocol: Protocol::Cmif,
             command: 0,

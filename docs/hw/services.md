@@ -777,11 +777,16 @@ In the shorter form of messages (TIPC).
 | 33 | Unknown33 | 0 | 4 | guess |
 | 41 | CreateGraphicsDevice | 24 | 4 | works |
 | 42 | DestroyGraphicsDevice | 4 | 0 | works |
+| 101 | CreateGpuAccessibleMemory | 16 | 4 | guess |
+| 102 | DestroyGpuAccessibleMemory | 8 | 0 | guess |
 | 201 | GetUserPartition | 0 | 16 | guess |
 | 202 | GetGsvPartition | 0 | 16 | guess |
 | 203 | GetVaRange | 0 | 24 | guess |
+| 211 | NormalMapGpuMemory4K | 64 | 0 | guess |
+| 212 | NormalModifyMemoryKind4K | 36 | 4 | guess |
+| 213 | NormalUnmapGpuMemory4K | 28 | 0 | guess |
 
-None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 101 CreateGpuAccessibleMemory, 102 DestroyGpuAccessibleMemory (guessed), 211 NormalMapGpuMemory4K, 212 NormalModifyMemoryKind4K, 213 NormalUnmapGpuMemory4K, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
 
 ## display session
 

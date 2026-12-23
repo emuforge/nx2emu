@@ -37,6 +37,7 @@ mod prepo;
 mod saves;
 mod set;
 mod sm;
+mod spaces;
 #[cfg(test)]
 mod testing;
 mod time;

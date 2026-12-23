@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SubmitError, Syncpoints, Watcher};
+use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints, Watcher};
 use nx2_kernel::ipc::{
     Buffer, Direction, EventId, EventKind, Give, KernelCalls, MemoryId, MemoryKind, Object,
     Outcome, Protocol, Reply, Request, Session, Signal,
@@ -401,21 +401,90 @@ impl Syncpoints for Counters {
     }
 }
 
-/// A graphics processor that has only its syncpoints.
+/// Something that a space has still to do.
+enum Work {
+    Map(GpuVa, PAddr, u64, MapFlags),
+    Unmap(GpuVa, u64),
+    Kind(GpuVa, u64, u8),
+    Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A space and its pages, as the graphics processor sees them now.
+struct FakeSpace {
+    bits: u32,
+    pages: HashMap<u64, (PAddr, u8)>,
+    work: Vec<Work>,
+}
+
+/// A graphics processor that has its syncpoints and its address spaces, which work only when the test says so.
 #[derive(Default)]
 pub struct FakeGpu {
     pub counters: Arc<Counters>,
     /// Others than the counters.
-    pub syncpoints: Option<Arc<dyn Syncpoints>>,
+    syncpoints: Option<Arc<dyn Syncpoints>>,
     pub refresher: Mutex<Option<Refresher>>,
+    names: Mutex<Table<SpaceKind>>,
+    spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl FakeGpu {
+    pub fn with(syncpoints: Arc<dyn Syncpoints>) -> Self {
+        Self { syncpoints: Some(syncpoints), ..Self::default() }
+    }
+
     pub fn refresh(&self) {
         let refresh = self.refresher.lock().expect("no test failed in it").clone();
         refresh.expect("somebody listens")(0);
+    }
+
+    /// The space with the most bits first.
+    pub fn spaces(&self) -> Vec<(SpaceId, u32)> {
+        let spaces = self.spaces.lock().expect("no test failed in it");
+        let mut all: Vec<_> = spaces.iter().map(|(id, space)| (*id, space.bits)).collect();
+        all.sort_by_key(|(_, bits)| std::cmp::Reverse(*bits));
+        all
+    }
+
+    /// One space does all that it was given.
+    pub fn work(&self, id: SpaceId) {
+        let mut calls = Vec::new();
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        let space = spaces.get_mut(&id).expect("it is there");
+        let pages = |at: GpuVa, size: u64| {
+            assert!(at.0.is_multiple_of(0x1000) && size.is_multiple_of(0x1000) && size != 0);
+            (0..size / 0x1000).map(move |n| (at.0 / 0x1000 + n, n * 0x1000))
+        };
+        for work in space.work.drain(..) {
+            match work {
+                Work::Map(at, physical, size, flags) => space
+                    .pages
+                    .extend(pages(at, size).map(|(page, n)| (page, (physical.add(n), flags.kind)))),
+                Work::Unmap(at, size) => pages(at, size).for_each(|(page, _)| {
+                    space.pages.remove(&page);
+                }),
+                Work::Kind(at, size, kind) => pages(at, size).for_each(|(page, _)| {
+                    if let Some(page) = space.pages.get_mut(&page) {
+                        page.1 = kind;
+                    }
+                }),
+                Work::Call(f) => calls.push(f),
+            }
+        }
+        drop(spaces);
+        calls.into_iter().for_each(|call| call());
+    }
+
+    /// Where a graphics address leads, and its page kind.
+    pub fn page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
+        let spaces = self.spaces.lock().expect("no test failed in it");
+        spaces[&id].pages.get(&(at / 0x1000)).copied()
+    }
+
+    fn give(&self, id: SpaceId, work: Work) {
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        spaces.get_mut(&id).expect("it is there").work.push(work);
     }
 }
 
@@ -423,17 +492,22 @@ impl GpuPort for FakeGpu {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.syncpoints.clone().unwrap_or_else(|| self.counters.clone())
     }
-    fn create_space(&self, _: u32) -> SpaceId {
-        unreachable!("only nx2-gpu can make a SpaceId")
+    fn create_space(&self, bits: u32) -> SpaceId {
+        let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);
+        let space = FakeSpace { bits, pages: HashMap::new(), work: Vec::new() };
+        self.spaces.lock().expect("no test failed in it").insert(id, space);
+        id
     }
-    fn destroy_space(&self, _: SpaceId) {
-        unreachable!()
+    fn destroy_space(&self, id: SpaceId) {
+        self.work(id);
+        self.spaces.lock().expect("no test failed in it").remove(&id);
     }
-    fn map(&self, _: SpaceId, _: GpuVa, _: PAddr, _: u64, _: MapFlags) {
-        unreachable!()
+    fn map(&self, id: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags) {
+        self.give(id, Work::Map(at, physical, size, flags));
     }
-    fn unmap(&self, _: SpaceId, _: GpuVa, _: u64, _: bool) {
-        unreachable!()
+    fn unmap(&self, id: SpaceId, at: GpuVa, size: u64, sparse: bool) {
+        assert!(!sparse);
+        self.give(id, Work::Unmap(at, size));
     }
     fn open_channel(&self, _: SpaceId) -> u32 {
         unreachable!()
@@ -450,11 +524,11 @@ impl GpuPort for FakeGpu {
     fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
         unreachable!()
     }
-    fn set_kind(&self, _: SpaceId, _: GpuVa, _: u64, _: u8) {
-        unreachable!()
+    fn set_kind(&self, id: SpaceId, at: GpuVa, size: u64, kind: u8) {
+        self.give(id, Work::Kind(at, size, kind));
     }
-    fn after(&self, _: SpaceId, _: Box<dyn FnOnce() + Send>) {
-        unreachable!()
+    fn after(&self, id: SpaceId, f: Box<dyn FnOnce() + Send>) {
+        self.give(id, Work::Call(f));
     }
     fn on_channel_error(&self, _: u32, _: Box<dyn FnOnce() + Send>) {
         unreachable!()

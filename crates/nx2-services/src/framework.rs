@@ -204,6 +204,14 @@ impl Journal {
         self.pages().lines.drain(..).collect()
     }
 
+    /// Adds a line that was not there before. Of very many different ones, only the first.
+    pub(crate) fn once(&self, what: String) {
+        let seen = &mut self.pages().missing;
+        if seen.len() < Self::KEPT && seen.insert(what.clone()) {
+            self.say(what);
+        }
+    }
+
     /// The same for something inside of a command, such as a driver's call. The command goes on with its own error.
     pub(crate) fn missing(&self, what: String) -> Result<(), Halt> {
         if self.pages().missing.insert(what.clone()) {

@@ -19,6 +19,7 @@ use crate::framework::{
 use crate::gpu_session::GpuSession;
 use crate::nvdrv::DriverSession;
 use crate::saves::lock;
+use crate::spaces::Spaces;
 
 /// Bytes of an answer that is all zeros.
 pub(crate) const ZEROS: usize = 128;
@@ -33,8 +34,8 @@ pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
 /// What all sessions of the graphics server share. A handle that is cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Graphics {
-    pub gpu: Arc<dyn GpuPort>,
     pub refresh: Arc<Refresh>,
+    pub spaces: Arc<Spaces>,
     syncpoints: Arc<dyn Syncpoints>,
     pages: Arc<Pages>,
 }
@@ -48,7 +49,7 @@ impl Graphics {
         let refresh = Arc::new(Refresh::default());
         let events = refresh.clone();
         gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
-        Self { gpu, refresh, syncpoints, pages }
+        Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages }
     }
 }
 
@@ -239,13 +240,13 @@ impl GraphicsServer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
     fn driver(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(DriverSession::new(self.graphics.gpu.clone()), call)
+        handle(DriverSession::new(self.graphics.spaces.clone()), call)
     }
     fn display(&mut self, call: &mut Call<'_>) -> Answer {
         handle(DisplaySession::new(self.graphics.refresh.clone()), call)
     }
     fn processor(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(GpuSession::default(), call)
+        handle(GpuSession::new(self.graphics.spaces.clone()), call)
     }
     fn syncpoints(&mut self, call: &mut Call<'_>) -> Answer {
         let session = SyncpointSession {
@@ -546,10 +547,11 @@ impl Interface for SyncpointSession {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use nx2_kernel::ipc::{Outcome, Protocol, Request};
+    use nx2_kernel::ipc::{Direction, Outcome, Protocol, Request};
+    use nx2_types::VAddr;
 
     use super::*;
-    use crate::testing::{Counters, FakeGpu, FakeKernel, Probe};
+    use crate::testing::{AT, Counters, FakeGpu, FakeKernel, Probe, buffer};
 
     const PERMISSIONS: [u32; 12] =
         [301, 401, 402, 403, 494, 801, 1101, 1102, 1501, 1502, 1503, 1601];
@@ -627,6 +629,40 @@ mod tests {
         assert_eq!((kernel.kept.len(), kernel.events()), (0, 0));
         counters.increment(3);
         server.all_tried(kernel);
+    }
+
+    /// The number comes from one session, the space from another, and the memory from a third.
+    #[test]
+    fn a_game_maps_memory_in_the_space_of_the_driver() {
+        let kernel = &mut FakeKernel::new();
+        let port = Arc::new(FakeGpu::default());
+        let mut server = server(Graphics::new(port.clone()));
+        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
+        let mut gpu: Probe<GpuSession> = server.hands(kernel, 497, &[0; 8]).tipc();
+        let mut jobs: Probe<GpuSession> = gpu.hands(kernel, 22, &[]).tipc();
+        gpu.gives(kernel, 33, &[], &[1, 0, 0, 0]);
+        server.gives(kernel, 434, &[1, 0, 0, 0], &[]);
+        kernel.space.copy_in(VAddr(AT), b"/dev/nvhost-as-gpu\0").expect("mapped");
+        let path = [buffer(0, 19, Direction::In, false)];
+        driver.gives_with(kernel, 0, &[], &path, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        kernel.space.copy_in(VAddr(AT), &[0; 40]).expect("mapped");
+        let parameters = [buffer(0, 40, Direction::In, false)];
+        let allocate = [1, 0, 0, 0, 0x09, 0x41, 0x28, 0x40];
+        driver.gives_with(kernel, 1, &allocate, &parameters, &[0; 4]);
+
+        let ends = [AT, AT + 0x1fff].map(u64::to_le_bytes).concat();
+        jobs.gives(kernel, 101, &ends, &[1, 0, 0, 0]);
+        let mut map = [0; 64];
+        map[0] = 1;
+        map[4..20]
+            .copy_from_slice(&[0x21_0000_0000, 0x21_0000_1fff_u64].map(u64::to_le_bytes).concat());
+        (map[20], map[60]) = (1, 5);
+        jobs.gives(kernel, 211, &map, &[]);
+        let done = gpu.event(kernel, 12, &[5, 0, 0, 0]);
+        assert!(kernel.is_signalled(done));
+        let [(space, 40)] = port.spaces()[..] else { panic!("one space of 40 bits") };
+        port.work(space);
+        assert_eq!(port.page(space, 0x21_0000_1000), Some((PAddr(0x1000), 0)));
     }
 
     /// Looks at the page at the moment when it is signalled.
@@ -772,7 +808,7 @@ mod tests {
     fn a_late_signal_does_not_end_the_next_wait() {
         let kernel = &mut FakeKernel::new();
         let slow = Arc::new(Slow::default());
-        let gpu = FakeGpu { syncpoints: Some(slow.clone()), ..FakeGpu::default() };
+        let gpu = FakeGpu::with(slow.clone());
         let graphics = Graphics::new(Arc::new(gpu));
         let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
         let event = session.event(kernel, 22, &[0; 4]);
