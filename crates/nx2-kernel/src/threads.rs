@@ -117,11 +117,25 @@ pub enum Yield {
     Migrate,
 }
 
+/// What becomes of a thread that has a core.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Stays,
+    /// In the queue, as the first or the last of its priority.
+    Waits {
+        first: bool,
+    },
+    /// To a core that it may run on.
+    Moves,
+}
+
 /// All threads and queues.
 pub struct Threads {
     pub all: Table<Thread>,
     queues: [BTreeMap<(i32, i64), ThreadId>; CORES],
     pub running: [Option<ThreadId>; CORES],
+    /// Threads that keep their core until they say that it may be taken, also while they wait.
+    pinned: [Option<ThreadId>; CORES],
     /// When the running threads got their cores.
     since: [u64; CORES],
     /// Ticks that each core had nothing to do.
@@ -146,6 +160,7 @@ impl Threads {
             all: Table::default(),
             queues: Default::default(),
             running: [None; CORES],
+            pinned: [None; CORES],
             since: [0; CORES],
             idle: [0; CORES],
             deadlines: BTreeMap::new(),
@@ -410,6 +425,7 @@ impl Threads {
     /// Ends the core's thread.
     pub fn exit(&mut self, core: usize, now: u64) -> Option<ThreadId> {
         let id = self.leave_core(core, now)?;
+        self.pinned[core].take_if(|pinned| *pinned == id);
         self.get_mut(id).state = State::Exited;
         Some(id)
     }
@@ -489,7 +505,8 @@ impl Threads {
         let thread = self.get_mut(id);
         (thread.ideal, thread.cores) = (ideal, cores);
         let (state, old) = (thread.state, thread.core);
-        if cores >> old & 1 == 1 {
+        // A pinned one moves when it is not pinned any more.
+        if cores >> old & 1 == 1 || self.pinned[old] == Some(id) {
             return;
         }
         let new = usize::try_from(ideal).unwrap_or(cores.ilog2() as usize);
@@ -518,27 +535,65 @@ impl Threads {
         }
     }
 
+    /// Lets the core's thread keep it when another one would get it now. Whether it is newly pinned.
+    pub fn pin(&mut self, core: usize, now: u64) -> bool {
+        self.end_waits(now);
+        let Some(id) = self.running[core] else { return false };
+        if self.pinned[core].is_some() || self.replaced(core, id, now) == Next::Stays {
+            return false;
+        }
+        self.pinned[core] = Some(id);
+        true
+    }
+
+    /// Lets others have the core again, if the thread was pinned there.
+    pub fn unpin(&mut self, core: usize, id: ThreadId) -> bool {
+        self.pinned[core].take_if(|pinned| *pinned == id).is_some()
+    }
+
+    /// What becomes of the core's thread now.
+    fn replaced(&self, core: usize, id: ThreadId, now: u64) -> Next {
+        let thread = self.get(id);
+        let best = self.queues[core].first_key_value().map(|(key, _)| key.0);
+        let turn = thread.priority == TURNS[core] && self.turn(core, now) >= TURN;
+        if self.pinned[core] == Some(id) {
+            Next::Stays
+        } else if thread.cores >> core & 1 == 0 {
+            Next::Moves
+        } else if best.is_some_and(|best| best < thread.priority) {
+            Next::Waits { first: true }
+        } else if turn && best == Some(thread.priority) {
+            Next::Waits { first: false }
+        } else {
+            Next::Stays
+        }
+    }
+
     /// The thread that the core runs now, or nothing.
     pub fn schedule(&mut self, core: usize, now: u64) -> Option<ThreadId> {
         self.end_waits(now);
         if let Some(id) = self.running[core] {
-            let thread = self.get(id);
-            let (priority, cores, ideal) = (thread.priority, thread.cores, thread.ideal);
-            let best = self.queues[core].first_key_value().map(|(key, _)| key.0);
-            let turn = priority == TURNS[core] && now.saturating_sub(self.since[core]) >= TURN;
-            if cores >> core & 1 == 0 {
-                self.leave_core(core, now);
-                self.get_mut(id).core = usize::try_from(ideal).unwrap_or(cores.ilog2() as usize);
-                self.make_ready(id, false);
-            } else if best.is_some_and(|best| best < priority) {
-                self.leave_core(core, now);
-                self.make_ready(id, true);
-            } else if turn && best == Some(priority) {
-                self.leave_core(core, now);
-                self.make_ready(id, false);
-            } else {
-                return Some(id);
+            match self.replaced(core, id, now) {
+                Next::Stays => return Some(id),
+                Next::Waits { first } => {
+                    self.leave_core(core, now);
+                    self.make_ready(id, first);
+                }
+                Next::Moves => {
+                    self.leave_core(core, now);
+                    let thread = self.get_mut(id);
+                    let last = thread.cores.ilog2() as usize;
+                    thread.core = usize::try_from(thread.ideal).unwrap_or(last);
+                    self.make_ready(id, false);
+                }
             }
+        }
+        if let Some(id) = self.pinned[core] {
+            if self.get(id).state != State::Ready {
+                return None;
+            }
+            self.leave_queue(id);
+            return Some(self.start(core, id, now));
         }
         if self.queues[core].is_empty()
             && let Some(id) = self.waiting_elsewhere(core, i32::MAX)
@@ -550,9 +605,13 @@ impl Threads {
         if let Some((_, &next)) = self.queues[core].first_key_value() {
             self.wake_idle(self.get(next).cores);
         }
+        Some(self.start(core, id, now))
+    }
+
+    fn start(&mut self, core: usize, id: ThreadId, now: u64) -> ThreadId {
         self.get_mut(id).state = State::Running;
         (self.running[core], self.since[core]) = (Some(id), now);
-        Some(id)
+        id
     }
 
     /// For how many ticks the core's thread has had it.
