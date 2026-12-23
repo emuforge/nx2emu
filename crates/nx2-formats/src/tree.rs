@@ -41,8 +41,11 @@ impl FileTree {
     /// Reads a whole file.
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         let file = self.get(path).ok_or(io::ErrorKind::NotFound)?;
-        let mut bytes =
-            vec![0; usize::try_from(file.size()).map_err(|_| io::ErrorKind::OutOfMemory)?];
+        // A damaged file can say that it has more than there is memory.
+        let size = usize::try_from(file.size()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        bytes.resize(size, 0);
         file.read_at(0, &mut bytes)?;
         Ok(bytes)
     }
