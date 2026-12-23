@@ -184,6 +184,12 @@ pub trait KernelCalls {
     fn allocate_system(&mut self, size: u64) -> Result<Vec<(nx2_types::PAddr, u64)>, ResultCode>;
     /// Gives back what [`KernelCalls::allocate_system`] gave.
     fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]);
+    /// Keeps pages of main memory from being given to anything else until the hold is dropped, on any thread. What the game
+    /// does with its addresses in between changes nothing for the holder. Holds can overlap. A kernel for tests that has
+    /// no use for it can leave it out.
+    fn hold_pages(&mut self, pieces: &[(nx2_types::PAddr, u64)]) -> Box<dyn Send + Sync> {
+        unimplemented!("this kernel cannot hold {} pieces", pieces.len())
+    }
     /// Keeps memory that came with a request, also after the caller closes its handle.
     fn keep_memory(&mut self, memory: MemoryId);
     /// Ends that.

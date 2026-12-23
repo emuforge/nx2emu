@@ -119,6 +119,7 @@ fn write() -> String {
     section::<fsp::FileService>(p);
     section::<fsp::DataStorage>(p);
     section::<fsp::FileSystem>(p);
+    section::<fsp::MultiCommitManager>(p);
     section::<fsp::OpenFile>(p);
     section::<fsp::Directory>(p);
     section::<fsp::SaveList>(p);
@@ -195,6 +196,7 @@ fn every_table_is_in_order() {
     sorted::<fsp::FileService>();
     sorted::<fsp::DataStorage>();
     sorted::<fsp::FileSystem>();
+    sorted::<fsp::MultiCommitManager>();
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
     sorted::<graphics::GraphicsServer>();

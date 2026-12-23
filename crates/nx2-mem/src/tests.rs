@@ -1,0 +1,142 @@
+//! The same tests for both versions.
+
+macro_rules! tests {
+    ($name:ident) => {
+        mod $name {
+            use std::sync::Arc;
+
+            use nx2_types::{PAddr, VAddr};
+
+            use crate::$name::{AddressSpace, PhysicalMemory};
+            use crate::{Fault, FaultKind, MapError, Permission, ReadBack};
+
+            const BASE: VAddr = VAddr(0x8000_0000);
+
+            fn space() -> AddressSpace {
+                AddressSpace::new(PhysicalMemory::new(1 << 20), 39)
+            }
+
+            #[test]
+            fn two_mappings_of_one_page_show_the_same_memory() {
+                let space = space();
+                space.map(BASE, PAddr(0x3000), 0x1000, Permission::RW).unwrap();
+                space.map(BASE.add(0x9000), PAddr(0x3000), 0x1000, Permission::R).unwrap();
+                space.write(BASE.add(5), 0x1122_3344_5566_7788_u64).unwrap();
+                assert_eq!(space.read::<u64>(BASE.add(0x9005)), Ok(0x1122_3344_5566_7788));
+                assert_eq!(space.memory().read::<u8>(PAddr(0x3005)), 0x88);
+            }
+
+            #[test]
+            fn a_fault_names_the_first_address_that_is_not_allowed() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                space.map(BASE.add(0x1000), PAddr(0x1000), 0x1000, Permission::R).unwrap();
+                let fault = |offset, kind| Fault { address: BASE.add(offset), kind };
+                assert_eq!(
+                    space.write(BASE.add(0xffc), 0u64),
+                    Err(fault(0x1000, FaultKind::Write))
+                );
+                assert_eq!(
+                    space.read::<u64>(BASE.add(0x1ffc)),
+                    Err(fault(0x2000, FaultKind::Read))
+                );
+                assert_eq!(space.fetch(BASE, &mut [0; 4]), Err(fault(0, FaultKind::Execute)));
+                assert_eq!(
+                    space.check(BASE.add(0xff8), 16, FaultKind::Write),
+                    Err(fault(0x1000, FaultKind::Write))
+                );
+                assert_eq!(space.check(BASE.add(0xff8), 16, FaultKind::Read), Ok(()));
+            }
+
+            #[test]
+            fn mappings_do_not_overlap_and_only_whole_ones_go_away() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x3000, Permission::RW).unwrap();
+                assert_eq!(
+                    space.map(BASE.add(0x2000), PAddr(0), 0x1000, Permission::RW),
+                    Err(MapError::Occupied)
+                );
+                assert_eq!(space.unmap(BASE, 0x4000), Err(MapError::NotMapped));
+                space.protect(BASE.add(0x1000), 0x1000, Permission::R).unwrap();
+                assert_eq!(space.region(BASE.add(0x10)).unwrap().size, 0x1000);
+                assert_eq!(
+                    space.map(VAddr(1 << 39), PAddr(0), 0x1000, Permission::RW),
+                    Err(MapError::OutOfRange)
+                );
+            }
+
+            #[test]
+            fn an_exchange_changes_only_its_own_bytes_and_only_when_it_matches() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                space.write(BASE, u64::MAX).unwrap();
+                assert_eq!(space.compare_exchange(BASE.add(2), 0xffff_u16, 0x1234), Ok(0xffff));
+                assert_eq!(space.compare_exchange(BASE.add(2), 0xffff_u16, 0), Ok(0x1234));
+                assert_eq!(space.read::<u64>(BASE), Ok(0xffff_ffff_1234_ffff));
+                assert_eq!(space.compare_exchange(BASE.add(16), 0_u128, 7), Ok(0));
+                assert_eq!(space.read::<u128>(BASE.add(16)), Ok(7));
+                let unaligned = Fault { address: BASE.add(8), kind: FaultKind::Unaligned };
+                assert_eq!(space.compare_exchange(BASE.add(8), 0_u128, 0), Err(unaligned));
+            }
+
+            #[test]
+            fn exchanges_of_many_threads_all_count() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                std::thread::scope(|scope| {
+                    for _ in 0..4 {
+                        scope.spawn(|| {
+                            for _ in 0..1000 {
+                                let mut old = space.read::<u32>(BASE).unwrap();
+                                loop {
+                                    let found = space.compare_exchange(BASE, old, old + 1).unwrap();
+                                    if found == old {
+                                        break;
+                                    }
+                                    old = found;
+                                }
+                            }
+                        });
+                    }
+                });
+                assert_eq!(space.read::<u32>(BASE), Ok(4000));
+            }
+
+            #[test]
+            fn a_guest_write_to_a_watched_page_is_told_once() {
+                let memory = PhysicalMemory::new(1 << 16);
+                let space = AddressSpace::new(memory.clone(), 39);
+                space.map(VAddr(0x1000), PAddr(0x4000), 0x2000, Permission::RW).unwrap();
+                memory.tracker().watch(PAddr(0x4000)..PAddr(0x6000));
+                space.write(VAddr(0x2008), 1u32).unwrap();
+                memory.write(PAddr(0x4000), 1u32); // the graphics side's own write
+                let mut told = Vec::new();
+                memory.tracker().take_written(PAddr(0)..PAddr(0x10000), |page| told.push(page));
+                memory.tracker().take_written(PAddr(0)..PAddr(0x10000), |page| told.push(page));
+                assert_eq!(told, [PAddr(0x5000)]);
+            }
+
+            #[test]
+            fn a_guest_read_first_brings_back_what_the_card_wrote() {
+                struct Card(PhysicalMemory);
+                impl ReadBack for Card {
+                    fn read_back(&self, page: PAddr) {
+                        self.0.write(page, 0x55u32);
+                    }
+                }
+                let memory = PhysicalMemory::new(1 << 16);
+                let space = AddressSpace::new(memory.clone(), 39);
+                space.map(VAddr(0x1000), PAddr(0x4000), 0x1000, Permission::RW).unwrap();
+                memory.tracker().set_read_back(Some(Arc::new(Card(memory.clone()))));
+                memory.tracker().mark_gpu_written(PAddr(0x4000)..PAddr(0x4004));
+                assert_eq!(space.read::<u32>(VAddr(0x1000)), Ok(0x55));
+                memory.write(PAddr(0x4000), 1u32);
+                assert_eq!(space.read::<u32>(VAddr(0x1000)), Ok(1));
+                memory.tracker().set_read_back(None); // Card holds the memory that holds it
+            }
+        }
+    };
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+tests!(fast);
+tests!(slow);

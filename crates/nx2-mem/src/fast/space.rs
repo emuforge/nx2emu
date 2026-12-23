@@ -1,0 +1,401 @@
+//! A process's address space.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
+
+use bytemuck::Pod;
+use nx2_types::{PAGE_SIZE, PAddr, VAddr};
+
+use super::PhysicalMemory;
+use super::host::{Table, View};
+use crate::types::{Atomic, Fault, FaultKind, MapError, Permission, Region};
+
+// An entry of the table is the address of the page in main memory, with these in its low bits. 0 is not mapped.
+const MAPPED: u64 = 1;
+const READ: u64 = 2;
+const WRITE: u64 = 4;
+const EXECUTE: u64 = 8;
+
+fn entry(physical: PAddr, permission: Permission) -> u64 {
+    let bit = |allowed, bit| if allowed { bit } else { 0 };
+    physical.0
+        | MAPPED
+        | bit(permission.read, READ)
+        | bit(permission.write, WRITE)
+        | bit(permission.execute, EXECUTE)
+}
+
+/// Pages that lie one after another in main memory and were mapped the same way.
+#[derive(Clone, Copy)]
+struct Extent {
+    pages: u64,
+    physical: PAddr,
+    permission: Permission,
+}
+
+/// By the first page.
+type Extents = BTreeMap<u64, Extent>;
+
+pub(super) struct Inner {
+    memory: PhysicalMemory,
+    limit: u64,
+    /// For accesses. It is changed only with the lock on `extents`, and read without it.
+    table: Table<AtomicU64>,
+    extents: RwLock<Extents>,
+    view: OnceLock<View>,
+}
+
+/// A process's address space: a handle that is cheap to clone.
+#[derive(Clone)]
+pub struct AddressSpace(Arc<Inner>);
+
+impl AddressSpace {
+    /// An empty address space of 2^`bits` bytes (39 for the console's applications).
+    #[must_use]
+    pub fn new(memory: PhysicalMemory, bits: u32) -> Self {
+        let limit = 1 << bits;
+        Self(Arc::new(Inner {
+            memory,
+            limit,
+            table: Table::new((limit / PAGE_SIZE) as usize),
+            extents: RwLock::default(),
+            view: OnceLock::new(),
+        }))
+    }
+
+    /// The main memory that it maps.
+    #[must_use]
+    pub fn memory(&self) -> &PhysicalMemory {
+        &self.0.memory
+    }
+
+    /// Maps `size` bytes of main memory at `physical`. The same memory can be mapped more than once.
+    pub fn map(
+        &self,
+        at: VAddr,
+        physical: PAddr,
+        size: u64,
+        permission: Permission,
+    ) -> Result<(), MapError> {
+        let range = self.pages_of(at, size)?;
+        if !physical.is_aligned(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        if !self.0.memory.contains(physical, size) {
+            return Err(MapError::OutOfRange);
+        }
+        let mut extents = self.0.write();
+        let before = extents.range(..range.end).next_back();
+        if before.is_some_and(|(first, extent)| first + extent.pages > range.start) {
+            return Err(MapError::Occupied);
+        }
+        let extent = Extent { pages: range.end - range.start, physical, permission };
+        extents.insert(range.start, extent);
+        self.0.fill_table(range.start, extent);
+        self.0.show(range.start, extent, true);
+        Ok(())
+    }
+
+    /// Takes a mapping away. Every page has to be mapped.
+    pub fn unmap(&self, at: VAddr, size: u64) -> Result<(), MapError> {
+        let range = self.pages_of(at, size)?;
+        let mut extents = self.0.write();
+        for first in cut_out(&mut extents, &range)? {
+            extents.remove(&first);
+        }
+        for slot in &self.0.table[range.start as usize..range.end as usize] {
+            slot.store(0, Ordering::Release);
+        }
+        if let Some(view) = self.0.view.get() {
+            view.unmap(at.0, size);
+        }
+        Ok(())
+    }
+
+    /// Changes what a mapping allows. Every page has to be mapped.
+    pub fn protect(&self, at: VAddr, size: u64, permission: Permission) -> Result<(), MapError> {
+        let range = self.pages_of(at, size)?;
+        let mut extents = self.0.write();
+        for first in cut_out(&mut extents, &range)? {
+            let extent = extents.get_mut(&first).expect("an extent that was found");
+            extent.permission = permission;
+            let extent = *extent;
+            self.0.fill_table(first, extent);
+            self.0.show(first, extent, false);
+        }
+        Ok(())
+    }
+
+    /// The mapping that `at` is in, as far as it goes on without a break, from `at`'s page.
+    #[must_use]
+    pub fn region(&self, at: VAddr) -> Option<Region> {
+        let extents = self.0.extents.read().expect("no panic under the lock");
+        let page = at.page_index();
+        let (&first, extent) = extents.range(..=page).next_back()?;
+        if first + extent.pages <= page {
+            return None;
+        }
+        let physical = extent.physical.add((page - first) * PAGE_SIZE);
+        let mut end = first + extent.pages;
+        for (&next, more) in extents.range(end..) {
+            let follows = physical.add((next - page) * PAGE_SIZE) == more.physical;
+            if next != end || !follows || more.permission != extent.permission {
+                break;
+            }
+            end += more.pages;
+        }
+        let size = (end - page) * PAGE_SIZE;
+        Some(Region { start: at.page(), size, physical, permission: extent.permission })
+    }
+
+    /// Where `at` is in main memory, whatever is allowed there.
+    #[must_use]
+    pub fn translate(&self, at: VAddr) -> Option<PAddr> {
+        let entry = self.0.table.get(at.page_index() as usize)?.load(Ordering::Acquire);
+        (entry != 0).then(|| PAddr(entry & !(PAGE_SIZE - 1) | at.page_offset()))
+    }
+
+    /// Copies from guest memory, as a load of the guest would. Nothing is copied after the first fault.
+    pub fn copy_out(&self, at: VAddr, out: &mut [u8]) -> Result<(), Fault> {
+        self.each_page(at, out.len(), FaultKind::Read, |physical, range| {
+            self.0.memory.tracker().before_guest_access(physical);
+            self.0.memory.copy_out(physical, &mut out[range]);
+        })
+    }
+
+    /// Copies to guest memory, as a store of the guest would. Nothing is copied after the first fault.
+    pub fn copy_in(&self, at: VAddr, data: &[u8]) -> Result<(), Fault> {
+        self.each_page(at, data.len(), FaultKind::Write, |physical, range| {
+            self.0.memory.tracker().before_guest_access(physical);
+            self.0.memory.copy_in(physical, &data[range]);
+            self.0.memory.tracker().after_guest_write(physical);
+        })
+    }
+
+    /// Whether `size` bytes can be accessed for `kind`, without doing it.
+    #[inline]
+    pub fn check(&self, at: VAddr, size: usize, kind: FaultKind) -> Result<(), Fault> {
+        if in_one_page(at, size) {
+            return self.find(at, kind).map(|_| ());
+        }
+        self.each_page(at, size, kind, |_, _| {})
+    }
+
+    /// Reads one value.
+    #[inline]
+    pub fn read<T: Pod>(&self, at: VAddr) -> Result<T, Fault> {
+        if in_one_page(at, size_of::<T>()) {
+            let physical = self.find(at, FaultKind::Read)?;
+            self.0.memory.tracker().before_guest_access(physical);
+            return Ok(self.0.memory.shared().load(physical.0));
+        }
+        let mut value = T::zeroed();
+        self.copy_out(at, bytemuck::bytes_of_mut(&mut value))?;
+        Ok(value)
+    }
+
+    /// Writes one value.
+    #[inline]
+    pub fn write<T: Pod>(&self, at: VAddr, value: T) -> Result<(), Fault> {
+        if in_one_page(at, size_of::<T>()) {
+            let physical = self.find(at, FaultKind::Write)?;
+            self.0.memory.tracker().before_guest_access(physical);
+            self.0.memory.shared().store(physical.0, value);
+            self.0.memory.tracker().after_guest_write(physical);
+            return Ok(());
+        }
+        self.copy_in(at, bytemuck::bytes_of(&value))
+    }
+
+    /// Reads instructions: the pages have to allow it.
+    #[inline]
+    pub fn fetch(&self, at: VAddr, out: &mut [u8]) -> Result<(), Fault> {
+        if out.len() == 4 && in_one_page(at, 4) {
+            let physical = self.find(at, FaultKind::Execute)?;
+            out.copy_from_slice(&self.0.memory.shared().load::<[u8; 4]>(physical.0));
+            return Ok(());
+        }
+        self.each_page(at, out.len(), FaultKind::Execute, |physical, range| {
+            self.0.memory.copy_out(physical, &mut out[range]);
+        })
+    }
+
+    /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
+    /// It worked when that is `expected`.
+    pub fn compare_exchange<T: Atomic>(&self, at: VAddr, expected: T, new: T) -> Result<T, Fault> {
+        if !at.is_aligned(size_of::<T>() as u64) {
+            return Err(Fault { address: at, kind: FaultKind::Unaligned });
+        }
+        let physical = self.find(at, FaultKind::Write)?;
+        let memory = &self.0.memory;
+        memory.tracker().before_guest_access(physical);
+        let found = memory.shared().compare_exchange(physical.0, expected, new);
+        if found == expected {
+            memory.tracker().after_guest_write(physical);
+        }
+        Ok(found)
+    }
+
+    /// Where address 0 of the guest is in the host, for generated code that accesses guest memory directly.
+    ///
+    /// The host faults where the guest may not do the access, and also where the [`Tracker`](super::Tracker) has to be
+    /// told of it. After a fault, do the access with the functions here: they tell it, or return the guest's fault.
+    /// Pages that only allow execution cannot be read here.
+    ///
+    /// The address is valid for as long as this address space, and only for instructions that Rust does not see.
+    #[must_use]
+    pub fn host_view(&self) -> *mut u8 {
+        if let Some(view) = self.0.view.get() {
+            return view.base();
+        }
+        // First, so that a change of the tracker's state from now on comes here.
+        self.0.memory.tracker().add_view(Arc::downgrade(&self.0));
+        let extents = self.0.write();
+        if self.0.view.set(View::new(self.0.limit)).is_ok() {
+            for (&first, &extent) in &*extents {
+                self.0.show(first, extent, true);
+            }
+        }
+        self.0.view.get().expect("a view").base()
+    }
+
+    fn pages_of(&self, at: VAddr, size: u64) -> Result<Range<u64>, MapError> {
+        if size == 0 || !at.is_aligned(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        match at.0.checked_add(size) {
+            Some(end) if end <= self.0.limit => Ok(at.page_index()..end / PAGE_SIZE),
+            _ => Err(MapError::OutOfRange),
+        }
+    }
+
+    /// Where an address is in main memory, when it allows the access.
+    #[inline(always)]
+    fn find(&self, address: VAddr, kind: FaultKind) -> Result<PAddr, Fault> {
+        let needed = match kind {
+            FaultKind::Read => READ,
+            FaultKind::Execute => EXECUTE,
+            FaultKind::Write | FaultKind::Unaligned => WRITE,
+        };
+        match self.0.table.get(address.page_index() as usize) {
+            Some(slot) => {
+                let entry = slot.load(Ordering::Acquire);
+                if entry & needed != 0 {
+                    return Ok(PAddr(entry & !(PAGE_SIZE - 1) | address.page_offset()));
+                }
+                Err(Fault { address, kind })
+            }
+            None => Err(Fault { address, kind }),
+        }
+    }
+
+    fn each_page(
+        &self,
+        at: VAddr,
+        size: usize,
+        kind: FaultKind,
+        mut f: impl FnMut(PAddr, Range<usize>),
+    ) -> Result<(), Fault> {
+        let mut done = 0;
+        while done < size {
+            let address = at.add(done as u64);
+            let physical = self.find(address, kind)?;
+            let count = (PAGE_SIZE - address.page_offset()).min((size - done) as u64) as usize;
+            f(physical, done..done + count);
+            done += count;
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn in_one_page(at: VAddr, size: usize) -> bool {
+    at.page_offset() + size as u64 <= PAGE_SIZE && size != 0
+}
+
+/// Splits extents so that whole ones cover `range`, and gives their first pages.
+fn cut_out(extents: &mut Extents, range: &Range<u64>) -> Result<Vec<u64>, MapError> {
+    let start = extents.range(..=range.start).next_back().map_or(range.start, |(&first, _)| first);
+    let mut covered = range.start;
+    for (&first, extent) in extents.range(start..range.end) {
+        if first > covered {
+            break;
+        }
+        covered = covered.max(first + extent.pages);
+    }
+    // An extent that ends before the range covers nothing of it.
+    if covered < range.end {
+        return Err(MapError::NotMapped);
+    }
+    for at in [range.start, range.end] {
+        let Some((&first, extent)) = extents.range_mut(..at).next_back() else { continue };
+        let left = at - first;
+        if left < extent.pages {
+            let physical = extent.physical.add(left * PAGE_SIZE);
+            let right = Extent { pages: extent.pages - left, physical, ..*extent };
+            extent.pages = left;
+            extents.insert(at, right);
+        }
+    }
+    Ok(extents.range(range.clone()).map(|(&first, _)| first).collect())
+}
+
+impl Inner {
+    fn write(&self) -> RwLockWriteGuard<'_, Extents> {
+        self.extents.write().expect("no panic under the lock")
+    }
+
+    fn fill_table(&self, first: u64, extent: Extent) {
+        let mut value = entry(extent.physical, extent.permission);
+        for slot in &self.table[first as usize..(first + extent.pages) as usize] {
+            slot.store(value, Ordering::Release);
+            value += PAGE_SIZE;
+        }
+    }
+
+    /// Brings the view in line with an extent. The caller has the lock.
+    fn show(&self, first: u64, extent: Extent, map: bool) {
+        let Some(view) = self.view.get() else { return };
+        let tracker = self.memory.tracker();
+        let page = extent.physical.page_index();
+        let mut done = 0;
+        while done < extent.pages {
+            let access = tracker.access(page + done, extent.permission);
+            let same = (page + done..page + extent.pages)
+                .take_while(|&page| tracker.access(page, extent.permission) == access);
+            // A state that changes between the two looks is brought in line by that change.
+            let count = (same.count() as u64).max(1);
+            let (at, size) = ((first + done) * PAGE_SIZE, count * PAGE_SIZE);
+            if map {
+                let offset = extent.physical.0 + done * PAGE_SIZE;
+                view.map(at, size, self.memory.shared(), offset, access);
+            } else {
+                view.protect(at, size, access);
+            }
+            done += count;
+        }
+    }
+
+    /// The state of these pages of main memory has changed.
+    pub(super) fn refresh(&self, pages: Range<u64>) {
+        if self.view.get().is_none() {
+            return;
+        }
+        let extents = self.write();
+        for (&first, extent) in &*extents {
+            let physical = extent.physical.page_index();
+            let start = physical.max(pages.start);
+            let end = (physical + extent.pages).min(pages.end);
+            if start < end {
+                let part = Extent {
+                    pages: end - start,
+                    physical: PAddr(start * PAGE_SIZE),
+                    permission: extent.permission,
+                };
+                self.show(first + (start - physical), part, false);
+            }
+        }
+    }
+}

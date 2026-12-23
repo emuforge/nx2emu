@@ -645,8 +645,9 @@ None: 1004 ConfirmSnsPostPermission, 1007 RevertRestrictionTemporaryUnlocked, 10
 | 1006 | OutputAccessLogToSdCard | 0 | 0 | fixed |
 | 1011 | GetProgramIndexForAccessLog | 0 | 8 | fixed |
 | 1016 | FlushAccessLogOnSdCard | 0 | 0 | fixed |
+| 1200 | OpenMultiCommitManager | 0 | 0 | works |
 
-None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 204 OpenDataFileSystemByProgramIndex, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo, 1200 OpenMultiCommitManager.
+None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 204 OpenDataFileSystemByProgramIndex, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo.
 
 ## fsp:IStorage
 
@@ -678,6 +679,13 @@ None: 1 Write, 2 Flush, 3 SetSize, 5 OperateRange.
 | 16 | GetFileSystemAttribute | 0 | 192 | fixed |
 
 None: 14 GetFileTimeStampRaw, 15 QueryEntry.
+
+## IMultiCommitManager
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | Add | 0 | 0 | works |
+| 2 | Commit | 0 | 0 | works |
 
 ## IFile
 
@@ -769,11 +777,16 @@ In the shorter form of messages (TIPC).
 | 33 | Unknown33 | 0 | 4 | guess |
 | 41 | CreateGraphicsDevice | 24 | 4 | works |
 | 42 | DestroyGraphicsDevice | 4 | 0 | works |
+| 101 | CreateGpuAccessibleMemory | 16 | 4 | guess |
+| 102 | DestroyGpuAccessibleMemory | 8 | 0 | guess |
 | 201 | GetUserPartition | 0 | 16 | guess |
 | 202 | GetGsvPartition | 0 | 16 | guess |
 | 203 | GetVaRange | 0 | 24 | guess |
+| 211 | NormalMapGpuMemory4K | 64 | 0 | guess |
+| 212 | NormalModifyMemoryKind4K | 36 | 4 | guess |
+| 213 | NormalUnmapGpuMemory4K | 28 | 0 | guess |
 
-None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 101 CreateGpuAccessibleMemory, 102 DestroyGpuAccessibleMemory (guessed), 211 NormalMapGpuMemory4K, 212 NormalModifyMemoryKind4K, 213 NormalUnmapGpuMemory4K, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
 
 ## display session
 

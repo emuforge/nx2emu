@@ -10,18 +10,24 @@
 //! [`Tracker`] tells the renderer which pages the guest wrote, and calls it before the guest reads what only
 //! the graphics card has.
 //!
-//! This version keeps memory in pages on the heap and is slow. The CPU lane replaces the inside with one
-//! mapping of the host, and the interface stays.
+//! There are two versions with the same interface. `fast` has all of main memory in one mapping of the host. `slow` is
+//! safe code only, for tests and for hosts that `fast` does not know: it needs Linux on x86-64.
 
-#![forbid(unsafe_code)]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod compare;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod fast;
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+mod slow;
+#[cfg(test)]
+mod tests;
+mod types;
 
-mod physical;
-mod space;
-mod track;
-
-pub use physical::PhysicalMemory;
-pub use space::{AddressSpace, Atomic, Fault, FaultKind, MapError, Permission, Region};
-pub use track::{ReadBack, Tracker};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use fast::{AddressSpace, PhysicalMemory, Tracker};
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub use slow::{AddressSpace, PhysicalMemory, Tracker};
+pub use types::{Atomic, Fault, FaultKind, MapError, Permission, ReadBack, Region};
 
 /// Plain data that can be copied from and to guest memory.
 pub use bytemuck::Pod;
