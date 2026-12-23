@@ -2,7 +2,8 @@
 //!
 //! `NX2_VULKAN_DEVICE` is the number of the device. Without it a software device is taken when there is one, so that a
 //! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
-//! `NX2_SHADER_FIRST` the number of the first, to run one again.
+//! `NX2_SHADER_FIRST` the number of the first, to run one again. `NX2_SHADER_SEED` gives nested control flow other programs.
+//! Programs that differ are written to `NX2_SHADER_KEEP`, when that names a folder.
 
 use ash::vk;
 use nx2_shader::eval::{self, Memory, Place};
@@ -14,6 +15,8 @@ use nx2_shader::{
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const LANES: usize = 32;
 /// Words that each lane reads and writes.
@@ -345,7 +348,8 @@ impl Gpu {
             storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
             ..HostProfile::default()
         };
-        eprintln!("device: {name:?}, {host:?}");
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("device: {name:?}, {host:?}"));
         let family =
             families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))? as u32;
         let queues = [vk::DeviceQueueCreateInfo::default()
@@ -527,14 +531,46 @@ fn rounds(standard: u32) -> std::ops::Range<u32> {
     first..first + number("NX2_SHADER_ROUNDS", standard)
 }
 
+fn seed(standard: u64) -> u64 {
+    std::env::var("NX2_SHADER_SEED").map_or(standard, |text| text.parse().expect("a number"))
+}
+
 /// Translates, validates, and runs on both sides. `None` for the device's words where there is no device.
 fn both(gpu: Option<&Gpu>, world: &World) -> (Translation, Vec<u32>, Option<Vec<u32>>) {
     let host = gpu.map_or(HostProfile::default(), |gpu| gpu.host);
     let translation = translate(Stage::Compute, &mut world.clone(), &host).expect("a translation");
     validate(&translation.spirv);
+    one_way_back(&translation.spirv);
     let expected = evaluate(world);
     let found = gpu.map(|gpu| gpu.run(&translation, world));
     (translation, expected, found)
+}
+
+/// Checks that each loop's continue block has one branch to it. See `docs/hw/shaders.md` for the reason.
+fn one_way_back(spirv: &[u32]) {
+    let (mut again, mut ways) = (Vec::new(), BTreeMap::<u32, u32>::new());
+    let mut rest = &spirv[5..];
+    while let Some(&first) = rest.first() {
+        let (words, after) = rest.split_at((first >> 16) as usize);
+        // Loop merge, branch, conditional branch and switch.
+        let targets = match first & 0xffff {
+            246 => {
+                again.push(words[2]);
+                Vec::new()
+            }
+            249 => vec![words[1]],
+            250 => vec![words[2], words[3]],
+            251 => words[2..].iter().step_by(2).copied().collect(),
+            _ => Vec::new(),
+        };
+        for target in targets {
+            *ways.entry(target).or_default() += 1;
+        }
+        rest = after;
+    }
+    for block in again {
+        assert_eq!(ways.get(&block), Some(&1), "ways to the continue block %{block}");
+    }
 }
 
 fn first_difference(expected: &[u32], found: &[u32]) -> Option<String> {
@@ -638,29 +674,72 @@ fn integer_instruction(random: &mut Random, to: u32) -> String {
     format!("{guard}{text}\n").replace("@PT ", "")
 }
 
-/// Compares many programs, and stops at the first that differs.
+/// Compares many programs on several threads, and then names all that differ.
 fn compare_all(
     rounds: std::ops::Range<u32>,
     seed: u64,
-    mut make: impl FnMut(&mut Random) -> (String, World),
-) -> (u32, u32) {
-    let gpu = Gpu::new();
-    let (mut structured, mut unstructured) = (0, 0);
-    for round in rounds {
-        let mut random = Random(seed + u64::from(round));
-        let (text, world) = make(&mut random);
-        let (translation, expected, found) = both(gpu.as_ref(), &world);
-        assert!(expected.iter().any(|&word| word != 0xdead_beef), "nothing was written\n{text}");
-        if translation.unstructured_blocks == 0 {
-            structured += 1;
-        } else {
-            unstructured += 1;
+    make: impl Fn(&mut Random) -> (String, World) + Sync,
+) {
+    let next = AtomicU32::new(rounds.start);
+    let unstructured = AtomicU32::new(0);
+    let different = Mutex::new(BTreeMap::new());
+    let work = || {
+        let gpu = Gpu::new();
+        loop {
+            let round = next.fetch_add(1, Relaxed);
+            if round >= rounds.end {
+                break;
+            }
+            let (text, world) = make(&mut Random(seed + u64::from(round)));
+            let (translation, expected, found) = both(gpu.as_ref(), &world);
+            assert!(
+                expected.iter().any(|&word| word != 0xdead_beef),
+                "nothing was written\n{text}"
+            );
+            unstructured.fetch_add(u32::from(translation.unstructured_blocks != 0), Relaxed);
+            let Some(found) = found else { continue };
+            if let Some(difference) = first_difference(&expected, &found) {
+                keep(seed, round, &text, &world, &translation, [&expected, &found]);
+                different.lock().unwrap().insert(round, (difference, text));
+            }
         }
-        if let Some(difference) = found.and_then(|found| first_difference(&expected, &found)) {
-            panic!("round {round}: {difference}\n{text}");
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..rounds.len().min(4) {
+            scope.spawn(work);
         }
+    });
+    let unstructured = unstructured.into_inner();
+    let different = different.into_inner().unwrap();
+    eprintln!(
+        "{} programs from seed {seed}, {unstructured} without structure, {} differ",
+        rounds.len(),
+        different.len()
+    );
+    for (round, (difference, _)) in &different {
+        eprintln!("round {round}: {difference}");
     }
-    (structured, unstructured)
+    if let Some((round, (_, text))) = different.first_key_value() {
+        panic!("{} programs differ. Round {round}:\n{text}", different.len());
+    }
+}
+
+/// Writes a program that differs to the folder `NX2_SHADER_KEEP`: text, module, bank 0, input, and both results.
+fn keep(seed: u64, round: u32, text: &str, world: &World, made: &Translation, found: [&[u32]; 2]) {
+    let Ok(folder) = std::env::var("NX2_SHADER_KEEP") else { return };
+    let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let files: [(&str, Vec<u8>); 6] = [
+        ("txt", text.into()),
+        ("spv", bytes(&made.spirv)),
+        ("bank", bytes(&world.bank)),
+        ("input", bytes(&world.input)),
+        ("expected", bytes(found[0])),
+        ("found", bytes(found[1])),
+    ];
+    for (name, data) in files {
+        let path = format!("{folder}/{seed}-{round}.{name}");
+        std::fs::write(path, data).expect("the folder can be written");
+    }
 }
 
 #[test]
@@ -693,7 +772,7 @@ fn integers() {
 /// A counter ends every program. The test follows the same blocks itself, so lifting is checked too.
 #[test]
 fn any_control_flow() {
-    let (structured, unstructured) = compare_all(rounds(25), 1000, |random| {
+    compare_all(rounds(25), 1000, |random| {
         let count = 2 + random.below(9);
         let mut text = START.to_string();
         text += "MOV R20, R4, lanes=0xf\nMOV R21, 0x28, lanes=0xf\nMOV R22, RZ, lanes=0xf\n";
@@ -759,7 +838,6 @@ fn any_control_flow() {
         }
         (text, world)
     });
-    eprintln!("{structured} programs with structure, {unstructured} without");
 }
 
 /// Nested ifs, and loops that are left and gone round again from any depth, also out of several at once.
@@ -812,7 +890,7 @@ fn nested(
 
 #[test]
 fn nested_control_flow() {
-    let (structured, unstructured) = compare_all(rounds(25), 2000, |random| {
+    compare_all(rounds(25), seed(2000), |random| {
         let mut text = START.to_string();
         text += "MOV R20, R4, lanes=0xf\nMOV R21, 0x28, lanes=0xf\n";
         nested(random, 4, &mut Vec::new(), &mut 0, &mut text);
@@ -820,7 +898,6 @@ fn nested_control_flow() {
         let world = World::new(program(&text), || random.word());
         (text, world)
     });
-    eprintln!("{structured} programs with structure, {unstructured} without");
 }
 
 /// One float instruction for each output word, as a result that may differ must not reach another.
@@ -929,4 +1006,35 @@ fn floats() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
+#[test]
+fn two_loops() {
+    let text = "
+        S2R R0, 0x21
+        SHF.L.U32 R1, R0, 0x6, RZ
+        IADD3 R2, P0, PT, R1, c[0x0][0x18], RZ, !PT, !PT
+        IADD3.X R3, PT, PT, RZ, c[0x0][0x1c], RZ, P0, !PT
+        FIRST:
+        IMAD.U32 R20, PT, R20, 0x41c64e6d, RZ, P0
+        LOP3 R20, PT, R20, 0xa8928745, RZ, 0x3c, !PT
+        LOP3 RZ, P1, R20, 0x1000, RZ, 0xc0, !PT
+        @!P1 BRA %FIRST, PT
+        SECOND:
+        LOP3 RZ, P1, R20, 0x4, RZ, 0xc0, !PT
+        @!P1 BRA %ELSE, PT
+        IMAD.U32 R20, PT, R20, 0x41c64e6d, RZ, P0
+        LOP3 RZ, P1, R20, 0x10000, RZ, 0xc0, !PT
+        @P1 BRA %SECOND, PT
+        BRA %JOIN, PT
+        ELSE:
+        LOP3 R20, PT, R20, 0x2755e7f2, RZ, 0x3c, !PT
+        JOIN:
+        IADD3 R24, PT, PT, R24, R20, RZ, !PT, !PT
+        LOP3 RZ, P1, R20, 0x20, RZ, 0xc0, !PT
+        @!P1 BRA %SECOND, PT
+        STG.A64.UR64.B128 R2, URZ, 0x10, R24
+        EXIT PT";
+    compare_all(0..1, 0, |_| (text.into(), World::new(program(text), || 0)));
 }
