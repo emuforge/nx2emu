@@ -10,7 +10,7 @@ use nx2_kernel::ipc::{EventId, KernelCalls};
 use nx2_types::ResultCode;
 
 use crate::framework::{
-    Answer, Call, Command, Interface, Out, done, event, guess, named, real, results,
+    Answer, Call, Command, Interface, Out, done, event, fixed, guess, named, real, results,
 };
 use crate::graphics::{Graphics, Refresh, ZEROS};
 use crate::images::{Images, Releases, fence, words};
@@ -111,6 +111,23 @@ impl DisplaySession {
         Out::new().u64(BUFFERS).u32(!free.id).u32(0).u32(free.value).u32(0).reply()
     }
 
+    /// A buffer that the game took and does not show. It is free at once.
+    fn cancel(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(BUFFERS).bytes(4, &[0; 16]).reply()
+    }
+    /// A bit for each rate: 60 (1), 120 (2).
+    fn refresh_rate(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(1).reply()
+    }
+    /// 1 is a display without high dynamic range, 2 one with it. Then how bright it gets, in candela per square metre.
+    fn dynamic_range(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(1).u32(300).reply()
+    }
+    /// How bright white is, in the same unit. Both numbers are where the console's own setting starts, as Lichii has it.
+    fn white(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(200).reply()
+    }
+
     fn slot(index: u32) -> Result<usize, ResultCode> {
         usize::try_from(index).ok().filter(|slot| *slot < EVENTS).ok_or(results::UNKNOWN)
     }
@@ -165,9 +182,9 @@ impl Interface for DisplaySession {
         named(53, "GetRecordedTimestamps"),
         guess(101, "Unknown101", 0, ZEROS, Self::unknown),
         named(102, "Unknown102"),
-        named(103, "QueryDisplayRefreshRate"),
-        named(104, "QueryDisplayHdrStatus"),
-        named(105, "QueryDisplayHdrPaperWhite"),
+        fixed(103, "QueryDisplayRefreshRate", 8, 8, Self::refresh_rate),
+        fixed(104, "QueryDisplayHdrStatus", 8, 12, Self::dynamic_range),
+        fixed(105, "QueryDisplayHdrPaperWhite", 8, 4, Self::white),
         named(106, "GetBufferMaxResolution"),
         named(107, "Unknown107"),
         named(108, "Unknown108"),
@@ -177,7 +194,7 @@ impl Interface for DisplaySession {
         guess(201, "Unknown201", 0, ZEROS, Self::unknown),
         named(202, "Unknown202"),
         guess(212, "GetLayerBufferBits", 8, 8, Self::free_buffers),
-        named(228, "CancelClientBuffer"),
+        real(228, "CancelClientBuffer", 8, 24, Self::cancel),
         real(229, "PresentClientBuffer", 92, 24, Self::present),
         named(230, "Unknown230"),
         named(231, "Unknown231"),
@@ -198,7 +215,7 @@ impl Interface for DisplaySession {
         real(272, "UnbindDisplayModeCapabilityEvent", 12, 0, Self::unbind),
         named(301, "SetDisplayModeCapability"),
         named(302, "Unknown302"),
-        named(351, "Unknown351"),
+        guess(351, "Unknown351", 0, ZEROS, Self::unknown),
         named(352, "Unknown352"),
         named(353, "Unknown353"),
         named(354, "Unknown354"),
@@ -236,10 +253,17 @@ mod tests {
         display.gives(kernel, 1, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 3, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 5, &[], &[7, 0, 0, 0]);
-        for command in [51, 101, 111, 201, 251] {
+        for command in [51, 101, 111, 201, 251, 351] {
             display.gives(kernel, command, b"default\0", &[0; ZEROS]);
         }
         display.gives(kernel, 212, &[0; 8], &[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);
+        display.gives(kernel, 103, b"default\0", &[1, 0, 0, 0, 0, 0, 0, 0]);
+        display.gives(kernel, 104, b"default\0", &[1, 0, 0, 0, 0, 0, 0, 0, 44, 1, 0, 0]);
+        display.gives(kernel, 105, b"default\0", &[200, 0, 0, 0]);
+        let mut free = [0; 24];
+        free[..2].fill(0xff);
+        free[1] = 0x7f;
+        display.gives(kernel, 228, &[0; 8], &free);
         let other = display.event(kernel, 11, &[1, 0, 0, 0]);
 
         let event = display.event(kernel, 31, &[0; 4]);

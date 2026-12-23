@@ -57,9 +57,34 @@ struct Space {
     id: Option<SpaceId>,
     /// What is mapped, by first address.
     maps: BTreeMap<u64, Map>,
+    /// Ranges that read as zero where nothing is mapped: first address and end.
+    regions: BTreeMap<u64, u64>,
 }
 
 impl Space {
+    /// The regions that have a part of the range.
+    fn regions(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        let all = self.regions.iter().map(|(start, end)| *start..*end);
+        all.filter(|region| region.start < range.end && range.start < region.end).collect()
+    }
+
+    /// Empties a range for the graphics processor. What is in a region reads as zero from then on.
+    fn empty(&self, gpu: &dyn GpuPort, range: &Range<u64>) {
+        let id = self.id.expect("only a space with one has something mapped");
+        let unmap = |from: u64, to: u64, sparse| {
+            if from < to {
+                gpu.unmap(id, GpuVa(from), to - from, sparse);
+            }
+        };
+        let mut at = range.start;
+        for region in self.regions(range) {
+            unmap(at, region.start, false);
+            at = region.end.min(range.end);
+            unmap(region.start.max(range.start), at, true);
+        }
+        unmap(at, range.end, false);
+    }
+
     /// Takes a range out of what is mapped.
     fn cut(&mut self, range: &Range<u64>) {
         let before = self.maps.range(..range.start).next_back().map(|(start, _)| *start);
@@ -212,12 +237,11 @@ impl Spaces {
         let mut left = Vec::new();
         for number in memory.spaces {
             let Ok((id, space)) = state.space(number) else { continue };
-            space.maps.retain(|start, map| {
-                if map.memory == handle {
-                    self.gpu.unmap(id, GpuVa(*start), map.end - *start, false);
-                }
-                map.memory != handle
-            });
+            let maps = std::mem::take(&mut space.maps);
+            let (gone, kept) = maps.into_iter().partition(|(_, map)| map.memory == handle);
+            space.maps = kept;
+            let gone: BTreeMap<u64, Map> = gone;
+            gone.iter().for_each(|(start, map)| space.empty(&*self.gpu, &(*start..map.end)));
             left.push(id);
         }
         if left.is_empty() {
@@ -242,7 +266,7 @@ impl Spaces {
         space: u32,
         (first, last): (u64, u64),
         handle: u32,
-        offset: u64,
+        (offset, kind): (u64, u8),
     ) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let size = range.end - range.start;
@@ -262,25 +286,57 @@ impl Spaces {
         space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
         let mut at = GpuVa(range.start);
         for (start, length) in parts {
-            self.gpu.map(id, at, start, length, MapFlags::default());
+            self.gpu.map(id, at, start, length, MapFlags { kind, sparse: false });
             at = at.add(length);
         }
         Ok(())
     }
 
-    /// Takes a range away, and signals when no work that was handed in before can use it any more.
-    pub fn unmap(
-        &self,
-        space: u32,
-        (first, last): (u64, u64),
-        done: Arc<dyn Signal>,
-    ) -> Result<(), ResultCode> {
+    /// Takes away what is mapped in a range.
+    pub fn unmap(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
+        let range = graphics_pages(first, last)?;
+        let state = &mut *lock(&self.state);
+        let (_, space) = state.space(space)?;
+        space.cut(&range);
+        space.empty(&*self.gpu, &range);
+        Ok(())
+    }
+
+    /// Signals when no work that was handed in before can use what was mapped then.
+    pub fn settle(&self, space: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
+        let (id, _) = lock(&self.state).space(space)?;
+        self.gpu.after(id, Box::new(move || done.signal()));
+        Ok(())
+    }
+
+    /// Makes a region, which reads as zero where nothing is mapped. It replaces those that it touches.
+    pub fn add_region(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let state = &mut *lock(&self.state);
         let (id, space) = state.space(space)?;
+        for old in space.regions(&range) {
+            space.regions.remove(&old.start);
+            space.cut(&old);
+            space.empty(&*self.gpu, &old);
+        }
         space.cut(&range);
-        self.gpu.unmap(id, GpuVa(range.start), range.end - range.start, false);
-        self.gpu.after(id, Box::new(move || done.signal()));
+        space.regions.insert(range.start, range.end);
+        let flags = MapFlags { sparse: true, ..MapFlags::default() };
+        self.gpu.map(id, GpuVa(range.start), PAddr(0), range.end - range.start, flags);
+        Ok(())
+    }
+
+    /// Takes a region away, and all that is mapped in it.
+    pub fn remove_region(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
+        let range = graphics_pages(first, last)?;
+        let state = &mut *lock(&self.state);
+        let (_, space) = state.space(space)?;
+        if space.regions.get(&range.start) != Some(&range.end) {
+            return Err(codes::NOT_THERE);
+        }
+        space.regions.remove(&range.start);
+        space.cut(&range);
+        space.empty(&*self.gpu, &range);
         Ok(())
     }
 
