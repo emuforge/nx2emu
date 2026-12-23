@@ -1,5 +1,8 @@
 //! Small programs of our own, which make system calls and store what they get.
 
+mod messages;
+mod waits;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,12 +169,16 @@ struct Test {
 
 impl Test {
     fn new(program: &Program, strict: bool) -> Self {
+        Self::with(program, strict, Box::new(NoServices))
+    }
+
+    fn with(program: &Program, strict: bool, services: Box<dyn Services>) -> Self {
         let log = Arc::new(Mutex::new(Vec::new()));
         let lines = log.clone();
         let mut kernel = Kernel::new(Config {
             memory: PhysicalMemory::new(MEMORY_SIZE),
             cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
-            services: Box::new(NoServices),
+            services,
             clock: Arc::new(Time(Instant::now())),
             strict,
             trace: Some(Box::new(move |line| lines.lock().unwrap().push(line.to_owned()))),
@@ -358,7 +365,7 @@ fn wrong_arguments_are_refused() {
 fn an_unknown_call_is_told_once_and_ends_a_strict_run() {
     for (number, arguments, what) in [
         (0x7e, vec![], "system call 0x7e (no name is known)"),
-        (0x18, vec![], "system call 0x18 (WaitSynchronization)"),
+        (0x33, vec![], "system call 0x33 (GetThreadContext3)"),
         (0x29, vec![0, 99, 0xffff_8001, 0], "GetInfo 99 (handle 0xffff8001, 0x0)"),
     ] {
         let mut program = Program::new();
@@ -493,7 +500,13 @@ fn a_machine_stops_when_asked_and_goes_on() {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
+                // A machine that does not go on would never count.
+                let start = Instant::now();
+                while space.read::<u64>(VAddr(BSS)).unwrap() == last
+                    && start.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 stop.store(true, Ordering::Relaxed);
             });
             assert_eq!(test.kernel.run(&stop), None);

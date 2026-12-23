@@ -163,6 +163,7 @@ dependencies = [
 name = "nx2-kernel"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nx2-cpu",
  "nx2-formats",
  "nx2-mem",

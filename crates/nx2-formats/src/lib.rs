@@ -9,6 +9,7 @@ mod disk;
 mod npdm;
 mod nso;
 mod nx;
+mod romfs;
 mod tree;
 
 use std::fmt;
@@ -19,6 +20,7 @@ use bytes::Fault;
 use disk::Disk;
 pub use npdm::{AddressSpaceSize, Npdm, ServiceAccess};
 pub use nso::{MODULES, Nso, Segment};
+pub use romfs::romfs_image;
 pub use tree::{File, FileTree, Source};
 
 /// A game as it is started: its base with the newest update that the file holds.

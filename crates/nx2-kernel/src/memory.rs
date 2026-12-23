@@ -325,6 +325,83 @@ impl Memory {
         Ok(())
     }
 
+    /// Locks memory that the program lends to a service, with the permission that the program keeps, and says where it is.
+    pub fn lock_transfer(
+        &mut self,
+        at: VAddr,
+        size: u64,
+        permission: u32,
+    ) -> Result<Vec<(PAddr, u64)>> {
+        aligned(at, size)?;
+        check(at.0.checked_add(size).is_some(), INVALID_CURRENT_MEMORY)?;
+        let permission = match permission {
+            0 => Permission::NONE,
+            1 => Permission::R,
+            3 => Permission::RW,
+            _ => return Err(INVALID_NEW_PERMISSION),
+        };
+        check(Self::contains(at, size), INVALID_MEMORY_REGION)?;
+        let first = self.blocks.find(at).ok_or(INVALID_CURRENT_MEMORY)?.1.state;
+        self.expect(range(at, size), |b| {
+            b.state == first
+                && b.state.has(State::CAN_TRANSFER)
+                && b.permission == Permission::RW
+                && b.attribute == 0
+        })?;
+        self.space.protect(at, size, permission).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| {
+            (b.permission, b.attribute) = (permission, attribute::LOCKED);
+        });
+        Ok(self.pieces(range(at, size)))
+    }
+
+    /// Takes [`Memory::lock_transfer`] back.
+    pub fn unlock_transfer(&mut self, at: VAddr, size: u64) {
+        self.space.protect(at, size, Permission::RW).expect("locked memory stays mapped");
+        self.blocks.update(range(at, size), |b| {
+            (b.permission, b.attribute) = (Permission::RW, 0);
+        });
+    }
+
+    /// Whether a service's memory may be mapped here: not in the heap's region or the alias region.
+    pub fn can_share(&self, at: VAddr, size: u64) -> bool {
+        let apart = |region: &Range<u64>| at.0 + size <= region.start || region.end <= at.0;
+        let aslr = &self.regions.aslr;
+        aslr.start <= at.0
+            && at.0 + size <= aslr.end
+            && apart(&self.regions.heap)
+            && apart(&self.regions.alias)
+    }
+
+    pub fn map_shared(
+        &mut self,
+        at: VAddr,
+        pieces: &[(PAddr, u64)],
+        permission: Permission,
+    ) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        self.expect(range(at, size), |b| b.state == State::FREE)?;
+        let mut to = at;
+        for &(page, part) in pieces {
+            self.space.map(to, page, part, permission).expect("a free place");
+            to = to.add(part);
+        }
+        self.blocks.update(range(at, size), |b| *b = Block::new(State::SHARED, permission));
+        Ok(())
+    }
+
+    pub fn unmap_shared(&mut self, at: VAddr, pieces: &[(PAddr, u64)]) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        self.expect(range(at, size), |b| b.state == State::SHARED)?;
+        let same = pieces.iter().try_fold(at, |at, &(page, part)| {
+            (self.space.translate(at) == Some(page)).then(|| at.add(part))
+        });
+        check(same.is_some(), INVALID_CURRENT_MEMORY)?;
+        self.space.unmap(at, size).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| *b = Block::FREE);
+        Ok(())
+    }
+
     fn check_alias(&self, to: VAddr, from: VAddr, size: u64) -> Result<()> {
         check(to.is_aligned(PAGE_SIZE), INVALID_ADDRESS)?;
         check(from.is_aligned(PAGE_SIZE), INVALID_SIZE)?;
@@ -382,7 +459,7 @@ impl Memory {
     }
 }
 
-fn aligned(at: VAddr, size: u64) -> Result<()> {
+pub fn aligned(at: VAddr, size: u64) -> Result<()> {
     check(at.is_aligned(PAGE_SIZE), INVALID_ADDRESS)?;
     check(size > 0 && size.is_multiple_of(PAGE_SIZE), INVALID_SIZE)
 }

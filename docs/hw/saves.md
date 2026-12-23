@@ -31,5 +31,20 @@ place of one of these files or folders is refused. The folder for saves itself c
 When the program is killed before step 3, the save is the one before, and the next commit deletes what is left over.
 A save that cannot be read is an error for the game. It is not changed, and no new one is made in its place.
 
+## One commit for several saves
+
+A game can commit several of its saves together (`OpenMultiCommitManager`). When only one of them changed, it is a commit as
+above. Otherwise:
+
+1. Steps 1 and 2 of a commit are done for each save.
+2. The names of the saves are written as `joint.new` in the program's folder, synced, and renamed to `joint`. All the saves
+   are the new ones from here on.
+3. Each `index.new` is renamed to `index`, and `joint` is deleted.
+
+When the program is killed before `joint` is there, all saves are the ones before. When it is killed after that, step 3 is
+finished before anything else is done with a save of the program. A `joint` that cannot be read is an error, and is left alone.
+
+## Limits
+
 An open save is in the host's memory. It can have up to 1 GiB, whatever sizes the game asks for, and nx2emu does not
 refuse a write that goes over the game's own sizes.

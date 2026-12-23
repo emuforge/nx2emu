@@ -2,11 +2,15 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use nx2_cpu::{Cpu, Exit};
 
+use crate::bell::{Bell, Mail};
+use crate::events::Events;
+use crate::memories::Memories;
 use crate::process::Process;
+use crate::sessions::Sessions;
 use crate::threads::{ThreadId, Threads};
 use crate::{CORES, Config, Stopped};
 
@@ -18,14 +22,29 @@ pub struct Machine {
     pub config: Config,
     pub process: Process,
     pub threads: Threads,
+    pub events: Events,
+    pub memories: Memories,
+    pub sessions: Sessions,
     pub stopped: Option<Stopped>,
     /// What was logged as unknown.
     unknown: HashSet<String>,
 }
 
 impl Machine {
-    pub fn new(config: Config, process: Process, threads: Threads) -> Self {
-        Self { config, process, threads, stopped: None, unknown: HashSet::new() }
+    pub fn new(config: Config, process: Process, threads: Threads, mail: Arc<Mail>) -> Self {
+        let events = Events::new(mail);
+        let memories = Memories::new(config.memory.clone());
+        let sessions = Sessions::default();
+        Self {
+            config,
+            process,
+            threads,
+            events,
+            memories,
+            sessions,
+            stopped: None,
+            unknown: HashSet::new(),
+        }
     }
 
     pub fn log(&mut self, line: &str) {
@@ -79,7 +98,7 @@ fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
 /// Runs a core until the machine stops.
 pub fn run_core(
     machine: &Mutex<Machine>,
-    wake: &[Condvar; CORES],
+    wake: &[Bell; CORES],
     core: usize,
     cpu: &mut dyn Cpu,
     stop: &AtomicBool,
@@ -87,10 +106,13 @@ pub fn run_core(
     let mut m = lock(machine);
     let mut waited = false;
     while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
+        m.read_mail();
         let now = m.config.clock.ticks();
         let Some(id) = m.threads.schedule(core, now) else {
             let time = m.threads.begin_wait(core, now);
-            m = wake[core].wait_timeout(m, time).expect("no panic under the kernel's lock").0;
+            drop(m);
+            wake[core].wait(time);
+            m = lock(machine);
             let ticks = m.config.clock.ticks().saturating_sub(now);
             m.threads.end_wait(core, ticks);
             waited = true;
@@ -104,6 +126,7 @@ pub fn run_core(
         let exit = cpu.run(&mut context, BUDGET);
         m = lock(machine);
         m.threads.get_mut(id).context = Some(context);
+        m.read_mail();
         m.handle(core, id, exit);
     }
     let now = m.config.clock.ticks();
