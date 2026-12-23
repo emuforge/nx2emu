@@ -42,6 +42,25 @@ impl Control {
     pub fn device_seed(&self) -> u64 {
         u64::from_le_bytes(self.bytes(0x30f8))
     }
+    fn sizes(&self, at: usize) -> (u64, u64) {
+        (u64::from_le_bytes(self.bytes(at)), u64::from_le_bytes(self.bytes(at + 8)))
+    }
+    /// Bytes for the data and for the changes of a player's save.
+    pub fn account_save(&self) -> (u64, u64) {
+        self.sizes(0x3080)
+    }
+    /// The same for the save of all players.
+    pub fn device_save(&self) -> (u64, u64) {
+        self.sizes(0x3090)
+    }
+    /// Bytes of temporary storage.
+    pub fn temporary_storage(&self) -> u64 {
+        self.sizes(0x3168).0
+    }
+    /// Bytes for the data and for the changes of a cache storage.
+    pub fn cache_sizes(&self) -> (u64, u64) {
+        self.sizes(0x3170)
+    }
     /// The highest cache storage, and the most bytes in one.
     pub fn cache_storage(&self) -> (u16, u64) {
         (u16::from_le_bytes(self.bytes(0x3188)), u64::from_le_bytes(self.bytes(0x3180)))

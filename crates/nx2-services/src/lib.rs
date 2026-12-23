@@ -5,9 +5,9 @@
 //! error.
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use nx2_formats::FileTree;
+use nx2_formats::{File, FileTree};
 use nx2_gpu::GpuPort;
 use nx2_kernel::ipc::{KernelCalls, Services, Session};
 use nx2_types::ResultCode;
@@ -21,6 +21,7 @@ mod background;
 mod control;
 mod framework;
 mod friends;
+mod fsp;
 mod language;
 mod lm;
 mod nifm;
@@ -28,6 +29,7 @@ mod nifm;
 mod page;
 mod ports;
 mod prepo;
+mod saves;
 mod set;
 mod sm;
 #[cfg(test)]
@@ -44,8 +46,10 @@ pub struct Config {
     pub gpu: Arc<dyn GpuPort>,
     /// The program's number.
     pub program_id: u64,
-    /// The game's data.
+    /// The game's data, by its paths.
     pub romfs: FileTree,
+    /// The same as one image, which is what most games read. Without it they get an error.
+    pub romfs_image: Option<File>,
     /// Its control data.
     pub control: FileTree,
     /// The folder for saves. It is made when the game first needs it.
@@ -120,13 +124,11 @@ impl Profile {
 
 /// All services.
 pub struct Console {
-    #[expect(dead_code, reason = "the graphics server, files and saves are not written yet")]
-    config: Config,
     ports: ports::Ports,
     journal: Journal,
     applet: Applet,
     #[cfg(test)]
-    control: control::Control,
+    shared: am::Shared,
 }
 
 impl Console {
@@ -142,14 +144,20 @@ impl Console {
         let control = control::Control::read(&config.control);
         let applet = Applet::new(profile.docked, am::launch_user(profile.user));
         let ports = ports::Ports::default();
-        register(&ports, &applet, &control, &profile).expect("each name is registered once");
+        let files = fsp::Files {
+            saves: Arc::new(Mutex::new(saves::Saves::new(config.saves, config.program_id))),
+            control: control.clone(),
+            tree: config.romfs,
+            image: config.romfs_image,
+        };
+        let shared = am::Shared { files, applet: applet.clone(), control, profile };
+        register(&ports, &shared, config.program_id).expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
-            config,
             ports,
             applet,
             #[cfg(test)]
-            control,
+            shared,
         }
     }
 
@@ -166,15 +174,12 @@ impl Console {
     }
 }
 
-fn register(
-    ports: &ports::Ports,
-    applet: &Applet,
-    control: &control::Control,
-    profile: &Profile,
-) -> Result<(), ResultCode> {
-    let shared =
-        am::Shared { applet: applet.clone(), control: control.clone(), profile: profile.clone() };
-    ports.register("appletOE", move |_| am::AppletService(shared.clone()))?;
+fn register(ports: &ports::Ports, shared: &am::Shared, program: u64) -> Result<(), ResultCode> {
+    let am::Shared { files, applet, control, profile, .. } = shared;
+    let all = shared.clone();
+    ports.register("appletOE", move |_| am::AppletService(all.clone()))?;
+    let files = files.clone();
+    ports.register("fsp-srv", move |_| fsp::FileService::new(files.clone(), program))?;
     let performance = applet.clone();
     ports.register("apm", move |_| apm::Performance(performance.clone()))?;
     let settings = profile.clone();
@@ -182,7 +187,7 @@ fn register(
     let (users, data) = (profile.clone(), control.clone());
     ports.register("acc:u0", move |_| acc::Accounts::new(users.clone(), data.clone()))?;
     let data = control.clone();
-    ports.register("aoc:u", move |_| aoc::AddOns::new(data.clone()))?;
+    ports.register("aoc:u", move |_| aoc::AddOns::new(data.clone(), program))?;
     let mut clocks = None;
     ports.register("time:u", move |kernel| {
         time::TimeService(clocks.get_or_insert_with(|| time::Clocks::new(kernel)).clone())
@@ -216,18 +221,34 @@ fn copy_text(field: &mut [u8], text: &str) {
 /// A console with control data that says something in each field the services read.
 #[cfg(test)]
 fn test_console() -> Console {
+    // No folder can be made there, so a test that saves has to say where.
+    test_console_in("/dev/null/saves".into())
+}
+
+/// The same with a folder for saves.
+#[cfg(test)]
+fn test_console_in(saves: std::path::PathBuf) -> Console {
     let mut data = vec![0; 0x4000];
     data[0x3026] = 1;
     data[0x302c] = 0b110; // British English and Japanese.
     data[0x3060..0x3065].copy_from_slice(b"2.0.1");
     data[0x3070..0x3078].copy_from_slice(&0x1234_5000_u64.to_le_bytes());
+    data[0x3082] = 0x10;
+    data[0x308a] = 8;
+    data[0x3091] = 0x20;
     data[0x30f8] = 1;
+    data[0x3169] = 0x40;
+    data[0x3171] = 0x30;
     data[0x3182] = 0x10;
     data[0x3188] = 3;
     let control = FileTree([("control.nacp".to_owned(), Arc::new(data) as _)].into());
-    let gpu = Arc::new(testing::NoGpu);
-    let (romfs, saves) = (FileTree::default(), std::path::PathBuf::new());
-    Console::new(Config { gpu, program_id: 0x1234, romfs, control, saves, strict: false })
+    let gpu = Arc::new(testing::FakeGpu::default());
+    let file = |data: &[u8]| Arc::new(data.to_vec()) as File;
+    let romfs =
+        FileTree([("a/b.bin".to_owned(), file(b"inside")), ("c".to_owned(), file(b"top"))].into());
+    let romfs_image = Some(file(b"an image"));
+    let program_id = 0x1234;
+    Console::new(Config { gpu, program_id, romfs, romfs_image, control, saves, strict: false })
 }
 
 #[cfg(test)]

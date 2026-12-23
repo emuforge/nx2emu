@@ -8,8 +8,11 @@ use nx2_types::ResultCode;
 use crate::applet::{Applet, Happening, Message};
 use crate::control::Control;
 use crate::framework::{
-    Answer, Call, Command, Events, Interface, Out, done, event, fixed, guess, named, real, results,
+    Answer, Call, Command, Events, Interface, Out, Params, done, event, fixed, guess, named, real,
+    results,
 };
+use crate::fsp::Files;
+use crate::saves::{Which, codes, lock};
 use crate::{Profile, apm, language};
 
 const NO_DATA: ResultCode = ResultCode::new(128, 2);
@@ -21,6 +24,7 @@ const NO_LANGUAGE: ResultCode = ResultCode::new(15, 300);
 /// What the interfaces of a game share.
 #[derive(Clone)]
 pub(crate) struct Shared {
+    pub files: Files,
     pub applet: Applet,
     pub control: Control,
     pub profile: Profile,
@@ -802,6 +806,16 @@ pub(crate) fn launch_user(user: [u8; 16]) -> Vec<u8> {
     data
 }
 
+fn player(user: [u8; 16]) -> Result<Which, ResultCode> {
+    if user == [0; 16] { Err(codes::BAD_ARGUMENT) } else { Ok(Which::Account(user)) }
+}
+
+/// The bytes for data and for changes that a game asks for.
+fn sizes(params: &mut Params<'_>) -> Result<(u64, u64), ResultCode> {
+    let mut size = || u64::try_from(params.i64()?).map_err(|_| codes::BAD_SIZE);
+    Ok((size()?, size()?))
+}
+
 impl ApplicationFunctions {
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
@@ -811,6 +825,49 @@ impl ApplicationFunctions {
     }
     fn zero(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u32(0).reply()
+    }
+    fn ensure_save(&mut self, call: &mut Call<'_>) -> Answer {
+        let user = call.params().bytes(8)?;
+        self.0.files.open(player(user)?, true, call)?;
+        Out::new().u64(0).reply()
+    }
+    fn save_of(params: &mut Params<'_>) -> Result<Which, ResultCode> {
+        let [kind] = params.bytes(1)?;
+        let user = params.bytes(8)?;
+        match kind {
+            1 => player(user),
+            3 => Ok(Which::Device),
+            _ => Err(codes::BAD_ARGUMENT),
+        }
+    }
+    fn extend_save(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let which = Self::save_of(&mut params)?;
+        self.0.files.resize(which, sizes(&mut params)?, call)?;
+        Out::new().u64(0).reply()
+    }
+    /// The sizes of a save, or those that it will be made with.
+    fn save_size(&mut self, call: &mut Call<'_>) -> Answer {
+        let which = Self::save_of(&mut call.params())?;
+        let (data, changes) = match self.0.files.open(which, false, call) {
+            Ok(volume) => lock(&volume).sizes,
+            Err(codes::TARGET_NOT_FOUND) => self.0.files.sizes(which),
+            Err(error) => return Err(error.into()),
+        };
+        Out::new().u64(data).u64(changes).reply()
+    }
+    /// Cache storage is made on the SD card (1) in Lichii's answer, and needs no more bytes (0).
+    fn create_cache(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let index = u16::from_le_bytes(params.bytes(2)?);
+        if index > self.0.control.cache_storage().0 {
+            return Err(codes::BAD_ARGUMENT.into());
+        }
+        self.0.files.resize(Which::Cache(index), sizes(&mut params)?, call)?;
+        Out::new().u32(1).u64(0).reply()
+    }
+    fn save_most(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(0xffff_ffff).u64(0xffff_ffff).reply()
     }
     fn launch_parameter(&mut self, call: &mut Call<'_>) -> Answer {
         let data = match call.params().u32()? {
@@ -894,15 +951,15 @@ impl Interface for ApplicationFunctions {
         named(13, "CreateApplicationAndRequestToStartForQuest"),
         named(14, "CreateApplicationWithAttributeAndPushAndRequestToStartForQuest"),
         named(15, "CreateApplicationWithAttributeAndRequestToStartForQuest"),
-        named(20, "EnsureSaveData"),
+        real(20, "EnsureSaveData", 16, 8, Self::ensure_save),
         real(21, "GetDesiredLanguage", 0, 8, Self::language),
         real(22, "SetTerminateResult", 4, 0, Self::terminate_result),
         real(23, "GetDisplayVersion", 0, 16, Self::version),
         named(24, "GetLaunchStorageInfoForDebug"),
-        named(25, "ExtendSaveData"),
-        named(26, "GetSaveDataSize"),
-        named(27, "CreateCacheStorage"),
-        named(28, "GetSaveDataSizeMax"),
+        real(25, "ExtendSaveData", 40, 8, Self::extend_save),
+        real(26, "GetSaveDataSize", 24, 16, Self::save_size),
+        real(27, "CreateCacheStorage", 24, 16, Self::create_cache),
+        fixed(28, "GetSaveDataSizeMax", 0, 16, Self::save_most),
         real(29, "GetCacheStorageMax", 0, 16, Self::cache_most),
         fixed(30, "BeginBlockingHomeButtonShortAndLongPressed", 8, 0, Self::nothing),
         fixed(31, "EndBlockingHomeButtonShortAndLongPressed", 0, 0, Self::nothing),
@@ -974,7 +1031,7 @@ mod tests {
 
     fn shared() -> Shared {
         let console = crate::test_console();
-        Shared { applet: console.applet, control: console.control, profile: Profile::default() }
+        console.shared
     }
 
     #[test]
@@ -1224,7 +1281,8 @@ mod tests {
     #[test]
     fn application_functions() {
         let kernel = &mut FakeKernel::new();
-        let shared = shared();
+        let folder = crate::saves::tests::Scratch::new();
+        let shared = crate::test_console_in(folder.0.clone()).shared;
         let mut app = Probe::new(ApplicationFunctions(shared.clone()));
         app.fails(kernel, 1, &[1, 0, 0, 0], NO_DATA);
         let mut storage: Probe<Storage> = app.opens(kernel, 1, &[2, 0, 0, 0]);
@@ -1278,6 +1336,27 @@ mod tests {
         assert!(!kernel.is_signalled(refresh));
         shared.applet.set_docked(false);
         assert!(kernel.is_signalled(refresh));
+        let player = shared.profile.user;
+        let all = |parts: &[&[u8]]| parts.concat();
+        let which = all(&[&[1, 0, 0, 0, 0, 0, 0, 0], &player]);
+        let sizes = |data: u64, changes: u64| all(&[&data.to_le_bytes(), &changes.to_le_bytes()]);
+        app.gives(kernel, 26, &which, &sizes(0x10_0000, 0x8_0000));
+        app.gives(kernel, 20, &player, &[0; 8]);
+        app.fails(kernel, 20, &[0; 16], codes::BAD_ARGUMENT);
+        app.gives(kernel, 25, &all(&[&which, &sizes(5, 6)]), &[0; 8]);
+        app.gives(kernel, 26, &which, &sizes(5, 6));
+        app.fails(kernel, 25, &all(&[&which, &sizes(u64::MAX, 0)]), codes::BAD_SIZE);
+        app.fails(kernel, 26, &[0; 24], codes::BAD_ARGUMENT);
+        app.gives(kernel, 27, &all(&[&[3, 0, 0, 0, 0, 0, 0, 0], &sizes(7, 8)]), &sizes(1, 0));
+        app.fails(
+            kernel,
+            27,
+            &all(&[&[4, 0, 0, 0, 0, 0, 0, 0], &sizes(7, 8)]),
+            codes::BAD_ARGUMENT,
+        );
+        app.gives(kernel, 28, &[], &sizes(0xffff_ffff, 0xffff_ffff));
+        let made = [Which::Account(player), Which::Cache(3)];
+        assert_eq!(lock(&shared.files.saves).list(), made);
         app.all_tried(kernel);
     }
 

@@ -333,9 +333,14 @@ None: 1 OpenTransferStorage.
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
 | 1 | PopLaunchParameter | 4 | 0 | works |
+| 20 | EnsureSaveData | 16 | 8 | works |
 | 21 | GetDesiredLanguage | 0 | 8 | works |
 | 22 | SetTerminateResult | 4 | 0 | works |
 | 23 | GetDisplayVersion | 0 | 16 | works |
+| 25 | ExtendSaveData | 40 | 8 | works |
+| 26 | GetSaveDataSize | 24 | 16 | works |
+| 27 | CreateCacheStorage | 24 | 16 | works |
+| 28 | GetSaveDataSizeMax | 0 | 16 | fixed |
 | 29 | GetCacheStorageMax | 0 | 16 | works |
 | 30 | BeginBlockingHomeButtonShortAndLongPressed | 8 | 0 | fixed |
 | 31 | EndBlockingHomeButtonShortAndLongPressed | 0 | 0 | fixed |
@@ -366,7 +371,7 @@ None: 1 OpenTransferStorage.
 | 330 | Unknown330 | 0 | 1 | guess |
 | 1001 | PrepareForJit | 0 | 0 | fixed |
 
-None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplicationAndPushAndRequestToStartForQuest, 12 CreateApplicationAndRequestToStart, 13 CreateApplicationAndRequestToStartForQuest, 14 CreateApplicationWithAttributeAndPushAndRequestToStartForQuest, 15 CreateApplicationWithAttributeAndRequestToStartForQuest, 20 EnsureSaveData, 24 GetLaunchStorageInfoForDebug, 25 ExtendSaveData, 26 GetSaveDataSize, 27 CreateCacheStorage, 28 GetSaveDataSizeMax, 34 SelectApplicationLicense, 35 GetDeviceSaveDataSizeMax, 36 GetLimitedApplicationLicense, 37 GetLimitedApplicationLicenseUpgradableEvent, 68 RequestFlushGamePlayingMovieForDebug, 70 RequestToShutdown, 71 RequestToReboot, 72 RequestToSleep, 80 ExitAndRequestToShowThanksMessage, 112 Unknown112, 113 Unknown113, 120 ExecuteProgram, 122 UnpopToUserChannel, 124 EnableApplicationAllThreadDumpOnCrash, 131 SetDelayTimeToAbortOnGpuError, 151 TryPopFromNotificationStorageChannel, 170 SetHdcpAuthenticationActivated, 180 GetLaunchRequiredVersion, 181 UpgradeLaunchRequiredVersion, 190 SendServerMaintenanceOverlayNotification, 200 GetLastApplicationExitReason, 220 Unknown220, 230 Unknown230, 300 CreateMovieWriter, 310 Unknown310, 500 StartContinuousRecordingFlushForDebug, 1000 CreateMovieMaker, 2000 Unknown2000.
+None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplicationAndPushAndRequestToStartForQuest, 12 CreateApplicationAndRequestToStart, 13 CreateApplicationAndRequestToStartForQuest, 14 CreateApplicationWithAttributeAndPushAndRequestToStartForQuest, 15 CreateApplicationWithAttributeAndRequestToStartForQuest, 24 GetLaunchStorageInfoForDebug, 34 SelectApplicationLicense, 35 GetDeviceSaveDataSizeMax, 36 GetLimitedApplicationLicense, 37 GetLimitedApplicationLicenseUpgradableEvent, 68 RequestFlushGamePlayingMovieForDebug, 70 RequestToShutdown, 71 RequestToReboot, 72 RequestToSleep, 80 ExitAndRequestToShowThanksMessage, 112 Unknown112, 113 Unknown113, 120 ExecuteProgram, 122 UnpopToUserChannel, 124 EnableApplicationAllThreadDumpOnCrash, 131 SetDelayTimeToAbortOnGpuError, 151 TryPopFromNotificationStorageChannel, 170 SetHdcpAuthenticationActivated, 180 GetLaunchRequiredVersion, 181 UpgradeLaunchRequiredVersion, 190 SendServerMaintenanceOverlayNotification, 200 GetLastApplicationExitReason, 220 Unknown220, 230 Unknown230, 300 CreateMovieWriter, 310 Unknown310, 500 StartContinuousRecordingFlushForDebug, 1000 CreateMovieMaker, 2000 Unknown2000.
 
 ## IGraphicsScaleController (guessed)
 
@@ -570,9 +575,101 @@ None: 10102 UpdateFriendInfo, 10110 GetFriendProfileImage, 10111 GetFriendProfil
 | 1 | Clear | 0 | 0 | works |
 | 2 | Pop | 0 | 16 | works |
 
+## fsp-srv
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | SetCurrentProcess | 8 | 0 | fixed |
+| 2 | OpenDataFileSystemByCurrentProcess | 0 | 0 | works |
+| 18 | OpenSdCardFileSystem | 0 | 0 | works |
+| 22 | CreateSaveDataFileSystem | 144 | 0 | works |
+| 27 | IsExFatSupported | 0 | 1 | fixed |
+| 34 | GetCacheStorageSize | 4 | 16 | works |
+| 37 | CreateSaveDataFileSystemWithCreationInfo2 | 160 | 0 | works |
+| 51 | OpenSaveDataFileSystem | 72 | 0 | works |
+| 53 | OpenReadOnlySaveDataFileSystem | 72 | 0 | works |
+| 61 | OpenSaveDataInfoReaderBySaveDataSpaceId | 1 | 0 | works |
+| 62 | OpenSaveDataInfoReaderOnlyCacheStorage | 0 | 0 | works |
+| 67 | FindSaveDataWithFilter | 80 | 8 | works |
+| 83 | OpenSaveDataTransferProhibiter | 8 | 0 | fixed |
+| 200 | OpenDataStorageByCurrentProcess | 0 | 0 | works |
+| 202 | OpenDataStorageByDataId | 16 | 0 | works |
+| 203 | OpenPatchDataStorageByCurrentProcess | 16 | 0 | works |
+| 205 | OpenDataStorageWithProgramIndex | 1 | 0 | works |
+| 210 | SetCurrentProcess | 8 | 0 | fixed |
+| 631 | IsSdCardAccessible | 0 | 1 | works |
+| 1003 | DisableAutoSaveDataCreation | 0 | 0 | works |
+| 1004 | SetGlobalAccessLogMode | 4 | 0 | works |
+| 1005 | GetGlobalAccessLogMode | 0 | 4 | works |
+| 1006 | OutputAccessLogToSdCard | 0 | 0 | fixed |
+| 1011 | GetProgramIndexForAccessLog | 0 | 8 | fixed |
+| 1016 | FlushAccessLogOnSdCard | 0 | 0 | fixed |
+
+None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 204 OpenDataFileSystemByProgramIndex, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo, 1200 OpenMultiCommitManager.
+
+## fsp:IStorage
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 16 | 0 | works |
+| 4 | GetSize | 0 | 8 | works |
+
+None: 1 Write, 2 Flush, 3 SetSize, 5 OperateRange.
+
+## IFileSystem
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateFile | 16 | 0 | works |
+| 1 | DeleteFile | 0 | 0 | works |
+| 2 | CreateDirectory | 0 | 0 | works |
+| 3 | DeleteDirectory | 0 | 0 | works |
+| 4 | DeleteDirectoryRecursively | 0 | 0 | works |
+| 5 | RenameFile | 0 | 0 | works |
+| 6 | RenameDirectory | 0 | 0 | works |
+| 7 | GetEntryType | 0 | 4 | works |
+| 8 | OpenFile | 4 | 0 | works |
+| 9 | OpenDirectory | 4 | 0 | works |
+| 10 | Commit | 0 | 0 | works |
+| 11 | GetFreeSpaceSize | 0 | 8 | works |
+| 12 | GetTotalSpaceSize | 0 | 8 | works |
+| 13 | CleanDirectoryRecursively | 0 | 0 | works |
+| 16 | GetFileSystemAttribute | 0 | 192 | fixed |
+
+None: 14 GetFileTimeStampRaw, 15 QueryEntry.
+
+## IFile
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 24 | 8 | works |
+| 1 | Write | 24 | 0 | works |
+| 2 | Flush | 0 | 0 | works |
+| 3 | SetSize | 8 | 0 | works |
+| 4 | GetSize | 0 | 8 | works |
+
+None: 5 OperateRange, 6 OperateRangeWithBuffer.
+
+## IDirectory
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 0 | 8 | works |
+| 1 | GetEntryCount | 0 | 8 | works |
+
+## ISaveDataInfoReader
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ReadSaveDataInfo | 0 | 8 | works |
+
+## ISaveDataTransferProhibiter
+
+Nothing is answered yet.
+
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `fsp-srv`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.
