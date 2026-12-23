@@ -1,0 +1,99 @@
+//! What the graphics processor does for the rest of the console.
+
+use std::sync::Arc;
+
+use nx2_types::{Fence, GpuVa, Id, PAddr};
+
+/// A graphics address space, in the front end's table.
+#[derive(Debug)]
+pub struct SpaceKind;
+/// A graphics address space.
+pub type SpaceId = Id<SpaceKind>;
+
+/// How memory is mapped for the graphics processor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapFlags {
+    /// The page kind: how the tiles of an image lie in memory. 0 is linear.
+    pub kind: u8,
+    /// Reads give zero and writes go nowhere, where nothing else is mapped.
+    pub sparse: bool,
+}
+
+/// A command list that cannot be taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError {
+    /// There is no such channel.
+    NoChannel,
+    /// Its address space is gone.
+    NoSpace,
+}
+
+/// The counters that the processor and the graphics processor both wait on. Every method can be called from any thread.
+pub trait Syncpoints: Send + Sync {
+    /// Takes a free one, or `None` when all are used.
+    fn allocate(&self) -> Option<u32>;
+    /// Gives it back.
+    fn free(&self, id: u32);
+    /// Its value now.
+    fn value(&self, id: u32) -> u32;
+    /// Adds one.
+    fn increment(&self, id: u32);
+    /// Calls `f` once when the fence is reached, on the thread that reaches it, or now when it is already. `f` is short
+    /// and does not wait. The number takes it back with [`Syncpoints::cancel`].
+    fn on_reached(&self, fence: Fence, f: Box<dyn FnOnce() + Send>) -> u64;
+    /// Takes a call back. Whether it had not happened yet.
+    fn cancel(&self, call: u64) -> bool;
+}
+
+/// One picture layer of a present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+    /// Where the image is, in graphics addresses of `space`.
+    pub address: GpuVa,
+    /// Its address space.
+    pub space: SpaceId,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Pixels from one row to the next.
+    pub stride: u32,
+    /// The display's number for its format.
+    pub format: u32,
+    /// The base-2 logarithm of the height of a block in GOBs (block-linear images).
+    pub block_height_log2: u32,
+    /// The part that is shown: left, top, right, bottom.
+    pub crop: [u32; 4],
+}
+
+/// A picture to show.
+pub struct Present {
+    /// From back to front.
+    pub layers: Vec<Layer>,
+    /// It is ready when all are reached.
+    pub fences: Vec<Fence>,
+    /// Called once the images can be written again, on any thread.
+    pub released: Box<dyn FnOnce() + Send>,
+}
+
+/// The graphics processor, as the services see it. No method waits for work to be done.
+pub trait GpuPort: Send + Sync {
+    /// The syncpoints.
+    fn syncpoints(&self) -> Arc<dyn Syncpoints>;
+    /// A new address space of 2^`bits` bytes.
+    fn create_space(&self, bits: u32) -> SpaceId;
+    /// Takes it away.
+    fn destroy_space(&self, space: SpaceId);
+    /// Maps memory, over whatever was there. In order with the command lists of all channels.
+    fn map(&self, space: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags);
+    /// Takes a mapping away. `sparse` leaves the range reserved, so that reads give zero.
+    fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool);
+    /// Opens a channel, and returns its number.
+    fn open_channel(&self, space: SpaceId) -> u32;
+    /// Closes it. Work that was handed in is still done.
+    fn close_channel(&self, channel: u32);
+    /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached.
+    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError>;
+    /// Hands in a picture.
+    fn present(&self, present: Present);
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/*"]
 # An extra has its own workspace and lock file, so that it cannot change what
 # the standard build is made of.
 exclude = ["extras"]
@@ -8,10 +8,9 @@ exclude = ["extras"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/emuforge/nx2emu"
-homepage = "https://emuforge.org/emulators/nx2emu/"
 # Released as binaries from GitHub, not as crates.
 publish = false
 
@@ -30,3 +29,6 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"

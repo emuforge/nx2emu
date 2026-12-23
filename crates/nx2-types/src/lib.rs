@@ -1,0 +1,53 @@
+//! Addresses, results and identifiers that every part of nx2emu shares. It depends on nothing of ours.
+#![forbid(unsafe_code)]
+
+mod addr;
+mod id;
+mod result;
+
+pub use addr::{GpuVa, PAGE_BITS, PAGE_SIZE, PAddr, VAddr};
+pub use id::{Id, Table};
+pub use result::ResultCode;
+
+/// The rate of the console's system counter (CNTFRQ_EL0), in ticks a second.
+pub const COUNTER_HZ: u64 = 31_250_000;
+
+/// A point on one of the graphics host's counters: reached when counter `id` is at least `value`,
+/// compared with wrap-around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fence {
+    /// The syncpoint.
+    pub id: u32,
+    /// The value to wait for.
+    pub value: u32,
+}
+
+impl Fence {
+    /// Whether a syncpoint that is at `current` has reached this fence.
+    #[must_use]
+    pub const fn reached(self, current: u32) -> bool {
+        current.wrapping_sub(self.value) as i32 >= 0
+    }
+}
+
+/// Where the core takes time from. The host implements it, so that a paused machine stands still.
+pub trait Clock: Send + Sync {
+    /// Ticks of the console's system counter since it was switched on, at [`COUNTER_HZ`].
+    fn ticks(&self) -> u64;
+    /// Seconds since 1970, for the console's calendar.
+    fn unix_seconds(&self) -> i64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Fence;
+
+    #[test]
+    fn a_fence_is_reached_across_the_counters_wrap() {
+        let fence = Fence { id: 1, value: 2 };
+        assert!(!fence.reached(u32::MAX));
+        assert!(!fence.reached(1));
+        assert!(fence.reached(2));
+        assert!(fence.reached(3));
+    }
+}

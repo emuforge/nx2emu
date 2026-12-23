@@ -1,0 +1,24 @@
+[package]
+name = "nx2-core"
+description = "The machine: wires the parts of nx2emu together"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-types = { path = "../nx2-types" }
+nx2-mem = { path = "../nx2-mem" }
+nx2-cpu = { path = "../nx2-cpu" }
+nx2-jit = { path = "../nx2-jit" }
+nx2-formats = { path = "../nx2-formats" }
+nx2-kernel = { path = "../nx2-kernel" }
+nx2-services = { path = "../nx2-services" }
+nx2-gpu = { path = "../nx2-gpu" }
+nx2-shader = { path = "../nx2-shader" }
+nx2-vk = { path = "../nx2-vk" }
+
+[lints]
+workspace = true

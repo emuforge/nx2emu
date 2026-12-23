@@ -1,0 +1,15 @@
+[package]
+name = "nx2emu-dev"
+description = "The developer's program for nx2emu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-core = { path = "../../crates/nx2-core" }
+
+[lints]
+workspace = true

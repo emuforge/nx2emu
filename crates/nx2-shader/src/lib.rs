@@ -1,0 +1,196 @@
+//! Shaders: the graphics processor's 128-bit instructions, translated to SPIR-V.
+//!
+//! [`translate`] is a pure function: the same input gives the same output, and it knows neither Vulkan nor guest memory.
+//! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+/// The stage a program is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Stage {
+    Vertex,
+    TessellationControl,
+    TessellationEvaluation,
+    Geometry,
+    Fragment,
+    Task,
+    Mesh,
+    Compute,
+}
+
+/// What kind of texture a handle names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum TextureKind {
+    D1,
+    D1Array,
+    D2,
+    D2Array,
+    D3,
+    Cube,
+    CubeArray,
+    Buffer,
+}
+
+/// What a texture's texels are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum TexelKind {
+    Float,
+    Sint,
+    Uint,
+}
+
+/// What a program can ask about the state it runs in. **Whoever implements it writes down each answer:** the
+/// translation can be used again only where all of them are the same.
+pub trait Environment {
+    /// The 32-byte shader program header's words, for the graphics stages.
+    fn header(&self) -> &[u32; 32];
+    /// 16 bytes of the program at `offset`, or `None` behind its end.
+    fn instruction(&mut self, offset: u32) -> Option<u128>;
+    /// A word of a constant buffer, or `None` when it is not bound that far.
+    fn constant(&mut self, bank: u32, offset: u32) -> Option<u32>;
+    /// The texture that a handle names, or `None` when the handle is not valid.
+    fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)>;
+    /// Whether the 8 bytes at this place of a constant buffer are a graphics address that is mapped.
+    fn is_pointer(&mut self, bank: u32, offset: u32) -> bool;
+    /// The workgroup's size and the bytes of shared and of local memory, for compute.
+    fn compute(&self) -> ComputeSizes;
+    /// The mesh registers: SET_MESH_SHADER_A, SET_MESH_SHADER_B and SET_MESH_INIT_SHADER.
+    fn mesh(&self) -> [u32; 3];
+}
+
+/// Sizes that a compute launch sets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ComputeSizes {
+    /// Invocations in a workgroup.
+    pub workgroup: [u32; 3],
+    /// Bytes of shared memory.
+    pub shared: u32,
+    /// Bytes of local memory for each invocation.
+    pub local: u32,
+}
+
+/// What the host's graphics can do, as far as a translation depends on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(clippy::struct_excessive_bools, reason = "each is one feature of the host")]
+pub struct HostProfile {
+    /// 16-bit floats in arithmetic.
+    pub float16: bool,
+    /// 8-bit integers in arithmetic.
+    pub int8: bool,
+    /// 64-bit atomics on buffers.
+    pub int64_atomics: bool,
+    /// Subgroups of 32 can be asked for.
+    pub subgroup32: bool,
+    /// Descriptors can be indexed with a value that differs between invocations.
+    pub nonuniform_indexing: bool,
+    /// Images can be read without naming their format.
+    pub formatless_reads: bool,
+    /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
+    pub cooperative_matrix: Option<[u32; 3]>,
+}
+
+/// A resource that a translated program uses, in the order of its binding numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Resource {
+    /// A constant buffer.
+    ConstantBuffer {
+        /// Its bank.
+        bank: u32,
+        /// Bytes used, from the start.
+        size: u32,
+    },
+    /// Memory behind a pointer in a constant buffer.
+    StorageBuffer {
+        /// The pointer's bank.
+        bank: u32,
+        /// The pointer's place.
+        offset: u32,
+        /// Whether it is written.
+        written: bool,
+    },
+    /// Textures with their samplers, whose handles are in a constant buffer.
+    Texture {
+        /// The first handle's bank.
+        bank: u32,
+        /// The first handle's place.
+        offset: u32,
+        /// How many, for an array.
+        count: u32,
+        /// What it is.
+        kind: TextureKind,
+        /// Whether it is compared with a depth.
+        depth: bool,
+    },
+    /// Images that are read or written without a sampler.
+    Image {
+        /// The first handle's bank.
+        bank: u32,
+        /// The first handle's place.
+        offset: u32,
+        /// How many, for an array.
+        count: u32,
+        /// What it is.
+        kind: TextureKind,
+        /// Whether it is written.
+        written: bool,
+    },
+}
+
+/// A program for the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Translation {
+    /// SPIR-V.
+    pub spirv: Vec<u32>,
+    /// What it uses. The binding number is the place in this list.
+    pub resources: Vec<Resource>,
+    /// Generic outputs, or colour outputs for the fragment stage: a bit for each component, four for each output.
+    pub outputs: u128,
+    /// Generic inputs, in the same way.
+    pub inputs: u128,
+}
+
+/// Why a program cannot be translated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// An instruction that is not known or not written yet.
+    Instruction {
+        /// Where it is.
+        offset: u32,
+        /// Its bits.
+        bits: u128,
+        /// Its name, when that is known.
+        name: Option<&'static str>,
+    },
+    /// Something else, in words.
+    Other(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Instruction { offset, bits, name } => {
+                write!(
+                    f,
+                    "{} at {offset:#x} ({bits:032x}) is not supported",
+                    name.unwrap_or("an unknown instruction")
+                )
+            }
+            Self::Other(what) => f.write_str(what),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+/// Translates a program.
+pub fn translate(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    host: &HostProfile,
+) -> Result<Translation, Error> {
+    let _ = (environment, host);
+    Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")))
+}

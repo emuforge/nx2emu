@@ -1,0 +1,16 @@
+[package]
+name = "nx2-mem"
+description = "Guest memory, its host mappings and write tracking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-types = { path = "../nx2-types" }
+bytemuck = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

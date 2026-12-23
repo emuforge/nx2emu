@@ -1,0 +1,16 @@
+[package]
+name = "nx2-cpu"
+description = "The console's A64 processor: decoder, interpreter and thread context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-types = { path = "../nx2-types" }
+nx2-mem = { path = "../nx2-mem" }
+
+[lints]
+workspace = true

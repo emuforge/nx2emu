@@ -1,13 +1,14 @@
 [package]
-name = "nx2emu-core"
-description = "The Nintendo Switch 2 as a library: a core that any front end can be built on."
+name = "nx2-shader"
+description = "Shader decoder, intermediate form and SPIR-V output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish.workspace = true
+
+[dependencies]
 
 [lints]
 workspace = true
