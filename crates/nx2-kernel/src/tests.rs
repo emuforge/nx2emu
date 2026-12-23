@@ -1,5 +1,7 @@
 //! Small programs of our own, which make system calls and store what they get.
 
+mod waits;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -358,7 +360,7 @@ fn wrong_arguments_are_refused() {
 fn an_unknown_call_is_told_once_and_ends_a_strict_run() {
     for (number, arguments, what) in [
         (0x7e, vec![], "system call 0x7e (no name is known)"),
-        (0x18, vec![], "system call 0x18 (WaitSynchronization)"),
+        (0x33, vec![], "system call 0x33 (GetThreadContext3)"),
         (0x29, vec![0, 99, 0xffff_8001, 0], "GetInfo 99 (handle 0xffff8001, 0x0)"),
     ] {
         let mut program = Program::new();

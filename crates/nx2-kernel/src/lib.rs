@@ -6,8 +6,10 @@
 //! The kernel does not know the services. It hands each request to a [`Services`] that [`Kernel::new`] is given.
 #![forbid(unsafe_code)]
 
+mod bell;
 mod blocks;
 mod capabilities;
+mod events;
 mod handles;
 pub mod ipc;
 mod load;
@@ -20,15 +22,17 @@ mod svc;
 #[cfg(test)]
 mod tests;
 mod threads;
+mod waits;
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use nx2_cpu::Cpu;
 use nx2_formats::Title;
 use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::Clock;
 
+use bell::{Bell, Bells, Mail};
 use ipc::Services;
 use machine::Machine;
 use threads::Threads;
@@ -75,7 +79,7 @@ pub enum Stopped {
 
 /// The kernel with its one process.
 pub struct Kernel {
-    wake: Arc<[Condvar; CORES]>,
+    wake: Bells,
     cores: Vec<Box<dyn Cpu>>,
     state: State,
 }
@@ -92,7 +96,7 @@ impl Kernel {
     /// A kernel without a process.
     #[must_use]
     pub fn new(config: Config) -> Self {
-        let wake = Arc::new(std::array::from_fn(|_| Condvar::new()));
+        let wake = Arc::new(std::array::from_fn(|_| Bell::default()));
         Self { wake, cores: Vec::new(), state: State::Empty(config) }
     }
 
@@ -108,7 +112,10 @@ impl Kernel {
         let core = |_| (config.cpu)(&process.memory.space, config.clock.clone());
         self.cores = (0..CORES).map(core).collect();
         threads.halts = self.cores.iter().map(|core| core.halt()).collect();
-        self.state = State::Loaded(Box::new(Mutex::new(Machine::new(config, process, threads))));
+        let mail = Mail::new(self.wake.clone());
+        mail.halts.set(threads.halts.clone()).unwrap_or_else(|_| unreachable!("it is new"));
+        let machine = Machine::new(config, process, threads, Arc::new(mail));
+        self.state = State::Loaded(Box::new(Mutex::new(machine)));
         Ok(())
     }
 

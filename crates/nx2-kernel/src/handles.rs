@@ -1,5 +1,6 @@
 //! The process's handles.
 
+use crate::ipc::EventId;
 use crate::results::*;
 use crate::threads::ThreadId;
 
@@ -8,6 +9,11 @@ use crate::threads::ThreadId;
 pub enum Target {
     Process,
     Thread(ThreadId),
+    /// One end of an event.
+    Event {
+        event: EventId,
+        writable: bool,
+    },
     /// The process's limits. Nothing reads them through it yet.
     Limits,
 }

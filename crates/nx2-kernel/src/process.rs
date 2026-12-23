@@ -41,6 +41,8 @@ pub struct Process {
     /// Random numbers for the program: they come from the host's clock, and nothing else here is random.
     pub entropy: [u64; 4],
     random: u64,
+    /// Its state changed, and `ResetSignal` was not called since.
+    pub signalled: bool,
 }
 
 impl Process {
@@ -62,6 +64,7 @@ impl Process {
             storage: VAddr(0),
             entropy: [0; 4],
             random: seed,
+            signalled: true,
         };
         this.storage = this.take_storage()?;
         this.entropy = std::array::from_fn(|_| this.random());
@@ -128,7 +131,8 @@ impl Process {
     pub fn forget_thread(&self, threads: &mut Threads, id: ThreadId) {
         let ended = threads.get(id).state == crate::threads::State::Exited;
         if ended && !self.handles.any(Target::Thread(id)) {
-            threads.all.remove(id);
+            // It let go of nothing: the console gives this to those that wait for its locks.
+            threads.remove(id, INVALID_STATE.0.into());
         }
     }
 

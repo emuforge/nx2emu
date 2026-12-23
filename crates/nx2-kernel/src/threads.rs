@@ -4,13 +4,15 @@
 //! waits for another core and may run here.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar};
 use std::time::Duration;
 
 use nx2_cpu::{Halt, ThreadContext};
 use nx2_types::{COUNTER_HZ, Id, Table, VAddr};
 
 use crate::CORES;
+use crate::bell::{Bell, Bells};
+use crate::ipc::EventId;
+use crate::results::TIMED_OUT;
 
 /// A thread.
 pub type ThreadId = Id<Thread>;
@@ -19,6 +21,9 @@ pub type ThreadId = Id<Thread>;
 const TURNS: [i32; CORES] = [59, 59, 59, 63, 59, 59];
 /// How long a turn is.
 const TURN: u64 = COUNTER_HZ / 100;
+
+/// What `WaitSynchronization` gives as the index when its wait ended without one.
+pub const NO_INDEX: u64 = u32::MAX as u64;
 
 /// What a thread is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +34,44 @@ pub enum State {
     Ready,
     /// On its core.
     Running,
-    /// Until a time, in ticks. The second number keeps the order of those with the same time.
-    Sleeping(u64, i64),
+    /// Until what its [`On`] says, or until its deadline.
+    Waiting,
     /// It has ended.
     Exited,
+}
+
+/// What a thread waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum On {
+    /// Nothing but its deadline.
+    Time,
+    /// A lock that another thread has: its address, and what the waiting thread writes there.
+    Lock { owner: ThreadId, address: u64, tag: u32 },
+    /// A condition variable, with the lock that it takes afterwards.
+    Key { key: u64, address: u64, tag: u32 },
+    /// An address that another thread signals.
+    Address(u64),
+    /// One of these.
+    Objects(Vec<Waitable>),
+    /// An event that a service needs before it can answer. The thread makes its call again then.
+    Answer(EventId),
+}
+
+/// What `WaitSynchronization` waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waitable {
+    /// Until it is signalled.
+    Event(EventId),
+    /// Until it ends.
+    Thread(ThreadId),
+    Process,
+}
+
+/// Which lists of [`Threads::lists`] an address is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum List {
+    Key,
+    Address,
 }
 
 /// A thread of the program.
@@ -42,8 +81,19 @@ pub struct Thread {
     /// Its registers. A core has them while it runs the thread.
     pub context: Option<Box<ThreadContext>>,
     pub state: State,
-    /// 0 is the most urgent.
+    /// 0 is the most urgent. It is that of the most urgent thread that waits for a lock of this one, if that is better
+    /// than its own.
     pub priority: i32,
+    /// Its own priority.
+    base: i32,
+    /// What it waits for, while it does.
+    pub on: Option<On>,
+    /// When its wait ends, in ticks. The second number keeps the order of those with the same time.
+    deadline: Option<(u64, i64)>,
+    /// Those that wait for a lock of this one.
+    waiters: Vec<ThreadId>,
+    /// Its next wait for objects ends at once.
+    pub cancelled: bool,
     /// The core that it is on, or that it waits for.
     pub core: usize,
     /// The core that it was made for, or -1 for any.
@@ -76,9 +126,13 @@ pub struct Threads {
     since: [u64; CORES],
     /// Ticks that each core had nothing to do.
     pub idle: [u64; CORES],
-    sleeping: BTreeMap<(u64, i64), ThreadId>,
+    deadlines: BTreeMap<(u64, i64), ThreadId>,
+    /// Those that wait for a condition variable or an address, the most urgent first.
+    lists: BTreeMap<(List, u64, i32, i64), ThreadId>,
+    /// Those that wait for objects or for an answer, in the order in which they came.
+    waiting: Vec<ThreadId>,
     waits: [bool; CORES],
-    wake: Arc<[Condvar; CORES]>,
+    wake: Bells,
     /// What brings each core back. The loader sets them when the cores are made.
     pub halts: Vec<Halt>,
     front: i64,
@@ -87,14 +141,16 @@ pub struct Threads {
 }
 
 impl Threads {
-    pub fn new(wake: Arc<[Condvar; CORES]>) -> Self {
+    pub fn new(wake: Bells) -> Self {
         Self {
             all: Table::default(),
             queues: Default::default(),
             running: [None; CORES],
             since: [0; CORES],
             idle: [0; CORES],
-            sleeping: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
+            lists: BTreeMap::new(),
+            waiting: Vec::new(),
             waits: [false; CORES],
             wake,
             halts: Vec::new(),
@@ -118,6 +174,11 @@ impl Threads {
             context: Some(Box::new(context)),
             state: State::Created,
             priority,
+            base: priority,
+            on: None,
+            deadline: None,
+            waiters: Vec::new(),
+            cancelled: false,
             core,
             ideal: core as i32,
             cores: 1 << core,
@@ -153,7 +214,7 @@ impl Threads {
         let (core, priority, cores) = (thread.core, thread.priority, thread.cores);
         self.queues[core].insert((priority, order), id);
         match self.running[core] {
-            None => self.wake[core].notify_one(),
+            None => self.wake[core].ring(),
             Some(other) => {
                 if self.get(other).priority > priority {
                     self.halts[core].request();
@@ -167,7 +228,7 @@ impl Threads {
     /// Lets one of these cores look for a thread, if one has nothing to do.
     fn wake_idle(&self, cores: u64) {
         if let Some(idle) = (0..CORES).find(|&n| self.waits[n] && cores >> n & 1 == 1) {
-            self.wake[idle].notify_one();
+            self.wake[idle].ring();
         }
     }
 
@@ -189,17 +250,161 @@ impl Threads {
         Some(id)
     }
 
-    /// Lets the core's thread sleep until `until`.
-    pub fn sleep(&mut self, core: usize, now: u64, until: u64) {
+    /// Lets the core's thread wait, until `until` at most.
+    pub fn wait(&mut self, core: usize, now: u64, on: On, until: Option<u64>) {
         let Some(id) = self.leave_core(core, now) else { return };
-        self.back += 1;
-        let order = self.back;
-        self.get_mut(id).state = State::Sleeping(until, order);
-        self.sleeping.insert((until, order), id);
-        // A core that has nothing to do has to wait for this time now.
-        if let Some(idle) = self.waits.iter().position(|&waits| waits) {
-            self.wake[idle].notify_one();
+        let deadline = until.map(|until| (until, self.next()));
+        let thread = self.get_mut(id);
+        (thread.state, thread.deadline) = (State::Waiting, deadline);
+        self.enlist(id, on);
+        if let Some(deadline) = deadline {
+            self.deadlines.insert(deadline, id);
+            // A core that has nothing to do has to wait for this time now.
+            if let Some(idle) = self.waits.iter().position(|&waits| waits) {
+                self.wake[idle].ring();
+            }
         }
+    }
+
+    fn next(&mut self) -> i64 {
+        self.back += 1;
+        self.back
+    }
+
+    /// The list that a wait is in, with its address.
+    const fn list(on: &On) -> Option<(List, u64)> {
+        match on {
+            On::Key { key, .. } => Some((List::Key, *key)),
+            On::Address(at) => Some((List::Address, *at)),
+            _ => None,
+        }
+    }
+
+    /// Notes what a thread waits for, behind the others of its priority.
+    fn enlist(&mut self, id: ThreadId, on: On) {
+        let order = self.next();
+        let thread = self.get_mut(id);
+        thread.order = order;
+        let priority = thread.priority;
+        let list = Self::list(&on);
+        let owner = if let On::Lock { owner, .. } = on { Some(owner) } else { None };
+        let any = matches!(on, On::Objects(_) | On::Answer(_));
+        thread.on = Some(on);
+        if let Some((list, at)) = list {
+            self.lists.insert((list, at, priority, order), id);
+        }
+        if any {
+            self.waiting.push(id);
+        }
+        if let Some(owner) = owner {
+            self.get_mut(owner).waiters.push(id);
+            self.inherit(owner);
+        }
+    }
+
+    /// Takes a thread from wherever it waits, but for its deadline. It still waits, for nothing.
+    fn delist(&mut self, id: ThreadId) -> Option<On> {
+        let thread = self.get_mut(id);
+        let (priority, order) = (thread.priority, thread.order);
+        let on = thread.on.take()?;
+        if let Some((list, at)) = Self::list(&on) {
+            self.lists.remove(&(list, at, priority, order));
+        }
+        match on {
+            On::Lock { owner, .. } => {
+                self.get_mut(owner).waiters.retain(|&waiter| waiter != id);
+                self.inherit(owner);
+            }
+            On::Objects(_) | On::Answer(_) => self.waiting.retain(|&waiter| waiter != id),
+            _ => {}
+        }
+        Some(on)
+    }
+
+    /// Ends a thread's wait. `values` go into its registers, from X0 on.
+    pub fn finish(&mut self, id: ThreadId, values: &[u64]) {
+        debug_assert_eq!(self.get(id).state, State::Waiting);
+        self.delist(id);
+        let thread = self.get_mut(id);
+        let deadline = thread.deadline.take();
+        let context = thread.context.as_mut().expect("it is off its core");
+        context.x[..values.len()].copy_from_slice(values);
+        if let Some(deadline) = deadline {
+            self.deadlines.remove(&deadline);
+        }
+        self.make_ready(id, false);
+    }
+
+    /// Lets a waiting thread wait for a lock in place of what it waited for. Its deadline stays.
+    pub fn wait_for_lock(&mut self, id: ThreadId, owner: ThreadId, address: u64, tag: u32) {
+        self.delist(id);
+        self.enlist(id, On::Lock { owner, address, tag });
+    }
+
+    /// Those that wait in a list, the most urgent first.
+    pub fn listed(&self, list: List, at: u64) -> Vec<ThreadId> {
+        self.lists
+            .range((list, at, i32::MIN, i64::MIN)..=(list, at, i32::MAX, i64::MAX))
+            .map(|(_, &id)| id)
+            .collect()
+    }
+
+    /// Those that wait for this object, with its place among those that they wait for.
+    pub fn waiting_for(&self, object: Waitable) -> Vec<(ThreadId, Option<usize>)> {
+        let place = |&id: &ThreadId| match self.get(id).on.as_ref()? {
+            On::Objects(all) => all.iter().position(|&o| o == object).map(|n| (id, Some(n))),
+            On::Answer(event) => (Waitable::Event(*event) == object).then_some((id, None)),
+            _ => None,
+        };
+        self.waiting.iter().filter_map(place).collect()
+    }
+
+    /// Gives a lock of `from` to the most urgent thread that waits for it, and to that one the others that do. The new
+    /// owner still has to be woken. Gives it with whether others wait.
+    pub fn pass_lock(&mut self, from: ThreadId, lock: u64) -> Option<(ThreadId, u32, bool)> {
+        let wants = |id: ThreadId| match self.get(id).on {
+            Some(On::Lock { address, tag, .. }) if address == lock => Some(tag),
+            _ => None,
+        };
+        let all: Vec<_> =
+            self.get(from).waiters.iter().filter_map(|&id| Some((id, wants(id)?))).collect();
+        let urgent = |&(id, _): &(ThreadId, u32)| (self.get(id).priority, self.get(id).order);
+        let (next, tag) = all.iter().copied().min_by_key(urgent)?;
+        self.delist(next);
+        for &(id, _) in all.iter().filter(|(id, _)| *id != next) {
+            if let Some(On::Lock { owner, .. }) = &mut self.get_mut(id).on {
+                *owner = next;
+            }
+            self.get_mut(from).waiters.retain(|&waiter| waiter != id);
+            self.get_mut(next).waiters.push(id);
+        }
+        self.inherit(from);
+        self.inherit(next);
+        Some((next, tag, all.len() > 1))
+    }
+
+    /// Sets the priority that a thread has because of those that wait for it, and so on for the one it waits for.
+    fn inherit(&mut self, mut id: ThreadId) {
+        loop {
+            let thread = self.get(id);
+            let waiters = thread.waiters.iter().map(|&waiter| self.get(waiter).priority);
+            let priority = waiters.chain([thread.base]).min().expect("it has its own");
+            if priority == thread.priority {
+                return;
+            }
+            self.change_priority(id, priority);
+            let Some(On::Lock { owner, .. }) = self.get(id).on else { return };
+            id = owner;
+        }
+    }
+
+    /// Removes a thread that ended. Those that wait for a lock of it get `error`.
+    pub fn remove(&mut self, id: ThreadId, error: u64) {
+        for waiter in std::mem::take(&mut self.get_mut(id).waiters) {
+            self.get_mut(waiter).on = None;
+            self.finish(waiter, &[error]);
+        }
+        self.all.remove(id);
     }
 
     /// Ends the core's thread.
@@ -249,9 +454,15 @@ impl Threads {
         self.queues[core].insert((thread.priority, thread.order), id);
     }
 
-    /// Changes a priority.
+    /// Changes a thread's own priority.
     pub fn set_priority(&mut self, id: ThreadId, priority: i32) {
-        let state = self.get(id).state;
+        self.get_mut(id).base = priority;
+        self.inherit(id);
+    }
+
+    fn change_priority(&mut self, id: ThreadId, priority: i32) {
+        let thread = self.get(id);
+        let (state, old, order) = (thread.state, thread.priority, thread.order);
         if state == State::Ready {
             self.leave_queue(id);
         }
@@ -259,6 +470,16 @@ impl Threads {
         match state {
             State::Ready => self.make_ready(id, false),
             State::Running => self.halts[self.get(id).core].request(),
+            State::Waiting => {
+                // It goes behind those that have this priority.
+                let new = self.next();
+                let thread = self.get_mut(id);
+                thread.order = new;
+                if let Some((list, at)) = thread.on.as_ref().and_then(Self::list) {
+                    self.lists.remove(&(list, at, old, order));
+                    self.lists.insert((list, at, priority, new), id);
+                }
+            }
             _ => {}
         }
     }
@@ -284,17 +505,22 @@ impl Threads {
         }
     }
 
-    /// Makes those ready whose time has come.
-    fn wake_sleepers(&mut self, now: u64) {
-        while let Some(first) = self.sleeping.first_entry().filter(|e| e.key().0 <= now) {
-            let id = first.remove();
-            self.make_ready(id, false);
+    /// Ends the waits whose time has come.
+    fn end_waits(&mut self, now: u64) {
+        while let Some((_, &id)) = self.deadlines.first_key_value().filter(|(key, _)| key.0 <= now)
+        {
+            let error = u64::from(TIMED_OUT.0);
+            match self.get(id).on {
+                Some(On::Time) => self.finish(id, &[]),
+                Some(On::Objects(_)) => self.finish(id, &[error, NO_INDEX]),
+                _ => self.finish(id, &[error]),
+            }
         }
     }
 
     /// The thread that the core runs now, or nothing.
     pub fn schedule(&mut self, core: usize, now: u64) -> Option<ThreadId> {
-        self.wake_sleepers(now);
+        self.end_waits(now);
         if let Some(id) = self.running[core] {
             let thread = self.get(id);
             let (priority, cores, ideal) = (thread.priority, thread.cores, thread.ideal);
@@ -339,7 +565,7 @@ impl Threads {
         self.waits[core] = true;
         // One core is enough to watch the time.
         let first = self.waits.iter().position(|&waits| waits) == Some(core);
-        let next = self.sleeping.first_key_value().filter(|_| first);
+        let next = self.deadlines.first_key_value().filter(|_| first);
         let ticks = next.map_or(u64::MAX, |(key, _)| key.0.saturating_sub(now));
         // Not longer, as nobody notifies when the machine is asked to stop.
         Duration::from_millis(10).min(Duration::from_nanos(ticks.saturating_mul(32)))
@@ -353,16 +579,16 @@ impl Threads {
 
     /// A core that waited has a thread now, so another one has to watch the time.
     pub fn hand_over_watch(&self) {
-        if !self.sleeping.is_empty()
+        if !self.deadlines.is_empty()
             && let Some(next) = self.waits.iter().position(|&waits| waits)
         {
-            self.wake[next].notify_one();
+            self.wake[next].ring();
         }
     }
 
     /// Lets all cores look: something happened that concerns them all.
     pub fn halt_all(&self) {
-        self.wake.iter().for_each(Condvar::notify_one);
+        self.wake.iter().for_each(Bell::ring);
         self.halts.iter().for_each(Halt::request);
     }
 }
