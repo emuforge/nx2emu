@@ -4,6 +4,8 @@
 //! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
 #![forbid(unsafe_code)]
 
+pub mod isa;
+
 use std::fmt;
 
 /// The stage a program is for.
