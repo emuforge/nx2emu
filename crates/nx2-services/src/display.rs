@@ -83,7 +83,7 @@ impl DisplaySession {
     fn present(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<23>(call)?;
         let image = self.images.image(words[3])?;
-        let Some(layer) = image.layer(&self.graphics.spaces, words[5]) else {
+        let Some((layer, hold)) = image.layer(&self.graphics.spaces, words[5]) else {
             call.journal.once(format!("image {} is shown and has no graphics address", words[3]));
             return Err(codes::NOT_MAPPED.into());
         };
@@ -105,7 +105,10 @@ impl DisplaySession {
         gpu.present(Present {
             layers: vec![layer],
             fences: fence(words[20], words[22]).into_iter().collect(),
-            released,
+            released: Box::new(move || {
+                drop(hold);
+                released();
+            }),
             shown: Box::new(|_| ()),
         });
         Out::new().u64(BUFFERS).u32(!free.id).u32(0).u32(free.value).u32(0).reply()

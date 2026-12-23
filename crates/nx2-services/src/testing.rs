@@ -61,6 +61,7 @@ pub struct FakeKernel {
     next: u64,
     /// Memory of the caller that services keep.
     pub kept: Vec<MemoryId>,
+    held: AllHeld,
     /// Whether a service ended the process.
     pub ended: bool,
 }
@@ -83,6 +84,7 @@ impl FakeKernel {
             pieces: HashMap::new(),
             next: 0x1_0000,
             kept: Vec::new(),
+            held: AllHeld::default(),
             ended: false,
         }
     }
@@ -102,6 +104,13 @@ impl FakeKernel {
     }
     pub fn events(&self) -> usize {
         self.flags.len()
+    }
+}
+
+impl FakeKernel {
+    /// Pages that somebody holds.
+    pub fn held(&self) -> Vec<Vec<(PAddr, u64)>> {
+        self.held.lock().expect("no test failed in it").clone()
     }
 }
 
@@ -150,6 +159,10 @@ impl KernelCalls for FakeKernel {
     }
     fn memory_pieces(&self, memory: MemoryId) -> Vec<(PAddr, u64)> {
         self.pieces[&memory].clone()
+    }
+    fn hold_pages(&mut self, pieces: &[(PAddr, u64)]) -> Box<dyn Send + Sync> {
+        self.held.lock().expect("no test failed in it").push(pieces.to_vec());
+        Box::new(Held(self.held.clone(), pieces.to_vec()))
     }
     fn allocate_system(&mut self, _size: u64) -> Result<Vec<(PAddr, u64)>, ResultCode> {
         unreachable!("no service here takes memory of the system")
@@ -417,6 +430,19 @@ enum Work {
     Call(Box<dyn FnOnce() + Send>),
 }
 
+/// Pages that somebody holds.
+type AllHeld = Arc<Mutex<Vec<Vec<(PAddr, u64)>>>>;
+
+struct Held(AllHeld, Vec<(PAddr, u64)>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().expect("no test failed in it");
+        let at = all.iter().position(|pieces| *pieces == self.1).expect("it is held");
+        all.remove(at);
+    }
+}
+
 /// Where a page is that reads as zero.
 pub const SPARSE: PAddr = PAddr(u64::MAX);
 
@@ -426,6 +452,8 @@ struct FakeSpace {
     pages: HashMap<u64, (PAddr, u8)>,
     work: Vec<Work>,
     syncpoints: Option<GpuVa>,
+    /// It was taken away. It is there until its work is done.
+    gone: bool,
 }
 
 /// A channel, and what it was given.
@@ -477,7 +505,11 @@ impl FakeGpu {
     /// The space with the most bits first.
     pub fn spaces(&self) -> Vec<(SpaceId, u32)> {
         let spaces = self.spaces.lock().expect("no test failed in it");
-        let mut all: Vec<_> = spaces.iter().map(|(id, space)| (*id, space.bits)).collect();
+        let mut all: Vec<_> = spaces
+            .iter()
+            .filter(|(_, space)| !space.gone)
+            .map(|(id, space)| (*id, space.bits))
+            .collect();
         all.sort_by_key(|(_, bits)| std::cmp::Reverse(*bits));
         all
     }
@@ -513,6 +545,9 @@ impl FakeGpu {
                 Work::Call(f) => calls.push(f),
             }
         }
+        if space.gone {
+            spaces.remove(&id);
+        }
         drop(spaces);
         calls.into_iter().for_each(|call| call());
     }
@@ -535,13 +570,19 @@ impl GpuPort for FakeGpu {
     }
     fn create_space(&self, bits: u32) -> SpaceId {
         let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);
-        let space = FakeSpace { bits, pages: HashMap::new(), work: Vec::new(), syncpoints: None };
+        let space = FakeSpace {
+            bits,
+            pages: HashMap::new(),
+            work: Vec::new(),
+            syncpoints: None,
+            gone: false,
+        };
         self.spaces.lock().expect("no test failed in it").insert(id, space);
         id
     }
     fn destroy_space(&self, id: SpaceId) {
-        self.work(id);
-        self.spaces.lock().expect("no test failed in it").remove(&id);
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        spaces.get_mut(&id).expect("it is there").gone = true;
     }
     fn map(&self, id: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags) {
         self.give(id, Work::Map(at, physical, size, flags));
@@ -578,7 +619,11 @@ impl GpuPort for FakeGpu {
         self.give(id, Work::Kind(at, size, kind));
     }
     fn after(&self, id: SpaceId, f: Box<dyn FnOnce() + Send>) {
-        self.give(id, Work::Call(f));
+        if self.spaces.lock().expect("no test failed in it").contains_key(&id) {
+            self.give(id, Work::Call(f));
+        } else {
+            f();
+        }
     }
     fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>) {
         self.channel(channel, |c| c.error = Some(f));

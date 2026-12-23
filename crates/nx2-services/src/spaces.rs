@@ -3,9 +3,8 @@
 //! The session gives an address space a number (33), and the driver makes one (`AllocAsEx`). No value that ties the two
 //! together is known, so the first number goes with the first space, and so on. That is a guess.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{GpuPort, MapFlags, SpaceId};
@@ -39,9 +38,13 @@ struct Memory {
     /// Where it was in main memory when the game named it. A page that the game maps there later is not a part of it.
     pieces: Vec<(PAddr, u64)>,
     size: u64,
-    /// Every space that it was ever mapped in. One that no longer has it can still have work that uses it.
-    spaces: BTreeSet<u32>,
+    /// Every space that it was ever mapped in. One that no longer has it, or that is gone, can still have work that uses it.
+    spaces: Vec<SpaceId>,
+    hold: Hold,
 }
+
+/// While it is there, nobody else gets the pages.
+pub(crate) type Hold = Arc<dyn Send + Sync>;
 
 /// A part of a memory in a space.
 #[derive(Clone, Copy)]
@@ -112,7 +115,6 @@ struct State {
     last_space: u32,
     /// Spaces of the driver that have no number yet.
     unnamed: VecDeque<SpaceId>,
-    alive: HashSet<SpaceId>,
     memories: BTreeMap<u32, Memory>,
     last_memory: u32,
 }
@@ -155,6 +157,19 @@ fn parts(pieces: &[(PAddr, u64)], mut skip: u64, mut left: u64) -> Vec<(PAddr, u
     parts
 }
 
+/// The end of a memory: when the last space is done with it, its pages are free, and then the game hears of it.
+struct Last {
+    done: Arc<dyn Signal>,
+    hold: Option<Hold>,
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        self.hold = None;
+        self.done.signal();
+    }
+}
+
 /// All spaces of the machine.
 pub(crate) struct Spaces {
     pub gpu: Arc<dyn GpuPort>,
@@ -195,7 +210,6 @@ impl Spaces {
     pub fn create(&self, bits: u32) -> SpaceId {
         let id = self.gpu.create_space(bits);
         let state = &mut *lock(&self.state);
-        state.alive.insert(id);
         match state.spaces.values_mut().find(|space| space.id.is_none()) {
             Some(space) => space.id = Some(id),
             None => state.unnamed.push_back(id),
@@ -207,25 +221,18 @@ impl Spaces {
         let state = &mut *lock(&self.state);
         state.spaces.retain(|_, space| space.id != Some(id));
         state.unnamed.retain(|space| *space != id);
-        state.alive.remove(&id);
         self.gpu.destroy_space(id);
     }
 
-    /// Gives a handle to memory of the caller, from its first to its last address.
-    pub fn add_memory(
-        &self,
-        caller: &AddressSpace,
-        first: u64,
-        last: u64,
-    ) -> Result<u32, ResultCode> {
-        let pieces = pieces(caller, first, last)?;
+    /// Gives a handle to memory of a game.
+    pub fn add_memory(&self, pieces: Vec<(PAddr, u64)>, hold: Hold) -> Result<u32, ResultCode> {
         let size = pieces.iter().map(|(_, length)| length).sum();
         let state = &mut *lock(&self.state);
         if state.memories.len() >= MOST_MEMORIES {
             return Err(codes::NO_ROOM);
         }
         state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
-        let memory = Memory { pieces, size, spaces: BTreeSet::new() };
+        let memory = Memory { pieces, size, spaces: Vec::new(), hold };
         state.memories.insert(state.last_memory, memory);
         Ok(state.last_memory)
     }
@@ -234,28 +241,20 @@ impl Spaces {
     pub fn remove_memory(&self, handle: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
         let state = &mut *lock(&self.state);
         let memory = state.memories.remove(&handle).ok_or(codes::NOT_THERE)?;
-        let mut left = Vec::new();
-        for number in memory.spaces {
-            let Ok((id, space)) = state.space(number) else { continue };
+        for id in &memory.spaces {
+            let Some(space) = state.spaces.values_mut().find(|space| space.id == Some(*id)) else {
+                continue;
+            };
             let maps = std::mem::take(&mut space.maps);
             let (gone, kept) = maps.into_iter().partition(|(_, map)| map.memory == handle);
             space.maps = kept;
             let gone: BTreeMap<u64, Map> = gone;
             gone.iter().for_each(|(start, map)| space.empty(&*self.gpu, &(*start..map.end)));
-            left.push(id);
         }
-        if left.is_empty() {
-            done.signal();
-        }
-        let count = Arc::new(AtomicUsize::new(left.len()));
-        for id in left {
-            let (count, done) = (count.clone(), done.clone());
-            let ready = move || {
-                if count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    done.signal();
-                }
-            };
-            self.gpu.after(id, Box::new(ready));
+        let last = Arc::new(Last { done, hold: Some(memory.hold) });
+        for id in memory.spaces {
+            let last = last.clone();
+            self.gpu.after(id, Box::new(move || drop(last)));
         }
         Ok(())
     }
@@ -271,7 +270,7 @@ impl Spaces {
         let range = graphics_pages(first, last)?;
         let size = range.end - range.start;
         let state = &mut *lock(&self.state);
-        state.space(space)?;
+        let (id, _) = state.space(space)?;
         let memory = state.memories.get_mut(&handle).ok_or(codes::NOT_THERE)?;
         if !offset.is_multiple_of(PAGE) {
             return Err(codes::BAD_ADDRESS);
@@ -279,9 +278,11 @@ impl Spaces {
         if offset.checked_add(size).is_none_or(|end| end > memory.size) {
             return Err(codes::BAD_SIZE);
         }
-        memory.spaces.insert(space);
+        if !memory.spaces.contains(&id) {
+            memory.spaces.push(id);
+        }
         let parts = parts(&memory.pieces, offset, size);
-        let (id, space) = state.space(space)?;
+        let (_, space) = state.space(space)?;
         space.cut(&range);
         space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
         let mut at = GpuVa(range.start);
@@ -340,15 +341,6 @@ impl Spaces {
         Ok(())
     }
 
-    /// Calls `f` once the space has done all that it was given. For one that is gone, this is now.
-    pub fn after(&self, space: SpaceId, f: Box<dyn FnOnce() + Send>) {
-        if lock(&self.state).alive.contains(&space) {
-            self.gpu.after(space, f);
-        } else {
-            f();
-        }
-    }
-
     /// Where a part of the memory is.
     pub fn part(
         &self,
@@ -371,7 +363,7 @@ impl Spaces {
         pieces: &[(PAddr, u64)],
         offset: u64,
         size: u64,
-    ) -> Option<(SpaceId, GpuVa)> {
+    ) -> Option<(SpaceId, GpuVa, Hold)> {
         let wanted = parts(pieces, offset, size);
         let (first, _) = *wanted.first()?;
         if wanted.iter().map(|(_, length)| length).sum::<u64>() != size {
@@ -391,7 +383,7 @@ impl Spaces {
                         if place + size <= map.end
                             && parts(&memory.pieces, at + inside, size) == wanted
                         {
-                            return Some((id, GpuVa(place)));
+                            return Some((id, GpuVa(place), memory.hold.clone()));
                         }
                     }
                     at += length;

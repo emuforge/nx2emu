@@ -15,7 +15,7 @@ use crate::graphics::handle;
 use crate::images::{long, words};
 use crate::saves::lock;
 use crate::spaces::codes::{BAD_SIZE, NO_ROOM, NOT_THERE};
-use crate::spaces::{END, FIRST, Spaces};
+use crate::spaces::{END, FIRST, Spaces, pieces};
 
 /// Jobs that can run at a time. Each has an event.
 const JOBS: u32 = 32;
@@ -74,10 +74,18 @@ impl GpuSession {
         self.job(call.params().u32()?, call)?.signal();
         done()
     }
-    /// The caller's memory from its first to its last address. Flags follow, whose meaning is not known.
+    /// The caller's memory from its first to its last address. What comes after them is not known.
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<4>(call)?;
-        let memory = self.spaces.add_memory(call.memory(), long(&words, 0), long(&words, 2))?;
+        let rest = call.request.data[16..].as_chunks::<4>().0;
+        if rest.iter().any(|word| *word != [0; 4]) {
+            let rest: Vec<_> = rest.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            let what = "graphics processor session 101: words 4 on are not understood";
+            call.journal.once(format!("{what}: {rest:x?}"));
+        }
+        let pieces = pieces(call.memory(), long(&words, 0), long(&words, 2))?;
+        let hold = call.kernel.hold_pages(&pieces);
+        let memory = self.spaces.add_memory(pieces, Arc::new(hold))?;
         lock(&self.shared).memories.insert(memory);
         Out::new().u32(memory).reply()
     }
@@ -277,6 +285,7 @@ mod tests {
     struct Setup {
         kernel: FakeKernel,
         port: Arc<FakeGpu>,
+        spaces: Arc<Spaces>,
         gpu: Probe<GpuSession>,
         ids: [SpaceId; 2],
         jobs: Vec<EventId>,
@@ -293,7 +302,7 @@ mod tests {
             let ids = [spaces.create(40), spaces.create(40)];
             gpu.gives(&mut kernel, 33, &[], &[2, 0, 0, 0]);
             let jobs = (0..4).map(|job| gpu.event(&mut kernel, 12, &words(&[job]))).collect();
-            Self { kernel, port, gpu, ids, jobs }
+            Self { kernel, port, spaces, gpu, ids, jobs }
         }
         fn memory(&mut self, at: Range<u64>) -> u32 {
             let ends = [at.start, at.end - 1].map(u64::to_le_bytes).concat();
@@ -345,6 +354,44 @@ mod tests {
         assert_eq!([s.page(1, part), s.page(1, part + PAGE)], [Some(own[2]), Some(own[3])]);
         assert_eq!([s.page(0, part), s.page(1, AT_GPU)], [None; 2]);
         assert_eq!(s.page(1, part + 2 * PAGE), None);
+    }
+
+    /// A destroyed space still does the work that it was given.
+    #[test]
+    fn memory_outlives_a_destroyed_space() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 4 * PAGE);
+        for space in [1, 2] {
+            s.does(211, &map((space, memory), AT_GPU..AT_GPU + 4 * PAGE, 0, 1));
+        }
+        s.spaces.destroy(s.ids[0]);
+        s.does(102, &words(&[memory, 2]));
+        s.port.work(s.ids[1]);
+        assert!(!s.done(2) && s.kernel.held() == [vec![(PAddr(0), 4 * PAGE)]]);
+        s.port.work(s.ids[0]);
+        assert!(s.done(2) && s.kernel.held().is_empty());
+
+        // One that has done all of its work.
+        let memory = s.memory(AT..AT + PAGE);
+        s.does(211, &map((2, memory), AT_GPU..AT_GPU + PAGE, 0, 1));
+        s.spaces.destroy(s.ids[1]);
+        s.port.work(s.ids[1]);
+        s.does(102, &words(&[memory, 2]));
+        assert!(s.done(2) && s.kernel.held().is_empty());
+    }
+
+    /// The session is closed with memory that work still uses.
+    #[test]
+    fn pages_are_held_after_the_session() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + PAGE);
+        s.memory(AT + PAGE..AT + 2 * PAGE);
+        s.does(211, &map((1, memory), AT_GPU..AT_GPU + PAGE, 0, 1));
+        assert_eq!(s.kernel.held().len(), 2);
+        s.gpu.session.close(&mut s.kernel);
+        assert_eq!(s.kernel.held(), [vec![(PAddr(0), PAGE)]]);
+        s.work();
+        assert!(s.kernel.held().is_empty());
     }
 
     #[test]

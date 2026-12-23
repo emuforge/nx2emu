@@ -635,7 +635,8 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
         let spaces = Arc::new(Spaces::new(gpu.clone()));
-        let notes = spaces.add_memory(&kernel.space, AT + 0x4000, AT + 0x4fff).expect("mapped");
+        let notes = crate::spaces::pieces(&kernel.space, AT + 0x4000, AT + 0x4fff).expect("mapped");
+        let notes = spaces.add_memory(notes, Arc::new(())).expect("there is room");
         let mut driver = Probe::new(DriverSession::new(spaces));
         let d = &mut driver;
         for path in ["/dev/nvhost-as-gpu", "/dev/nvhost-tsg-gpu", "/dev/nvhost-gpu"] {

@@ -88,7 +88,7 @@ impl Channel {
         match self.bound {
             Some((channel, space)) => {
                 self.spaces.gpu.close_channel(channel);
-                self.spaces.after(space, Box::new(move || syncpoints.free(id)));
+                self.spaces.gpu.after(space, Box::new(move || syncpoints.free(id)));
             }
             None => syncpoints.free(id),
         }
@@ -207,7 +207,7 @@ impl Channel {
             // The lists do not raise the syncpoint themselves: the driver does it after them.
             let id = self.syncpoint;
             let raise = move || (0..steps).for_each(|_| syncpoints.increment(id));
-            self.spaces.after(space, Box::new(raise));
+            self.spaces.gpu.after(space, Box::new(raise));
         }
         let fence = self.fence();
         data.put(12, &[0, fence[0], fence[1]])

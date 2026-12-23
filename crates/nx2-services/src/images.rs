@@ -11,7 +11,7 @@ use nx2_types::{Fence, GpuVa, PAddr, ResultCode};
 
 use crate::framework::Call;
 use crate::saves::lock;
-use crate::spaces::{Spaces, codes};
+use crate::spaces::{Hold, Spaces, codes};
 
 /// Pieces of memory, and images, that a session of the server can have.
 const MOST: usize = 0x1_0000;
@@ -106,18 +106,18 @@ pub(crate) struct Image {
 
 impl Image {
     /// A graphics address of the image, in one space or in any.
-    pub fn address(&self, spaces: &Spaces, space: Option<u32>) -> Option<(SpaceId, GpuVa)> {
+    pub fn address(&self, spaces: &Spaces, space: Option<u32>) -> Option<(SpaceId, GpuVa, Hold)> {
         spaces.find(space, &self.pieces, self.offset, self.shape.size)
     }
 
-    /// The image as a layer. `shown` is the size less one of the part that the game drew, or 0 for all of it.
-    pub fn layer(&self, spaces: &Spaces, shown: u32) -> Option<Layer> {
-        let (space, address) = self.address(spaces, None)?;
+    /// The image as a layer, and its pages. `shown` is the size less one of the part that the game drew, or 0 for all of it.
+    pub fn layer(&self, spaces: &Spaces, shown: u32) -> Option<(Layer, Hold)> {
+        let (space, address, hold) = self.address(spaces, None)?;
         let Shape { width, height, pitch, block_height_log2, bytes_per_pixel, .. } = self.shape;
         let (right, bottom) = ((shown & 0xffff) + 1, (shown >> 16) + 1);
         let part = shown != 0 && right <= width && bottom <= height;
         let (right, bottom) = if part { (right, bottom) } else { (width, height) };
-        Some(Layer {
+        let layer = Layer {
             address,
             space,
             width,
@@ -126,7 +126,8 @@ impl Image {
             format: self.wish[6],
             block_height_log2,
             crop: [0, 0, right, bottom],
-        })
+        };
+        Some((layer, hold))
     }
 }
 
@@ -306,6 +307,11 @@ mod tests {
         assert_eq!(shape(&[(4, 8), (9, 1)]), (0x140, 8, 0x1_4000, 0x4000));
     }
 
+    fn add_memory(kernel: &FakeKernel, spaces: &Spaces, first: u64, last: u64) -> u32 {
+        let pieces = crate::spaces::pieces(&kernel.space, first, last).expect("mapped");
+        spaces.add_memory(pieces, Arc::new(())).expect("there is room")
+    }
+
     struct Setup {
         kernel: FakeKernel,
         gpu: Arc<FakeGpu>,
@@ -348,7 +354,7 @@ mod tests {
         server.gives(kernel, 435, &count(&[2]), &0x5000_u64.to_le_bytes());
         server.gives(kernel, 1510, &count(&[2]), &bytes(&[0x5000, 0, 0x1000, 0]));
         server.gives(kernel, 111, &bytes(&[3, 0x5000, 0]), &bytes(&[1]));
-        let handle = spaces.add_memory(&kernel.space, AT, AT + 0x7fff).expect("mapped");
+        let handle = add_memory(kernel, &spaces, AT, AT + 0x7fff);
         let part = |id, size, handle, offset| {
             bytes(&[id, AT as u32, (AT >> 32) as u32, size, 0, handle, offset, 0])
         };
@@ -423,7 +429,7 @@ mod tests {
         server.fails(kernel, 114, &own(AT + 0x3000, 0), codes::BAD_SIZE);
         server.gives(kernel, 114, &own(AT + 0x3000, 0x3000), &[]);
         server.gives(kernel, 429, &[bytes(&WISH), bytes(&[1, 1])].concat(), &bytes(&[1]));
-        let handle = spaces.add_memory(&kernel.space, AT + 0x1000, AT + 0x7fff).expect("mapped");
+        let handle = add_memory(kernel, &spaces, AT + 0x1000, AT + 0x7fff);
         let number = spaces.number().expect("there is room");
         let _ = spaces.create(40);
         spaces.map(number, (0x2000_0000, 0x2000_5fff), handle, (0x1000, 0)).expect("it fits");
@@ -460,7 +466,7 @@ mod tests {
         let Setup { mut kernel, gpu, spaces, mut server, display } = setup();
         let mut display = display;
         let kernel = &mut kernel;
-        let handle = spaces.add_memory(&kernel.space, AT, AT + 0x2fff).expect("mapped");
+        let handle = add_memory(kernel, &spaces, AT, AT + 0x2fff);
         let number = spaces.number().expect("there is room");
         let _ = spaces.create(40);
         spaces.map(number, (0x1000_0000, 0x1000_2fff), handle, (0, 0)).expect("it fits");
