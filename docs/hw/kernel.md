@@ -81,6 +81,9 @@ then makes the same system call again.
 - The objects of a session are closed with the last copy of it.
 - After a message that closes a session, `SendSyncRequest` gives "session closed" (123), as in Lichii.
 - Shared memory and all that services take is in the part of main memory that applications do not get.
+- A service can hold pages of main memory until its work is done, as the graphics processor needs it. When the program
+  gives such a page back, its queries count it as free. Nothing gets it, and nothing clears it, before the last hold
+  ends. If only held pages are left, a call that needs memory gives "out of memory" (104).
 - Transfer memory is locked, with the permission that the program asked for, until its handle is closed and no service
   keeps it.
 

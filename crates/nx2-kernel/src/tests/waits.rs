@@ -10,7 +10,7 @@ pub const HANDLES: u64 = BSS + 0x800;
 
 pub const B: u32 = 0x1400_0000;
 const EQUAL: u32 = 0x5400_0000;
-const NOT_EQUAL: u32 = 0x5400_0001;
+pub const NOT_EQUAL: u32 = 0x5400_0001;
 const LESS: u32 = 0x5400_000b;
 
 pub const fn if_zero(register: u32) -> u32 {

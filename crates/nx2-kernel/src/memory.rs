@@ -4,12 +4,13 @@
 //! regions are is random on the console. Here it is always the same, so that a run can be repeated.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
 use crate::blocks::{Block, Blocks, State, attribute};
-use crate::pages::Pool;
+use crate::pages::{Holds, Pool};
 use crate::results::*;
 
 const MIB: u64 = 1 << 20;
@@ -91,6 +92,8 @@ pub struct Memory {
     pub usage: Usage,
     blocks: Blocks,
     pool: Pool,
+    /// What the services hold of all main memory.
+    pub holds: Arc<Holds>,
 }
 
 fn range(at: VAddr, size: u64) -> Range<u64> {
@@ -100,12 +103,14 @@ fn range(at: VAddr, size: u64) -> Range<u64> {
 impl Memory {
     /// Memory for a process with `code` bytes of modules, which are mapped and that nothing can use yet.
     pub fn new(memory: PhysicalMemory, code: u64, system_resource: u64) -> Result<Self> {
+        let holds = Arc::new(Holds::default());
         let mut this = Self {
             space: AddressSpace::new(memory.clone(), BITS),
             regions: Regions::new(CODE_START + code),
             usage: Usage { system_resource, ..Usage::default() },
             blocks: Blocks::new(1 << BITS),
-            pool: Pool::new(memory, 0, APPLICATION_POOL),
+            pool: Pool::new(memory, 0, APPLICATION_POOL, holds.clone()),
+            holds,
         };
         check(system_resource <= APPLICATION_POOL, LIMIT_REACHED)?;
         this.map_new(VAddr(CODE_START), code, Block::new(State::CODE, Permission::NONE))?;

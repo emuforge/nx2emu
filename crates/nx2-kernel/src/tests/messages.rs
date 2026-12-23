@@ -2,9 +2,10 @@
 
 use std::sync::atomic::AtomicU64;
 
-use super::waits::{B, Random, SHARED, ends_with, if_not_zero, save_shared, thread};
+use super::waits::{self, B, Random, SHARED, ends_with, if_not_zero, save_shared, thread};
 use super::*;
-use crate::ipc::{Direction, EventId, Give, Object, Outcome, Protocol, Reply, Request};
+use crate::ipc::{Direction, EventId, Give, Object, Outcome, Protocol, Reply, Request, Signal};
+use nx2_types::PAddr;
 
 /// A service that says what it was sent.
 struct Desk {
@@ -13,11 +14,16 @@ struct Desk {
     /// Answers that came late, and sessions that were closed.
     late: Arc<AtomicU64>,
     closed: Arc<AtomicU64>,
+    /// What request 7 signals.
+    shared: Arc<Mutex<Vec<Arc<dyn Signal>>>>,
+    hold: Option<(Box<dyn Send + Sync>, PAddr)>,
 }
 
 impl Desk {
-    fn new(number: u32, late: &Arc<AtomicU64>, closed: &Arc<AtomicU64>) -> Self {
-        Self { number, waits: None, late: late.clone(), closed: closed.clone() }
+    fn new(number: u32, desks: &Desks) -> Self {
+        let Desks { late, closed, shared } = desks;
+        let (late, closed, shared) = (late.clone(), closed.clone(), shared.clone());
+        Self { number, waits: None, late, closed, shared, hold: None }
     }
 }
 
@@ -40,7 +46,12 @@ impl Session for Desk {
             // A new session with the number that is asked for.
             1 => {
                 let number = u32::from_le_bytes(request.data[..4].try_into().unwrap());
-                let new = Self::new(number, &self.late, &self.closed);
+                let desks = Desks {
+                    late: self.late.clone(),
+                    closed: self.closed.clone(),
+                    shared: self.shared.clone(),
+                };
+                let new = Self::new(number, &desks);
                 Reply { sessions: vec![Box::new(new)], ..Reply::ok() }
             }
             // Copies one buffer to the other, turned round.
@@ -100,6 +111,48 @@ impl Session for Desk {
                 kernel.on_signalled(*event, Box::new(move || signal.signal()));
                 Reply { copies: vec![Give::Event(answer)], ..Reply::ok() }
             }
+            // Signals the event of the one that asks 8, from inside this request and as if from another thread.
+            7 => {
+                let events = self.shared.lock().unwrap();
+                events.iter().for_each(|signal| signal.signal());
+                Reply::ok()
+            }
+            // An event that a request of another session signals.
+            8 => {
+                let event = kernel.create_event();
+                self.shared.lock().unwrap().push(kernel.signaller(event));
+                Reply { copies: vec![Give::Event(event)], ..Reply::ok() }
+            }
+            // An event that is signalled inside of the request that waits for it.
+            9 => match self.waits.take() {
+                None => {
+                    let event = kernel.create_event();
+                    kernel.signaller(event).signal();
+                    self.waits = Some(event);
+                    return Outcome::Pending(event);
+                }
+                Some(event) => {
+                    kernel.close_event(event);
+                    Reply::ok()
+                }
+            },
+            // Holds the pages of transfer memory, and lets go of them on another thread at the next request.
+            10 => {
+                match (request.copied, self.hold.take()) {
+                    (_, Some(hold)) => std::thread::spawn(move || drop(hold)).join().unwrap(),
+                    ([Object::Memory(memory)], None) => {
+                        let pieces = kernel.memory_pieces(*memory);
+                        self.hold = Some((kernel.hold_pages(&pieces), pieces[0].0));
+                    }
+                    _ => panic!("{:?}", request.copied),
+                }
+                Reply::ok()
+            }
+            // What the held memory has at its start.
+            11 => {
+                let at = self.hold.as_ref().unwrap().1;
+                Reply::with(kernel.memory().memory().read::<u64>(at).to_le_bytes())
+            }
             _ => Reply::error(NOT_IMPLEMENTED),
         })
     }
@@ -109,6 +162,7 @@ impl Session for Desk {
 struct Desks {
     late: Arc<AtomicU64>,
     closed: Arc<AtomicU64>,
+    shared: Arc<Mutex<Vec<Arc<dyn Signal>>>>,
 }
 
 impl Services for Desks {
@@ -118,7 +172,7 @@ impl Services for Desks {
         _: &mut dyn KernelCalls,
     ) -> std::result::Result<Box<dyn Session>, ResultCode> {
         check(port == "desk", NOT_FOUND)?;
-        Ok(Box::new(Desk::new(1, &self.late, &self.closed)))
+        Ok(Box::new(Desk::new(1, self)))
     }
 }
 
@@ -265,6 +319,62 @@ fn a_service_hears_the_games_signals() {
     let got: [u64; 4] = ends_with(Test::with(&program, true, Box::<Desks>::default()), "signals");
     let nothing = INVALID_STATE.0.into();
     assert_eq!(got, [nothing, 0, nothing, 0]);
+}
+
+/// Requests signal events by the way for other threads, while the kernel's lock is taken.
+#[test]
+fn signals_from_inside_a_request_arrive() {
+    for seed in 0..8 {
+        let mut random = Random(seed + 500);
+        let handle = SHARED + 0x20;
+        let mut program = Program::new();
+        let skip = program.hole(B);
+        // The odd threads wait for the event, and the even ones let others signal it. Each round has one of both.
+        let waits = thread(&mut program);
+        let again = program.here();
+        program.ask(0x18, &[0, handle, 1, u64::MAX]).put(9, handle).load_word(0, 9).svc(0x17);
+        program.disturb(&mut random).add_shared(SHARED, 1).rounds(again, 40);
+        let signals = thread(&mut program);
+        program.word(0xd53b_d07b).connect();
+        let again = program.here();
+        // Not before the last signal was taken.
+        let look = program.here();
+        program.ask(0xb, &[1000]).put(9, SHARED).load_word(10, 9).compare(10, 20);
+        program.branch(waits::NOT_EQUAL, look);
+        program.disturb(&mut random).send(24, &cmif(9, 0)).send(24, &cmif(7, 0));
+        program.rounds(again, 40);
+        program.fill(skip);
+        program.prepare().connect().send(24, &cmif(8, 0)).answer(26, 3);
+        program.put(9, handle).store_word(26, 9);
+        program.start_all(&mut random, |n| if n % 2 == 1 { waits } else { signals }, 2);
+        save_shared(&mut program, SHARED);
+        program.svc(7);
+        let test = Test::with(&program, true, Box::<Desks>::default());
+        assert_eq!(ends_with(test, &format!("seed {seed}")), [40]);
+    }
+}
+
+/// The program gives its whole heap back while a service holds a page of it.
+#[test]
+fn held_memory_is_not_given_out() {
+    let heap = first_info(4);
+    let all = (APPLICATION_POOL - RESOURCE - MODULE - STACK) / (2 * MIB) * (2 * MIB);
+    let mut program = Program::new();
+    program.prepare().connect().ask(1, &[0, 2 * MIB]).put(9, heap).put(10, 0x77).store(10, 9);
+    program.ask(0x15, &[0, heap, 0x1000, 3]).copy(25, 1);
+    program.send(24, &[4, 8 | 1 << 31, 1 << 1, 0, SFCI, 0, 10, 0]).save(0);
+    let handle = program.0.iter().rposition(|&word| word == 0xb900_0000 | 3 << 10 | 27 << 5 | 10);
+    program.0[handle.unwrap()] = 0xb900_0000 | 3 << 10 | 27 << 5 | 25;
+    program.copy(0, 25).svc(0x16).ask(1, &[0, 0]).save(0);
+    // Its queries say that the memory is back.
+    program.ask(0x29, &[0, 7, 0xffff_8001, 0]).save(1);
+    // The heap can grow, with other pages.
+    program.ask(1, &[0, 64 * MIB]).save(0).put(9, heap).load(10, 9).save(10);
+    program.send(24, &cmif(11, 0)).answer(1, 8).save(1);
+    program.send(24, &cmif(10, 0)).save(0).ask(1, &[0, all]).save(0).svc(7);
+    let test = Test::with(&program, true, Box::<Desks>::default());
+    let got: [u64; 8] = ends_with(test, "holds");
+    assert_eq!(got, [0, 0, MODULE + STACK + RESOURCE, 0, 0, 0x77, 0, 0]);
 }
 
 /// Requests that are answered when a thread of the host signals an event.
