@@ -90,6 +90,16 @@ impl Session for Desk {
                 let pieces = kernel.memory_pieces(*memory);
                 Reply::with(kernel.memory().memory().read::<u64>(pieces[0].0).to_le_bytes())
             }
+            // Signals an event each time that the program signals the first that it is given.
+            6 => {
+                let [Object::Event { event, writable: true }] = request.copied else {
+                    panic!("{:?}", request.copied)
+                };
+                let answer = kernel.create_event();
+                let signal = kernel.signaller(answer);
+                kernel.on_signalled(*event, Box::new(move || signal.signal()));
+                Reply { copies: vec![Give::Event(answer)], ..Reply::ok() }
+            }
             _ => Reply::error(NOT_IMPLEMENTED),
         })
     }
@@ -237,6 +247,24 @@ fn buffers_and_memory_reach_the_service() {
     assert_eq!(got[..4], [0, turned, 0, turned]);
     assert_eq!(got[4..9], [ResultCode::new(1, 108).0.into(), 0, 0x55, 0, 0]);
     assert_eq!(got[9..], [0, 0x0506_0708]);
+}
+
+#[test]
+fn a_service_hears_the_games_signals() {
+    let mut program = Program::new();
+    program.prepare().connect().svc(0x45).copy(25, 1);
+    program.send(24, &[4, 8 | 1 << 31, 1 << 1, 0, SFCI, 0, 6, 0]);
+    let handle = program.0.iter().rposition(|&word| word == 0xb900_0000 | 3 << 10 | 27 << 5 | 10);
+    program.0[handle.unwrap()] = 0xb900_0000 | 3 << 10 | 27 << 5 | 25;
+    program.answer(26, 3);
+    // It is signalled each time, also when the program's own event was not cleared.
+    for _ in 0..2 {
+        program.copy(0, 26).svc(0x17).save(0).copy(0, 25).svc(0x11).copy(0, 26).svc(0x17).save(0);
+    }
+    program.svc(7);
+    let got: [u64; 4] = ends_with(Test::with(&program, true, Box::<Desks>::default()), "signals");
+    let nothing = INVALID_STATE.0.into();
+    assert_eq!(got, [nothing, 0, nothing, 0]);
 }
 
 /// Requests that are answered when a thread of the host signals an event.

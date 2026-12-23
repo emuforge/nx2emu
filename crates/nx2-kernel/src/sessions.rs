@@ -2,7 +2,7 @@
 
 use nx2_types::{Id, ResultCode, Table, VAddr};
 
-use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD, Target};
+use crate::handles::{CURRENT_PROCESS, Target};
 use crate::ipc::{
     EventId, Give, KernelCalls, MemoryId, Object, Outcome, Protocol, Reply, Request, Services,
     Session, Signal,
@@ -200,10 +200,21 @@ impl Machine {
             Some(Target::Process) => Object::Process,
             Some(Target::Event { event, writable }) => Object::Event { event, writable },
             Some(Target::Memory(memory)) => Object::Memory(memory),
-            _ => {
-                debug_assert_ne!(handle, CURRENT_THREAD);
-                Object::Other(handle)
+            Some(Target::Session(client)) => {
+                let connection = self.sessions.clients.get(client).and_then(|client| client.0);
+                connection.map_or(Object::Other(handle), |id| self.member(id, 1))
             }
+            _ => Object::Other(handle),
+        }
+    }
+
+    /// An object of a session, by its number.
+    fn member(&self, id: Id<Connection>, number: u32) -> Object {
+        let connection = self.sessions.connections.get(id);
+        let place = (number as usize).wrapping_sub(1);
+        match connection.and_then(|connection| connection.objects.get(place)) {
+            Some(Some(session)) => Object::Session(session.token()),
+            _ => Object::Other(number),
         }
     }
 
@@ -220,6 +231,9 @@ impl Machine {
             Some(message::Object::Request(object) | message::Object::Close(object)) => object,
         };
         let place = (number as usize).wrapping_sub(1);
+        let copied: Vec<_> = message.copied.iter().map(|&handle| self.object(handle)).collect();
+        let moved: Vec<_> = message.moved.iter().map(|&handle| self.object(handle)).collect();
+        let objects: Vec<_> = message.objects.iter().map(|&n| self.member(id, n)).collect();
         let connection = self.sessions.connections.get_mut(id)?;
         let Some(mut session) = connection.objects.get_mut(place).and_then(Option::take) else {
             self.unknown(format!("object {number}, which is not in the domain"));
@@ -229,17 +243,13 @@ impl Machine {
             session.close(self);
             return Some(error(ResultCode(0)));
         }
-        if message.objects_in > 0 {
-            self.unknown(format!("{} got an object of its domain", session.name()));
-        }
-        let copied: Vec<_> = message.copied.iter().map(|&handle| self.object(handle)).collect();
-        let moved: Vec<_> = message.moved.iter().map(|&handle| self.object(handle)).collect();
         let request = Request {
             protocol: message.protocol,
             command: message.command,
             data: &message.data,
             copied: &copied,
             moved: &moved,
+            objects: &objects,
             buffers: &message.buffers,
             pid: message.pid.then_some(PROCESS_NUMBER),
         };
@@ -338,6 +348,9 @@ impl KernelCalls for Machine {
     }
     fn is_signalled(&self, event: EventId) -> bool {
         self.events.is_signalled(event)
+    }
+    fn on_signalled(&mut self, event: EventId, f: Box<dyn Fn() + Send + Sync>) {
+        self.events.listen(event, f);
     }
     fn close_event(&mut self, event: EventId) {
         self.forget_event(event, true);

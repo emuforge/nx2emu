@@ -21,6 +21,8 @@ struct Event {
     signalled: Arc<AtomicBool>,
     /// A service has it, so it stays when no handle is left.
     kept: bool,
+    /// Who hears of it when the program signals it.
+    listeners: Vec<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// All events.
@@ -37,7 +39,7 @@ impl Events {
 
     pub fn create(&mut self, kept: bool) -> EventId {
         let id = self.names.insert(EventKind);
-        self.all.insert(id, Event { signalled: Arc::default(), kept });
+        self.all.insert(id, Event { signalled: Arc::default(), kept, listeners: Vec::new() });
         id
     }
 
@@ -49,6 +51,12 @@ impl Events {
     pub fn signaller(&self, id: EventId) -> Arc<dyn Signal> {
         let signalled = self.all.get(&id).map(|event| event.signalled.clone()).unwrap_or_default();
         Arc::new(Signaller { event: id, signalled, mail: self.mail.clone() })
+    }
+
+    pub fn listen(&mut self, id: EventId, f: Box<dyn Fn() + Send + Sync>) {
+        if let Some(event) = self.all.get_mut(&id) {
+            event.listeners.push(f);
+        }
     }
 
     /// What was signalled from other threads since the last time.
@@ -114,6 +122,9 @@ impl Machine {
             return Err(INVALID_HANDLE);
         };
         self.signal_event(event);
+        // They can signal other events, which come as mail.
+        self.events.all.get(&event).into_iter().flat_map(|its| &its.listeners).for_each(|f| f());
+        self.read_mail();
         Ok(())
     }
 

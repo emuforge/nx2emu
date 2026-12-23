@@ -37,8 +37,8 @@ pub struct Message {
     pub protocol: Protocol,
     pub kind: Kind,
     pub object: Option<Object>,
-    /// How many objects of the domain are given as parameters.
-    pub objects_in: u32,
+    /// The objects of the domain that are given as parameters.
+    pub objects: Vec<u32>,
     pub command: u32,
     pub pid: bool,
     pub copied: Vec<u32>,
@@ -83,7 +83,7 @@ pub fn read(words: &[u32], domain: bool) -> Option<Message> {
         protocol,
         kind,
         object: None,
-        objects_in: 0,
+        objects: Vec::new(),
         command: 0,
         pid: false,
         copied: Vec::new(),
@@ -150,7 +150,7 @@ pub fn read(words: &[u32], domain: bool) -> Option<Message> {
         data = words.get(begin..begin + size.checked_sub(4)?)?;
         if domain && kind == Kind::Request {
             let ([about, object, ..], rest) = data.split_first_chunk::<4>()?;
-            (message.objects_in, data) = (bits(*about, 8, 8), rest);
+            data = rest;
             message.object = Some(match bits(*about, 0, 8) {
                 1 => Object::Request(*object),
                 2 => Object::Close(*object),
@@ -159,7 +159,11 @@ pub fn read(words: &[u32], domain: bool) -> Option<Message> {
             if message.object == Some(Object::Close(*object)) {
                 return Some(message);
             }
-            data = data.get(..(bits(*about, 16, 16) as usize).div_ceil(4))?;
+            // Their numbers are behind the data.
+            let (its, after) =
+                data.split_at_checked((bits(*about, 16, 16) as usize).div_ceil(4))?;
+            message.objects = after.get(..bits(*about, 8, 8) as usize)?.to_vec();
+            data = its;
         }
         let ([magic, _, command, _], rest) = data.split_first_chunk::<4>()?;
         if *magic != REQUEST {
@@ -271,11 +275,12 @@ mod tests {
 
     #[test]
     fn a_domain_names_the_object_and_gives_new_ones() {
-        let mut words = vec![4, 14, 0, 0, 1 | 20 << 16, 3, 0, 0, REQUEST, 0, 9, 0, 0xabcd];
+        let mut words = vec![4, 14, 0, 0, 1 | 1 << 8 | 20 << 16, 3, 0, 0];
+        words.extend([REQUEST, 0, 9, 0, 0xabcd, 2]);
         words.resize(24, 0);
         let message = read(&words, true).unwrap();
         assert_eq!((message.object, message.command), (Some(Object::Request(3)), 9));
-        assert_eq!(message.data, [0xcd, 0xab, 0, 0]);
+        assert_eq!((&*message.data, &*message.objects), (&[0xcd, 0xab, 0, 0][..], &[2][..]));
         let answer = Answer { objects: Some(vec![4]), data: vec![7], ..Answer::default() };
         let written = write(&message, &answer);
         assert_eq!(written, [0, 14, 0, 0, 1, 0, 0, 0, ANSWER, 0, 0, 0, 7, 4]);
