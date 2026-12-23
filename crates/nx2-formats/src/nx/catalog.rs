@@ -21,6 +21,8 @@ pub(super) struct Application {
     pub platform: u8,
     /// Whether it has a base, and whether it has add-ons.
     flags: u8,
+    pub title: Option<String>,
+    pub publisher: Option<String>,
     pub programs: Rows,
     pub snapshots: Rows,
     pub icon: u32,
@@ -71,6 +73,7 @@ pub(super) struct Snapshot {
     /// Its content number is that of an add-on.
     pub add_on_id: bool,
     pub version: u32,
+    pub display_version: Option<String>,
     pub root: u32,
     pub logical_size: u64,
     pub content_id: [u8; 16],
@@ -298,6 +301,7 @@ impl Catalog {
                     kind: 0,
                     add_on_id: false,
                     version: 0,
+                    display_version: None,
                     root: 0,
                     logical_size: 0,
                     content_id: [0; 16],
@@ -310,6 +314,8 @@ impl Catalog {
                 id,
                 platform,
                 flags,
+                title: title.map(str::to_owned),
+                publisher: publisher.map(str::to_owned),
                 programs: program_rows,
                 snapshots: snapshot_rows,
                 icon,
@@ -393,6 +399,7 @@ impl Catalog {
                 kind,
                 add_on_id: flags & 2 != 0,
                 version: row.u32(8)?,
+                display_version: strings.get(row.u32(24)?, row.u32(28)?, 256)?.map(str::to_owned),
                 root: row.u32(12)?,
                 logical_size: row.u64(16)?,
                 content_id: row.array(32)?,
@@ -405,7 +412,6 @@ impl Catalog {
                 let (id, rest) = snapshot.content_id.split_at(8);
                 check(program == NONE && id != [0; 8] && rest == [0; 8], wrong)?;
             }
-            strings.get(row.u32(24)?, row.u32(28)?, 256)?;
             share(&mut dependencies, row.u32(48)?, row.u32(52)?, counts[4])?;
             // Without a program, a version comes after those that have one.
             let group = program.min(counts[1]);

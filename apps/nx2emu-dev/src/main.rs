@@ -4,16 +4,23 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use nx2_core::{Machine, Options};
 
 const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
-     nx2emu-dev verify FILE    reads all of it and checks every byte";
+     nx2emu-dev verify FILE    reads all of it and checks every byte
+     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N]
+                               runs it without a picture. A trace holds the game's own messages";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments[..] {
         ["mount", file] => mount(Path::new(file)),
+        ["boot", file, ref options @ ..] => boot(Path::new(file), options),
         ["verify", file] => nx2_core::verify(Path::new(file))
             .map(|()| println!("every checksum is right"))
             .map_err(|why| why.to_string()),
@@ -35,5 +42,48 @@ fn mount(file: &Path) -> Result<(), String> {
     for (path, file) in &title.exefs.0 {
         println!("exefs/{path}: {} bytes", file.size());
     }
+    Ok(())
+}
+
+fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
+    let (mut machine, mut seconds) = (Options::default(), None);
+    while !options.is_empty() {
+        options = match options {
+            ["--strict", rest @ ..] => {
+                machine.strict = true;
+                rest
+            }
+            ["--trace", "svc", rest @ ..] => {
+                machine.trace = Some(Box::new(|line| println!("{line}")));
+                rest
+            }
+            ["--seconds", number, rest @ ..] => {
+                seconds = Some(number.parse().map_err(|_| USAGE)?);
+                rest
+            }
+            _ => return Err(USAGE.into()),
+        };
+    }
+    let title = nx2_core::open(file).map_err(|why| why.to_string())?;
+    let mut machine = Machine::load(&title, machine)?;
+    let (stop, start) = (AtomicBool::new(false), Instant::now());
+    let ended = std::thread::scope(|scope| {
+        let run = scope.spawn(|| machine.run(&stop));
+        while !run.is_finished() {
+            if seconds.is_some_and(|limit| start.elapsed() >= Duration::from_secs(limit)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        run.join().expect("the machine does not panic")
+    });
+    eprintln!(
+        "after {:.1} s: {}",
+        start.elapsed().as_secs_f32(),
+        match ended {
+            None => "stopped, as the time is over".into(),
+            Some(why) => format!("{why:?}"),
+        }
+    );
     Ok(())
 }

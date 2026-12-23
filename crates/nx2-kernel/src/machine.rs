@@ -1,0 +1,111 @@
+//! The state that all cores share, and what a core does with it.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+
+use nx2_cpu::{Cpu, Exit};
+
+use crate::process::Process;
+use crate::threads::{ThreadId, Threads};
+use crate::{CORES, Config, Stopped};
+
+/// How many instructions a core runs before it looks whether something else is due.
+const BUDGET: u64 = 100_000;
+
+/// The process with its threads, under the kernel's lock.
+pub struct Machine {
+    pub config: Config,
+    pub process: Process,
+    pub threads: Threads,
+    pub stopped: Option<Stopped>,
+    /// What was logged as unknown.
+    unknown: HashSet<String>,
+}
+
+impl Machine {
+    pub fn new(config: Config, process: Process, threads: Threads) -> Self {
+        Self { config, process, threads, stopped: None, unknown: HashSet::new() }
+    }
+
+    pub fn log(&mut self, line: &str) {
+        if let Some(trace) = &mut self.config.trace {
+            trace(line);
+        }
+    }
+
+    /// Ends the machine. The first reason counts.
+    pub fn stop(&mut self, why: Stopped) {
+        self.stopped.get_or_insert(why);
+        self.threads.halt_all();
+    }
+
+    /// Notes something that is not known, once, and stops when that is asked for.
+    pub fn unknown(&mut self, what: String) {
+        if self.config.strict {
+            self.stop(Stopped::Unknown(what.clone()));
+        }
+        if self.unknown.insert(what.clone()) {
+            let line = format!("not known: {what}");
+            if self.config.trace.is_some() {
+                self.log(&line);
+            } else {
+                eprintln!("{line}");
+            }
+        }
+    }
+
+    /// Does what a core came back for.
+    fn handle(&mut self, core: usize, id: ThreadId, exit: Exit) {
+        let context = self.threads.get(id).context.as_ref().expect("it is off its core");
+        let (pc, link) = (context.pc, context.x[30]);
+        let what = match exit {
+            Exit::Svc(number) => return self.system_call(core, id, number),
+            Exit::Preempted => return,
+            Exit::MemoryFault(fault) => format!("{:?} at {:#x}", fault.kind, fault.address.0),
+            Exit::Undefined(word) => format!("instruction {word:08x}"),
+            Exit::Breakpoint(number) => format!("breakpoint {number:#x}"),
+        };
+        let (pc, link) = (self.process.place(pc), self.process.place(link));
+        let number = self.threads.get(id).number;
+        self.stop(Stopped::Crashed(format!("{what}, thread {number} at {pc}, called from {link}")));
+    }
+}
+
+fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
+    machine.lock().expect("no panic under the kernel's lock")
+}
+
+/// Runs a core until the machine stops.
+pub fn run_core(
+    machine: &Mutex<Machine>,
+    wake: &[Condvar; CORES],
+    core: usize,
+    cpu: &mut dyn Cpu,
+    stop: &AtomicBool,
+) {
+    let mut m = lock(machine);
+    let mut waited = false;
+    while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
+        let now = m.config.clock.ticks();
+        let Some(id) = m.threads.schedule(core, now) else {
+            let time = m.threads.begin_wait(core, now);
+            m = wake[core].wait_timeout(m, time).expect("no panic under the kernel's lock").0;
+            let ticks = m.config.clock.ticks().saturating_sub(now);
+            m.threads.end_wait(core, ticks);
+            waited = true;
+            continue;
+        };
+        if std::mem::take(&mut waited) {
+            m.threads.hand_over_watch();
+        }
+        let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
+        drop(m);
+        let exit = cpu.run(&mut context, BUDGET);
+        m = lock(machine);
+        m.threads.get_mut(id).context = Some(context);
+        m.handle(core, id, exit);
+    }
+    let now = m.config.clock.ticks();
+    m.threads.pause(core, now);
+}

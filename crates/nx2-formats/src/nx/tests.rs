@@ -241,3 +241,13 @@ fn survives_being_cut_short() {
         assert!(archive(good[..len].to_vec()).is_err(), "{len}");
     }
 }
+
+#[test]
+fn the_catalog_names_the_game_and_its_version() {
+    let catalog = archive(bytes("native_embedded_update")).unwrap().catalog;
+    let application = &catalog.applications[0];
+    assert_eq!(application.title.as_deref(), Some("Synthetic Title"));
+    assert_eq!(application.publisher.as_deref(), Some("NX tests"));
+    let versions = catalog.snapshots.iter().map(|snapshot| snapshot.display_version.as_deref());
+    assert!(versions.eq([Some("1.0"), Some("1.1")]));
+}

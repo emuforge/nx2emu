@@ -27,6 +27,12 @@ pub struct Title {
     pub program_id: u64,
     /// The version that is started: 0 for the base alone.
     pub version: u32,
+    /// Its name, as the container's catalog says. Empty when it says none.
+    pub name: String,
+    /// Who published it, from the catalog too.
+    pub publisher: String,
+    /// The version as players know it, from the catalog too, as in `1.1.0`.
+    pub display_version: String,
     /// `main`, `main.npdm`, `rtld`, `sdk` and `subsdk*`.
     pub exefs: FileTree,
     /// The game's data. Empty when it has none.
