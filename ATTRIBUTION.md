@@ -29,7 +29,7 @@ report its problems here, and not to them.
 
 | What | Authors | License | Used for |
 |---|---|---|---|
-| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` | Collabora, Ltd. and contributors | MIT | how shader instructions are encoded |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` and `ir.rs` at `f725b21c8d5c0e3498ff119969902a69f859c844` | Collabora, Ltd. (2022) and contributors | MIT | how shader instructions are encoded. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's encoder to compare with ours |
 | [open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc) | NVIDIA | MIT | classes and methods of the graphics engines |
 | Arm Architecture Reference Manual, Vulkan and SPIR-V specifications | Arm, Khronos | documents, read for facts | the processor and the host's graphics |
 
