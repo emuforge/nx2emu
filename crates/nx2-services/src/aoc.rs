@@ -5,7 +5,7 @@ use nx2_types::ResultCode;
 
 use crate::control::Control;
 use crate::framework::{
-    Answer, Call, Command, Events, Interface, Out, done, event, fixed, named, real, results,
+    Answer, Call, Command, Events, Interface, Out, done, event, fixed, named, real,
 };
 
 const NO_RECORD: ResultCode = ResultCode::new(128, 37);
@@ -14,12 +14,13 @@ const NOTHING_BOUGHT: ResultCode = ResultCode::new(164, 400);
 /// `aoc:u`.
 pub struct AddOns {
     control: Control,
+    program: u64,
     events: Events<()>,
 }
 
 impl AddOns {
-    pub(crate) fn new(control: Control) -> Self {
-        Self { control, events: Events::default() }
+    pub(crate) fn new(control: Control, program: u64) -> Self {
+        Self { control, program, events: Events::default() }
     }
     fn count(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u32(0).reply()
@@ -30,13 +31,9 @@ impl AddOns {
         }
         Out::new().u32(0).reply()
     }
-    fn base(&mut self, call: &mut Call<'_>) -> Answer {
+    fn base(&mut self, _: &mut Call<'_>) -> Answer {
         let base = self.control.add_on_base();
-        if base == 0 {
-            call.journal.say("aoc:u 5: the control data does not say where add-ons start");
-            return Err(results::UNKNOWN.into());
-        }
-        Out::new().u64(base).reply()
+        Out::new().u64(if base == 0 { self.program + 0x1000 } else { base }).reply()
     }
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
@@ -118,7 +115,7 @@ mod tests {
     #[test]
     fn answers() {
         let kernel = &mut FakeKernel::new();
-        let mut aoc = Probe::new(AddOns::new(crate::test_console().control));
+        let mut aoc = Probe::new(AddOns::new(crate::test_console().shared.control, 0x1234));
         aoc.gives(kernel, 2, &[0; 8], &[0; 4]);
         aoc.gives(kernel, 3, &[0; 16], &[0; 4]);
         let mut offset = [0; 16];
@@ -145,9 +142,9 @@ mod tests {
     }
 
     #[test]
-    fn without_control_data_the_base_is_an_error() {
+    fn without_control_data_the_base_is_from_the_program() {
         let kernel = &mut FakeKernel::new();
-        let mut aoc = Probe::new(AddOns::new(Control::default()));
-        aoc.fails(kernel, 5, &[0; 8], results::UNKNOWN);
+        let mut aoc = Probe::new(AddOns::new(Control::default(), 0x2_0000));
+        aoc.gives(kernel, 5, &[0; 8], &0x2_1000_u64.to_le_bytes());
     }
 }

@@ -1,0 +1,765 @@
+//! The Switch 2's graphics server, as far as its syncpoints. `ISelfController` 2000 gives a session with it.
+//!
+//! All of it rests on Lichii, whose own notes call most names and meanings guesses.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nx2_gpu::Syncpoints;
+use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Object, Reply, Signal};
+use nx2_mem::PhysicalMemory;
+use nx2_types::{Fence, PAddr, ResultCode};
+
+use crate::framework::{
+    Answer, Call, Command, Halt, Interface, Out, done, event, fixed, guess, named, open, real,
+    results,
+};
+use crate::saves::lock;
+
+/// Syncpoints of the graphics processor.
+const SYNCPOINTS: u32 = 192;
+/// Bytes of an answer that is all zeros.
+const ZEROS: usize = 128;
+/// Slots of a syncpoint session. The driver's own limit for command 1 is the same.
+const SLOTS: u32 = 0x400;
+
+/// A session of its own, with a copied handle.
+pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
+    Ok(Reply { copies: vec![Give::Session(open(object, call.journal))], ..Reply::ok() })
+}
+
+/// What all sessions of the graphics server share. A handle that is cheap to clone.
+#[derive(Clone)]
+pub(crate) struct Graphics {
+    syncpoints: Arc<dyn Syncpoints>,
+    pages: Arc<Pages>,
+}
+
+impl Graphics {
+    pub fn new(syncpoints: Arc<dyn Syncpoints>) -> Self {
+        let pages = Arc::new(Pages::default());
+        let watched = pages.clone();
+        syncpoints.watch(Some(Arc::new(move |id, value| watched.raise(id, value))));
+        Self { syncpoints, pages }
+    }
+}
+
+/// The memory of every game that reads syncpoints without asking.
+#[derive(Default)]
+struct Pages {
+    all: Mutex<Vec<Page>>,
+    next: AtomicU64,
+}
+
+impl Pages {
+    /// Writes a new value, then answers the waits of the page. Runs before anybody else hears of the value.
+    fn raise(&self, id: u32, value: u32) {
+        let mut heard = Vec::new();
+        for page in &mut *lock(&self.all) {
+            page.set(id, value);
+            if page.answer(Some(id)) {
+                heard.push(page.answered.clone());
+            }
+        }
+        // Without the lock, as whoever wakes may call here again.
+        for signal in heard {
+            signal.signal();
+        }
+    }
+}
+
+/// Memory with a handle, whose pieces need not lie side by side.
+struct Pieces(PhysicalMemory, Vec<(PAddr, u64)>);
+
+impl Pieces {
+    /// Where `N` bytes are. No value here goes over the end of a page.
+    fn at(&self, mut offset: u64, size: u64) -> Option<PAddr> {
+        for (address, length) in &self.1 {
+            if offset < *length {
+                return (length - offset >= size).then(|| PAddr(address.0 + offset));
+            }
+            offset -= length;
+        }
+        None
+    }
+    fn size(&self) -> u64 {
+        self.1.iter().map(|(_, length)| length).sum()
+    }
+    fn read(&self, offset: u64) -> u64 {
+        self.at(offset, 8).map_or(0, |at| self.0.read(at))
+    }
+    fn write(&self, offset: u64, value: u64) {
+        if let Some(at) = self.at(offset, 8) {
+            self.0.write(at, value);
+        }
+    }
+}
+
+/// The two pieces of memory that the client shares: one that it writes, and one that only the server does.
+///
+/// To wait, the client makes its bit of a syncpoint differ from the server's, and waits for an event until the two are
+/// equal again. Then it reads the value, and starts over when that is too low.
+struct Page {
+    number: u64,
+    client: Pieces,
+    server: Pieces,
+    count: u32,
+    /// Values that the page has.
+    values: BTreeMap<u32, u32>,
+    answered: Arc<dyn Signal>,
+}
+
+const VALUES: u64 = 0x40;
+const CLIENT_SUMMARY: u64 = 0;
+const CLIENT_BITS: u64 = 0x100;
+const SERVER_SUMMARY: u64 = 0x1040;
+const SERVER_BITS: u64 = 0x1100;
+/// Values that fit between the head and the server's bits.
+const MOST_VALUES: u32 = (0x1000 - 0x40) / 8;
+
+impl Page {
+    fn head(&self) {
+        // The version, the first syncpoint (a guess), their number, and where the parts are.
+        let parts = [VALUES, CLIENT_SUMMARY, SERVER_SUMMARY, CLIENT_BITS, SERVER_BITS];
+        let words = [1, 0, u64::from(self.count)].into_iter().chain(parts).collect::<Vec<_>>();
+        for (i, pair) in words.as_chunks::<2>().0.iter().enumerate() {
+            self.server.write(i as u64 * 8, pair[0] | pair[1] << 32);
+        }
+    }
+
+    /// Writes a value, unless the page has a later one.
+    fn set(&mut self, id: u32, value: u32) {
+        if id >= self.count {
+            return;
+        }
+        let there = self.values.get(&id);
+        if there.is_none_or(|there| Fence { id, value: *there }.reached(value)) {
+            self.values.insert(id, value);
+            self.server.write(VALUES + u64::from(id) * 8, value.into());
+        }
+    }
+
+    /// Makes the server's bits the client's. Whether somebody waits who has to look again: one whose bit was different, or
+    /// one that waits for the syncpoint that changed.
+    fn answer(&self, changed: Option<u32>) -> bool {
+        let mut heard = false;
+        for word in 0..u64::from(self.count.div_ceil(64)) {
+            let armed = self.client.read(CLIENT_BITS + word * 8);
+            if self.server.read(SERVER_BITS + word * 8) != armed {
+                self.server.write(SERVER_BITS + word * 8, armed);
+                heard = true;
+            }
+            let bit =
+                changed.filter(|id| u64::from(id / 64) == word).map_or(0, |id| 1 << (id % 64));
+            heard |= armed & bit != 0;
+        }
+        self.server.write(SERVER_SUMMARY, self.client.read(CLIENT_SUMMARY));
+        heard
+    }
+}
+
+/// The graphics server.
+pub struct GraphicsServer {
+    graphics: Graphics,
+    attached: Option<Attached>,
+    registered: bool,
+}
+
+struct Attached {
+    number: u64,
+    memory: [MemoryId; 2],
+    /// The one that the client signals, and the one that it waits for.
+    events: [EventId; 2],
+}
+
+impl GraphicsServer {
+    pub(crate) fn new(graphics: Graphics) -> Self {
+        Self { graphics, attached: None, registered: false }
+    }
+
+    fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+    /// It takes a handle once. What the handle is for is not known.
+    fn register(&mut self, _: &mut Call<'_>) -> Answer {
+        if std::mem::replace(&mut self.registered, true) {
+            return Err(results::UNKNOWN.into());
+        }
+        done()
+    }
+    /// Of the features that the game asks for, all are granted.
+    fn features(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
+    }
+    fn driver(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(DriverSession, call)
+    }
+    fn syncpoints(&mut self, call: &mut Call<'_>) -> Answer {
+        let session = SyncpointSession {
+            syncpoints: self.graphics.syncpoints.clone(),
+            slots: BTreeMap::new(),
+        };
+        handle(session, call)
+    }
+
+    fn attach(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let (version, most) = (params.u32()?, params.u32()?);
+        let [Object::Memory(client), Object::Memory(server)] = *call.request.copied else {
+            return Err(results::BAD_MEMORY.into());
+        };
+        if version != 1 {
+            call.journal
+                .say(format!("graphics server 204: version {version} of the shared memory"));
+        }
+        self.detach(call.kernel);
+        let memory = [client, server];
+        memory.iter().for_each(|m| call.kernel.keep_memory(*m));
+        let pieces =
+            memory.map(|m| Pieces(call.memory().memory().clone(), call.kernel.memory_pieces(m)));
+        let [client, server] = pieces;
+        if client.size() < 0x1000 || server.size() < 0x2000 {
+            memory.iter().for_each(|m| call.kernel.release_memory(*m));
+            return Err(results::BAD_MEMORY.into());
+        }
+        let events = [call.kernel.create_event(), call.kernel.create_event()];
+        let number = self.graphics.pages.next.fetch_add(1, Ordering::Relaxed);
+        let count = most.min(MOST_VALUES);
+        let answered = call.kernel.signaller(events[1]);
+        let page = Page { number, client, server, count, values: BTreeMap::new(), answered };
+        page.head();
+        // From here on it hears of new values. An older one that is read below does not replace them.
+        lock(&self.graphics.pages.all).push(page);
+        for id in 0..count.min(SYNCPOINTS) {
+            let value = self.graphics.syncpoints.value(id);
+            let mut pages = lock(&self.graphics.pages.all);
+            if let Some(page) = pages.iter_mut().find(|p| p.number == number) {
+                page.set(id, value);
+            }
+        }
+        self.attached = Some(Attached { number, memory, events });
+        let copies = vec![Give::WritableEvent(events[0]), Give::Event(events[1])];
+        Ok(Reply { copies, ..Reply::ok() })
+    }
+
+    fn detach(&mut self, kernel: &mut dyn KernelCalls) {
+        let Some(attached) = self.attached.take() else { return };
+        lock(&self.graphics.pages.all).retain(|page| page.number != attached.number);
+        attached.memory.into_iter().for_each(|m| kernel.release_memory(m));
+        attached.events.into_iter().for_each(|e| kernel.close_event(e));
+    }
+}
+
+impl Interface for GraphicsServer {
+    const NAME: &'static str = "graphics server";
+    const TIPC: &'static [Command<Self>] = &[
+        guess(4, "Boot (Switch 2)", 0, 0, Self::nothing),
+        guess(5, "Unknown5", 0, 0, Self::nothing),
+        fixed(11, "RegisterClientHandle", 0, 0, Self::register),
+        guess(101, "Unknown101", 0, 0, Self::nothing),
+        named(111, "CreateNativeMemory"),
+        named(112, "DestroyNativeMemory"),
+        named(113, "Unknown113"),
+        named(114, "BindNativeMemory"),
+        fixed(115, "QueryGrantedFeatures", 8, 8, Self::features),
+        named(120, "Unknown120"),
+        named(121, "Unknown121"),
+        named(122, "Unknown122"),
+        named(123, "Unknown123"),
+        named(124, "Unknown124"),
+        named(125, "Unknown125"),
+        named(126, "GetSessionFlag"),
+        named(131, "Unknown131"),
+        named(133, "Unknown133"),
+        named(187, "Unknown187"),
+        fixed(201, "CheckPermission201", 0, 0, Self::nothing),
+        guess(202, "OpenSyncptSession", 0, 0, Self::syncpoints),
+        guess(204, "AttachSyncptMemory", 8, 0, Self::attach),
+        named(211, "Unknown211"),
+        named(212, "Unknown212"),
+        named(213, "Unknown213"),
+        named(214, "Unknown214"),
+        named(215, "Unknown215"),
+        fixed(301, "CheckPermission301", 0, 0, Self::nothing),
+        named(303, "Unknown303"),
+        named(305, "OpenViSession (guessed)"),
+        named(311, "CreateFeatureImagePool311"),
+        named(312, "DestroyFeatureImagePool312"),
+        named(314, "DestroyNativeWindowAliasImagePool"),
+        named(315, "CreateNativeWindowAliasImagePool"),
+        named(321, "CreateFeatureImagePool321"),
+        named(361, "GetFeatureCpuImageDescriptor361"),
+        named(391, "CalculateFeatureImagePoolSize391"),
+        fixed(401, "CheckPermission401", 0, 0, Self::nothing),
+        fixed(402, "CheckPermission402", 0, 0, Self::nothing),
+        fixed(403, "CheckPermission403", 0, 0, Self::nothing),
+        named(423, "BindNativeGpuMemory"),
+        named(424, "Unknown424"),
+        named(425, "Unknown425"),
+        named(426, "MapNativeImage"),
+        named(427, "UnmapNativeImage"),
+        named(428, "QueryNativeImage"),
+        named(429, "CreateNativeImage"),
+        named(430, "DestroyNativeImage"),
+        named(434, "AttachGpuAddressSpace"),
+        named(435, "CalculateNativeImageSize"),
+        named(436, "Unknown436"),
+        named(461, "Unknown461"),
+        named(462, "Unknown462"),
+        named(463, "Unknown463"),
+        named(464, "Unknown464"),
+        named(465, "Unknown465"),
+        named(466, "Unknown466"),
+        named(467, "Unknown467"),
+        named(468, "Unknown468"),
+        named(493, "Unknown493"),
+        fixed(494, "CheckPermission494", 0, 0, Self::nothing),
+        named(497, "OpenGpuSession (guessed)"),
+        named(601, "CameraInitialize (guessed)"),
+        named(602, "OpenCameraContext (guessed)"),
+        named(603, "Unknown603"),
+        named(612, "DestroyFeatureImagePool612"),
+        named(613, "Unknown613"),
+        named(614, "Unknown614"),
+        named(615, "CreateFeatureImagePool615"),
+        named(691, "CalculateFeatureImagePoolSize691"),
+        fixed(801, "CheckPermission801", 0, 0, Self::nothing),
+        named(802, "Unknown802"),
+        named(803, "Unknown803"),
+        named(811, "CreateFeatureImagePool811"),
+        named(812, "DestroyFeatureImagePool812"),
+        named(813, "Unknown813"),
+        named(814, "Unknown814"),
+        named(861, "GetFeatureCpuImageDescriptor861"),
+        named(891, "CalculateFeatureImagePoolSize891"),
+        named(901, "VideoInitialize (guessed)"),
+        named(902, "OpenVideoDecoderSession (guessed)"),
+        named(903, "VideoFinalize (guessed)"),
+        named(905, "OpenVideoDecoderSessionWithFlag"),
+        named(906, "OpenVideoDecoderSessionWithVersion"),
+        named(911, "CreateDecoderImage"),
+        named(912, "DestroyDecoderImage"),
+        named(961, "GetCpuUserImageDescriptor"),
+        named(991, "CalculateDecoderImagePoolBuffer"),
+        named(1001, "VideoInitialize2 (guessed)"),
+        named(1002, "OpenVideoDecoderSession2 (guessed)"),
+        named(1003, "Unknown1003"),
+        named(1011, "Unknown1011"),
+        named(1012, "Unknown1012"),
+        named(1091, "Unknown1091"),
+        fixed(1101, "CheckPermission1101", 0, 0, Self::nothing),
+        fixed(1102, "CheckPermission1102", 0, 0, Self::nothing),
+        named(1111, "SetFeatureVersion"),
+        named(1112, "Unknown1112"),
+        named(1113, "Unknown1113"),
+        named(1121, "OpenGpuTimeSession"),
+        named(1201, "ChatInitialize (guessed)"),
+        named(1202, "OpenChatSession (guessed)"),
+        named(1203, "Unknown1203"),
+        named(1211, "CreateChatImagePool (guessed)"),
+        named(1212, "DestroyFeatureImagePool1212"),
+        named(1291, "CalculateChatImagePoolSize (guessed)"),
+        guess(1402, "OpenNvsrvSession", 0, 0, Self::driver),
+        fixed(1501, "CheckPermission1501", 0, 0, Self::nothing),
+        fixed(1502, "CheckPermission1502", 0, 0, Self::nothing),
+        fixed(1503, "CheckPermission1503", 0, 0, Self::nothing),
+        named(1510, "CalculateRequirements"),
+        fixed(1601, "CheckPermission1601", 0, 0, Self::nothing),
+        named(1602, "Unknown1602"),
+        named(1603, "Unknown1603"),
+        named(1611, "CreateFeatureImagePool1611"),
+        named(1612, "DestroyFeatureImagePool1612"),
+        named(1691, "CalculateFeatureImagePoolSize1691"),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        self.detach(kernel);
+    }
+}
+
+/// The driver's server, with the commands of `nvdrv` in the older form.
+pub struct DriverSession;
+
+impl DriverSession {
+    fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+}
+
+impl Interface for DriverSession {
+    const NAME: &'static str = "graphics driver server";
+    const CMIF: &'static [Command<Self>] = &[
+        named(0, "Open"),
+        named(1, "Ioctl"),
+        named(2, "Close"),
+        named(3, "Initialize"),
+        named(4, "QueryEvent"),
+        named(5, "MapSharedMem"),
+        named(6, "GetStatus"),
+        named(7, "SetAruidForTest"),
+        named(8, "SetAruid"),
+        named(9, "DumpGraphicsMemoryInfo"),
+        named(10, "InitializeDevtools"),
+        named(11, "Ioctl2"),
+        named(12, "Ioctl3"),
+        fixed(13, "SetGraphicsFirmwareMemoryMarginEnabled", 0, 0, Self::nothing),
+    ];
+}
+
+/// The syncpoint server. It names a syncpoint by the inverse of its number.
+pub struct SyncpointSession {
+    syncpoints: Arc<dyn Syncpoints>,
+    slots: BTreeMap<u32, Slot>,
+}
+
+/// An event that a game waits for, and what will signal it.
+struct Slot {
+    event: EventId,
+    /// Signalled after `event` by a wait that is over. The game does not see it.
+    landed: EventId,
+    call: Option<u64>,
+}
+
+impl SyncpointSession {
+    fn handshake(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
+    }
+    /// The driver takes only a number below 0x400. 32 is Lichii's.
+    fn count(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(32).reply()
+    }
+    /// The driver sends the smaller of command 1's answer and 63. What it wants to know is not known.
+    fn unknown(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &[0; ZEROS]).reply()
+    }
+    fn value(&mut self, call: &mut Call<'_>) -> Answer {
+        let id = !call.params().u32()?;
+        let value = if id < SYNCPOINTS { self.syncpoints.value(id) } else { 0 };
+        Out::new().u64(value.into()).u32(0).reply()
+    }
+
+    fn slot(&mut self, number: u32, kernel: &mut dyn KernelCalls) -> Result<&mut Slot, ResultCode> {
+        if number >= SLOTS {
+            return Err(results::UNKNOWN);
+        }
+        Ok(self.slots.entry(number).or_insert_with(|| Slot {
+            event: kernel.create_event(),
+            landed: kernel.create_event(),
+            call: None,
+        }))
+    }
+    fn slot_event(&mut self, call: &mut Call<'_>) -> Answer {
+        let number = call.params().u32()?;
+        event(self.slot(number, call.kernel)?.event)
+    }
+
+    /// Signals the event of a slot when a syncpoint reaches a value. What the last parameter says, 32 or 64 bits, makes no
+    /// difference, as syncpoints have 32.
+    fn wait(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let (number, id, value) = (params.u32()?, !params.u32()?, params.i64()?);
+        let syncpoints = self.syncpoints.clone();
+        let slot = self.slot(number, call.kernel)?;
+        // A wait that is over signals the slot, perhaps only now on another thread. A signal that came after the event
+        // is cleared would end the new wait.
+        if let Some(before) = slot.call
+            && !syncpoints.cancel(before)
+            && !call.kernel.is_signalled(slot.landed)
+        {
+            return Err(Halt::Wait(slot.landed));
+        }
+        slot.call = None;
+        call.kernel.clear(slot.landed);
+        call.kernel.clear(slot.event);
+        if id >= SYNCPOINTS {
+            call.journal.say(format!("syncpoint server 201: there is no syncpoint {id}"));
+            call.kernel.signal(slot.event);
+            return done();
+        }
+        let signals = [slot.event, slot.landed].map(|e| call.kernel.signaller(e));
+        let over = Box::new(move || signals.iter().for_each(|signal| signal.signal()));
+        slot.call = Some(syncpoints.on_reached(Fence { id, value: value as u32 }, over));
+        done()
+    }
+
+    /// The driver waits for the slot's event after this in any case, and looks at the value again itself.
+    fn cancel(&mut self, call: &mut Call<'_>) -> Answer {
+        let number = call.params().u32()?;
+        let syncpoints = self.syncpoints.clone();
+        let slot = self.slot(number, call.kernel)?;
+        if slot.call.is_some_and(|before| syncpoints.cancel(before)) {
+            slot.call = None;
+        }
+        call.kernel.signal(slot.event);
+        done()
+    }
+}
+
+impl Interface for SyncpointSession {
+    const NAME: &'static str = "syncpoint server";
+    const TIPC: &'static [Command<Self>] = &[
+        real(0, "Handshake", 8, 8, Self::handshake),
+        guess(1, "GetCount", 0, 4, Self::count),
+        guess(21, "Unknown21", 4, ZEROS, Self::unknown),
+        guess(22, "GetSlotEvent", 4, 0, Self::slot_event),
+        real(103, "QueryCounter", 4, 12, Self::value),
+        guess(201, "RequestSlotEvent", 20, 0, Self::wait),
+        guess(202, "CancelSlotEvent", 4, 0, Self::cancel),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        for slot in std::mem::take(&mut self.slots).into_values() {
+            if let Some(call) = slot.call {
+                self.syncpoints.cancel(call);
+            }
+            kernel.close_event(slot.event);
+            kernel.close_event(slot.landed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use nx2_kernel::ipc::{Outcome, Protocol, Request};
+
+    use super::*;
+    use crate::testing::{Counters, FakeKernel, Probe};
+
+    const PERMISSIONS: [u32; 12] =
+        [301, 401, 402, 403, 494, 801, 1101, 1102, 1501, 1502, 1503, 1601];
+
+    fn graphics() -> (Arc<Counters>, Graphics) {
+        let counters = Arc::new(Counters::default());
+        (counters.clone(), Graphics::new(counters))
+    }
+
+    fn server(graphics: Graphics) -> Probe<GraphicsServer> {
+        Probe::new(GraphicsServer::new(graphics)).tipc()
+    }
+
+    fn waits_for(slot: u32, id: u32, value: u64) -> Vec<u8> {
+        let head = [slot.to_le_bytes(), (!id).to_le_bytes()].concat();
+        [&head[..], &value.to_le_bytes(), &[0; 4]].concat()
+    }
+
+    /// Attaches two new pieces of memory, and returns where they are and the two events.
+    fn attach(
+        server: &mut Probe<GraphicsServer>,
+        kernel: &mut FakeKernel,
+    ) -> ([PAddr; 2], [EventId; 2]) {
+        let memory = [0x1000, 0x2000]
+            .map(|size| kernel.create_shared_memory(size, true).expect("there is room"));
+        let copied = memory.map(Object::Memory);
+        let reply = server.full(kernel, 204, &[1, 0, 0, 0, 0xff, 0xff, 0, 0], &[], &copied);
+        assert_eq!(reply.result, ResultCode::SUCCESS);
+        let [Give::WritableEvent(asked), Give::Event(answered)] = reply.copies[..] else {
+            panic!("two events, the first of which the client signals")
+        };
+        (memory.map(|m| kernel.memory_pieces(m)[0].0), [asked, answered])
+    }
+
+    #[test]
+    fn the_server() {
+        let kernel = &mut FakeKernel::new();
+        let (counters, graphics) = graphics();
+        for _ in 0..5 {
+            counters.increment(3);
+        }
+        let mut server = server(graphics);
+        // The first commands of a game, in the order in which one was seen to send them.
+        for command in [4, 11, 101] {
+            server.gives(kernel, command, &[], &[]);
+        }
+        server.fails(kernel, 11, &[], results::UNKNOWN);
+        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
+        driver.gives(kernel, 13, &[1], &[]);
+        driver.fails(kernel, 0, &[], results::UNKNOWN_COMMAND);
+        driver.all_tried(kernel);
+        server.gives(kernel, 201, &[], &[]);
+        server.gives(kernel, 115, b"features", b"features");
+        for command in PERMISSIONS {
+            server.gives(kernel, command, &[], &[]);
+        }
+        server.gives(kernel, 5, &[], &[]);
+        let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
+        let ([_, page], _) = attach(&mut server, kernel);
+        let words: Vec<u32> =
+            (0..8).map(|i| kernel.space.memory().read(PAddr(page.0 + i * 4))).collect();
+        assert_eq!(words, [1, 0, 0x1f8, 0x40, 0, 0x1040, 0x100, 0x1100]);
+        assert_eq!(kernel.space.memory().read::<u64>(PAddr(page.0 + 0x40 + 3 * 8)), 5);
+
+        // Once more, then with what is not two pieces of memory of the right size.
+        attach(&mut server, kernel);
+        assert_eq!((kernel.kept.len(), kernel.events()), (2, 2));
+        let small = kernel.create_shared_memory(0x1000, true).expect("there is room");
+        for copied in [vec![], vec![Object::Other(1); 2], vec![Object::Memory(small); 2]] {
+            let reply = server.full(kernel, 204, &[1, 0, 0, 0, 1, 0, 0, 0], &[], &copied);
+            assert_eq!(reply.result, results::BAD_MEMORY);
+        }
+        attach(&mut server, kernel);
+        server.session.close(kernel);
+        assert_eq!((kernel.kept.len(), kernel.events()), (0, 0));
+        counters.increment(3);
+        server.all_tried(kernel);
+    }
+
+    /// Looks at the page at the moment when it is signalled.
+    #[test]
+    fn whoever_waits_wakes_with_the_new_value_on_the_page() {
+        let kernel = &mut FakeKernel::new();
+        let (counters, graphics) = graphics();
+        let mut server = server(graphics);
+        let mut session: Probe<SyncpointSession> = server.hands(kernel, 202, &[]).tipc();
+        let ([client, page], [_, answered]) = attach(&mut server, kernel);
+        let main = kernel.space.memory().clone();
+        let value = PAddr(page.0 + 0x40 + 7 * 8);
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let event = session.event(kernel, 22, &[4, 0, 0, 0]);
+        let look = {
+            let (main, seen) = (main.clone(), seen.clone());
+            move || seen.store(main.read(value), Ordering::Relaxed)
+        };
+        kernel.on_signal(event, Box::new(look));
+        session.gives(kernel, 201, &waits_for(4, 7, 2), &[]);
+        counters.increment(7);
+        assert!(!kernel.is_signalled(event));
+        assert_eq!(main.read::<u64>(value), 1);
+        counters.increment(7);
+        assert!(kernel.is_signalled(event));
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+
+        // The same for whoever waits with a bit in the shared memory.
+        let bits = [PAddr(client.0 + 0x100), PAddr(page.0 + 0x1100)];
+        kernel.clear(answered);
+        let early = Arc::new(AtomicBool::new(false));
+        let look = {
+            let (main, early) = (main.clone(), early.clone());
+            move || {
+                let ready = main.read::<u64>(value) == 3 && main.read::<u64>(bits[1]) == 1 << 7;
+                early.store(!ready, Ordering::Relaxed);
+            }
+        };
+        kernel.on_signal(answered, Box::new(look));
+        main.write(bits[0], 1_u64 << 7);
+        counters.increment(7);
+        assert!(kernel.is_signalled(answered) && !early.load(Ordering::Relaxed));
+        // The next one is not armed again, and another syncpoint is not its own.
+        kernel.clear(answered);
+        counters.increment(8);
+        assert!(!kernel.is_signalled(answered));
+    }
+
+    #[test]
+    fn an_old_value_does_not_replace_a_new_one() {
+        let kernel = &mut FakeKernel::new();
+        let (counters, graphics) = graphics();
+        let ([_, page], _) = attach(&mut server(graphics.clone()), kernel);
+        counters.increment(0);
+        let read = || kernel.space.memory().read::<u64>(PAddr(page.0 + 0x40));
+        lock(&graphics.pages.all)[0].set(0, 0);
+        assert_eq!(read(), 1);
+        for (value, there) in [(0x7fff_ffff, 0x7fff_ffff), (0xffff_fff0, 0xffff_fff0), (2, 2)] {
+            lock(&graphics.pages.all)[0].set(0, value);
+            assert_eq!(read(), there);
+        }
+    }
+
+    #[test]
+    fn the_syncpoint_server() {
+        let kernel = &mut FakeKernel::new();
+        let (counters, graphics) = graphics();
+        let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
+        session.gives(kernel, 0, b"a token!", b"a token!");
+        session.gives(kernel, 1, &[], &[32, 0, 0, 0]);
+        session.gives(kernel, 21, &[32, 0, 0, 0], &[0; 128]);
+        counters.increment(9);
+        session.gives(kernel, 103, &(!9_u32).to_le_bytes(), &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        session.gives(kernel, 103, &9_u32.to_le_bytes(), &[0; 12]);
+
+        let event = session.event(kernel, 22, &[0; 4]);
+        assert_eq!(session.event(kernel, 22, &[0; 4]), event);
+        assert_ne!(session.event(kernel, 22, &[1, 0, 0, 0]), event);
+        session.fails(kernel, 22, &[0, 0, 1, 0], results::UNKNOWN);
+
+        // Reached already, not yet, and never.
+        session.gives(kernel, 201, &waits_for(0, 9, 1), &[]);
+        assert!(kernel.is_signalled(event));
+        session.gives(kernel, 201, &waits_for(0, 9, 3), &[]);
+        assert!(!kernel.is_signalled(event));
+        session.gives(kernel, 201, &waits_for(0, 9, 4), &[]);
+        assert_eq!(counters.waiting(), 1);
+        counters.increment(9);
+        counters.increment(9);
+        assert!(!kernel.is_signalled(event), "the wait for 3 was replaced");
+        counters.increment(9);
+        assert!(kernel.is_signalled(event));
+        session.gives(kernel, 201, &waits_for(0, 192, 1), &[]);
+        assert!(kernel.is_signalled(event));
+
+        // A cancel signals, also where nothing waits.
+        session.gives(kernel, 201, &waits_for(0, 9, 100), &[]);
+        assert!(!kernel.is_signalled(event));
+        for _ in 0..2 {
+            session.gives(kernel, 202, &[0; 4], &[]);
+            assert!(kernel.is_signalled(event) && counters.waiting() == 0);
+            kernel.clear(event);
+        }
+        session.gives(kernel, 201, &waits_for(0, 9, 100), &[]);
+        session.session.close(kernel);
+        assert_eq!((counters.waiting(), kernel.events()), (0, 0));
+        session.all_tried(kernel);
+    }
+
+    /// Syncpoints whose calls the test makes itself, as another thread that is slow would.
+    #[derive(Default)]
+    struct Slow(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+    impl Syncpoints for Slow {
+        fn allocate(&self) -> Option<u32> {
+            None
+        }
+        fn free(&self, _: u32) {}
+        fn value(&self, _: u32) -> u32 {
+            0
+        }
+        fn increment(&self, _: u32) {}
+        fn watch(&self, _: Option<nx2_gpu::Watcher>) {}
+        fn on_reached(&self, _: Fence, f: Box<dyn FnOnce() + Send>) -> u64 {
+            lock(&self.0).push(f);
+            0
+        }
+        fn cancel(&self, _: u64) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_late_signal_does_not_end_the_next_wait() {
+        let kernel = &mut FakeKernel::new();
+        let slow = Arc::new(Slow::default());
+        let graphics = Graphics::new(slow.clone());
+        let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
+        let event = session.event(kernel, 22, &[0; 4]);
+        session.gives(kernel, 201, &waits_for(0, 9, 1), &[]);
+        // The value is reached, and the signal is still on its way.
+        let request = Request {
+            protocol: Protocol::Tipc,
+            command: 201,
+            data: &waits_for(0, 9, 2),
+            copied: &[],
+            moved: &[],
+            buffers: &[],
+            pid: None,
+        };
+        let Outcome::Pending(landed) = session.session.request(&request, kernel) else {
+            panic!("it does not wait for the signal")
+        };
+        let late = lock(&slow.0).remove(0);
+        late();
+        assert!(kernel.is_signalled(event) && kernel.is_signalled(landed));
+        assert!(matches!(session.session.request(&request, kernel), Outcome::Reply(_)));
+        assert!(!kernel.is_signalled(event));
+    }
+}

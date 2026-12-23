@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SubmitError, Syncpoints};
+use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SubmitError, Syncpoints, Watcher};
 use nx2_kernel::ipc::{
     Buffer, Direction, EventId, EventKind, Give, KernelCalls, MemoryId, MemoryKind, Object,
     Outcome, Protocol, Reply, Request, Session, Signal,
@@ -34,10 +34,16 @@ impl Clock for FakeClock {
     }
 }
 
-struct Flag(AtomicBool);
+type Look = Box<dyn Fn() + Send>;
+
+#[derive(Default)]
+struct Flag(AtomicBool, Mutex<Option<Look>>);
 
 impl Signal for Flag {
     fn signal(&self) {
+        if let Some(look) = &*self.1.lock().expect("no test failed in it") {
+            look();
+        }
         self.0.store(true, Ordering::Relaxed);
     }
 }
@@ -51,6 +57,8 @@ pub struct FakeKernel {
     memories: Table<MemoryKind>,
     pieces: HashMap<MemoryId, Vec<(PAddr, u64)>>,
     next: u64,
+    /// Memory of the caller that services keep.
+    pub kept: Vec<MemoryId>,
     /// Whether a service ended the process.
     pub ended: bool,
 }
@@ -71,11 +79,16 @@ impl FakeKernel {
             memories: Table::default(),
             pieces: HashMap::new(),
             next: 0x1_0000,
+            kept: Vec::new(),
             ended: false,
         }
     }
     pub fn seconds_pass(&self, seconds: u64) {
         self.time.0.fetch_add(seconds * COUNTER_HZ, Ordering::Relaxed);
+    }
+    /// Calls `look` at each signal of the event.
+    pub fn on_signal(&self, event: EventId, look: Look) {
+        *self.flags[&event].1.lock().expect("no test failed in it") = Some(look);
     }
     pub fn events(&self) -> usize {
         self.flags.len()
@@ -91,7 +104,7 @@ impl KernelCalls for FakeKernel {
     }
     fn create_event(&mut self) -> EventId {
         let event = self.names.insert(EventKind);
-        self.flags.insert(event, Arc::new(Flag(AtomicBool::new(false))));
+        self.flags.insert(event, Arc::default());
         event
     }
     fn signaller(&self, event: EventId) -> Arc<dyn Signal> {
@@ -129,11 +142,13 @@ impl KernelCalls for FakeKernel {
     fn free_system(&mut self, _pieces: &[(PAddr, u64)]) {
         unreachable!("no service here takes memory of the system")
     }
-    fn keep_memory(&mut self, _memory: MemoryId) {
-        unreachable!("no service here keeps the game's memory")
+    fn keep_memory(&mut self, memory: MemoryId) {
+        assert!(self.pieces.contains_key(&memory));
+        self.kept.push(memory);
     }
-    fn release_memory(&mut self, _memory: MemoryId) {
-        unreachable!("no service here keeps the game's memory")
+    fn release_memory(&mut self, memory: MemoryId) {
+        let at = self.kept.iter().position(|kept| *kept == memory).expect("it is kept");
+        self.kept.remove(at);
     }
     fn exit_process(&mut self) {
         self.ended = true;
@@ -270,6 +285,21 @@ impl<T: Interface> Probe<T> {
         Probe::over(reply.sessions.remove(0), self.journal.clone())
     }
 
+    /// The command answers with one session that has a copied handle.
+    #[track_caller]
+    pub fn hands<U: Interface>(
+        &mut self,
+        kernel: &mut FakeKernel,
+        command: u32,
+        data: &[u8],
+    ) -> Probe<U> {
+        let mut reply = self.call(kernel, command, data);
+        assert_eq!(reply.result, ResultCode::SUCCESS, "{} {command}", T::NAME);
+        assert!(reply.data.is_empty() && reply.copies.len() == 1 && reply.sessions.is_empty());
+        let Give::Session(session) = reply.copies.remove(0) else { panic!("{command}") };
+        Probe::over(session, self.journal.clone())
+    }
+
     /// Every command that has an answer was tried, and every one with parameters refuses a request that is a byte short.
     #[track_caller]
     pub fn all_tried(mut self, kernel: &mut FakeKernel) {
@@ -288,12 +318,77 @@ impl<T: Interface> Probe<T> {
     }
 }
 
-/// No service here has anything for the graphics processor.
-pub struct NoGpu;
+type Reached = (u64, Fence, Box<dyn FnOnce() + Send>);
 
-impl GpuPort for NoGpu {
-    fn syncpoints(&self) -> Arc<dyn Syncpoints> {
+/// Syncpoints that count, and nothing else of the graphics processor.
+#[derive(Default)]
+pub struct Counters {
+    values: Mutex<HashMap<u32, u32>>,
+    calls: Mutex<Vec<Reached>>,
+    next: AtomicU64,
+    watcher: Mutex<Option<Watcher>>,
+}
+
+impl Counters {
+    pub fn waiting(&self) -> usize {
+        self.calls.lock().expect("no test failed in it").len()
+    }
+}
+
+impl Syncpoints for Counters {
+    fn allocate(&self) -> Option<u32> {
         unreachable!()
+    }
+    fn free(&self, _: u32) {
+        unreachable!()
+    }
+    fn value(&self, id: u32) -> u32 {
+        *self.values.lock().expect("no test failed in it").entry(id).or_default()
+    }
+    fn increment(&self, id: u32) {
+        let mut values = self.values.lock().expect("no test failed in it");
+        let value = values.entry(id).or_default();
+        *value = value.wrapping_add(1);
+        let value = *value;
+        // The lock of the values is held here, so a watcher that asks for one waits for ever.
+        let watcher = self.watcher.lock().expect("no test failed in it").clone();
+        if let Some(watcher) = watcher {
+            watcher(id, value);
+        }
+        drop(values);
+        let mut calls = self.calls.lock().expect("no test failed in it");
+        let reached = calls.extract_if(.., |(_, f, _)| f.id == id && f.reached(value));
+        let reached: Vec<_> = reached.collect();
+        drop(calls);
+        for (_, _, call) in reached {
+            call();
+        }
+    }
+    fn watch(&self, f: Option<Watcher>) {
+        *self.watcher.lock().expect("no test failed in it") = f;
+    }
+    fn on_reached(&self, fence: Fence, f: Box<dyn FnOnce() + Send>) -> u64 {
+        let call = self.next.fetch_add(1, Ordering::Relaxed);
+        if fence.reached(self.value(fence.id)) {
+            f();
+        } else {
+            self.calls.lock().expect("no test failed in it").push((call, fence, f));
+        }
+        call
+    }
+    fn cancel(&self, call: u64) -> bool {
+        let mut calls = self.calls.lock().expect("no test failed in it");
+        calls.extract_if(.., |(number, ..)| *number == call).count() == 1
+    }
+}
+
+/// A graphics processor that has only its syncpoints.
+#[derive(Default)]
+pub struct FakeGpu(pub Arc<Counters>);
+
+impl GpuPort for FakeGpu {
+    fn syncpoints(&self) -> Arc<dyn Syncpoints> {
+        self.0.clone()
     }
     fn create_space(&self, _: u32) -> SpaceId {
         unreachable!()

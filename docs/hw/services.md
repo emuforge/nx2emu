@@ -263,8 +263,9 @@ None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCra
 | 130 | SetRecordVolumeMuted | 1 | 0 | fixed |
 | 230 | Unknown230 | 4 | 2 | guess |
 | 240 | Unknown240 | 4 | 0 | guess |
+| 2000 | GetGraphicsSystemSession (Switch 2) | 0 | 0 | guess |
 
-None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2000 GetGraphicsSystemSession (Switch 2, guessed), 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
+None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
 
 ## IWindowController
 
@@ -333,9 +334,14 @@ None: 1 OpenTransferStorage.
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
 | 1 | PopLaunchParameter | 4 | 0 | works |
+| 20 | EnsureSaveData | 16 | 8 | works |
 | 21 | GetDesiredLanguage | 0 | 8 | works |
 | 22 | SetTerminateResult | 4 | 0 | works |
 | 23 | GetDisplayVersion | 0 | 16 | works |
+| 25 | ExtendSaveData | 40 | 8 | works |
+| 26 | GetSaveDataSize | 24 | 16 | works |
+| 27 | CreateCacheStorage | 24 | 16 | works |
+| 28 | GetSaveDataSizeMax | 0 | 16 | fixed |
 | 29 | GetCacheStorageMax | 0 | 16 | works |
 | 30 | BeginBlockingHomeButtonShortAndLongPressed | 8 | 0 | fixed |
 | 31 | EndBlockingHomeButtonShortAndLongPressed | 0 | 0 | fixed |
@@ -366,7 +372,7 @@ None: 1 OpenTransferStorage.
 | 330 | Unknown330 | 0 | 1 | guess |
 | 1001 | PrepareForJit | 0 | 0 | fixed |
 
-None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplicationAndPushAndRequestToStartForQuest, 12 CreateApplicationAndRequestToStart, 13 CreateApplicationAndRequestToStartForQuest, 14 CreateApplicationWithAttributeAndPushAndRequestToStartForQuest, 15 CreateApplicationWithAttributeAndRequestToStartForQuest, 20 EnsureSaveData, 24 GetLaunchStorageInfoForDebug, 25 ExtendSaveData, 26 GetSaveDataSize, 27 CreateCacheStorage, 28 GetSaveDataSizeMax, 34 SelectApplicationLicense, 35 GetDeviceSaveDataSizeMax, 36 GetLimitedApplicationLicense, 37 GetLimitedApplicationLicenseUpgradableEvent, 68 RequestFlushGamePlayingMovieForDebug, 70 RequestToShutdown, 71 RequestToReboot, 72 RequestToSleep, 80 ExitAndRequestToShowThanksMessage, 112 Unknown112, 113 Unknown113, 120 ExecuteProgram, 122 UnpopToUserChannel, 124 EnableApplicationAllThreadDumpOnCrash, 131 SetDelayTimeToAbortOnGpuError, 151 TryPopFromNotificationStorageChannel, 170 SetHdcpAuthenticationActivated, 180 GetLaunchRequiredVersion, 181 UpgradeLaunchRequiredVersion, 190 SendServerMaintenanceOverlayNotification, 200 GetLastApplicationExitReason, 220 Unknown220, 230 Unknown230, 300 CreateMovieWriter, 310 Unknown310, 500 StartContinuousRecordingFlushForDebug, 1000 CreateMovieMaker, 2000 Unknown2000.
+None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplicationAndPushAndRequestToStartForQuest, 12 CreateApplicationAndRequestToStart, 13 CreateApplicationAndRequestToStartForQuest, 14 CreateApplicationWithAttributeAndPushAndRequestToStartForQuest, 15 CreateApplicationWithAttributeAndRequestToStartForQuest, 24 GetLaunchStorageInfoForDebug, 34 SelectApplicationLicense, 35 GetDeviceSaveDataSizeMax, 36 GetLimitedApplicationLicense, 37 GetLimitedApplicationLicenseUpgradableEvent, 68 RequestFlushGamePlayingMovieForDebug, 70 RequestToShutdown, 71 RequestToReboot, 72 RequestToSleep, 80 ExitAndRequestToShowThanksMessage, 112 Unknown112, 113 Unknown113, 120 ExecuteProgram, 122 UnpopToUserChannel, 124 EnableApplicationAllThreadDumpOnCrash, 131 SetDelayTimeToAbortOnGpuError, 151 TryPopFromNotificationStorageChannel, 170 SetHdcpAuthenticationActivated, 180 GetLaunchRequiredVersion, 181 UpgradeLaunchRequiredVersion, 190 SendServerMaintenanceOverlayNotification, 200 GetLastApplicationExitReason, 220 Unknown220, 230 Unknown230, 300 CreateMovieWriter, 310 Unknown310, 500 StartContinuousRecordingFlushForDebug, 1000 CreateMovieMaker, 2000 Unknown2000.
 
 ## IGraphicsScaleController (guessed)
 
@@ -570,9 +576,153 @@ None: 10102 UpdateFriendInfo, 10110 GetFriendProfileImage, 10111 GetFriendProfil
 | 1 | Clear | 0 | 0 | works |
 | 2 | Pop | 0 | 16 | works |
 
+## fsp-srv
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | SetCurrentProcess | 8 | 0 | fixed |
+| 2 | OpenDataFileSystemByCurrentProcess | 0 | 0 | works |
+| 18 | OpenSdCardFileSystem | 0 | 0 | works |
+| 22 | CreateSaveDataFileSystem | 144 | 0 | works |
+| 27 | IsExFatSupported | 0 | 1 | fixed |
+| 34 | GetCacheStorageSize | 4 | 16 | works |
+| 37 | CreateSaveDataFileSystemWithCreationInfo2 | 160 | 0 | works |
+| 51 | OpenSaveDataFileSystem | 72 | 0 | works |
+| 53 | OpenReadOnlySaveDataFileSystem | 72 | 0 | works |
+| 61 | OpenSaveDataInfoReaderBySaveDataSpaceId | 1 | 0 | works |
+| 62 | OpenSaveDataInfoReaderOnlyCacheStorage | 0 | 0 | works |
+| 67 | FindSaveDataWithFilter | 80 | 8 | works |
+| 83 | OpenSaveDataTransferProhibiter | 8 | 0 | fixed |
+| 200 | OpenDataStorageByCurrentProcess | 0 | 0 | works |
+| 202 | OpenDataStorageByDataId | 16 | 0 | works |
+| 203 | OpenPatchDataStorageByCurrentProcess | 16 | 0 | works |
+| 205 | OpenDataStorageWithProgramIndex | 1 | 0 | works |
+| 210 | SetCurrentProcess | 8 | 0 | fixed |
+| 631 | IsSdCardAccessible | 0 | 1 | works |
+| 1003 | DisableAutoSaveDataCreation | 0 | 0 | works |
+| 1004 | SetGlobalAccessLogMode | 4 | 0 | works |
+| 1005 | GetGlobalAccessLogMode | 0 | 4 | works |
+| 1006 | OutputAccessLogToSdCard | 0 | 0 | fixed |
+| 1011 | GetProgramIndexForAccessLog | 0 | 8 | fixed |
+| 1016 | FlushAccessLogOnSdCard | 0 | 0 | fixed |
+
+None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 204 OpenDataFileSystemByProgramIndex, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo, 1200 OpenMultiCommitManager.
+
+## fsp:IStorage
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 16 | 0 | works |
+| 4 | GetSize | 0 | 8 | works |
+
+None: 1 Write, 2 Flush, 3 SetSize, 5 OperateRange.
+
+## IFileSystem
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateFile | 16 | 0 | works |
+| 1 | DeleteFile | 0 | 0 | works |
+| 2 | CreateDirectory | 0 | 0 | works |
+| 3 | DeleteDirectory | 0 | 0 | works |
+| 4 | DeleteDirectoryRecursively | 0 | 0 | works |
+| 5 | RenameFile | 0 | 0 | works |
+| 6 | RenameDirectory | 0 | 0 | works |
+| 7 | GetEntryType | 0 | 4 | works |
+| 8 | OpenFile | 4 | 0 | works |
+| 9 | OpenDirectory | 4 | 0 | works |
+| 10 | Commit | 0 | 0 | works |
+| 11 | GetFreeSpaceSize | 0 | 8 | works |
+| 12 | GetTotalSpaceSize | 0 | 8 | works |
+| 13 | CleanDirectoryRecursively | 0 | 0 | works |
+| 16 | GetFileSystemAttribute | 0 | 192 | fixed |
+
+None: 14 GetFileTimeStampRaw, 15 QueryEntry.
+
+## IFile
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 24 | 8 | works |
+| 1 | Write | 24 | 0 | works |
+| 2 | Flush | 0 | 0 | works |
+| 3 | SetSize | 8 | 0 | works |
+| 4 | GetSize | 0 | 8 | works |
+
+None: 5 OperateRange, 6 OperateRangeWithBuffer.
+
+## IDirectory
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Read | 0 | 8 | works |
+| 1 | GetEntryCount | 0 | 8 | works |
+
+## ISaveDataInfoReader
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ReadSaveDataInfo | 0 | 8 | works |
+
+## ISaveDataTransferProhibiter
+
+Nothing is answered yet.
+
+## graphics server
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 4 | Boot (Switch 2) | 0 | 0 | guess |
+| 5 | Unknown5 | 0 | 0 | guess |
+| 11 | RegisterClientHandle | 0 | 0 | fixed |
+| 101 | Unknown101 | 0 | 0 | guess |
+| 115 | QueryGrantedFeatures | 8 | 8 | fixed |
+| 201 | CheckPermission201 | 0 | 0 | fixed |
+| 202 | OpenSyncptSession | 0 | 0 | guess |
+| 204 | AttachSyncptMemory | 8 | 0 | guess |
+| 301 | CheckPermission301 | 0 | 0 | fixed |
+| 401 | CheckPermission401 | 0 | 0 | fixed |
+| 402 | CheckPermission402 | 0 | 0 | fixed |
+| 403 | CheckPermission403 | 0 | 0 | fixed |
+| 494 | CheckPermission494 | 0 | 0 | fixed |
+| 801 | CheckPermission801 | 0 | 0 | fixed |
+| 1101 | CheckPermission1101 | 0 | 0 | fixed |
+| 1102 | CheckPermission1102 | 0 | 0 | fixed |
+| 1402 | OpenNvsrvSession | 0 | 0 | guess |
+| 1501 | CheckPermission1501 | 0 | 0 | fixed |
+| 1502 | CheckPermission1502 | 0 | 0 | fixed |
+| 1503 | CheckPermission1503 | 0 | 0 | fixed |
+| 1601 | CheckPermission1601 | 0 | 0 | fixed |
+
+None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindNativeMemory, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 305 OpenViSession (guessed), 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 314 DestroyNativeWindowAliasImagePool, 315 CreateNativeWindowAliasImagePool, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 423 BindNativeGpuMemory, 424 Unknown424, 425 Unknown425, 426 MapNativeImage, 427 UnmapNativeImage, 428 QueryNativeImage, 429 CreateNativeImage, 430 DestroyNativeImage, 434 AttachGpuAddressSpace, 435 CalculateNativeImageSize, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 497 OpenGpuSession (guessed), 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1510 CalculateRequirements, 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+
+## graphics driver server
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 13 | SetGraphicsFirmwareMemoryMarginEnabled | 0 | 0 | fixed |
+
+None: 0 Open, 1 Ioctl, 2 Close, 3 Initialize, 4 QueryEvent, 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2, 12 Ioctl3.
+
+## syncpoint server
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Handshake | 8 | 8 | works |
+| 1 | GetCount | 0 | 4 | guess |
+| 21 | Unknown21 | 4 | 128 | guess |
+| 22 | GetSlotEvent | 4 | 0 | guess |
+| 103 | QueryCounter | 4 | 12 | works |
+| 201 | RequestSlotEvent | 20 | 0 | guess |
+| 202 | CancelSlotEvent | 4 | 0 | guess |
+
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `fsp-srv`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

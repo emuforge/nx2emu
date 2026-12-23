@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
-use crate::{acc, am, aoc, apm, friends, lm, nifm, ports, prepo, set, sm, time};
+use crate::{acc, am, aoc, apm, friends, fsp, graphics, lm, nifm, ports, prepo, set, sm, time};
 
 const INTRO: &str = "\
 # The services
@@ -46,12 +46,16 @@ fn rows<T: Interface>(page: &mut String, table: &[Command<T>]) {
 
 fn section<T: Interface>(page: &mut String) {
     let _ = write!(page, "\n## {}\n\n", T::NAME);
-    if T::CMIF.iter().any(|c| c.handler.is_some()) {
-        rows(page, T::CMIF);
+    let table = if T::CMIF.is_empty() { T::TIPC } else { T::CMIF };
+    if T::CMIF.is_empty() && !T::TIPC.is_empty() {
+        page.push_str("In the shorter form of messages (TIPC).\n\n");
+    }
+    if table.iter().any(|c| c.handler.is_some()) {
+        rows(page, table);
     } else {
         page.push_str("Nothing is answered yet.\n");
     }
-    let none: Vec<_> = T::CMIF.iter().filter(|c| c.handler.is_none()).collect();
+    let none: Vec<_> = table.iter().filter(|c| c.handler.is_none()).collect();
     if !none.is_empty() {
         page.push_str("\nNone: ");
         for (i, c) in none.iter().enumerate() {
@@ -60,7 +64,7 @@ fn section<T: Interface>(page: &mut String) {
         }
         page.push_str(".\n");
     }
-    if !T::TIPC.is_empty() {
+    if !T::TIPC.is_empty() && !T::CMIF.is_empty() {
         page.push_str("\nThe same commands work in the shorter form of messages (TIPC).\n");
     }
 }
@@ -107,6 +111,16 @@ fn write() -> String {
     section::<friends::Friends>(p);
     section::<friends::FriendService>(p);
     section::<friends::Notifications>(p);
+    section::<fsp::FileService>(p);
+    section::<fsp::DataStorage>(p);
+    section::<fsp::FileSystem>(p);
+    section::<fsp::OpenFile>(p);
+    section::<fsp::Directory>(p);
+    section::<fsp::SaveList>(p);
+    section::<fsp::TransferProhibiter>(p);
+    section::<graphics::GraphicsServer>(p);
+    section::<graphics::DriverSession>(p);
+    section::<graphics::SyncpointSession>(p);
     page.push_str("\n## Services that are only opened\n\n");
     page.push_str("A game can connect to these, and each of their commands is an error:\n");
     let names: Vec<_> = ports::NOT_WRITTEN.iter().map(|n| format!("`{n}`")).collect();
@@ -171,4 +185,12 @@ fn every_table_is_in_order() {
     sorted::<friends::Friends>();
     sorted::<friends::FriendService>();
     sorted::<friends::Notifications>();
+    sorted::<fsp::FileService>();
+    sorted::<fsp::DataStorage>();
+    sorted::<fsp::FileSystem>();
+    sorted::<fsp::OpenFile>();
+    sorted::<fsp::Directory>();
+    sorted::<graphics::GraphicsServer>();
+    sorted::<graphics::DriverSession>();
+    sorted::<graphics::SyncpointSession>();
 }

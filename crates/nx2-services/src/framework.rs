@@ -7,7 +7,7 @@ use nx2_kernel::ipc::{
     Buffer, Direction, EventId, Give, KernelCalls, Outcome, Protocol, Reply, Request, Session,
 };
 use nx2_mem::AddressSpace;
-use nx2_types::ResultCode;
+use nx2_types::{ResultCode, VAddr};
 
 /// Codes that the framework itself answers with. Lichii has none of them: it answers a bad request with success. They are
 /// from public descriptions of the message format, and not checked on a console.
@@ -30,7 +30,6 @@ pub enum Halt {
     /// It failed.
     Error(ResultCode),
     /// It is asked again when this is signalled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no service that is written so far waits"))]
     Wait(EventId),
 }
 
@@ -359,6 +358,60 @@ impl<'a> Call<'a> {
         Ok(data)
     }
 
+    /// The size of a buffer that is read. Zero when there is none.
+    #[must_use]
+    pub fn input_size(&self, index: usize) -> u64 {
+        self.pick(false, index).map_or(0, |(_, b)| b.size)
+    }
+
+    /// Reads the first `size` bytes of a buffer in parts, and gives each to `take` with its place.
+    pub fn drain(
+        &self,
+        index: usize,
+        size: u64,
+        mut take: impl FnMut(&Self, u64, &[u8]) -> Result<(), ResultCode>,
+    ) -> Result<(), ResultCode> {
+        if self.input_size(index) < size {
+            return Err(results::TOO_SHORT);
+        }
+        let Some((_, buffer)) = self.pick(false, index) else { return Ok(()) };
+        let mut part = vec![0; size.min(PART) as usize];
+        for at in (0..size).step_by(PART as usize) {
+            let part = &mut part[..(size - at).min(PART) as usize];
+            let from = VAddr(buffer.address.0.wrapping_add(at));
+            self.memory().copy_out(from, part).map_err(|_| results::BAD_MEMORY)?;
+            take(self, at, part)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the first `size` bytes of a buffer in parts, each as `give` makes it for its place.
+    pub fn fill(
+        &mut self,
+        index: usize,
+        size: u64,
+        mut give: impl FnMut(&Self, u64, &mut [u8]) -> Result<(), ResultCode>,
+    ) -> Result<(), ResultCode> {
+        let picked = self.pick(true, index);
+        if picked.map_or(0, |(_, b)| b.size) < size {
+            return Err(results::TOO_SHORT);
+        }
+        let Some((place, buffer)) = picked else { return Ok(()) };
+        let mut part = vec![0; size.min(PART) as usize];
+        for at in (0..size).step_by(PART as usize) {
+            let part = &mut part[..(size - at).min(PART) as usize];
+            give(self, at, part)?;
+            let to = VAddr(buffer.address.0.wrapping_add(at));
+            self.memory().copy_in(to, part).map_err(|_| results::BAD_MEMORY)?;
+        }
+        if buffer.pointer
+            && let Some(written) = self.written.get_mut(place)
+        {
+            *written = size;
+        }
+        Ok(())
+    }
+
     /// Writes a buffer from its start. It has to be large enough.
     pub fn write(&mut self, index: usize, data: &[u8]) -> Result<(), ResultCode> {
         let (place, buffer) = self.pick(true, index).ok_or(results::TOO_SHORT)?;
@@ -387,6 +440,9 @@ impl<'a> Call<'a> {
         Ok(count)
     }
 }
+
+/// Bytes that are copied at a time, for data of any size.
+const PART: u64 = 1 << 20;
 
 /// Success without values.
 pub(crate) fn done() -> Answer {

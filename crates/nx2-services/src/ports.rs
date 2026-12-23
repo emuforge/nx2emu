@@ -61,7 +61,7 @@ impl Ports {
 #[rustfmt::skip]
 pub(crate) const NOT_WRITTEN: &[&str] = &[
     "aud:u", "audin:u", "audout:u", "audrec:u", "audren:u", "bcat:u", "bsd:u", "btm:u", "caps:su", "caps:u", "chat:u",
-    "csrng", "ectx:aw", "fatal:u", "fsp-srv", "hid", "hidbus", "hwopus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
+    "csrng", "ectx:aw", "fatal:u", "hid", "hidbus", "hwopus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
     "mnpp:app", "nfc:mf:u", "nfc:user", "nfp:user", "ngc:u", "ngct:u", "npns:u", "nsd:u", "ntc", "nvdrv", "pctl", "pctl:a",
     "pctl:r", "pctl:s", "pdm:qry", "pl:u", "psm", "sfdnsres", "spl:", "ssl", "stpl:u", "vi:u",
 ];
