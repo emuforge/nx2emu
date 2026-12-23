@@ -686,6 +686,12 @@ pub fn decode(word: u32) -> Option<Op> {
     candidates(word).find(|row| row.matches(word)).map(|row| row.op)
 }
 
+/// Each pattern of the table: its operation, the bits that are fixed, and their values. For tools that make instructions.
+/// [`decode`] still has the last word, as it knows what is unallocated.
+pub fn patterns() -> impl Iterator<Item = (Op, u32, u32)> {
+    ROWS.iter().flat_map(|row| row.patterns.iter().map(|p| (row.op, p.mask, p.value)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

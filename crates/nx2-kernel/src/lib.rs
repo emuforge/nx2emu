@@ -6,9 +6,23 @@
 //! The kernel does not know the services. It hands each request to a [`Services`] that [`Kernel::new`] is given.
 #![forbid(unsafe_code)]
 
+mod blocks;
+mod capabilities;
+mod handles;
 pub mod ipc;
+mod load;
+mod machine;
+mod memory;
+mod pages;
+mod process;
+mod results;
+mod svc;
+#[cfg(test)]
+mod tests;
+mod threads;
 
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
 
 use nx2_cpu::Cpu;
 use nx2_formats::Title;
@@ -16,9 +30,15 @@ use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::Clock;
 
 use ipc::Services;
+use machine::Machine;
+use threads::Threads;
 
 /// The console's cores, and the threads of the host that run them.
 pub const CORES: usize = 6;
+
+/// How much main memory to give a kernel. The console has 12 GiB. Lichii adds 8 GiB for what the console keeps in a
+/// graphics server's part (row N80). A page takes no memory of the host before it is written.
+pub const MEMORY_SIZE: u64 = 20 << 30;
 
 /// Makes a core for a process's address space: the interpreter or the recompiler. It is called [`CORES`] times.
 pub type CpuFactory = Box<dyn Fn(&AddressSpace, Arc<dyn Clock>) -> Box<dyn Cpu> + Send>;
@@ -55,26 +75,55 @@ pub enum Stopped {
 
 /// The kernel with its one process.
 pub struct Kernel {
-    #[expect(dead_code, reason = "nothing runs yet")]
-    config: Config,
+    wake: Arc<[Condvar; CORES]>,
+    cores: Vec<Box<dyn Cpu>>,
+    state: State,
+}
+
+/// What a kernel has: before, and with a process.
+enum State {
+    Empty(Config),
+    Loaded(Box<Mutex<Machine>>),
+    /// While it is loaded, and when that failed.
+    Failed,
 }
 
 impl Kernel {
     /// A kernel without a process.
     #[must_use]
     pub fn new(config: Config) -> Self {
-        Self { config }
+        let wake = Arc::new(std::array::from_fn(|_| Condvar::new()));
+        Self { wake, cores: Vec::new(), state: State::Empty(config) }
     }
 
-    /// Loads the title's program and makes its first thread.
+    /// Loads the title's program and makes its first thread. This works once.
     pub fn load(&mut self, title: &Title) -> Result<(), String> {
-        Err(format!("{:016x}: the kernel cannot load a program yet", title.program_id))
+        let State::Empty(config) = std::mem::replace(&mut self.state, State::Failed) else {
+            return Err("this kernel had a program already".into());
+        };
+        let seed = config.clock.unix_seconds() as u64 ^ config.clock.ticks() << 32;
+        let mut threads = Threads::new(self.wake.clone());
+        let process = load::load(title, config.memory.clone(), &mut threads, seed)
+            .map_err(|why| format!("{:016x}: {why}", title.program_id))?;
+        let core = |_| (config.cpu)(&process.memory.space, config.clock.clone());
+        self.cores = (0..CORES).map(core).collect();
+        threads.halts = self.cores.iter().map(|core| core.halt()).collect();
+        self.state = State::Loaded(Box::new(Mutex::new(Machine::new(config, process, threads))));
+        Ok(())
     }
 
     /// Runs the cores, each on a thread of its own, until the process ends or `stop` is asked for. It returns when
-    /// all threads are back.
-    pub fn run(&mut self, stop: &std::sync::atomic::AtomicBool) -> Option<Stopped> {
-        let _ = stop;
-        Some(Stopped::Exited)
+    /// all threads are back: with why the process ended, or with nothing when it can go on.
+    pub fn run(&mut self, stop: &AtomicBool) -> Option<Stopped> {
+        let State::Loaded(machine) = &self.state else {
+            return Some(Stopped::Crashed("no program is loaded".into()));
+        };
+        let wake = &*self.wake;
+        std::thread::scope(|scope| {
+            for (number, cpu) in self.cores.iter_mut().enumerate() {
+                scope.spawn(move || machine::run_core(machine, wake, number, &mut **cpu, stop));
+            }
+        });
+        machine.lock().expect("no panic under the kernel's lock").stopped.clone()
     }
 }

@@ -129,6 +129,20 @@ fn moves_and_bit_fields() {
     gives((0xf0000000, "adrp x0, #0x3000"), [0; 4], CODE + 0x3000);
 }
 
+/// The address of a program that is not in the first 4 GiB.
+#[test]
+fn addresses_have_64_bits() {
+    let space = space();
+    let code = 0x20_0000_0000;
+    space.map(VAddr(code), PAddr(0), 0x1000, Permission::RX).unwrap();
+    for (word, address) in [(0x10ffffe0_u32, code - 4), (0xb0ffffe0, code - 0x3000)] {
+        space.memory().write(PAddr(0), word);
+        let mut t = ThreadContext { pc: code, ..Default::default() };
+        let exit = Interpreter::new(space.clone(), Arc::new(Still)).run(&mut t, 1);
+        assert_eq!((exit, t.x[0]), (Exit::Preempted, address));
+    }
+}
+
 #[test]
 fn conditions() {
     let max = u64::MAX;
@@ -529,4 +543,47 @@ fn a_run_ends_with_what_the_kernel_has_to_do() {
     thread.pc = 0x2000;
     let fault = Fault { address: VAddr(0x2000), kind: FaultKind::Execute };
     assert_eq!(cpu.run(&mut thread, 10), Exit::MemoryFault(fault));
+}
+
+/// Words of every operation with random fields, registers and flags. What the decoder knows is done, but for register
+/// numbers for which the manual fixes no result. Random system registers are nearly all ones that a program has not.
+#[test]
+fn every_operation_is_written() {
+    let space = space();
+    let cpu = Interpreter::new(space, Arc::new(Still));
+    let mut state = 1_u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    let mut done = std::collections::HashMap::new();
+    let patterns: Vec<_> = crate::patterns().collect();
+    for (_, mask, value) in (0..2000).flat_map(|_| &patterns) {
+        let word = random() as u32 & !mask | value;
+        if decode(word).is_none() {
+            continue;
+        }
+        let mut t = ThreadContext {
+            sp: DATA + 0x800,
+            pc: CODE,
+            nzcv: random() as u32 & 0xf000_0000,
+            fpcr: random() as u32 & 0x07c8_0000,
+            ..Default::default()
+        };
+        // Half of the registers are addresses that can be used, and the others are anything.
+        t.x = std::array::from_fn(|_| match random() {
+            value if value & 1 == 0 => DATA + (value >> 8 & 0xff0),
+            value => value,
+        });
+        t.v = std::array::from_fn(|_| u128::from(random()) << 64 | u128::from(random()));
+        let count = done.entry(decode(word).unwrap()).or_insert(0);
+        match cpu.step(&mut t, word) {
+            Err(Exit::Undefined(_)) => {}
+            _ => *count += 1,
+        }
+    }
+    done.retain(|op, count| *count == 0 && !matches!(op, Op::Mrs | Op::Msr));
+    assert!(done.is_empty(), "{:?}", done.keys());
 }

@@ -1,10 +1,15 @@
 //! The interpreter: exact and simple. The recompiler is tested against it.
 
+mod crypto;
+mod fp;
 mod integer;
 mod memory;
+mod simd;
 mod system;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
@@ -135,7 +140,12 @@ impl Interpreter {
             Op::Mrs => self.mrs(t, word)?,
             Op::Msr => Self::msr(t, word)?,
             _ => {
-                if !integer::execute(t, op, word) && !self.access(t, op, word)? {
+                if !integer::execute(t, op, word)
+                    && !self.access(t, op, word)?
+                    && !simd::execute(t, op, word)
+                    && !fp::execute(t, op, word)
+                    && !crypto::execute(t, op, word)
+                {
                     return Err(Exit::Undefined(word));
                 }
             }

@@ -1,0 +1,362 @@
+//! System calls: their names, and what each does with a thread's registers.
+
+use nx2_types::VAddr;
+
+use crate::blocks::attribute;
+use crate::handles::Target;
+use crate::machine::Machine;
+use crate::memory::Memory;
+use crate::results::*;
+use crate::threads::{ThreadId, Yield};
+use crate::{CORES, Stopped};
+
+/// The name of a system call.
+pub const fn name(number: u16) -> Option<&'static str> {
+    Some(match number {
+        0x01 => "SetHeapSize",
+        0x02 => "SetMemoryPermission",
+        0x03 => "SetMemoryAttribute",
+        0x04 => "MapMemory",
+        0x05 => "UnmapMemory",
+        0x06 => "QueryMemory",
+        0x07 => "ExitProcess",
+        0x08 => "CreateThread",
+        0x09 => "StartThread",
+        0x0a => "ExitThread",
+        0x0b => "SleepThread",
+        0x0c => "GetThreadPriority",
+        0x0d => "SetThreadPriority",
+        0x0e => "GetThreadCoreMask",
+        0x0f => "SetThreadCoreMask",
+        0x10 => "GetCurrentProcessorNumber",
+        0x11 => "SignalEvent",
+        0x12 => "ClearEvent",
+        0x13 => "MapSharedMemory",
+        0x14 => "UnmapSharedMemory",
+        0x15 => "CreateTransferMemory",
+        0x16 => "CloseHandle",
+        0x17 => "ResetSignal",
+        0x18 => "WaitSynchronization",
+        0x19 => "CancelSynchronization",
+        0x1a => "ArbitrateLock",
+        0x1b => "ArbitrateUnlock",
+        0x1c => "WaitProcessWideKeyAtomic",
+        0x1d => "SignalProcessWideKey",
+        0x1e => "GetSystemTick",
+        0x1f => "ConnectToNamedPort",
+        0x20 => "SendSyncRequestLight",
+        0x21 => "SendSyncRequest",
+        0x22 => "SendSyncRequestWithUserBuffer",
+        0x23 => "SendAsyncRequestWithUserBuffer",
+        0x24 => "GetProcessId",
+        0x25 => "GetThreadId",
+        0x26 => "Break",
+        0x27 => "OutputDebugString",
+        0x28 => "ReturnFromException",
+        0x29 => "GetInfo",
+        0x2a => "FlushEntireDataCache",
+        0x2b => "FlushDataCache",
+        0x2c => "MapPhysicalMemory",
+        0x2d => "UnmapPhysicalMemory",
+        0x2e => "GetDebugFutureThreadInfo",
+        0x2f => "GetLastThreadInfo",
+        0x30 => "GetResourceLimitLimitValue",
+        0x31 => "GetResourceLimitCurrentValue",
+        0x32 => "SetThreadActivity",
+        0x33 => "GetThreadContext3",
+        0x34 => "WaitForAddress",
+        0x35 => "SignalToAddress",
+        0x36 => "SynchronizePreemptionState",
+        0x37 => "GetResourceLimitPeakValue",
+        0x40 => "CreateSession",
+        0x41 => "AcceptSession",
+        0x43 => "ReplyAndReceive",
+        0x45 => "CreateEvent",
+        0x4b => "CreateCodeMemory",
+        0x4c => "ControlCodeMemory",
+        0x50 => "CreateSharedMemory",
+        0x51 => "MapTransferMemory",
+        0x52 => "UnmapTransferMemory",
+        0x73 => "SetProcessMemoryPermission",
+        0x77 => "MapProcessCodeMemory",
+        0x78 => "UnmapProcessCodeMemory",
+        0x80 => "SetGpuMemoryAttribute",
+        _ => return None,
+    })
+}
+
+/// How many arguments are shown in the trace, as many as the call has.
+const fn arguments(number: u16) -> usize {
+    match number {
+        0x07 | 0x0a | 0x10 | 0x1e => 0,
+        0x01 | 0x09 | 0x0b | 0x0c | 0x16 | 0x24 | 0x25 | 0x27 | 0x2c | 0x2d => 2,
+        0x03 | 0x0e | 0x18 | 0x29 | 0x80 => 4,
+        0x08 => 6,
+        _ => 3,
+    }
+}
+
+/// The largest message of `OutputDebugString` that is read.
+const LONGEST_MESSAGE: u64 = 4096;
+/// The core that means the process's own.
+const PROCESS_CORE: i32 = -2;
+/// The core that means none in particular.
+const ANY_CORE: i32 = -1;
+/// The core that means the one that is set.
+const SAME_CORE: i32 = -3;
+
+type Values = Result<Vec<u64>>;
+
+impl Machine {
+    /// Answers the system call of the thread that runs on `core`.
+    pub fn system_call(&mut self, core: usize, id: ThreadId, number: u16) {
+        let context = self.threads.get(id).context.as_ref().expect("it is off its core");
+        let (x, pc) = (context.x, context.pc);
+        let line = self.config.trace.is_some().then(|| {
+            let shown: Vec<_> =
+                x[..arguments(number)].iter().map(|value| format!("{value:#x}")).collect();
+            let place = self.process.place(pc - 4);
+            let name = name(number).map_or_else(|| format!("svc {number:#x}"), str::to_owned);
+            format!("t{} {place} {name}({})", self.threads.get(id).number, shown.join(", "))
+        });
+        let outcome = self.answer(core, id, number, &x);
+        if let Some(line) = line {
+            let end = match &outcome {
+                None => String::new(),
+                Some(Ok(values)) => values.iter().map(|value| format!(" {value:#x}")).collect(),
+                Some(Err(error)) => format!(" error {:#x} ({})", error.0, error.description()),
+            };
+            self.log(&format!("{line} ={end}"));
+        }
+        // It may be gone, or in a queue by now. Its registers are there all the same.
+        let context = self.threads.all.get_mut(id).and_then(|thread| thread.context.as_mut());
+        match (outcome, context) {
+            (Some(Ok(values)), Some(context)) => {
+                context.x[..values.len()].copy_from_slice(&values);
+            }
+            (Some(Err(error)), Some(context)) => {
+                context.x[0] = error.0.into();
+                // The outputs that a call would have had are cleared.
+                let outputs = match number {
+                    0x01 | 0x06 | 0x08 | 0x0c | 0x24 | 0x25 | 0x29 => 1,
+                    0x0e => 2,
+                    _ => 0,
+                };
+                context.x[1..=outputs].fill(0);
+            }
+            _ => {}
+        }
+    }
+
+    /// The registers from X0 on, an error, or nothing for a call that returns nothing.
+    fn answer(&mut self, core: usize, id: ThreadId, number: u16, x: &[u64; 31]) -> Option<Values> {
+        let word = |n: usize| x[n] as u32;
+        let memory = &mut self.process.memory;
+        let done = |result: Result<()>| Some(result.map(|()| vec![0]));
+        let one = |result: Result<u64>| Some(result.map(|value| vec![0, value]));
+        let now = self.config.clock.ticks();
+        match number {
+            0x01 => one(memory.set_heap_size(x[1]).map(|start| start.0)),
+            0x02 => done(memory.set_permission(VAddr(x[0]), x[1], word(2))),
+            0x03 => {
+                let allowed = attribute::UNCACHED | attribute::PERMISSION_LOCKED;
+                done(memory.set_attribute(VAddr(x[0]), x[1], word(2), word(3), allowed))
+            }
+            0x04 => done(memory.map_alias(VAddr(x[0]), VAddr(x[1]), x[2])),
+            0x05 => done(memory.unmap_alias(VAddr(x[0]), VAddr(x[1]), x[2])),
+            0x06 => {
+                let info = memory.query(VAddr(x[2]));
+                let written = memory.space.write(VAddr(x[0]), info);
+                one(written.map(|()| 0).map_err(|_| INVALID_POINTER))
+            }
+            0x07 => {
+                self.stop(Stopped::Exited);
+                None
+            }
+            0x08 => one(self.create_thread(x).map(u64::from)),
+            0x09 => done(self.start_thread(word(0), id)),
+            0x0a => {
+                if let Some(id) = self.threads.exit(core, now) {
+                    self.process.end_thread(&mut self.threads, id);
+                }
+                if self.threads.alive() == 0 {
+                    self.stop(Stopped::Exited);
+                }
+                None
+            }
+            0x0b => {
+                match x[0] as i64 {
+                    0 => self.threads.give_way(core, now, Yield::Here),
+                    // The second lets go of the core for any thread. It is done as the first here.
+                    -1 | -2 => self.threads.give_way(core, now, Yield::Migrate),
+                    time if time > 0 => {
+                        // Rounded up: 32 nanoseconds are a tick.
+                        self.threads.sleep(
+                            core,
+                            now,
+                            now.saturating_add((time as u64).div_ceil(32)),
+                        );
+                    }
+                    _ => {}
+                }
+                None
+            }
+            0x0c => {
+                let thread = self.process.thread(word(1), id);
+                one(thread.map(|id| self.threads.get(id).priority as u64))
+            }
+            0x0d => done(self.set_thread_priority(word(0), id, word(1) as i32)),
+            0x0e => Some(self.process.thread(word(2), id).map(|id| {
+                let thread = self.threads.get(id);
+                vec![0, u64::from(thread.ideal as u32), thread.cores]
+            })),
+            0x0f => done(self.set_thread_cores(word(0), id, word(1) as i32, x[2])),
+            0x10 => Some(Ok(vec![core as u64])),
+            0x16 => {
+                let closed = self.process.handles.close(word(0));
+                if let Some(Target::Thread(thread)) = closed {
+                    self.process.forget_thread(&mut self.threads, thread);
+                }
+                done(closed.map(|_| ()).ok_or(INVALID_HANDLE))
+            }
+            0x1e => Some(Ok(vec![now])),
+            0x24 => {
+                // A thread's handle does too.
+                let known = self.process.is_process(word(1));
+                let known = known.or_else(|_| self.process.thread(word(1), id).map(|_| ()));
+                one(known.map(|()| crate::process::PROCESS_NUMBER))
+            }
+            0x25 => one(self.process.thread(word(1), id).map(|id| self.threads.get(id).number)),
+            0x26 => done(self.break_(x)),
+            0x27 => done(self.debug_string(VAddr(x[0]), x[1])),
+            0x29 => {
+                match self.process.info(&self.threads, (word(1), word(2), x[3]), (id, core, now)) {
+                    Some(result) => one(result),
+                    None => {
+                        self.unknown(format!("GetInfo {} (handle {:#x}, {:#x})", x[1], x[2], x[3]));
+                        Some(Err(INVALID_ENUM_VALUE))
+                    }
+                }
+            }
+            // The host's caches are coherent.
+            0x2a | 0x2b => done(Ok(())),
+            0x2c => done(memory.set_physical(VAddr(x[0]), x[1], true)),
+            0x2d => done(memory.set_physical(VAddr(x[0]), x[1], false)),
+            0x80 => done(memory.set_attribute(VAddr(x[0]), x[1], word(2), word(3), attribute::GPU)),
+            _ => {
+                let name = name(number).unwrap_or("no name is known");
+                self.unknown(format!("system call {number:#x} ({name})"));
+                Some(Err(NOT_IMPLEMENTED))
+            }
+        }
+    }
+
+    fn check_priority(&self, priority: i32) -> Result<()> {
+        let good = (0..64).contains(&priority)
+            && self.process.capabilities.priorities >> priority & 1 == 1;
+        check(good, INVALID_PRIORITY)
+    }
+
+    fn create_thread(&mut self, x: &[u64; 31]) -> Result<u32> {
+        let core = match x[5] as i32 {
+            PROCESS_CORE => self.process.core as i32,
+            core => core,
+        };
+        let core = fold(core).filter(|&core| self.process.capabilities.cores >> core & 1 == 1);
+        let core = core.ok_or(INVALID_CORE)?;
+        self.check_priority(x[4] as i32)?;
+        let (entry, register, stack) = (x[1], x[2], x[3]);
+        let (_, handle) = self.process.create_thread(
+            &mut self.threads,
+            entry,
+            register,
+            stack,
+            x[4] as i32,
+            core,
+        )?;
+        Ok(handle)
+    }
+
+    fn start_thread(&mut self, handle: u32, current: ThreadId) -> Result<()> {
+        let id = self.process.thread(handle, current)?;
+        check(self.threads.get(id).state == crate::threads::State::Created, INVALID_STATE)?;
+        self.threads.make_ready(id, false);
+        Ok(())
+    }
+
+    fn set_thread_priority(&mut self, handle: u32, current: ThreadId, priority: i32) -> Result<()> {
+        self.check_priority(priority)?;
+        let id = self.process.thread(handle, current)?;
+        self.threads.set_priority(id, priority);
+        Ok(())
+    }
+
+    fn set_thread_cores(
+        &mut self,
+        handle: u32,
+        current: ThreadId,
+        core: i32,
+        cores: u64,
+    ) -> Result<()> {
+        let (core, cores) = if core == PROCESS_CORE {
+            (self.process.core as i32, 1 << self.process.core)
+        } else {
+            check(cores & !self.process.capabilities.cores == 0, INVALID_CORE)?;
+            check(cores != 0, INVALID_COMBINATION)?;
+            // The two cores that are not run here become the first two.
+            let cores = (cores | cores >> CORES) & ((1 << CORES) - 1);
+            let core = if core < 0 { core } else { fold(core).ok_or(INVALID_CORE)? as i32 };
+            check(core >= SAME_CORE, INVALID_CORE)?;
+            (core, cores)
+        };
+        let id = self.process.thread(handle, current)?;
+        let core = if core == SAME_CORE { self.threads.get(id).ideal } else { core };
+        check(core == ANY_CORE || cores >> core & 1 == 1, INVALID_COMBINATION)?;
+        self.threads.set_cores(id, core, cores);
+        Ok(())
+    }
+
+    /// `Break`. The high bit says that it only tells something, as when a module is loaded.
+    fn break_(&mut self, x: &[u64; 31]) -> Result<()> {
+        let reason = x[0] as u32;
+        if reason & 0x8000_0000 == 0 {
+            let name = match reason {
+                0 => "panic",
+                1 => "assertion",
+                2 => "break",
+                7 => "uncaught C++ exception",
+                _ => "break of another kind",
+            };
+            // Four bytes are a result code.
+            let code = (x[2] == 4).then(|| self.process.memory.space.read::<u32>(VAddr(x[1])));
+            let code = code.and_then(std::result::Result::ok);
+            let code = code.map_or_else(String::new, |code| format!(", result {code:#x}"));
+            self.stop(Stopped::Crashed(format!(
+                "{name} ({reason}, {:#x}, {:#x}{code})",
+                x[1], x[2]
+            )));
+        }
+        Ok(())
+    }
+
+    fn debug_string(&mut self, at: VAddr, size: u64) -> Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        check(Memory::contains(at, size), INVALID_CURRENT_MEMORY)?;
+        let mut text = vec![0; size.min(LONGEST_MESSAGE) as usize];
+        self.process.memory.space.copy_out(at, &mut text).map_err(|_| INVALID_CURRENT_MEMORY)?;
+        self.log(&format!("the game says: {}", String::from_utf8_lossy(&text).trim_end()));
+        Ok(())
+    }
+}
+
+/// The core that stands for one of the console's eight.
+fn fold(core: i32) -> Option<usize> {
+    let core = usize::try_from(core).ok()?;
+    match core {
+        0..CORES => Some(core),
+        6 | 7 => Some(core - CORES),
+        _ => None,
+    }
+}

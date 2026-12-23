@@ -12,9 +12,9 @@ refuse() { # WHY, then lines on standard input
 allowed() { grep -vE '^ *(#|$)' tools/agnostic-allowed.txt | cut -d' ' -f1; }
 
 # Each search runs in a process substitution, so that refuse() sets `bad` in this shell.
-# Program IDs of games start with 0100 or 0400 and have 16 digits, with or without separators.
+# Program IDs of games have 16 digits, start with 0100 or 0400, and end with 000, or 800 for an update.
 refuse "a number that looks like a game's program ID" < <(
-  grep -rnE --include='*.rs' '0x0_?[14]_?0_?0_?([0-9a-fA-F]_?){12}\b|"0[14]00[0-9a-fA-F]{12}"' crates | grep -viFf <(allowed)
+  grep -rnE --include='*.rs' '0x0_?[14]_?0_?0_?([0-9a-fA-F]_?){9}[08]_?0_?0\b|"0[14]00[0-9a-fA-F]{9}[08]00"' crates | grep -viFf <(allowed)
 )
 refuse 'a decision made by which game or shader it is' < <(
   grep -rnE --include='*.rs' '(program_id|title_id|build_id|shader_hash|program_hash) *(==|!=)|match *[a-z_.]*(program_id|title_id|build_id|shader_hash)' crates
