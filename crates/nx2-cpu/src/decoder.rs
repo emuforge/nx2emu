@@ -686,19 +686,10 @@ pub fn decode(word: u32) -> Option<Op> {
     candidates(word).find(|row| row.matches(word)).map(|row| row.op)
 }
 
-/// Words of every row, `count` for each of its patterns, with random bits in the fields.
-#[cfg(test)]
-pub fn samples(random: &mut impl FnMut() -> u64, count: usize) -> Vec<u32> {
-    let mut words = Vec::new();
-    for row in ROWS {
-        for pattern in row.patterns {
-            words.extend((0..count).filter_map(|_| {
-                let word = random() as u32 & !pattern.mask | pattern.value;
-                row.matches(word).then_some(word)
-            }));
-        }
-    }
-    words
+/// Each pattern of the table: its operation, the bits that are fixed, and their values. For tools that make instructions.
+/// [`decode`] still has the last word, as it knows what is unallocated.
+pub fn patterns() -> impl Iterator<Item = (Op, u32, u32)> {
+    ROWS.iter().flat_map(|row| row.patterns.iter().map(|p| (row.op, p.mask, p.value)))
 }
 
 #[cfg(test)]
