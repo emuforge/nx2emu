@@ -61,6 +61,7 @@ pub struct FakeKernel {
     next: u64,
     /// Memory of the caller that services keep.
     pub kept: Vec<MemoryId>,
+    held: AllHeld,
     /// Whether a service ended the process.
     pub ended: bool,
 }
@@ -83,6 +84,7 @@ impl FakeKernel {
             pieces: HashMap::new(),
             next: 0x1_0000,
             kept: Vec::new(),
+            held: AllHeld::default(),
             ended: false,
         }
     }
@@ -102,6 +104,13 @@ impl FakeKernel {
     }
     pub fn events(&self) -> usize {
         self.flags.len()
+    }
+}
+
+impl FakeKernel {
+    /// Pages that somebody holds.
+    pub fn held(&self) -> Vec<Vec<(PAddr, u64)>> {
+        self.held.lock().expect("no test failed in it").clone()
     }
 }
 
@@ -150,6 +159,10 @@ impl KernelCalls for FakeKernel {
     }
     fn memory_pieces(&self, memory: MemoryId) -> Vec<(PAddr, u64)> {
         self.pieces[&memory].clone()
+    }
+    fn hold_pages(&mut self, pieces: &[(PAddr, u64)]) -> Box<dyn Send + Sync> {
+        self.held.lock().expect("no test failed in it").push(pieces.to_vec());
+        Box::new(Held(self.held.clone(), pieces.to_vec()))
     }
     fn allocate_system(&mut self, _size: u64) -> Result<Vec<(PAddr, u64)>, ResultCode> {
         unreachable!("no service here takes memory of the system")
@@ -345,10 +358,15 @@ pub struct Counters {
     values: Mutex<HashMap<u32, u32>>,
     calls: Mutex<Vec<Reached>>,
     next: AtomicU64,
+    used: Mutex<HashSet<u32>>,
     watcher: Mutex<Option<Watcher>>,
 }
 
 impl Counters {
+    /// How many are taken.
+    pub fn taken(&self) -> usize {
+        self.used.lock().expect("no test failed in it").len()
+    }
     pub fn waiting(&self) -> usize {
         self.calls.lock().expect("no test failed in it").len()
     }
@@ -356,10 +374,13 @@ impl Counters {
 
 impl Syncpoints for Counters {
     fn allocate(&self) -> Option<u32> {
-        unreachable!()
+        let mut used = self.used.lock().expect("no test failed in it");
+        let id = (1..nx2_gpu::SYNCPOINTS).find(|id| !used.contains(id))?;
+        used.insert(id);
+        Some(id)
     }
-    fn free(&self, _: u32) {
-        unreachable!()
+    fn free(&self, id: u32) {
+        assert!(self.used.lock().expect("no test failed in it").remove(&id));
     }
     fn value(&self, id: u32) -> u32 {
         *self.values.lock().expect("no test failed in it").entry(id).or_default()
@@ -404,16 +425,44 @@ impl Syncpoints for Counters {
 /// Something that a space has still to do.
 enum Work {
     Map(GpuVa, PAddr, u64, MapFlags),
-    Unmap(GpuVa, u64),
+    Unmap(GpuVa, u64, bool),
     Kind(GpuVa, u64, u8),
     Call(Box<dyn FnOnce() + Send>),
 }
+
+/// Pages that somebody holds.
+type AllHeld = Arc<Mutex<Vec<Vec<(PAddr, u64)>>>>;
+
+struct Held(AllHeld, Vec<(PAddr, u64)>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().expect("no test failed in it");
+        let at = all.iter().position(|pieces| *pieces == self.1).expect("it is held");
+        all.remove(at);
+    }
+}
+
+/// Where a page is that reads as zero.
+pub const SPARSE: PAddr = PAddr(u64::MAX);
 
 /// A space and its pages, as the graphics processor sees them now.
 struct FakeSpace {
     bits: u32,
     pages: HashMap<u64, (PAddr, u8)>,
     work: Vec<Work>,
+    syncpoints: Option<GpuVa>,
+    /// It was taken away. It is there until its work is done.
+    gone: bool,
+}
+
+/// A channel, and what it was given.
+pub struct FakeChannel {
+    space: SpaceId,
+    pub open: bool,
+    /// Entries, and what each list waits for.
+    pub lists: Vec<(Vec<u64>, Vec<Fence>)>,
+    pub error: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A graphics processor that has its syncpoints and its address spaces, which work only when the test says so.
@@ -425,6 +474,9 @@ pub struct FakeGpu {
     pub refresher: Mutex<Option<Refresher>>,
     names: Mutex<Table<SpaceKind>>,
     spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
+    channels: Mutex<Vec<FakeChannel>>,
+    /// Pictures that were handed in and that nobody took yet.
+    pub presents: Mutex<Vec<Present>>,
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
@@ -439,10 +491,25 @@ impl FakeGpu {
         refresh.expect("somebody listens")(0);
     }
 
+    /// Looks at a channel or changes it.
+    pub fn channel<T>(&self, number: u32, f: impl FnOnce(&mut FakeChannel) -> T) -> T {
+        f(&mut self.channels.lock().expect("no test failed in it")[number as usize])
+    }
+
+    /// Where a space has its page of syncpoint values.
+    pub fn syncpoint_page(&self, id: SpaceId) -> Option<u64> {
+        let spaces = self.spaces.lock().expect("no test failed in it");
+        spaces[&id].syncpoints.map(|at| at.0)
+    }
+
     /// The space with the most bits first.
     pub fn spaces(&self) -> Vec<(SpaceId, u32)> {
         let spaces = self.spaces.lock().expect("no test failed in it");
-        let mut all: Vec<_> = spaces.iter().map(|(id, space)| (*id, space.bits)).collect();
+        let mut all: Vec<_> = spaces
+            .iter()
+            .filter(|(_, space)| !space.gone)
+            .map(|(id, space)| (*id, space.bits))
+            .collect();
         all.sort_by_key(|(_, bits)| std::cmp::Reverse(*bits));
         all
     }
@@ -458,11 +525,17 @@ impl FakeGpu {
         };
         for work in space.work.drain(..) {
             match work {
-                Work::Map(at, physical, size, flags) => space
-                    .pages
-                    .extend(pages(at, size).map(|(page, n)| (page, (physical.add(n), flags.kind)))),
-                Work::Unmap(at, size) => pages(at, size).for_each(|(page, _)| {
+                Work::Map(at, physical, size, flags) => {
+                    space.pages.extend(pages(at, size).map(|(page, n)| {
+                        let at = if flags.sparse { SPARSE } else { physical.add(n) };
+                        (page, (at, flags.kind))
+                    }))
+                }
+                Work::Unmap(at, size, sparse) => pages(at, size).for_each(|(page, _)| {
                     space.pages.remove(&page);
+                    if sparse {
+                        space.pages.insert(page, (SPARSE, 0));
+                    }
                 }),
                 Work::Kind(at, size, kind) => pages(at, size).for_each(|(page, _)| {
                     if let Some(page) = space.pages.get_mut(&page) {
@@ -471,6 +544,9 @@ impl FakeGpu {
                 }),
                 Work::Call(f) => calls.push(f),
             }
+        }
+        if space.gone {
+            spaces.remove(&id);
         }
         drop(spaces);
         calls.into_iter().for_each(|call| call());
@@ -494,44 +570,63 @@ impl GpuPort for FakeGpu {
     }
     fn create_space(&self, bits: u32) -> SpaceId {
         let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);
-        let space = FakeSpace { bits, pages: HashMap::new(), work: Vec::new() };
+        let space = FakeSpace {
+            bits,
+            pages: HashMap::new(),
+            work: Vec::new(),
+            syncpoints: None,
+            gone: false,
+        };
         self.spaces.lock().expect("no test failed in it").insert(id, space);
         id
     }
     fn destroy_space(&self, id: SpaceId) {
-        self.work(id);
-        self.spaces.lock().expect("no test failed in it").remove(&id);
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        spaces.get_mut(&id).expect("it is there").gone = true;
     }
     fn map(&self, id: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags) {
         self.give(id, Work::Map(at, physical, size, flags));
     }
     fn unmap(&self, id: SpaceId, at: GpuVa, size: u64, sparse: bool) {
-        assert!(!sparse);
-        self.give(id, Work::Unmap(at, size));
+        self.give(id, Work::Unmap(at, size, sparse));
     }
-    fn open_channel(&self, _: SpaceId) -> u32 {
-        unreachable!()
+    fn open_channel(&self, space: SpaceId) -> u32 {
+        let mut channels = self.channels.lock().expect("no test failed in it");
+        channels.push(FakeChannel { space, open: true, lists: Vec::new(), error: None });
+        channels.len() as u32 - 1
     }
-    fn close_channel(&self, _: u32) {
-        unreachable!()
+    fn close_channel(&self, channel: u32) {
+        self.channel(channel, |c| assert!(std::mem::replace(&mut c.open, false)));
     }
-    fn submit(&self, _: u32, _: &[u64], _: &[Fence]) -> Result<(), SubmitError> {
-        unreachable!()
+    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError> {
+        self.channel(channel, |c| {
+            assert!(c.open);
+            if !self.spaces.lock().expect("no test failed in it").contains_key(&c.space) {
+                return Err(SubmitError::NoSpace);
+            }
+            c.lists.push((entries.to_vec(), wait.to_vec()));
+            Ok(())
+        })
     }
-    fn present(&self, _: Present) {
-        unreachable!()
+    fn present(&self, present: Present) {
+        self.presents.lock().expect("no test failed in it").push(present);
     }
-    fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
-        unreachable!()
+    fn map_syncpoints(&self, id: SpaceId, at: GpuVa) {
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        spaces.get_mut(&id).expect("it is there").syncpoints = Some(at);
     }
     fn set_kind(&self, id: SpaceId, at: GpuVa, size: u64, kind: u8) {
         self.give(id, Work::Kind(at, size, kind));
     }
     fn after(&self, id: SpaceId, f: Box<dyn FnOnce() + Send>) {
-        self.give(id, Work::Call(f));
+        if self.spaces.lock().expect("no test failed in it").contains_key(&id) {
+            self.give(id, Work::Call(f));
+        } else {
+            f();
+        }
     }
-    fn on_channel_error(&self, _: u32, _: Box<dyn FnOnce() + Send>) {
-        unreachable!()
+    fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>) {
+        self.channel(channel, |c| c.error = Some(f));
     }
     fn time(&self) -> u64 {
         0x1234_5678_9abc

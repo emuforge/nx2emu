@@ -726,16 +726,28 @@ In the shorter form of messages (TIPC).
 | 5 | Unknown5 | 0 | 0 | guess |
 | 11 | RegisterClientHandle | 0 | 0 | fixed |
 | 101 | Unknown101 | 0 | 0 | guess |
+| 111 | CreateNativeMemory | 12 | 4 | works |
+| 112 | DestroyNativeMemory | 4 | 0 | works |
+| 114 | BindNativeMemory | 20 | 0 | works |
 | 115 | QueryGrantedFeatures | 8 | 8 | fixed |
 | 201 | CheckPermission201 | 0 | 0 | fixed |
 | 202 | OpenSyncptSession | 0 | 0 | guess |
 | 204 | AttachSyncptMemory | 8 | 0 | guess |
 | 301 | CheckPermission301 | 0 | 0 | fixed |
 | 305 | OpenViSession | 8 | 0 | guess |
+| 314 | DestroyNativeWindowAliasImagePool | 4 | 0 | fixed |
+| 315 | CreateNativeWindowAliasImagePool | 4 | 0 | fixed |
 | 401 | CheckPermission401 | 0 | 0 | fixed |
 | 402 | CheckPermission402 | 0 | 0 | fixed |
 | 403 | CheckPermission403 | 0 | 0 | fixed |
+| 423 | BindNativeGpuMemory | 32 | 0 | works |
+| 426 | MapNativeImage | 12 | 148 | guess |
+| 427 | UnmapNativeImage | 4 | 0 | fixed |
+| 428 | QueryNativeImage | 4 | 148 | guess |
+| 429 | CreateNativeImage | 72 | 4 | works |
+| 430 | DestroyNativeImage | 4 | 0 | works |
 | 434 | AttachGpuAddressSpace | 4 | 0 | fixed |
+| 435 | CalculateNativeImageSize | 68 | 8 | works |
 | 494 | CheckPermission494 | 0 | 0 | fixed |
 | 497 | OpenGpuSession | 8 | 0 | guess |
 | 801 | CheckPermission801 | 0 | 0 | fixed |
@@ -745,9 +757,10 @@ In the shorter form of messages (TIPC).
 | 1501 | CheckPermission1501 | 0 | 0 | fixed |
 | 1502 | CheckPermission1502 | 0 | 0 | fixed |
 | 1503 | CheckPermission1503 | 0 | 0 | fixed |
+| 1510 | CalculateRequirements | 68 | 16 | works |
 | 1601 | CheckPermission1601 | 0 | 0 | fixed |
 
-None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindNativeMemory, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 314 DestroyNativeWindowAliasImagePool, 315 CreateNativeWindowAliasImagePool, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 423 BindNativeGpuMemory, 424 Unknown424, 425 Unknown425, 426 MapNativeImage, 427 UnmapNativeImage, 428 QueryNativeImage, 429 CreateNativeImage, 430 DestroyNativeImage, 435 CalculateNativeImageSize, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1510 CalculateRequirements, 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
 
 ## graphics driver server
 
@@ -758,10 +771,11 @@ None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindN
 | 2 | Close | 4 | 4 | works |
 | 3 | Initialize | 0 | 4 | fixed |
 | 4 | QueryEvent | 8 | 4 | works |
+| 11 | Ioctl2 | 8 | 4 | works |
 | 12 | Ioctl3 | 8 | 4 | works |
 | 13 | SetGraphicsFirmwareMemoryMarginEnabled | 0 | 0 | fixed |
 
-None: 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2.
+None: 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools.
 
 ## graphics processor session
 
@@ -785,8 +799,11 @@ In the shorter form of messages (TIPC).
 | 211 | NormalMapGpuMemory4K | 64 | 0 | guess |
 | 212 | NormalModifyMemoryKind4K | 36 | 4 | guess |
 | 213 | NormalUnmapGpuMemory4K | 28 | 0 | guess |
+| 214 | CreateSparseRegion | 40 | 0 | guess |
+| 215 | DestroySparseRegion | 28 | 0 | guess |
+| 216 | ExecuteSparseMapRequests | 28 | 8 | guess |
 
-None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
 
 ## display session
 
@@ -803,9 +820,14 @@ In the shorter form of messages (TIPC).
 | 32 | DuplicateNativeEvent | 4 | 0 | works |
 | 51 | Unknown51 | 0 | 128 | guess |
 | 101 | Unknown101 | 0 | 128 | guess |
+| 103 | QueryDisplayRefreshRate | 8 | 8 | fixed |
+| 104 | QueryDisplayHdrStatus | 8 | 12 | fixed |
+| 105 | QueryDisplayHdrPaperWhite | 8 | 4 | fixed |
 | 111 | Unknown111 | 0 | 128 | guess |
 | 201 | Unknown201 | 0 | 128 | guess |
 | 212 | GetLayerBufferBits | 8 | 8 | guess |
+| 228 | CancelClientBuffer | 8 | 24 | works |
+| 229 | PresentClientBuffer | 92 | 24 | works |
 | 251 | Unknown251 | 0 | 128 | guess |
 | 261 | BindDisplayVsyncEvent | 12 | 0 | works |
 | 262 | UnbindDisplayVsyncEvent | 12 | 0 | works |
@@ -819,8 +841,9 @@ In the shorter form of messages (TIPC).
 | 270 | UnbindDisplayBufferMaxResolutionEvent | 12 | 0 | works |
 | 271 | BindDisplayModeCapabilityEvent | 12 | 0 | works |
 | 272 | UnbindDisplayModeCapabilityEvent | 12 | 0 | works |
+| 351 | Unknown351 | 0 | 128 | guess |
 
-None: 13 Unknown13, 53 GetRecordedTimestamps, 102 Unknown102, 103 QueryDisplayRefreshRate, 104 QueryDisplayHdrStatus, 105 QueryDisplayHdrPaperWhite, 106 GetBufferMaxResolution, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 228 CancelClientBuffer, 229 PresentClientBuffer, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 301 SetDisplayModeCapability, 302 Unknown302, 351 Unknown351, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
+None: 13 Unknown13, 53 GetRecordedTimestamps, 102 Unknown102, 106 GetBufferMaxResolution, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 301 SetDisplayModeCapability, 302 Unknown302, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
 
 ## syncpoint server
 

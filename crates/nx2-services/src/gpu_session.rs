@@ -12,9 +12,10 @@ use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, done, event, guess, named, real, results,
 };
 use crate::graphics::handle;
+use crate::images::{long, words};
 use crate::saves::lock;
-use crate::spaces::codes::{NO_ROOM, NOT_THERE};
-use crate::spaces::{END, FIRST, Spaces};
+use crate::spaces::codes::{BAD_SIZE, NO_ROOM, NOT_THERE};
+use crate::spaces::{END, FIRST, Spaces, pieces};
 
 /// Jobs that can run at a time. Each has an event.
 const JOBS: u32 = 32;
@@ -33,11 +34,6 @@ struct Shared {
 pub struct GpuSession {
     shared: Arc<Mutex<Shared>>,
     spaces: Arc<Spaces>,
-}
-
-/// Two words as one number, the low one first.
-fn long(words: &[u32], at: usize) -> u64 {
-    u64::from(words[at]) | u64::from(words[at + 1]) << 32
 }
 
 /// Nobody waits for it.
@@ -78,26 +74,24 @@ impl GpuSession {
         self.job(call.params().u32()?, call)?.signal();
         done()
     }
-    /// The request's words. The addresses in them are not at multiples of 8.
-    fn words<const N: usize>(call: &Call<'_>) -> Result<[u32; N], ResultCode> {
-        let mut params = call.params();
-        let mut words = [0; N];
-        for word in &mut words {
-            *word = params.u32()?;
-        }
-        Ok(words)
-    }
-
-    /// The caller's memory from its first to its last address. Flags follow, whose meaning is not known.
+    /// The caller's memory from its first to its last address. What comes after them is not known.
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<4>(call)?;
-        let memory = self.spaces.add_memory(call.memory(), long(&words, 0), long(&words, 2))?;
+        let words = words::<4>(call)?;
+        let rest = call.request.data[16..].as_chunks::<4>().0;
+        if rest.iter().any(|word| *word != [0; 4]) {
+            let rest: Vec<_> = rest.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            let what = "graphics processor session 101: words 4 on are not understood";
+            call.journal.once(format!("{what}: {rest:x?}"));
+        }
+        let pieces = pieces(call.memory(), long(&words, 0), long(&words, 2))?;
+        let hold = call.kernel.hold_pages(&pieces);
+        let memory = self.spaces.add_memory(pieces, Arc::new(hold))?;
         lock(&self.shared).memories.insert(memory);
         Out::new().u32(memory).reply()
     }
     /// The game uses the memory for something else once the job is done.
     fn destroy_memory(&mut self, call: &mut Call<'_>) -> Answer {
-        let [memory, job] = Self::words(call)?;
+        let [memory, job] = words(call)?;
         let done_signal = self.job(job, call)?;
         self.spaces.remove_memory(memory, done_signal)?;
         lock(&self.shared).memories.remove(&memory);
@@ -105,20 +99,20 @@ impl GpuSession {
     }
     /// It is done at once: work that the game hands in from here on sees the memory.
     fn map(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<16>(call)?;
+        let words = words::<16>(call)?;
         let ready = self.job(words[15], call)?;
         if words[8..15].iter().any(|word| *word != 0) {
             let what = "graphics processor session 211: words 8 to 14 are not understood";
             call.journal.once(format!("{what}: {:x?}", &words[8..15]));
         }
         let range = (long(&words, 1), long(&words, 3));
-        self.spaces.map(words[0], range, words[5], long(&words, 6))?;
+        self.spaces.map(words[0], range, words[5], (long(&words, 6), 0))?;
         ready.signal();
         done()
     }
     /// The wanted kind may be one that compresses, and the other one is for memory that cannot. The first is always given.
     fn set_kind(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<9>(call)?;
+        let words = words::<9>(call)?;
         let ready = self.job(words[8], call)?;
         let kind = words[5] as u8;
         self.spaces.set_kind(words[0], (long(&words, 1), long(&words, 3)), kind)?;
@@ -126,10 +120,56 @@ impl GpuSession {
         Out::new().u32(kind.into()).reply()
     }
     fn unmap(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<7>(call)?;
+        let words = words::<7>(call)?;
         let ready = self.job(words[6], call)?;
-        self.spaces.unmap(words[0], (long(&words, 1), long(&words, 3)), ready)?;
+        self.spaces.unmap(words[0], (long(&words, 1), long(&words, 3)))?;
+        self.spaces.settle(words[0], ready)?;
         done()
+    }
+    /// A region of a space, for memory that the game puts there with 216. Lichii has seen two kinds of them by a flag, and
+    /// gives memory of its own to the one without it. A game that never uses 216 there would need that.
+    fn create_region(&mut self, call: &mut Call<'_>) -> Answer {
+        let words = words::<10>(call)?;
+        let ready = self.job(words[9], call)?;
+        self.spaces.add_region(words[0], (long(&words, 1), long(&words, 3)))?;
+        ready.signal();
+        done()
+    }
+    fn destroy_region(&mut self, call: &mut Call<'_>) -> Answer {
+        let words = words::<7>(call)?;
+        let ready = self.job(words[6], call)?;
+        self.spaces.remove_region(words[0], (long(&words, 1), long(&words, 3)))?;
+        self.spaces.settle(words[0], ready)?;
+        done()
+    }
+    /// Maps and unmaps many ranges, in order. The requests have the address, the size, four flags of which the last is the
+    /// wanted kind, the kind for memory that cannot compress, the memory or 0, and the offset in it. The answer is how many
+    /// are done, and the kind of each.
+    fn map_many(&mut self, call: &mut Call<'_>) -> Answer {
+        const SIZE: usize = 40;
+        let words = words::<7>(call)?;
+        let (space, ready) = (words[2], self.job(words[6], call)?);
+        let requests = call.read(0)?;
+        let (requests, rest) = requests.as_chunks::<SIZE>();
+        if long(&words, 3) != SIZE as u64 || !rest.is_empty() {
+            return Err(BAD_SIZE.into());
+        }
+        let mut kinds = Vec::new();
+        for request in requests {
+            let words: Vec<_> =
+                request.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            let (at, size) = (long(&words, 0), long(&words, 2));
+            let last = at.checked_add(size).and_then(|end| end.checked_sub(1)).ok_or(BAD_SIZE)?;
+            let kind = request[19];
+            match words[6] {
+                0 => self.spaces.unmap(space, (at, last))?,
+                memory => self.spaces.map(space, (at, last), memory, (long(&words, 8), kind))?,
+            }
+            kinds.push(kind);
+        }
+        call.write(0, &kinds)?;
+        self.spaces.settle(space, ready)?;
+        Out::new().u64(kinds.len() as u64).reply()
     }
     fn second(&mut self, call: &mut Call<'_>) -> Answer {
         handle(Self { shared: self.shared.clone(), spaces: self.spaces.clone() }, call)
@@ -191,9 +231,9 @@ impl Interface for GpuSession {
         guess(211, "NormalMapGpuMemory4K", 64, 0, Self::map),
         guess(212, "NormalModifyMemoryKind4K", 36, 4, Self::set_kind),
         guess(213, "NormalUnmapGpuMemory4K", 28, 0, Self::unmap),
-        named(214, "CreateSparseRegion"),
-        named(215, "DestroySparseRegion"),
-        named(216, "ExecuteSparseMapRequests"),
+        guess(214, "CreateSparseRegion", 40, 0, Self::create_region),
+        guess(215, "DestroySparseRegion", 28, 0, Self::destroy_region),
+        guess(216, "ExecuteSparseMapRequests", 28, 8, Self::map_many),
         named(8001, "Unknown8001"),
         named(8002, "Unknown8002"),
         named(8003, "Unknown8003"),
@@ -220,8 +260,9 @@ mod tests {
     use nx2_mem::Permission;
     use nx2_types::{PAddr, VAddr};
 
-    use crate::spaces::codes::{BAD_ADDRESS, BAD_SIZE, NOT_MAPPED};
-    use crate::testing::{AT, FakeGpu, FakeKernel, Probe};
+    use crate::spaces::codes::{BAD_ADDRESS, NOT_MAPPED};
+    use crate::testing::{AT, FakeGpu, FakeKernel, Probe, SPARSE, buffer};
+    use nx2_kernel::ipc::Direction;
 
     const PAGE: u64 = 0x1000;
 
@@ -244,6 +285,7 @@ mod tests {
     struct Setup {
         kernel: FakeKernel,
         port: Arc<FakeGpu>,
+        spaces: Arc<Spaces>,
         gpu: Probe<GpuSession>,
         ids: [SpaceId; 2],
         jobs: Vec<EventId>,
@@ -260,7 +302,7 @@ mod tests {
             let ids = [spaces.create(40), spaces.create(40)];
             gpu.gives(&mut kernel, 33, &[], &[2, 0, 0, 0]);
             let jobs = (0..4).map(|job| gpu.event(&mut kernel, 12, &words(&[job]))).collect();
-            Self { kernel, port, gpu, ids, jobs }
+            Self { kernel, port, spaces, gpu, ids, jobs }
         }
         fn memory(&mut self, at: Range<u64>) -> u32 {
             let ends = [at.start, at.end - 1].map(u64::to_le_bytes).concat();
@@ -312,6 +354,111 @@ mod tests {
         assert_eq!([s.page(1, part), s.page(1, part + PAGE)], [Some(own[2]), Some(own[3])]);
         assert_eq!([s.page(0, part), s.page(1, AT_GPU)], [None; 2]);
         assert_eq!(s.page(1, part + 2 * PAGE), None);
+    }
+
+    /// A destroyed space still does the work that it was given.
+    #[test]
+    fn memory_outlives_a_destroyed_space() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 4 * PAGE);
+        for space in [1, 2] {
+            s.does(211, &map((space, memory), AT_GPU..AT_GPU + 4 * PAGE, 0, 1));
+        }
+        s.spaces.destroy(s.ids[0]);
+        s.does(102, &words(&[memory, 2]));
+        s.port.work(s.ids[1]);
+        assert!(!s.done(2) && s.kernel.held() == [vec![(PAddr(0), 4 * PAGE)]]);
+        s.port.work(s.ids[0]);
+        assert!(s.done(2) && s.kernel.held().is_empty());
+
+        // One that has done all of its work.
+        let memory = s.memory(AT..AT + PAGE);
+        s.does(211, &map((2, memory), AT_GPU..AT_GPU + PAGE, 0, 1));
+        s.spaces.destroy(s.ids[1]);
+        s.port.work(s.ids[1]);
+        s.does(102, &words(&[memory, 2]));
+        assert!(s.done(2) && s.kernel.held().is_empty());
+    }
+
+    /// The session is closed with memory that work still uses.
+    #[test]
+    fn pages_are_held_after_the_session() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + PAGE);
+        s.memory(AT + PAGE..AT + 2 * PAGE);
+        s.does(211, &map((1, memory), AT_GPU..AT_GPU + PAGE, 0, 1));
+        assert_eq!(s.kernel.held().len(), 2);
+        s.gpu.session.close(&mut s.kernel);
+        assert_eq!(s.kernel.held(), [vec![(PAddr(0), PAGE)]]);
+        s.work();
+        assert!(s.kernel.held().is_empty());
+    }
+
+    #[test]
+    fn regions_and_what_is_in_them() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 4 * PAGE);
+        let region = |command, s: &mut Setup, pages: Range<u64>, job| {
+            let at = AT_GPU + pages.start * PAGE..AT_GPU + pages.end * PAGE;
+            let rest: &[u32] = if command == 214 { &[0x60c, 0, 0, 0, job] } else { &[0, job] };
+            s.does(command, &[range(1, at), words(rest)].concat());
+        };
+        // Each request is a page, how many, a kind, and the memory with a page in it.
+        let many = |s: &mut Setup, requests: &[(u64, u64, u8, u32, u64)]| {
+            let raw: Vec<u8> = requests
+                .iter()
+                .flat_map(|(at, pages, kind, memory, offset)| {
+                    let ends = [AT_GPU + at * PAGE, pages * PAGE].map(u64::to_le_bytes).concat();
+                    let flags = [0, 1, 0, *kind, 6, 0, 0, 0];
+                    let rest = [memory.to_le_bytes(), [0; 4]].concat();
+                    [&ends[..], &flags, &rest, &(offset * PAGE).to_le_bytes()].concat()
+                })
+                .collect();
+            s.kernel.space.copy_in(VAddr(AT + 0x7000), &raw).expect("mapped");
+            let buffers = [
+                buffer(0x7000, raw.len() as u64, Direction::In, false),
+                buffer(0x7800, requests.len() as u64, Direction::Out, false),
+            ];
+            let data = words(&[1, 0, 1, 40, 0, 0, 3]);
+            s.gpu.full(&mut s.kernel, 216, &data, &buffers, &[])
+        };
+        let seen = |s: &Setup| {
+            s.port.work(s.ids[0]);
+            [0, 1, 2, 3, 4, 5].map(|n| match s.port.page(s.ids[0], AT_GPU + n * PAGE) {
+                Some((SPARSE, _)) => 1,
+                Some((page, kind)) => page.0 + u64::from(kind),
+                None => 0,
+            })
+        };
+        region(214, &mut s, 0..4, 1);
+        assert!(s.done(1), "at once");
+        assert_eq!(seen(&s), [1, 1, 1, 1, 0, 0]);
+        let reply = many(&mut s, &[(1, 4, 0xdb, memory, 0), (2, 1, 7, 0, 0), (5, 1, 0, memory, 3)]);
+        assert_eq!((reply.result, reply.data), (ResultCode::SUCCESS, vec![3, 0, 0, 0, 0, 0, 0, 0]));
+        let mut kinds = [0; 3];
+        s.kernel.space.copy_out(VAddr(AT + 0x7800), &mut kinds).expect("mapped");
+        assert_eq!(kinds, [0xdb, 7, 0]);
+        assert!(!s.done(3), "old work can still use what was there");
+        assert_eq!(seen(&s), [1, 0xdb, 1, 0x20db, 0x30db, 0x3000]);
+        assert!(s.done(3));
+        // One that is wrong, after one that is not.
+        let reply = many(&mut s, &[(0, 1, 0, memory, 1), (1, 1, 0, memory, 4)]);
+        assert_eq!(reply.result, BAD_SIZE);
+        assert_eq!(seen(&s)[..2], [0x1000, 0xdb]);
+
+        // The memory goes away: zeros in the region, nothing behind it.
+        s.does(102, &words(&[memory, 2]));
+        assert_eq!(seen(&s), [1, 1, 1, 1, 0, 0]);
+        // A region over the last part of the old one, which goes away as a whole.
+        region(214, &mut s, 2..6, 1);
+        assert_eq!(seen(&s), [0, 0, 1, 1, 1, 1]);
+        assert!(s.done(1) && s.done(2));
+        let old = [range(1, AT_GPU..AT_GPU + 4 * PAGE), words(&[0, 1])].concat();
+        s.gpu.fails(&mut s.kernel, 215, &old, NOT_THERE);
+        region(215, &mut s, 2..6, 1);
+        assert!(!s.done(1));
+        assert_eq!(seen(&s), [0; 6]);
+        assert!(s.done(1));
     }
 
     /// The spaces finish their work in either order.
@@ -432,6 +579,10 @@ mod tests {
         let kind = [&head[..], &words(&[0xdb, 6, 1, 0])].concat();
         gpu.gives(kernel, 212, &kind, &[0xdb, 0, 0, 0]);
         gpu.gives(kernel, 213, &[&head[..], &words(&[0, 0])].concat(), &[]);
+        gpu.fails(kernel, 215, &[&head[..], &words(&[0, 0])].concat(), NOT_THERE);
+        gpu.gives(kernel, 214, &[&head[..], &words(&[0, 0, 0, 0, 0])].concat(), &[]);
+        gpu.gives(kernel, 215, &[&head[..], &words(&[0, 0])].concat(), &[]);
+        gpu.fails(kernel, 216, &[0; 28], results::TOO_SHORT);
         gpu.gives(kernel, 102, &words(&[1, 0]), &[]);
 
         for id in 1..=255 {
