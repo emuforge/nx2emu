@@ -3,26 +3,26 @@
 use super::*;
 
 /// The thread's own handle, in a lock's word.
-const TAG: u32 = 12;
+pub const TAG: u32 = 12;
 /// Where the shared values are.
-const SHARED: u64 = BSS + 0x400;
-const HANDLES: u64 = BSS + 0x800;
+pub const SHARED: u64 = BSS + 0x400;
+pub const HANDLES: u64 = BSS + 0x800;
 
-const B: u32 = 0x1400_0000;
+pub const B: u32 = 0x1400_0000;
 const EQUAL: u32 = 0x5400_0000;
 const NOT_EQUAL: u32 = 0x5400_0001;
 const LESS: u32 = 0x5400_000b;
 
-const fn if_zero(register: u32) -> u32 {
+pub const fn if_zero(register: u32) -> u32 {
     0x3400_0000 | register
 }
-const fn if_not_zero(register: u32) -> u32 {
+pub const fn if_not_zero(register: u32) -> u32 {
     0x3500_0000 | register
 }
 
-struct Random(u64);
+pub struct Random(pub u64);
 impl Random {
-    fn below(&mut self, end: u64) -> u64 {
+    pub fn below(&mut self, end: u64) -> u64 {
         self.0 =
             self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (self.0 >> 33) % end
@@ -31,7 +31,7 @@ impl Random {
 
 impl Program {
     /// [`Program::set`] in as few instructions as there are parts.
-    fn put(&mut self, register: u32, value: u64) -> &mut Self {
+    pub fn put(&mut self, register: u32, value: u64) -> &mut Self {
         if value >> 16 == u64::MAX >> 16 {
             return self.word(0x9280_0000 | (!value as u32 & 0xffff) << 5 | register);
         }
@@ -50,18 +50,18 @@ impl Program {
         }
         self
     }
-    fn ask(&mut self, number: u32, arguments: &[u64]) -> &mut Self {
+    pub fn ask(&mut self, number: u32, arguments: &[u64]) -> &mut Self {
         self.arguments(arguments).svc(number)
     }
     /// A branch to an address.
-    fn branch(&mut self, kind: u32, to: u64) -> &mut Self {
+    pub fn branch(&mut self, kind: u32, to: u64) -> &mut Self {
         let at = self.0.len();
         self.word(kind);
         self.aim(at, to);
         self
     }
     /// A branch whose place is not known yet.
-    fn hole(&mut self, kind: u32) -> usize {
+    pub fn hole(&mut self, kind: u32) -> usize {
         self.word(kind);
         self.0.len() - 1
     }
@@ -70,24 +70,24 @@ impl Program {
         self.0[at] |= if self.0[at] == B { offset & 0x3ff_ffff } else { (offset & 0x7_ffff) << 5 };
     }
     /// Lets a branch come here.
-    fn fill(&mut self, at: usize) {
+    pub fn fill(&mut self, at: usize) {
         self.aim(at, self.here());
     }
-    fn load_word(&mut self, to: u32, from: u32) -> &mut Self {
+    pub fn load_word(&mut self, to: u32, from: u32) -> &mut Self {
         self.word(0xb940_0000 | from << 5 | to)
     }
-    fn store_word(&mut self, value: u32, at: u32) -> &mut Self {
+    pub fn store_word(&mut self, value: u32, at: u32) -> &mut Self {
         self.word(0xb900_0000 | at << 5 | value)
     }
     /// `ADD Xto, Xfrom, #value`.
-    fn add(&mut self, to: u32, from: u32, value: u32) -> &mut Self {
+    pub fn add(&mut self, to: u32, from: u32, value: u32) -> &mut Self {
         self.word(0x9100_0000 | value << 10 | from << 5 | to)
     }
-    fn subtract(&mut self, to: u32, from: u32, value: u32) -> &mut Self {
+    pub fn subtract(&mut self, to: u32, from: u32, value: u32) -> &mut Self {
         self.word(0xd100_0000 | value << 10 | from << 5 | to)
     }
     /// `CMP Wa, Wb`.
-    fn compare(&mut self, a: u32, b: u32) -> &mut Self {
+    pub fn compare(&mut self, a: u32, b: u32) -> &mut Self {
         self.word(0x6b00_001f | b << 16 | a << 5)
     }
     /// `LDAXR Wto, [Xat]` and `STLXR Wfailed, Wvalue, [Xat]`.
@@ -98,7 +98,7 @@ impl Program {
         self.word(0x8800_fc00 | failed << 16 | at << 5 | value)
     }
     /// Adds to a value in memory as one step. X10 is the new one.
-    fn add_shared(&mut self, at: u64, value: u32) -> &mut Self {
+    pub fn add_shared(&mut self, at: u64, value: u32) -> &mut Self {
         self.put(9, at);
         let again = self.here();
         self.load_exclusive(10, 9).add(10, 10, value).store_exclusive(13, 10, 9);
@@ -138,7 +138,7 @@ impl Program {
     }
 
     /// Something that changes who runs when.
-    fn disturb(&mut self, random: &mut Random) -> &mut Self {
+    pub fn disturb(&mut self, random: &mut Random) -> &mut Self {
         match random.below(7) {
             0 => self.ask(0xb, &[random.below(60_000) + 1]),
             kind @ 1..=2 => self.ask(0xb, &[0u64.wrapping_sub(kind - 1)]),
@@ -149,12 +149,12 @@ impl Program {
     }
 
     /// Goes back to `again` until X20 has counted to `rounds`, and ends the thread.
-    fn rounds(&mut self, again: u64, rounds: u32) {
+    pub fn rounds(&mut self, again: u64, rounds: u32) {
         self.add(20, 20, 1).subtract(10, 20, rounds).branch(0xb500_000a, again).svc(0xa);
     }
 
     /// Starts `count` threads at `entry`, which get their number, and waits until each has ended.
-    fn start_all(&mut self, random: &mut Random, entry: impl Fn(u64) -> u64, count: u64) {
+    pub fn start_all(&mut self, random: &mut Random, entry: impl Fn(u64) -> u64, count: u64) {
         self.ask(0xd, &[0xffff_8000, 28]);
         for number in 0..count {
             let (priority, core) = (29 + random.below(30), random.below(6));
@@ -169,7 +169,7 @@ impl Program {
 }
 
 /// The start of a thread: its number in X19, its rounds in X20, and its handle in [`TAG`].
-fn thread(program: &mut Program) -> u64 {
+pub fn thread(program: &mut Program) -> u64 {
     let entry = program.here();
     program.copy(19, 0).put(20, 0).word(0xd53b_d069).word(0xb941_1000 | 9 << 5 | TAG);
     entry
@@ -177,7 +177,10 @@ fn thread(program: &mut Program) -> u64 {
 
 /// Runs a program that has to end by itself, and gives its results.
 fn ends<const N: usize>(program: &mut Program, what: &str) -> [u64; N] {
-    let mut test = Test::new(program.svc(7), true);
+    ends_with(Test::new(program.svc(7), true), what)
+}
+
+pub fn ends_with<const N: usize>(mut test: Test, what: &str) -> [u64; N] {
     let (stop, ended) = (AtomicBool::new(false), AtomicBool::new(false));
     let start = Instant::now();
     let why = std::thread::scope(|scope| {
@@ -198,7 +201,7 @@ fn ends<const N: usize>(program: &mut Program, what: &str) -> [u64; N] {
     test.results()
 }
 
-fn save_shared(program: &mut Program, at: u64) {
+pub fn save_shared(program: &mut Program, at: u64) {
     program.put(9, at).word(0xb940_0000 | 9 << 5 | 10).save(10);
 }
 

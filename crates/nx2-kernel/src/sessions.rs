@@ -1,0 +1,370 @@
+//! Sessions: requests go from a thread's message to a service, and the answers back.
+
+use nx2_types::{Id, ResultCode, Table, VAddr};
+
+use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD, Target};
+use crate::ipc::{
+    EventId, Give, KernelCalls, MemoryId, Object, Outcome, Protocol, Reply, Request, Services,
+    Session, Signal,
+};
+use crate::machine::Machine;
+use crate::message::{self, Answer, Kind, Message};
+use crate::process::PROCESS_NUMBER;
+use crate::results::*;
+use crate::threads::On;
+use crate::waits::Caller;
+use crate::{Stopped, memories};
+
+/// How long a port's name can be, with the 0 at its end.
+const LONGEST_NAME: u64 = 12;
+/// What a session says that it takes through pointers (Lichii, `k_process.h`).
+const POINTER_BUFFER: u16 = 0x8000;
+/// The object is not in the domain. The number is from public descriptions, and Lichii stops there.
+const NO_OBJECT: ResultCode = ResultCode::new(10, 261);
+
+/// What a service gave: one object, or a domain of several. Copies of a session have it together.
+pub struct Connection {
+    domain: bool,
+    objects: Vec<Option<Box<dyn Session>>>,
+}
+
+/// One end of a session. It has nothing when it was closed by a message and still has its handle.
+pub struct Client(Option<Id<Connection>>);
+pub type ClientId = Id<Client>;
+
+#[derive(Default)]
+pub struct Sessions {
+    clients: Table<Client>,
+    connections: Table<Connection>,
+}
+
+/// Is in the place of the services while they are asked.
+struct Busy;
+impl Services for Busy {
+    fn connect(
+        &mut self,
+        _port: &str,
+        _kernel: &mut dyn KernelCalls,
+    ) -> std::result::Result<Box<dyn Session>, ResultCode> {
+        Err(NOT_FOUND)
+    }
+}
+
+impl Machine {
+    /// A handle for a new session.
+    fn open(&mut self, session: Box<dyn Session>) -> Result<u32> {
+        let connection = Connection { domain: false, objects: vec![Some(session)] };
+        let connection = self.sessions.connections.insert(connection);
+        self.open_client(connection)
+    }
+
+    fn open_client(&mut self, connection: Id<Connection>) -> Result<u32> {
+        let client = self.sessions.clients.insert(Client(Some(connection)));
+        let handle = self.process.handles.add(Target::Session(client));
+        if handle.is_err() {
+            self.forget_client(client);
+        }
+        handle
+    }
+
+    /// The handle of a session was closed.
+    pub fn forget_client(&mut self, id: ClientId) {
+        self.close_client(id);
+        self.sessions.clients.remove(id);
+    }
+
+    /// Closes a session. Its objects are closed when no copy of it is left.
+    fn close_client(&mut self, id: ClientId) {
+        let client = self.sessions.clients.get_mut(id);
+        let Some(connection) = client.and_then(|client| client.0.take()) else { return };
+        if self.sessions.clients.iter().any(|(_, other)| other.0 == Some(connection)) {
+            return;
+        }
+        let Some(gone) = self.sessions.connections.remove(connection) else { return };
+        for mut object in gone.objects.into_iter().flatten() {
+            object.close(self);
+        }
+    }
+
+    /// `ConnectToNamedPort`.
+    pub fn connect(&mut self, name: VAddr) -> Result<u32> {
+        let mut bytes = Vec::new();
+        loop {
+            check((bytes.len() as u64) < LONGEST_NAME, OUT_OF_RANGE)?;
+            let at = name.add(bytes.len() as u64);
+            match self.process.memory.space.read::<u8>(at).map_err(|_| INVALID_POINTER)? {
+                0 => break,
+                byte => bytes.push(byte),
+            }
+        }
+        let mut services = std::mem::replace(&mut self.config.services, Box::new(Busy));
+        let session = services.connect(&String::from_utf8_lossy(&bytes), self);
+        self.config.services = services;
+        self.open(session?)
+    }
+
+    /// `SendSyncRequest`, for a message in the thread's storage or in a buffer of the program's.
+    pub fn send(
+        &mut self,
+        caller: Caller,
+        handle: u32,
+        buffer: Option<(VAddr, u64)>,
+    ) -> Option<Result<Vec<u64>>> {
+        match self.answer_message(caller, handle, buffer) {
+            Ok(None) => None,
+            Ok(Some(())) => Some(Ok(vec![0])),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Nothing when there is no answer now.
+    fn answer_message(
+        &mut self,
+        caller: Caller,
+        handle: u32,
+        buffer: Option<(VAddr, u64)>,
+    ) -> Result<Option<()>> {
+        let (at, size) =
+            buffer.unwrap_or((self.threads.get(caller.id).storage, message::SIZE as u64));
+        if buffer.is_some() {
+            check(at.is_aligned(nx2_types::PAGE_SIZE), INVALID_ADDRESS)?;
+            check(size > 0 && size.is_multiple_of(nx2_types::PAGE_SIZE), INVALID_SIZE)?;
+        }
+        let Some(Target::Session(client)) = self.process.handles.get(handle) else {
+            return Err(INVALID_HANDLE);
+        };
+        let connection = self.sessions.clients.get(client).and_then(|client| client.0);
+        let connection = connection.ok_or(SESSION_CLOSED)?;
+        let domain = self.sessions.connections.get(connection).is_some_and(|c| c.domain);
+        // No message is longer than a page: its data has at most 1023 words, and it has at most 45 buffers.
+        let mut words = vec![0u32; size.min(0x1800) as usize / 4];
+        let space = &self.process.memory.space;
+        space
+            .copy_out(at, bytemuck::cast_slice_mut(&mut words))
+            .map_err(|_| INVALID_CURRENT_MEMORY)?;
+        let Some(message) = message::read(&words, domain) else {
+            self.unknown(format!("message with the words {:x?}", &words[..4]));
+            return Err(INVALID_COMBINATION);
+        };
+        let answer = match message.kind {
+            Kind::Close => {
+                self.close_client(client);
+                return Err(SESSION_CLOSED);
+            }
+            Kind::Control => self.control(connection, &message),
+            Kind::Request => match self.request(caller, connection, &message) {
+                Some(answer) => answer,
+                None => return Ok(None),
+            },
+        };
+        let written = message::write(&message, &answer);
+        check(written.len() as u64 * 4 <= size, INVALID_SIZE)?;
+        let space = &self.process.memory.space;
+        space.copy_in(at, bytemuck::cast_slice(&written)).map_err(|_| INVALID_CURRENT_MEMORY)?;
+        for &handle in &message.moved {
+            // It is the service's now.
+            if let Some(target) = self.process.handles.close(handle) {
+                self.forget(target);
+            }
+        }
+        Ok(Some(()))
+    }
+
+    /// A message for the session itself.
+    fn control(&mut self, id: Id<Connection>, message: &Message) -> Answer {
+        let data = |data: &[u8]| Answer { data: data.to_vec(), ..Answer::default() };
+        match message.command {
+            0 => {
+                if let Some(connection) = self.sessions.connections.get_mut(id) {
+                    connection.domain = true;
+                }
+                // Its one object has the number 1.
+                data(&1u32.to_le_bytes())
+            }
+            2 | 4 => match self.open_client(id) {
+                Ok(handle) => Answer { moved: vec![handle], ..Answer::default() },
+                Err(error) => Answer { result: error.0, ..Answer::default() },
+            },
+            3 => data(&POINTER_BUFFER.to_le_bytes()),
+            command => {
+                self.unknown(format!("control message {command} of a session"));
+                Answer { result: NOT_IMPLEMENTED.0, ..Answer::default() }
+            }
+        }
+    }
+
+    /// What a handle in a message is for.
+    fn object(&self, handle: u32) -> Object {
+        match self.process.handles.get(handle) {
+            _ if handle == CURRENT_PROCESS => Object::Process,
+            Some(Target::Process) => Object::Process,
+            Some(Target::Event { event, writable }) => Object::Event { event, writable },
+            Some(Target::Memory(memory)) => Object::Memory(memory),
+            _ => {
+                debug_assert_ne!(handle, CURRENT_THREAD);
+                Object::Other(handle)
+            }
+        }
+    }
+
+    /// Asks the service. Nothing when the thread waits, or when the machine stops.
+    fn request(&mut self, caller: Caller, id: Id<Connection>, message: &Message) -> Option<Answer> {
+        let in_domain = message.object.is_some();
+        let error = |code: ResultCode| Answer {
+            result: code.0,
+            objects: in_domain.then(Vec::new),
+            ..Answer::default()
+        };
+        let number = match message.object {
+            None => 1,
+            Some(message::Object::Request(object) | message::Object::Close(object)) => object,
+        };
+        let place = (number as usize).wrapping_sub(1);
+        let connection = self.sessions.connections.get_mut(id)?;
+        let Some(mut session) = connection.objects.get_mut(place).and_then(Option::take) else {
+            self.unknown(format!("object {number}, which is not in the domain"));
+            return Some(error(NO_OBJECT));
+        };
+        if let Some(message::Object::Close(_)) = message.object {
+            session.close(self);
+            return Some(error(ResultCode(0)));
+        }
+        if message.objects_in > 0 {
+            self.unknown(format!("{} got an object of its domain", session.name()));
+        }
+        let copied: Vec<_> = message.copied.iter().map(|&handle| self.object(handle)).collect();
+        let moved: Vec<_> = message.moved.iter().map(|&handle| self.object(handle)).collect();
+        let request = Request {
+            protocol: message.protocol,
+            command: message.command,
+            data: &message.data,
+            copied: &copied,
+            moved: &moved,
+            buffers: &message.buffers,
+            pid: message.pid.then_some(PROCESS_NUMBER),
+        };
+        let outcome = session.request(&request, self);
+        self.log_request(caller, &*session, message, &outcome);
+        if let Some(connection) = self.sessions.connections.get_mut(id) {
+            connection.objects[place] = Some(session);
+        }
+        match outcome {
+            Outcome::Reply(reply) => Some(self.give(id, in_domain, reply).unwrap_or_else(error)),
+            Outcome::Pending(event) => {
+                // The thread makes the same call again when it goes on.
+                let context = self.threads.get_mut(caller.id).context.as_mut();
+                context.expect("it is off its core").pc -= 4;
+                if !self.events.is_signalled(event) {
+                    self.threads.wait(caller.core, caller.now, On::Answer(event), None);
+                }
+                None
+            }
+            Outcome::Stop(why) => {
+                self.stop(Stopped::Unknown(why));
+                None
+            }
+        }
+    }
+
+    fn log_request(
+        &mut self,
+        caller: Caller,
+        session: &dyn Session,
+        message: &Message,
+        outcome: &Outcome,
+    ) {
+        if self.config.trace.is_none() {
+            return;
+        }
+        let form = if message.protocol == Protocol::Tipc { "tipc" } else { "cmif" };
+        let name = session.command_name(message.protocol, message.command).unwrap_or("unknown");
+        let end = match outcome {
+            Outcome::Reply(reply) => format!("{:#x}", reply.result.0),
+            Outcome::Pending(_) => "it waits".into(),
+            Outcome::Stop(_) => "nothing answers it".into(),
+        };
+        let thread = self.threads.get(caller.id).number;
+        let (service, command) = (session.name(), message.command);
+        self.log(&format!("t{thread} {form} {service} {command} {name} = {end}"));
+    }
+
+    /// Makes handles and objects of what a service gave.
+    fn give(&mut self, id: Id<Connection>, in_domain: bool, reply: Reply) -> Result<Answer> {
+        let mut answer = Answer { result: reply.result.0, data: reply.data, ..Answer::default() };
+        for copy in reply.copies {
+            answer.copied.push(match copy {
+                Give::Event(event) => {
+                    self.process.handles.add(Target::Event { event, writable: false })?
+                }
+                Give::WritableEvent(event) => {
+                    self.process.handles.add(Target::Event { event, writable: true })?
+                }
+                Give::Memory(memory) => self.process.handles.add(Target::Memory(memory))?,
+                Give::Session(session) => self.open(session)?,
+            });
+        }
+        if in_domain {
+            let connection = self.sessions.connections.get_mut(id).ok_or(SESSION_CLOSED)?;
+            let first = connection.objects.len() as u32 + 1;
+            answer.objects = Some((first..).take(reply.sessions.len()).collect());
+            connection.objects.extend(reply.sessions.into_iter().map(Some));
+        } else {
+            for session in reply.sessions {
+                answer.moved.push(self.open(session)?);
+            }
+        }
+        Ok(answer)
+    }
+}
+
+impl KernelCalls for Machine {
+    fn memory(&self) -> &nx2_mem::AddressSpace {
+        &self.process.memory.space
+    }
+    fn clock(&self) -> &std::sync::Arc<dyn nx2_types::Clock> {
+        &self.config.clock
+    }
+    fn create_event(&mut self) -> EventId {
+        self.events.create(true)
+    }
+    fn signaller(&self, event: EventId) -> std::sync::Arc<dyn Signal> {
+        self.events.signaller(event)
+    }
+    fn signal(&mut self, event: EventId) {
+        self.signal_event(event);
+    }
+    fn clear(&mut self, event: EventId) {
+        self.clear_event(event);
+    }
+    fn is_signalled(&self, event: EventId) -> bool {
+        self.events.is_signalled(event)
+    }
+    fn close_event(&mut self, event: EventId) {
+        self.forget_event(event, true);
+    }
+    fn create_shared_memory(
+        &mut self,
+        size: u64,
+        caller_writes: bool,
+    ) -> std::result::Result<MemoryId, ResultCode> {
+        self.new_shared_memory(size, caller_writes)
+    }
+    fn memory_pieces(&self, memory: MemoryId) -> memories::Pieces {
+        self.memories.pieces(memory)
+    }
+    fn allocate_system(&mut self, size: u64) -> std::result::Result<memories::Pieces, ResultCode> {
+        self.memories.take(size)
+    }
+    fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]) {
+        self.memories.give_back(pieces);
+    }
+    fn keep_memory(&mut self, memory: MemoryId) {
+        self.memories.keep(memory);
+    }
+    fn release_memory(&mut self, memory: MemoryId) {
+        self.forget_memory(memory, true);
+    }
+    fn exit_process(&mut self) {
+        self.stop(Stopped::Exited);
+    }
+}

@@ -1,7 +1,8 @@
 //! The process's handles.
 
-use crate::ipc::EventId;
+use crate::ipc::{EventId, MemoryId};
 use crate::results::*;
+use crate::sessions::ClientId;
 use crate::threads::ThreadId;
 
 /// What a handle is for.
@@ -14,6 +15,10 @@ pub enum Target {
         event: EventId,
         writable: bool,
     },
+    /// Shared or transfer memory.
+    Memory(MemoryId),
+    /// A session with a service.
+    Session(ClientId),
     /// The process's limits. Nothing reads them through it yet.
     Limits,
 }

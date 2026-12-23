@@ -8,7 +8,9 @@ use nx2_cpu::{Cpu, Exit};
 
 use crate::bell::{Bell, Mail};
 use crate::events::Events;
+use crate::memories::Memories;
 use crate::process::Process;
+use crate::sessions::Sessions;
 use crate::threads::{ThreadId, Threads};
 use crate::{CORES, Config, Stopped};
 
@@ -21,6 +23,8 @@ pub struct Machine {
     pub process: Process,
     pub threads: Threads,
     pub events: Events,
+    pub memories: Memories,
+    pub sessions: Sessions,
     pub stopped: Option<Stopped>,
     /// What was logged as unknown.
     unknown: HashSet<String>,
@@ -29,7 +33,18 @@ pub struct Machine {
 impl Machine {
     pub fn new(config: Config, process: Process, threads: Threads, mail: Arc<Mail>) -> Self {
         let events = Events::new(mail);
-        Self { config, process, threads, events, stopped: None, unknown: HashSet::new() }
+        let memories = Memories::new(config.memory.clone());
+        let sessions = Sessions::default();
+        Self {
+            config,
+            process,
+            threads,
+            events,
+            memories,
+            sessions,
+            stopped: None,
+            unknown: HashSet::new(),
+        }
     }
 
     pub fn log(&mut self, line: &str) {

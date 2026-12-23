@@ -14,10 +14,13 @@ mod handles;
 pub mod ipc;
 mod load;
 mod machine;
+mod memories;
 mod memory;
+mod message;
 mod pages;
 mod process;
 mod results;
+mod sessions;
 mod svc;
 #[cfg(test)]
 mod tests;

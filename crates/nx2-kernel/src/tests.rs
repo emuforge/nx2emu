@@ -1,5 +1,6 @@
 //! Small programs of our own, which make system calls and store what they get.
 
+mod messages;
 mod waits;
 
 use std::collections::BTreeMap;
@@ -168,12 +169,16 @@ struct Test {
 
 impl Test {
     fn new(program: &Program, strict: bool) -> Self {
+        Self::with(program, strict, Box::new(NoServices))
+    }
+
+    fn with(program: &Program, strict: bool, services: Box<dyn Services>) -> Self {
         let log = Arc::new(Mutex::new(Vec::new()));
         let lines = log.clone();
         let mut kernel = Kernel::new(Config {
             memory: PhysicalMemory::new(MEMORY_SIZE),
             cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
-            services: Box::new(NoServices),
+            services,
             clock: Arc::new(Time(Instant::now())),
             strict,
             trace: Some(Box::new(move |line| lines.lock().unwrap().push(line.to_owned()))),
@@ -495,7 +500,13 @@ fn a_machine_stops_when_asked_and_goes_on() {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(20));
+                // A machine that does not go on would never count.
+                let start = Instant::now();
+                while space.read::<u64>(VAddr(BSS)).unwrap() == last
+                    && start.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 stop.store(true, Ordering::Relaxed);
             });
             assert_eq!(test.kernel.run(&stop), None);

@@ -92,7 +92,7 @@ const fn arguments(number: u16) -> usize {
         0x07 | 0x0a | 0x10 | 0x1e => 0,
         0x01 | 0x09 | 0x0b | 0x0c | 0x11 | 0x12 | 0x16 | 0x17 | 0x19 | 0x1b | 0x1d | 0x24
         | 0x25 | 0x27 | 0x2c | 0x2d => 2,
-        0x03 | 0x0e | 0x18 | 0x1c | 0x34 | 0x35 | 0x29 | 0x80 => 4,
+        0x03 | 0x0e | 0x13 | 0x15 | 0x18 | 0x1c | 0x34 | 0x35 | 0x29 | 0x80 => 4,
         0x08 => 6,
         _ => 3,
     }
@@ -140,7 +140,7 @@ impl Machine {
                 context.x[0] = error.0.into();
                 // The outputs that a call would have had are cleared.
                 let outputs = match number {
-                    0x01 | 0x06 | 0x08 | 0x0c | 0x18 | 0x24 | 0x25 | 0x29 => 1,
+                    0x01 | 0x06 | 0x08 | 0x0c | 0x15 | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 => 1,
                     0x0e | 0x45 => 2,
                     _ => 0,
                 };
@@ -215,6 +215,9 @@ impl Machine {
             0x10 => Some(Ok(vec![core as u64])),
             0x11 => done(self.signal_handle(word(0))),
             0x12 => done(self.clear_handle(word(0))),
+            0x13 => done(self.map_shared(word(0), VAddr(x[1]), x[2], Some(word(3)))),
+            0x14 => done(self.map_shared(word(0), VAddr(x[1]), x[2], None)),
+            0x15 => one(self.create_transfer(VAddr(x[1]), x[2], word(3)).map(u64::from)),
             0x16 => done(self.close_handle(word(0))),
             0x17 => done(self.reset_handle(word(0))),
             0x18 => self.wait_for_objects(caller, VAddr(x[1]), word(2), x[3] as i64).transpose(),
@@ -230,6 +233,9 @@ impl Machine {
                 None
             }
             0x1e => Some(Ok(vec![now])),
+            0x1f => one(self.connect(VAddr(x[1])).map(u64::from)),
+            0x21 => self.send(caller, word(0), None),
+            0x22 => self.send(caller, word(2), Some((VAddr(x[0]), x[1]))),
             0x24 => {
                 // A thread's handle does too.
                 let known = self.process.is_process(word(1));
@@ -284,6 +290,8 @@ impl Machine {
         match target {
             Target::Thread(id) => self.process.forget_thread(&mut self.threads, id),
             Target::Event { event, .. } => self.forget_event(event, false),
+            Target::Memory(memory) => self.forget_memory(memory, false),
+            Target::Session(client) => self.forget_client(client),
             Target::Process | Target::Limits => {}
         }
     }
