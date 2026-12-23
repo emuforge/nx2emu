@@ -5,30 +5,48 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nx2_gpu::Present;
 use nx2_kernel::ipc::{EventId, KernelCalls};
 use nx2_types::ResultCode;
 
 use crate::framework::{
     Answer, Call, Command, Interface, Out, done, event, guess, named, real, results,
 };
-use crate::graphics::{Refresh, ZEROS};
+use crate::graphics::{Graphics, Refresh, ZEROS};
+use crate::images::{Images, Releases, fence, words};
+use crate::spaces::codes;
 
 /// Events that a session has for what happens on the display.
 const EVENTS: usize = 8;
 
+/// A bit for each buffer that a layer can have.
+const BUFFERS: u64 = 0x7fff;
+
 /// The display session.
 pub struct DisplaySession {
     number: u64,
+    graphics: Graphics,
+    images: Arc<Images>,
+    releases: Option<Arc<Releases>>,
     refresh: Arc<Refresh>,
     events: [Option<EventId>; EVENTS],
     others: Vec<EventId>,
 }
 
 impl DisplaySession {
-    pub(crate) fn new(refresh: Arc<Refresh>) -> Self {
+    pub(crate) fn new(graphics: Graphics, images: Arc<Images>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { number, refresh, events: [None; EVENTS], others: Vec::new() }
+        let refresh = graphics.refresh.clone();
+        Self {
+            number,
+            graphics,
+            images,
+            releases: None,
+            refresh,
+            events: [None; EVENTS],
+            others: Vec::new(),
+        }
     }
 
     fn handshake(&mut self, call: &mut Call<'_>) -> Answer {
@@ -53,9 +71,44 @@ impl DisplaySession {
         call.journal.say(format!("display session {command}: not known, answered with zeros"));
         Out::new().bytes(8, &[0; ZEROS]).reply()
     }
-    /// A bit for each buffer of the layer that is free. All 15 are, as no picture is taken yet.
+    /// A bit for each buffer of the layer that the game may take. It may take all 15: a fence of the present says when a
+    /// buffer is free again.
     fn free_buffers(&mut self, _: &mut Call<'_>) -> Answer {
-        Out::new().u64(0x7fff).reply()
+        Out::new().u64(BUFFERS).reply()
+    }
+
+    /// Shows an image. The words that are read are the image (3), the part of it that was drawn (5), flags (6), for how many
+    /// refreshes and at which rate (10), what times to note (16), and the fence of the drawing (20 and 22). The answer has
+    /// the buffers that the game may take, and the fence that is reached when this one is free again.
+    fn present(&mut self, call: &mut Call<'_>) -> Answer {
+        let words = words::<23>(call)?;
+        let image = self.images.image(words[3])?;
+        let Some(layer) = image.layer(&self.graphics.spaces, words[5]) else {
+            call.journal.once(format!("image {} is shown and has no graphics address", words[3]));
+            return Err(codes::NOT_MAPPED.into());
+        };
+        for (what, value) in [
+            ("flags", words[6]),
+            ("a number of refreshes other than one", (words[10] >> 16).saturating_sub(1)),
+            ("a wish for the times of its steps", words[16] & 0xf),
+        ] {
+            if value != 0 {
+                call.journal.once(format!("a present has {what}, which does nothing yet"));
+            }
+        }
+        let gpu = &self.graphics.spaces.gpu;
+        let releases = match &self.releases {
+            Some(releases) => releases,
+            None => self.releases.insert(Releases::new(gpu.syncpoints())?),
+        };
+        let (free, released) = releases.next();
+        gpu.present(Present {
+            layers: vec![layer],
+            fences: fence(words[20], words[22]).into_iter().collect(),
+            released,
+            shown: Box::new(|_| ()),
+        });
+        Out::new().u64(BUFFERS).u32(!free.id).u32(0).u32(free.value).u32(0).reply()
     }
 
     fn slot(index: u32) -> Result<usize, ResultCode> {
@@ -125,7 +178,7 @@ impl Interface for DisplaySession {
         named(202, "Unknown202"),
         guess(212, "GetLayerBufferBits", 8, 8, Self::free_buffers),
         named(228, "CancelClientBuffer"),
-        named(229, "PresentClientBuffer"),
+        real(229, "PresentClientBuffer", 92, 24, Self::present),
         named(230, "Unknown230"),
         named(231, "Unknown231"),
         named(232, "Unknown232"),
@@ -178,7 +231,7 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
         let graphics = Graphics::new(gpu.clone());
-        let mut display = Probe::new(DisplaySession::new(graphics.refresh.clone())).tipc();
+        let mut display = Probe::new(DisplaySession::new(graphics.clone(), Arc::default())).tipc();
         display.gives(kernel, 0, b"a token!", b"a token!");
         display.gives(kernel, 1, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 3, &[], &[1, 0, 0, 0]);
@@ -221,6 +274,7 @@ mod tests {
         display.session.close(kernel);
         assert_eq!(kernel.events(), 0);
         gpu.refresh();
+        display.fails(kernel, 229, &[0; 92], codes::NOT_THERE);
         display.all_tried(kernel);
     }
 
@@ -229,7 +283,7 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
         let graphics = Graphics::new(gpu.clone());
-        let new = || Probe::new(DisplaySession::new(graphics.refresh.clone())).tipc();
+        let new = || Probe::new(DisplaySession::new(graphics.clone(), Arc::default())).tipc();
         let (mut first, mut second) = (new(), new());
         first.event(kernel, 31, &[0; 4]);
         let event = second.event(kernel, 31, &[0; 4]);

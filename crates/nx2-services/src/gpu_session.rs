@@ -12,6 +12,7 @@ use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, done, event, guess, named, real, results,
 };
 use crate::graphics::handle;
+use crate::images::{long, words};
 use crate::saves::lock;
 use crate::spaces::codes::{NO_ROOM, NOT_THERE};
 use crate::spaces::{END, FIRST, Spaces};
@@ -33,11 +34,6 @@ struct Shared {
 pub struct GpuSession {
     shared: Arc<Mutex<Shared>>,
     spaces: Arc<Spaces>,
-}
-
-/// Two words as one number, the low one first.
-fn long(words: &[u32], at: usize) -> u64 {
-    u64::from(words[at]) | u64::from(words[at + 1]) << 32
 }
 
 /// Nobody waits for it.
@@ -78,26 +74,16 @@ impl GpuSession {
         self.job(call.params().u32()?, call)?.signal();
         done()
     }
-    /// The request's words. The addresses in them are not at multiples of 8.
-    fn words<const N: usize>(call: &Call<'_>) -> Result<[u32; N], ResultCode> {
-        let mut params = call.params();
-        let mut words = [0; N];
-        for word in &mut words {
-            *word = params.u32()?;
-        }
-        Ok(words)
-    }
-
     /// The caller's memory from its first to its last address. Flags follow, whose meaning is not known.
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<4>(call)?;
+        let words = words::<4>(call)?;
         let memory = self.spaces.add_memory(call.memory(), long(&words, 0), long(&words, 2))?;
         lock(&self.shared).memories.insert(memory);
         Out::new().u32(memory).reply()
     }
     /// The game uses the memory for something else once the job is done.
     fn destroy_memory(&mut self, call: &mut Call<'_>) -> Answer {
-        let [memory, job] = Self::words(call)?;
+        let [memory, job] = words(call)?;
         let done_signal = self.job(job, call)?;
         self.spaces.remove_memory(memory, done_signal)?;
         lock(&self.shared).memories.remove(&memory);
@@ -105,7 +91,7 @@ impl GpuSession {
     }
     /// It is done at once: work that the game hands in from here on sees the memory.
     fn map(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<16>(call)?;
+        let words = words::<16>(call)?;
         let ready = self.job(words[15], call)?;
         if words[8..15].iter().any(|word| *word != 0) {
             let what = "graphics processor session 211: words 8 to 14 are not understood";
@@ -118,7 +104,7 @@ impl GpuSession {
     }
     /// The wanted kind may be one that compresses, and the other one is for memory that cannot. The first is always given.
     fn set_kind(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<9>(call)?;
+        let words = words::<9>(call)?;
         let ready = self.job(words[8], call)?;
         let kind = words[5] as u8;
         self.spaces.set_kind(words[0], (long(&words, 1), long(&words, 3)), kind)?;
@@ -126,7 +112,7 @@ impl GpuSession {
         Out::new().u32(kind.into()).reply()
     }
     fn unmap(&mut self, call: &mut Call<'_>) -> Answer {
-        let words = Self::words::<7>(call)?;
+        let words = words::<7>(call)?;
         let ready = self.job(words[6], call)?;
         self.spaces.unmap(words[0], (long(&words, 1), long(&words, 3)), ready)?;
         done()

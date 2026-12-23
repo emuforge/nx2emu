@@ -26,6 +26,7 @@ mod friends;
 mod fsp;
 mod gpu_session;
 mod graphics;
+mod images;
 mod language;
 mod lm;
 mod nifm;
