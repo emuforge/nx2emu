@@ -6,3 +6,4 @@ one says what the part does, how nx2emu emulates it, where its facts are from, a
 is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 
 - [Game files](game-files.md): `.nx`, `.nup`, `main.npdm` and NSO
+- [The kernel](kernel.md): memory, threads and system calls
