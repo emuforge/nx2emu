@@ -21,6 +21,6 @@
 
 - [The hardware](hw/README.md)
   - [Game files](hw/game-files.md)
-  - [The kernel](hw/kernel.md)
   - [The services](hw/services.md)
   - [Shader instructions](hw/shaders.md)
+  - [The kernel](hw/kernel.md)
