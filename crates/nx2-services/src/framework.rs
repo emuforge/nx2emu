@@ -1,6 +1,7 @@
 //! What every interface is made of: a table of commands, readers for the parameters, and the log of what was not answered.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nx2_kernel::ipc::{
@@ -117,10 +118,20 @@ pub trait Interface: Send + Sized + 'static {
     const CMIF: &'static [Command<Self>] = &[];
     /// Its commands in the shorter form, by number.
     const TIPC: &'static [Command<Self>] = &[];
+    /// Its number, from [`token`], when a game can give the session back to a service.
+    fn token(&self) -> u64 {
+        0
+    }
     /// The last handle was closed.
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         let _ = kernel;
     }
+}
+
+/// A new number for a session. It is never used again, and never 0.
+pub(crate) fn token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn find<T: Interface>(protocol: Protocol, number: u32) -> Option<&'static Command<T>> {
@@ -232,6 +243,10 @@ impl<T: Interface> Session for Open<T> {
 
     fn command_name(&self, protocol: Protocol, command: u32) -> Option<&'static str> {
         find::<T>(protocol, command).map(|c| c.name)
+    }
+
+    fn token(&self) -> u64 {
+        self.object.token()
     }
 
     fn request(&mut self, request: &Request<'_>, kernel: &mut dyn KernelCalls) -> Outcome {

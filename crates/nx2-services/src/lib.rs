@@ -154,6 +154,7 @@ impl Console {
             control: control.clone(),
             tree: config.romfs,
             image: config.romfs_image,
+            systems: fsp::Systems::default(),
         };
         let graphics = graphics::Graphics::new(config.gpu);
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
