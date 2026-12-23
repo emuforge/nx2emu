@@ -338,8 +338,11 @@ impl Ours {
             return None;
         }
         let field = address_field(op);
-        // X18 and X28 have the same values in every case, and so cannot have an address.
-        if field.is_some_and(|field| matches!(word >> field & 31, 18 | 28)) {
+        // X18 and X28 have the same values in every case, and so cannot have an address. Nor can XZR, which is 31 in the
+        // instructions that name their address in the lowest bits.
+        let without =
+            |field| matches!(word >> field & 31, 18 | 28) || field == 0 && word & 31 == 31;
+        if field.is_some_and(without) {
             return None;
         }
         let middle = DATA + 0x800;
