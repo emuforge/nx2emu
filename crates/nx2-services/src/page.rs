@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
-use crate::{acc, am, aoc, apm, friends, fsp, graphics, lm, nifm, ports, prepo, set, sm, time};
+use crate::{
+    acc, am, aoc, apm, display, friends, fsp, gpu_session, graphics, lm, nifm, nvdrv, pctl, ports,
+    prepo, set, sm, time,
+};
 
 const INTRO: &str = "\
 # The services
@@ -111,6 +114,8 @@ fn write() -> String {
     section::<friends::Friends>(p);
     section::<friends::FriendService>(p);
     section::<friends::Notifications>(p);
+    section::<pctl::ParentalControls>(p);
+    section::<pctl::ParentalControl>(p);
     section::<fsp::FileService>(p);
     section::<fsp::DataStorage>(p);
     section::<fsp::FileSystem>(p);
@@ -119,7 +124,9 @@ fn write() -> String {
     section::<fsp::SaveList>(p);
     section::<fsp::TransferProhibiter>(p);
     section::<graphics::GraphicsServer>(p);
-    section::<graphics::DriverSession>(p);
+    section::<nvdrv::DriverSession>(p);
+    section::<gpu_session::GpuSession>(p);
+    section::<display::DisplaySession>(p);
     section::<graphics::SyncpointSession>(p);
     page.push_str("\n## Services that are only opened\n\n");
     page.push_str("A game can connect to these, and each of their commands is an error:\n");
@@ -191,6 +198,9 @@ fn every_table_is_in_order() {
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
     sorted::<graphics::GraphicsServer>();
-    sorted::<graphics::DriverSession>();
+    sorted::<nvdrv::DriverSession>();
+    sorted::<gpu_session::GpuSession>();
+    sorted::<display::DisplaySession>();
+    sorted::<pctl::ParentalControl>();
     sorted::<graphics::SyncpointSession>();
 }

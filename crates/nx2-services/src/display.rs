@@ -1,0 +1,242 @@
+//! The graphics server's session for the display: 305 of the server gives it.
+//!
+//! Its numbers and meanings are Lichii's, mostly guesses.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nx2_kernel::ipc::{EventId, KernelCalls};
+use nx2_types::ResultCode;
+
+use crate::framework::{
+    Answer, Call, Command, Interface, Out, done, event, guess, named, real, results,
+};
+use crate::graphics::{Refresh, ZEROS};
+
+/// Events that a session has for what happens on the display.
+const EVENTS: usize = 8;
+
+/// The display session.
+pub struct DisplaySession {
+    number: u64,
+    refresh: Arc<Refresh>,
+    events: [Option<EventId>; EVENTS],
+    others: Vec<EventId>,
+}
+
+impl DisplaySession {
+    pub(crate) fn new(refresh: Arc<Refresh>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { number, refresh, events: [None; EVENTS], others: Vec::new() }
+    }
+
+    fn handshake(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
+    }
+    fn one(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(1).reply()
+    }
+    /// The driver takes a number below 8, and makes so many recorders for each layer.
+    fn recorders(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(7).reply()
+    }
+    /// The event is never signalled, as it is not known what for.
+    fn other_event(&mut self, call: &mut Call<'_>) -> Answer {
+        let made = call.kernel.create_event();
+        self.others.push(made);
+        event(made)
+    }
+    /// What it means is not known. A game goes on with zeros.
+    fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
+        let command = call.request.command;
+        call.journal.say(format!("display session {command}: not known, answered with zeros"));
+        Out::new().bytes(8, &[0; ZEROS]).reply()
+    }
+    /// A bit for each buffer of the layer that is free. All 15 are, as no picture is taken yet.
+    fn free_buffers(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(0x7fff).reply()
+    }
+
+    fn slot(index: u32) -> Result<usize, ResultCode> {
+        usize::try_from(index).ok().filter(|slot| *slot < EVENTS).ok_or(results::UNKNOWN)
+    }
+    /// An event of the display. It comes with each refresh until the game says what it is for.
+    fn native_event(&mut self, call: &mut Call<'_>) -> Answer {
+        let index = call.params().u32()?;
+        let slot = &mut self.events[Self::slot(index)?];
+        if slot.is_none() {
+            let made = call.kernel.create_event();
+            *slot = Some(made);
+            self.refresh.add((self.number, index), call.kernel.signaller(made));
+        }
+        event(slot.expect("it was just made"))
+    }
+    /// The display's name, which is always "default", and the event.
+    fn bound(&self, call: &Call<'_>) -> Result<(u32, EventId), ResultCode> {
+        let mut params = call.params();
+        let (_name, index) = (params.i64()?, params.u32()?);
+        Ok((index, self.events[Self::slot(index)?].ok_or(results::UNKNOWN)?))
+    }
+    fn bind_refresh(&mut self, call: &mut Call<'_>) -> Answer {
+        let (index, event) = self.bound(call)?;
+        self.refresh.add((self.number, index), call.kernel.signaller(event));
+        done()
+    }
+    /// For a change of the display. It comes once now, so that the game asks for how the display is.
+    fn bind_change(&mut self, call: &mut Call<'_>) -> Answer {
+        let (index, event) = self.bound(call)?;
+        self.refresh.remove((self.number, index));
+        call.kernel.signal(event);
+        done()
+    }
+    fn unbind(&mut self, call: &mut Call<'_>) -> Answer {
+        let (index, _) = self.bound(call)?;
+        self.refresh.remove((self.number, index));
+        done()
+    }
+}
+
+impl Interface for DisplaySession {
+    const NAME: &'static str = "display session";
+    const TIPC: &'static [Command<Self>] = &[
+        real(0, "Handshake", 8, 8, Self::handshake),
+        guess(1, "Unknown1", 0, 4, Self::one),
+        guess(3, "GetDisplayCount", 0, 4, Self::one),
+        guess(5, "GetTimestampRecorderCount", 0, 4, Self::recorders),
+        guess(11, "Unknown11", 0, 0, Self::other_event),
+        named(13, "Unknown13"),
+        real(31, "AcquireNativeEvent", 4, 0, Self::native_event),
+        real(32, "DuplicateNativeEvent", 4, 0, Self::native_event),
+        guess(51, "Unknown51", 0, ZEROS, Self::unknown),
+        named(53, "GetRecordedTimestamps"),
+        guess(101, "Unknown101", 0, ZEROS, Self::unknown),
+        named(102, "Unknown102"),
+        named(103, "QueryDisplayRefreshRate"),
+        named(104, "QueryDisplayHdrStatus"),
+        named(105, "QueryDisplayHdrPaperWhite"),
+        named(106, "GetBufferMaxResolution"),
+        named(107, "Unknown107"),
+        named(108, "Unknown108"),
+        guess(111, "Unknown111", 0, ZEROS, Self::unknown),
+        named(112, "Unknown112"),
+        named(113, "Unknown113"),
+        guess(201, "Unknown201", 0, ZEROS, Self::unknown),
+        named(202, "Unknown202"),
+        guess(212, "GetLayerBufferBits", 8, 8, Self::free_buffers),
+        named(228, "CancelClientBuffer"),
+        named(229, "PresentClientBuffer"),
+        named(230, "Unknown230"),
+        named(231, "Unknown231"),
+        named(232, "Unknown232"),
+        guess(251, "Unknown251", 0, ZEROS, Self::unknown),
+        named(252, "Unknown252"),
+        real(261, "BindDisplayVsyncEvent", 12, 0, Self::bind_refresh),
+        real(262, "UnbindDisplayVsyncEvent", 12, 0, Self::unbind),
+        real(263, "BindDisplayRefreshRateEvent", 12, 0, Self::bind_change),
+        real(264, "UnbindDisplayRefreshRateEvent", 12, 0, Self::unbind),
+        real(265, "BindDisplayHdrStatusEvent", 12, 0, Self::bind_change),
+        real(266, "UnbindDisplayHdrStatusEvent", 12, 0, Self::unbind),
+        real(267, "BindDisplayHdrPaperWhiteEvent", 12, 0, Self::bind_change),
+        real(268, "UnbindDisplayHdrPaperWhiteEvent", 12, 0, Self::unbind),
+        real(269, "BindDisplayBufferMaxResolutionEvent", 12, 0, Self::bind_change),
+        real(270, "UnbindDisplayBufferMaxResolutionEvent", 12, 0, Self::unbind),
+        real(271, "BindDisplayModeCapabilityEvent", 12, 0, Self::bind_change),
+        real(272, "UnbindDisplayModeCapabilityEvent", 12, 0, Self::unbind),
+        named(301, "SetDisplayModeCapability"),
+        named(302, "Unknown302"),
+        named(351, "Unknown351"),
+        named(352, "Unknown352"),
+        named(353, "Unknown353"),
+        named(354, "Unknown354"),
+        named(355, "Unknown355"),
+        named(356, "Unknown356"),
+        named(358, "Unknown358"),
+        named(359, "Unknown359"),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        for (index, event) in (0..).zip(std::mem::take(&mut self.events)) {
+            self.refresh.remove((self.number, index));
+            event.into_iter().for_each(|event| kernel.close_event(event));
+        }
+        self.others.drain(..).for_each(|event| kernel.close_event(event));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graphics::Graphics;
+    use crate::testing::{FakeGpu, FakeKernel, Probe};
+
+    fn named_event(index: u32) -> Vec<u8> {
+        [b"default\0", &index.to_le_bytes()[..]].concat()
+    }
+
+    #[test]
+    fn answers() {
+        let kernel = &mut FakeKernel::new();
+        let gpu = Arc::new(FakeGpu::default());
+        let graphics = Graphics::new(gpu.clone());
+        let mut display = Probe::new(DisplaySession::new(graphics.refresh.clone())).tipc();
+        display.gives(kernel, 0, b"a token!", b"a token!");
+        display.gives(kernel, 1, &[], &[1, 0, 0, 0]);
+        display.gives(kernel, 3, &[], &[1, 0, 0, 0]);
+        display.gives(kernel, 5, &[], &[7, 0, 0, 0]);
+        for command in [51, 101, 111, 201, 251] {
+            display.gives(kernel, command, b"default\0", &[0; ZEROS]);
+        }
+        display.gives(kernel, 212, &[0; 8], &[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);
+        let other = display.event(kernel, 11, &[1, 0, 0, 0]);
+
+        let event = display.event(kernel, 31, &[0; 4]);
+        assert_eq!(display.event(kernel, 32, &[0; 4]), event);
+        let refreshed = |kernel: &mut FakeKernel| {
+            kernel.clear(event);
+            gpu.refresh();
+            kernel.is_signalled(event)
+        };
+        assert!(refreshed(kernel), "before it is bound");
+        for bind in [263, 265, 267, 269, 271] {
+            display.gives(kernel, 261, &named_event(0), &[]);
+            assert!(refreshed(kernel));
+            kernel.clear(event);
+            display.gives(kernel, bind, &named_event(0), &[]);
+            assert!(kernel.is_signalled(event), "once, for how it is now");
+            assert!(!refreshed(kernel));
+            display.gives(kernel, bind + 1, &named_event(0), &[]);
+        }
+        display.gives(kernel, 261, &named_event(0), &[]);
+        display.gives(kernel, 262, &named_event(0), &[]);
+        assert!(!refreshed(kernel) && !kernel.is_signalled(other));
+
+        for command in [31, 32] {
+            display.fails(kernel, command, &[8, 0, 0, 0], results::UNKNOWN);
+        }
+        // Never acquired, and out of range.
+        for index in [1, 8, u32::MAX] {
+            display.fails(kernel, 261, &named_event(index), results::UNKNOWN);
+        }
+        display.gives(kernel, 261, &named_event(0), &[]);
+        display.session.close(kernel);
+        assert_eq!(kernel.events(), 0);
+        gpu.refresh();
+        display.all_tried(kernel);
+    }
+
+    #[test]
+    fn sessions_do_not_share_their_events() {
+        let kernel = &mut FakeKernel::new();
+        let gpu = Arc::new(FakeGpu::default());
+        let graphics = Graphics::new(gpu.clone());
+        let new = || Probe::new(DisplaySession::new(graphics.refresh.clone())).tipc();
+        let (mut first, mut second) = (new(), new());
+        first.event(kernel, 31, &[0; 4]);
+        let event = second.event(kernel, 31, &[0; 4]);
+        assert_eq!(graphics.refresh.count(), 2);
+        first.session.close(kernel);
+        assert_eq!(graphics.refresh.count(), 1);
+        gpu.refresh();
+        assert!(kernel.is_signalled(event));
+    }
+}

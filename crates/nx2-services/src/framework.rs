@@ -25,12 +25,14 @@ pub mod results {
 }
 
 /// Why a command has no answer yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Halt {
     /// It failed.
     Error(ResultCode),
     /// It is asked again when this is signalled.
     Wait(EventId),
+    /// The machine stops, as it is strict.
+    Stop(String),
 }
 
 impl From<ResultCode> for Halt {
@@ -153,6 +155,7 @@ impl std::fmt::Display for Unanswered {
 #[derive(Default)]
 struct Pages {
     seen: HashSet<Unanswered>,
+    missing: HashSet<String>,
     lines: VecDeque<String>,
 }
 
@@ -188,6 +191,14 @@ impl Journal {
     #[must_use]
     pub fn take_lines(&self) -> Vec<String> {
         self.pages().lines.drain(..).collect()
+    }
+
+    /// The same for something inside of a command, such as a driver's call. The command goes on with its own error.
+    pub(crate) fn missing(&self, what: String) -> Result<(), Halt> {
+        if self.pages().missing.insert(what.clone()) {
+            self.say(what.clone());
+        }
+        if self.strict { Err(Halt::Stop(what)) } else { Ok(()) }
     }
 
     /// What becomes of a command that nothing answers: an error for the game, or the end with `strict`.
@@ -264,6 +275,7 @@ impl<T: Interface> Session for Open<T> {
             }
             Err(Halt::Error(code)) => Outcome::Reply(Reply::error(code)),
             Err(Halt::Wait(event)) => Outcome::Pending(event),
+            Err(Halt::Stop(what)) => Outcome::Stop(what),
         }
     }
 

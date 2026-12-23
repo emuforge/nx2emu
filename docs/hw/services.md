@@ -576,6 +576,46 @@ None: 10102 UpdateFriendInfo, 10110 GetFriendProfileImage, 10111 GetFriendProfil
 | 1 | Clear | 0 | 0 | works |
 | 2 | Pop | 0 | 16 | works |
 
+## pctl
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateService | 8 | 0 | works |
+| 1 | CreateServiceWithoutInitialize | 8 | 0 | works |
+
+## IParentalControlService
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | Initialize | 0 | 0 | works |
+| 1001 | CheckFreeCommunicationPermission | 0 | 0 | works |
+| 1002 | ConfirmLaunchApplicationPermission | 16 | 0 | fixed |
+| 1003 | ConfirmResumeApplicationPermission | 16 | 0 | fixed |
+| 1005 | ConfirmSystemSettingsPermission | 0 | 0 | works |
+| 1006 | IsRestrictionTemporaryUnlocked | 0 | 1 | works |
+| 1010 | IsRestrictedSystemSettingsEntered | 0 | 1 | works |
+| 1013 | ConfirmStereoVisionPermission | 0 | 0 | works |
+| 1017 | EndFreeCommunication | 0 | 0 | fixed |
+| 1018 | IsFreeCommunicationAvailable | 0 | 0 | works |
+| 1019 | ConfirmLaunchApplicationPermission | 16 | 0 | fixed |
+| 1031 | IsRestrictionEnabled | 0 | 1 | works |
+| 1032 | GetSafetyLevel | 0 | 4 | works |
+| 1035 | GetCurrentSettings | 0 | 3 | works |
+| 1061 | ConfirmStereoVisionRestrictionConfigurable | 0 | 0 | works |
+| 1062 | GetStereoVisionRestriction | 0 | 1 | works |
+| 1206 | GetPinCodeLength | 0 | 4 | works |
+| 1403 | IsPairingActive | 0 | 1 | works |
+| 1432 | GetSynchronizationEvent | 0 | 0 | works |
+| 1451 | StartPlayTimer | 0 | 0 | fixed |
+| 1452 | StopPlayTimer | 0 | 0 | fixed |
+| 1453 | IsPlayTimerEnabled | 0 | 1 | works |
+| 1454 | GetPlayTimerRemainingTime | 0 | 4 | works |
+| 1455 | IsRestrictedByPlayTimer | 0 | 1 | works |
+| 1457 | GetPlayTimerEventToRequestSuspension | 0 | 0 | works |
+| 1473 | GetUnlinkedEvent | 0 | 0 | works |
+
+None: 1004 ConfirmSnsPostPermission, 1007 RevertRestrictionTemporaryUnlocked, 1008 EnterRestrictedSystemSettings, 1009 LeaveRestrictedSystemSettings, 1011 RevertRestrictedSystemSettingsEntered, 1012 GetRestrictedFeatures, 1014 ConfirmPlayableApplicationVideoOld, 1015 ConfirmPlayableApplicationVideo, 1016 ConfirmShowNewsPermission, 1020 ConfirmLaunchSharedApplicationPermission, 1021 TryBeginFreeCommunicationForStreamPlay, 1022 EndFreeCommunicationForStreamPlay, 1033 SetSafetyLevel, 1034 GetSafetyLevelSettings, 1036 SetCustomSafetyLevelSettings, 1037 GetDefaultRatingOrganization, 1038 SetDefaultRatingOrganization, 1039 GetFreeCommunicationApplicationListCount, 1042 AddToFreeCommunicationApplicationList, 1043 DeleteSettings, 1044 GetFreeCommunicationApplicationList, 1045 UpdateFreeCommunicationApplicationList, 1046 DisableFeaturesForReset, 1047 NotifyApplicationDownloadStarted, 1048 NotifyNetworkProfileCreated, 1049 ResetFreeCommunicationApplicationList, 1050 AddToFreeCommunicationApplicationList, 1051 NotifyApplicationDownloadStarted, 1063 SetStereoVisionRestriction, 1064 ResetConfirmedStereoVisionPermission, 1065 IsStereoVisionPermitted, 1201 UnlockRestrictionTemporarily, 1202 UnlockSystemSettingsRestriction, 1203 SetPinCode, 1204 GenerateInquiryCode, 1205 CheckMasterKey, 1207 GetPinCodeChangedEvent, 1208 GetPinCode, 1406 GetSettingsLastUpdated, 1411 GetPairingAccountInfo, 1421 GetAccountNickname, 1424 GetAccountState, 1425 RequestPostEvents, 1426 GetPostEventInterval, 1427 SetPostEventInterval, 1456 GetPlayTimerSettingsOld, 1458 IsPlayTimerAlarmDisabled, 1459 GetPlayTimerRemainingTimeDisplayInfo, 1460 Unknown1460, 1471 NotifyWrongPinCodeInputManyTimes, 1472 CancelNetworkRequest, 1474 ClearUnlinkedEvent, 1475 GetExtendedPlayTimerEvent, 1601 DisableAllFeatures, 1602 PostEnableAllFeatures, 1603 IsAllFeaturesDisabled, 1901 DeleteFromFreeCommunicationApplicationListForDebug, 1902 ClearFreeCommunicationApplicationListForDebug, 1903 GetExemptApplicationListCountForDebug, 1904 GetExemptApplicationListForDebug, 1905 UpdateExemptApplicationListForDebug, 1906 AddToExemptApplicationListForDebug, 1907 DeleteFromExemptApplicationListForDebug, 1908 ClearExemptApplicationListForDebug, 1941 DeletePairing, 1951 SetPlayTimerSettingsForDebug, 1952 GetPlayTimerSpentTimeForTest, 1953 SetPlayTimerAlarmDisabledForDebug, 1954 IsBedtimeAlarmEnabled, 1955 GetBedtimeAlarmTime, 1956 GetBedtimeAlarmTimeHour, 1957 GetBedtimeAlarmTimeMinute, 2001 RequestPairingAsync, 2002 FinishRequestPairing, 2003 AuthorizePairingAsync, 2004 FinishAuthorizePairing, 2005 RetrievePairingInfoAsync, 2006 FinishRetrievePairingInfo, 2007 UnlinkPairingAsync, 2008 FinishUnlinkPairing, 2009 GetAccountMiiImageAsync, 2010 FinishGetAccountMiiImage, 2011 GetAccountMiiImageContentTypeAsync, 2012 FinishGetAccountMiiImageContentType, 2013 SynchronizeParentalControlSettingsAsync, 2014 FinishSynchronizeParentalControlSettings, 2015 FinishSynchronizeParentalControlSettingsWithLastUpdated, 2016 RequestUpdateExemptionListAsync, 2017 AuthorizePairingAsync, 2019 RequestUpdateDeviceUsersBackground, 2021 RequestCopyPairingAsync, 2022 FinishRequestCopyPairing, 2023 IsFromPairingActiveDevice, 2024 RollbackCopyPairing, 3001 GetErrorContextChangedEvent, 145601 GetPlayTimerSettings, 195101 SetPlayTimerSettingsForDebug.
+
 ## fsp-srv
 
 | Command | Name | In | Out | Answer |
@@ -683,10 +723,13 @@ In the shorter form of messages (TIPC).
 | 202 | OpenSyncptSession | 0 | 0 | guess |
 | 204 | AttachSyncptMemory | 8 | 0 | guess |
 | 301 | CheckPermission301 | 0 | 0 | fixed |
+| 305 | OpenViSession | 8 | 0 | guess |
 | 401 | CheckPermission401 | 0 | 0 | fixed |
 | 402 | CheckPermission402 | 0 | 0 | fixed |
 | 403 | CheckPermission403 | 0 | 0 | fixed |
+| 434 | AttachGpuAddressSpace | 4 | 0 | fixed |
 | 494 | CheckPermission494 | 0 | 0 | fixed |
+| 497 | OpenGpuSession | 8 | 0 | guess |
 | 801 | CheckPermission801 | 0 | 0 | fixed |
 | 1101 | CheckPermission1101 | 0 | 0 | fixed |
 | 1102 | CheckPermission1102 | 0 | 0 | fixed |
@@ -696,15 +739,75 @@ In the shorter form of messages (TIPC).
 | 1503 | CheckPermission1503 | 0 | 0 | fixed |
 | 1601 | CheckPermission1601 | 0 | 0 | fixed |
 
-None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindNativeMemory, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 305 OpenViSession (guessed), 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 314 DestroyNativeWindowAliasImagePool, 315 CreateNativeWindowAliasImagePool, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 423 BindNativeGpuMemory, 424 Unknown424, 425 Unknown425, 426 MapNativeImage, 427 UnmapNativeImage, 428 QueryNativeImage, 429 CreateNativeImage, 430 DestroyNativeImage, 434 AttachGpuAddressSpace, 435 CalculateNativeImageSize, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 497 OpenGpuSession (guessed), 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1510 CalculateRequirements, 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindNativeMemory, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 314 DestroyNativeWindowAliasImagePool, 315 CreateNativeWindowAliasImagePool, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 423 BindNativeGpuMemory, 424 Unknown424, 425 Unknown425, 426 MapNativeImage, 427 UnmapNativeImage, 428 QueryNativeImage, 429 CreateNativeImage, 430 DestroyNativeImage, 435 CalculateNativeImageSize, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1510 CalculateRequirements, 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
 
 ## graphics driver server
 
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
+| 0 | Open | 0 | 8 | works |
+| 1 | Ioctl | 8 | 4 | works |
+| 2 | Close | 4 | 4 | works |
+| 3 | Initialize | 0 | 4 | fixed |
+| 4 | QueryEvent | 8 | 4 | works |
+| 12 | Ioctl3 | 8 | 4 | works |
 | 13 | SetGraphicsFirmwareMemoryMarginEnabled | 0 | 0 | fixed |
 
-None: 0 Open, 1 Ioctl, 2 Close, 3 Initialize, 4 QueryEvent, 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2, 12 Ioctl3.
+None: 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2.
+
+## graphics processor session
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Handshake | 8 | 8 | works |
+| 11 | GetIdRange | 0 | 8 | guess |
+| 12 | GetIdEvent | 4 | 0 | guess |
+| 21 | Start | 4 | 0 | guess |
+| 22 | OpenSubSession | 0 | 0 | guess |
+| 33 | Unknown33 | 0 | 4 | guess |
+| 41 | CreateGraphicsDevice | 24 | 4 | works |
+| 42 | DestroyGraphicsDevice | 4 | 0 | works |
+| 201 | GetUserPartition | 0 | 16 | guess |
+| 202 | GetGsvPartition | 0 | 16 | guess |
+| 203 | GetVaRange | 0 | 24 | guess |
+
+None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 101 CreateGpuAccessibleMemory, 102 DestroyGpuAccessibleMemory (guessed), 211 NormalMapGpuMemory4K, 212 NormalModifyMemoryKind4K, 213 NormalUnmapGpuMemory4K, 214 CreateSparseRegion, 215 DestroySparseRegion, 216 ExecuteSparseMapRequests, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+
+## display session
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Handshake | 8 | 8 | works |
+| 1 | Unknown1 | 0 | 4 | guess |
+| 3 | GetDisplayCount | 0 | 4 | guess |
+| 5 | GetTimestampRecorderCount | 0 | 4 | guess |
+| 11 | Unknown11 | 0 | 0 | guess |
+| 31 | AcquireNativeEvent | 4 | 0 | works |
+| 32 | DuplicateNativeEvent | 4 | 0 | works |
+| 51 | Unknown51 | 0 | 128 | guess |
+| 101 | Unknown101 | 0 | 128 | guess |
+| 111 | Unknown111 | 0 | 128 | guess |
+| 201 | Unknown201 | 0 | 128 | guess |
+| 212 | GetLayerBufferBits | 8 | 8 | guess |
+| 251 | Unknown251 | 0 | 128 | guess |
+| 261 | BindDisplayVsyncEvent | 12 | 0 | works |
+| 262 | UnbindDisplayVsyncEvent | 12 | 0 | works |
+| 263 | BindDisplayRefreshRateEvent | 12 | 0 | works |
+| 264 | UnbindDisplayRefreshRateEvent | 12 | 0 | works |
+| 265 | BindDisplayHdrStatusEvent | 12 | 0 | works |
+| 266 | UnbindDisplayHdrStatusEvent | 12 | 0 | works |
+| 267 | BindDisplayHdrPaperWhiteEvent | 12 | 0 | works |
+| 268 | UnbindDisplayHdrPaperWhiteEvent | 12 | 0 | works |
+| 269 | BindDisplayBufferMaxResolutionEvent | 12 | 0 | works |
+| 270 | UnbindDisplayBufferMaxResolutionEvent | 12 | 0 | works |
+| 271 | BindDisplayModeCapabilityEvent | 12 | 0 | works |
+| 272 | UnbindDisplayModeCapabilityEvent | 12 | 0 | works |
+
+None: 13 Unknown13, 53 GetRecordedTimestamps, 102 Unknown102, 103 QueryDisplayRefreshRate, 104 QueryDisplayHdrStatus, 105 QueryDisplayHdrPaperWhite, 106 GetBufferMaxResolution, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 228 CancelClientBuffer, 229 PresentClientBuffer, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 301 SetDisplayModeCapability, 302 Unknown302, 351 Unknown351, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
 
 ## syncpoint server
 
@@ -723,6 +826,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pctl`, `pctl:a`, `pctl:r`, `pctl:s`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

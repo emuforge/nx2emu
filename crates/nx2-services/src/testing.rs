@@ -388,14 +388,28 @@ impl Syncpoints for Counters {
 
 /// A graphics processor that has only its syncpoints.
 #[derive(Default)]
-pub struct FakeGpu(pub Arc<Counters>);
+pub struct FakeGpu {
+    pub counters: Arc<Counters>,
+    /// Others than the counters.
+    pub syncpoints: Option<Arc<dyn Syncpoints>>,
+    pub refresher: Mutex<Option<Refresher>>,
+}
+
+pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
+
+impl FakeGpu {
+    pub fn refresh(&self) {
+        let refresh = self.refresher.lock().expect("no test failed in it").clone();
+        refresh.expect("somebody listens")(0);
+    }
+}
 
 impl GpuPort for FakeGpu {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
-        self.0.clone()
+        self.syncpoints.clone().unwrap_or_else(|| self.counters.clone())
     }
     fn create_space(&self, _: u32) -> SpaceId {
-        unreachable!()
+        unreachable!("only nx2-gpu can make a SpaceId")
     }
     fn destroy_space(&self, _: SpaceId) {
         unreachable!()
@@ -418,6 +432,9 @@ impl GpuPort for FakeGpu {
     fn present(&self, _: Present) {
         unreachable!()
     }
+    fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
+        unreachable!()
+    }
     fn set_kind(&self, _: SpaceId, _: GpuVa, _: u64, _: u8) {
         unreachable!()
     }
@@ -428,9 +445,9 @@ impl GpuPort for FakeGpu {
         unreachable!()
     }
     fn time(&self) -> u64 {
-        unreachable!()
+        0x1234_5678_9abc
     }
-    fn on_refresh(&self, _: Option<Arc<dyn Fn(u64) + Send + Sync>>) {
-        unreachable!()
+    fn on_refresh(&self, f: Option<Refresher>) {
+        *self.refresher.lock().expect("no test failed in it") = f;
     }
 }

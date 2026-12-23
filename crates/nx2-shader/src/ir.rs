@@ -1,0 +1,528 @@
+//! The intermediate form: values that are written once, in blocks.
+//!
+//! A value is 32 bits or a truth value. Floats are their bits, and 64-bit numbers are two values. What an operation
+//! does is [`compute`], which folds constants and which the evaluator uses, so there is one definition of it.
+
+/// The result of an instruction: its place in [`Program::instructions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Value(pub u32);
+
+impl Value {
+    /// The place as an index.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// How a float is made whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rounding {
+    /// To the nearest, and to the even one of two.
+    Even,
+    /// Down.
+    Down,
+    /// Up.
+    Up,
+    /// Towards zero.
+    Zero,
+}
+
+/// A function that hardware approximates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Function {
+    /// Of an angle in turns.
+    Cos,
+    /// Of an angle in turns.
+    Sin,
+    Exp2,
+    Log2,
+    Reciprocal,
+    ReciprocalRoot,
+    Root,
+    Tanh,
+}
+
+/// What a program is told by the launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Input {
+    /// The place in the workgroup, on an axis.
+    Local(u8),
+    /// The workgroup's number, on an axis.
+    Group(u8),
+}
+
+/// What an instruction does. `flush` means that denormal floats are zero, as sources and as the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Op {
+    Const(u32),
+    Bool(bool),
+    /// The value that the edge brings. The arguments are in the order of [`Block::from`].
+    Phi {
+        truth: bool,
+    },
+
+    Add,
+    Sub,
+    Mul,
+    MulHigh {
+        signed: bool,
+    },
+    And,
+    Or,
+    Xor,
+    Not,
+    /// By 32 and more, the result is zero.
+    ShiftLeft,
+    /// By 32 and more, the result is zero, or the sign in each bit.
+    ShiftRight {
+        signed: bool,
+    },
+    Min {
+        signed: bool,
+    },
+    Max {
+        signed: bool,
+    },
+    CountOnes,
+    Reverse,
+    /// The number of the highest one, or for a signed negative number of the highest zero. All ones when there is none.
+    HighestBit {
+        signed: bool,
+    },
+    Equal,
+    Less {
+        signed: bool,
+    },
+
+    Both,
+    Either,
+    Differ,
+    Invert,
+    /// The second argument where the first holds, and the third elsewhere.
+    Select,
+    SelectBool,
+
+    FloatAdd {
+        flush: bool,
+    },
+    FloatMul {
+        flush: bool,
+    },
+    /// A product and a sum, rounded once.
+    FloatFused {
+        flush: bool,
+    },
+    /// A number wins over what is not a number, and -0 is less than 0.
+    FloatMin {
+        flush: bool,
+    },
+    FloatMax {
+        flush: bool,
+    },
+    /// False when one of them is not a number, as the two after it.
+    FloatEqual {
+        flush: bool,
+    },
+    FloatLess {
+        flush: bool,
+    },
+    FloatLessEqual {
+        flush: bool,
+    },
+    NotANumber,
+    FloatRound {
+        to: Rounding,
+        flush: bool,
+    },
+    FloatFunction {
+        function: Function,
+        flush: bool,
+    },
+    ToFloat {
+        signed: bool,
+    },
+    /// Cuts the fraction off, and stops at the largest and the smallest number. Not a number gives zero.
+    ToInteger {
+        signed: bool,
+    },
+
+    Input(Input),
+    /// A word of a constant buffer, at an offset in bytes whose lowest two bits do not count.
+    LoadConstant {
+        bank: u8,
+    },
+    /// Reads 1, 2 or 4 bytes. Arguments: address low, address high, and whether it happens. Zero where it does not.
+    Load {
+        bytes: u8,
+        signed: bool,
+    },
+    /// The same for a write, with the value as the fourth argument.
+    Store {
+        bytes: u8,
+    },
+}
+
+impl Op {
+    /// Whether the result is a truth value.
+    pub fn is_truth(self) -> bool {
+        match self {
+            Self::Phi { truth } => truth,
+            Self::Bool(_)
+            | Self::Equal
+            | Self::Less { .. }
+            | Self::Both
+            | Self::Either
+            | Self::Differ
+            | Self::Invert
+            | Self::SelectBool
+            | Self::FloatEqual { .. }
+            | Self::FloatLess { .. }
+            | Self::FloatLessEqual { .. }
+            | Self::NotANumber => true,
+            _ => false,
+        }
+    }
+
+    /// Whether its result depends on nothing but its arguments.
+    fn is_pure(self) -> bool {
+        !matches!(
+            self,
+            Self::Phi { .. }
+                | Self::Input(_)
+                | Self::LoadConstant { .. }
+                | Self::Load { .. }
+                | Self::Store { .. }
+        )
+    }
+
+    /// Whether denormals are flushed, for the operations on floats that can do it.
+    pub fn flushes(self) -> Option<bool> {
+        match self {
+            Self::FloatAdd { flush }
+            | Self::FloatMul { flush }
+            | Self::FloatFused { flush }
+            | Self::FloatMin { flush }
+            | Self::FloatMax { flush }
+            | Self::FloatEqual { flush }
+            | Self::FloatLess { flush }
+            | Self::FloatLessEqual { flush }
+            | Self::FloatRound { flush, .. }
+            | Self::FloatFunction { flush, .. } => Some(flush),
+            _ => None,
+        }
+    }
+}
+
+/// An operation with its arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instruction {
+    /// What it does.
+    pub op: Op,
+    /// What with.
+    pub arguments: Vec<Value>,
+}
+
+/// Where a block goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// To this block.
+    Jump(usize),
+    /// To the first where the value holds, and to the second elsewhere.
+    Branch(Value, usize, usize),
+    /// The invocation is done.
+    Exit,
+}
+
+impl End {
+    /// The blocks that can follow. Both sides of a branch, also when they are the same.
+    pub fn targets(self) -> impl DoubleEndedIterator<Item = usize> {
+        let targets = match self {
+            Self::Jump(to) => [Some(to), None],
+            Self::Branch(_, yes, no) => [Some(yes), Some(no)],
+            Self::Exit => [None, None],
+        };
+        targets.into_iter().flatten()
+    }
+}
+
+/// Instructions that run one after another.
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// The blocks before it, each once.
+    pub from: Vec<usize>,
+    /// What it does. Phis come first.
+    pub instructions: Vec<Value>,
+    /// Where it goes.
+    pub end: End,
+}
+
+/// A program. Blocks are in reverse postorder: a block comes after those before it, except where a loop goes back.
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    /// Every value's instruction. Those in no block are not used.
+    pub instructions: Vec<Instruction>,
+    /// The blocks. The first is the entry, and nothing goes back to it.
+    pub blocks: Vec<Block>,
+}
+
+fn flushed(bits: u32) -> u32 {
+    if bits & 0x7f80_0000 == 0 { bits & 0x8000_0000 } else { bits }
+}
+
+/// What a pure operation gives. Truth values are 0 and 1.
+pub fn compute(op: Op, arguments: &[u32]) -> u32 {
+    let flush = op.flushes() == Some(true);
+    let raw = |at: usize| arguments[at];
+    let float = |at: usize| f32::from_bits(if flush { flushed(raw(at)) } else { raw(at) });
+    let result = |value: f32| if flush { flushed(value.to_bits()) } else { value.to_bits() };
+    match op {
+        Op::Const(value) => value,
+        Op::Bool(value) => value.into(),
+        Op::Add => raw(0).wrapping_add(raw(1)),
+        Op::Sub => raw(0).wrapping_sub(raw(1)),
+        Op::Mul => raw(0).wrapping_mul(raw(1)),
+        Op::MulHigh { signed: false } => ((u64::from(raw(0)) * u64::from(raw(1))) >> 32) as u32,
+        Op::MulHigh { signed: true } => {
+            ((i64::from(raw(0) as i32) * i64::from(raw(1) as i32)) >> 32) as u32
+        }
+        Op::And => raw(0) & raw(1),
+        Op::Or => raw(0) | raw(1),
+        Op::Xor => raw(0) ^ raw(1),
+        Op::Not => !raw(0),
+        Op::ShiftLeft => raw(0).checked_shl(raw(1)).unwrap_or(0),
+        Op::ShiftRight { signed: false } => raw(0).checked_shr(raw(1)).unwrap_or(0),
+        Op::ShiftRight { signed: true } => (raw(0) as i32 >> raw(1).min(31)) as u32,
+        Op::Min { signed: false } => raw(0).min(raw(1)),
+        Op::Min { signed: true } => (raw(0) as i32).min(raw(1) as i32) as u32,
+        Op::Max { signed: false } => raw(0).max(raw(1)),
+        Op::Max { signed: true } => (raw(0) as i32).max(raw(1) as i32) as u32,
+        Op::CountOnes => raw(0).count_ones(),
+        Op::Reverse => raw(0).reverse_bits(),
+        Op::HighestBit { signed } => {
+            let bits = if signed && raw(0) >> 31 != 0 { !raw(0) } else { raw(0) };
+            31_u32.wrapping_sub(bits.leading_zeros())
+        }
+        Op::Equal => (raw(0) == raw(1)).into(),
+        Op::Less { signed: false } => (raw(0) < raw(1)).into(),
+        Op::Less { signed: true } => ((raw(0) as i32) < raw(1) as i32).into(),
+        Op::Both => raw(0) & raw(1),
+        Op::Either => raw(0) | raw(1),
+        Op::Differ => raw(0) ^ raw(1),
+        Op::Invert => raw(0) ^ 1,
+        Op::Select | Op::SelectBool => raw(if raw(0) != 0 { 1 } else { 2 }),
+        Op::FloatAdd { .. } => result(float(0) + float(1)),
+        Op::FloatMul { .. } => result(float(0) * float(1)),
+        Op::FloatFused { .. } => result(float(0).mul_add(float(1), float(2))),
+        Op::FloatMin { .. } | Op::FloatMax { .. } => {
+            let (a, b) = (float(0), float(1));
+            let first = if a.is_nan() || b.is_nan() {
+                b.is_nan()
+            } else {
+                a.total_cmp(&b).is_lt() == matches!(op, Op::FloatMin { .. })
+            };
+            result(if first { a } else { b })
+        }
+        Op::FloatEqual { .. } => (float(0) == float(1)).into(),
+        Op::FloatLess { .. } => (float(0) < float(1)).into(),
+        Op::FloatLessEqual { .. } => (float(0) <= float(1)).into(),
+        Op::NotANumber => float(0).is_nan().into(),
+        Op::FloatRound { to, .. } => result(match to {
+            Rounding::Even => float(0).round_ties_even(),
+            Rounding::Down => float(0).floor(),
+            Rounding::Up => float(0).ceil(),
+            Rounding::Zero => float(0).trunc(),
+        }),
+        Op::FloatFunction { function, .. } => {
+            let x = f64::from(float(0));
+            let angle = (x - x.round_ties_even()) * std::f64::consts::TAU;
+            result(match function {
+                Function::Cos => angle.cos(),
+                Function::Sin => angle.sin(),
+                Function::Exp2 => x.exp2(),
+                Function::Log2 => x.log2(),
+                Function::Reciprocal => x.recip(),
+                Function::ReciprocalRoot => x.sqrt().recip(),
+                Function::Root => x.sqrt(),
+                Function::Tanh => x.tanh(),
+            } as f32)
+        }
+        Op::ToFloat { signed: false } => (raw(0) as f32).to_bits(),
+        Op::ToFloat { signed: true } => (raw(0) as i32 as f32).to_bits(),
+        Op::ToInteger { signed: false } => float(0) as u32,
+        Op::ToInteger { signed: true } => float(0) as i32 as u32,
+        Op::Phi { .. }
+        | Op::Input(_)
+        | Op::LoadConstant { .. }
+        | Op::Load { .. }
+        | Op::Store { .. } => unreachable!("{op:?} is not pure"),
+    }
+}
+
+impl Program {
+    /// A value's operation.
+    pub fn op(&self, value: Value) -> Op {
+        self.instructions[value.index()].op
+    }
+
+    /// A value's arguments.
+    pub fn arguments(&self, value: Value) -> &[Value] {
+        &self.instructions[value.index()].arguments
+    }
+
+    fn constant(&self, value: Value) -> Option<u32> {
+        match self.op(value) {
+            Op::Const(value) => Some(value),
+            Op::Bool(value) => Some(value.into()),
+            _ => None,
+        }
+    }
+
+    /// Adds an instruction to a block, or finds a value that is the same without one.
+    pub(crate) fn emit(&mut self, block: usize, op: Op, arguments: &[Value]) -> Value {
+        if op.is_pure()
+            && let Some(value) = self.simplified(block, op, arguments)
+        {
+            return value;
+        }
+        let value = Value(self.instructions.len() as u32);
+        self.instructions.push(Instruction { op, arguments: arguments.to_vec() });
+        self.blocks[block].instructions.push(value);
+        value
+    }
+
+    fn simplified(&mut self, block: usize, op: Op, arguments: &[Value]) -> Option<Value> {
+        let known: Vec<Option<u32>> = arguments.iter().map(|&value| self.constant(value)).collect();
+        if !arguments.is_empty() && known.iter().all(Option::is_some) {
+            let known: Vec<u32> = known.into_iter().flatten().collect();
+            let value = compute(op, &known);
+            let op = if op.is_truth() { Op::Bool(value != 0) } else { Op::Const(value) };
+            return Some(self.emit(block, op, &[]));
+        }
+        let same = arguments.len() == 2 && arguments[0] == arguments[1];
+        let is = |at: usize, value: u32| known[at] == Some(value);
+        match op {
+            Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(1, 0) => Some(arguments[0]),
+            Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(0, 0) => Some(arguments[1]),
+            Op::Sub | Op::ShiftLeft | Op::ShiftRight { .. } if is(1, 0) => Some(arguments[0]),
+            Op::And if is(1, !0) => Some(arguments[0]),
+            Op::And if is(0, !0) => Some(arguments[1]),
+            Op::Both if is(1, 1) => Some(arguments[0]),
+            Op::Both if is(0, 1) => Some(arguments[1]),
+            Op::And | Op::Mul if is(0, 0) || is(1, 0) => Some(self.emit(block, Op::Const(0), &[])),
+            Op::Both if is(0, 0) || is(1, 0) => Some(self.emit(block, Op::Bool(false), &[])),
+            Op::Either if is(0, 1) || is(1, 1) => Some(self.emit(block, Op::Bool(true), &[])),
+            Op::Less { .. } if same => Some(self.emit(block, Op::Bool(false), &[])),
+            Op::Less { signed: false } if is(1, 0) => Some(self.emit(block, Op::Bool(false), &[])),
+            Op::Select | Op::SelectBool if is(0, 1) || arguments[1] == arguments[2] => {
+                Some(arguments[1])
+            }
+            Op::Select | Op::SelectBool if is(0, 0) => Some(arguments[2]),
+            _ => None,
+        }
+    }
+
+    /// Takes out phis that only ever have one value, and everything whose result nothing uses.
+    pub(crate) fn clean(&mut self) {
+        let mut same: Vec<Value> = (0..self.instructions.len() as u32).map(Value).collect();
+        fn find(same: &mut [Value], mut value: Value) -> Value {
+            while same[value.index()] != value {
+                same[value.index()] = same[same[value.index()].index()];
+                value = same[value.index()];
+            }
+            value
+        }
+        loop {
+            let mut changed = false;
+            for block in &self.blocks {
+                for &phi in &block.instructions {
+                    if !matches!(self.op(phi), Op::Phi { .. }) || same[phi.index()] != phi {
+                        continue;
+                    }
+                    let mut only = None;
+                    let mut several = false;
+                    for &argument in self.arguments(phi) {
+                        let argument = find(&mut same, argument);
+                        if argument != phi && only.is_some_and(|only| only != argument) {
+                            several = true;
+                            break;
+                        }
+                        if argument != phi {
+                            only = Some(argument);
+                        }
+                    }
+                    if let (false, Some(only)) = (several, only) {
+                        same[phi.index()] = only;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for instruction in &mut self.instructions {
+            for argument in &mut instruction.arguments {
+                *argument = find(&mut same, *argument);
+            }
+        }
+        let mut used = vec![false; self.instructions.len()];
+        let mut work = Vec::new();
+        for block in &mut self.blocks {
+            if let End::Branch(condition, ..) = &mut block.end {
+                *condition = find(&mut same, *condition);
+                work.push(*condition);
+            }
+            let instructions = &self.instructions;
+            let stores = block
+                .instructions
+                .iter()
+                .filter(|value| matches!(instructions[value.index()].op, Op::Store { .. }));
+            work.extend(stores);
+        }
+        while let Some(value) = work.pop() {
+            if !std::mem::replace(&mut used[value.index()], true) {
+                work.extend(self.arguments(value));
+            }
+        }
+        for block in &mut self.blocks {
+            block.instructions.retain(|value| used[value.index()]);
+        }
+    }
+
+    /// For each block the one that every way to it goes through last. The entry has itself.
+    pub fn dominators(&self) -> Vec<usize> {
+        // Cooper, Harvey and Kennedy: "A Simple, Fast Dominance Algorithm".
+        let none = usize::MAX;
+        let mut dominators = vec![none; self.blocks.len()];
+        dominators[0] = 0;
+        loop {
+            let mut changed = false;
+            for (at, block) in self.blocks.iter().enumerate().skip(1) {
+                let mut new = none;
+                for &from in &block.from {
+                    if dominators[from] == none {
+                        continue;
+                    }
+                    let (mut a, mut b) = (from, if new == none { from } else { new });
+                    while a != b {
+                        if a > b {
+                            a = dominators[a];
+                        } else {
+                            b = dominators[b];
+                        }
+                    }
+                    new = a;
+                }
+                if dominators[at] != new {
+                    dominators[at] = new;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return dominators;
+            }
+        }
+    }
+}

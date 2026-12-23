@@ -20,6 +20,7 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [The processor](hw/processor.md)
   - [Game files](hw/game-files.md)
   - [The services](hw/services.md)
   - [Saves](hw/saves.md)
