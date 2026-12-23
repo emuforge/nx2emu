@@ -4,11 +4,16 @@
 //! the game asks. Anything that is not one of the two containers is refused with a message that says so.
 #![forbid(unsafe_code)]
 
+mod bytes;
+mod npdm;
+mod nso;
 mod tree;
 
 use std::fmt;
 use std::path::Path;
 
+pub use npdm::{AddressSpaceSize, Npdm, ServiceAccess};
+pub use nso::{MODULES, Nso, Segment};
 pub use tree::{File, FileTree, Source};
 
 /// A game as it is started: its base with the newest update that the file holds.
@@ -21,7 +26,8 @@ pub struct Title {
     pub exefs: FileTree,
     /// The game's data. Empty when it has none.
     pub romfs: FileTree,
-    /// The control data (`control.nacp`) and icons. Empty when it has none.
+    /// The control data (`control.nacp`), an icon for each language (`icon_AmericanEnglish.dat`) and one for all others
+    /// (`icon.dat`). Empty when it has none.
     pub control: FileTree,
 }
 
