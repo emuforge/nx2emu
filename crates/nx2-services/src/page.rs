@@ -191,5 +191,6 @@ fn every_table_is_in_order() {
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
     sorted::<graphics::GraphicsServer>();
+    sorted::<graphics::DriverSession>();
     sorted::<graphics::SyncpointSession>();
 }

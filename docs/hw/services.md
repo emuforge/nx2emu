@@ -700,7 +700,11 @@ None: 111 CreateNativeMemory, 112 DestroyNativeMemory, 113 Unknown113, 114 BindN
 
 ## graphics driver server
 
-Nothing is answered yet.
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 13 | SetGraphicsFirmwareMemoryMarginEnabled | 0 | 0 | fixed |
+
+None: 0 Open, 1 Ioctl, 2 Close, 3 Initialize, 4 QueryEvent, 5 MapSharedMem, 6 GetStatus, 7 SetAruidForTest, 8 SetAruid, 9 DumpGraphicsMemoryInfo, 10 InitializeDevtools, 11 Ioctl2, 12 Ioctl3.
 
 ## syncpoint server
 

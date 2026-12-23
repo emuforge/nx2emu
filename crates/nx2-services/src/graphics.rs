@@ -377,11 +377,33 @@ impl Interface for GraphicsServer {
     }
 }
 
-/// The driver's server. None of its commands is known.
+/// The driver's server, with the commands of `nvdrv` in the older form.
 pub struct DriverSession;
+
+impl DriverSession {
+    fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+}
 
 impl Interface for DriverSession {
     const NAME: &'static str = "graphics driver server";
+    const CMIF: &'static [Command<Self>] = &[
+        named(0, "Open"),
+        named(1, "Ioctl"),
+        named(2, "Close"),
+        named(3, "Initialize"),
+        named(4, "QueryEvent"),
+        named(5, "MapSharedMem"),
+        named(6, "GetStatus"),
+        named(7, "SetAruidForTest"),
+        named(8, "SetAruid"),
+        named(9, "DumpGraphicsMemoryInfo"),
+        named(10, "InitializeDevtools"),
+        named(11, "Ioctl2"),
+        named(12, "Ioctl3"),
+        fixed(13, "SetGraphicsFirmwareMemoryMarginEnabled", 0, 0, Self::nothing),
+    ];
 }
 
 /// The syncpoint server. It names a syncpoint by the inverse of its number.
@@ -550,8 +572,10 @@ mod tests {
             server.gives(kernel, command, &[], &[]);
         }
         server.fails(kernel, 11, &[], results::UNKNOWN);
-        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]).tipc();
+        let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
+        driver.gives(kernel, 13, &[1], &[]);
         driver.fails(kernel, 0, &[], results::UNKNOWN_COMMAND);
+        driver.all_tried(kernel);
         server.gives(kernel, 201, &[], &[]);
         server.gives(kernel, 115, b"features", b"features");
         for command in PERMISSIONS {
