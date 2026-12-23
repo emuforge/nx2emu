@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Refuses what would treat one game differently from another in crates/, and unsafe code outside of the three crates that
+# may have it. A number that is no game's goes into tools/agnostic-allowed.txt, with what it is.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bad=0
+refuse() { # WHY, then lines on standard input
+  local found
+  found=$(cat)
+  [[ -z $found ]] || { printf 'agnostic: %s\n%s\n' "$1" "$found" >&2; bad=1; }
+}
+allowed() { grep -vE '^ *(#|$)' tools/agnostic-allowed.txt | cut -d' ' -f1; }
+
+# Each search runs in a process substitution, so that refuse() sets `bad` in this shell.
+# Program IDs of games start with 01 or 04 and have 16 digits, with or without separators.
+refuse "a number that looks like a game's program ID" < <(
+  grep -rnE --include='*.rs' '0x0_?[14]([0-9a-fA-F]_?){14}\b|"0[14][0-9a-fA-F]{14}"' crates | grep -viFf <(allowed)
+)
+refuse 'a decision made by which game or shader it is' < <(
+  grep -rnE --include='*.rs' '(program_id|title_id|build_id|shader_hash|program_hash) *(==|!=)|match *[a-z_.]*(program_id|title_id|build_id|shader_hash)' crates
+)
+refuse 'no #![forbid(unsafe_code)]' < <(
+  for crate in crates/* apps/*; do
+    case $crate in crates/nx2-mem | crates/nx2-jit | crates/nx2-vk) continue ;; esac
+    for root in "$crate"/src/lib.rs "$crate"/src/main.rs; do
+      [[ ! -f $root ]] || grep -q '^#!\[forbid(unsafe_code)\]' "$root" || echo "$root"
+    done
+  done
+)
+exit "$bad"

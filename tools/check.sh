@@ -13,9 +13,10 @@ tests() {
   step cargo test --workspace --locked
 }
 licenses() { step cargo deny check; }
+agnostic() { step tools/agnostic.sh; }
 markdown() { step forge-docs check .; }
 
-parts=(format clippy tests licenses markdown)
+parts=(format clippy tests agnostic licenses markdown)
 if (($# == 0)); then set -- "${parts[@]}"; fi
 for part in "$@"; do
   [[ " ${parts[*]} " == *" $part "* ]] || { echo "check: '$part' is not one of: ${parts[*]}" >&2; exit 2; }

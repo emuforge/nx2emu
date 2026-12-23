@@ -1,0 +1,1 @@
+# Numbers that agnostic.sh lets through, one a line, then what each is: programs of the system, and no game.
