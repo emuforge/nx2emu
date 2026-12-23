@@ -19,15 +19,19 @@ mod apm;
 mod applet;
 mod background;
 mod control;
+mod display;
 mod framework;
 mod friends;
 mod fsp;
+mod gpu_session;
 mod graphics;
 mod language;
 mod lm;
 mod nifm;
+mod nvdrv;
 #[cfg(test)]
 mod page;
+mod pctl;
 mod ports;
 mod prepo;
 mod saves;
@@ -151,7 +155,7 @@ impl Console {
             tree: config.romfs,
             image: config.romfs_image,
         };
-        let graphics = graphics::Graphics::new(config.gpu.syncpoints());
+        let graphics = graphics::Graphics::new(config.gpu);
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         Self {
@@ -182,6 +186,11 @@ fn register(ports: &ports::Ports, shared: &am::Shared, program: u64) -> Result<(
     ports.register("appletOE", move |_| am::AppletService(all.clone()))?;
     let files = files.clone();
     ports.register("fsp-srv", move |_| fsp::FileService::new(files.clone(), program))?;
+    for (name, application) in
+        [("pctl", true), ("pctl:a", false), ("pctl:r", false), ("pctl:s", false)]
+    {
+        ports.register(name, move |_| pctl::ParentalControls { application })?;
+    }
     let performance = applet.clone();
     ports.register("apm", move |_| apm::Performance(performance.clone()))?;
     let settings = profile.clone();

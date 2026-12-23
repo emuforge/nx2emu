@@ -10,7 +10,8 @@ mod renderer;
 
 pub use null::{Call, NullRenderer};
 pub use port::{
-    GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SubmitError, Syncpoints, Watcher,
+    GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SpaceKind, SubmitError, Syncpoints,
+    Watcher,
 };
 pub use renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Query,
