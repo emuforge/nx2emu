@@ -129,6 +129,20 @@ fn moves_and_bit_fields() {
     gives((0xf0000000, "adrp x0, #0x3000"), [0; 4], CODE + 0x3000);
 }
 
+/// The address of a program that is not in the first 4 GiB.
+#[test]
+fn addresses_have_64_bits() {
+    let space = space();
+    let code = 0x20_0000_0000;
+    space.map(VAddr(code), PAddr(0), 0x1000, Permission::RX).unwrap();
+    for (word, address) in [(0x10ffffe0_u32, code - 4), (0xb0ffffe0, code - 0x3000)] {
+        space.memory().write(PAddr(0), word);
+        let mut t = ThreadContext { pc: code, ..Default::default() };
+        let exit = Interpreter::new(space.clone(), Arc::new(Still)).run(&mut t, 1);
+        assert_eq!((exit, t.x[0]), (Exit::Preempted, address));
+    }
+}
+
 #[test]
 fn conditions() {
     let max = u64::MAX;
@@ -545,7 +559,12 @@ fn every_operation_is_written() {
         state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     };
     let mut done = std::collections::HashMap::new();
-    for word in crate::decoder::samples(&mut random, 2000) {
+    let patterns: Vec<_> = crate::patterns().collect();
+    for (_, mask, value) in (0..2000).flat_map(|_| &patterns) {
+        let word = random() as u32 & !mask | value;
+        if decode(word).is_none() {
+            continue;
+        }
         let mut t = ThreadContext {
             sp: DATA + 0x800,
             pc: CODE,

@@ -28,6 +28,9 @@ pub enum SubmitError {
     NoSpace,
 }
 
+/// How many syncpoints there are.
+pub const SYNCPOINTS: u32 = 192;
+
 /// Gets the number and the new value of a syncpoint.
 pub type Watcher = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
@@ -42,10 +45,11 @@ pub trait Syncpoints: Send + Sync {
     /// Adds one. Fences can be raised with this from any thread, as for an image that is free again.
     fn increment(&self, id: u32);
     /// Calls `f` with the number and the new value of each increment, before anything that waits for it hears of it.
-    /// One at a time for each syncpoint. `f` is short and does not wait.
+    /// One at a time for each syncpoint. `f` is short and does not wait. There is one place, and the graphics server has it.
     fn watch(&self, f: Option<Watcher>);
     /// Calls `f` once when the fence is reached, on the thread that reaches it, or now when it is already. `f` is short
-    /// and does not wait. The number takes it back with [`Syncpoints::cancel`].
+    /// and does not wait. The number takes it back with [`Syncpoints::cancel`]. It is never used again, also for a call
+    /// that was made at once.
     fn on_reached(&self, fence: Fence, f: Box<dyn FnOnce() + Send>) -> u64;
     /// Takes a call back. Whether it had not happened yet.
     fn cancel(&self, call: u64) -> bool;

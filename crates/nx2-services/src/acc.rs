@@ -203,7 +203,7 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let profile = Profile::default();
         let user = profile.user;
-        let mut acc = Probe::new(Accounts::new(profile, crate::test_console().control));
+        let mut acc = Probe::new(Accounts::new(profile, crate::test_console().shared.control));
         acc.gives(kernel, 0, &[], &[1, 0, 0, 0]);
         acc.gives(kernel, 1, &user, &[1, 0, 0, 0]);
         acc.gives(kernel, 1, &[7; 16], &[0; 4]);

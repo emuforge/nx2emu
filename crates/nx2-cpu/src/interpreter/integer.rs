@@ -111,12 +111,15 @@ pub fn execute(t: &mut ThreadContext, op: Op, word: u32) -> bool {
     let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
     let value = match op {
         Op::Adr => {
+            // Bit 31 says that it is ADRP, and the address has 64 bits in both.
             let offset = sign_extend(u64::from(bits(word, 5, 19) << 2 | bits(word, 29, 2)), 21);
-            if wide {
+            let address = if wide {
                 (t.pc & !0xfff).wrapping_add(offset << 12)
             } else {
                 t.pc.wrapping_add(offset)
-            }
+            };
+            t.set_x(d, address);
+            return true;
         }
         Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => {
             let (a, b) = match op {
