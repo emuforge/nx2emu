@@ -3,14 +3,14 @@
 //! The session gives an address space a number (33), and the driver makes one (`AllocAsEx`). No value that ties the two
 //! together is known, so the first number goes with the first space, and so on. That is a guess.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{GpuPort, MapFlags, SpaceId};
 use nx2_kernel::ipc::Signal;
-use nx2_mem::AddressSpace;
+use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::{GpuVa, PAddr, ResultCode, VAddr};
 
 use crate::saves::lock;
@@ -77,6 +77,7 @@ struct State {
     last_space: u32,
     /// Spaces of the driver that have no number yet.
     unnamed: VecDeque<SpaceId>,
+    alive: HashSet<SpaceId>,
     memories: BTreeMap<u32, Memory>,
     last_memory: u32,
 }
@@ -86,6 +87,20 @@ impl State {
         let space = self.spaces.get_mut(&number).ok_or(codes::NOT_THERE)?;
         Ok((space.id.ok_or(codes::NOT_THERE)?, space))
     }
+}
+
+/// The part of the pieces from `skip` on, `left` bytes long.
+fn parts(pieces: &[(PAddr, u64)], mut skip: u64, mut left: u64) -> Vec<(PAddr, u64)> {
+    let mut parts = Vec::new();
+    for (start, length) in pieces {
+        let part = length.saturating_sub(skip).min(left);
+        if part != 0 {
+            parts.push((start.add(skip), part));
+        }
+        skip = skip.saturating_sub(*length);
+        left -= part;
+    }
+    parts
 }
 
 /// All spaces of the machine.
@@ -128,6 +143,7 @@ impl Spaces {
     pub fn create(&self, bits: u32) -> SpaceId {
         let id = self.gpu.create_space(bits);
         let state = &mut *lock(&self.state);
+        state.alive.insert(id);
         match state.spaces.values_mut().find(|space| space.id.is_none()) {
             Some(space) => space.id = Some(id),
             None => state.unnamed.push_back(id),
@@ -139,6 +155,7 @@ impl Spaces {
         let state = &mut *lock(&self.state);
         state.spaces.retain(|_, space| space.id != Some(id));
         state.unnamed.retain(|space| *space != id);
+        state.alive.remove(&id);
         self.gpu.destroy_space(id);
     }
 
@@ -220,16 +237,7 @@ impl Spaces {
             return Err(codes::BAD_SIZE);
         }
         memory.spaces.insert(space);
-        let mut parts = Vec::new();
-        let (mut skip, mut left) = (offset, size);
-        for (start, length) in &memory.pieces {
-            let part = length.saturating_sub(skip).min(left);
-            if part != 0 {
-                parts.push((start.add(skip), part));
-            }
-            skip = skip.saturating_sub(*length);
-            left -= part;
-        }
+        let parts = parts(&memory.pieces, offset, size);
         let (id, space) = state.space(space)?;
         space.cut(&range);
         space.maps.insert(range.start, (range.end, handle));
@@ -255,6 +263,34 @@ impl Spaces {
         self.gpu.unmap(id, GpuVa(range.start), range.end - range.start, false);
         self.gpu.after(id, Box::new(move || done.signal()));
         Ok(())
+    }
+
+    /// Calls `f` once the space has done all that it was given. For one that is gone, this is now.
+    pub fn after(&self, space: SpaceId, f: Box<dyn FnOnce() + Send>) {
+        if lock(&self.state).alive.contains(&space) {
+            self.gpu.after(space, f);
+        } else {
+            f();
+        }
+    }
+
+    /// Whether the memory has the range.
+    pub fn has(&self, handle: u32, offset: u64, size: u64) -> bool {
+        let state = lock(&self.state);
+        let end = offset.checked_add(size);
+        state.memories.get(&handle).is_some_and(|m| end.is_some_and(|end| end <= m.size))
+    }
+
+    /// Writes words that lie in one page, if the memory is still there.
+    pub fn write(&self, main: &PhysicalMemory, handle: u32, offset: u64, words: &[u32]) {
+        let state = lock(&self.state);
+        let Some(memory) = state.memories.get(&handle) else { return };
+        for (n, word) in (0..).zip(words) {
+            let at = parts(&memory.pieces, offset + n * 4, 4);
+            if let [(at, 4)] = at[..] {
+                main.write(at, *word);
+            }
+        }
     }
 
     /// Changes the page kind of a range.

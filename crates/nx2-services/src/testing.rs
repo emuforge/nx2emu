@@ -345,10 +345,15 @@ pub struct Counters {
     values: Mutex<HashMap<u32, u32>>,
     calls: Mutex<Vec<Reached>>,
     next: AtomicU64,
+    used: Mutex<HashSet<u32>>,
     watcher: Mutex<Option<Watcher>>,
 }
 
 impl Counters {
+    /// How many are taken.
+    pub fn taken(&self) -> usize {
+        self.used.lock().expect("no test failed in it").len()
+    }
     pub fn waiting(&self) -> usize {
         self.calls.lock().expect("no test failed in it").len()
     }
@@ -356,10 +361,13 @@ impl Counters {
 
 impl Syncpoints for Counters {
     fn allocate(&self) -> Option<u32> {
-        unreachable!()
+        let mut used = self.used.lock().expect("no test failed in it");
+        let id = (1..nx2_gpu::SYNCPOINTS).find(|id| !used.contains(id))?;
+        used.insert(id);
+        Some(id)
     }
-    fn free(&self, _: u32) {
-        unreachable!()
+    fn free(&self, id: u32) {
+        assert!(self.used.lock().expect("no test failed in it").remove(&id));
     }
     fn value(&self, id: u32) -> u32 {
         *self.values.lock().expect("no test failed in it").entry(id).or_default()
@@ -414,6 +422,16 @@ struct FakeSpace {
     bits: u32,
     pages: HashMap<u64, (PAddr, u8)>,
     work: Vec<Work>,
+    syncpoints: Option<GpuVa>,
+}
+
+/// A channel, and what it was given.
+pub struct FakeChannel {
+    space: SpaceId,
+    pub open: bool,
+    /// Entries, and what each list waits for.
+    pub lists: Vec<(Vec<u64>, Vec<Fence>)>,
+    pub error: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A graphics processor that has its syncpoints and its address spaces, which work only when the test says so.
@@ -425,6 +443,7 @@ pub struct FakeGpu {
     pub refresher: Mutex<Option<Refresher>>,
     names: Mutex<Table<SpaceKind>>,
     spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
+    channels: Mutex<Vec<FakeChannel>>,
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
@@ -437,6 +456,17 @@ impl FakeGpu {
     pub fn refresh(&self) {
         let refresh = self.refresher.lock().expect("no test failed in it").clone();
         refresh.expect("somebody listens")(0);
+    }
+
+    /// Looks at a channel or changes it.
+    pub fn channel<T>(&self, number: u32, f: impl FnOnce(&mut FakeChannel) -> T) -> T {
+        f(&mut self.channels.lock().expect("no test failed in it")[number as usize])
+    }
+
+    /// Where a space has its page of syncpoint values.
+    pub fn syncpoint_page(&self, id: SpaceId) -> Option<u64> {
+        let spaces = self.spaces.lock().expect("no test failed in it");
+        spaces[&id].syncpoints.map(|at| at.0)
     }
 
     /// The space with the most bits first.
@@ -494,7 +524,7 @@ impl GpuPort for FakeGpu {
     }
     fn create_space(&self, bits: u32) -> SpaceId {
         let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);
-        let space = FakeSpace { bits, pages: HashMap::new(), work: Vec::new() };
+        let space = FakeSpace { bits, pages: HashMap::new(), work: Vec::new(), syncpoints: None };
         self.spaces.lock().expect("no test failed in it").insert(id, space);
         id
     }
@@ -509,20 +539,30 @@ impl GpuPort for FakeGpu {
         assert!(!sparse);
         self.give(id, Work::Unmap(at, size));
     }
-    fn open_channel(&self, _: SpaceId) -> u32 {
-        unreachable!()
+    fn open_channel(&self, space: SpaceId) -> u32 {
+        let mut channels = self.channels.lock().expect("no test failed in it");
+        channels.push(FakeChannel { space, open: true, lists: Vec::new(), error: None });
+        channels.len() as u32 - 1
     }
-    fn close_channel(&self, _: u32) {
-        unreachable!()
+    fn close_channel(&self, channel: u32) {
+        self.channel(channel, |c| assert!(std::mem::replace(&mut c.open, false)));
     }
-    fn submit(&self, _: u32, _: &[u64], _: &[Fence]) -> Result<(), SubmitError> {
-        unreachable!()
+    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError> {
+        self.channel(channel, |c| {
+            assert!(c.open);
+            if !self.spaces.lock().expect("no test failed in it").contains_key(&c.space) {
+                return Err(SubmitError::NoSpace);
+            }
+            c.lists.push((entries.to_vec(), wait.to_vec()));
+            Ok(())
+        })
     }
     fn present(&self, _: Present) {
         unreachable!()
     }
-    fn map_syncpoints(&self, _: SpaceId, _: GpuVa) {
-        unreachable!()
+    fn map_syncpoints(&self, id: SpaceId, at: GpuVa) {
+        let mut spaces = self.spaces.lock().expect("no test failed in it");
+        spaces.get_mut(&id).expect("it is there").syncpoints = Some(at);
     }
     fn set_kind(&self, id: SpaceId, at: GpuVa, size: u64, kind: u8) {
         self.give(id, Work::Kind(at, size, kind));
@@ -530,8 +570,8 @@ impl GpuPort for FakeGpu {
     fn after(&self, id: SpaceId, f: Box<dyn FnOnce() + Send>) {
         self.give(id, Work::Call(f));
     }
-    fn on_channel_error(&self, _: u32, _: Box<dyn FnOnce() + Send>) {
-        unreachable!()
+    fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>) {
+        self.channel(channel, |c| c.error = Some(f));
     }
     fn time(&self) -> u64 {
         0x1234_5678_9abc
