@@ -13,7 +13,8 @@ report its problems here, and not to them.
   emulator's GPL-3.0-or-later. Each file has an SPDX line, and it was checked for the parts that are ported.
 - **Commit:** `3fe63813e49c1d8f64a33ba8bdea84d1ff6e3a3e` (branch `nx2`, 2026-12-23). A later fix is ported
   one at a time, and named here with its commit.
-- **What is ported:** nothing yet. What the console's own services and driver answer comes from Lichii's notes
+- **What is ported:** the program metadata and executables of `nx2-formats`, and four of its test files. The
+  processor's instructions follow dynarmic, and the `.nx` reader follows nxformat (below). What the console's own services and driver answer comes from Lichii's notes
   (`NX2_NOTES.md`), which found much of it by disassembling games' SDK code. nx2emu relies on
   those findings and repeats none of that work.
 
@@ -22,13 +23,13 @@ report its problems here, and not to them.
 | Part | Authors | License | Used for |
 |---|---|---|---|
 | [dynarmic](https://github.com/merryhime/dynarmic), as changed in Lichii | merryhime and contributors; Eden and Lichii for later files | 0BSD, and GPL-3.0-or-later for files the forks added | the A64 decoder, its semantics and the x86-64 recompiler |
-| [nxformat](https://github.com/fab918/nxformat) 1.0.3 | fab918 | MIT | the `.nx` reader |
+| [nxformat](https://github.com/fab918/nxformat) 1.0.3 | fab918 | MIT (`crates/nx2-formats/LICENSE-nxformat`) | the `.nx` reader, and 27 of its test files |
 
 ## Others
 
 | What | Authors | License | Used for |
 |---|---|---|---|
-| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` | Collabora, Ltd. and contributors | MIT | how shader instructions are encoded |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` and `ir.rs` at `f725b21c8d5c0e3498ff119969902a69f859c844` | Collabora, Ltd. (2022) and contributors | MIT | how shader instructions are encoded. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's encoder to compare with ours |
 | [open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc) | NVIDIA | MIT | classes and methods of the graphics engines |
 | Arm Architecture Reference Manual, Vulkan and SPIR-V specifications | Arm, Khronos | documents, read for facts | the processor and the host's graphics |
 

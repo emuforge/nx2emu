@@ -1,6 +1,10 @@
 # The hardware
 
 A page for each part of the Nintendo Switch 2 and each format of its games, such as a processor,
-the picture, sound, cartridges or discs, and controllers. There are none yet. Each
+the picture, sound, cartridges or discs, and controllers. Each
 one says what the part does, how nx2emu emulates it, where its facts are from, and what
 is missing or a guess. Add it to `SUMMARY.md`, and list it here.
+
+- [Game files](game-files.md): `.nx`, `.nup`, `main.npdm` and NSO
+- [The services](services.md): each interface with its commands, and what the answers rest on
+- [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked

@@ -20,3 +20,6 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [Game files](hw/game-files.md)
+  - [The services](hw/services.md)
+  - [Shader instructions](hw/shaders.md)

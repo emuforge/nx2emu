@@ -4,11 +4,21 @@
 //! the game asks. Anything that is not one of the two containers is refused with a message that says so.
 #![forbid(unsafe_code)]
 
+mod bytes;
+mod disk;
+mod npdm;
+mod nso;
+mod nx;
 mod tree;
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
+use bytes::Fault;
+use disk::Disk;
+pub use npdm::{AddressSpaceSize, Npdm, ServiceAccess};
+pub use nso::{MODULES, Nso, Segment};
 pub use tree::{File, FileTree, Source};
 
 /// A game as it is started: its base with the newest update that the file holds.
@@ -21,7 +31,8 @@ pub struct Title {
     pub exefs: FileTree,
     /// The game's data. Empty when it has none.
     pub romfs: FileTree,
-    /// The control data (`control.nacp`) and icons. Empty when it has none.
+    /// The control data (`control.nacp`), an icon for each language (`icon_AmericanEnglish.dat`) and one for all others
+    /// (`icon.dat`). Empty when it has none.
     pub control: FileTree,
 }
 
@@ -37,9 +48,29 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {}
 
 /// Opens a `.nx` or `.nup` file. It is only read, never changed.
+///
+/// All tables are checked here, and a game's data when it is read: it can still turn out to be damaged then.
 pub fn open(path: &Path) -> Result<Title, OpenError> {
-    Err(OpenError(format!(
-        "{}: nx2emu opens .nx and .nup files, and their readers are not written yet",
-        path.display()
-    )))
+    archive(path).and_then(nx::Archive::title).map_err(|why| in_file(path, &why))
+}
+
+/// Reads the whole file and checks every byte of it. This takes as long as the disk needs.
+pub fn verify(path: &Path) -> Result<(), OpenError> {
+    archive(path).and_then(|archive| archive.verify()).map_err(|why| in_file(path, &why))
+}
+
+fn in_file(path: &Path, why: &Fault) -> OpenError {
+    OpenError(format!("{}: {why}", path.display()))
+}
+
+fn archive(path: &Path) -> bytes::Result<nx::Archive> {
+    let file: File = Arc::new(Disk::open(path)?);
+    let mut magic = [0; 4];
+    if file.read_at(0, &mut magic).is_ok() && magic == *b"NUP\x01" {
+        return Err(Fault::Unsupported("it is a .nup file, and those are not supported yet"));
+    }
+    if !nx::is_nx(&file) {
+        return Err(Fault::Unsupported("it is not a .nx or .nup file, and nx2emu opens no others"));
+    }
+    nx::Archive::open(file)
 }
