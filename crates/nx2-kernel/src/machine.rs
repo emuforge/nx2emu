@@ -17,6 +17,11 @@ use crate::{CORES, Config, Stopped};
 /// How many instructions a core runs before it looks whether something else is due.
 const BUDGET: u64 = 100_000;
 
+/// Where a thread's storage says how often it asked not to be interrupted.
+const DISABLE_COUNT: u64 = 0x100;
+/// Where the kernel says that it held an interruption back.
+const INTERRUPT_FLAG: u64 = 0x102;
+
 /// The process with its threads, under the kernel's lock.
 pub struct Machine {
     pub config: Config,
@@ -74,13 +79,32 @@ impl Machine {
         }
     }
 
+    /// A thread that must not be interrupted now has a count in its storage. It keeps the core, and a flag there tells it to
+    /// call `SynchronizePreemptionState` when it is done.
+    fn interrupted(&mut self, core: usize, id: ThreadId) {
+        let storage = self.threads.get(id).storage;
+        let space = &self.process.memory.space;
+        let busy = space.read::<u16>(storage.add(DISABLE_COUNT)).is_ok_and(|count| count != 0);
+        if busy && self.threads.pin(core, self.config.clock.ticks()) {
+            let _ = space.write(storage.add(INTERRUPT_FLAG), 1u16);
+        }
+    }
+
+    /// `SynchronizePreemptionState`.
+    pub fn end_pin(&mut self, core: usize, id: ThreadId) {
+        if self.threads.unpin(core, id) {
+            let flag = self.threads.get(id).storage.add(INTERRUPT_FLAG);
+            let _ = self.process.memory.space.write(flag, 0u16);
+        }
+    }
+
     /// Does what a core came back for.
     fn handle(&mut self, core: usize, id: ThreadId, exit: Exit) {
         let context = self.threads.get(id).context.as_ref().expect("it is off its core");
         let (pc, link) = (context.pc, context.x[30]);
         let what = match exit {
             Exit::Svc(number) => return self.system_call(core, id, number),
-            Exit::Preempted => return,
+            Exit::Preempted => return self.interrupted(core, id),
             Exit::MemoryFault(fault) => format!("{:?} at {:#x}", fault.kind, fault.address.0),
             Exit::Undefined(word) => format!("instruction {word:08x}"),
             Exit::Breakpoint(number) => format!("breakpoint {number:#x}"),

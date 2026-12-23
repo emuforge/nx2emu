@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod no_gpu;
+mod spaces;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,7 +57,8 @@ impl Machine {
         let temporary = options.saves.is_none().then(|| Temporary(std::env::temp_dir().join(name)));
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
         let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
-        let gpu = no_gpu::NoGpu::new(clock.clone());
+        let memory = PhysicalMemory::new(MEMORY_SIZE);
+        let gpu = no_gpu::NoGpu::new(clock.clone(), memory.clone());
         let wanted = gpu.wanted.clone();
         let services = Console::new(nx2_services::Config {
             gpu: Arc::new(gpu),
@@ -68,7 +70,7 @@ impl Machine {
             strict: options.strict,
         });
         let mut kernel = Kernel::new(Config {
-            memory: PhysicalMemory::new(MEMORY_SIZE),
+            memory,
             cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
             services: Box::new(services),
             clock,

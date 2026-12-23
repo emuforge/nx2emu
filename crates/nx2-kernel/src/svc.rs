@@ -89,7 +89,7 @@ pub const fn name(number: u16) -> Option<&'static str> {
 /// How many arguments are shown in the trace, as many as the call has.
 const fn arguments(number: u16) -> usize {
     match number {
-        0x07 | 0x0a | 0x10 | 0x1e => 0,
+        0x07 | 0x0a | 0x10 | 0x1e | 0x36 => 0,
         0x01 | 0x09 | 0x0b | 0x0c | 0x11 | 0x12 | 0x16 | 0x17 | 0x19 | 0x1b | 0x1d | 0x24
         | 0x25 | 0x27 | 0x2c | 0x2d => 2,
         0x03 | 0x0e | 0x13 | 0x15 | 0x18 | 0x1c | 0x34 | 0x35 | 0x29 | 0x80 => 4,
@@ -265,6 +265,10 @@ impl Machine {
             0x35 => {
                 let (value, count) = (word(2) as i32, word(3) as i32);
                 done(self.signal_address(VAddr(x[0]), word(1), value, count))
+            }
+            0x36 => {
+                self.end_pin(core, id);
+                None
             }
             0x45 => {
                 let pair = self.create_event_pair();
