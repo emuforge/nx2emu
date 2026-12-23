@@ -7,7 +7,8 @@ use crate::handles::Target;
 use crate::machine::Machine;
 use crate::memory::Memory;
 use crate::results::*;
-use crate::threads::{ThreadId, Yield};
+use crate::threads::{On, ThreadId, Waitable, Yield};
+use crate::waits::Caller;
 use crate::{CORES, Stopped};
 
 /// The name of a system call.
@@ -89,8 +90,9 @@ pub const fn name(number: u16) -> Option<&'static str> {
 const fn arguments(number: u16) -> usize {
     match number {
         0x07 | 0x0a | 0x10 | 0x1e => 0,
-        0x01 | 0x09 | 0x0b | 0x0c | 0x16 | 0x24 | 0x25 | 0x27 | 0x2c | 0x2d => 2,
-        0x03 | 0x0e | 0x18 | 0x29 | 0x80 => 4,
+        0x01 | 0x09 | 0x0b | 0x0c | 0x11 | 0x12 | 0x16 | 0x17 | 0x19 | 0x1b | 0x1d | 0x24
+        | 0x25 | 0x27 | 0x2c | 0x2d => 2,
+        0x03 | 0x0e | 0x13 | 0x15 | 0x18 | 0x1c | 0x34 | 0x35 | 0x29 | 0x80 => 4,
         0x08 => 6,
         _ => 3,
     }
@@ -138,8 +140,8 @@ impl Machine {
                 context.x[0] = error.0.into();
                 // The outputs that a call would have had are cleared.
                 let outputs = match number {
-                    0x01 | 0x06 | 0x08 | 0x0c | 0x24 | 0x25 | 0x29 => 1,
-                    0x0e => 2,
+                    0x01 | 0x06 | 0x08 | 0x0c | 0x15 | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 => 1,
+                    0x0e | 0x45 => 2,
                     _ => 0,
                 };
                 context.x[1..=outputs].fill(0);
@@ -155,6 +157,7 @@ impl Machine {
         let done = |result: Result<()>| Some(result.map(|()| vec![0]));
         let one = |result: Result<u64>| Some(result.map(|value| vec![0, value]));
         let now = self.config.clock.ticks();
+        let caller = Caller { core, id, now };
         match number {
             0x01 => one(memory.set_heap_size(x[1]).map(|start| start.0)),
             0x02 => done(memory.set_permission(VAddr(x[0]), x[1], word(2))),
@@ -177,6 +180,7 @@ impl Machine {
             0x09 => done(self.start_thread(word(0), id)),
             0x0a => {
                 if let Some(id) = self.threads.exit(core, now) {
+                    self.object_is_ready(Waitable::Thread(id));
                     self.process.end_thread(&mut self.threads, id);
                 }
                 if self.threads.alive() == 0 {
@@ -191,11 +195,8 @@ impl Machine {
                     -1 | -2 => self.threads.give_way(core, now, Yield::Migrate),
                     time if time > 0 => {
                         // Rounded up: 32 nanoseconds are a tick.
-                        self.threads.sleep(
-                            core,
-                            now,
-                            now.saturating_add((time as u64).div_ceil(32)),
-                        );
+                        let until = now.saturating_add((time as u64).div_ceil(32));
+                        self.threads.wait(core, now, On::Time, Some(until));
                     }
                     _ => {}
                 }
@@ -212,14 +213,29 @@ impl Machine {
             })),
             0x0f => done(self.set_thread_cores(word(0), id, word(1) as i32, x[2])),
             0x10 => Some(Ok(vec![core as u64])),
-            0x16 => {
-                let closed = self.process.handles.close(word(0));
-                if let Some(Target::Thread(thread)) = closed {
-                    self.process.forget_thread(&mut self.threads, thread);
-                }
-                done(closed.map(|_| ()).ok_or(INVALID_HANDLE))
+            0x11 => done(self.signal_handle(word(0))),
+            0x12 => done(self.clear_handle(word(0))),
+            0x13 => done(self.map_shared(word(0), VAddr(x[1]), x[2], Some(word(3)))),
+            0x14 => done(self.map_shared(word(0), VAddr(x[1]), x[2], None)),
+            0x15 => one(self.create_transfer(VAddr(x[1]), x[2], word(3)).map(u64::from)),
+            0x16 => done(self.close_handle(word(0))),
+            0x17 => done(self.reset_handle(word(0))),
+            0x18 => self.wait_for_objects(caller, VAddr(x[1]), word(2), x[3] as i64).transpose(),
+            0x19 => done(self.cancel_wait(word(0), id)),
+            0x1a => self.arbitrate_lock(caller, word(0), VAddr(x[1]), word(2)).transpose(),
+            0x1b => done(self.arbitrate_unlock(id, VAddr(x[0]))),
+            0x1c => {
+                let what = (VAddr(x[0]), VAddr(x[1]), word(2));
+                self.wait_for_key(caller, what, x[3] as i64).transpose()
+            }
+            0x1d => {
+                self.signal_key(VAddr(x[0]), word(1) as i32);
+                None
             }
             0x1e => Some(Ok(vec![now])),
+            0x1f => one(self.connect(VAddr(x[1])).map(u64::from)),
+            0x21 => self.send(caller, word(0), None),
+            0x22 => self.send(caller, word(2), Some((VAddr(x[0]), x[1]))),
             0x24 => {
                 // A thread's handle does too.
                 let known = self.process.is_process(word(1));
@@ -242,12 +258,41 @@ impl Machine {
             0x2a | 0x2b => done(Ok(())),
             0x2c => done(memory.set_physical(VAddr(x[0]), x[1], true)),
             0x2d => done(memory.set_physical(VAddr(x[0]), x[1], false)),
+            0x34 => {
+                let what = (VAddr(x[0]), word(1), x[2]);
+                self.wait_for_address(caller, what, x[3] as i64).transpose()
+            }
+            0x35 => {
+                let (value, count) = (word(2) as i32, word(3) as i32);
+                done(self.signal_address(VAddr(x[0]), word(1), value, count))
+            }
+            0x45 => {
+                let pair = self.create_event_pair();
+                Some(pair.map(|(signals, waits)| vec![0, signals.into(), waits.into()]))
+            }
             0x80 => done(memory.set_attribute(VAddr(x[0]), x[1], word(2), word(3), attribute::GPU)),
             _ => {
                 let name = name(number).unwrap_or("no name is known");
                 self.unknown(format!("system call {number:#x} ({name})"));
                 Some(Err(NOT_IMPLEMENTED))
             }
+        }
+    }
+
+    fn close_handle(&mut self, handle: u32) -> Result<()> {
+        let target = self.process.handles.close(handle).ok_or(INVALID_HANDLE)?;
+        self.forget(target);
+        Ok(())
+    }
+
+    /// Frees what a handle was for, when nothing else has it.
+    pub fn forget(&mut self, target: Target) {
+        match target {
+            Target::Thread(id) => self.process.forget_thread(&mut self.threads, id),
+            Target::Event { event, .. } => self.forget_event(event, false),
+            Target::Memory(memory) => self.forget_memory(memory, false),
+            Target::Session(client) => self.forget_client(client),
+            Target::Process | Target::Limits => {}
         }
     }
 

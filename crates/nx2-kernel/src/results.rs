@@ -22,7 +22,12 @@ pub const INVALID_CORE: ResultCode = kernel(113);
 pub const INVALID_HANDLE: ResultCode = kernel(114);
 pub const INVALID_POINTER: ResultCode = kernel(115);
 pub const INVALID_COMBINATION: ResultCode = kernel(116);
+pub const TIMED_OUT: ResultCode = kernel(117);
+pub const CANCELLED: ResultCode = kernel(118);
+pub const OUT_OF_RANGE: ResultCode = kernel(119);
 pub const INVALID_ENUM_VALUE: ResultCode = kernel(120);
+pub const NOT_FOUND: ResultCode = kernel(121);
+pub const SESSION_CLOSED: ResultCode = kernel(123);
 pub const INVALID_STATE: ResultCode = kernel(125);
 pub const LIMIT_REACHED: ResultCode = kernel(132);
 

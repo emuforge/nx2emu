@@ -19,11 +19,14 @@ impl State {
     pub const NORMAL: Self = Self(0x077e_bd05);
     pub const STACK: Self = Self(0x045c_3c0b);
     pub const THREAD_LOCAL: Self = Self(0x0400_000c);
+    /// Shared memory of a service.
+    pub const SHARED: Self = Self(0x0440_2006);
     /// What is behind the end of the address space.
     pub const INACCESSIBLE: Self = Self(0x10);
 
     pub const CAN_REPROTECT: u32 = 1 << 8;
     pub const CAN_ALIAS: u32 = 1 << 15;
+    pub const CAN_TRANSFER: u32 = 1 << 17;
     pub const CAN_CHANGE_ATTRIBUTE: u32 = 1 << 24;
     pub const CAN_LOCK_PERMISSION: u32 = 1 << 27;
 
