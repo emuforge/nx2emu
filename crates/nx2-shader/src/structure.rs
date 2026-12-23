@@ -30,8 +30,13 @@ pub enum Node {
         body: Vec<Self>,
         leaves: bool,
     },
-    /// A loop that starts with a block.
-    Loop(usize, Vec<Self>),
+    /// A loop. `turns` says that something inside goes back to its start before the body's end.
+    Loop {
+        /// The block that it starts with.
+        block: usize,
+        body: Vec<Self>,
+        turns: bool,
+    },
     /// Goes elsewhere.
     Jump(Target),
     /// The invocation is done.
@@ -119,7 +124,7 @@ impl Tree<'_> {
         if !self.is_loop[at] {
             return nodes;
         }
-        self.before(vec![Node::Loop(at, nodes)], &self.exits[at])
+        self.before(vec![Node::Loop { block: at, body: nodes, turns: false }], &self.exits[at])
     }
 
     /// Puts blocks behind nodes, the first one innermost.
@@ -168,7 +173,11 @@ fn mark(nodes: &mut [Node], follow: &[Target]) {
                 mark(body, &follow);
                 *leaves = needs(body, &follow, target);
             }
-            Node::Loop(block, body) => mark(body, &[Target::Again(*block)]),
+            Node::Loop { block, body, turns } => {
+                let target = Target::Again(*block);
+                mark(body, &[target]);
+                *turns = needs(body, &[target], target);
+            }
             _ => {}
         }
     }
@@ -188,7 +197,7 @@ fn needs(nodes: &[Node], follow: &[Target], target: Target) -> bool {
                 let follow = following(follow, last, Some(Target::Behind(*block)));
                 !(*leaves && follow.contains(&target)) && needs(body, &follow, target)
             }
-            Node::Loop(block, body) => {
+            Node::Loop { block, body, .. } => {
                 !(last && follow.contains(&target)) && needs(body, &[Target::Again(*block)], target)
             }
             _ => false,

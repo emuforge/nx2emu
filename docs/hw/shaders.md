@@ -79,6 +79,12 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   store under a guard becomes a branch, as its address may not be valid otherwise.
 - **Structure.** What a loop leads to stands behind the loop, so that invocations meet there again. A jump out of several
   constructs sets a variable, and each construct on the way passes it on.
+- **One way back in each loop.** Only the end of a loop's body goes to its continue block. A way back from inside an `if`
+  leaves a switch around the body, and gets to that end. This is for all devices, and it avoids a fault in Mesa 25.0.7's compiler for Intel:
+  `fs_nir_emit_loop` merges an exit at the end of a loop into the loop's `while` instruction and does not look for a
+  `continue`. Invocations that continued then leave the loop. The test `two_loops` is the smallest program that shows it.
+  Loops without such a way back are the same as without this rule. On an Arc A750, 300 random programs with nested loops take 9% more
+  instructions with it, and 300 with random branches 0.1%.
 - **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
   blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
 - **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
