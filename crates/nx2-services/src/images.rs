@@ -126,6 +126,7 @@ impl Image {
             format: self.wish[6],
             block_height_log2,
             crop: [0, 0, right, bottom],
+            flip_y: false,
         };
         Some((layer, hold))
     }
@@ -389,6 +390,7 @@ mod tests {
             format: 1,
             block_height_log2: 3,
             crop,
+            flip_y: false,
         };
         let shown: Vec<_> = presents.iter().map(|p| (p.layers.clone(), p.fences.clone())).collect();
         let expected = [

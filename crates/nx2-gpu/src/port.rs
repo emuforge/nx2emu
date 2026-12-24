@@ -74,6 +74,8 @@ pub struct Layer {
     pub block_height_log2: u32,
     /// The part that is shown: left, top, right, bottom.
     pub crop: [u32; 4],
+    /// It is shown upside down.
+    pub flip_y: bool,
 }
 
 /// A picture to show.
@@ -82,7 +84,11 @@ pub struct Present {
     pub layers: Vec<Layer>,
     /// It is ready when all are reached.
     pub fences: Vec<Fence>,
-    /// Called once the images can be written again, on any thread.
+    /// For how many refreshes of the display it is there at least, before the next one takes its place. With 0 it is shown
+    /// as soon as it is ready.
+    pub refreshes: u32,
+    /// Called once the images can be written again, on any thread. It is always called, also for a picture that is never
+    /// shown, and in the order of the presents.
     pub released: Box<dyn FnOnce() + Send>,
     /// Called with the time when the picture is first on the display, in ticks of the console's clock, on any thread.
     pub shown: Box<dyn FnOnce(u64) + Send>,
@@ -107,15 +113,23 @@ pub trait GpuPort: Send + Sync {
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa);
     /// Changes the page kind of what is mapped in the range. In order with the command lists.
     fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8);
-    /// Calls `f` once all work and mapping that was handed in for the space before is done, on any thread.
+    /// Calls `f` once all work and mapping that was handed in for the space before is done, on any thread. **Work can wait
+    /// for what the game does later, so nothing that the game waits for may depend on this**, other than its own memory.
     /// A space that is taken away keeps this promise: `f` is called when its last work is done, or at once after that.
     fn after(&self, space: SpaceId, f: Box<dyn FnOnce() + Send>);
     /// Opens a channel, and returns its number.
     fn open_channel(&self, space: SpaceId) -> u32;
     /// Closes it. Work that was handed in is still done.
     fn close_channel(&self, channel: u32);
-    /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached.
-    fn submit(&self, channel: u32, entries: &[u64], wait: &[Fence]) -> Result<(), SubmitError>;
+    /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached. Once they
+    /// are done, each syncpoint in `raise` goes up by the number beside it, whatever other channels still do.
+    fn submit(
+        &self,
+        channel: u32,
+        entries: &[u64],
+        wait: &[Fence],
+        raise: &[(u32, u32)],
+    ) -> Result<(), SubmitError>;
     /// Calls `f` when a channel cannot go on: its command list did something that is not allowed.
     fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>);
     /// The graphics processor's time in nanoseconds, as its reports give it.

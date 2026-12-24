@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use nx2_cpu::{Op, decode};
 
+use super::litmus::{self, Litmus};
 use super::{CODE, Case, DATA, DONE, FAULT, PAGE, STATE, State, UNDEFINED, header, write_record};
 
 /// Extensions of the processor, as macOS names them after `hw.optional.arm.`. Those from FEAT_FP16 on are only written
@@ -82,6 +83,54 @@ fn has(feature: &str) -> Option<bool> {
 #[cfg(not(target_vendor = "apple"))]
 fn has(_: &str) -> Option<bool> {
     None
+}
+
+/// Runs a program with one thread of the host for each of its threads: how often, and how often it showed its result.
+pub fn run_litmus(litmus: &Litmus) -> (u64, u64) {
+    const EACH: usize = 0x100;
+    let read_write = libc::PROT_READ | libc::PROT_WRITE;
+    let execute = read_write | libc::PROT_EXEC;
+    #[cfg(target_vendor = "apple")]
+    let code = map_anywhere(execute, libc::MAP_JIT);
+    #[cfg(not(target_vendor = "apple"))]
+    let code = map_anywhere(execute, 0);
+    write_code(|| {
+        for (n, words) in litmus.threads.iter().enumerate() {
+            // Then STP X4, X5, [X2] and RET.
+            let all: Vec<u32> = words.iter().copied().chain([0xa900_1444, 0xd65f_03c0]).collect();
+            assert!(all.len() * 4 <= EACH);
+            // SAFETY: the mapping has room for EACH bytes for each of the four threads, and may be written in here.
+            unsafe {
+                code.add(n * EACH).cast::<u32>().copy_from_nonoverlapping(all.as_ptr(), all.len())
+            };
+        }
+        (code, litmus.threads.len() * EACH)
+    });
+    let numbers = map_anywhere(read_write, 0).cast::<AtomicU64>();
+    // SAFETY: both are aligned and inside of the mapping, which is zero at first and is never taken away.
+    let numbers: [&AtomicU64; 2] = [0, 0x100].map(|at| unsafe { &*numbers.add(at) });
+    let code = code as usize;
+    let thread = |n: usize| {
+        let [x, y] = numbers.map(AtomicU64::as_ptr);
+        move || {
+            let mut out = [0; 2];
+            type Program = extern "C" fn(*mut u64, *mut u64, *mut u64, u64, u64, u64);
+            // SAFETY: the code there only uses X0 to X8, which a function may change, and accesses x, y and `out`.
+            unsafe {
+                let program: Program = std::mem::transmute(code + n * EACH);
+                program(x, y, out.as_mut_ptr(), 0, 0, 0);
+            }
+            out
+        }
+    };
+    litmus::run(
+        litmus,
+        2_000_000,
+        std::time::Duration::from_secs(2),
+        thread,
+        || numbers.map(|number| number.load(Ordering::SeqCst)),
+        || numbers.iter().for_each(|number| number.store(0, Ordering::SeqCst)),
+    )
 }
 
 /// Runs the cases, and gives a text about the processor and what was left out, and the results file.
@@ -276,6 +325,41 @@ fn map(address: u64, protection: i32, flags: i32) -> *mut u8 {
     at.cast()
 }
 
+fn map_anywhere(protection: i32, flags: i32) -> *mut u8 {
+    // SAFETY: it is a new mapping, which replaces none.
+    let at = unsafe {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | flags;
+        libc::mmap(std::ptr::null_mut(), MAPPED, protection, flags, -1, 0)
+    };
+    assert!(at != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    at.cast()
+}
+
+/// Lets `change` write code, and then makes the processor see the bytes that it names.
+fn write_code(change: impl FnOnce() -> (*mut u8, usize)) {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: it only changes what this thread may do with the MAP_JIT page, and no code of it runs now.
+    unsafe {
+        libc::pthread_jit_write_protect_np(0);
+    }
+    let (at, size) = change();
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: as above, and the range is inside the mapped page.
+    unsafe {
+        libc::pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(at.cast(), size);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: the instructions only clean caches, for addresses inside the mapped page. No cache line is shorter than
+    // 16 bytes.
+    unsafe {
+        for offset in (0..size + 16).step_by(16) {
+            asm!("dc cvau, {0}", "dsb ish", "ic ivau, {0}", in(reg) at.add(offset));
+        }
+        asm!("dsb ish", "isb");
+    }
+}
+
 impl Native {
     pub fn new() -> Self {
         let read_write = libc::PROT_READ | libc::PROT_WRITE;
@@ -294,7 +378,7 @@ impl Native {
             let size = (&raw const nx2_vector_end).offset_from(start) as usize;
             assert!(before <= (CODE - CODE_PAGE) as usize && size <= PAGE);
             AFTER.store(CODE + 4, Ordering::Relaxed);
-            native.write_code(|| {
+            write_code(|| {
                 native.entry().copy_from_nonoverlapping(start, size);
                 (native.entry(), size)
             });
@@ -326,34 +410,9 @@ impl Native {
         unsafe { self.code.add((CODE - CODE_PAGE) as usize - before as usize) }
     }
 
-    /// Lets `change` write code, and then makes the processor see the bytes that it names.
-    fn write_code(&self, change: impl FnOnce() -> (*mut u8, usize)) {
-        #[cfg(target_vendor = "apple")]
-        // SAFETY: it only changes what this thread may do with the MAP_JIT page, and no code of it runs now.
-        unsafe {
-            libc::pthread_jit_write_protect_np(0);
-        }
-        let (at, size) = change();
-        #[cfg(target_vendor = "apple")]
-        // SAFETY: as above, and the range is inside the mapped page.
-        unsafe {
-            libc::pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(at.cast(), size);
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        // SAFETY: the instructions only clean caches, for addresses inside the mapped page. No cache line is shorter than
-        // 16 bytes.
-        unsafe {
-            for offset in (0..size + 16).step_by(16) {
-                asm!("dc cvau, {0}", "dsb ish", "ic ivau, {0}", in(reg) at.add(offset));
-            }
-            asm!("dsb ish", "isb");
-        }
-    }
-
     /// Runs `word` once.
     pub fn run(&mut self, word: u32, before: &State) -> State {
-        self.write_code(|| {
+        write_code(|| {
             // SAFETY: CODE is in the mapped page, which may be written inside of write_code.
             let at = unsafe { self.code.add((CODE - CODE_PAGE) as usize) };
             // SAFETY: as above, and CODE is a multiple of four.
