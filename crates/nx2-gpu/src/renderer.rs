@@ -86,6 +86,10 @@ pub trait EngineState {
     /// Where a graphics address is in memory, and how many bytes go on from there without a break. `None` when it is not
     /// mapped, or is sparse.
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)>;
+    /// How many bytes from `at` on have no memory, so that a hole takes one step. 0 when there is some at `at`.
+    fn gap(&self, at: GpuVa) -> u64 {
+        if self.translate(at).is_some() { 0 } else { nx2_types::PAGE_SIZE - at.page_offset() }
+    }
     /// The kind of the page that `at` is in.
     fn page_kind(&self, at: GpuVa) -> u8;
     /// The words of root table `table` (0 to 7), or `None` when a list never loaded one. Which stages and groups of constant
