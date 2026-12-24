@@ -551,6 +551,9 @@ mod tests {
             s.work();
             assert_eq!(s.page(0, AT_GPU), Some(FakeSystem::START));
         }
+        let said = s.gpu.journal.take_lines();
+        let left_out = said.iter().filter(|line| line.contains("is left out")).collect::<Vec<_>>();
+        assert!(matches!(left_out[..], [line] if line.contains("size 0x1000, kind 0x6")));
         // The game's memory over it, and then the region's again.
         s.does(211, &map((1, memory), AT_GPU..AT_GPU + PAGE, PAGE, 1));
         s.work();

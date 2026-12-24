@@ -221,6 +221,20 @@ impl SparseMemory {
             && matches!(region.blocks[..], [Block::Empty])
     }
 
+    /// Says that a map into a region without the sparse flag is left out, once for each shape of a request.
+    pub fn say_left_out(&self, space: SpaceId, range: &Range<u64>, request: &TileRequest) {
+        let mut regions = lock(&self.sparse_regions);
+        let Some((_, region)) = region_with(&mut regions, space, range) else { return };
+        let TileRequest { no_write, cacheable, kind, fallback_kind, .. } = *request;
+        region.source.journal.once(format!(
+            "graphics processor session 216: a map into a region without flag 0x200 is left out: size {:#x}, kind {kind:#x}, \
+             fallback kind {fallback_kind:#x}, no write {}, cacheable {}",
+            range.end - range.start,
+            u8::from(no_write),
+            u8::from(cacheable),
+        ));
+    }
+
     /// The part of `ApplySparseMapRequest` for a map, before the tile is mapped. The caller takes the memory of the released
     /// blocks from behind their device addresses, and then frees it.
     pub fn map_tiles(&self, space: SpaceId, range: &Range<u64>) -> Released {
