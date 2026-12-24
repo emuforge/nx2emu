@@ -10,6 +10,7 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 - [ZBIC](zbic.md): how the packed segments of newer games differ from Zstandard
 - [The services](services.md): each interface with its commands, and what the answers rest on
 - [Saves](saves.md): how they are kept, and what a commit does
+- [Sound](sound.md): voices, mixes and effects, and how the samples are checked
 - [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked
 - [The kernel](kernel.md): memory, threads and system calls
 - [The graphics front end](graphics.md): command lists, macros, compute launches and recordings

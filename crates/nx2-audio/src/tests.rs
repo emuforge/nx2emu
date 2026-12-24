@@ -516,6 +516,23 @@ fn a_game_gets_samples_and_gives_others_back() {
     assert_eq!(game.space.read::<u32>(VAddr(back + 0x40)), Ok(240));
 }
 
+#[test]
+fn data_that_is_too_short_is_an_error() {
+    // In ADPCM, 14 samples lie in 8 bytes, of which the first is their header.
+    for (format, samples, size) in
+        [(2, 100, 200), (5, 100, 400), (6, 28, 16), (6, 29, 18), (6, 30, 18)]
+    {
+        for (size, wrong) in [(size, vec![]), (size - 1, vec![BASE])] {
+            let mut game = Game::new();
+            game.voice(0, 0, 1, 0, NO_SPLITTER);
+            game.voices[0xb] = format;
+            put(&mut game.voices, 0x80, size);
+            put(&mut game.voices, 0x8c, samples);
+            assert_eq!(game.update().unwrap().wrong, wrong, "{format} {samples}");
+        }
+    }
+}
+
 /// Whatever a game writes, the renderer refuses it or goes on.
 #[test]
 fn made_up_updates_do_no_harm() {

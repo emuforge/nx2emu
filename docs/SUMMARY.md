@@ -25,6 +25,7 @@
   - [ZBIC](hw/zbic.md)
   - [The services](hw/services.md)
   - [Saves](hw/saves.md)
+  - [Sound](hw/sound.md)
   - [Shader instructions](hw/shaders.md)
   - [The kernel](hw/kernel.md)
   - [The graphics front end](hw/graphics.md)
