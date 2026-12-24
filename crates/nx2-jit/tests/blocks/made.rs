@@ -341,8 +341,8 @@ pub fn programs(seed: u64, count: usize) -> Vec<Block> {
         .collect()
 }
 
-/// The memory after `exit`. When a pair of registers does not fit on a page, generated code has stored the first one before
-/// the second one faults, and the interpreter has not. A program cannot rely on either, so that place is left out.
+/// The memory after `exit`. When a store of several registers does not fit on a page, generated code has stored the first ones
+/// before one faults, and the interpreter has not. A program cannot rely on either, so that place is left out.
 fn stored(space: &AddressSpace, exit: Exit) -> Vec<u8> {
     let mut all = content(space);
     if let Exit::MemoryFault(fault) = exit
@@ -350,7 +350,7 @@ fn stored(space: &AddressSpace, exit: Exit) -> Vec<u8> {
         && fault.address.0 % PAGE_SIZE == 0
     {
         let end = last.0 as usize + 1;
-        all[end - 8..end].fill(0);
+        all[end - 64..end].fill(0);
     }
     all
 }
