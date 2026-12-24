@@ -193,13 +193,13 @@ generation. NAK is at commit `f725b21c` of Mesa.
 decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
 them.
 
-**The entry point** is `main`. There are no push constants and no specialization constants.
+**The entry point** is `main`. There are no specialization constants, and push constants only for meshes by address.
 
 **`Environment`.** `header` is the 32 words in front of the program and `instruction(0)` is the first one behind them. `constant` gives a bank's word at the time of the draw: it is
 asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
 have to match the formats of the pipeline.
 
-**`HostProfile`.** What is used today is `subgroup32`, the three float controls and `storage_alignment`. The others may stay at their defaults.
+**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
 
 **Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
 
@@ -210,8 +210,22 @@ have to match the formats of the pipeline.
   their locations, and this belongs to its key.
 - With `needs_subgroup32` the stage needs a required subgroup size of 32, as a compute stage does. The device says in `requiredSubgroupSizeStages` whether it can.
 
-- **On Intel, Mesa before 25.1 cannot do it.** Task and mesh programs there take the address of a descriptor set from a wrong register, and read 0 from every buffer, also in
-  GLSL. The compiler replaces `load_uniform` in `brw_compile_mesh.cpp`, and the address comes as `load_push_constant`. Seen with 25.0.7 on an Arc A750, and right with 26.1.6.
+- **On Intel, Mesa before 25.1 loses the descriptor sets of these stages.** Every buffer reads as 0, also from GLSL, and also a pushed one: the set's address comes
+  as `load_push_constant`, where `brw_compile_mesh.cpp` handles `load_uniform` only. By the source, textures have the same fault, and 24.2.8 has it too. Seen with
+  25.0.7 on an Arc A750, and right with 26.1.6. The way around it is `HostProfile::meshes_by_address`.
+
+**Meshes by address.** With `HostProfile::meshes_by_address`, task and mesh programs have no descriptors, and `Translation::first_row` is set. It needs `bufferDeviceAddress`.
+Ask the driver whether to use it: `driverID` is `INTEL_OPEN_SOURCE_MESA` and `driverVersion` is below 25.1.0. The same modules are right on the A750 with 26.1.6 and on llvmpipe, so
+mistaking the version does no harm there.
+
+- Each draw has a table in a buffer, at a multiple of 16. Row `first_row + n` is for `resources[n]`: the address that the descriptor would start at, as two words with the lower one first, the size
+  in bytes, and 0. Mesh programs have the rows from 0 on, and task programs those from 64 on.
+- The pipeline's layout has 32 bytes of push constants for the task and the mesh stage, of those that the pipeline has. Words 0 and 1 are the table's address, and words 2 and 3 are the same
+  address again. The others are 0. That driver hands on the pushed words two places further than they belong, and the program reads words 2 and 3, so it finds the address either way.
+- The size is the real one. Behind it a read gives 0, and a write does nothing, as the program compares by itself. A constant buffer needs 16 bytes at least; give one that is not bound 16 bytes of 0.
+- The buffers' memory needs `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`, and the buffers `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`. Barriers and lifetimes are as for descriptors.
+- A program with a texture or an image is refused.
+- The set of the stage is empty.
 
 **Left to the pipeline's state,** as the program's position is handed on unchanged:
 
