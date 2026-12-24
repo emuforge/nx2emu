@@ -13,13 +13,12 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-cpu = { path = "../nx2-cpu" }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
 # What follows up to the next heading is not for the vectors example, and pack.sh leaves it out.
 [dev-dependencies]
 nx2-core = { path = "../nx2-core" }
-cranelift-codegen = "0.128.4"
-cranelift-frontend = "0.128.4"
-cranelift-native = "0.128.4"
-libc = "0.2"
 
 # For the vectors example, which runs instructions on an Arm host.
 [target.'cfg(target_arch = "aarch64")'.dev-dependencies]

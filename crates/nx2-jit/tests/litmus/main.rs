@@ -138,3 +138,29 @@ fn a_list_without_locks_stays_whole() {
 fn the_interpreter_shows_nothing_that_arm_does_not_allow() {
     check(|space| Box::new(Interpreter::new(space, Arc::new(Still))));
 }
+
+/// Runs `test` with cores of the recompiler, and makes sure that generated code did it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn recompiler(test: impl FnOnce(&(dyn Fn(AddressSpace) -> Box<dyn Cpu> + Sync))) {
+    let jit = nx2_jit::Jit::new(nx2_jit::Options::default()).expect("BMI1, BMI2 and LZCNT");
+    test(&|space| jit.core(&space, Arc::new(Still)));
+    let counts = jit.counts();
+    println!("{counts}");
+    let translated =
+        [nx2_cpu::Op::LdStUnsigned, nx2_cpu::Op::Ldar, nx2_cpu::Op::Stlr, nx2_cpu::Op::Cbz];
+    assert!(
+        counts.blocks() > 0 && counts.interpreted().iter().all(|(op, _)| !translated.contains(op))
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_list_without_locks_stays_whole_in_the_recompiler() {
+    recompiler(|core| check_list(core));
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn the_recompiler_shows_nothing_that_arm_does_not_allow() {
+    recompiler(|core| check(core));
+}

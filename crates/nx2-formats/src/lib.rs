@@ -13,6 +13,7 @@ mod nup;
 mod nx;
 mod romfs;
 mod tree;
+mod zbic;
 
 use std::fmt;
 use std::path::Path;
