@@ -106,6 +106,8 @@ pub struct Report {
     pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
     pub dropped: u64,
+    /// How many of them were made again: within 60 pictures, and later.
+    pub again: [u64; 2],
     /// How often the guest read a page that the card wrote: when a copy of it was there, and when it had to wait for all work.
     pub read_back: [u64; 2],
     /// For each stage: programs that can run, and those that cannot.
@@ -365,6 +367,7 @@ impl VulkanRenderer {
             given,
             waits,
             read_back,
+            again: inner.targets.again,
             ..inner.report.clone()
         }
     }

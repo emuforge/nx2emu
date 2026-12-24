@@ -9,7 +9,7 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Given, Images, Messages, Options, Report, Step, VulkanRenderer};
+use nx2_vk::{Given, Images, MemoryUse, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -83,14 +83,7 @@ impl Watcher for Pictures {
         }
         let given = renderer.report().given;
         println!("  {:?}", given - std::mem::replace(&mut self.given, given));
-        let memory = renderer.memory_use();
-        let parts = [memory.held, memory.used, memory.buffers, memory.staging];
-        let [held, used, buffers, staging] = parts.map(|bytes| bytes >> 20);
-        let driver = memory.driver.unwrap_or(0) >> 20;
-        println!(
-            "  MiB on the card: {held} held, {used} used, {buffers} of it buffers; {staging} staging; \
-             {driver} for the driver"
-        );
+        print_memory(&renderer.memory_use());
         self.count += 1;
         self.next(renderer, self.count);
     }
@@ -155,6 +148,16 @@ pub fn frames(
     result
 }
 
+pub fn print_memory(memory: &MemoryUse) {
+    let parts = [memory.held, memory.used, memory.buffers, memory.staging];
+    let [held, used, buffers, staging] = parts.map(|bytes| bytes >> 20);
+    let driver = memory.driver.unwrap_or(0) >> 20;
+    println!(
+        "  MiB on the card: {held} held, {used} used, {buffers} of it buffers; {staging} staging; \
+         {driver} for the driver"
+    );
+}
+
 pub fn print_images(images: &Images) {
     let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
     println!(
@@ -171,7 +174,11 @@ pub fn print_images(images: &Images) {
 
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
-    println!("images dropped to have room: {}", report.dropped);
+    let [soon, later] = report.again;
+    println!(
+        "images dropped to have room: {}, made again within 60 pictures: {soon}, and later: {later}",
+        report.dropped
+    );
     let [found, waited] = report.read_back;
     println!(
         "pages that the guest read back: {found} from a copy, {waited} after a wait for all work"

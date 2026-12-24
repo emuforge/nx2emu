@@ -133,6 +133,7 @@ impl Watcher for Watch {
     }
 
     fn ended(&mut self, renderer: &VulkanRenderer) {
+        crate::replay::print_memory(&renderer.memory_use());
         crate::replay::print_images(&renderer.images());
         let end = End {
             report: renderer.report(),

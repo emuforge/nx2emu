@@ -152,7 +152,14 @@ pub struct Targets {
     picture: u64,
     /// How often images were dropped. An [`Index`] from before is another one's then.
     pub dropped: u64,
+    /// What was dropped, and in which picture.
+    gone: QuickMap<Shape, u64>,
+    /// How often a dropped image was made again: within [`SOON`] pictures, and later.
+    pub again: [u64; 2],
 }
+
+/// Pictures in which an image that comes back was dropped for nothing.
+const SOON: u64 = 60;
 
 /// From how many bytes of pixels in the first level on, ASTC becomes BC7. The number is a guess: the colours of smaller images
 /// stay exact.
@@ -360,6 +367,7 @@ impl Targets {
                     Some(index) => index,
                     None => {
                         let target = Target::new(recorder, shape, place.clone())?;
+                        self.comes_back(&shape);
                         self.add(target)
                     }
                 };
@@ -396,6 +404,7 @@ impl Targets {
                     None => {
                         let target = Target::new_sparse(recorder, shape, name, place.clone())?;
                         let Some(target) = target else { return Ok(None) };
+                        self.comes_back(&shape);
                         self.add(target)
                     }
                 };
@@ -417,6 +426,13 @@ impl Targets {
             }
         }
         Ok(Some(Index(index)))
+    }
+
+    /// Counts a new image that was dropped before.
+    fn comes_back(&mut self, shape: &Shape) {
+        if let Some(when) = self.gone.remove(shape) {
+            self.again[usize::from(self.picture - when > SOON)] += 1;
+        }
     }
 
     /// Counts an image as used, as [`Targets::get`] does.
@@ -567,6 +583,7 @@ impl Targets {
         let behind: Vec<_> = behind.collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
             if gone.contains(&number) {
+                self.gone.insert(target.shape, self.picture);
                 recorder.retire(target.into_garbage());
                 continue;
             }
