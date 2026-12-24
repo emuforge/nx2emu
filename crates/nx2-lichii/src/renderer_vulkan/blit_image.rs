@@ -1059,7 +1059,7 @@ impl BlitImageHelper {
         let (dst_region, src_region) = (*dst_region, *src_region);
 
         record_shader_read_barrier(scheduler, src_image_view);
-        scheduler.request_renderpass(dst_framebuffer);
+        scheduler.request_renderpass(state_tracker, dst_framebuffer);
         scheduler.record(move |cmdbuf| {
             let descriptor_set;
             if blit_stencil {
@@ -1473,7 +1473,7 @@ impl BlitImageHelper {
         }
         let layout = *self.clear_color_pipeline_layout;
         let (clear_color, dst_region) = (*clear_color, *dst_region);
-        scheduler.request_renderpass(dst_framebuffer);
+        scheduler.request_renderpass(state_tracker, dst_framebuffer);
         scheduler.record(move |cmdbuf| {
             cmdbuf.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
             let channel = |bit: u8| if color_mask & bit != 0 { 1.0 } else { 0.0 };
@@ -1510,7 +1510,7 @@ impl BlitImageHelper {
         let pipeline = self.find_or_emplace_clear_stencil_pipeline(&key);
         let layout = *self.clear_color_pipeline_layout;
         let dst_region = *dst_region;
-        scheduler.request_renderpass(dst_framebuffer);
+        scheduler.request_renderpass(state_tracker, dst_framebuffer);
         scheduler.record(move |cmdbuf| {
             const BLEND_CONSTANTS: [f32; 4] = [0.0; 4];
             cmdbuf.set_blend_constants(&BLEND_CONSTANTS);
@@ -1904,7 +1904,7 @@ impl BlitImageHelper {
         let descriptors = self.descriptors.clone();
 
         record_shader_read_barrier(scheduler, src_image_view);
-        scheduler.request_renderpass(dst_framebuffer);
+        scheduler.request_renderpass(state_tracker, dst_framebuffer);
         scheduler.record(move |cmdbuf| {
             let viewport = conversion_viewport(extent);
             let scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
@@ -1953,7 +1953,7 @@ impl BlitImageHelper {
         let descriptors = self.descriptors.clone();
 
         record_shader_read_barrier(scheduler, src_image_view);
-        scheduler.request_renderpass(dst_framebuffer);
+        scheduler.request_renderpass(state_tracker, dst_framebuffer);
         scheduler.record(move |cmdbuf| {
             let viewport = conversion_viewport(extent);
             let scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
