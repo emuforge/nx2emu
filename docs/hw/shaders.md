@@ -225,6 +225,12 @@ again where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`). If one of them w
 an Arc A750, in one of 1,000 programs of `calls_and_tables`, where a `PLOP3` writes a predicate that it also reads. To see it:
 `NX2_SHADER_SEED=700000 NX2_SHADER_FIRST=174 NX2_SHADER_ROUNDS=1`. llvmpipe agrees with the evaluator there.
 
+**Mesa's drivers take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)`, which gives -0.0 for 0.0.** The rule is in `nir_opt_algebraic.py`, and finds its numbers by their value, so
+that 0.0 counts as -0.0. It is used on any choice between these bits, also when the program only copies them. All Mesa drivers share it: seen in 25.0.7 on llvmpipe and on
+an Arc A750. It is not avoided, and it matters only where a program looks at the sign of a zero, or divides by it. When a random program differs, the test
+runs the same program with 1.0, -1.0 and -0.0 hidden from the compiler. If that one is right, the program is counted under this rule and not as different. `minus_one_or_nothing` is the
+smallest program that shows it.
+
 llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros. The test counts those there, and lets them through on no other driver.
 
 On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and

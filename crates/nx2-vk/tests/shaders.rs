@@ -1,7 +1,7 @@
 //! Runs our own compute programs on a Vulkan device and in the evaluator, and compares what they write.
 //!
-//! `NX2_VULKAN_DEVICE` is the number of the device. Without it a software device is taken when there is one, so that a
-//! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
+//! `NX2_VULKAN_DEVICE` is the number of the device, or a part of its name, and the tests fail where there is no such device.
+//! Without it a software device is taken when there is one, so that a test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
 //! `NX2_SHADER_FIRST` the number of the first, to run one again. `NX2_SHADER_SEED` gives all random tests other
 //! programs. Those that differ are written to `NX2_SHADER_KEEP`, when that names a folder.
 
@@ -15,8 +15,8 @@ use nx2_shader::{
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "shaders/lichii.rs"]
 mod lichii;
@@ -302,6 +302,14 @@ struct Gpu {
     /// The device's name.
     name: String,
     is_llvmpipe: bool,
+    /// A driver that was seen to take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)`. See `without_numbers`.
+    mixes_zeros: bool,
+}
+
+/// Held while a device is opened or closed: the Vulkan loader (1.4.309) reads its list of instances without a lock.
+fn opening() -> MutexGuard<'static, ()> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    OPENING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Buffer {
@@ -314,8 +322,10 @@ const DRAWS_AND_COMPUTES: vk::QueueFlags =
     vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw());
 
 impl Gpu {
-    /// The device, or `None` where there is no Vulkan.
+    /// The device, or `None` where there is no Vulkan and none was asked for.
     fn new() -> Option<Self> {
+        let _opening = opening();
+        let wanted = std::env::var("NX2_VULKAN_DEVICE").ok();
         // SAFETY: the loader is the system's Vulkan library.
         let entry = unsafe { ash::Entry::load() }.ok();
         let found = entry.and_then(|entry| {
@@ -326,21 +336,38 @@ impl Gpu {
             // SAFETY: the instance is valid.
             let devices = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
             // SAFETY: each device is one of this instance.
-            let kind =
-                |device| unsafe { instance.get_physical_device_properties(device) }.device_type;
-            let chosen = match std::env::var("NX2_VULKAN_DEVICE") {
-                Ok(number) => devices.get(number.parse::<usize>().ok()?).copied(),
-                Err(_) => devices
+            let about = |device: vk::PhysicalDevice| unsafe {
+                instance.get_physical_device_properties(device)
+            };
+            let chosen = if let Some(wanted) = &wanted {
+                let names: Vec<String> = devices
                     .iter()
-                    .copied()
-                    .find(|&device| kind(device) == vk::PhysicalDeviceType::CPU)
-                    .or(devices.first().copied()),
+                    .map(|device| {
+                        about(*device).device_name_as_c_str().unwrap_or_default().to_owned()
+                    })
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .collect();
+                let at = match wanted.parse::<usize>() {
+                    Ok(number) => Some(number).filter(|&number| number < names.len()),
+                    Err(_) if wanted.is_empty() => None,
+                    Err(_) => names.iter().position(|name| name.contains(wanted.as_str())),
+                };
+                let at = at.unwrap_or_else(|| {
+                    panic!("NX2_VULKAN_DEVICE is {wanted:?}, and the devices are {names:?}")
+                });
+                Some(devices[at])
+            } else {
+                let is_software = |device: &vk::PhysicalDevice| {
+                    about(*device).device_type == vk::PhysicalDeviceType::CPU
+                };
+                devices.iter().copied().find(is_software).or(devices.first().copied())
             };
             Self::open(entry, instance, chosen?)
         });
-        if found.is_none() {
-            eprintln!("skipped: there is no Vulkan device");
-        }
+        assert!(
+            found.is_some() || wanted.is_none(),
+            "NX2_VULKAN_DEVICE is {wanted:?}, and that device cannot be opened"
+        );
         found
     }
 
@@ -377,6 +404,7 @@ impl Gpu {
             && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
             && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
+        let mixes_zeros = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
         let host = HostProfile {
             subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
@@ -416,7 +444,18 @@ impl Gpu {
             (device.get_device_queue(family, 0), device.create_command_pool(&info, None).ok()?)
         };
         let name = name.to_string_lossy().into_owned();
-        Some(Self { name, is_llvmpipe, _entry: entry, instance, device, queue, pool, memory, host })
+        Some(Self {
+            name,
+            is_llvmpipe,
+            mixes_zeros,
+            _entry: entry,
+            instance,
+            device,
+            queue,
+            pool,
+            memory,
+            host,
+        })
     }
 
     fn buffer(&self, words: &[u32], usage: vk::BufferUsageFlags) -> Buffer {
@@ -446,7 +485,7 @@ impl Gpu {
     }
 
     /// Runs one workgroup, and gives what the output has after it.
-    fn run(&self, translation: &Translation, world: &World, name: &str) -> Vec<u32> {
+    fn run(&self, translation: &Translation, spirv: &[u32], world: &World, name: &str) -> Vec<u32> {
         let mut bank = world.bank.clone();
         bank.resize(0x1_0000 / 4, 0);
         let uniform = vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -479,7 +518,7 @@ impl Gpu {
         // SAFETY: every object is of this device, lives until the queue is idle, and is destroyed once. The module has
         // passed spirv-val, and the bindings are those that the translation names. The copy stays in the mapped range.
         unsafe {
-            let info = vk::ShaderModuleCreateInfo::default().code(&translation.spirv);
+            let info = vk::ShaderModuleCreateInfo::default().code(spirv);
             let module = device.create_shader_module(&info, None).expect("a module");
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             let layouts = [device.create_descriptor_set_layout(&info, None).expect("a layout")];
@@ -603,6 +642,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        let _opening = opening();
         // SAFETY: nothing runs any more, and nothing of the device is used after this.
         unsafe {
             self.device.destroy_command_pool(self.pool, None);
@@ -613,7 +653,7 @@ impl Drop for Gpu {
 }
 
 fn name_of(gpu: Option<&Gpu>) -> String {
-    gpu.map_or("no device".into(), |gpu| gpu.name.clone())
+    gpu.map_or("not compared, as there is no Vulkan device".into(), |gpu| gpu.name.clone())
 }
 
 fn rounds(standard: u32) -> std::ops::Range<u32> {
@@ -637,7 +677,7 @@ fn both(gpu: Option<&Gpu>, world: &World, name: &str) -> (Translation, Vec<u32>,
     one_way_back(&translation.spirv);
     let expected = evaluate(world);
     let fits = |gpu: &&Gpu| !translation.needs_subgroup32 || gpu.host.subgroup32;
-    let found = gpu.filter(fits).map(|gpu| gpu.run(&translation, world, name));
+    let found = gpu.filter(fits).map(|gpu| gpu.run(&translation, &translation.spirv, world, name));
     (translation, expected, found)
 }
 
@@ -666,6 +706,64 @@ fn one_way_back(spirv: &[u32]) {
     for block in again {
         assert_eq!(ways.get(&block), Some(&1), "ways to the continue block %{block}");
     }
+}
+
+/// The same program for a device's compiler that cannot see where 1.0, -1.0 and -0.0 are: each is mixed with a zero that is
+/// computed when the program runs. `None` where it has none of them.
+///
+/// Mesa 25.0.7 takes `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)` (`nir_opt_algebraic.py`), which gives -0.0 for 0.0, also when the
+/// program only copies the bits. All of Mesa's drivers share this. The two modules mean the same, so where only this one
+/// gives what the evaluator does, the translation is right.
+fn without_numbers(spirv: &[u32]) -> Option<Vec<u32>> {
+    const SHIFT: u32 = 5;
+    let mut made = spirv[..5].to_vec();
+    let mut id = made[3];
+    let mut next = || {
+        id += 1;
+        id - 1
+    };
+    let (shift, all, lane, zero) = (next(), next(), next(), next());
+    let (mut hidden, mut place, mut int, mut three) = (Vec::new(), 0, 0, 0);
+    // Inside of the function, and behind its variables.
+    let (mut is_inside, mut is_started) = (false, false);
+    let mut rest = &spirv[5..];
+    while let Some(&first) = rest.first() {
+        let (words, after) = rest.split_at((first >> 16) as usize);
+        rest = after;
+        match (first & 0xffff, words) {
+            // The decoration of LocalInvocationId, the types of a word and of three, and a constant.
+            (71, &[_, of, 11, 27]) => place = of,
+            (21, &[_, of, 32, 0]) => int = of,
+            (23, &[_, of, _, 3]) => three = of,
+            (43, &[head, of, constant, value])
+                if of == int && matches!(value, 0x3f80_0000 | 0xbf80_0000 | 0x8000_0000) =>
+            {
+                let other = next();
+                hidden.push((constant, other));
+                made.extend([head, of, other, value]);
+                continue;
+            }
+            (54, _) => {
+                is_inside = true;
+                made.extend([4 << 16 | 43, int, shift, SHIFT]);
+            }
+            // The function's parameters, its first label and its variables.
+            (55 | 59 | 248, _) => {}
+            _ if is_inside && !is_started => {
+                is_started = true;
+                made.extend([4 << 16 | 61, three, all, place]);
+                made.extend([5 << 16 | 81, int, lane, all, 0]);
+                made.extend([5 << 16 | 194, int, zero, lane, shift]);
+                for &(constant, other) in &hidden {
+                    made.extend([5 << 16 | 198, int, constant, other, zero]);
+                }
+            }
+            _ => {}
+        }
+        made.extend(words);
+    }
+    made[3] = id;
+    (!hidden.is_empty() && place != 0).then_some(made)
 }
 
 fn first_difference(expected: &[u32], found: &[u32]) -> Option<String> {
@@ -776,7 +874,7 @@ fn compare_all(
     make: impl Fn(&mut Random) -> (String, World) + Sync,
 ) {
     let next = AtomicU32::new(rounds.start);
-    let unstructured = AtomicU32::new(0);
+    let [unstructured, compared, zeros] = [(); 3].map(|()| AtomicU32::new(0));
     let different = Mutex::new(BTreeMap::new());
     let device = Mutex::new(String::new());
     let work = || {
@@ -795,8 +893,19 @@ fn compare_all(
                 "nothing was written\n{text}"
             );
             unstructured.fetch_add(u32::from(translation.unstructured_blocks != 0), Relaxed);
-            let Some(found) = found else { continue };
+            let Some((gpu, found)) = gpu.as_ref().zip(found) else { continue };
+            compared.fetch_add(1, Relaxed);
             if let Some(difference) = first_difference(&expected, &found) {
+                let other = without_numbers(&translation.spirv).filter(|_| gpu.mixes_zeros);
+                let is_mesas = other.is_some_and(|spirv| {
+                    validate(&spirv);
+                    let name = format!("Program {round} from seed {seed}, without numbers");
+                    gpu.run(&translation, &spirv, &world, &name) == expected
+                });
+                if is_mesas {
+                    zeros.fetch_add(1, Relaxed);
+                    continue;
+                }
                 keep(seed, round, &text, &world, &translation, [&expected, &found]);
                 different.lock().unwrap().insert(round, (difference, text));
             }
@@ -807,10 +916,12 @@ fn compare_all(
             scope.spawn(work);
         }
     });
-    let unstructured = unstructured.into_inner();
+    let [unstructured, compared, zeros] =
+        [unstructured, compared, zeros].map(AtomicU32::into_inner);
     let different = different.into_inner().unwrap();
     eprintln!(
-        "{}: {} programs from seed {seed}, {unstructured} without structure, {} differ",
+        "{}: {compared} of {} programs from seed {seed} compared, {unstructured} without structure, {} differ, \
+         and {zeros} have another zero by a rule of Mesa's",
         device.into_inner().unwrap(),
         rounds.len(),
         different.len()
@@ -1146,6 +1257,37 @@ fn floats() {
 }
 
 /// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
+/// A choice between -1.0 and nothing, as a choice and by a jump. The zero has no sign.
+#[test]
+fn minus_one_or_nothing() {
+    let chosen = "SEL R20, RZ, 0xbf800000, P1";
+    let jumped = "MOV R20, RZ, lanes=0xf
+        @P1 BRA %JOIN, PT
+        MOV R20, 0xbf800000, lanes=0xf
+        JOIN:";
+    let gpu = Gpu::new();
+    for text in [chosen, jumped] {
+        let text = format!("{START}ISETP.U32.AND.LT P1, PT, R0, 0x10, PT, PT\n{text}\n{STORE}");
+        let world = World::new(program(&text), || 0);
+        let (translation, expected, found) = both(gpu.as_ref(), &world, "Minus one or nothing");
+        let first: Vec<u32> = expected.iter().step_by(WORDS).copied().collect();
+        assert_eq!(first, [[0; 16], [0xbf80_0000; 16]].concat(), "the evaluator");
+        let (Some(gpu), Some(found)) = (&gpu, found) else { continue };
+        let spirv = without_numbers(&translation.spirv).expect("it has -1.0");
+        validate(&spirv);
+        let other = gpu.run(&translation, &spirv, &world, "Minus one or nothing, without numbers");
+        assert_eq!(other, expected, "{}: without numbers", gpu.name);
+        let is_right = found == expected;
+        eprintln!(
+            "{}: -1.0 or nothing is {}",
+            gpu.name,
+            if is_right { "right" } else { "-1.0 or -0.0" }
+        );
+        assert!(is_right || gpu.mixes_zeros, "{}: {found:x?}", gpu.name);
+    }
+    eprintln!("{}: minus one or nothing", name_of(gpu.as_ref()));
+}
+
 #[test]
 fn two_loops() {
     let text = "
