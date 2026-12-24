@@ -574,6 +574,70 @@ fn a_texture_of_astc_blocks_has_their_colours() {
     });
 }
 
+/// Takes the red of the four texels around each pixel's middle, where one texel ends and the next begins.
+const GATHER: &str = "
+    IPA.PASS R20, PT, 0x1c, RZ
+    IPA.PASS R21, PT, 0x1d, RZ
+    FMUL R20, R20, c[0x3][0x10]
+    FMUL R21, R21, c[0x3][0x14]
+    TLD4.2D.R R0, R2, PT, R20, RZ, c[0x3][0x1c], mask=0xf
+    EXIT PT";
+
+#[test]
+fn four_texels_at_the_middle_of_one_begin_with_it() {
+    each_card(&[], |bench| {
+        for size in [[64u32, 48u32], [60, 45], [57, 43], [49, 37]] {
+            // One block, whose texels have their numbers.
+            let row = size[0] as usize * 4;
+            let mut memory = vec![0; 0x4000];
+            let number =
+                |x: u32, y: u32| (x.min(size[0] - 1) * 4) as u8 ^ (y.min(size[1] - 1) * 5) as u8;
+            let tiles = Tiles { height: 3, ..Tiles::default() };
+            for (y, x) in (0..size[1]).flat_map(|y| (0..size[0]).map(move |x| (y, x))) {
+                let at = tiles::tests::place(
+                    x as usize * 4,
+                    y as usize,
+                    0,
+                    row,
+                    size[1] as usize,
+                    tiles,
+                );
+                memory[at] = number(x, y);
+            }
+            bench.renderer.inline_write(PAddr(IMAGE), &memory);
+            let texture = [
+                0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+                (VA + IMAGE) as u32,
+                (VA >> 32) as u32 | 3 << 21,
+                3 << 3,
+                (size[0] - 1) | (1 << 23),
+                (size[1] - 1) | (1 << 31),
+                0,
+                0,
+            ];
+            let (mut state, draw) = texturing(&bench.guest, texture);
+            let entry: Vec<u8> = texture.iter().flat_map(|word| word.to_le_bytes()).collect();
+            bench.renderer.inline_write(PAddr(TABLES + 5 * 32), &entry);
+            let mut header = [0; 32];
+            header[18] = 0xf;
+            put_program(&bench.guest, PROGRAMS[1], GATHER, header);
+            let mut data = bytes_of(&[1.0 / size[0] as f32, 1.0 / size[1] as f32, 0.0]);
+            data.extend((5u32 | 3 << 20).to_le_bytes());
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+            bench.renderer.draw(&mut state, &draw);
+            let seen = bench.target(COLOURS, 0, COLOUR);
+            for (at, pixel) in (0..).zip(seen.as_chunks::<4>().0) {
+                let (x, y) = (at % SIZE[0], at / SIZE[0]);
+                if x < size[0] && y < size[1] {
+                    let expected =
+                        [[0, 1], [1, 1], [1, 0], [0, 0]].map(|[a, b]| number(x + a, y + b));
+                    assert_eq!(*pixel, expected, "{x}, {y} of {size:?}");
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
     each_card(&[], |bench| {

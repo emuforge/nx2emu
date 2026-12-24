@@ -163,7 +163,7 @@ impl fmt::Display for Hold {
 
 /// Programs of the macro engine, and where they start.
 struct Macros {
-    code: Vec<u32>,
+    code: mme::Code,
     /// The word of the code that is loaded next.
     next: usize,
     starts: Vec<u32>,
@@ -174,7 +174,7 @@ struct Macros {
 
 impl Default for Macros {
     fn default() -> Self {
-        let (code, starts) = (vec![0; CODE_WORDS], vec![0; STARTS]);
+        let (code, starts) = (mme::Code::new(CODE_WORDS), vec![0; STARTS]);
         Self { code, next: 0, starts, own_code: false, own_starts: false }
     }
 }
@@ -255,6 +255,8 @@ pub struct Channel {
     dirty: Dirty,
     /// What the channel waits for.
     pub hold: Option<Hold>,
+    /// Where memory did not have the renderer's work yet when the lists last waited for it: what [`Renderer::newer`] gave.
+    newer: Vec<Range<u64>>,
 }
 
 /// What programs expect of the 3D engine's registers before they write them. The values are Lichii's
@@ -340,6 +342,7 @@ impl Channel {
             root_tables: None,
             dirty: Dirty::ALL,
             hold: None,
+            newer: Vec::new(),
         }
     }
 
@@ -434,11 +437,21 @@ impl Shared {
         self.read(space, at, &mut bytes).then(|| words(&bytes))
     }
 
-    /// Reads a command list. One that does not wait for the engines is read as it is.
-    fn read_list(&mut self, space: u32, at: u64, count: usize, waits: bool) -> Option<Vec<u32>> {
-        if waits {
-            return self.read_words(space, at, count);
-        }
+    /// Whether some bytes are in one of the ranges, which are in order.
+    fn is_in(&self, space: u32, at: u64, size: usize, ranges: &[Range<u64>]) -> bool {
+        let Some(space) = self.spaces.get(&space).filter(|_| !ranges.is_empty()) else {
+            return false;
+        };
+        let mut is_in = false;
+        self.memory.parts(space, GpuVa(at), size, |place, part: Range<usize>| {
+            let next = ranges.partition_point(|range| range.end <= place.0);
+            is_in |= ranges.get(next).is_some_and(|it| it.start < place.0 + part.len() as u64);
+        });
+        is_in
+    }
+
+    /// Reads a command list as it is in memory.
+    fn read_list(&self, space: u32, at: u64, count: usize) -> Option<Vec<u32>> {
         let mut bytes = vec![0; count * 4];
         self.read_now(space, at, &mut bytes).then(|| words(&bytes))
     }
@@ -588,6 +601,7 @@ impl Gpu {
     /// One without channels.
     #[must_use]
     pub fn new(memory: Memory, syncpoints: Arc<dyn Syncpoints>, renderer: Queue) -> Self {
+        let ending = renderer.ending();
         let shared = Shared {
             memory,
             spaces: BTreeMap::new(),
@@ -602,7 +616,7 @@ impl Gpu {
             groups: groups(),
             busy: false,
             sent: false,
-            ending: Arc::default(),
+            ending,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -740,7 +754,7 @@ impl Gpu {
                 let one = CODE_WORDS + 2 + STARTS;
                 size(one * 8)?;
                 for (macros, all) in self.shared.macros.iter_mut().zip(all.chunks_exact(one)) {
-                    macros.code.copy_from_slice(&all[..CODE_WORDS]);
+                    (0..CODE_WORDS).for_each(|at| _ = macros.code.set(at, all[at]));
                     macros.starts.copy_from_slice(&all[CODE_WORDS + 2..]);
                 }
             }
@@ -854,6 +868,9 @@ impl Context<'_> {
         for queued in &mut self.channel.queue {
             queued.fresh = true;
         }
+        if self.shared.busy {
+            self.channel.newer = self.shared.renderer.newer();
+        }
         let (Some(entry), at) = (self.channel.entry, self.channel.at) else { return };
         let left = self.channel.words.len() - at;
         let words = self.shared.read_words(self.channel.space, entry + at as u64 * 4, left);
@@ -896,6 +913,11 @@ impl Context<'_> {
         queued.entry += 1;
         self.shared.counts.entries += 1;
         let (entry, size) = (Entry(entry), Entry(entry).size() as usize);
+        // Lists are read ahead. Only behind such an entry they have what was written by the work before it.
+        if entry.waits() {
+            channel.newer =
+                if self.shared.busy { self.shared.renderer.newer() } else { Vec::new() };
+        }
         if size == 0 {
             if entry.opcode() != 0 {
                 self.shared.unknown(format!("GPFIFO entry with the opcode {}", entry.opcode()));
@@ -905,15 +927,19 @@ impl Context<'_> {
         if entry.conditional() {
             self.shared.unknown("a GPFIFO entry with a condition".into());
         }
+        let is_newer = self.shared.is_in(channel.space, entry.address(), size * 4, &channel.newer);
         let copied = queued.submit.offsets.get(index).and_then(|offset| {
-            let deferred = queued.fresh || queued.submit.deferred.contains(&(index as u32));
+            let deferred =
+                is_newer || queued.fresh || queued.submit.deferred.contains(&(index as u32));
             queued.submit.words.get(*offset as usize..)?.get(..size).filter(|_| !deferred)
         });
         if let Some(words) = copied {
             channel.words.extend_from_slice(words);
-        } else if let Some(words) =
-            self.shared.read_list(channel.space, entry.address(), size, entry.waits())
-        {
+        } else if let Some(words) = if is_newer {
+            self.shared.read_words(channel.space, entry.address(), size)
+        } else {
+            self.shared.read_list(channel.space, entry.address(), size)
+        } {
             channel.words = words;
         } else {
             self.shared.unknown("a command list where nothing is mapped".into());
@@ -1081,10 +1107,10 @@ impl Context<'_> {
         let (from, starts) =
             (usize::from(compute && own.own_code), usize::from(compute && own.own_starts));
         let start = self.shared.macros[starts].starts[usize::from((method - MACROS) >> 1) % STARTS];
-        let code = std::mem::take(&mut self.shared.macros[from].code);
+        let mut code = std::mem::take(&mut self.shared.macros[from].code);
         let mut data = std::mem::take(&mut self.channel.data);
         let mut host = Macro { context: self, class };
-        let result = mme::run(&code, start, &mut fifo, &mut data, &mut host);
+        let result = mme::run(&mut code, start, &mut fifo, &mut data, &mut host);
         self.shared.macros[from].code = code;
         self.channel.data = data;
         if let Err(why) = result {
@@ -1186,20 +1212,19 @@ impl Context<'_> {
             }
             0x46 | 0x48 => {
                 let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
-                let to = if method == 0x46 {
+                let has_room = if method == 0x46 {
                     macros.own_code = true;
                     macros.next += 1;
-                    macros.code.get_mut(macros.next - 1)
+                    macros.code.set(macros.next - 1, value)
                 } else {
                     macros.own_starts = true;
                     let pointer = &mut self.channel.registers[class as usize][0x47];
-                    let place = *pointer as usize;
+                    let place = macros.starts.get_mut(*pointer as usize);
                     *pointer = pointer.wrapping_add(1);
-                    macros.starts.get_mut(place)
+                    place.map(|to| *to = value).is_some()
                 };
-                match to {
-                    Some(to) => *to = value,
-                    None => self.shared.unknown("a macro is loaded behind the macro memory".into()),
+                if !has_room {
+                    self.shared.unknown("a macro is loaded behind the macro memory".into());
                 }
             }
             0x5a | 0x6c3 => self.report(class, method, value),
@@ -1818,6 +1843,35 @@ mod tests {
     }
 
     #[test]
+    fn a_list_has_what_was_written_before_the_last_wait_in_front_of_it() {
+        // A flush brings a list that clears to a place where nothing was.
+        let mut gpu = gpu();
+        let physical = gpu.shared.memory.physical.clone();
+        let clear = send(0, 0x674, &[1]);
+        let words = clear.clone();
+        let mut null = NullRenderer::new(physical.clone(), move |call| {
+            if matches!(call, Call::Flush { .. }) {
+                (0..2).for_each(|at| physical.write(PAddr(0x2000 + at * 4), words[at as usize]));
+            }
+        });
+        null.newer.push(0x2004..0x2008);
+        gpu.shared.renderer = Queue::direct(Box::new(null));
+        put(&gpu, 0x1000, &[bind(), clear].concat());
+        let entry = |at: u32, size: u64, waits: u64| waits << 63 | size << 42 | u64::from(AT + at);
+        let first = entry(0x1000, bind().len() as u64 + 2, 0);
+        let written = entry(0x2000, 2, 0);
+        // The wait is at another entry, and one with work comes between.
+        for (entries, clears) in [
+            (vec![first, written], 1),
+            (vec![first, written, entry(0x4000, 1, 1), first, entry(0x4000, 1, 0), written], 4),
+        ] {
+            assert!(gpu.submit(Submit { channel: 1, entries, ..Submit::default() }));
+            gpu.run();
+            assert_eq!(gpu.shared.counts.clears, clears);
+        }
+    }
+
+    #[test]
     fn a_syncpoint_goes_up_and_lets_a_channel_go_on() {
         let mut gpu = gpu();
         list(&mut gpu, 1, &[bind(), send(0, 0x1c, &[2, 7 << 8]), send(0, 0x674, &[1])]);
@@ -2036,6 +2090,9 @@ mod tests {
         }
         fn wait_for_idle(&mut self) {}
         fn submit(&mut self) {}
+        fn newer(&mut self) -> Vec<Range<u64>> {
+            Vec::new()
+        }
         fn latest(&mut self, _: PAddr, _: &mut [u8]) -> bool {
             false
         }

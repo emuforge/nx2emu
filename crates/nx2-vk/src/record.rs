@@ -17,7 +17,7 @@ use ash::vk;
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, PAddr};
 
-use crate::gpu::{Error, Gpu, LIMIT, Named};
+use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Memory, Part, Purpose};
 
 const CHUNK: u64 = 8 << 20;
@@ -204,9 +204,9 @@ fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
     let (semaphores, values) = ([timeline], [value]);
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
     // SAFETY: the semaphore lives until the recorder is dropped, which ends the waiting thread first.
-    let result = unsafe { gpu.device.wait_semaphores(&info, LIMIT.as_nanos() as u64) };
+    let result = unsafe { gpu.device.wait_semaphores(&info, gpu.patience.as_nanos() as u64) };
     let result = match result {
-        Err(vk::Result::TIMEOUT) => Err(Error::NoAnswer("waiting for its work")),
+        Err(vk::Result::TIMEOUT) => Err(Error::NoAnswer("waiting for its work", gpu.patience)),
         other => other.named("vkWaitSemaphores"),
     };
     result.inspect_err(|error| gpu.check(error))
@@ -856,8 +856,8 @@ impl Recorder {
             // A fence that panicked has said so already.
             let _ = thread.join();
         }
-        !matches!(finished, Err(Error::NoAnswer(_)))
-            && !matches!(self.gpu.failure(), Some(Error::NoAnswer(_)))
+        !matches!(finished, Err(Error::NoAnswer(..)))
+            && !matches!(self.gpu.failure(), Some(Error::NoAnswer(..)))
     }
 
     /// Ends all work and destroys what is left, `rest` included. Without an answer from the card, everything stays, as it

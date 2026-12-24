@@ -137,6 +137,8 @@ pub struct HostProfile {
     pub subgroup32: bool,
     /// Descriptors can be indexed with a value that differs between invocations.
     pub nonuniform_indexing: bool,
+    /// A place between two texels can belong to either of them. On the console, and on NVIDIA's cards, it is the second.
+    pub blurred_edges: bool,
     /// Images can be read without naming their format.
     pub formatless_reads: bool,
     /// 32-bit floats can keep denormals (`shaderDenormPreserveFloat32`).

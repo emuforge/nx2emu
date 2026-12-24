@@ -1,6 +1,7 @@
 //! A renderer that draws nothing and writes down what it is asked. The front end is tested with it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use nx2_types::{COUNTER_HZ, Clock, Fence, PAddr};
@@ -63,12 +64,14 @@ pub struct NullRenderer<F> {
     record: F,
     clock: u64,
     time: Option<Arc<dyn Clock>>,
+    /// Where it says that memory is not up to date, for tests.
+    pub(crate) newer: Vec<Range<u64>>,
 }
 
 impl<F: FnMut(Call) + Send> NullRenderer<F> {
     /// One that writes payloads and inline data to `memory` and gives each call to `record`.
     pub fn new(memory: nx2_mem::PhysicalMemory, record: F) -> Self {
-        Self { memory, record, clock: 0, time: None }
+        Self { memory, record, clock: 0, time: None, newer: Vec::new() }
     }
 
     /// With the console's time in place of one that only counts up.
@@ -144,6 +147,9 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
     }
     fn latest(&mut self, _at: PAddr, _out: &mut [u8]) -> bool {
         false
+    }
+    fn newer(&mut self) -> Vec<Range<u64>> {
+        self.newer.clone()
     }
     fn flush(&mut self, at: PAddr, size: u64) {
         (self.record)(Call::Flush { at, size });

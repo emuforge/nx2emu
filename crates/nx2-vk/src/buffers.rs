@@ -203,6 +203,16 @@ impl Buffers {
         Some(is_pending)
     }
 
+    /// Where [`Buffers::latest`] would not find the bytes in guest memory.
+    pub fn newer(&self, recorder: &Recorder) -> Vec<Range<u64>> {
+        let mut all = self.on_card.clone();
+        self.drawn.iter().for_each(|range| all.add(range.clone()));
+        for write in &*recorder.writes.lock() {
+            all.add(write.at.0..write.at.0 + write.data.len() as u64);
+        }
+        all.all().collect()
+    }
+
     /// What guest memory has now, whatever the card may have, for telling about a step.
     pub fn peek(&self, at: PAddr, out: &mut [u8]) {
         self.guest.copy_out(at, out);
@@ -270,6 +280,23 @@ impl Buffers {
         }
         self.words.insert(at.0, (self.stamp(&range), words));
         Ok(words)
+    }
+
+    /// Whether the 32 bytes at an address are still those that [`Buffers::words`] gave, by the page's stamp first. A new stamp
+    /// of a page with the same words is noted.
+    pub fn is_still(
+        &mut self,
+        recorder: &mut Recorder,
+        (at, stamp, words): &mut (PAddr, u64, [u32; 8]),
+    ) -> Result<bool, Error> {
+        let range = at.0..at.0 + 32;
+        self.is_back(&range)?;
+        let now = self.stamp(&range);
+        if now == *stamp {
+            return Ok(true);
+        }
+        *stamp = now;
+        Ok(self.words(recorder, *at)? == *words)
     }
 
     /// A copy of the bytes from `at` on for the commands that are recorded next, which later writes do not change. `size` is

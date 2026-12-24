@@ -88,12 +88,14 @@ enum Command {
     CatchUp,
     Flush(PAddr, u64),
     Latest(PAddr, usize),
+    Newer,
     ReadFrame,
 }
 
 enum Answer {
     Done(bool),
     Latest(Option<Vec<u8>>),
+    Newer(Vec<Range<u64>>),
     Frame(Option<Frame>),
 }
 
@@ -164,7 +166,7 @@ struct Thread {
 }
 
 impl Thread {
-    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
+    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory, ending: Arc<AtomicBool>) -> Self {
         let (chunks, work) = sync_channel(WAITING);
         let (give, empty) = channel();
         let (answer, answers) = channel();
@@ -178,6 +180,7 @@ impl Thread {
             spaces: BTreeMap::new(),
             mirrors: Vec::new(),
             answer,
+            ending,
         };
         let idle = is_idle.clone();
         let thread = std::thread::Builder::new()
@@ -318,6 +321,7 @@ struct Worker {
     spaces: BTreeMap<u32, Space>,
     mirrors: Vec<Mirror>,
     answer: Sender<Answer>,
+    ending: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -409,6 +413,10 @@ impl Worker {
                 let is_known = renderer.latest(at, &mut out);
                 self.answer(Answer::Latest(is_known.then_some(out)));
             }
+            Command::Newer => {
+                let newer = renderer.newer();
+                self.answer(Answer::Newer(newer));
+            }
             Command::ReadFrame => {
                 let frame = renderer.read_frame();
                 self.answer(Answer::Frame(frame));
@@ -417,6 +425,12 @@ impl Worker {
     }
 
     fn engine(&mut self, it: Differences, work: Work, words: &[u32], bytes: &[u8]) {
+        if self.ending.load(Ordering::Relaxed) {
+            if let Work::Copy(_) = work {
+                self.answer(Answer::Done(true));
+            }
+            return;
+        }
         while self.mirrors.len() <= it.mirror {
             self.mirrors.push(Mirror::new());
         }
@@ -468,7 +482,7 @@ enum Way {
 }
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
-pub struct Queue(Way);
+pub struct Queue(Way, Arc<AtomicBool>);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
@@ -483,13 +497,19 @@ impl Queue {
     /// Calls the renderer on the thread that the front end is on.
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
-        Self(Way::Direct(renderer, Box::default()))
+        Self(Way::Direct(renderer, Box::default()), Arc::default())
     }
 
-    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped.
+    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped, but for [`Queue::ending`].
     #[must_use]
     pub fn with_thread(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
-        Self(Way::Thread(Box::new(Thread::new(renderer, physical))))
+        let ending = Arc::<AtomicBool>::default();
+        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending)
+    }
+
+    /// Set by whoever turns the console off: what is not drawn yet is left out then.
+    pub(crate) fn ending(&self) -> Arc<AtomicBool> {
+        self.1.clone()
     }
 
     pub(crate) fn draw(&mut self, state: &mut State<'_>, draw: &Draw<'_>) {
@@ -618,6 +638,16 @@ impl Queue {
             let Some(Answer::Latest(Some(bytes))) = answer else { return false };
             out.copy_from_slice(&bytes);
             true
+        })
+    }
+
+    pub(crate) fn newer(&mut self) -> Vec<Range<u64>> {
+        passed_on!(self, renderer => renderer.newer(), thread => {
+            // Without the thread nothing is written any more.
+            match thread.ask(Command::Newer) {
+                Some(Answer::Newer(newer)) => newer,
+                _ => Vec::new(),
+            }
         })
     }
 
@@ -751,6 +781,10 @@ mod tests {
             }
             out.fill(at.0 as u8);
             at.0 & 0x100 == 0
+        }
+        fn newer(&mut self) -> Vec<Range<u64>> {
+            self.note("newer".into());
+            vec![0..1, 2..3 + u64::from(self.calls)]
         }
         fn invalidate(&mut self, at: PAddr, size: u64) {
             self.note(format!("invalidate {at:?} {size}"));
@@ -903,6 +937,7 @@ mod tests {
                     assert_eq!(wait.recv(), Ok(step));
                 }
                 9 => answers.push(format!("{:?}", queue.read_frame())),
+                12 => answers.push(format!("{:?}", queue.newer())),
                 _ => {
                     let inline_indices = &step.to_le_bytes()[..random.next(5) as usize];
                     let kind = DrawKind::Array { first: step, count: 3 };
@@ -937,5 +972,33 @@ mod tests {
                 assert_eq!(direct, threaded, "seed {seed}, call {index}");
             }
         }
+    }
+
+    #[test]
+    fn nothing_is_drawn_any_more_once_it_ends_and_nobody_waits() {
+        let (seen, physical) = (Arc::new(Mutex::new(Vec::new())), PhysicalMemory::new(1 << 20));
+        let looks = Looks { seen: seen.clone(), calls: 0 };
+        let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
+        let memory = Memory { physical, device: None };
+        let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));
+        let mut dirty = Dirty::ALL;
+        let mut state = State {
+            registers: &registers,
+            dirty: &mut dirty,
+            bound: Bound::Threed(&constants),
+            root_tables: None,
+            number: 0,
+            space: None,
+            memory: &memory,
+        };
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        queue.flush(PAddr(0), 1);
+        let before = seen.lock().unwrap().len();
+        assert!(before >= 2);
+        queue.ending().store(true, Ordering::Relaxed);
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        assert!(queue.copy(&mut state, Copy2d::Blit));
+        drop(queue);
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }
