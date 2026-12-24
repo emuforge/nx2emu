@@ -203,6 +203,7 @@ impl Buffers {
     }
 
     /// The bytes from `at` on, for the processor's side of the renderer. It waits for the card where only that has them.
+    #[track_caller]
     pub fn read(
         &mut self,
         recorder: &mut Recorder,
@@ -577,6 +578,7 @@ impl Buffers {
     }
 
     /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
+    #[track_caller]
     pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
         let parts = self.on_card.within(range.clone());
         if parts.is_empty() {
@@ -614,6 +616,7 @@ impl Buffers {
     }
 
     /// Guest memory of the range has everything, payloads included, when it returns.
+    #[track_caller]
     pub fn flush(&mut self, recorder: &mut Recorder, at: PAddr, size: u64) -> Result<(), Error> {
         let range = at.0..at.0 + size;
         let waits = recorder.writes.lock().iter().any(|write| !common(write, &range).is_empty());

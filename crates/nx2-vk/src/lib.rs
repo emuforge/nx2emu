@@ -100,6 +100,8 @@ pub struct Report {
     pub made: [(u64, Duration); 2],
     /// What the card was given.
     pub given: Given,
+    /// Who waited for the card how often, and how long that took.
+    pub waits: BTreeMap<String, (u64, Duration)>,
 }
 
 /// Counts something that began at `start`.
@@ -280,7 +282,9 @@ impl VulkanRenderer {
         let made = [inner.programs.made, inner.draws.made];
         let (draws, launches) = (inner.report.draws, inner.report.launches);
         let given = Given { draws, launches, ..inner.recorder.given };
-        Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
+        let by = inner.recorder.waited_by.iter();
+        let waits = by.map(|(place, &count)| (place.to_string(), count)).collect();
+        Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
     }
 
     /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
@@ -934,10 +938,14 @@ impl Inner {
             // The second vertex program is always on.
             (index == 1 || regs.get(base) & 1 != 0).then(|| regs.address(base + 0x14))
         };
-        // The first vertex program, tessellation and geometry.
-        if [0, 2, 3, 4].into_iter().any(|index| program(index).is_some()) {
-            return self
-                .refuse("tessellation, geometry and two vertex programs are not supported yet");
+        const OTHERS: [(usize, &str); 4] = [
+            (0, "a first vertex program"),
+            (2, "a program for the control of tessellation"),
+            (3, "a program for the points of tessellation"),
+            (4, "a geometry program"),
+        ];
+        if let Some((_, what)) = OTHERS.iter().find(|&&(index, _)| program(index).is_some()) {
+            return self.refuse(&format!("{what} is not supported yet"));
         }
         let Some(vertex) = program(1) else { return Ok(()) };
         let vertex_at = vertex;

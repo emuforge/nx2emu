@@ -6,10 +6,12 @@
 //! Payloads are in one list, in order. Whoever has waited for the card writes those that are due before it writes anything
 //! newer to guest memory. So nobody has to wait for a fence's function, which can do anything.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::Location;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ash::vk;
 use nx2_mem::PhysicalMemory;
@@ -185,6 +187,8 @@ pub struct Recorder {
     /// What puts pixels in blocks, and takes them out.
     pub tiler: crate::astc::Program,
     pub given: Given,
+    /// Who waited for the card how often, and how long that took.
+    pub waited_by: BTreeMap<&'static Location<'static>, (u64, Duration)>,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -273,6 +277,7 @@ impl Recorder {
             astc: crate::astc::Decoder::default(),
             tiler: crate::astc::Program::default(),
             given: Given::default(),
+            waited_by: BTreeMap::new(),
         })
     }
 
@@ -590,12 +595,16 @@ impl Recorder {
     }
 
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
+    #[track_caller]
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
         let start = std::time::Instant::now();
         wait(&self.gpu, self.timeline, self.next - 1)?;
         self.given.waits += 1;
-        self.given.waited += start.elapsed().as_micros() as u64;
+        let time = start.elapsed();
+        self.given.waited += time.as_micros() as u64;
+        let by = self.waited_by.entry(Location::caller()).or_default();
+        *by = (by.0 + 1, by.1 + time);
         self.writes.apply(self.next - 1);
         Ok(())
     }
@@ -720,6 +729,7 @@ impl Recorder {
     }
 
     /// Records copies into a new buffer with `copy`, hands everything in, waits, and gives the bytes.
+    #[track_caller]
     pub fn read_back(
         &mut self,
         size: u64,
@@ -727,17 +737,20 @@ impl Recorder {
     ) -> Result<Vec<u8>, Error> {
         let mut buffer =
             self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Purpose::ReadBack)?;
-        let read = (|| {
-            let commands = self.commands()?;
+        let recorded = self.commands().and_then(|commands| {
             copy(&self.gpu.device, commands, buffer.handle);
             self.barrier(
                 (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
                 (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
-            )?;
-            self.finish()?;
-            // The card is done with the buffer, as `finish` has waited.
-            Ok(buffer.part.bytes(0..size).to_vec())
-        })();
+            )
+        });
+        // Not in a closure, which would be the caller that is noted.
+        let read = match recorded {
+            Ok(()) => self.finish(),
+            Err(why) => Err(why),
+        };
+        // The card is done with the buffer, as `finish` has waited.
+        let read = read.map(|()| buffer.part.bytes(0..size).to_vec());
         self.retire(Garbage::Buffer(buffer));
         read
     }
