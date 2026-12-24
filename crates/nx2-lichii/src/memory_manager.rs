@@ -400,7 +400,8 @@ impl MemoryManagers {
         manager.clone()
     }
 
-    /// The mappings of address space `space` changed (`ModifyGPUMemory`), which needs not be that of the bound channel.
+    /// Takes over the mappings of address space `space`, which needs not be that of the bound channel: the old ones in
+    /// `ModifyGPUMemory`, which comes before a change, and the new ones in [`nx2_gpu::Renderer::mappings_changed`].
     pub fn follow(&self, space: u32, front: front::MemoryManager<'_>) {
         if let Some(manager) = self.managers.get(&space) {
             manager.follow(front);
