@@ -1,5 +1,6 @@
 //! Address spaces: from a graphics address to memory.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use nx2_mem::PhysicalMemory;
@@ -28,6 +29,33 @@ pub struct Found {
     pub kind: u8,
 }
 
+/// How many ranges a space keeps near. Neighbours of 64 KiB have different places.
+const NEAR: usize = 1024;
+
+/// The ranges that were found last, each with the change that it was found at and its start. Many draws ask for the same
+/// few.
+struct Near(Box<[Cell<(u64, u64, Range)>]>);
+
+impl Default for Near {
+    fn default() -> Self {
+        let none = (u64::MAX, 0, Range { end: 0, target: None, kind: 0 });
+        Self(vec![Cell::new(none); NEAR].into())
+    }
+}
+
+impl Clone for Near {
+    /// A copy finds its own.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for Near {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Near")
+    }
+}
+
 /// The mappings of one address space. They are kept as ranges, so the size of a page does not matter.
 #[derive(Clone, Debug, Default)]
 pub struct Space {
@@ -35,6 +63,7 @@ pub struct Space {
     syncpoints: Option<GpuVa>,
     /// Goes up with each change.
     changes: u64,
+    near: Near,
 }
 
 impl Space {
@@ -122,7 +151,13 @@ impl Space {
     /// What is at an address.
     #[must_use]
     pub fn find(&self, at: GpuVa) -> Option<Found> {
-        let (&start, range) = self.ranges.range(..=at.0).next_back()?;
+        let near = &self.near.0[(at.0 >> 16) as usize % NEAR];
+        let (mut changes, mut start, mut range) = near.get();
+        if changes != self.changes || !(start..range.end).contains(&at.0) {
+            let found = self.ranges.range(..=at.0).next_back()?;
+            (changes, start, range) = (self.changes, *found.0, *found.1);
+            near.set((changes, start, range));
+        }
         (range.end > at.0).then(|| Found {
             target: range.target.map(|target| target + (at.0 - start)),
             left: range.end - at.0,

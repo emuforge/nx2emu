@@ -36,6 +36,9 @@ pub struct Tracker {
     /// The address spaces with a view for generated code, whose protection follows the state.
     views: Mutex<Vec<Weak<Space>>>,
     has_views: AtomicBool,
+    /// The watched pages that were written since [`Tracker::take_all_written`], and whether there are any.
+    journal: Mutex<Vec<usize>>,
+    has_written: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -50,6 +53,8 @@ impl Tracker {
             coming: Mutex::default(),
             views: Mutex::default(),
             has_views: AtomicBool::new(false),
+            journal: Mutex::default(),
+            has_written: AtomicBool::new(false),
         }
     }
 
@@ -76,6 +81,26 @@ impl Tracker {
     /// Calls `f` with each watched page of `range` that the guest wrote. Those are not watched any more.
     pub fn take_written(&self, range: Range<PAddr>, mut f: impl FnMut(PAddr)) {
         for page in self.pages_of(&range) {
+            let both = WATCHED | WRITTEN;
+            if self.pages[page].load(Ordering::Acquire) & both == both {
+                self.pages[page].fetch_and(!both, Ordering::SeqCst);
+                f(PAddr((page as u64) << PAGE_BITS));
+            }
+        }
+    }
+
+    /// [`Tracker::take_written`] for all of memory, in no order. It costs almost nothing when there is no such page.
+    pub fn take_all_written(&self, mut f: impl FnMut(PAddr)) {
+        if !self.has_written.load(Ordering::Acquire) {
+            return;
+        }
+        let pages = {
+            let mut journal = lock(&self.journal);
+            self.has_written.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *journal)
+        };
+        for page in pages {
+            // Some were taken or watched anew since.
             let both = WATCHED | WRITTEN;
             if self.pages[page].load(Ordering::Acquire) & both == both {
                 self.pages[page].fetch_and(!both, Ordering::SeqCst);
@@ -148,7 +173,12 @@ impl Tracker {
 
     #[cold]
     fn written(&self, page: usize) {
-        self.pages[page].fetch_or(WRITTEN, Ordering::SeqCst);
+        let old = self.pages[page].fetch_or(WRITTEN, Ordering::SeqCst);
+        if old & (WATCHED | WRITTEN) == WATCHED {
+            let mut journal = lock(&self.journal);
+            journal.push(page);
+            self.has_written.store(true, Ordering::Release);
+        }
         self.refresh(page..page + 1);
     }
 

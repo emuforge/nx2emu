@@ -16,7 +16,7 @@ const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 
 fn jit() -> Jit {
-    Jit::new(Options::default()).expect("a processor with BMI1, BMI2 and LZCNT")
+    Jit::new(Options::default()).expect("a processor that the recompiler is for")
 }
 
 /// A page of code, and one of data.
@@ -47,6 +47,7 @@ fn made_blocks_do_the_same_as_in_the_interpreter() {
 fn made_programs_do_the_same_as_in_the_interpreter() {
     let mut sums = made::Sums::default();
     made::compare_programs(&jit(), &made::programs(1, 2000), &mut sums);
+    made::compare_programs(&jit(), &made::loops(1, 2000), &mut sums);
     assert!(sums.wrong.is_empty(), "{sums}");
 }
 
@@ -166,6 +167,97 @@ fn six_cores_see_changed_code() {
         }
         stop.store(true, Ordering::Relaxed);
     });
+}
+
+/// Numbers that are made in parts, also with a part that comes later, is for 32 bits, or follows another change.
+#[test]
+fn numbers_in_parts_are_right() {
+    let movz = |d: u32, part: u32, n: u32| 0xd280_0000 | part << 21 | n << 5 | d;
+    let movn = |d: u32, part: u32, n: u32| 0x9280_0000 | part << 21 | n << 5 | d;
+    let movk = |d: u32, part: u32, n: u32| 0xf280_0000 | part << 21 | n << 5 | d;
+    let short = |word: u32| word & 0x7fff_ffff;
+    // add x3, x3, #1; adr x5, .; subs x9, x9, #1
+    let (add, adr, count) = (0x9100_0463, 0x1000_0005, 0xf100_0529);
+    let mut code = vec![movz(0, 0, 0x1234), movk(0, 1, 0x5678), movk(0, 3, 0x9abc), movk(0, 0, 1)];
+    code.extend([movn(1, 2, 0xff), movk(1, 0, 7), short(movk(1, 1, 8)), movk(1, 2, 9)]);
+    code.extend([short(movn(2, 0, 5)), short(movk(2, 1, 0x7777)), movk(2, 3, 0xffff)]);
+    code.extend([
+        movz(3, 0, 0xffff),
+        add,
+        movk(3, 1, 3),
+        movz(4, 0, 3),
+        movk(3, 0, 4),
+        adr,
+        movk(5, 2, 6),
+    ]);
+    code.extend([
+        movk(6, 1, 6),
+        short(movk(7, 0, 7)),
+        movz(8, 0, 1),
+        movz(31, 0, 5),
+        movk(31, 0, 5),
+        movk(8, 0, 2),
+    ]);
+    // b.ne to the start, and brk #0
+    code.extend([
+        count,
+        0x5400_0001 | (-(code.len() as i32 + 1) as u32 & 0x7_ffff) << 5,
+        0xd420_0000,
+    ]);
+    let space = space_with(&code);
+    let run = |cpu: &mut dyn Cpu| {
+        let mut t = at(CODE);
+        (t.x[6], t.x[7], t.x[9]) = (u64::MAX, u64::MAX, 3);
+        (cpu.run(&mut t, 1000), t.pc, t.x)
+    };
+    let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+    assert_eq!(expected.0, Exit::Breakpoint(0));
+    assert_eq!(expected.2[0], 0x9abc_0000_5678_0001);
+    assert_eq!(run(&mut *jit().core(&space, Arc::new(Still))), expected);
+}
+
+/// Accesses with vector registers do not leave generated code.
+#[test]
+fn vector_accesses_are_translated() {
+    // ldr q0, [x0]; ldp q1, q2, [x0]; ldr s3, [x0, #4]; ldr d4, [x0], #8; ldur q5, [x0, #-8]; str q0, [x0, x1];
+    // ld1 {v6.4s}, [x0]; stp d1, d2, [x0]; brk #0
+    let code = [
+        0x3dc0_0000,
+        0xad40_0801,
+        0xbd40_0403,
+        0xfc40_8404,
+        0x3cdf_8005,
+        0x3ca1_6800,
+        0x4c40_7806,
+        0x6d00_0801,
+        0xd420_0000,
+    ];
+    let jit = jit();
+    let mut t = at(CODE);
+    (t.x[0], t.x[1]) = (DATA, 64);
+    assert_eq!(jit.core(&space_with(&code), Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
+    assert_eq!(jit.counts().interpreted(), []);
+}
+
+/// The flags are overwritten behind the jump, but not before a load that faults.
+#[test]
+fn a_fault_behind_a_jump_shows_the_flags() {
+    // cmp x1, #1; b.eq end; ldr x2, [x0]; cmp x1, #0; brk #0; end: brk #1. And: cmp x1, #1; b 0x1100, with the same there.
+    let straight = [0xf100_043f, 0x5400_0080, 0xf940_0002, 0xf100_003f, 0xd420_0000, 0xd420_0020];
+    let far = [0xf100_043f, 0x5400_07e1, 0xd420_0020];
+    let behind = [0xf940_0002, 0xf100_003f, 0xd420_0000];
+    for code in [&straight[..], &far] {
+        let space = space_with(code);
+        write(&space, 0x100, &behind);
+        let (mut one, mut other) =
+            (Interpreter::new(space.clone(), Arc::new(Still)), jit().core(&space, Arc::new(Still)));
+        let (mut expected, mut t) = (at(CODE), at(CODE));
+        (expected.x[0], t.x[0]) = (0x7000, 0x7000);
+        let exit = one.run(&mut expected, 100);
+        assert!(matches!(exit, Exit::MemoryFault(_)));
+        assert_eq!(other.run(&mut t, 100), exit);
+        assert_eq!((t.pc, t.nzcv), (expected.pc, expected.nzcv));
+    }
 }
 
 /// A loop that only ends when the function in it has changed, and that has nearly no end of instructions to do.

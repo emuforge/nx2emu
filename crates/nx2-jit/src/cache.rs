@@ -19,8 +19,8 @@ use nx2_cpu::ThreadContext;
 use crate::Counts;
 use crate::trace::{JUMPS, Trace};
 use crate::translate::{
-    self, Atomic, ENTRIES, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC, WORD_BUDGET, WORD_COUNTS,
-    WORD_MXCSR, WORD_OUTSIDE, WORD_SPACE, WORD_STACK, WORDS,
+    self, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC, WORD_BUDGET,
+    WORD_COUNTS, WORD_MXCSR, WORD_NUMBERS, WORD_OUTSIDE, WORD_SPACE, WORD_STACK, WORDS,
 };
 
 /// A block has one for each conditional jump, and one at its end.
@@ -50,6 +50,9 @@ impl Table {
         let entries = (0..WORDS).map(|_| AtomicU64::new(0)).collect();
         let table = Self { entries, inside: AtomicBool::new(false) };
         table.clear(0);
+        for (word, number) in table.entries[WORD_NUMBERS..].iter().zip(NUMBERS) {
+            word.store(number, Relaxed);
+        }
         table
     }
 

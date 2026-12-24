@@ -165,6 +165,8 @@ struct Inner {
     telling: Option<Telling>,
     /// The first colour target of the last draw or clear.
     last: Option<targets::Index>,
+    /// [`Targets::owned`] when the buffers were told last.
+    owned: u64,
     log: Log,
     said: HashSet<String>,
 }
@@ -226,6 +228,7 @@ impl VulkanRenderer {
             report: Report::default(),
             telling: None,
             last: None,
+            owned: 0,
             log,
             said: HashSet::new(),
         };
@@ -383,9 +386,10 @@ impl Inner {
                 break;
             }
             let target = self.targets.target(index);
-            if target.only_here {
+            let can_be_stored = target.can_be_stored();
+            if self.targets.is_only_here(index) {
                 // It would be lost.
-                if !target.can_be_stored() {
+                if !can_be_stored {
                     continue;
                 }
                 self.store(index)?;
@@ -402,18 +406,26 @@ impl Inner {
 
     /// Writes the images that have something of a range to guest memory.
     fn bring_back(&mut self, range: &Range<u64>) -> Result<(), Error> {
-        for index in self.targets.newer(range) {
-            self.store(index)?;
+        if self.buffers.is_drawn(range) {
+            for index in self.targets.newer(range) {
+                self.store(index)?;
+            }
         }
         Ok(())
     }
 
+    /// Tells the buffers what only images have, when that has changed.
+    fn note_owners(&mut self) {
+        if std::mem::replace(&mut self.owned, self.targets.owned) != self.targets.owned {
+            self.buffers.set_drawn(self.targets.only_here());
+        }
+    }
+
     fn store(&mut self, index: targets::Index) -> Result<(), Error> {
         self.spread();
-        let target = self.targets.target(index);
-        let shape = target.shape;
-        target.only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        let shape = self.targets.target(index).shape;
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
         let name = shape.name();
@@ -458,8 +470,6 @@ impl Inner {
     fn spread(&mut self) {
         for range in self.buffers.changes() {
             self.targets.written(&range);
-            self.programs.written(&range);
-            self.draws.written(&range);
         }
     }
 
@@ -605,24 +615,26 @@ impl Inner {
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
-        let place = self.targets.target(index).place.clone();
-        place.memory().iter().for_each(|range| self.buffers.look(range));
+        self.buffers.look();
         self.spread();
         for other in self.targets.newer_than(index) {
+            let place = self.targets.target(index).place.clone();
             let target = self.targets.target(other);
             if all && target.place.is_in(&place) {
                 // Nobody can see it any more.
                 target.drop_content();
+                self.targets.set_only_here(other, false);
             } else {
                 self.store(other)?;
             }
         }
-        self.buffers.drawn = self.targets.only_here();
+        self.note_owners();
+        let was_drawn = self.targets.is_only_here(index);
         let target = self.targets.target(index);
         if !target.is_stale() {
             return Ok(());
         }
-        let was_drawn = target.only_here;
+        let place = target.place.clone();
         if target.sparse.is_some() {
             return self.refresh_parts(index, was_drawn);
         }
@@ -631,8 +643,8 @@ impl Inner {
             place.memory().iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
-        target.only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
@@ -654,12 +666,12 @@ impl Inner {
     /// Loads what may be newer of a target that has memory only in parts.
     fn refresh_parts(&mut self, index: targets::Index, was_drawn: bool) -> Result<(), Error> {
         let room = Room { most: self.room, taken: self.targets.sparse_bytes() };
-        self.targets.target(index).only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let loaded = target.load_parts(&mut self.recorder, &mut self.buffers, room);
-        target.only_here = was_drawn;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, was_drawn);
+        self.note_owners();
         if loaded?.refused != 0 {
             self.say(format!(
                 "graphics card: textures that have memory only in parts have {} MiB, and more of them are zeros",
@@ -682,7 +694,7 @@ impl Inner {
             self.last = Some(index);
         }
         self.targets.draw_to(index);
-        self.buffers.drawn = self.targets.only_here();
+        self.note_owners();
     }
 
     /// The part of a target that a clear writes, or `None` when that is nothing.
@@ -1028,12 +1040,6 @@ impl Inner {
         if area.is_empty() || layers == 0 {
             return Ok(());
         }
-        for &(index, _) in &all {
-            if uses.images.iter().any(|it| it.index == index) {
-                return self
-                    .refuse("it reads a texture that it draws to, which is not supported yet");
-            }
-        }
         // What was given out before buffers became one, or before work was handed in, is out of date.
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
@@ -1045,6 +1051,26 @@ impl Inner {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
             }
         };
+        let is_read = |index| uses.images.iter().any(|it| it.index == index);
+        for (index, target) in colours.iter_mut().enumerate() {
+            let blend = &mut fixed.blends[index];
+            // A colour that the program does not give is not written.
+            if outputs >> (index * 4) & 0xf == 0 {
+                blend.mask = vk::ColorComponentFlags::empty();
+            }
+            if target.is_some_and(|(to, ..)| is_read(to)) {
+                if !blend.mask.is_empty() {
+                    return self.refuse("it reads a colour target that it writes");
+                }
+                *target = None;
+            }
+        }
+        // While a program reads the depths, they can be tested, but not written.
+        let writes_depth = fixed.writes_depth();
+        let read_depth = depth.map(|(to, ..)| to).filter(|&to| is_read(to));
+        if read_depth.is_some() && writes_depth {
+            return self.refuse("it reads a depth target that it writes");
+        }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
                 "  vertex program {} at {vertex_at:x?}, pixel program {:?} at {:x?}",
@@ -1065,10 +1091,6 @@ impl Inner {
         let mut to = Attachments { colours: Vec::new(), depth: None, area, layers };
         for (index, target) in colours.iter().enumerate() {
             let blend = &mut fixed.blends[index];
-            // A colour that the program does not give is not written.
-            if outputs >> (index * 4) & 0xf == 0 {
-                blend.mask = vk::ColorComponentFlags::empty();
-            }
             let Some((target, surface, format)) = *target else {
                 key.colours.push(vk::Format::UNDEFINED);
                 to.colours.push(vk::ImageView::null());
@@ -1094,25 +1116,31 @@ impl Inner {
             )?);
         }
         if let Some((target, surface, format)) = depth {
-            self.drawn_to(target);
+            if writes_depth {
+                self.drawn_to(target);
+            }
             let target = self.targets.target(target);
             let view = target.view(&self.recorder, format, surface.first_layer, layers)?;
-            to.depth = Some((view, format::aspects(format)));
+            // The layout for reading stays until something is written, as a change ends the rendering.
+            let reading = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            let layout = if read_depth.is_some() || !writes_depth && target.layout() == reading {
+                reading
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
+            to.depth = Some((view, format::aspects(format), layout));
         }
-        self.arrange(&uses, constants.iter_mut().flatten())?;
+        self.arrange(&uses, constants.iter_mut().flatten(), read_depth)?;
         if std::mem::take(&mut self.stores_wait) {
             self.recorder.full_barrier()?;
         }
         if !self.recorder.is_drawing(&to) {
-            for (index, _) in all {
-                let target = self.targets.target(index);
-                let layout = if format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR
-                {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                };
-                target.set_layout(&mut self.recorder, layout)?;
+            for &(index, ..) in colours.iter().flatten() {
+                let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
+            }
+            if let (Some((index, ..)), Some((.., layout))) = (depth, to.depth) {
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
         }
         self.draws.record(
@@ -1206,9 +1234,8 @@ impl Inner {
         if offset + 4 > size || left < 4 || !self.buffers.has(from, 4) {
             return Ok(None);
         }
-        let mut word = [0; 4];
-        self.buffers.read(&mut self.recorder, from, &mut word)?;
-        Ok(Some(u32::from_le_bytes(word)))
+        let words = self.buffers.words(&mut self.recorder, PAddr(from.0 & !31))?;
+        Ok(Some(words[(from.0 as usize & 31) / 4]))
     }
 
     /// The memory behind a pointer in a constant buffer, from where the program counts.
@@ -1444,31 +1471,34 @@ impl Inner {
         })
     }
 
-    /// Brings the images that programs use into their layouts. Nothing may load or store one after this.
+    /// Brings the images that programs use into their layouts, one of which can be the depth target of the draw. Nothing
+    /// may load or store one after this.
     fn arrange<'a>(
         &mut self,
         uses: &Uses,
         bound: impl Iterator<Item = &'a mut Bound>,
+        depth: Option<targets::Index>,
     ) -> Result<(), Error> {
-        let general = vk::ImageLayout::GENERAL;
         let mut views = Vec::new();
         for (at, it) in uses.images.iter().enumerate() {
             let is_same = |other: &ImageUse| other.index == it.index;
             let layout = if uses.images.iter().any(|other| is_same(other) && other.is_image) {
-                views.push(it.view);
-                general
+                vk::ImageLayout::GENERAL
+            } else if depth == Some(it.index) {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
             } else {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             };
+            views.push((it.view, layout));
             if !uses.images[..at].iter().any(is_same) {
                 self.targets.target(it.index).set_layout(&mut self.recorder, layout)?;
             }
         }
         for bound in bound {
             if let Bound::Texture(view, _, layout) = bound
-                && views.contains(view)
+                && let Some((_, wanted)) = views.iter().find(|(it, _)| it == view)
             {
-                *layout = general;
+                *layout = *wanted;
             }
         }
         Ok(())
@@ -1528,7 +1558,7 @@ impl Inner {
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
         }
-        self.arrange(&uses, bound.iter_mut())?;
+        self.arrange(&uses, bound.iter_mut(), None)?;
         self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);

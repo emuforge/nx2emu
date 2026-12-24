@@ -281,7 +281,7 @@ pub fn fits(gpu: &Gpu, shape: &Shape, usage: vk::ImageUsageFlags) -> bool {
         && shape.tiles.pitch == 0
         && format::aspects(shape.format) == vk::ImageAspectFlags::COLOR
         && gpu.sparse.is_some_and(|sparse| bytes.end - bytes.start <= sparse.space)
-        && gpu.can_be_sparse(format::on_card(shape.format), usage)
+        && gpu.can_be_sparse(shape.on_card(), usage)
 }
 
 /// The flags that such an image is made with.
@@ -487,12 +487,15 @@ pub fn copy(
 pub fn decode(
     recorder: &mut Recorder,
     image: vk::Image,
-    format: vk::Format,
+    shape: &Shape,
     (blocks, copy): (vk::Buffer, vk::BufferImageCopy),
 ) -> Result<(), Error> {
     let size = [copy.image_extent.width, copy.image_extent.height];
     let from = (blocks, copy.buffer_offset);
-    let (pixels, offset) = crate::astc::decode(recorder, from, size, format::block(format))?;
+    let (pixels, offset) = {
+        let side = format::block(shape.format);
+        crate::astc::decode(recorder, from, size, side, shape.is_encoded())?
+    };
     let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
     let commands = recorder.commands()?;
     let copy = [copy.buffer_offset(offset)];
@@ -562,11 +565,18 @@ impl Sparse {
             .base_mip_level(block.level)
             .level_count(if block.level < grid.tail { 1 } else { vk::REMAINING_MIP_LEVELS })
             .layer_count(1)];
-        if format::block(format::on_card(shape.format)) == [1, 1] {
+        if format::block(shape.on_card()) == [1, 1] {
             let zero = vk::ClearColorValue::default();
             // SAFETY: the image lives until the commands are done, was made to be copied to, and is in this layout.
             unsafe {
                 recorder.gpu.device.cmd_clear_color_image(commands, image, to, &zero, &range);
+            }
+        } else if shape.is_encoded() {
+            // Blocks of zeros are errors in ASTC, which become zeros.
+            for (layer, level, rect) in grid.content(shape, block) {
+                let (buffer, offset) = recorder.upload(area(&rect) as u64, |out| out.fill(0))?;
+                let copy = copy(shape, layer, level, &rect, offset);
+                decode(recorder, image, shape, (buffer, copy))?;
             }
         } else {
             let content = grid.content(shape, block);
@@ -705,7 +715,7 @@ impl Sparse {
                     self.bind(recorder, image, shape, &mut fresh)?;
                     if format::is_decoded(shape.format) {
                         for (buffer, copy) in copies {
-                            decode(recorder, image, shape.format, (buffer, copy))?;
+                            decode(recorder, image, shape, (buffer, copy))?;
                         }
                         break loaded;
                     }

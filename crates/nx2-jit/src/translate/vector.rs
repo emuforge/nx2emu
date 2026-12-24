@@ -1,17 +1,17 @@
 //! Vector registers and floating point. V registers stay in the thread's context, and XMM0 to XMM3 are only used inside of
 //! an instruction.
 //!
-//! The host rounds as FPCR 0 asks for, and its flags become those of FPSR when generated code returns. Two results are for
-//! the interpreter: NaN, as the hosts' choices differ, and the smallest normal number, where it depends on the processor
-//! whether that was an underflow. So is everything with another FPCR.
+//! The host's MXCSR is set for the guest's FPCR, and its flags become those of FPSR when generated code returns. Three
+//! results are for the interpreter: NaN, as the hosts' choices differ, infinity, which [`Block::check_number`] explains, and
+//! the smallest normal number, where it depends on the processor whether that was an underflow. The interpreter's function is then called without leaving the block.
 
 use std::mem::offset_of;
 
 use nx2_cpu::{Op, ThreadContext};
 
 use super::{
-    Address, Block, CC_ALWAYS, Cold, Flags, RAX, RCX, RDI, RDX, Reg, WORD_OUTSIDE, bit, bits,
-    integer, sign_extend,
+    Address, Block, CC_ALWAYS, Cold, Flags, RAX, RCX, RDI, RDX, Reg, WORD_NUMBERS, WORD_OUTSIDE,
+    bit, bits, integer, sign_extend,
 };
 
 /// A number's format, for scalars and lanes.
@@ -38,7 +38,7 @@ impl Format {
 const NOT_BELOW: u8 = 3;
 const EQUAL: u8 = 4;
 const NOT_EQUAL: u8 = 5;
-const ABOVE: u8 = 7;
+const ABOVE_OR_EQUAL: u8 = 3;
 const NEGATIVE: u8 = 8;
 const PARITY: u8 = 10;
 
@@ -84,8 +84,8 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::FcmeqZero
         | Op::FcmleZero
         | Op::FcmltZero => !bit(word, 20),
-        // Of signed numbers with 32 bits.
-        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22) && !bit(word, 29) && !bit(word, 28),
+        // To numbers with 32 bits.
+        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22) && !bit(word, 28),
         Op::FaddpScalar => bit(word, 29),
         _ => integer::can(op, word),
     }
@@ -127,6 +127,10 @@ fn modified_immediate(word: u32) -> u64 {
 }
 
 impl Block {
+    pub(super) fn fpsr() -> Address {
+        Address { base: RDI, index: None, offset: offset_of!(ThreadContext, fpsr) as i32 }
+    }
+
     /// Byte `at` of Vn in the context.
     pub(super) fn v(n: u32, at: u32) -> Address {
         let offset = offset_of!(ThreadContext, v) as u32 + 16 * n + at;
@@ -192,11 +196,21 @@ impl Block {
     fn arithmetic(&mut self) {
         self.clobber();
         self.before = self.held;
-        // TEST with the byte that says whether small numbers become zero.
-        let fpcr = offset_of!(ThreadContext, fpcr) as i32;
-        self.rm(0, false, 0xf6, 0, Address { base: RDI, index: None, offset: fpcr + 3 }, false);
-        self.byte(1);
-        self.give_up(NOT_EQUAL);
+        // The host can stop at a small number.
+        self.place();
+    }
+
+    /// Four times the same 32 bits. Changes RAX.
+    fn four(&mut self, to: Reg, value: u64) {
+        self.number(RAX, value | value << 32);
+        self.xmm_from(to, RAX);
+        self.sse(0x66, false, 0x0f6c, to, to); // PUNPCKLQDQ
+    }
+
+    /// Stops at a small number in XMM0 when FPCR wants it to be zero. Most arithmetic does that by itself. Changes XMM1.
+    fn stop_at_small(&mut self, vector: bool, f: Format) {
+        self.sse(0, false, 0x0f57, 1, 1);
+        self.sse(if vector { f.vector() } else { f.scalar() }, false, 0x0f58, 1, 0); // ADDPS or ADDSS
     }
 
     /// The interpreter does this instruction when the host's condition holds.
@@ -205,48 +219,43 @@ impl Block {
         self.given_up.push(self.code.len());
     }
 
-    /// Goes to the interpreter when the number in XMM0 is NaN or the smallest normal one. Changes RAX and RCX.
+    /// Goes to the interpreter when the number in XMM0 is NaN, infinite or the smallest normal one. The host says nothing of a
+    /// small operand next to an infinite one, whose product is NaN when FPCR wants the small one to be zero. Changes RAX and
+    /// RCX.
     fn check_number(&mut self, f: Format) {
         let double = f == Double;
         self.sse(0x66, double, 0x0f7e, 0, RAX);
         self.rr(double, 0x03, RAX, RAX); // The sign goes.
-        let (smallest, infinity) = if double {
-            (0x20_0000_0000_0000, 0xffe0_0000_0000_0000)
+        if double {
+            self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 13), false);
+            self.give_up(EQUAL);
+            self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 12), false);
         } else {
-            (0x100_0000, 0xff00_0000)
-        };
-        self.number(RCX, smallest);
-        self.rr(double, 0x3b, RAX, RCX);
-        self.give_up(EQUAL);
-        self.number(RCX, infinity);
-        self.rr(double, 0x3b, RAX, RCX);
-        self.give_up(ABOVE);
+            self.ri(false, 7, RAX, 0x0100_0000);
+            self.give_up(EQUAL);
+            self.ri(false, 7, RAX, 0xff00_0000_u32 as i32);
+        }
+        self.give_up(ABOVE_OR_EQUAL);
     }
 
-    /// The same for each number in XMM0. Also changes XMM2 and XMM3.
+    /// The same for each number in XMM0. Changes XMM2 and XMM3.
     fn check_vector(&mut self, f: Format) {
         let double = f == Double;
-        self.sse(0, false, 0x0f28, 2, 0);
-        self.sse(f.vector(), false, 0x0fc2, 2, 2); // CMPUNORDPS
-        self.byte(3);
-        self.sse(0, false, 0x0f50, RAX, 2);
-        self.sse(0, false, 0x0f28, 2, 0);
-        // PSLLD or PSLLQ by 1.
-        self.sse(0x66, false, if double { 0x0f73 } else { 0x0f72 }, 6, 2);
-        self.byte(1);
-        self.number(RCX, if double { 0x20_0000_0000_0000 } else { 0x100_0000 });
-        self.sse(0x66, double, 0x0f6e, 3, RCX);
-        self.sse(0x66, false, 0x0f70, 3, 3); // PSHUFD
-        self.byte(if double { 0x44 } else { 0 });
-        if double {
-            // PCMPEQQ
-            self.code.extend([0x66, 0x0f, 0x38, 0x29, 0xda]);
-        } else {
-            self.sse(0x66, false, 0x0f76, 3, 2);
-        }
-        self.sse(0, false, 0x0f50, RCX, 3);
-        self.rr(false, 0x0b, RAX, RCX);
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        self.with_table(1, 0xdb, 2, 0, first); // VPAND
+        // VPCMPGTQ or VPCMPGTD, and VPCMPEQQ or VPCMPEQD
+        let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
+        self.with_table(map, greater, 3, 2, first + 2);
+        self.with_table(map, equal, 2, 2, first + 4);
+        self.sse(0x66, false, 0x0feb, 2, 3); // POR
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST
         self.give_up(NOT_EQUAL);
+    }
+
+    /// An AVX instruction for 128 bits, with two words of the core's table.
+    fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
+        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x87 | to << 3]);
+        self.code.extend((8 * word as i32).to_le_bytes());
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.
@@ -265,6 +274,7 @@ impl Block {
             self.load_all();
             self.flags = Flags::Memory;
             self.checked = 0;
+            self.known = [None; 64];
             return;
         }
         self.translated(op, word);
@@ -565,15 +575,27 @@ impl Block {
             }
             Op::Fcvtzs => {
                 self.load_vector(0, if bit(word, 30) { 16 } else { 8 }, Self::v(n, 0));
-                self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
-                // What the host gives for all that does not fit.
-                self.number(RAX, 0x8000_0000_8000_0000);
-                self.xmm_from(1, RAX);
-                self.sse(0x66, false, 0x0f6c, 1, 1);
-                self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
-                self.sse(0, false, 0x0f50, RAX, 1);
-                self.rr(false, 0x85, RAX, RAX);
-                self.give_up(NOT_EQUAL);
+                if bit(word, 29) {
+                    // From 0 to the last number below 2^31. The host's flags would be wrong for others.
+                    self.four(1, 0x4eff_ffff);
+                    self.sse(0, false, 0x0f28, 2, 0);
+                    self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xd1]); // PMAXUD
+                    self.sse(0x66, false, 0x0f76, 1, 2); // PCMPEQD
+                    self.sse(0, false, 0x0f50, RAX, 1);
+                    self.ri(false, 7, RAX, 15);
+                    self.give_up(NOT_EQUAL);
+                    self.stop_at_small(true, f);
+                    self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
+                } else {
+                    self.stop_at_small(true, f);
+                    self.sse(0xf3, false, 0x0f5b, 0, 0);
+                    // What the host gives for all that does not fit.
+                    self.four(1, 0x8000_0000);
+                    self.sse(0x66, false, 0x0f76, 1, 0);
+                    self.sse(0, false, 0x0f50, RAX, 1);
+                    self.rr(false, 0x85, RAX, RAX);
+                    self.give_up(NOT_EQUAL);
+                }
             }
             Op::FsqrtScalar => {
                 self.number_of(0, n, f);
@@ -620,6 +642,7 @@ impl Block {
             Op::FcvtInt => {
                 let long = bit(word, 31);
                 self.number_of(0, n, f);
+                self.stop_at_small(false, f);
                 self.sse(scalar, long, 0x0f2c, RAX, 0);
                 // What the host gives for all that does not fit.
                 self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
@@ -633,6 +656,7 @@ impl Block {
                 self.number_of(0, n, f);
                 // Even, up, down, zero, and twice the mode of FPCR. Only FRINTX says that it was not exact.
                 let mode = [8, 10, 9, 11, 0, 0, 4, 12][bits(word, 15, 3) as usize];
+                self.stop_at_small(false, f);
                 self.round(f, 0, 0, mode);
                 self.check_number(f);
             }
@@ -725,6 +749,7 @@ impl Block {
         let (long, unsigned) = (bit(word, 31), bit(word, 16));
         let (scalar, wide) = (f.scalar(), f == Double);
         self.number_of(0, n, f);
+        self.stop_at_small(false, f);
         self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
         if unsigned && long {
             self.sse(0x66, wide, 0x0f7e, 1, RAX);

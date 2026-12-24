@@ -265,7 +265,7 @@ fn what_was_drawn_is_copied_on_the_card_also_into_a_level_of_an_array() {
         let to = Image { at: 0x80_0000 + layer, height, ..from };
         bench.blit(&mut blit(&from, &to, CORNER, [8, 4, 20, 10], [0; 2], [ONE; 2]));
         assert_eq!(bench.images(), images, "the level is a part of the array");
-        assert!(lock(&bench.renderer.inner).targets.target(array).only_here);
+        assert!(lock(&bench.renderer.inner).targets.is_only_here(array));
         let after = bench.memory();
         for y in 0..48 {
             for x in 0..64 {
