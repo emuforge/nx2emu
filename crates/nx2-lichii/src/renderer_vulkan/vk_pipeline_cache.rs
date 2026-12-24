@@ -1998,8 +1998,8 @@ impl PipelineCache {
         stop_loading: &AtomicBool,
         callback: &mut DiskResourceLoadCallback,
     ) {
-        if title_id == 0 {
-            // agnostic: 0 is no title, which keeps nothing on the disk
+        let no_title = title_id == 0; // agnostic: 0 is no title, which keeps nothing on the disk
+        if no_title {
             return;
         }
         if !self.pipeline_cache_filename.as_os_str().is_empty() {
