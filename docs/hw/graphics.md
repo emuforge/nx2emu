@@ -49,6 +49,11 @@ and Lichii compares without going around.
 A method that the class's header has no name for, and every use that is not understood, is counted by its name and
 number. `--strict` stops at the first.
 
+A queue of Mario Kart World has two pages for its progress. Its compute launches and 3D semaphores write the first
+page, which channels wait on, and the channel's own semaphores write other counters into the second. In the two
+recordings below each such release is one higher than the one before it, and no channel waits for a value of the first
+page that they do not reach. Lichii copies the second page to the first. That is not needed here, and not done.
+
 ## Address spaces
 
 `space.rs` keeps mappings as ranges with a page kind. A sparse range reads as zero, and writes to it go nowhere. In
