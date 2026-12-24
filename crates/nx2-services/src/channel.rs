@@ -100,6 +100,7 @@ impl Channel {
         const DEPTH_BUFFER: u16 = call(b'H', 0xb);
         const NOTIFIER: u16 = call(b'H', 0xc);
         const PRIORITY: u16 = call(b'H', 0xd);
+        const ERROR: u16 = call(b'H', 0x16);
         const LIST: u16 = call(b'H', 0x1a);
         const SUBMIT: u16 = call(b'H', 0x1b);
         const TIME_SLICE: u16 = call(b'H', 0x1d);
@@ -121,6 +122,12 @@ impl Channel {
             FIRST_CALL => data.word(0).map(|value| {
                 journal.once(format!("channel call 'H' 0x20 with {value:#x} is not understood"));
             }),
+            // The kind of the error, then 31 words about it (switchbrew.org, NV services). 0 is none: `nx2-gpu` stops no
+            // channel. A game asks when a fence takes too long.
+            ERROR => {
+                journal.once("a game asks for the error of a channel, and there is none".into());
+                data.put(0, &[0; 32])
+            }
             CLASS => self.class(data),
             NOTIFIER => self.set_notifier(data),
             LIST => self.make_list(data),

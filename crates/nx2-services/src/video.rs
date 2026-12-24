@@ -1,7 +1,7 @@
 //! `nx2:vdec` and `nx2:vdecsvc`: movies. A game takes the packets out of its own file, sends them here, lends images for the
 //! pictures, and is told by a syncpoint when there is a picture in one.
 //!
-//! The commands and what they mean are from Lichii. What turns packets into pictures is a [`Decoder`].
+//! The commands and what they mean are from Lichii. `nx2-video` turns the packets into pictures.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -10,6 +10,7 @@ use std::time::Duration;
 use nx2_gpu::Syncpoints;
 use nx2_kernel::ipc::{EventId, KernelCalls, Object, Signal};
 use nx2_types::{Fence, ResultCode};
+use nx2_video::{Decoder, Picture};
 
 use crate::framework::{Answer, Call, Command, Interface, Journal, Out, done, event, real};
 use crate::framework::{fixed, guess, results};
@@ -26,24 +27,6 @@ const EMPTY: ResultCode = ResultCode(0x1c_286f);
 const MOST_PACKETS: usize = 24;
 /// Pictures that are kept while no image is free.
 const MOST_AHEAD: usize = 2;
-
-/// A picture with 8 bits for each sample, and color at half the width and height.
-pub(crate) struct Picture {
-    pub width: u32,
-    pub height: u32,
-    /// Rows of `width` samples.
-    pub luma: Vec<u8>,
-    /// Rows of pairs, blue first. There is one for each two samples of a row, and an odd one has its own.
-    pub color: Vec<u8>,
-}
-
-/// What turns the packets of a movie into pictures.
-pub(crate) trait Decoder: Send {
-    /// Decodes a packet, and gives the pictures that it shows: mostly one, and none for a hidden one.
-    fn decode(&mut self, packet: &[u8]) -> Result<Vec<Picture>, String>;
-    /// Forgets what came before. The next packet begins a new movie or another place in it.
-    fn reset(&mut self);
-}
 
 /// Makes a decoder for a name such as `video/vp9`, when there is one.
 pub(crate) type Decoders = Arc<dyn Fn(&str) -> Option<Box<dyn Decoder>> + Send + Sync>;

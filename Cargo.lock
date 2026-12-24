@@ -1502,6 +1502,7 @@ dependencies = [
  "nx2-kernel",
  "nx2-mem",
  "nx2-types",
+ "nx2-video",
 ]
 
 [[package]]
@@ -1516,6 +1517,13 @@ dependencies = [
 [[package]]
 name = "nx2-types"
 version = "0.1.0"
+
+[[package]]
+name = "nx2-video"
+version = "0.1.0"
+dependencies = [
+ "vp9dec",
+]
 
 [[package]]
 name = "nx2-vk"
@@ -2620,6 +2628,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vp9dec"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d40653c28c684be5c7e2ac7178ce6125bcb0059ce541f86d52bddcf6c2e0bc"
 
 [[package]]
 name = "walkdir"
