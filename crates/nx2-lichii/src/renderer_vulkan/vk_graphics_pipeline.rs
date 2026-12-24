@@ -1,1 +1,5056 @@
 //! `video_core/renderer_vulkan/vk_graphics_pipeline` (.h and .cpp) of Lichii.
+//!
+//! What the build job or a recorded command uses of the pipeline lies in [`Shared`], as they may outlive the call that made
+//! them. `Configure` gets what the C++ class refers to with each call, and the engines with it. The descriptor allocators are
+//! made at the first draw that needs them: they belong to the recording thread's descriptor pool, and a pipeline may be made
+//! on another thread. C++ makes a function per spec from a template; here a spec is a value that the one function reads.
+//!
+//! Left out:
+//! - `ConfigureBack`, `ConfigureRender`, `CanUnlend`, `BackHalf` and their caches and masks (vk_graphics_pipeline.cpp:736-873
+//!   in part, 1206-2246), and the deferred bindings (`RecordPreparedBinding`, 3863-3890 in part, 3894-3896):
+//!   only the recorders of EDEN_NX2_SPLIT use them.
+//! - `OcarinaFsrLodBias` (3253), one game's setting.
+//! - `RecordingSampledTextures` (2319, 2860), the frame dumps, and `HandleTableNotes` (2639-2648), the shader dumps.
+//! - The zones of `Nx2Profile` with the counts that only they report (2556, 2700-2715, 2791), `BufferArena::SideScope`,
+//!   `Nx2Activity` and `GPU::Logging`.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as MapEntry;
+use std::ffi::{c_int, c_void};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use nx2_gpu::engines::const_buffer_info::ConstBufferInfo;
+use nx2_gpu::engines::maxwell_3d::Maxwell3D;
+use nx2_gpu::engines::maxwell_3d::regs::{
+    MAX_CONST_BUFFERS, MAX_SHADER_STAGE, NUM_RENDER_TARGETS, NUM_VERTEX_ARRAYS,
+    NUM_VERTEX_ATTRIBUTES, NUM_VIEWPORTS, SamplerBinding, ViewportSwizzle,
+};
+use nx2_gpu::formats::{DepthFormat, RenderTargetFormat};
+
+use crate::buffer_cache::buffer_cache_base::{BufferCache, UniformBufferSizes};
+use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
+use crate::cache_types::{DAddr, GPUVAddr};
+use crate::common::thread_worker::ThreadWorker;
+use crate::memory_manager::MemoryManager;
+use crate::renderer_vulkan::blit_image::BlitImageHelper;
+use crate::renderer_vulkan::fast_graphics_pipeline::build_fast_linked_graphics_pipeline;
+use crate::renderer_vulkan::fast_graphics_pipeline::vk_pipeline_library::{
+    GplLibrary, GraphicsPipelineLibraryCache,
+};
+use crate::renderer_vulkan::fixed_pipeline_state::{DynamicState, FixedPipelineState, StencilFace};
+use crate::renderer_vulkan::maxwell_to_vk;
+use crate::renderer_vulkan::pipeline_helper::pipeline_build::{
+    BuildTask, PipelineBuild, PipelineBuildQueue,
+};
+use crate::renderer_vulkan::pipeline_helper::pipeline_build_failure::report_pipeline_build_failure;
+use crate::renderer_vulkan::pipeline_helper::pipeline_build_trace::trace_pipeline_build;
+use crate::renderer_vulkan::pipeline_helper::pipeline_statistics::PipelineStatistics;
+use crate::renderer_vulkan::pipeline_helper::vk_descriptor_buffer::{
+    BindingInfo, DescriptorBufferLimits, DescriptorBufferRing,
+};
+use crate::renderer_vulkan::pipeline_helper::{
+    ConfigureContext, DescriptorBufferLayout, DescriptorData, DescriptorLayoutBuilder,
+    RenderAreaPushConstant, RescalingPushConstant, SeparateArray, SeparateArrayRefs,
+    buffer_runtime, buffers, num_descriptor_entries, pixel_format_from_image_format,
+    push_constants_at, push_image_descriptors, stage_separates_texture_arrays, textures,
+    uses_separate_texture_arrays, write_descriptor_buffer,
+};
+use crate::renderer_vulkan::vk_buffer_arena::VertexReads;
+use crate::renderer_vulkan::vk_buffer_arena::vertex_bind_tracker::vertex_buffers_read;
+use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
+use crate::renderer_vulkan::vk_descriptor_pool::{
+    DescriptorAllocator, DescriptorBankInfo, DescriptorPool, PipelineLayoutCache,
+};
+use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
+use crate::renderer_vulkan::vk_pipeline_cache::evicted_pointer_slots;
+use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_prebuild::Prebuilt;
+use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_records::pipeline_key;
+use crate::renderer_vulkan::vk_rasterizer::ChannelInfo;
+use crate::renderer_vulkan::vk_render_pass_cache::{RenderPassCache, RenderPassKey};
+use crate::renderer_vulkan::vk_scheduler::Scheduler;
+use crate::renderer_vulkan::vk_shader_cache_v2::graphics_record_key;
+use crate::renderer_vulkan::vk_shader_util::{build_guest_shader, build_shader};
+use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
+use crate::renderer_vulkan::vk_state_tracker::StateTracker;
+use crate::renderer_vulkan::vk_texture_cache::{
+    Framebuffer, ImageView, TextureCache, TextureCacheRuntime,
+};
+use crate::renderer_vulkan::vk_update_descriptor::{
+    ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
+};
+use crate::shader_cache::shader_notify::ShaderNotify;
+use crate::shader_environment::cityhash::{city_hash64, city_hash128};
+use crate::shader_environment::log::{
+    log_critical, log_debug, log_error, log_info, log_warning,
+};
+use crate::shader_environment::shader_info::spirv::{
+    MESH_EMULATION_BASE_OFFSET, MESH_EMULATION_DRAW_ARGS_OFFSET, MESH_EMULATION_RENDER_AREA_OFFSET,
+    MeshEmulationDistributionConstants, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS,
+    RENDERAREA_LAYOUT_OFFSET, RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, RESCALING_LAYOUT_WORDS_OFFSET,
+};
+use crate::shader_environment::shader_info::{
+    Attribute, CbufBinding, Descriptor, Info, NULL_TEXTURE_HANDLE, StorageBufferDescriptor,
+    TextureDescriptor, TextureType, evaluate_texture_handle_cached,
+    evaluate_texture_handles_cached, handle_is_storage_pointer, is_separate_texture_array,
+    num_descriptors, stage_from_index, storage_buffer_base,
+};
+use crate::shader_environment::{ShaderError, ShaderResult};
+use crate::surface::{
+    PixelFormat, SurfaceType, get_format_type, is_pixel_format_integer,
+    pixel_format_from_depth_format, pixel_format_from_render_target_format,
+    try_pixel_format_from_render_target_format,
+};
+use crate::texture_cache::texture_cache_base::{
+    DepthFeedback, ImageViewInOut, SampledTextureMemo, SamplerSnapshot, TextureHandleRead,
+};
+use crate::texture_cache::types::{FramebufferId, ImageId, ImageViewId, SamplerId};
+use crate::textures::texture::texture_pair;
+use crate::vulkan_common::vulkan_device::{Device, GUEST_WARP_SIZE, settings};
+use crate::vulkan_common::vulkan_memory_allocator::MemoryAllocator;
+use crate::vulkan_common::vulkan_wrapper::{
+    self as vkw, CommandBuffer, PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VkResult,
+};
+
+pub const NUM_STAGES: usize = MAX_SHADER_STAGE;
+
+/// `Settings::values.sample_shading`, in percent
+const SAMPLE_SHADING: u32 = 0;
+/// `Settings::values.resolution_info.down_factor` at the console's own resolution
+const CONFIG_DOWN_FACTOR: f32 = 1.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GraphicsPipelineCacheKey {
+    pub unique_hashes: [u64; 6],
+    pub state: FixedPipelineState,
+}
+const _: () = assert!(
+    size_of::<GraphicsPipelineCacheKey>() == size_of::<[u64; 6]>() + size_of::<FixedPipelineState>()
+);
+pipeline_key!(GraphicsPipelineCacheKey);
+
+impl GraphicsPipelineCacheKey {
+    /// `Hash`
+    #[must_use]
+    pub fn hash_value(&self) -> u64 {
+        city_hash64(self.bytes(self.size()))
+    }
+
+    /// `Size`
+    #[must_use]
+    pub const fn size(&self) -> usize {
+        size_of::<[u64; 6]>() + self.state.size()
+    }
+
+    fn bytes(&self, size: usize) -> &[u8] {
+        assert!(size <= size_of::<Self>());
+        // SAFETY: the structure is `repr(C)` and has no padding, as asserted above, and `size` is not more than it has.
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size) }
+    }
+}
+
+impl PartialEq for GraphicsPipelineCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        let size = self.size();
+        self.bytes(size) == other.bytes(size)
+    }
+}
+impl Eq for GraphicsPipelineCacheKey {}
+
+impl Hash for GraphicsPipelineCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash_value());
+    }
+}
+
+/// EDEN_NX2_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
+/// and what preparing them costs (`RasterizerVulkan::note_draw_reuse`).
+#[must_use]
+pub fn draw_reuse_probe_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| starts_with_1("EDEN_NX2_DRAW_REUSE_PROBE"));
+    *ENABLED
+}
+
+fn starts_with_1(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value.starts_with('1'))
+}
+
+/// Mesh emulation on a device without VK_EXT_mesh_shader: the mesh program (stage 0) is built as
+/// a compute shader that writes its output to a storage buffer, and this vertex shader draws it
+/// (see `Shader::Backend::SPIRV::EmitMeshEmulationVertex`).
+#[derive(Clone, Debug)]
+pub struct MeshEmulationSetup {
+    pub vertex_spirv: Vec<u32>,
+    pub output_binding: u32,
+    /// output words per mesh workgroup
+    pub block_words: u32,
+    /// primitives per mesh workgroup
+    pub max_primitives: u32,
+    /// vertices per primitive: 1 points, 2 lines, 3 triangles
+    pub primitive_vertices: u32,
+    /// Generic location carrying the mesh program's PrimitiveId to the pixel program, ~0 if none
+    pub primitive_id_location: u32,
+    pub primitive_id_base: bool,
+    // With a task program (stage 0, the mesh program at mesh_stage): its payload buffer and the
+    // distribution pass's offsets and arguments (Shader::RuntimeInfo), and that pass's shader.
+    pub has_task: bool,
+    pub mesh_stage: u32,
+    pub payload_stride: u32,
+    pub payload_binding: u32,
+    pub offsets_binding: u32,
+    pub args_binding: u32,
+    pub distribution_spirv: Vec<u32>,
+    // Output layout, for the readback diagnostics.
+    pub max_vertices: u32,
+    pub vertex_lines: u32,
+    /// line of PositionX..W
+    pub position_lines: [u32; 4],
+}
+
+impl Default for MeshEmulationSetup {
+    fn default() -> Self {
+        Self {
+            vertex_spirv: Vec::new(),
+            output_binding: 0,
+            block_words: 0,
+            max_primitives: 0,
+            primitive_vertices: 3,
+            primitive_id_location: !0,
+            primitive_id_base: false,
+            has_task: false,
+            mesh_stage: 0,
+            payload_stride: 0,
+            payload_binding: 0,
+            offsets_binding: 0,
+            args_binding: 0,
+            distribution_spirv: Vec::new(),
+            max_vertices: 0,
+            vertex_lines: 0,
+            position_lines: [!0; 4],
+        }
+    }
+}
+
+impl MeshEmulationSetup {
+    /// Vertices of the emulation's point, line or triangle list for one mesh workgroup.
+    const fn vertices_per_group(&self) -> u32 {
+        self.max_primitives * self.primitive_vertices
+    }
+}
+
+/// What an evicted graphics pipeline needs to be built again without translating its shaders
+#[derive(Default)]
+pub struct KeptGraphicsStages {
+    /// SPIR-V words, empty for absent stages. C++ compresses them with zstd, which nothing else here needs.
+    pub spirv: [Vec<u8>; NUM_STAGES],
+    pub infos: [Option<Box<Info>>; NUM_STAGES],
+    pub mesh_emulation: Option<MeshEmulationSetup>,
+    pub mapped_pointers: evicted_pointer_slots::Slots,
+}
+
+impl KeptGraphicsStages {
+    /// Memory it holds, roughly
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let mut bytes = size_of::<Self>();
+        for (spirv, info) in self.spirv.iter().zip(&self.infos) {
+            bytes += spirv.len() + if info.is_some() { size_of::<Info>() } else { 0 };
+        }
+        if let Some(mesh_emulation) = &self.mesh_emulation {
+            bytes += (mesh_emulation.vertex_spirv.len() + mesh_emulation.distribution_spirv.len())
+                * size_of::<u32>();
+        }
+        bytes as u64
+    }
+}
+
+pub struct SeparateArraySet {
+    handle: vk::DescriptorSet,
+    pool: usize,
+    tick: AtomicU64,
+    images: Vec<vk::DescriptorImageInfo>,
+}
+
+impl SeparateArraySet {
+    /// `Use`
+    fn use_at(&self, next: u64) {
+        self.tick.fetch_max(next, Ordering::Relaxed);
+    }
+}
+
+/// Large texture handle arrays in constant buffers (Kirby Air Riders binds four 1,024-entry tables
+/// of the whole texture set to every draw). Resolving each element costs a guest memory read and a
+/// sampler lookup, ~30 us a draw; the tables rarely change between draws. Keyed by what decides
+/// the result: the handle bytes, the sampler word, the sampler table and the binding mode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HandleArrayKey {
+    base: GPUVAddr,
+    count: u32,
+    size_shift: u32,
+    shift_left: u32,
+    secondary_shift_left: u32,
+    has_secondary: bool,
+}
+
+#[derive(Default)]
+struct HandleArrayEntry {
+    raw: Vec<u8>,
+    views: Vec<ImageViewInOut>,
+    samplers: Vec<SamplerId>,
+    sampler_descriptors: SamplerSnapshot,
+    /// The address of the memory manager
+    memory: usize,
+    sampler_table: usize,
+    sampler_changes: u64,
+    /// Changes whenever the resolved handles do
+    serial: u64,
+    secondary: u32,
+    via_header_index: bool,
+    valid: bool,
+}
+
+const HANDLE_ARRAY_MIN_COUNT: u32 = 64;
+static HANDLE_ARRAY_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// The `thread_local`s of `cached_handle_array`
+#[derive(Default)]
+struct HandleArrayCache {
+    cache: HashMap<HandleArrayKey, HandleArrayEntry>,
+    scratch: Vec<u8>,
+    sampler_indices: Vec<u32>,
+}
+
+thread_local! {
+    static HANDLE_ARRAYS: RefCell<HandleArrayCache> = RefCell::default();
+}
+
+struct SeparateSetEntry {
+    set: Arc<SeparateArraySet>,
+    layout: vk::DescriptorSetLayout,
+    serials: Vec<u64>,
+}
+
+/// Set 1 of the graphics pipelines (their large texture arrays), by layout and by the serials of
+/// the arrays' kept entries: written once, then bound by every draw with the same arrays. A set
+/// is freed only once the GPU has passed the last tick that bound it.
+#[derive(Default)]
+struct SeparateSetCache {
+    sets: HashMap<u64, SeparateSetEntry>,
+    retired: Vec<Arc<SeparateArraySet>>,
+    pools: Vec<vkw::DescriptorPool>,
+    scratch: Vec<vk::DescriptorImageInfo>,
+    writes_made: u64,
+}
+
+impl SeparateSetCache {
+    fn get(
+        &mut self,
+        device: &Device,
+        scheduler: &Scheduler,
+        layout: vk::DescriptorSetLayout,
+        bindings: &[SeparateArray],
+        refs: &SeparateArrayRefs,
+    ) -> Option<Arc<SeparateArraySet>> {
+        if refs.arrays.len() != bindings.len() {
+            log_error!("Set 1 has {} arrays, the draw gave {}", bindings.len(), refs.arrays.len());
+            return None;
+        }
+        let mut hash = vk::Handle::as_raw(layout).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for array in &refs.arrays {
+            hash = (hash ^ array.serial).wrapping_mul(0x100_0000_01B3);
+        }
+        if let MapEntry::Occupied(found) = self.sets.entry(hash) {
+            let entry = found.get();
+            if entry.layout == layout
+                && entry.serials.iter().copied().eq(refs.arrays.iter().map(|array| array.serial))
+            {
+                return Some(Arc::clone(&entry.set));
+            }
+            self.retired.push(found.remove().set);
+        }
+        let mut descriptors = 0;
+        for (binding, array) in bindings.iter().zip(&refs.arrays) {
+            if array.entries.len() != binding.count as usize {
+                log_error!(
+                    "Set 1 binding {} holds {}, the draw gave {}",
+                    binding.binding,
+                    binding.count,
+                    array.entries.len()
+                );
+                return None;
+            }
+            descriptors += binding.count;
+        }
+        self.collect(scheduler);
+        let (handle, pool) = self.allocate(device, layout, descriptors)?;
+        let mut images = Vec::with_capacity(descriptors as usize);
+        for array in &refs.arrays {
+            // SAFETY: the entries of a texture array are images.
+            images.extend(array.entries.iter().map(|element| unsafe { element.image }));
+        }
+        Self::write(device, handle, bindings, &images);
+        let set = Arc::new(SeparateArraySet { handle, pool, tick: AtomicU64::new(0), images });
+        self.sets.insert(
+            hash,
+            SeparateSetEntry {
+                set: Arc::clone(&set),
+                layout,
+                serials: refs.arrays.iter().map(|array| array.serial).collect(),
+            },
+        );
+        self.writes_made += 1;
+        Some(set)
+    }
+
+    fn with_feedback(
+        &mut self,
+        device: &Device,
+        scheduler: &Scheduler,
+        layout: vk::DescriptorSetLayout,
+        bindings: &[SeparateArray],
+        base: &SeparateArraySet,
+        feedback: &[(usize, vk::ImageView)],
+    ) -> Option<Arc<SeparateArraySet>> {
+        self.collect(scheduler);
+        let (handle, pool) = self.allocate(device, layout, base.images.len() as u32)?;
+        self.scratch.clone_from(&base.images);
+        for &(index, view) in feedback {
+            self.scratch[index].image_view = view;
+        }
+        Self::write(device, handle, bindings, &self.scratch);
+        let set =
+            Arc::new(SeparateArraySet { handle, pool, tick: AtomicU64::new(0), images: Vec::new() });
+        self.retired.push(Arc::clone(&set));
+        self.writes_made += 1;
+        Some(set)
+    }
+
+    fn write(
+        device: &Device,
+        set: vk::DescriptorSet,
+        bindings: &[SeparateArray],
+        infos: &[vk::DescriptorImageInfo],
+    ) {
+        let mut offset = 0;
+        let writes: Vec<_> = bindings
+            .iter()
+            .map(|binding| {
+                let begin = offset;
+                offset += binding.count as usize;
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding.binding)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&infos[begin..offset])
+            })
+            .collect();
+        device.get_logical().update_descriptor_sets(&writes, &[]);
+    }
+
+    /// A set and the index of its pool
+    fn allocate(
+        &mut self,
+        device: &Device,
+        layout: vk::DescriptorSetLayout,
+        descriptors: u32,
+    ) -> Option<(vk::DescriptorSet, usize)> {
+        const SETS_PER_POOL: u32 = 64;
+        let layouts = [layout];
+        let try_allocate = |pools: &[vkw::DescriptorPool], index: usize| {
+            let ai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(*pools[index])
+                .set_layouts(&layouts);
+            // Nobody catches what C++ throws for another failure.
+            let sets = pools[index].allocate(&ai).expect("vkAllocateDescriptorSets")?;
+            Some((sets[0], index))
+        };
+        for index in (0..self.pools.len()).rev() {
+            if let Some(set) = try_allocate(&self.pools, index) {
+                return Some(set);
+            }
+        }
+        let sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: SETS_PER_POOL * descriptors.max(4096),
+        }];
+        self.pools.push(
+            device
+                .get_logical()
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+                        .max_sets(SETS_PER_POOL)
+                        .pool_sizes(&sizes),
+                )
+                .expect("vkCreateDescriptorPool"),
+        );
+        if let Some(set) = try_allocate(&self.pools, self.pools.len() - 1) {
+            return Some(set);
+        }
+        self.pools.pop();
+        log_error!("Couldn't allocate a set 1 of {descriptors} descriptors");
+        None
+    }
+
+    /// Frees sets the GPU is done with once there are many.
+    fn collect(&mut self, scheduler: &Scheduler) {
+        let pools = &self.pools;
+        let free = |set: &Arc<SeparateArraySet>| {
+            if Arc::strong_count(set) != 1 || !scheduler.is_free(set.tick.load(Ordering::Relaxed)) {
+                return false;
+            }
+            pools[set.pool].free(set.handle).expect("vkFreeDescriptorSets");
+            true
+        };
+        let mut i = 0;
+        while i < self.retired.len() {
+            if free(&self.retired[i]) {
+                self.retired.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if self.sets.len() < 256 {
+            return;
+        }
+        let now = scheduler.current_tick();
+        self.sets.retain(|_, item| {
+            !(item.set.tick.load(Ordering::Relaxed) + 8 < now && free(&item.set))
+        });
+    }
+}
+
+/// `GetSeparateSetCache`: calls `f` with the pool's cache
+fn with_separate_set_cache<R>(pool: &DescriptorPool, f: impl FnOnce(&mut SeparateSetCache) -> R) -> R {
+    let mut storage = pool.separate_sets();
+    let cache = storage.get_or_insert_with(|| Box::new(SeparateSetCache::default()));
+    f(cache.downcast_mut().expect("the graphics pipelines' cache of set 1"))
+}
+
+fn next_separate_draw() -> u64 {
+    static DRAW: AtomicU64 = AtomicU64::new(0);
+    DRAW.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The stage of a program: task and mesh programs sit in the vertex and tessellation slots.
+const fn stage_flag(info: &Info, slot_stage: vk::ShaderStageFlags) -> vk::ShaderStageFlags {
+    if info.is_task {
+        vk::ShaderStageFlags::TASK_EXT
+    } else if info.is_mesh {
+        vk::ShaderStageFlags::MESH_EXT
+    } else {
+        slot_stage
+    }
+}
+
+/// The stage flags `make_builder` gives the program in slot `index`.
+fn make_builder_stage_flag(info: &Info, index: usize, mesh_emulation: bool) -> vk::ShaderStageFlags {
+    const STAGES: [vk::ShaderStageFlags; NUM_STAGES] = [
+        vk::ShaderStageFlags::VERTEX,
+        vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        vk::ShaderStageFlags::GEOMETRY,
+        vk::ShaderStageFlags::FRAGMENT,
+    ];
+    // Mesh emulation: the mesh program's resources are read by its compute shader.
+    if mesh_emulation && (info.is_mesh || info.is_task) {
+        vk::ShaderStageFlags::COMPUTE
+    } else {
+        stage_flag(info, STAGES[index])
+    }
+}
+
+fn make_builder(
+    device: &Arc<Device>,
+    infos: &[Info; NUM_STAGES],
+    mesh_emulation: Option<&MeshEmulationSetup>,
+) -> DescriptorLayoutBuilder {
+    let mut builder = DescriptorLayoutBuilder::new(device);
+    if mesh_emulation.is_some() {
+        builder.enable_mesh_emulation();
+    }
+    for (index, info) in infos.iter().enumerate() {
+        builder.add(info, make_builder_stage_flag(info, index, mesh_emulation.is_some()));
+    }
+    if let Some(mesh_emulation) = mesh_emulation {
+        builder.add_mesh_emulation_output(mesh_emulation.output_binding);
+        if mesh_emulation.has_task {
+            builder.add_mesh_emulation_output(mesh_emulation.payload_binding);
+            builder.add_mesh_emulation_output(mesh_emulation.offsets_binding);
+            builder.add_mesh_emulation_output(mesh_emulation.args_binding);
+        }
+    }
+    builder
+}
+
+fn get_stencil_face_state(face: StencilFace) -> vk::StencilOpState {
+    vk::StencilOpState {
+        fail_op: maxwell_to_vk::stencil_op(face.action_stencil_fail()),
+        pass_op: maxwell_to_vk::stencil_op(face.action_depth_pass()),
+        depth_fail_op: maxwell_to_vk::stencil_op(face.action_depth_fail()),
+        compare_op: maxwell_to_vk::comparison_op(face.test_func()),
+        compare_mask: 0,
+        write_mask: 0,
+        reference: 0,
+    }
+}
+
+fn supports_primitive_restart(topology: vk::PrimitiveTopology) -> bool {
+    !matches!(
+        topology,
+        vk::PrimitiveTopology::POINT_LIST
+            | vk::PrimitiveTopology::LINE_LIST
+            | vk::PrimitiveTopology::TRIANGLE_LIST
+            | vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY
+            | vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY
+            | vk::PrimitiveTopology::PATCH_LIST
+    )
+}
+
+fn is_line(topology: vk::PrimitiveTopology) -> bool {
+    matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP)
+}
+
+fn unpack_viewport_swizzle(swizzle: u16) -> vk::ViewportSwizzleNV {
+    let unpacked =
+        |bit: u32| maxwell_to_vk::viewport_swizzle(ViewportSwizzle(u32::from(swizzle) >> bit & 7));
+    vk::ViewportSwizzleNV { x: unpacked(0), y: unpacked(4), z: unpacked(8), w: unpacked(12) }
+}
+
+fn decode_format(encoded_format: u8) -> PixelFormat {
+    let format = RenderTargetFormat(u32::from(encoded_format));
+    if format == RenderTargetFormat::NONE {
+        return PixelFormat::Invalid;
+    }
+    pixel_format_from_render_target_format(format)
+}
+
+fn make_render_pass_key(state: &FixedPipelineState, device: &Device) -> RenderPassKey {
+    let color_formats = state.color_formats.map(decode_format);
+    let depth_format = if state.depth_enabled() != 0 {
+        pixel_format_from_depth_format(DepthFormat(state.depth_format()))
+    } else {
+        PixelFormat::Invalid
+    };
+    let samples = maxwell_to_vk::msaa_mode(state.msaa_mode());
+    let has_color = color_formats.iter().any(|format| *format != PixelFormat::Invalid);
+    RenderPassKey {
+        color_formats,
+        depth_format,
+        samples,
+        resolve_color: samples != vk::SampleCountFlags::TYPE_1 && has_color && device.is_tiler(),
+        resolve_depth_stencil: false,
+        color_clear_mask: 0,
+        depth_stencil_clear: false,
+        color_discard_mask: 0,
+        depth_stencil_discard: false,
+    }
+}
+
+fn num_attachments(state: &FixedPipelineState) -> usize {
+    state
+        .color_formats
+        .iter()
+        .rposition(|&format| RenderTargetFormat(u32::from(format)) != RenderTargetFormat::NONE)
+        .map_or(0, |index| index + 1)
+}
+
+/// The stages and kinds of descriptors that a pipeline's draws have. C++ makes a `ConfigureImpl` for each.
+#[derive(Clone, Copy)]
+struct Spec {
+    enabled_stages: [bool; NUM_STAGES],
+    has_storage_buffers: bool,
+    has_texture_buffers: bool,
+    has_image_buffers: bool,
+    has_images: bool,
+}
+
+const SIMPLE_VERTEX_SPEC: Spec = Spec {
+    enabled_stages: [true, false, false, false, false],
+    has_storage_buffers: false,
+    has_texture_buffers: false,
+    has_image_buffers: false,
+    has_images: false,
+};
+const SIMPLE_VERTEX_FRAGMENT_SPEC: Spec =
+    Spec { enabled_stages: [true, false, false, false, true], ..SIMPLE_VERTEX_SPEC };
+const SIMPLE_STORAGE_SPEC: Spec =
+    Spec { has_storage_buffers: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
+const SIMPLE_IMAGE_SPEC: Spec = Spec { has_images: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
+const DEFAULT_SPEC: Spec = Spec {
+    enabled_stages: [true; NUM_STAGES],
+    has_storage_buffers: true,
+    has_texture_buffers: true,
+    has_image_buffers: true,
+    has_images: true,
+};
+
+impl Spec {
+    /// `Passes`
+    fn passes(&self, stages: &[bool; NUM_STAGES], stage_infos: &[Info; NUM_STAGES]) -> bool {
+        for (stage, info) in stage_infos.iter().enumerate() {
+            if (!self.enabled_stages[stage] && stages[stage])
+                || (!self.has_storage_buffers && !info.storage_buffers_descriptors.is_empty())
+                || (!self.has_texture_buffers && !info.texture_buffer_descriptors.is_empty())
+                || (!self.has_image_buffers && !info.image_buffer_descriptors.is_empty())
+                || (!self.has_images && !info.image_descriptors.is_empty())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `ConfigureFunc`
+    fn find(stages: &[bool; NUM_STAGES], infos: &[Info; NUM_STAGES]) -> Self {
+        [SIMPLE_VERTEX_SPEC, SIMPLE_VERTEX_FRAGMENT_SPEC, SIMPLE_STORAGE_SPEC, SIMPLE_IMAGE_SPEC]
+            .into_iter()
+            .find(|spec| spec.passes(stages, infos))
+            .unwrap_or(DEFAULT_SPEC)
+    }
+
+    fn stages(&self) -> impl Iterator<Item = usize> + use<> {
+        let enabled_stages = self.enabled_stages;
+        (0..NUM_STAGES).filter(move |&stage| enabled_stages[stage])
+    }
+}
+
+static HOLD_TIME_NS: AtomicU64 = AtomicU64::new(0);
+
+/// EDEN_NX2_TEXTURE_MEMO_VERIFY=1, read once: draws resolved from a memo are also resolved in full
+/// and compared.
+fn texture_memo_verify() -> bool {
+    static VERIFY: LazyLock<bool> = LazyLock::new(|| starts_with_1("EDEN_NX2_TEXTURE_MEMO_VERIFY"));
+    *VERIFY
+}
+
+/// EDEN_NX2_DELTA_DESCRIPTORS_VERIFY=1: delta draws resolve their image descriptors as before and
+/// compare them with the kept ones.
+fn delta_descriptors_verify() -> bool {
+    static VERIFY: LazyLock<bool> =
+        LazyLock::new(|| starts_with_1("EDEN_NX2_DELTA_DESCRIPTORS_VERIFY"));
+    *VERIFY
+}
+
+/// Delta draws on the drawing thread, logged every 10 s with the verify env.
+#[derive(Clone, Copy, Default)]
+struct DeltaDescriptorStats {
+    replayed: u64,
+    pushed: u64,
+    verified: u64,
+    mismatches: u64,
+    next_report: Option<Instant>,
+}
+
+thread_local! {
+    static DELTA_DESCRIPTOR_STATS: Cell<DeltaDescriptorStats> = Cell::default();
+}
+
+fn note_delta_descriptors(note: impl FnOnce(&mut DeltaDescriptorStats)) {
+    let mut stats = DELTA_DESCRIPTOR_STATS.get();
+    note(&mut stats);
+    DELTA_DESCRIPTOR_STATS.set(stats);
+}
+
+fn report_delta_descriptors() {
+    let stats = DELTA_DESCRIPTOR_STATS.get();
+    if ((stats.replayed + stats.pushed) & 1023) != 0 || !delta_descriptors_verify() {
+        return;
+    }
+    let now = Instant::now();
+    if stats.next_report.is_some_and(|next_report| now < next_report) {
+        return;
+    }
+    if stats.next_report.is_some() {
+        log_info!(
+            "Delta descriptors in 10 s: {} replayed, {} pushed, {} verified, {} verify mismatches",
+            stats.replayed,
+            stats.pushed,
+            stats.verified,
+            stats.mismatches
+        );
+    }
+    DELTA_DESCRIPTOR_STATS.set(DeltaDescriptorStats {
+        next_report: Some(now + Duration::from_secs(10)),
+        ..Default::default()
+    });
+}
+
+// Texture memo counts, logged every 10 s with the verify env.
+static MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+static MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
+static MEMO_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Counters the drawing thread writes: a plain load and store, not a locked add.
+fn count(counter: &AtomicU64) {
+    counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+fn report_texture_memo() {
+    static NEXT_REPORT: Mutex<Option<Instant>> = Mutex::new(None);
+    if !texture_memo_verify() {
+        return;
+    }
+    let mut next_report = NEXT_REPORT.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if next_report.is_some_and(|next_report| now < next_report) {
+        return;
+    }
+    let first = next_report.is_none();
+    *next_report = Some(now + Duration::from_secs(10));
+    let hits = MEMO_HITS.swap(0, Ordering::Relaxed);
+    let misses = MEMO_MISSES.swap(0, Ordering::Relaxed);
+    if !first && (hits != 0 || misses != 0) {
+        log_info!(
+            "Texture memo: {hits} draws resolved from the memo, {misses} in full in 10 s; {} \
+             verify mismatches in total",
+            MEMO_MISMATCHES.load(Ordering::Relaxed)
+        );
+    }
+}
+
+fn uses_ordered_warp_ops(info: &Info) -> bool {
+    info.orders_warp_shared_memory
+        || info.uses_subgroup_vote
+        || info.uses_subgroup_invocation_id
+        || info.uses_subgroup_shuffles
+        || info.uses_subgroup_mask
+}
+
+/// What a chunk of an emulated mesh draw writes and reads
+#[derive(Clone, Copy, Default)]
+pub struct MeshEmulationChunk {
+    pub output: vk::DescriptorBufferInfo,
+    pub task_buffers: [vk::DescriptorBufferInfo; 4],
+    pub first_group: u32,
+    pub groups: u32,
+}
+
+pub type MeshEmulationChunks = Vec<MeshEmulationChunk>;
+
+#[derive(Clone, Copy)]
+struct MeshEmulationDraw {
+    descriptor_set: vk::DescriptorSet,
+    args: vk::DescriptorBufferInfo,
+    vertices: u32,
+    primitive_base: u32,
+}
+type MeshEmulationDraws = Vec<MeshEmulationDraw>;
+
+/// Emits the stages' SPIR-V, on a worker
+pub type EmitStages = Box<dyn FnOnce() -> ShaderResult<[Vec<u32>; NUM_STAGES]> + Send>;
+
+/// What the build has and changes
+#[derive(Default)]
+struct BuildState {
+    /// Until the build makes its modules
+    spirv: [Vec<u32>; NUM_STAGES],
+    spv_modules: [vkw::ShaderModule; NUM_STAGES],
+    /// After the build
+    kept_spirv: [Vec<u8>; NUM_STAGES],
+    spirv_hashes: [[u64; 2]; NUM_STAGES],
+}
+
+/// What the build made, set once
+#[derive(Default)]
+struct BuiltPipelines {
+    /// They live as long as the pipeline linked from them.
+    _interface_libraries: [vkw::Pipeline; 2],
+    _shader_libraries: [Option<Arc<GplLibrary>>; 2],
+    pipeline: vkw::Pipeline,
+    // Mesh emulation (MeshEmulationSetup).
+    _mesh_vertex_module: vkw::ShaderModule,
+    mesh_compute_pipeline: vkw::Pipeline,
+    task_compute_pipeline: vkw::Pipeline,
+    _distribution_module: vkw::ShaderModule,
+    distribution_pipeline: vkw::Pipeline,
+}
+
+/// The parts of `GraphicsPipeline` that the build and recorded commands use
+struct Shared {
+    key: GraphicsPipelineCacheKey,
+    device: Arc<Device>,
+    pipeline_cache: Arc<vkw::PipelineCache>,
+    /// Shader cache v2's driver layer, else None
+    binaries: Option<Arc<PipelineBinaries>>,
+    library_cache: Option<Arc<GraphicsPipelineLibraryCache>>,
+
+    stage_infos: [Info; NUM_STAGES],
+    num_descriptor_entries: usize,
+    num_image_elements: usize,
+    fragment_has_color0_output: bool,
+    on_far_plane: bool,
+    color_output_mask: u32,
+
+    /// Owned by the PipelineLayoutCache
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    /// Owned by the PipelineLayoutCache
+    pipeline_layout: vk::PipelineLayout,
+    descriptor_update_template: vkw::DescriptorUpdateTemplate,
+    descriptor_allocator: Mutex<Option<DescriptorAllocator>>,
+    worker_only_build: bool,
+    uses_push_descriptor: bool,
+    uses_descriptor_buffer: bool,
+
+    mesh_emulation: Option<MeshEmulationSetup>,
+    distribution_set_layout: vkw::DescriptorSetLayout,
+    distribution_layout: vkw::PipelineLayout,
+    distribution_allocator: Mutex<Option<DescriptorAllocator>>,
+
+    state: Mutex<BuildState>,
+    built: OnceLock<BuiltPipelines>,
+}
+
+/// The build counts as complete once its task is released, run or not: one dropped before it
+/// ran (a failed emission, a queued build cancelled with its pipeline) is balanced too.
+struct CompleteOnRelease(Arc<ShaderNotify>);
+
+impl Drop for CompleteOnRelease {
+    fn drop(&mut self) {
+        self.0.mark_shader_complete();
+    }
+}
+
+fn commit(allocator: &Mutex<Option<DescriptorAllocator>>) -> vk::DescriptorSet {
+    allocator
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+        .expect("the allocator made before the draw was recorded")
+        .commit()
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, BuildState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `*pipeline`, null while it is not built or when its build failed
+    fn pipeline(&self) -> vk::Pipeline {
+        self.built.get().map_or(vk::Pipeline::null(), |built| *built.pipeline)
+    }
+
+    /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
+    const fn is_mesh_pipeline(&self) -> bool {
+        self.stage_infos[0].is_task || self.stage_infos[0].is_mesh
+    }
+
+    /// Color components of a render target the fragment shader writes, as VkColorComponentFlags
+    const fn color_output_mask(&self, render_target: usize) -> vk::ColorComponentFlags {
+        vk::ColorComponentFlags::from_raw((self.color_output_mask >> (render_target * 4)) & 0xF)
+    }
+
+    /// The deferred emission
+    fn emit(&self, emit_stages: EmitStages) -> ShaderResult<()> {
+        self.state().spirv = emit_stages()?;
+        Ok(())
+    }
+
+    /// The build's task
+    fn build_task(
+        &self,
+        emit_stages: Option<EmitStages>,
+        render_pass_cache: &RenderPassCache,
+        pipeline_statistics: Option<&PipelineStatistics>,
+        fragment_workers: Option<&ThreadWorker>,
+    ) -> ShaderResult<()> {
+        let begin = Instant::now();
+        let key = &self.key;
+        if let Err(error) = self.build_pipeline(emit_stages, render_pass_cache, fragment_workers) {
+            if let ShaderError::Vulkan(result) = error {
+                let state = self.state();
+                let has = |stage: usize| i32::from(state.spv_modules[stage].is_some());
+                log_critical!(
+                    "Graphics pipeline build failed: {result} (stages: tcs={} tes={} geom={}, patch \
+                     control points {}, device max patch size {})",
+                    has(1),
+                    has(2),
+                    has(3),
+                    key.state.patch_control_points_minus_one() + 1,
+                    self.device.get_max_tessellation_patch_size()
+                );
+                report_pipeline_build_failure(result);
+            } else {
+                log_error!("Graphics pipeline {:016x}: {error}", key.hash_value());
+            }
+            return Err(error);
+        }
+        if let Some(pipeline_statistics) = pipeline_statistics {
+            pipeline_statistics.collect(&self.device, self.pipeline());
+        }
+        // Nothing reads the shader modules once the pipeline exists, and the driver keeps a copy
+        // of each one's SPIR-V while it lives (title 1: ~1,500 pipelines, 2-5 modules each).
+        // Its SPIR-V is kept, so that an evicted pipeline is built again without translating its shaders.
+        let mut state = self.state();
+        let BuildState { spirv, spv_modules, kept_spirv, .. } = &mut *state;
+        for ((spirv, module), kept) in spirv.iter_mut().zip(spv_modules).zip(kept_spirv) {
+            module.reset();
+            if !spirv.is_empty() {
+                *kept = std::mem::take(spirv).iter().flat_map(|word| word.to_le_bytes()).collect();
+            }
+        }
+        drop(state);
+        if self.worker_only_build {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            let elapsed = begin.elapsed();
+            if elapsed > Duration::from_millis(100)
+                || (elapsed > Duration::from_millis(2)
+                    && LOGGED.fetch_add(1, Ordering::SeqCst) < 400)
+            {
+                log_info!(
+                    "Nx2Perf async_pipelines: {:016x} worker emission and driver build {:.1} ms",
+                    key.hash_value(),
+                    elapsed.as_secs_f64() * 1e3
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// What the build's task does in its `try`
+    fn build_pipeline(
+        &self,
+        emit_stages: Option<EmitStages>,
+        render_pass_cache: &RenderPassCache,
+        fragment_workers: Option<&ThreadWorker>,
+    ) -> ShaderResult<()> {
+        if let Some(emit_stages) = emit_stages {
+            self.emit(emit_stages)?;
+        }
+        {
+            let mut state = self.state();
+            let BuildState { spirv, spv_modules, spirv_hashes, .. } = &mut *state;
+            for (stage, spirv) in spirv.iter().enumerate() {
+                if spirv.is_empty() {
+                    continue;
+                }
+                if self.library_cache.is_some() {
+                    // SAFETY: the bytes of the words.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(spirv.as_ptr().cast(), size_of_val(&**spirv))
+                    };
+                    spirv_hashes[stage] = city_hash128(bytes);
+                }
+                spv_modules[stage] =
+                    build_guest_shader(&self.device, spirv, self.key.unique_hashes[stage + 1]);
+            }
+        }
+        let render_pass = render_pass_cache.get(&make_render_pass_key(&self.key.state, &self.device));
+        self.validate();
+        self.make_pipeline(render_pass, fragment_workers)?;
+        Ok(())
+    }
+
+    fn validate(&self) {
+        let num_images: u32 = self
+            .stage_infos
+            .iter()
+            .map(|info| {
+                num_descriptors(&info.texture_buffer_descriptors)
+                    + num_descriptors(&info.image_buffer_descriptors)
+                    + num_descriptors(&info.texture_descriptors)
+                    + num_descriptors(&info.image_descriptors)
+            })
+            .sum();
+        debug_assert!(num_images as usize == self.num_image_elements);
+    }
+}
+
+impl Shared {
+    /// `make_compute` of `MakePipeline`. Their binaries are stored under the graphics key, one key per program.
+    fn make_compute(
+        &self,
+        module: vk::ShaderModule,
+        layout: vk::PipelineLayout,
+        info: Option<&Info>,
+        program: u64,
+    ) -> VkResult<vkw::Pipeline> {
+        let device = &self.device;
+        // The mesh program (stage 0, or mesh_stage after a task program in stage 0) is built as
+        // a compute shader, and so is the task program; the draw uses the vertex shader that
+        // reads the mesh program's output.
+        // Votes, ballots and shuffles span the guest's 32-thread warp, which a driver may split
+        // in compute shaders too (RDNA runs them wave64).
+        let mut compute_subgroup_size_ci =
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(GUEST_WARP_SIZE);
+        let uses_warp_ops = info.is_some_and(|info| {
+            uses_ordered_warp_ops(info) || info.uses_quad_shuffles || info.uses_fswzadd
+        });
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        if uses_warp_ops
+            && device.is_ext_subgroup_size_control_supported()
+            && device.is_guest_warp_size_supported(vk::ShaderStageFlags::COMPUTE)
+        {
+            stage = stage.push_next(&mut compute_subgroup_size_ci);
+        }
+        let compute_ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let cache = **self.pipeline_cache;
+        match &self.binaries {
+            Some(binaries) => binaries.create_compute_pipeline(
+                &compute_ci,
+                cache,
+                graphics_record_key(&self.key) ^ program.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            ),
+            None => device.get_logical().create_compute_pipeline(&compute_ci, cache),
+        }
+    }
+
+    /// The dynamic states of the pipeline
+    fn dynamic_states(&self) -> Vec<vk::DynamicState> {
+        let (state, device) = (&self.key.state, &self.device);
+        let mut dynamic_states = vec![
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::LINE_WIDTH,
+        ];
+        if state.extended_dynamic_state() != 0 {
+            dynamic_states.extend([
+                vk::DynamicState::CULL_MODE,
+                vk::DynamicState::FRONT_FACE,
+                vk::DynamicState::DEPTH_TEST_ENABLE,
+                vk::DynamicState::DEPTH_WRITE_ENABLE,
+                vk::DynamicState::DEPTH_COMPARE_OP,
+                vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+                vk::DynamicState::STENCIL_TEST_ENABLE,
+                vk::DynamicState::STENCIL_OP,
+                vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            ]);
+
+            // VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT
+            if state.dynamic_vertex_input() == 0 {
+                dynamic_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            }
+        }
+
+        // VK_DYNAMIC_STATE_VERTEX_INPUT_EXT
+        if state.dynamic_vertex_input() != 0 {
+            dynamic_states.push(vk::DynamicState::VERTEX_INPUT_EXT);
+        }
+
+        // EDS2 - Core (3 states)
+        if state.extended_dynamic_state_2() != 0 {
+            dynamic_states.extend([
+                vk::DynamicState::DEPTH_BIAS_ENABLE,
+                vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+                vk::DynamicState::RASTERIZER_DISCARD_ENABLE,
+            ]);
+        }
+
+        // EDS2 - LogicOp (granular)
+        if state.extended_dynamic_state_2_logic_op() != 0 {
+            dynamic_states.push(vk::DynamicState::LOGIC_OP_EXT);
+        }
+
+        // EDS3 - Blending (composite: 3 states)
+        if state.extended_dynamic_state_3_blend() != 0 {
+            dynamic_states.extend([
+                vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+                vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+                vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            ]);
+        }
+
+        // VK_EXT_color_write_enable fallback for fully on/off render targets when EDS3 blending is not available.
+        if state.extended_dynamic_state_3_blend() == 0 && state.color_write_enable_dynamic() != 0 {
+            dynamic_states.push(vk::DynamicState::COLOR_WRITE_ENABLE_EXT);
+        }
+
+        // EDS3 - Enables (composite: per-feature)
+        if state.extended_dynamic_state_3_enables() != 0 {
+            let enables = [
+                (
+                    device.supports_dynamic_state3_depth_clamp_enable(),
+                    vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_logic_op_enable(),
+                    vk::DynamicState::LOGIC_OP_ENABLE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_line_rasterization_mode(),
+                    vk::DynamicState::LINE_RASTERIZATION_MODE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_conservative_rasterization_mode(),
+                    vk::DynamicState::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_line_stipple_enable(),
+                    vk::DynamicState::LINE_STIPPLE_ENABLE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_alpha_to_coverage_enable(),
+                    vk::DynamicState::ALPHA_TO_COVERAGE_ENABLE_EXT,
+                ),
+                (
+                    device.supports_dynamic_state3_alpha_to_one_enable(),
+                    vk::DynamicState::ALPHA_TO_ONE_ENABLE_EXT,
+                ),
+            ];
+            dynamic_states
+                .extend(enables.into_iter().filter_map(|(supported, state)| supported.then_some(state)));
+        }
+
+        if self.is_mesh_pipeline() {
+            // Mesh pipelines have no vertex input or input assembly.
+            dynamic_states.retain(|&state| {
+                state != vk::DynamicState::PRIMITIVE_TOPOLOGY
+                    && state != vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                    && state != vk::DynamicState::VERTEX_INPUT_EXT
+                    && state != vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                    && state != vk::DynamicState::PATCH_CONTROL_POINTS_EXT
+            });
+        }
+        dynamic_states
+    }
+
+    fn color_blend_attachments(&self) -> Vec<vk::PipelineColorBlendAttachmentState> {
+        const MASK_TABLE: [vk::ColorComponentFlags; 4] = [
+            vk::ColorComponentFlags::R,
+            vk::ColorComponentFlags::G,
+            vk::ColorComponentFlags::B,
+            vk::ColorComponentFlags::A,
+        ];
+        let state = &self.key.state;
+        (0..num_attachments(state))
+            .map(|index| {
+                let blend = &state.attachments[index];
+                let mut write_mask = vk::ColorComponentFlags::empty();
+                for (enabled, component) in blend.mask().into_iter().zip(MASK_TABLE) {
+                    if enabled {
+                        write_mask |= component;
+                    }
+                }
+                write_mask &= self.color_output_mask(index);
+                // Blending is never applied to an integer target: Vulkan ignores the state there, and Metal
+                // rejects the pipeline outright for it. Mask it off so every driver builds the same state.
+                let format = try_pixel_format_from_render_target_format(RenderTargetFormat(
+                    u32::from(state.color_formats[index]),
+                ));
+                let blend_enabled =
+                    blend.enable() != 0 && !format.is_some_and(is_pixel_format_integer);
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(blend_enabled)
+                    .src_color_blend_factor(maxwell_to_vk::blend_factor(blend.source_rgb_factor()))
+                    .dst_color_blend_factor(maxwell_to_vk::blend_factor(blend.dest_rgb_factor()))
+                    .color_blend_op(maxwell_to_vk::blend_equation(blend.equation_rgb()))
+                    .src_alpha_blend_factor(maxwell_to_vk::blend_factor(blend.source_alpha_factor()))
+                    .dst_alpha_blend_factor(maxwell_to_vk::blend_factor(blend.dest_alpha_factor()))
+                    .alpha_blend_op(maxwell_to_vk::blend_equation(blend.equation_alpha()))
+                    .color_write_mask(write_mask)
+            })
+            .collect()
+    }
+
+    /// Creates the Vulkan pipeline for `render_pass`. A mesh pipeline without VK_EXT_mesh_shader is
+    /// built from the mesh emulation's vertex shader as a point, line or triangle list.
+    fn make_pipeline(
+        &self,
+        render_pass: vk::RenderPass,
+        fragment_workers: Option<&ThreadWorker>,
+    ) -> VkResult<()> {
+        let (key, device) = (&self.key, &self.device);
+        let state = &key.state;
+        let mesh_emulation = self.mesh_emulation.as_ref();
+        if self.is_mesh_pipeline() && !device.is_ext_mesh_shader_supported() && mesh_emulation.is_none()
+        {
+            return Ok(());
+        }
+        let build_state = self.state();
+        let spv_modules = &build_state.spv_modules;
+        let mut built = BuiltPipelines::default();
+        if let Some(mesh_emulation) = mesh_emulation {
+            let mesh_stage = mesh_emulation.mesh_stage as usize;
+            built._mesh_vertex_module = build_shader(device, &mesh_emulation.vertex_spirv);
+            built.mesh_compute_pipeline = self.make_compute(
+                *spv_modules[mesh_stage],
+                self.pipeline_layout,
+                Some(&self.stage_infos[mesh_stage]),
+                1,
+            )?;
+            if mesh_emulation.has_task {
+                built.task_compute_pipeline = self.make_compute(
+                    *spv_modules[0],
+                    self.pipeline_layout,
+                    Some(&self.stage_infos[0]),
+                    2,
+                )?;
+                built._distribution_module =
+                    build_shader(device, &mesh_emulation.distribution_spirv);
+                built.distribution_pipeline = self.make_compute(
+                    *built._distribution_module,
+                    *self.distribution_layout,
+                    None,
+                    3,
+                )?;
+            }
+        }
+        let dynamic = if state.extended_dynamic_state() == 0 {
+            state.dynamic_state
+        } else {
+            DynamicState { raw1: state.dynamic_state.raw1, raw2: 0 }
+        };
+        let mut vertex_bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
+        let mut vertex_binding_divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> =
+            Vec::new();
+        let mut vertex_attributes: Vec<vk::VertexInputAttributeDescription> = Vec::new();
+        if state.dynamic_vertex_input() == 0 {
+            let num_vertex_arrays =
+                NUM_VERTEX_ARRAYS.min(device.get_max_vertex_input_bindings() as usize);
+            for index in 0..num_vertex_arrays {
+                let instanced = state.binding_divisors[index] != 0;
+                vertex_bindings.push(vk::VertexInputBindingDescription {
+                    binding: index as u32,
+                    stride: u32::from(state.vertex_strides[index]),
+                    input_rate: if instanced {
+                        vk::VertexInputRate::INSTANCE
+                    } else {
+                        vk::VertexInputRate::VERTEX
+                    },
+                });
+                if instanced {
+                    vertex_binding_divisors.push(vk::VertexInputBindingDivisorDescriptionEXT {
+                        binding: index as u32,
+                        divisor: state.binding_divisors[index],
+                    });
+                }
+            }
+            for (index, attribute) in state.attributes.iter().enumerate() {
+                if attribute.enabled() == 0 || !self.stage_infos[0].loads.generic(index) {
+                    continue;
+                }
+                vertex_attributes.push(vk::VertexInputAttributeDescription {
+                    location: index as u32,
+                    binding: attribute.buffer(),
+                    format: maxwell_to_vk::vertex_format(device, attribute.type_(), attribute.size()),
+                    offset: attribute.offset(),
+                });
+            }
+        }
+        debug_assert!(vertex_attributes.len() <= device.get_max_vertex_input_attributes() as usize);
+
+        let mut input_divisor_ci = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default()
+            .vertex_binding_divisors(&vertex_binding_divisors);
+        let mut vertex_input_ci = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vertex_bindings)
+            .vertex_attribute_descriptions(&vertex_attributes);
+        if !vertex_binding_divisors.is_empty() {
+            vertex_input_ci = vertex_input_ci.push_next(&mut input_divisor_ci);
+        }
+        let has_tess_stages = spv_modules[1].is_some() || spv_modules[2].is_some();
+        let mut input_assembly_topology =
+            maxwell_to_vk::primitive_topology(device, state.topology());
+        if input_assembly_topology == vk::PrimitiveTopology::PATCH_LIST {
+            if !has_tess_stages {
+                log_warning!("Patch topology used without tessellation, using points");
+                input_assembly_topology = vk::PrimitiveTopology::POINT_LIST;
+            }
+        } else if has_tess_stages {
+            // The Vulkan spec requires patch list IA topology be used with tessellation
+            // shader stages. Forcing it fixes a crash on some drivers
+            log_warning!("Patch topology not used with tessellation, using patch list");
+            input_assembly_topology = vk::PrimitiveTopology::PATCH_LIST;
+        }
+        let is_patch_list = input_assembly_topology == vk::PrimitiveTopology::PATCH_LIST;
+        // MoltenVK/Metal always has primitive restart enabled and cannot disable it
+        let primitive_restart = device.is_molten_vk()
+            || (dynamic.primitive_restart_enable() != 0
+                && ((!is_patch_list && device.is_topology_list_primitive_restart_supported())
+                    || supports_primitive_restart(input_assembly_topology)
+                    || (is_patch_list && device.is_patch_list_primitive_restart_supported())));
+        let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(input_assembly_topology)
+            .primitive_restart_enable(primitive_restart);
+        let tessellation_ci = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(
+            (state.patch_control_points_minus_one() + 1).min(device.get_max_tessellation_patch_size()),
+        );
+        let swizzles = state.viewport_swizzles.map(unpack_viewport_swizzle);
+        let mut swizzle_ci =
+            vk::PipelineViewportSwizzleStateCreateInfoNV::default().viewport_swizzles(&swizzles);
+        let mut ndc_info = vk::PipelineViewportDepthClipControlCreateInfoEXT::default()
+            .negative_one_to_one(state.ndc_minus_one_to_one() != 0);
+        let num_viewports = device.get_max_viewports().min(NUM_VIEWPORTS as u32);
+        let mut viewport_ci = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(num_viewports)
+            .scissor_count(num_viewports);
+        if device.is_nv_viewport_swizzle_supported() {
+            viewport_ci = viewport_ci.push_next(&mut swizzle_ci);
+        }
+        if device.is_ext_depth_clip_control_supported() {
+            viewport_ci = viewport_ci.push_next(&mut ndc_info);
+        }
+        let mut rasterization_ci = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(self.on_far_plane || dynamic.depth_clamp_disabled() == 0)
+            .rasterizer_discard_enable(dynamic.rasterize_enable() == 0)
+            .polygon_mode(maxwell_to_vk::polygon_mode(FixedPipelineState::unpack_polygon_mode(
+                state.polygon_mode(),
+            )))
+            .cull_mode(if dynamic.cull_enable() != 0 {
+                maxwell_to_vk::cull_face(dynamic.cull_face())
+            } else {
+                vk::CullModeFlags::NONE
+            })
+            .front_face(maxwell_to_vk::front_face(dynamic.front_face()))
+            .depth_bias_enable(dynamic.depth_bias_enable() != 0)
+            .line_width(1.0);
+        let smooth_lines_supported =
+            device.is_ext_line_rasterization_supported() && device.supports_smooth_lines();
+        let stippled_lines_supported = device.is_ext_line_rasterization_supported()
+            && device.supports_stippled_rectangular_lines();
+        let mut line_state = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+            .line_rasterization_mode(if state.smooth_lines() != 0 && smooth_lines_supported {
+                vk::LineRasterizationModeEXT::RECTANGULAR_SMOOTH
+            } else {
+                vk::LineRasterizationModeEXT::RECTANGULAR
+            })
+            .stippled_line_enable(dynamic.line_stipple_enable() != 0 && stippled_lines_supported)
+            .line_stipple_factor(state.line_stipple_factor)
+            .line_stipple_pattern(state.line_stipple_pattern as u16);
+        let mut conservative_raster =
+            vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+                .conservative_rasterization_mode(if state.conservative_raster_enable() != 0 {
+                    vk::ConservativeRasterizationModeEXT::OVERESTIMATE
+                } else {
+                    vk::ConservativeRasterizationModeEXT::DISABLED
+                })
+                .extra_primitive_overestimation_size(0.0);
+        let provoking_vertex_mode = if state.provoking_vertex_last() != 0 {
+            if device.supports_provoking_vertex_last_mode() {
+                vk::ProvokingVertexModeEXT::LAST_VERTEX
+            } else {
+                vk::ProvokingVertexModeEXT::FIRST_VERTEX
+            }
+        } else if device.supports_provoking_vertex_first_mode() {
+            vk::ProvokingVertexModeEXT::FIRST_VERTEX
+        } else {
+            vk::ProvokingVertexModeEXT::LAST_VERTEX
+        };
+        let mut provoking_vertex =
+            vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+                .provoking_vertex_mode(provoking_vertex_mode);
+
+        if is_line(input_assembly_topology) && device.is_ext_line_rasterization_supported() {
+            rasterization_ci = rasterization_ci.push_next(&mut line_state);
+        }
+        if device.is_ext_conservative_rasterization_supported() {
+            rasterization_ci = rasterization_ci.push_next(&mut conservative_raster);
+        }
+        if device.is_ext_provoking_vertex_supported() {
+            rasterization_ci = rasterization_ci.push_next(&mut provoking_vertex);
+        }
+
+        let supports_alpha_output = self.fragment_has_color0_output;
+        let alpha_to_one_supported = device.supports_alpha_to_one();
+        let multisample_ci = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(maxwell_to_vk::msaa_mode(state.msaa_mode()))
+            .sample_shading_enable(SAMPLE_SHADING > 0)
+            .min_sample_shading(SAMPLE_SHADING as f32 / 100.0)
+            .alpha_to_coverage_enable(
+                supports_alpha_output && state.alpha_to_coverage_enabled() != 0,
+            )
+            .alpha_to_one_enable(
+                supports_alpha_output && alpha_to_one_supported && state.alpha_to_one_enabled() != 0,
+            );
+        let depth_stencil_ci = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(dynamic.depth_test_enable() != 0)
+            .depth_write_enable(dynamic.depth_write_enable() != 0)
+            .depth_compare_op(if dynamic.depth_test_enable() != 0 {
+                maxwell_to_vk::comparison_op(dynamic.depth_test_func())
+            } else {
+                vk::CompareOp::ALWAYS
+            })
+            .depth_bounds_test_enable(
+                dynamic.depth_bounds_enable() != 0 && device.is_depth_bounds_supported(),
+            )
+            .stencil_test_enable(dynamic.stencil_enable() != 0)
+            .front(get_stencil_face_state(dynamic.front()))
+            .back(get_stencil_face_state(dynamic.back()))
+            .min_depth_bounds(state.depth_bounds_min as f32)
+            .max_depth_bounds(state.depth_bounds_max as f32);
+        if dynamic.depth_bounds_enable() != 0 && !device.is_depth_bounds_supported() {
+            log_warning!("Depth bounds is enabled but not supported");
+        }
+        let cb_attachments = self.color_blend_attachments();
+        let color_blend_ci = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(dynamic.logic_op_enable() != 0)
+            .logic_op(vk::LogicOp::from_raw(dynamic.logic_op().cast_signed()))
+            .attachments(&cb_attachments);
+        let is_mesh = self.is_mesh_pipeline();
+        let dynamic_states = self.dynamic_states();
+        let dynamic_state_ci =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let subgroup_size_ci = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(GUEST_WARP_SIZE);
+        let mut shader_stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = Vec::new();
+        for (stage, info) in self.stage_infos.iter().enumerate() {
+            if spv_modules[stage].is_null() {
+                continue;
+            }
+            if mesh_emulation.is_some_and(|mesh_emulation| {
+                mesh_emulation.has_task && stage == mesh_emulation.mesh_stage as usize
+            }) {
+                continue; // the mesh program runs as a compute shader
+            }
+            // Mesh emulation: stage 0 is the vertex shader reading the compute pass's output.
+            let emulated_vertex = mesh_emulation.is_some() && stage == 0;
+            let stage_flag = if emulated_vertex {
+                vk::ShaderStageFlags::VERTEX
+            } else {
+                stage_flag(info, maxwell_to_vk::shader_stage(stage_from_index(stage)))
+            };
+            // Votes, ballots and shuffles span the guest's 32-thread warp. A driver free to pick a
+            // narrower subgroup (Intel runs mesh shaders SIMD16) splits the warp and breaks them.
+            let uses_warp_ops = info.demoted_conditional_barrier || uses_ordered_warp_ops(info);
+            let force_warp_size = !emulated_vertex
+                && uses_warp_ops
+                && device.is_ext_subgroup_size_control_supported()
+                && device.is_guest_warp_size_supported(stage_flag);
+            let mut shader_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage_flag)
+                .module(if emulated_vertex {
+                    *built._mesh_vertex_module
+                } else {
+                    *spv_modules[stage]
+                })
+                .name(c"main");
+            if force_warp_size {
+                // Stages share the structure, which ends the chain.
+                shader_stage.p_next = (&raw const subgroup_size_ci).cast();
+            }
+            shader_stages.push(shader_stage);
+        }
+        // Mesh emulation draws a plain point, line or triangle list without vertex attributes.
+        let emulation_vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let emulation_corners =
+            mesh_emulation.map_or(3, |mesh_emulation| mesh_emulation.primitive_vertices);
+        let emulation_input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(match emulation_corners {
+                1 => vk::PrimitiveTopology::POINT_LIST,
+                2 => vk::PrimitiveTopology::LINE_LIST,
+                _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+            })
+            .primitive_restart_enable(false);
+        let mut flags = vk::PipelineCreateFlags::empty();
+        if device.is_khr_pipeline_executable_properties_enabled() && settings::RENDERER_DEBUG {
+            flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+        }
+        if self.uses_descriptor_buffer {
+            flags |= vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+        }
+
+        let unoptimized = flags.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION);
+        let trace_begin = Instant::now();
+        let key_hash = key.hash_value();
+        trace_pipeline_build("BEGIN", "graphics", key_hash, &key.unique_hashes, unoptimized, None);
+        let mut pipeline_ci = vk::GraphicsPipelineCreateInfo::default()
+            .flags(flags)
+            .stages(&shader_stages)
+            .viewport_state(&viewport_ci)
+            .rasterization_state(&rasterization_ci)
+            .multisample_state(&multisample_ci)
+            .depth_stencil_state(&depth_stencil_ci)
+            .color_blend_state(&color_blend_ci)
+            .dynamic_state(&dynamic_state_ci)
+            .layout(self.pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        if mesh_emulation.is_some() {
+            pipeline_ci = pipeline_ci
+                .vertex_input_state(&emulation_vertex_input)
+                .input_assembly_state(&emulation_input_assembly);
+        } else if !is_mesh {
+            pipeline_ci =
+                pipeline_ci.vertex_input_state(&vertex_input_ci).input_assembly_state(&input_assembly_ci);
+        }
+        if !is_mesh {
+            pipeline_ci = pipeline_ci.tessellation_state(&tessellation_ci);
+        }
+        let logical = device.get_logical();
+        let cache = **self.pipeline_cache;
+        if let Some(fragment_workers) = fragment_workers
+            && self.binaries.is_none()
+            && !is_mesh
+            && mesh_emulation.is_none()
+            && state.xfb_enabled() == 0
+            && (rasterization_ci.rasterizer_discard_enable == vk::FALSE
+                || state.extended_dynamic_state_2() != 0)
+            && let [vertex, fragment] = &*shader_stages
+            && vertex.stage == vk::ShaderStageFlags::VERTEX
+            && fragment.stage == vk::ShaderStageFlags::FRAGMENT
+        {
+            let hashes = &build_state.spirv_hashes;
+            // SAFETY: what the info points to lives in this function, with a vertex and a fragment stage.
+            let linked = unsafe {
+                build_fast_linked_graphics_pipeline(
+                    logical,
+                    cache,
+                    &pipeline_ci,
+                    fragment_workers,
+                    self.library_cache.as_deref(),
+                    [hashes[0], hashes[NUM_STAGES - 1]],
+                    [key.unique_hashes[1], key.unique_hashes[5]],
+                )
+            };
+            match linked {
+                Ok(linked) => {
+                    built._interface_libraries = linked.interface_libraries;
+                    built._shader_libraries = linked.shader_libraries;
+                    built.pipeline = linked.pipeline;
+                }
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
+                Err(result) => {
+                    if let Some(library_cache) = &self.library_cache {
+                        library_cache.record_fallback();
+                    }
+                    log_warning!(
+                        "Fast-linking graphics pipeline {key_hash:016x} failed ({result}); building \
+                         it whole"
+                    );
+                }
+            }
+        }
+        if built.pipeline.is_null() {
+            built.pipeline = match &self.binaries {
+                Some(binaries) => {
+                    binaries.create_graphics_pipeline(&pipeline_ci, cache, graphics_record_key(key))?
+                }
+                None => logical.create_graphics_pipeline(&pipeline_ci, cache)?,
+            };
+        }
+        trace_pipeline_build(
+            "END",
+            "graphics",
+            key_hash,
+            &key.unique_hashes,
+            unoptimized,
+            Some(trace_begin.elapsed().as_secs_f64() * 1e3),
+        );
+        drop(build_state);
+        let _ = self.built.set(built);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SampledImage {
+    pub stage: u32,
+    pub tic: u32,
+    pub id: ImageViewId,
+    pub sampler: SamplerId,
+}
+
+/// Why `takes_delta_draws` is false (diagnostics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeltaBlocker {
+    #[default]
+    None,
+    WritesImages,
+    Mesh,
+    NotConfigured,
+    Count,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComputedHandleKind {
+    TextureBuffer,
+    ImageBuffer,
+    Texture,
+    Image,
+}
+
+/// A descriptor whose handles the captured Configure computed at draw time: the descriptor
+/// (stage, kind, index in its list) and its elements' values, count of
+/// them from `delta_computed_values[first_value]`.
+#[derive(Clone, Copy)]
+struct ComputedHandle {
+    stage: u8,
+    kind: ComputedHandleKind,
+    descriptor: u16,
+    count: u32,
+    first_value: u32,
+}
+
+#[derive(Default)]
+struct ComputedHandles {
+    handles: Vec<ComputedHandle>,
+    values: Vec<u32>,
+}
+
+/// What a draw binds
+struct PreparedBinding {
+    rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+    render_area: RenderAreaPushConstant,
+    descriptor_buffer_offset: vk::DeviceSize,
+    descriptor_buffer_chunk: u32,
+    is_rescaling: bool,
+    /// Set 1: the large texture arrays
+    separate_set: Option<Arc<SeparateArraySet>>,
+}
+
+type SlotRanges = [[(u32, u32); MAX_CONST_BUFFERS]; NUM_STAGES];
+
+pub struct GraphicsPipeline {
+    shared: Arc<Shared>,
+    color_slots: u8,
+    spec: Spec,
+
+    transition_hashes: Vec<u64>,
+    transition_keys: Vec<GraphicsPipelineCacheKey>,
+    transitions: Vec<*mut GraphicsPipeline>,
+    mapped_pointers: evicted_pointer_slots::Slots,
+    last_use_frame: u64,
+    used: bool,
+
+    depth_feedback: DepthFeedback,
+    enabled_uniform_buffer_masks: [u32; NUM_STAGES],
+    uniform_buffer_sizes: UniformBufferSizes,
+    /// Set 1 (`is_separate_texture_array`): its layout and bindings, which stages keep their
+    /// large texture arrays there, and the set the draw being configured binds (and the one the
+    /// delta draws keep).
+    separate_set_layout: vk::DescriptorSetLayout,
+    separate_arrays: Vec<SeparateArray>,
+    stage_separates: [bool; NUM_STAGES],
+    current_separate_set: Option<Arc<SeparateArraySet>>,
+    delta_separate_set: std::sync::Weak<SeparateArraySet>,
+    sampled_images: Vec<SampledImage>,
+    num_textures: usize,
+    /// The guest scissors that can bound a draw: those a pass without attachments is cut to where
+    /// the texture cache cuts them (CutsAttachmentlessRenderArea).
+    bounding_scissors: u32,
+    /// Generic attributes the vertex stage loads, and with static vertex input the vertex
+    /// buffers they read.
+    vertex_generic_loads: u32,
+    static_vertex_reads: u32,
+    writes_storage: bool,
+    /// Every texture is sampled with a handle read from a constant buffer: `configure` can
+    /// resolve them from texture_memo.
+    texture_memo_eligible: bool,
+    texture_memo: SampledTextureMemo,
+    writes_images: bool,
+
+    delta_blocker: DeltaBlocker,
+    delta_views_valid: bool,
+    capture_delta: bool,
+    verify_delta: bool,
+    delta_mismatch: bool,
+    configured_stages: [bool; NUM_STAGES],
+    handle_constant_buffers: [u32; NUM_STAGES],
+    handle_ranges: SlotRanges,
+    handle_words: Vec<(u32, u32)>,
+    handle_word_index: [[(u16, u16); MAX_CONST_BUFFERS]; NUM_STAGES],
+    delta_views: Vec<ImageViewInOut>,
+    delta_samplers: Vec<SamplerId>,
+    delta_computed: ComputedHandles,
+    /// Delta draws: the image descriptor entries (first entry and count per
+    /// stage) and rescaling words pushed for delta_views, which delta draws push again while no
+    /// image changed its scale (`TextureCache::scale_epoch`).
+    kept_image_entries: Vec<DescriptorUpdateEntry>,
+    kept_image_ranges: [(u32, u32); NUM_STAGES],
+    kept_rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+    kept_scale_epoch: u64,
+    kept_images_valid: bool,
+
+    /// Whether the descriptor allocator's pools are for update-after-bind layouts, when the pipeline has an allocator
+    allocator_update_after_bind: Option<bool>,
+    descriptor_buffer_layout: DescriptorBufferLayout,
+    last_descriptor_payload: Vec<DescriptorUpdateEntry>,
+    last_descriptor_buffer_offset: vk::DeviceSize,
+    last_descriptor_buffer_chunk: u32,
+    last_descriptor_buffer_generation: u64,
+
+    mesh_chunks: MeshEmulationChunks,
+    /// The draws a dispatch commits for its draw command where dispatches are not hoisted
+    /// (`configure_draw`).
+    mesh_draws: Arc<Mutex<MeshEmulationDraws>>,
+    /// Where they are hoisted, the cell `configure_draw` made for this draw's dispatch, which
+    /// `record_mesh_emulation_draw` takes (recording thread only).
+    pending_mesh_draws: Option<Arc<Mutex<MeshEmulationDraws>>>,
+    /// Precomputed handle_is_storage_pointer per texture descriptor element (built once in new).
+    texture_is_storage_ptr: Vec<bool>,
+    stage_texture_ptr_base: [usize; NUM_STAGES],
+    any_texture_is_storage_ptr: bool,
+    /// The framebuffer that the last `configure` gave a draw
+    draw_framebuffer: Option<FramebufferId>,
+    built_cached: AtomicBool,
+
+    build: Arc<PipelineBuild>,
+}
+
+// SAFETY: a worker makes the pipeline and hands it over. The pointers in it, transitions and descriptor entries, are only
+// written and used by the recording thread, which has the pipeline from then on.
+unsafe impl Send for GraphicsPipeline {}
+
+impl Prebuilt for GraphicsPipeline {
+    fn build(&self) {
+        self.build.build();
+    }
+
+    fn failed(&self) -> bool {
+        self.build.failed()
+    }
+}
+
+/// `any_written` of the constructor
+fn any_written<D>(descriptors: &[D], is_written: impl Fn(&D) -> bool) -> bool {
+    descriptors.iter().any(is_written)
+}
+
+fn writes_images(info: &Info) -> bool {
+    any_written(&info.image_descriptors, |desc| desc.is_written)
+        || any_written(&info.image_buffer_descriptors, |desc| desc.is_written)
+}
+
+/// The bytes that draws read texture and image handles from
+struct HandleRanges {
+    constant_buffers: [u32; NUM_STAGES],
+    ranges: SlotRanges,
+    words: Vec<(u32, u32)>,
+    word_index: [[(u16, u16); MAX_CONST_BUFFERS]; NUM_STAGES],
+}
+
+impl HandleRanges {
+    fn new(stage_infos: &[Info; NUM_STAGES]) -> Self {
+        let mut result = Self {
+            constant_buffers: [0; NUM_STAGES],
+            ranges: [[(0, 0); MAX_CONST_BUFFERS]; NUM_STAGES],
+            words: Vec::new(),
+            word_index: [[(0, 0); MAX_CONST_BUFFERS]; NUM_STAGES],
+        };
+        for (stage, info) in stage_infos.iter().enumerate() {
+            let mut words: [Vec<(u32, u32)>; MAX_CONST_BUFFERS] = Default::default();
+            for desc in &info.texture_buffer_descriptors {
+                result.add(stage, &mut words, desc, |_| false);
+            }
+            for desc in &info.image_buffer_descriptors {
+                result.add(stage, &mut words, desc, |_| false);
+            }
+            for desc in &info.texture_descriptors {
+                // Read as a storage buffer address: the texture is the null one (configure_impl).
+                result.add(stage, &mut words, desc, |index| {
+                    handle_is_storage_pointer(info, desc, index)
+                });
+            }
+            for desc in &info.image_descriptors {
+                result.add(stage, &mut words, desc, |_| false);
+            }
+            for (slot, list) in words.iter_mut().enumerate() {
+                list.sort_unstable();
+                let first = result.words.len();
+                for &range in &*list {
+                    if result.words.len() != first
+                        && let Some(back) = result.words.last_mut()
+                        && range.0 <= back.1
+                    {
+                        back.1 = back.1.max(range.1);
+                    } else {
+                        result.words.push(range);
+                    }
+                }
+                result.word_index[stage][slot] =
+                    (first as u16, (result.words.len() - first) as u16);
+            }
+        }
+        result
+    }
+
+    /// The words read_handle reads. Handles computed at draw time neither block delta draws
+    /// nor take part: computed_handles_changed evaluates them again for each delta draw, from
+    /// the constant buffers bound and the data in memory then.
+    fn add(
+        &mut self,
+        stage: usize,
+        words: &mut [Vec<(u32, u32)>; MAX_CONST_BUFFERS],
+        desc: &impl Descriptor,
+        is_storage_pointer: impl Fn(u32) -> bool,
+    ) {
+        if desc.handle_program() != !0 {
+            return;
+        }
+        let mut add_range = |slot: u32, begin: u32, end: u32| {
+            self.constant_buffers[stage] |= 1 << slot;
+            let range = &mut self.ranges[stage][slot as usize];
+            *range = if range.0 == range.1 {
+                (begin, end)
+            } else {
+                (range.0.min(begin), range.1.max(end))
+            };
+            words[slot as usize].push((begin, end));
+        };
+        // Each element's word on its own: strided arrays leave words between the handles.
+        for index in 0..desc.count() {
+            if is_storage_pointer(index) {
+                continue;
+            }
+            let offset = desc.cbuf_offset() + (index << desc.size_shift().unwrap_or(0));
+            add_range(desc.cbuf_index(), offset, offset + 4);
+        }
+        if let Some((secondary_index, secondary_offset, _)) = desc.secondary() {
+            add_range(secondary_index, secondary_offset, secondary_offset + 4);
+        }
+    }
+}
+
+impl GraphicsPipeline {
+    /// `new` runs on whichever thread made the shaders. `infos` has the programs that the pipeline has.
+    #[expect(clippy::too_many_arguments)]
+    pub fn new(
+        device: &Arc<Device>,
+        pipeline_cache: &Arc<vkw::PipelineCache>,
+        binaries: Option<&Arc<PipelineBinaries>>,
+        shader_notify: Option<&Arc<ShaderNotify>>,
+        layouts: &PipelineLayoutCache,
+        descriptor_buffer_ring: DescriptorBufferLimits,
+        build_queue: &PipelineBuildQueue,
+        fragment_workers: Option<&Arc<ThreadWorker>>,
+        library_cache: Option<&Arc<GraphicsPipelineLibraryCache>>,
+        pipeline_statistics: Option<&Arc<PipelineStatistics>>,
+        render_pass_cache: &RenderPassCache,
+        key: &GraphicsPipelineCacheKey,
+        stages: [Vec<u32>; NUM_STAGES],
+        infos: &[Option<&Info>; NUM_STAGES],
+        mut emit_stages: Option<EmitStages>,
+        mesh_emulation: Option<MeshEmulationSetup>,
+    ) -> VkResult<Self> {
+        let worker_only_build = build_queue.jobs.is_some() && emit_stages.is_some();
+        let mut color_slots = 0;
+        for (i, &format) in key.state.color_formats.iter().enumerate() {
+            if RenderTargetFormat(u32::from(format)) != RenderTargetFormat::NONE {
+                color_slots |= 1 << i;
+            }
+        }
+        if let Some(shader_notify) = shader_notify {
+            shader_notify.mark_shader_building();
+        }
+        let mut stage_infos: [Info; NUM_STAGES] = Default::default();
+        let mut enabled_uniform_buffer_masks = [0; NUM_STAGES];
+        let mut uniform_buffer_sizes = UniformBufferSizes::default();
+        let mut num_image_elements = 0;
+        let mut num_textures = 0;
+        let mut num_descriptor_entries_ = 0;
+        for (stage, info) in infos.iter().enumerate() {
+            let Some(info) = *info else {
+                continue;
+            };
+            stage_infos[stage] = info.clone();
+            enabled_uniform_buffer_masks[stage] = info.constant_buffer_mask;
+            let num_sizes = uniform_buffer_sizes[stage].len();
+            uniform_buffer_sizes[stage]
+                .copy_from_slice(&info.constant_buffer_used_sizes[..num_sizes]);
+            num_textures += num_descriptors(&info.texture_descriptors);
+            num_image_elements += num_descriptors(&info.texture_buffer_descriptors)
+                + num_descriptors(&info.image_buffer_descriptors)
+                + num_descriptors(&info.texture_descriptors)
+                + num_descriptors(&info.image_descriptors);
+            num_descriptor_entries_ += num_descriptor_entries(info);
+        }
+        let is_mesh_pipeline = stage_infos[0].is_task || stage_infos[0].is_mesh;
+        let fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
+        // Without a shader that picks the viewport, only the first one and its scissor apply; with one,
+        // every viewport the host binds. A mesh pipeline may pick it from host-made code (the
+        // emulation's vertex shader). The texture cache uses this only where it cuts attachment-less
+        // passes (CutsAttachmentlessRenderArea).
+        let picks_viewport = is_mesh_pipeline
+            || mesh_emulation.is_some()
+            || stage_infos.iter().any(|info| {
+                info.stores.get(Attribute::ViewportIndex) || info.stores.get(Attribute::ViewportMask)
+            });
+        let bounding_scissors =
+            if picks_viewport { device.get_max_viewports().min(NUM_VIEWPORTS as u32) } else { 1 };
+        let mut vertex_generic_loads = 0;
+        let mut static_vertex_reads = 0;
+        if !is_mesh_pipeline && mesh_emulation.is_none() {
+            for index in 0..NUM_VERTEX_ATTRIBUTES {
+                if !stage_infos[0].loads.generic(index) {
+                    continue;
+                }
+                vertex_generic_loads |= 1 << index;
+                let attribute = &key.state.attributes[index];
+                if key.state.dynamic_vertex_input() == 0 && attribute.enabled() != 0 {
+                    static_vertex_reads |= 1 << attribute.buffer();
+                }
+            }
+        }
+        let on_far_plane = infos[0].is_some_and(|info| info.position_on_far_plane)
+            && infos[1..4].iter().all(Option::is_none)
+            && key.state.extended_dynamic_state_2() != 0;
+        // The guest leaves render target components the fragment shader doesn't output untouched,
+        // while Vulkan writes undefined values to them (AMD writes garbage), so they are masked out.
+        let mut color_output_mask = 0;
+        for rt in 0..NUM_RENDER_TARGETS {
+            color_output_mask |=
+                u32::from(stage_infos[NUM_STAGES - 1].frag_color_components[rt]) << (rt * 4);
+        }
+        let writes_storage = stage_infos.iter().any(|info| {
+            info.stores_global_memory
+                || any_written(&info.storage_buffers_descriptors, |desc| desc.is_written)
+                || writes_images(info)
+        });
+        let texture_memo_eligible = stage_infos.iter().all(|info| {
+            info.texture_buffer_descriptors.is_empty()
+                && info.image_buffer_descriptors.is_empty()
+                && info.image_descriptors.is_empty()
+                && info
+                    .texture_descriptors
+                    .iter()
+                    .all(|desc| desc.handle_program == !0 && !desc.has_secondary)
+        });
+        let writes_images = stage_infos.iter().any(writes_images);
+        let delta_blocker = if writes_images {
+            DeltaBlocker::WritesImages
+        } else if is_mesh_pipeline {
+            DeltaBlocker::Mesh
+        } else {
+            DeltaBlocker::None
+        };
+        let handles = HandleRanges::new(&stage_infos);
+        let mut texture_is_storage_ptr = Vec::new();
+        let mut stage_texture_ptr_base = [0; NUM_STAGES];
+        for (base, info) in stage_texture_ptr_base.iter_mut().zip(&stage_infos) {
+            *base = texture_is_storage_ptr.len();
+            for desc in &info.texture_descriptors {
+                texture_is_storage_ptr
+                    .extend((0..desc.count).map(|index| handle_is_storage_pointer(info, desc, index)));
+            }
+        }
+        let any_texture_is_storage_ptr = texture_is_storage_ptr.contains(&true);
+
+        let builder = make_builder(device, &stage_infos, mesh_emulation.as_ref());
+        let separate_arrays = builder.separate_arrays().to_vec();
+        let mut stage_separates = [false; NUM_STAGES];
+        if !separate_arrays.is_empty() {
+            for array in &separate_arrays {
+                num_descriptor_entries_ -= array.count;
+            }
+            let separates = uses_separate_texture_arrays(device);
+            for (index, info) in stage_infos.iter().enumerate() {
+                stage_separates[index] = separates
+                    && stage_separates_texture_arrays(make_builder_stage_flag(
+                        info,
+                        index,
+                        mesh_emulation.is_some(),
+                    ));
+            }
+        }
+        // Mesh emulation binds one descriptor set to both the compute dispatch and the draw.
+        let uses_push_descriptor = mesh_emulation.is_none() && builder.can_use_push_descriptor();
+        // Descriptor buffers can't be mixed with set 1, a set.
+        let mut uses_descriptor_buffer = mesh_emulation.is_none()
+            && separate_arrays.is_empty()
+            && builder.can_use_descriptor_buffer()
+            && descriptor_buffer_ring.is_valid();
+        let mut layout =
+            builder.get_layouts(layouts, uses_push_descriptor, uses_descriptor_buffer)?;
+        let mut descriptor_buffer_layout = DescriptorBufferLayout::default();
+        if uses_descriptor_buffer {
+            descriptor_buffer_layout = builder.make_descriptor_buffer_layout(*layout.set);
+            if !descriptor_buffer_ring.can_allocate(descriptor_buffer_layout.size) {
+                log_warning!(
+                    "Graphics pipeline {:016X} needs {} descriptor bytes per draw, falling back to \
+                     sets",
+                    key.hash_value(),
+                    descriptor_buffer_layout.size
+                );
+                uses_descriptor_buffer = false;
+                descriptor_buffer_layout = DescriptorBufferLayout::default();
+                layout = builder.get_layouts(layouts, uses_push_descriptor, false)?;
+            }
+        }
+        let descriptor_set_layout = *layout.set;
+        let separate_set_layout = *layout.separate_set;
+        let pipeline_layout = *layout.pipeline;
+
+        let mut descriptor_update_template = vkw::DescriptorUpdateTemplate::default();
+        let mut allocator_update_after_bind = None;
+        let mut distribution_set_layout = vkw::DescriptorSetLayout::default();
+        let mut distribution_layout = vkw::PipelineLayout::default();
+        if !uses_descriptor_buffer {
+            descriptor_update_template = builder.create_template(
+                descriptor_set_layout,
+                pipeline_layout,
+                uses_push_descriptor,
+            )?;
+            if !uses_push_descriptor {
+                allocator_update_after_bind = Some(builder.uses_update_after_bind_pool());
+                if mesh_emulation.as_ref().is_some_and(|mesh_emulation| mesh_emulation.has_task) {
+                    (distribution_set_layout, distribution_layout) =
+                        make_distribution_layouts(device)?;
+                }
+            }
+        }
+
+        let shared = Arc::new(Shared {
+            key: *key,
+            device: Arc::clone(device),
+            pipeline_cache: Arc::clone(pipeline_cache),
+            binaries: binaries.cloned(),
+            library_cache: library_cache.cloned(),
+            num_descriptor_entries: num_descriptor_entries_ as usize,
+            num_image_elements: num_image_elements as usize,
+            fragment_has_color0_output,
+            on_far_plane,
+            color_output_mask,
+            descriptor_set_layout,
+            pipeline_layout,
+            descriptor_update_template,
+            descriptor_allocator: Mutex::new(None),
+            worker_only_build,
+            uses_push_descriptor,
+            uses_descriptor_buffer,
+            mesh_emulation,
+            distribution_set_layout,
+            distribution_layout,
+            distribution_allocator: Mutex::new(None),
+            state: Mutex::new(BuildState { spirv: stages, ..Default::default() }),
+            built: OnceLock::new(),
+            stage_infos,
+        });
+
+        // Shader cache v2: the emission is the CPU stage of the build's job.
+        let mut emit: Option<BuildTask> = None;
+        if build_queue.jobs.is_some()
+            && let Some(emit_stages) = emit_stages.take()
+        {
+            let shared = Arc::clone(&shared);
+            emit = Some(Box::new(move || {
+                shared.emit(emit_stages).inspect_err(|error| {
+                    log_error!("Graphics pipeline {:016x}: {error}", shared.key.hash_value());
+                })
+            }));
+        }
+        let complete =
+            shader_notify.map(|shader_notify| CompleteOnRelease(Arc::clone(shader_notify)));
+        let task: BuildTask = {
+            let shared = Arc::clone(&shared);
+            let render_pass_cache = render_pass_cache.clone();
+            let pipeline_statistics = pipeline_statistics.cloned();
+            let fragment_workers = fragment_workers.cloned();
+            Box::new(move || {
+                let _complete = complete;
+                shared.build_task(
+                    emit_stages,
+                    &render_pass_cache,
+                    pipeline_statistics.as_deref(),
+                    fragment_workers.as_deref(),
+                )
+            })
+        };
+        let present_stages = infos.map(|info| info.is_some());
+        let spec = Spec::find(&present_stages, &shared.stage_infos);
+        let build = Arc::new(PipelineBuild::new(build_queue, task, emit));
+        Ok(Self {
+            shared,
+            color_slots,
+            spec,
+            transition_hashes: Vec::new(),
+            transition_keys: Vec::new(),
+            transitions: Vec::new(),
+            mapped_pointers: Default::default(),
+            last_use_frame: 0,
+            used: false,
+            depth_feedback: DepthFeedback::None,
+            enabled_uniform_buffer_masks,
+            uniform_buffer_sizes,
+            separate_set_layout,
+            separate_arrays,
+            stage_separates,
+            current_separate_set: None,
+            delta_separate_set: std::sync::Weak::new(),
+            sampled_images: Vec::new(),
+            num_textures: num_textures as usize,
+            bounding_scissors,
+            vertex_generic_loads,
+            static_vertex_reads,
+            writes_storage,
+            texture_memo_eligible,
+            texture_memo: SampledTextureMemo::default(),
+            writes_images,
+            delta_blocker,
+            delta_views_valid: false,
+            capture_delta: false,
+            verify_delta: false,
+            delta_mismatch: false,
+            configured_stages: [false; NUM_STAGES],
+            handle_constant_buffers: handles.constant_buffers,
+            handle_ranges: handles.ranges,
+            handle_words: handles.words,
+            handle_word_index: handles.word_index,
+            delta_views: Vec::new(),
+            delta_samplers: Vec::new(),
+            delta_computed: ComputedHandles::default(),
+            kept_image_entries: Vec::new(),
+            kept_image_ranges: [(0, 0); NUM_STAGES],
+            kept_rescaling: [0; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+            kept_scale_epoch: 0,
+            kept_images_valid: false,
+            allocator_update_after_bind,
+            descriptor_buffer_layout,
+            last_descriptor_payload: Vec::new(),
+            last_descriptor_buffer_offset: 0,
+            last_descriptor_buffer_chunk: 0,
+            last_descriptor_buffer_generation: 0,
+            mesh_chunks: Vec::new(),
+            mesh_draws: Arc::default(),
+            pending_mesh_draws: None,
+            texture_is_storage_ptr,
+            stage_texture_ptr_base,
+            any_texture_is_storage_ptr,
+            draw_framebuffer: None,
+            built_cached: AtomicBool::new(false),
+            build,
+        })
+    }
+
+    /// `TakeHoldTime`
+    #[must_use]
+    pub fn take_hold_time() -> Duration {
+        Duration::from_nanos(HOLD_TIME_NS.swap(0, Ordering::Relaxed))
+    }
+
+    /// Draws resolved from the texture memo and in full since the last call.
+    #[must_use]
+    pub fn take_texture_memo_counts() -> (u64, u64) {
+        (MEMO_HITS.swap(0, Ordering::Relaxed), MEMO_MISSES.swap(0, Ordering::Relaxed))
+    }
+
+    #[must_use]
+    pub fn has_dynamic_vertex_input(&self) -> bool {
+        self.shared.key.state.dynamic_vertex_input() != 0
+    }
+
+    /// The framebuffer of the last draw that `configure` took so far, where C++ looks the present one up again
+    #[must_use]
+    pub fn draw_framebuffer<'a>(&self, texture_cache: &'a TextureCache) -> Option<&'a Framebuffer> {
+        self.draw_framebuffer.map(|id| texture_cache.framebuffer(id))
+    }
+
+    #[must_use]
+    pub fn dynamic_attribute_types(&self) -> u64 {
+        self.shared.key.state.attribute_types
+    }
+
+    #[must_use]
+    pub fn shader_hashes(&self) -> &[u64; 6] {
+        &self.shared.key.unique_hashes
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &GraphicsPipelineCacheKey {
+        &self.shared.key
+    }
+
+    /// Each stage's SPIR-V, kept once the pipeline is built; empty for absent stages.
+    #[must_use]
+    pub fn kept_spirv(&self) -> [Vec<u8>; NUM_STAGES] {
+        self.shared.state().kept_spirv.clone()
+    }
+
+    /// The programs' infos, defaults for absent stages
+    #[must_use]
+    pub fn stage_infos(&self) -> &[Info; NUM_STAGES] {
+        &self.shared.stage_infos
+    }
+
+    /// The sampled textures of the last configured draw, kept while the draw reuse probe runs.
+    #[must_use]
+    pub fn sampled_images(&self) -> &[SampledImage] {
+        &self.sampled_images
+    }
+
+    #[must_use]
+    pub fn supports_alpha_to_coverage(&self) -> bool {
+        self.shared.fragment_has_color0_output
+    }
+
+    #[must_use]
+    pub fn supports_alpha_to_one(&self) -> bool {
+        self.shared.fragment_has_color0_output
+    }
+
+    /// The vertex shader is the last pre-rasterization stage and puts every vertex on the far
+    /// plane, and depth bias enable is a dynamic state. Without a dynamic depth clamp enable the
+    /// pipeline clamps depth.
+    #[must_use]
+    pub fn on_far_plane(&self) -> bool {
+        self.shared.on_far_plane
+    }
+
+    /// Color components the fragment shader writes, 4 bits per render target
+    #[must_use]
+    pub fn color_output_mask(&self) -> u32 {
+        self.shared.color_output_mask
+    }
+
+    #[must_use]
+    pub fn uses_extended_dynamic_state(&self) -> bool {
+        self.shared.key.state.extended_dynamic_state() != 0
+    }
+
+    /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
+    #[must_use]
+    pub fn is_mesh_pipeline(&self) -> bool {
+        self.shared.is_mesh_pipeline()
+    }
+
+    /// Mesh pipeline drawn through the compute emulation (MeshEmulationSetup).
+    #[must_use]
+    pub fn is_emulated_mesh(&self) -> bool {
+        self.shared.mesh_emulation.is_some()
+    }
+
+    /// Output bytes the emulation needs for one mesh workgroup.
+    #[must_use]
+    pub fn mesh_emulation_block_bytes(&self) -> u64 {
+        self.mesh_emulation().map_or(0, |mesh_emulation| u64::from(mesh_emulation.block_words) * 4)
+    }
+
+    /// Vertices of the emulation's point, line or triangle list for one mesh workgroup.
+    #[must_use]
+    pub fn mesh_emulation_vertices_per_group(&self) -> u32 {
+        self.mesh_emulation().map_or(0, MeshEmulationSetup::vertices_per_group)
+    }
+
+    /// The emulation's setup (output layout), or None.
+    #[must_use]
+    pub fn mesh_emulation(&self) -> Option<&MeshEmulationSetup> {
+        self.shared.mesh_emulation.as_ref()
+    }
+
+    pub fn set_mesh_emulation_chunks(&mut self, chunks: MeshEmulationChunks) {
+        self.mesh_chunks = chunks;
+    }
+
+    #[must_use]
+    pub fn mesh_emulation_has_task(&self) -> bool {
+        self.mesh_emulation().is_some_and(|mesh_emulation| mesh_emulation.has_task)
+    }
+
+    #[must_use]
+    pub fn mesh_emulation_payload_stride(&self) -> u32 {
+        self.mesh_emulation().map_or(0, |mesh_emulation| mesh_emulation.payload_stride)
+    }
+
+    /// `QuickKeyHash`
+    #[must_use]
+    pub fn quick_key_hash(k: &GraphicsPipelineCacheKey) -> u64 {
+        let s0 = u64::from(k.state.raw1) | u64::from(k.state.raw2) << 32;
+        let cf = u64::from_le_bytes(k.state.color_formats);
+        let hashes = &k.unique_hashes;
+        let mut h = hashes[1] ^ hashes[5].wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= (hashes[0] ^ hashes[2] ^ hashes[3] ^ hashes[4]).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= (s0 ^ cf.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(k.state.raw2))
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+        h
+    }
+
+    pub fn add_transition(&mut self, transition: *mut GraphicsPipeline) {
+        // SAFETY: the pipeline cache gives a pipeline that it has, and clears the transitions when it evicts one. It may be
+        // this one, whose key is behind an Arc and is not written.
+        let key = unsafe { *(*transition).key() };
+        self.transition_hashes.push(Self::quick_key_hash(&key));
+        self.transition_keys.push(key);
+        self.transitions.push(transition);
+    }
+
+    /// `Next`
+    pub fn next(&mut self, current_key: &GraphicsPipelineCacheKey) -> Option<*mut GraphicsPipeline> {
+        if self.shared.key == *current_key {
+            return Some(self);
+        }
+        let h = Self::quick_key_hash(current_key);
+        let i = (0..self.transition_hashes.len()).find(|&i| {
+            self.transition_hashes[i] == h && self.transition_keys[i] == *current_key
+        })?;
+        self.transition_hashes.swap(0, i);
+        self.transition_keys.swap(0, i);
+        self.transitions.swap(0, i);
+        Some(self.transitions[0])
+    }
+
+    /// The frame the pipeline cache last handed this pipeline out (evicts long unused ones).
+    pub const fn mark_used(&mut self, frame: u64) {
+        self.last_use_frame = frame;
+        self.used = true;
+    }
+
+    #[must_use]
+    pub const fn last_use(&self) -> u64 {
+        self.last_use_frame
+    }
+
+    /// Whether the cache has handed this pipeline out at all (frame 0 included), as opposed to a
+    /// pipeline prebuilt from the disk cache that no draw has used yet.
+    #[must_use]
+    pub const fn was_used(&self) -> bool {
+        self.used
+    }
+
+    /// The constant buffer slots each program binds as storage buffer pointers
+    #[must_use]
+    pub const fn mapped_pointers(&self) -> &evicted_pointer_slots::Slots {
+        &self.mapped_pointers
+    }
+
+    pub fn set_mapped_pointers(&mut self, slots: evicted_pointer_slots::Slots) {
+        self.mapped_pointers = slots;
+    }
+
+    pub const fn set_depth_feedback(&mut self, feedback: DepthFeedback) {
+        self.depth_feedback = feedback;
+    }
+
+    /// Moves out the SPIR-V kept after the build, with the stage infos: for a built pipeline being
+    /// evicted
+    #[must_use]
+    pub fn take_kept_stages(&mut self) -> KeptGraphicsStages {
+        let mut kept = KeptGraphicsStages {
+            spirv: std::mem::take(&mut self.shared.state().kept_spirv),
+            infos: Default::default(),
+            mesh_emulation: self.shared.mesh_emulation.clone(),
+            mapped_pointers: self.mapped_pointers.clone(),
+        };
+        for (stage, info) in self.shared.stage_infos.iter().enumerate() {
+            if !kept.spirv[stage].is_empty() {
+                kept.infos[stage] = Some(Box::new(info.clone()));
+            }
+        }
+        kept
+    }
+
+    /// Forgets the transitions, which may point to pipelines the cache evicted.
+    pub fn clear_transitions(&mut self) {
+        self.transition_hashes.clear();
+        self.transition_keys.clear();
+        self.transitions.clear();
+    }
+
+    #[must_use]
+    pub const fn writes_storage(&self) -> bool {
+        self.writes_storage
+    }
+
+    /// Writes storage images or image buffers (their images are marked modified when resolved).
+    #[must_use]
+    pub const fn writes_images(&self) -> bool {
+        self.writes_images
+    }
+
+    #[must_use]
+    pub fn is_built(&self) -> bool {
+        if self.built_cached.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.build.is_built() {
+            self.built_cached.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Builds it on this thread, for a pipeline made with `PipelineBuildQueue::owner_builds`
+    pub fn build(&self) {
+        self.build.build();
+    }
+
+    /// Waits up to `timeout` for the build; true when built.
+    #[must_use]
+    pub fn wait_built(&self, timeout: Duration) -> bool {
+        self.build.wait_for(timeout)
+    }
+
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.build.failed()
+    }
+
+    /// Fast draw (nx2_fast_draw.h): whether draws can keep the image views and samplers the last
+    /// captured Configure resolved. Handles computed at draw time are evaluated again for each
+    /// delta draw (`computed_handles_changed`).
+    #[must_use]
+    pub fn takes_delta_draws(&self) -> bool {
+        self.delta_blocker == DeltaBlocker::None && self.delta_views_valid
+    }
+
+    #[must_use]
+    pub fn delta_draw_blocker(&self) -> DeltaBlocker {
+        if self.delta_blocker != DeltaBlocker::None || self.delta_views_valid {
+            self.delta_blocker
+        } else {
+            DeltaBlocker::NotConfigured
+        }
+    }
+
+    /// Constant buffer slots per stage the pipeline reads texture and image handles from.
+    #[must_use]
+    pub const fn handle_constant_buffers(&self) -> &[u32; NUM_STAGES] {
+        &self.handle_constant_buffers
+    }
+
+    /// The bytes [first, second) of a handle_constant_buffers slot that handles are read from.
+    #[must_use]
+    pub const fn handle_range(&self, stage: usize, slot: u32) -> (u32, u32) {
+        self.handle_ranges[stage][slot as usize]
+    }
+
+    /// The same bytes word by word: sorted, disjoint ranges within handle_range.
+    #[must_use]
+    pub fn handle_words(&self, stage: usize, slot: u32) -> &[(u32, u32)] {
+        let (first, count) = self.handle_word_index[stage][slot as usize];
+        &self.handle_words[usize::from(first)..usize::from(first) + usize::from(count)]
+    }
+
+    /// The next Configure keeps the views and samplers it resolves for delta draws. With
+    /// `verify`, it first compares them with the ones kept before; `delta_mismatch` reports it.
+    pub const fn capture_next_delta(&mut self, verify: bool) {
+        self.capture_delta = true;
+        self.verify_delta = verify;
+    }
+
+    #[must_use]
+    pub const fn delta_mismatch(&self) -> bool {
+        self.delta_mismatch
+    }
+
+    /// Whether an image the kept views sample has an upload pending or a newer alias to copy in:
+    /// `configure_delta` prepares none, `configure` does.
+    #[must_use]
+    pub fn delta_images_change(&self, texture_cache: &TextureCache) -> bool {
+        texture_cache.sampled_views_change(&self.delta_views)
+    }
+
+    /// Whether this pipeline's emulated mesh dispatches may run before the render pass they feed
+    /// (`Scheduler::open_hoist_slot`). On MoltenVK, whose GPUs are tile based and pay for every
+    /// reopened pass (Apple M6: 35.2 to 36.0 fps in Ocarina of Time); a desktop GPU reopens a pass
+    /// for free and gains nothing (RADV), so the dispatches stay in place there.
+    fn hoists_mesh_dispatches(&self) -> bool {
+        self.shared.mesh_emulation.is_some() && self.shared.device.is_molten_vk()
+    }
+}
+
+/// The distribution pass: payload, offsets, map and arguments, plus its push
+/// constants (`MeshEmulationDistributionConstants`).
+fn make_distribution_layouts(
+    device: &Device,
+) -> VkResult<(vkw::DescriptorSetLayout, vkw::PipelineLayout)> {
+    let bindings: [vk::DescriptorSetLayoutBinding<'_>; 4] = std::array::from_fn(|binding| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(binding as u32)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+    });
+    let set_layout = device.get_logical().create_descriptor_set_layout(
+        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+    )?;
+    let set_layouts = [*set_layout];
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(size_of::<MeshEmulationDistributionConstants>() as u32)];
+    let layout = device.get_logical().create_pipeline_layout(
+        &vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&ranges),
+    )?;
+    Ok((set_layout, layout))
+}
+
+/// Reads of a stage's constant buffers and of memory for texture handles, as the draw sees them
+struct HandleReader<'a> {
+    info: &'a Info,
+    maxwell3d: &'a Maxwell3D,
+    stage: usize,
+    gpu_memory: &'a MemoryManager,
+    storage_alignment: u64,
+    via_header_index: bool,
+    last_handle_page: Cell<u64>,
+    last_handle_page_ptr: Cell<Option<DAddr>>,
+}
+
+impl<'a> HandleReader<'a> {
+    fn new(
+        info: &'a Info,
+        maxwell3d: &'a Maxwell3D,
+        stage: usize,
+        gpu_memory: &'a MemoryManager,
+        storage_alignment: u64,
+    ) -> Self {
+        Self {
+            info,
+            maxwell3d,
+            stage,
+            gpu_memory,
+            storage_alignment,
+            via_header_index: maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding,
+            last_handle_page: Cell::new(!0),
+            last_handle_page_ptr: Cell::new(None),
+        }
+    }
+
+    fn cbufs(&self) -> &'a [ConstBufferInfo; MAX_CONST_BUFFERS] {
+        &self.maxwell3d.state.shader_stages[self.stage].const_buffers
+    }
+
+    fn cbuf_address(&self, cbuf: u32) -> CbufBinding<'a> {
+        if let Some(info) = self.cbufs().get(cbuf as usize)
+            && info.enabled
+        {
+            return CbufBinding { address: info.address, size: info.size, inline_data: None };
+        }
+        if cbuf == 17 && self.maxwell3d.root_tables.loaded {
+            let tables = &self.maxwell3d.root_tables.tables;
+            // SAFETY: the bytes of the tables' words.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(tables).cast(), size_of_val(tables))
+            };
+            return CbufBinding { address: 0, size: bytes.len() as u32, inline_data: Some(bytes) };
+        }
+        CbufBinding::default()
+    }
+
+    fn read_u32(&self, addr: GPUVAddr) -> u32 {
+        let off = addr & 0xFFF;
+        if off <= 0xFFC {
+            let page = addr >> 12;
+            if page != self.last_handle_page.get() {
+                self.last_handle_page.set(page);
+                self.last_handle_page_ptr.set(self.gpu_memory.get_pointer(page << 12));
+            }
+            if let Some(ptr) = self.last_handle_page_ptr.get() {
+                return self.gpu_memory.memory().read_u32(ptr + off);
+            }
+        }
+        self.gpu_memory.read_u32(addr)
+    }
+
+    fn read_cbuf_word(&self, cbuf_index: u32, offset: u32) -> u32 {
+        let cbuf = &self.cbufs()[cbuf_index as usize];
+        if cbuf_index == 17 && !cbuf.enabled {
+            let tables = &self.maxwell3d.root_tables.tables;
+            if self.maxwell3d.root_tables.loaded
+                && offset % 4 == 0
+                && (offset as usize) < size_of_val(tables)
+            {
+                return tables[offset as usize / 256][(offset as usize % 256) / 4];
+            }
+            return 0;
+        }
+        self.read_u32(cbuf.address + u64::from(offset))
+    }
+
+    /// `storage_base` of `EvaluateTextureHandle`
+    fn storage_base(&self, binding: u32) -> GPUVAddr {
+        storage_buffer_base(
+            self.info,
+            binding,
+            &mut |addr| self.gpu_memory.read_u64(addr),
+            &mut |cbuf| self.cbuf_address(cbuf),
+            self.storage_alignment,
+        )
+    }
+
+    /// `EvaluateTextureHandle`
+    fn evaluate(&self, program: u32, element: u32) -> u32 {
+        evaluate_texture_handle_cached(
+            self.info,
+            program,
+            &mut |cbuf| self.cbuf_address(cbuf),
+            &RefCell::new(&mut |addr| self.gpu_memory.read_u32(addr)),
+            &mut |binding| self.storage_base(binding),
+            element,
+        )
+    }
+
+    /// `EvaluateTextureHandles`: the values that `evaluate` gives, reading the words the elements share once
+    fn evaluate_all(&self, program: u32, count: u32) -> Vec<u32> {
+        let mut values = Vec::with_capacity(count as usize);
+        evaluate_texture_handles_cached(
+            self.info,
+            program,
+            &mut |cbuf| self.cbuf_address(cbuf),
+            &RefCell::new(&mut |addr| self.gpu_memory.read_u32(addr)),
+            &mut |binding| self.storage_base(binding),
+            count,
+            &mut |_, raw| values.push(raw),
+        );
+        values
+    }
+
+    fn is_bound(&self, cbuf: u32) -> bool {
+        self.cbufs()[cbuf as usize].enabled || (cbuf == 17 && self.maxwell3d.root_tables.loaded)
+    }
+
+    /// `read_handle`. `note_computed` gets the value of a handle that a program computes.
+    fn read_handle(
+        &self,
+        desc: &impl Descriptor,
+        index: u32,
+        note_computed: &mut dyn FnMut(u32, u32),
+    ) -> (u32, u32) {
+        if desc.handle_program() != !0 {
+            // Read by the shader from a storage buffer: computed for this draw.
+            let value = self.evaluate(desc.handle_program(), index);
+            note_computed(index, value);
+            return texture_pair(value, self.via_header_index);
+        }
+        debug_assert!(self.is_bound(desc.cbuf_index()));
+        let offset = desc.cbuf_offset() + (index << desc.size_shift().unwrap_or(0));
+        if let Some((secondary_index, secondary_offset, secondary_shift)) = desc.secondary() {
+            debug_assert!(self.is_bound(secondary_index));
+            let lhs_raw = self.read_cbuf_word(desc.cbuf_index(), offset) << desc.shift_left();
+            let rhs_raw = self.read_cbuf_word(secondary_index, secondary_offset) << secondary_shift;
+            return texture_pair(lhs_raw | rhs_raw, self.via_header_index);
+        }
+        texture_pair(self.read_cbuf_word(desc.cbuf_index(), offset), self.via_header_index)
+    }
+}
+
+impl ComputedHandles {
+    /// Records each handle computed at draw time (`computed_handles_changed` evaluates them again):
+    /// one entry per descriptor, and its elements' values in order.
+    fn note(
+        &mut self,
+        stage: usize,
+        kind: ComputedHandleKind,
+        descriptor: usize,
+        element: u32,
+        value: u32,
+    ) {
+        if element == 0 {
+            self.handles.push(ComputedHandle {
+                stage: stage as u8,
+                kind,
+                descriptor: descriptor as u16,
+                count: 0,
+                first_value: self.values.len() as u32,
+            });
+        }
+        self.handles.last_mut().expect("the entry of element 0").count += 1;
+        self.values.push(value);
+    }
+}
+
+/// What a draw resolves for its images
+#[derive(Default)]
+struct ResolvedImages {
+    views: Vec<ImageViewInOut>,
+    samplers: Vec<SamplerId>,
+    /// Large handle arrays read from the handle cache: where their views start and a key that is
+    /// the same exactly when their texture header indices are (`TextureCache::reuse_image_view_range`).
+    array_keys: Vec<(u32, u64)>,
+    /// Texture arrays of 64 or more elements: the first view and the count
+    array_ranges: Vec<(u32, u32)>,
+    range_in_set1: Vec<bool>,
+    range_fill: Vec<u64>,
+    /// The distinct views of each range, for the checks that only ask which images are sampled.
+    range_distinct: Vec<Option<Arc<Vec<ImageViewInOut>>>>,
+    fragment_range_start: usize,
+}
+
+impl ResolvedImages {
+    fn key_at(&self, first: u32) -> u64 {
+        self.array_keys.iter().find(|(offset, _)| *offset == first).map_or(0, |&(_, key)| key)
+    }
+
+    /// Which images the draw samples, each array's views once: the same answers for the
+    /// checks that ask only that.
+    fn sampled_views(&self) -> Option<Vec<ImageViewInOut>> {
+        if self.range_distinct.is_empty() {
+            return None;
+        }
+        let mut sampled_views = Vec::new();
+        let mut cursor = 0;
+        for (&(first, count), distinct) in self.array_ranges.iter().zip(&self.range_distinct) {
+            sampled_views.extend_from_slice(&self.views[cursor..first as usize]);
+            sampled_views.extend_from_slice(distinct.as_ref()?);
+            cursor = (first + count) as usize;
+        }
+        sampled_views.extend_from_slice(&self.views[cursor..]);
+        Some(sampled_views)
+    }
+}
+
+const fn image_in_out(index: u32, blacklist: bool, id: ImageViewId) -> ImageViewInOut {
+    ImageViewInOut { index, blacklist, id }
+}
+
+fn same_view(lhs: &ImageViewInOut, rhs: &ImageViewInOut) -> bool {
+    lhs.index == rhs.index && lhs.id == rhs.id
+}
+
+fn same_views(lhs: &[ImageViewInOut], rhs: &[ImageViewInOut]) -> bool {
+    lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(lhs, rhs)| same_view(lhs, rhs))
+}
+
+/// Whether the last payload has the bytes of the queue's entries. An entry's unused bytes may differ where its value does
+/// not, which only costs writing the descriptors again, as in C++.
+///
+/// # Safety
+/// `entries` has `count` entries.
+unsafe fn same_payload(
+    last: &[DescriptorUpdateEntry],
+    entries: *const DescriptorUpdateEntry,
+    count: usize,
+) -> bool {
+    unsafe extern "C" {
+        fn memcmp(lhs: *const c_void, rhs: *const c_void, count: usize) -> c_int;
+    }
+    // SAFETY: both have as many bytes, if the last one has as many entries. It is C's function, as the unused bytes may never
+    // have been written, which a comparison of slices may not read.
+    last.len() == count
+        && (count == 0
+            || unsafe {
+                memcmp(last.as_ptr().cast(), entries.cast(), count * size_of::<DescriptorUpdateEntry>())
+            } == 0)
+}
+
+impl GraphicsPipeline {
+    #[expect(clippy::too_many_arguments)]
+    pub fn configure(
+        &mut self,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        buffer_cache: &mut BufferCache,
+        buffer_cache_runtime: &mut BufferCacheRuntime,
+        texture_cache: &mut TextureCache,
+        texture_cache_runtime: &mut TextureCacheRuntime,
+        memory_allocator: &MemoryAllocator,
+        staging_pool: &mut StagingBufferPool,
+        blit_image: &mut BlitImageHelper,
+        descriptor_pool: &mut DescriptorPool,
+        guest_descriptor_queue: &mut GuestDescriptorQueue,
+        compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
+        descriptor_buffer_ring: &mut DescriptorBufferRing,
+        render_pass_cache: &mut RenderPassCache,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+    ) -> bool {
+        self.configure_impl(
+            &mut ConfigureContext {
+                scheduler,
+                state_tracker,
+                buffer_cache,
+                buffer_cache_runtime,
+                texture_cache,
+                texture_cache_runtime,
+                memory_allocator,
+                staging_pool,
+                blit_image,
+                descriptor_pool,
+                guest_descriptor_queue,
+                compute_pass_descriptor_queue,
+                descriptor_buffer_ring,
+                render_pass_cache,
+                channel,
+            },
+            is_indexed,
+        )
+    }
+
+    /// Resolves and binds every buffer as `configure` does (storage buffer addresses are read from
+    /// the constant buffers again) and records the draw's descriptors with the image views,
+    /// samplers and texture buffers the last captured Configure resolved. False when the draw
+    /// can't be recorded, as for `configure`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn configure_delta(
+        &mut self,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        buffer_cache: &mut BufferCache,
+        buffer_cache_runtime: &mut BufferCacheRuntime,
+        texture_cache: &mut TextureCache,
+        texture_cache_runtime: &mut TextureCacheRuntime,
+        memory_allocator: &MemoryAllocator,
+        staging_pool: &mut StagingBufferPool,
+        blit_image: &mut BlitImageHelper,
+        descriptor_pool: &mut DescriptorPool,
+        guest_descriptor_queue: &mut GuestDescriptorQueue,
+        compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
+        descriptor_buffer_ring: &mut DescriptorBufferRing,
+        render_pass_cache: &mut RenderPassCache,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+    ) -> bool {
+        self.configure_delta_impl(
+            &mut ConfigureContext {
+                scheduler,
+                state_tracker,
+                buffer_cache,
+                buffer_cache_runtime,
+                texture_cache,
+                texture_cache_runtime,
+                memory_allocator,
+                staging_pool,
+                blit_image,
+                descriptor_pool,
+                guest_descriptor_queue,
+                compute_pass_descriptor_queue,
+                descriptor_buffer_ring,
+                render_pass_cache,
+                channel,
+            },
+            is_indexed,
+        )
+    }
+
+    /// Records the draws of the emulated mesh dispatch that `configure` recorded. The arguments are those of every function
+    /// that the rasterizer calls so.
+    #[expect(clippy::too_many_arguments)]
+    pub fn record_mesh_emulation_draw(
+        &mut self,
+        scheduler: &mut Scheduler,
+        _state_tracker: &mut StateTracker,
+        _buffer_cache: &mut BufferCache,
+        _buffer_cache_runtime: &mut BufferCacheRuntime,
+        _texture_cache: &mut TextureCache,
+        _texture_cache_runtime: &mut TextureCacheRuntime,
+        _memory_allocator: &MemoryAllocator,
+        _staging_pool: &mut StagingBufferPool,
+        _blit_image: &mut BlitImageHelper,
+        _descriptor_pool: &mut DescriptorPool,
+        _guest_descriptor_queue: &mut GuestDescriptorQueue,
+        _compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
+        _descriptor_buffer_ring: &mut DescriptorBufferRing,
+        _render_pass_cache: &mut RenderPassCache,
+        _channel: &mut ChannelInfo<'_>,
+    ) {
+        // The cell of the dispatch configure_draw recorded for this draw, if dispatches are hoisted.
+        let draws =
+            self.pending_mesh_draws.take().unwrap_or_else(|| Arc::clone(&self.mesh_draws));
+        let shared = Arc::clone(&self.shared);
+        let worker = scheduler.worker_state();
+        scheduler.record(move |cmdbuf| {
+            if worker.graphics_pipeline_missing() {
+                return;
+            }
+            let layout = shared.pipeline_layout;
+            let primitive_id_base = shared
+                .mesh_emulation
+                .as_ref()
+                .is_some_and(|mesh_emulation| mesh_emulation.primitive_id_base);
+            for draw in &*draws.lock().unwrap_or_else(PoisonError::into_inner) {
+                cmdbuf.bind_descriptor_sets(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[draw.descriptor_set],
+                    &[],
+                );
+                if draw.args.buffer != vk::Buffer::null() {
+                    cmdbuf.draw_indirect(
+                        draw.args.buffer,
+                        draw.args.offset + u64::from(MESH_EMULATION_DRAW_ARGS_OFFSET),
+                        1,
+                        0,
+                    );
+                } else {
+                    if primitive_id_base {
+                        push_constants_at(
+                            cmdbuf,
+                            layout,
+                            vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE,
+                            MESH_EMULATION_BASE_OFFSET,
+                            &draw.primitive_base,
+                        );
+                    }
+                    cmdbuf.draw(draw.vertices, 1, 0, 0);
+                }
+            }
+        });
+    }
+
+    /// Sets current_separate_set to set 1 holding `refs` (none without set 1). False when no set
+    /// could be made: the draw is skipped.
+    fn bind_separate_set(
+        &mut self,
+        context: &ConfigureContext<'_, '_>,
+        refs: &SeparateArrayRefs,
+    ) -> bool {
+        self.current_separate_set = None;
+        if self.separate_set_layout == vk::DescriptorSetLayout::null() {
+            return true;
+        }
+        self.current_separate_set = with_separate_set_cache(context.descriptor_pool, |cache| {
+            cache.get(
+                &self.shared.device,
+                context.scheduler,
+                self.separate_set_layout,
+                &self.separate_arrays,
+                refs,
+            )
+        });
+        self.current_separate_set.is_some()
+    }
+
+    /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
+    pub fn check_vertex_reads(
+        &self,
+        scheduler: &Scheduler,
+        buffer_cache: &BufferCache,
+        buffer_cache_runtime: &mut BufferCacheRuntime,
+        maxwell3d: &Maxwell3D,
+    ) {
+        let (key, device, regs) = (&self.shared.key, &self.shared.device, &maxwell3d.regs);
+        let mut reads = self.static_vertex_reads;
+        if key.state.dynamic_vertex_input() != 0 {
+            let max_attributes = device.get_max_vertex_input_attributes();
+            let loads = if max_attributes as usize >= NUM_VERTEX_ATTRIBUTES {
+                self.vertex_generic_loads
+            } else {
+                self.vertex_generic_loads & ((1 << max_attributes) - 1)
+            };
+            reads = vertex_buffers_read(
+                &regs.vertex_attrib_format,
+                loads,
+                device.get_max_vertex_input_bindings().min(NUM_VERTEX_ARRAYS as u32),
+            );
+        }
+        if reads == 0 {
+            return;
+        }
+        let mut disabled = 0;
+        for (index, stream) in regs.vertex_streams.iter().enumerate() {
+            disabled |= u32::from(stream.enable() == 0) << index;
+        }
+        buffer_cache_runtime.arena().check_vertex_reads(
+            scheduler,
+            &VertexReads {
+                pipeline: key.hash_value(),
+                vertex: key.unique_hashes[1],
+                fragment: key.unique_hashes[5],
+                reads,
+                enabled: buffer_cache.enabled_vertex_buffers_mask(),
+                disabled,
+            },
+        );
+    }
+
+    /// Whether a handle the last captured Configure computed at draw time (a handle program, which
+    /// reads constant and storage buffers) evaluates to another value now: a delta draw would keep
+    /// views and samplers resolved from the old one.
+    #[must_use]
+    pub fn computed_handles_changed(
+        &self,
+        _device_memory: &MaxwellDeviceMemoryManager,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
+    ) -> bool {
+        self.delta_computed.handles.iter().any(|handle| {
+            let info = &self.shared.stage_infos[usize::from(handle.stage)];
+            let descriptor = usize::from(handle.descriptor);
+            let program = match handle.kind {
+                ComputedHandleKind::TextureBuffer => {
+                    info.texture_buffer_descriptors[descriptor].handle_program
+                }
+                ComputedHandleKind::ImageBuffer => {
+                    info.image_buffer_descriptors[descriptor].handle_program
+                }
+                ComputedHandleKind::Texture => info.texture_descriptors[descriptor].handle_program,
+                ComputedHandleKind::Image => info.image_descriptors[descriptor].handle_program,
+            };
+            // Each element as configure_impl computes it.
+            let reader = HandleReader::new(
+                info,
+                maxwell3d,
+                usize::from(handle.stage),
+                gpu_memory,
+                self.shared.device.get_storage_buffer_alignment(),
+            );
+            let first = handle.first_value as usize;
+            reader.evaluate_all(program, handle.count)
+                != self.delta_computed.values[first..first + handle.count as usize]
+        })
+    }
+}
+
+impl GraphicsPipeline {
+    fn bind_storage_buffers(
+        &self,
+        context: &mut ConfigureContext<'_, '_>,
+        stage: usize,
+        has_storage_buffers: bool,
+    ) {
+        let gpu_memory = context.gpu_memory();
+        buffers!(context, unbind_graphics_storage_buffers(stage));
+        if !has_storage_buffers {
+            return;
+        }
+        let descriptors = &self.shared.stage_infos[stage].storage_buffers_descriptors;
+        for (ssbo_index, desc) in descriptors.iter().enumerate() {
+            debug_assert!(desc.count == 1);
+            buffers!(
+                context,
+                bind_graphics_storage_buffer(
+                    &*context.channel.maxwell3d,
+                    gpu_memory,
+                    stage,
+                    ssbo_index,
+                    desc.cbuf_index,
+                    desc.cbuf_offset,
+                    desc.is_written,
+                    desc.indirect_offset,
+                    desc.is_bindless_cbuf
+                )
+            );
+        }
+    }
+
+    /// `collect_addresses` for each stage: where the handles of the textures lie. None when a handle is read from
+    /// `Maxwell3D::root_tables`, not guest memory.
+    fn collect_handle_addresses(&self, maxwell3d: &Maxwell3D) -> Option<Vec<GPUVAddr>> {
+        let mut handle_addresses = Vec::new();
+        for stage in self.spec.stages() {
+            let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+            for desc in &self.shared.stage_infos[stage].texture_descriptors {
+                if !cbufs[17].enabled
+                    && (desc.cbuf_index == 17
+                        || (desc.has_secondary && desc.secondary_cbuf_index == 17))
+                {
+                    return None;
+                }
+                let cbuf = &cbufs[desc.cbuf_index as usize];
+                debug_assert!(cbuf.enabled);
+                handle_addresses.extend((0..desc.count).map(|index| {
+                    cbuf.address
+                        + u64::from(desc.cbuf_offset)
+                        + u64::from(index << desc.size_shift)
+                }));
+            }
+        }
+        Some(handle_addresses)
+    }
+
+    /// A large array of handles read from a constant buffer: resolved from the per-thread
+    /// cache while its bytes, sampler word and sampler table are unchanged (HandleArrayEntry).
+    fn cached_handle_array(
+        context: &mut ConfigureContext<'_, '_>,
+        info: &Info,
+        stage: usize,
+        desc: &TextureDescriptor,
+        images: &mut ResolvedImages,
+    ) -> bool {
+        let gpu_memory = context.gpu_memory();
+        let maxwell3d = &*context.channel.maxwell3d;
+        let via_header_index = maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
+        let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+        if desc.count < HANDLE_ARRAY_MIN_COUNT
+            || desc.handle_program != !0
+            || desc.handle_is_pointer_word
+            || !cbufs[desc.cbuf_index as usize].enabled
+            || (desc.has_secondary && !cbufs[desc.secondary_cbuf_index as usize].enabled)
+        {
+            return false;
+        }
+        let bytes = u64::from(desc.count) << desc.size_shift;
+        let base = cbufs[desc.cbuf_index as usize].address + u64::from(desc.cbuf_offset);
+        if gpu_memory.overlaps_syncpoint_shim(base, bytes as usize) {
+            return false;
+        }
+        if !desc.has_secondary {
+            // handle_is_storage_pointer: an element that is a storage buffer's pointer word.
+            let first = u64::from(desc.cbuf_offset);
+            let is_pointer = |storage: &StorageBufferDescriptor| {
+                let offset = u64::from(storage.cbuf_offset);
+                storage.cbuf_index == desc.cbuf_index
+                    && offset + 8 > first
+                    && offset < first + bytes
+            };
+            if info.storage_buffers_descriptors.iter().any(is_pointer) {
+                return false;
+            }
+        }
+        let array_key = HandleArrayKey {
+            base,
+            count: desc.count,
+            size_shift: desc.size_shift,
+            shift_left: if desc.has_secondary { desc.shift_left } else { 0 },
+            secondary_shift_left: if desc.has_secondary { desc.secondary_shift_left } else { 0 },
+            has_secondary: desc.has_secondary,
+        };
+        let secondary = if desc.has_secondary {
+            gpu_memory.read_u32(
+                cbufs[desc.secondary_cbuf_index as usize].address
+                    + u64::from(desc.secondary_cbuf_offset),
+            )
+        } else {
+            0
+        };
+        let memory = std::ptr::from_ref(gpu_memory).addr();
+        HANDLE_ARRAYS.with_borrow_mut(|HandleArrayCache { cache, scratch, sampler_indices }| {
+            // C++ compares them where the guest keeps them when the range is one host mapping.
+            scratch.resize(bytes as usize, 0);
+            gpu_memory.read_block_unsafe(base, scratch);
+            if cache.len() > 512 {
+                cache.clear();
+            }
+            let entry = cache.entry(array_key).or_default();
+            if entry.valid
+                && entry.memory == memory
+                && entry.sampler_table == context.texture_cache.graphics_sampler_table_key()
+                && entry.sampler_changes == context.texture_cache.graphics_sampler_table_changes()
+                && entry.secondary == secondary
+                && entry.via_header_index == via_header_index
+                && entry.raw == *scratch
+                && context.texture_cache.graphics_samplers_match(&entry.sampler_descriptors)
+            {
+                images.array_keys.push((images.views.len() as u32, entry.serial << 1));
+                images.views.extend_from_slice(&entry.views);
+                images.samplers.extend_from_slice(&entry.samplers);
+                return true;
+            }
+            entry.valid = false;
+            entry.raw.clone_from(scratch);
+            sampler_indices.clear();
+            entry.samplers.clear();
+            entry.views.clear();
+            for index in 0..desc.count as usize {
+                let at = index << desc.size_shift;
+                let word =
+                    u32::from_le_bytes(entry.raw[at..at + 4].try_into().expect("four bytes"));
+                let raw = if desc.has_secondary {
+                    (word << desc.shift_left) | (secondary << desc.secondary_shift_left)
+                } else {
+                    word
+                };
+                let handle = texture_pair(raw, via_header_index);
+                sampler_indices.push(handle.1);
+                entry.samplers.push(textures!(context, get_sampler_id(handle.1, false)));
+                entry.views.push(image_in_out(handle.0, false, ImageViewId::default()));
+            }
+            context.texture_cache.capture_graphics_samplers(
+                sampler_indices,
+                &entry.samplers,
+                &mut entry.sampler_descriptors,
+            );
+            entry.serial = HANDLE_ARRAY_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+            images.array_keys.push((images.views.len() as u32, entry.serial << 1));
+            images.views.extend_from_slice(&entry.views);
+            images.samplers.extend_from_slice(&entry.samplers);
+            entry.memory = memory;
+            entry.sampler_table = context.texture_cache.graphics_sampler_table_key();
+            entry.sampler_changes = context.texture_cache.graphics_sampler_table_changes();
+            entry.secondary = secondary;
+            entry.via_header_index = via_header_index;
+            entry.valid = true;
+            true
+        })
+    }
+
+    /// The textures of a stage, resolved in full (`config_stage`). `handle_reads` gets what a memo is made from, with the
+    /// addresses that `collect_handle_addresses` gave.
+    fn resolve_textures(
+        &self,
+        context: &mut ConfigureContext<'_, '_>,
+        stage: usize,
+        images: &mut ResolvedImages,
+        mut computed: Option<&mut ComputedHandles>,
+        mut memo: Option<(&[GPUVAddr], &mut Vec<TextureHandleRead>)>,
+    ) {
+        let info = &self.shared.stage_infos[stage];
+        let gpu_memory = context.gpu_memory();
+        let alignment = self.shared.device.get_storage_buffer_alignment();
+        let mut ptr_elem = self.stage_texture_ptr_base[stage];
+        let mut last_sampler_index = !0;
+        let mut last_sampler = SamplerId::default();
+        macro_rules! add {
+            ($handle:expr) => {{
+                let handle: (u32, u32) = $handle;
+                images.views.push(image_in_out(handle.0, false, ImageViewId::default()));
+                if handle.1 != last_sampler_index {
+                    last_sampler = textures!(context, get_sampler_id(handle.1, false));
+                    last_sampler_index = handle.1;
+                }
+                images.samplers.push(last_sampler);
+            }};
+        }
+        macro_rules! reader {
+            () => {
+                HandleReader::new(info, &*context.channel.maxwell3d, stage, gpu_memory, alignment)
+            };
+        }
+        for (descriptor, desc) in info.texture_descriptors.iter().enumerate() {
+            let mut note = |element, value| {
+                if let Some(computed) = &mut computed {
+                    computed.note(stage, ComputedHandleKind::Texture, descriptor, element, value);
+                }
+            };
+            if desc.count > 1 && desc.handle_program != !0 {
+                // A table of handles the shader indexes (one shadow map per light, say), read
+                // in one go; elements repeating a sampler share its lookup. A pipeline with
+                // handle programs never takes the texture memo (texture_memo_eligible).
+                let reader = reader!();
+                let via_header_index = reader.via_header_index;
+                let values = reader.evaluate_all(desc.handle_program, desc.count);
+                for (element, raw) in values.into_iter().enumerate() {
+                    note(element as u32, raw);
+                    add!(texture_pair(raw, via_header_index));
+                }
+                ptr_elem += desc.count as usize;
+                continue;
+            }
+            if memo.is_none() && Self::cached_handle_array(context, info, stage, desc, images) {
+                ptr_elem += desc.count as usize;
+                continue;
+            }
+            // All of them are read first: finding a sampler needs what the reader refers to, and reads no handles.
+            let reader = reader!();
+            let via_header_index = reader.via_header_index;
+            let handles: Vec<(u32, u32)> = (0..desc.count)
+                .map(|index| {
+                    let element = ptr_elem + index as usize;
+                    if self.any_texture_is_storage_ptr && self.texture_is_storage_ptr[element] {
+                        NULL_TEXTURE_HANDLE
+                    } else {
+                        reader.read_handle(desc, index, &mut note)
+                    }
+                })
+                .collect();
+            ptr_elem += desc.count as usize;
+            for handle in handles {
+                add!(handle);
+                if let Some((handle_addresses, handle_reads)) = &mut memo {
+                    handle_reads.push(TextureHandleRead {
+                        address: handle_addresses[handle_reads.len()],
+                        raw: if via_header_index { handle.0 } else { handle.0 | (handle.1 << 20) },
+                    });
+                }
+            }
+        }
+    }
+
+    /// `add_image` for the descriptors of one kind
+    fn add_images<D: Descriptor>(
+        &self,
+        context: &ConfigureContext<'_, '_>,
+        stage: usize,
+        kind: ComputedHandleKind,
+        descriptors: &[D],
+        blacklist: impl Fn(&D) -> bool,
+        views: &mut Vec<ImageViewInOut>,
+        mut computed: Option<&mut ComputedHandles>,
+    ) {
+        if descriptors.is_empty() {
+            return;
+        }
+        let reader = HandleReader::new(
+            &self.shared.stage_infos[stage],
+            &*context.channel.maxwell3d,
+            stage,
+            context.gpu_memory(),
+            self.shared.device.get_storage_buffer_alignment(),
+        );
+        for (descriptor, desc) in descriptors.iter().enumerate() {
+            let mut note = |element, value| {
+                if let Some(computed) = &mut computed {
+                    computed.note(stage, kind, descriptor, element, value);
+                }
+            };
+            for index in 0..desc.count() {
+                let handle = reader.read_handle(desc, index, &mut note);
+                views.push(image_in_out(handle.0, blacklist(desc), ImageViewId::default()));
+            }
+        }
+    }
+
+    /// Texture arrays of 64 or more elements (Kirby Air Riders binds four 1,024-element tables
+    /// to each draw) take the views resolved for the same indices earlier in the frame
+    /// (`TextureCache::reuse_image_view_range`); the rest is resolved as usual.
+    fn find_array_ranges(&self, images: &mut ResolvedImages) {
+        let mut offset = 0;
+        for stage in self.spec.stages() {
+            if stage == 4 {
+                images.fragment_range_start = images.array_ranges.len();
+            }
+            let stage_info = &self.shared.stage_infos[stage];
+            offset += num_descriptors(&stage_info.texture_buffer_descriptors);
+            offset += num_descriptors(&stage_info.image_buffer_descriptors);
+            for desc in &stage_info.texture_descriptors {
+                if desc.count >= HANDLE_ARRAY_MIN_COUNT {
+                    images.array_ranges.push((offset, desc.count));
+                    images.range_in_set1.push(
+                        self.stage_separates[stage]
+                            && self.separate_set_layout != vk::DescriptorSetLayout::null()
+                            && is_separate_texture_array(desc),
+                    );
+                }
+                offset += desc.count;
+            }
+            offset += num_descriptors(&stage_info.image_descriptors);
+        }
+        debug_assert!(offset as usize == images.views.len());
+    }
+
+    fn fill_with_kept_arrays(
+        &self,
+        context: &mut ConfigureContext<'_, '_>,
+        images: &mut ResolvedImages,
+    ) {
+        let has_images = self.spec.has_images;
+        let removal_before = context.texture_cache.image_view_removal_serial();
+        let ranges = images.array_ranges.len();
+        let mut reused = vec![false; ranges];
+        images.range_distinct = vec![None; ranges];
+        images.range_fill = vec![0; ranges];
+        let mut cursor = 0;
+        for i in 0..ranges {
+            let (first, count) = images.array_ranges[i];
+            let key = images.key_at(first);
+            let (first, end) = (first as usize, (first + count) as usize);
+            let Some((distinct, fill)) =
+                context.texture_cache.reuse_image_view_range(&mut images.views[first..end], key)
+            else {
+                continue;
+            };
+            images.range_distinct[i] = Some(distinct);
+            images.range_fill[i] = fill;
+            reused[i] = true;
+            if cursor < first {
+                textures!(
+                    context,
+                    fill_graphics_image_views(&mut images.views[cursor..first], has_images)
+                );
+            }
+            cursor = end;
+        }
+        if cursor < images.views.len() {
+            textures!(context, fill_graphics_image_views(&mut images.views[cursor..], has_images));
+        }
+        if context.texture_cache.image_view_removal_serial() != removal_before {
+            // A view went away while the pieces resolved: ids taken before may be gone with it.
+            textures!(context, fill_graphics_image_views(&mut images.views, has_images));
+            reused.fill(false);
+        }
+        for (i, reused) in reused.into_iter().enumerate() {
+            if reused {
+                continue;
+            }
+            let (first, count) = images.array_ranges[i];
+            let key = images.key_at(first);
+            let (distinct, fill) = context.texture_cache.keep_image_view_range(
+                &images.views[first as usize..(first + count) as usize],
+                key,
+            );
+            images.range_distinct[i] = Some(distinct);
+            images.range_fill[i] = fill;
+        }
+    }
+
+    /// Reads the handles of a draw's images and finds the views and samplers, from the memo while it holds, with the storage
+    /// buffers bound on the way: the first half of `ConfigureImpl`
+    fn resolve_images(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        captured_delta: bool,
+    ) -> ResolvedImages {
+        let spec = self.spec;
+        let shared = Arc::clone(&self.shared);
+        let gpu_memory = context.gpu_memory();
+        let mut images = ResolvedImages {
+            views: Vec::with_capacity(shared.num_image_elements),
+            samplers: Vec::with_capacity(self.num_textures),
+            ..Default::default()
+        };
+        let mut computed = captured_delta.then(ComputedHandles::default);
+
+        // Root-table handles are read from Maxwell3D::root_tables, not guest memory.
+        let handle_addresses = if self.texture_memo_eligible {
+            self.collect_handle_addresses(context.channel.maxwell3d)
+        } else {
+            None
+        };
+        let use_memo = handle_addresses.is_some();
+        let handle_addresses = handle_addresses.unwrap_or_default();
+        let verify_memo = use_memo && texture_memo_verify();
+        let mut handle_reads = Vec::new();
+        let mut memo_views = Vec::new();
+        let mut memo_samplers = Vec::new();
+        let mut memo_prepared: Vec<ImageId> = Vec::new();
+        let mut full_prepared: Vec<ImageId> = Vec::new();
+        let mut memo_hit = false;
+        if use_memo {
+            images.views.resize(shared.num_image_elements, ImageViewInOut::default());
+            images.samplers.resize(self.num_textures, SamplerId::default());
+            if verify_memo {
+                // The full resolve prepares the images: the memo only lists those it would prepare.
+                context.texture_cache.log_prepares(Some(Vec::new()), true);
+            }
+            memo_hit = textures!(
+                context,
+                resolve_memoized_textures(
+                    &*context.channel.maxwell3d,
+                    &mut self.texture_memo,
+                    &handle_addresses,
+                    &mut images.views,
+                    &mut images.samplers
+                )
+            );
+            if verify_memo {
+                memo_prepared =
+                    context.texture_cache.log_prepares(None, false).unwrap_or_default();
+            }
+            if memo_hit && verify_memo {
+                memo_views.clone_from(&images.views);
+                memo_samplers.clone_from(&images.samplers);
+            }
+            if !memo_hit || verify_memo {
+                images.views.clear();
+                images.samplers.clear();
+            }
+        }
+        let resolve_in_full = !memo_hit || verify_memo;
+
+        for stage in spec.stages() {
+            let info = &shared.stage_infos[stage];
+            self.bind_storage_buffers(context, stage, spec.has_storage_buffers);
+            if spec.has_texture_buffers {
+                self.add_images(
+                    context,
+                    stage,
+                    ComputedHandleKind::TextureBuffer,
+                    &info.texture_buffer_descriptors,
+                    |_| false,
+                    &mut images.views,
+                    computed.as_mut(),
+                );
+            }
+            if spec.has_image_buffers {
+                self.add_images(
+                    context,
+                    stage,
+                    ComputedHandleKind::ImageBuffer,
+                    &info.image_buffer_descriptors,
+                    |_| false,
+                    &mut images.views,
+                    computed.as_mut(),
+                );
+            }
+            if resolve_in_full {
+                let memo = use_memo.then_some((&*handle_addresses, &mut handle_reads));
+                self.resolve_textures(context, stage, &mut images, computed.as_mut(), memo);
+            }
+            if spec.has_images {
+                self.add_images(
+                    context,
+                    stage,
+                    ComputedHandleKind::Image,
+                    &info.image_descriptors,
+                    |desc| desc.is_written,
+                    &mut images.views,
+                    computed.as_mut(),
+                );
+            }
+        }
+        if let Some(computed) = computed {
+            self.delta_computed = computed;
+        }
+        debug_assert!(images.views.len() == shared.num_image_elements);
+        debug_assert!(images.samplers.len() == self.num_textures);
+        if resolve_in_full && !use_memo {
+            self.find_array_ranges(&mut images);
+        }
+        if resolve_in_full {
+            if memo_hit && verify_memo {
+                context.texture_cache.log_prepares(Some(Vec::new()), false);
+            }
+            if images.array_ranges.is_empty() {
+                textures!(context, fill_graphics_image_views(&mut images.views, spec.has_images));
+            } else {
+                self.fill_with_kept_arrays(context, &mut images);
+            }
+            if memo_hit && verify_memo {
+                full_prepared =
+                    context.texture_cache.log_prepares(None, false).unwrap_or_default();
+                // The dry memo pass skipped PrepareImage, and guest memory can change while the
+                // full resolve runs: drop the memo hit when preparing deleted images or the inputs
+                // moved since resolve_memoized_textures.
+                if !context.texture_cache.texture_memo_still_holds(
+                    context.channel.maxwell3d,
+                    &self.texture_memo,
+                    &handle_addresses,
+                ) {
+                    self.texture_memo.valid = false;
+                    memo_hit = false;
+                }
+            }
+        }
+        if use_memo {
+            if memo_hit {
+                self.texture_memo.misses = 0;
+                count(&MEMO_HITS);
+            } else {
+                count(&MEMO_MISSES);
+                // A pipeline whose draws keep changing textures stops paying for a memo nobody uses.
+                self.texture_memo.misses += 1;
+                if self.texture_memo.misses <= 8 || (self.texture_memo.misses & 15) == 0 {
+                    context.texture_cache.memoize_textures(
+                        context.channel.maxwell3d,
+                        &mut self.texture_memo,
+                        &handle_reads,
+                        &images.views,
+                        &images.samplers,
+                    );
+                }
+            }
+            if memo_hit && verify_memo {
+                // Bindings alone miss what the paths do to the images (#904 prepared the null one).
+                for prepared in [&mut memo_prepared, &mut full_prepared] {
+                    prepared.sort_unstable();
+                    prepared.dedup();
+                }
+                let same = same_views(&images.views, &memo_views)
+                    && images.samplers == memo_samplers
+                    && memo_prepared == full_prepared;
+                if !same {
+                    count(&MEMO_MISMATCHES);
+                    log_error!(
+                        "Texture memo: pipeline {:016x} resolved other views, samplers or prepared \
+                         images than its memo",
+                        shared.key.hash_value()
+                    );
+                }
+            }
+            report_texture_memo();
+        }
+        images
+    }
+
+    /// The probe's list of the textures that the draw samples
+    fn note_sampled_images(&mut self, images: &ResolvedImages) {
+        self.sampled_images.clear();
+        let mut view_index = 0;
+        let mut samplers = images.samplers.iter();
+        for stage in self.spec.stages() {
+            let info = &self.shared.stage_infos[stage];
+            view_index += (num_descriptors(&info.texture_buffer_descriptors)
+                + num_descriptors(&info.image_buffer_descriptors)) as usize;
+            let textures = num_descriptors(&info.texture_descriptors) as usize;
+            for (view, sampler) in
+                images.views[view_index..view_index + textures].iter().zip(&mut samplers)
+            {
+                self.sampled_images.push(SampledImage {
+                    stage: stage as u32,
+                    tic: view.index,
+                    id: view.id,
+                    sampler: *sampler,
+                });
+            }
+            view_index += textures + num_descriptors(&info.image_descriptors) as usize;
+        }
+    }
+
+    /// `bind_stage_info` for each stage
+    fn bind_texture_buffers(&self, context: &mut ConfigureContext<'_, '_>, views: &[ImageViewInOut]) {
+        let gpu_memory = context.gpu_memory();
+        let mut views = views.iter();
+        for stage in self.spec.stages() {
+            context.buffer_cache.unbind_graphics_texture_buffers(stage);
+            if !self.spec.has_texture_buffers && !self.spec.has_image_buffers {
+                continue;
+            }
+            let info = &self.shared.stage_infos[stage];
+            let mut index = 0;
+            let mut add_buffer = |count: u32, explicit_format, is_written, is_image| {
+                for _ in 0..count {
+                    let id = views.next().expect("a view for each descriptor").id;
+                    let image_view = context.texture_cache.get_image_view(id);
+                    let format: Option<PixelFormat> = explicit_format;
+                    context.buffer_cache.bind_graphics_texture_buffer(
+                        gpu_memory,
+                        stage,
+                        index,
+                        image_view.gpu_addr(),
+                        image_view.buffer_size(),
+                        format.unwrap_or(image_view.format),
+                        is_written,
+                        is_image,
+                    );
+                    index += 1;
+                }
+            };
+            for desc in &info.texture_buffer_descriptors {
+                add_buffer(desc.count, None, false, false);
+            }
+            for desc in &info.image_buffer_descriptors {
+                let format = pixel_format_from_image_format(desc.format);
+                add_buffer(desc.count, format, desc.is_written, true);
+            }
+            let others = num_descriptors(&info.texture_descriptors)
+                + num_descriptors(&info.image_descriptors);
+            if others != 0 {
+                views.nth(others as usize - 1);
+            }
+        }
+    }
+
+    /// The buffers' update with the index and vertex buffers bound. Gives the tick in which they were.
+    fn update_buffers(&self, context: &mut ConfigureContext<'_, '_>, is_indexed: bool) -> u64 {
+        let gpu_memory = context.gpu_memory();
+        let geometry_tick = context.scheduler.current_tick();
+        buffers!(
+            context,
+            update_graphics_buffers(&mut *context.channel.maxwell3d, gpu_memory, is_indexed, false)
+        );
+        buffers!(context, bind_host_geometry_buffers(&mut *context.channel.maxwell3d, is_indexed));
+        context.guest_descriptor_queue.acquire_descriptor_buffer(
+            context.scheduler,
+            self.shared.num_descriptor_entries,
+            self.shared.uses_descriptor_buffer,
+        );
+        geometry_tick
+    }
+
+    fn post_copy_barrier(context: &mut ConfigureContext<'_, '_>) {
+        if context.buffer_cache.any_buffer_uploaded {
+            buffer_runtime!(context).post_copy_barrier();
+            context.buffer_cache.any_buffer_uploaded = false;
+        }
+    }
+
+    /// The render area of a stage that uses it
+    fn set_render_area(info: &Info, maxwell3d: &Maxwell3D, render_area: &mut RenderAreaPushConstant) {
+        if !info.uses_render_area {
+            return;
+        }
+        let regs = &maxwell3d.regs;
+        render_area.uses_render_area = true;
+        // Switch 2 titles may never program the surface clip; use colour target 0 then.
+        let (clip_width, clip_height) = (regs.surface_clip.width(), regs.surface_clip.height());
+        let (width, height) = if clip_width != 0 && clip_height != 0 {
+            (clip_width as f32, clip_height as f32)
+        } else {
+            (regs.rt[0].width as f32, regs.rt[0].height as f32)
+        };
+        render_area.words = [width, height, 0.0, 0.0];
+    }
+
+    fn configure_impl(&mut self, context: &mut ConfigureContext<'_, '_>, is_indexed: bool) -> bool {
+        let spec = self.spec;
+        let shared = Arc::clone(&self.shared);
+        let gpu_memory = context.gpu_memory();
+        let captured_delta = std::mem::take(&mut self.capture_delta)
+            && self.delta_blocker == DeltaBlocker::None;
+
+        context.texture_cache.synchronize_descriptors(
+            context.channel.maxwell3d,
+            context.channel.kepler_compute,
+            false,
+        );
+
+        context
+            .buffer_cache
+            .set_uniform_buffers_state(&self.enabled_uniform_buffer_masks, &self.uniform_buffer_sizes);
+
+        let images = self.resolve_images(context, captured_delta);
+        let bound_view_serial = context.texture_cache.image_view_removal_serial();
+        if draw_reuse_probe_enabled() {
+            self.note_sampled_images(&images);
+        }
+        if captured_delta {
+            if std::mem::take(&mut self.verify_delta) {
+                self.delta_mismatch = !self.delta_views_valid
+                    || !same_views(&images.views, &self.delta_views)
+                    || images.samplers != self.delta_samplers;
+            }
+            self.delta_views.clone_from(&images.views);
+            self.delta_samplers.clone_from(&images.samplers);
+            self.configured_stages = spec.enabled_stages;
+            self.delta_views_valid = true;
+            self.kept_images_valid = false;
+            self.kept_image_entries.clear();
+        }
+
+        self.bind_texture_buffers(context, &images.views);
+
+        if context.channel.maxwell3d.regs.transform_feedback_enabled != 0 {
+            context.scheduler.request_outside_render_pass_operation_context();
+        }
+
+        let geometry_tick = self.update_buffers(context, is_indexed);
+
+        let mut rescaling = RescalingPushConstant::default();
+        let mut render_area = RenderAreaPushConstant::default();
+        let mut samplers_it = &*images.samplers;
+        let mut views_it = &*images.views;
+        let mut fragment_entry = 0;
+        let mut separate_refs =
+            SeparateArrayRefs { draw: next_separate_draw(), ..Default::default() };
+        if images.range_fill.len() == images.array_ranges.len() {
+            for (i, &(first, _)) in images.array_ranges.iter().enumerate() {
+                if images.range_in_set1[i] {
+                    // Only arrays from the handle cache: its key covers their samplers too.
+                    let is_keyed = images.key_at(first) != 0;
+                    separate_refs.keys.push(if is_keyed { images.range_fill[i] } else { 0 });
+                }
+            }
+        }
+        for stage in spec.stages() {
+            let info = &shared.stage_infos[stage];
+            buffers!(
+                context,
+                bind_host_stage_buffers(&*context.channel.maxwell3d, gpu_memory, stage)
+            );
+            let first_entry = context.guest_descriptor_queue.update_count();
+            if stage == 4 {
+                fragment_entry = first_entry;
+            }
+            push_image_descriptors(
+                context.texture_cache,
+                context.guest_descriptor_queue,
+                info,
+                &mut rescaling,
+                &mut samplers_it,
+                &mut views_it,
+                self.stage_separates[stage].then_some(&mut separate_refs),
+            );
+            if captured_delta {
+                self.keep_image_descriptors(context.guest_descriptor_queue, stage, first_entry);
+            }
+            Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+        }
+        if !self.bind_separate_set(context, &separate_refs) {
+            self.kept_images_valid = false;
+            return false;
+        }
+        if captured_delta {
+            self.kept_rescaling = *rescaling.data();
+            self.kept_scale_epoch = context.texture_cache.scale_epoch();
+            self.kept_images_valid = true;
+            self.delta_separate_set =
+                self.current_separate_set.as_ref().map(Arc::downgrade).unwrap_or_default();
+        }
+        Self::post_copy_barrier(context);
+        let sampled_views = images.sampled_views();
+        let first_array = images.fragment_range_start.min(images.range_distinct.len());
+        let Some(mesh_reads_target) = self.configure_render_targets(
+            context,
+            &images.views,
+            sampled_views.as_deref().unwrap_or(&images.views),
+            &spec.enabled_stages,
+            fragment_entry,
+            bound_view_serial,
+            &images.range_distinct[first_array..],
+        ) else {
+            return false;
+        };
+        self.finish_configure(
+            context,
+            is_indexed,
+            geometry_tick,
+            &rescaling,
+            &render_area,
+            mesh_reads_target,
+        )
+    }
+
+    /// The render targets' update and the checks for draws that sample them. Gives whether the draw samples one of its own
+    /// render targets (only asked where `hoists_mesh_dispatches`), or None when the draw is skipped.
+    #[expect(clippy::too_many_arguments)]
+    fn configure_render_targets(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        views: &[ImageViewInOut],
+        sampled_views: &[ImageViewInOut],
+        stages: &[bool; NUM_STAGES],
+        fragment_entry: usize,
+        bound_view_serial: u64,
+        fragment_arrays: &[Option<Arc<Vec<ImageViewInOut>>>],
+    ) -> Option<bool> {
+        textures!(
+            context,
+            update_render_targets(
+                &mut *context.channel.maxwell3d,
+                false,
+                1,
+                self.bounding_scissors
+            )
+        );
+        let mesh_reads_target = self.hoists_mesh_dispatches()
+            && context.scheduler.has_hoist_slot()
+            && context.texture_cache.samples_render_target(sampled_views);
+        let views_retired = bound_view_serial != context.texture_cache.image_view_removal_serial();
+        let mut resolved_depth_feedback = false;
+        if !self.check_depth_feedback_loop(
+            context,
+            views,
+            stages,
+            fragment_entry,
+            views_retired,
+            &mut resolved_depth_feedback,
+            fragment_arrays,
+        ) {
+            return None;
+        }
+        textures!(
+            context,
+            check_feedback_loop(
+                &*context.channel.maxwell3d,
+                sampled_views,
+                bound_view_serial,
+                resolved_depth_feedback
+            )
+        );
+        if !self.check_color_feedback_loop(
+            context,
+            views,
+            stages,
+            fragment_entry,
+            views_retired,
+            fragment_arrays,
+        ) {
+            return None;
+        }
+        if context.scheduler.has_fragment_barrier()
+            && (context.scheduler.render_pass_has_stores()
+                || views_retired
+                || context.texture_cache.samples_render_target(sampled_views))
+        {
+            context.scheduler.request_outside_render_pass_operation_context();
+        }
+        Some(mesh_reads_target)
+    }
+
+    /// The end that `ConfigureImpl` and `ConfigureDelta` share
+    fn finish_configure(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        is_indexed: bool,
+        geometry_tick: u64,
+        rescaling: &RescalingPushConstant,
+        render_area: &RenderAreaPushConstant,
+        mesh_reads_target: bool,
+    ) -> bool {
+        if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed()) {
+            return false;
+        }
+        if context.scheduler.current_tick() != geometry_tick {
+            buffers!(
+                context,
+                bind_host_geometry_buffers(&mut *context.channel.maxwell3d, is_indexed)
+            );
+            Self::post_copy_barrier(context);
+        }
+        self.configure_draw(context, rescaling, render_area, mesh_reads_target)
+    }
+}
+
+fn same_image(lhs: &vk::DescriptorImageInfo, rhs: &vk::DescriptorImageInfo) -> bool {
+    lhs.sampler == rhs.sampler
+        && lhs.image_view == rhs.image_view
+        && lhs.image_layout == rhs.image_layout
+}
+
+fn same_images(lhs: &[vk::DescriptorImageInfo], rhs: &[vk::DescriptorImageInfo]) -> bool {
+    lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(lhs, rhs)| same_image(lhs, rhs))
+}
+
+/// The entries kept before a delta draw resolved its views again (EDEN_NX2_DELTA_DESCRIPTORS_VERIFY)
+struct KeptImages {
+    entries: Vec<DescriptorUpdateEntry>,
+    ranges: [(u32, u32); NUM_STAGES],
+    rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+    separate: Option<Arc<SeparateArraySet>>,
+}
+
+impl GraphicsPipeline {
+    /// `configure_impl` without reading handles and resolving image views, samplers and texture
+    /// buffers: the buffers are resolved, synchronized and bound as it does.
+    fn configure_delta_impl(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        is_indexed: bool,
+    ) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let gpu_memory = context.gpu_memory();
+        let configured_stages = self.configured_stages;
+        let stages = || (0..NUM_STAGES).filter(|&stage| configured_stages[stage]);
+        let bound_view_serial = context.texture_cache.image_view_removal_serial();
+        context
+            .buffer_cache
+            .set_uniform_buffers_state(&self.enabled_uniform_buffer_masks, &self.uniform_buffer_sizes);
+        for stage in stages() {
+            self.bind_storage_buffers(context, stage, true);
+        }
+        let geometry_tick = self.update_buffers(context, is_indexed);
+        let mut rescaling = RescalingPushConstant::default();
+        let mut render_area = RenderAreaPushConstant::default();
+        // They are given back below: pushing them needs the rest of the pipeline.
+        let delta_samplers = std::mem::take(&mut self.delta_samplers);
+        let delta_views = std::mem::take(&mut self.delta_views);
+        let mut samplers_it = &*delta_samplers;
+        let mut views_it = &*delta_views;
+        let mut fragment_entry = 0;
+        // Push the entries kept for delta_views instead of resolving every view and sampler again;
+        // with EDEN_NX2_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
+        let kept_usable = self.kept_images_valid
+            && self.kept_scale_epoch == context.texture_cache.scale_epoch();
+        self.current_separate_set = self.delta_separate_set.upgrade();
+        let replay_images = kept_usable
+            && !delta_descriptors_verify()
+            && (self.separate_set_layout == vk::DescriptorSetLayout::null()
+                || self.current_separate_set.is_some());
+        let mut separate_refs =
+            SeparateArrayRefs { draw: next_separate_draw(), ..Default::default() };
+        let mut verify_kept = None;
+        if !replay_images {
+            if kept_usable && delta_descriptors_verify() {
+                verify_kept = Some(KeptImages {
+                    entries: std::mem::take(&mut self.kept_image_entries),
+                    ranges: self.kept_image_ranges,
+                    rescaling: self.kept_rescaling,
+                    separate: self.current_separate_set.clone(),
+                });
+            }
+            self.kept_images_valid = false;
+            self.kept_image_entries.clear();
+        }
+        for stage in stages() {
+            let info = &shared.stage_infos[stage];
+            buffers!(
+                context,
+                bind_host_stage_buffers(&*context.channel.maxwell3d, gpu_memory, stage)
+            );
+            let first_entry = context.guest_descriptor_queue.update_count();
+            if stage == 4 {
+                fragment_entry = first_entry;
+            }
+            if replay_images {
+                let (first, count) = self.kept_image_ranges[stage];
+                let (first, count) = (first as usize, count as usize);
+                context
+                    .guest_descriptor_queue
+                    .add_entries(&self.kept_image_entries[first..first + count]);
+            } else {
+                push_image_descriptors(
+                    context.texture_cache,
+                    context.guest_descriptor_queue,
+                    info,
+                    &mut rescaling,
+                    &mut samplers_it,
+                    &mut views_it,
+                    self.stage_separates[stage].then_some(&mut separate_refs),
+                );
+                self.keep_image_descriptors(context.guest_descriptor_queue, stage, first_entry);
+            }
+            Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+        }
+        self.delta_samplers = delta_samplers;
+        if replay_images {
+            rescaling.assign(&self.kept_rescaling);
+            note_delta_descriptors(|stats| stats.replayed += 1);
+        } else {
+            if !self.bind_separate_set(context, &separate_refs) {
+                self.delta_views = delta_views;
+                return false;
+            }
+            self.delta_separate_set =
+                self.current_separate_set.as_ref().map(Arc::downgrade).unwrap_or_default();
+            self.kept_rescaling = *rescaling.data();
+            self.kept_scale_epoch = context.texture_cache.scale_epoch();
+            self.kept_images_valid = true;
+            note_delta_descriptors(|stats| stats.pushed += 1);
+            if let Some(verify_kept) = &verify_kept {
+                self.verify_kept_images(verify_kept);
+            }
+        }
+        report_delta_descriptors();
+        Self::post_copy_barrier(context);
+        let mesh_reads_target = self.configure_render_targets(
+            context,
+            &delta_views,
+            &delta_views,
+            &configured_stages,
+            fragment_entry,
+            bound_view_serial,
+            &[],
+        );
+        self.delta_views = delta_views;
+        let Some(mesh_reads_target) = mesh_reads_target else {
+            return false;
+        };
+        self.finish_configure(
+            context,
+            is_indexed,
+            geometry_tick,
+            &rescaling,
+            &render_area,
+            mesh_reads_target,
+        )
+    }
+
+    /// EDEN_NX2_DELTA_DESCRIPTORS_VERIFY: whether the draw pushed what the draw before it kept
+    fn verify_kept_images(&self, kept: &KeptImages) {
+        let separate_matches = kept.separate.as_ref().is_none_or(|separate| {
+            self.current_separate_set
+                .as_ref()
+                .is_some_and(|current| same_images(&separate.images, &current.images))
+        });
+        let same_entries = kept.entries.len() == self.kept_image_entries.len()
+            && kept.entries.iter().zip(&self.kept_image_entries).all(|(lhs, rhs)| {
+                // SAFETY: push_image_descriptors adds images only.
+                unsafe { same_image(&lhs.image, &rhs.image) }
+            });
+        let same = kept.ranges == self.kept_image_ranges
+            && kept.rescaling == self.kept_rescaling
+            && separate_matches
+            && same_entries;
+        let mut report = false;
+        note_delta_descriptors(|stats| {
+            stats.verified += 1;
+            if !same {
+                report = stats.mismatches < 16;
+                stats.mismatches += 1;
+            }
+        });
+        if report {
+            log_error!(
+                "Delta descriptors verify: pipeline {:016x} resolved other image descriptors or \
+                 rescaling words than the previous draw",
+                self.shared.key.hash_value()
+            );
+        }
+    }
+
+    /// Keeps the image entries a stage just queued, from `first_entry` on.
+    fn keep_image_descriptors(
+        &mut self,
+        guest_descriptor_queue: &GuestDescriptorQueue,
+        stage: usize,
+        first_entry: usize,
+    ) {
+        let end_entry = guest_descriptor_queue.update_count();
+        let count = end_entry - first_entry;
+        self.kept_image_ranges[stage] = (self.kept_image_entries.len() as u32, count as u32);
+        if count != 0 {
+            // SAFETY: the queue's batch has end_entry entries.
+            let entries = unsafe {
+                std::slice::from_raw_parts(guest_descriptor_queue.update_data().add(first_entry), count)
+            };
+            self.kept_image_entries.extend_from_slice(entries);
+        }
+    }
+
+    /// Where the fragment stage's textures start in the views, and in set 1
+    fn fragment_texture_start(&self, stages: &[bool; NUM_STAGES]) -> (usize, usize) {
+        let mut view_index = 0;
+        let mut separate_entry = 0;
+        for stage in (0..4).filter(|&stage| stages[stage]) {
+            let info = &self.shared.stage_infos[stage];
+            view_index += num_descriptors(&info.texture_buffer_descriptors)
+                + num_descriptors(&info.image_buffer_descriptors)
+                + num_descriptors(&info.texture_descriptors)
+                + num_descriptors(&info.image_descriptors);
+            if self.stage_separates[4] && self.stage_separates[stage] {
+                separate_entry += info
+                    .texture_descriptors
+                    .iter()
+                    .filter(|desc| is_separate_texture_array(desc))
+                    .map(|desc| desc.count)
+                    .sum::<u32>();
+            }
+        }
+        let info = &self.shared.stage_infos[4];
+        view_index += num_descriptors(&info.texture_buffer_descriptors)
+            + num_descriptors(&info.image_buffer_descriptors);
+        (view_index as usize, separate_entry as usize)
+    }
+
+    /// The view that the draw has queued for a texture, in set 1 or in the queue
+    fn queued_view(
+        &self,
+        guest_descriptor_queue: &GuestDescriptorQueue,
+        separate: bool,
+        entry: usize,
+    ) -> vk::ImageView {
+        if separate {
+            return self
+                .current_separate_set
+                .as_ref()
+                .expect("set 1 of a pipeline with separate arrays")
+                .images[entry]
+                .image_view;
+        }
+        debug_assert!(entry < guest_descriptor_queue.update_count());
+        // SAFETY: the entry is one of the batch, and push_image_descriptors added an image there.
+        unsafe { (*guest_descriptor_queue.update_data().add(entry)).image.image_view }
+    }
+
+    /// Set 1 with the snapshots in it. False when no set could be made.
+    fn apply_separate_feedback(
+        &mut self,
+        context: &ConfigureContext<'_, '_>,
+        feedback: &[(usize, vk::ImageView)],
+    ) -> bool {
+        if feedback.is_empty() {
+            return true;
+        }
+        let base = self.current_separate_set.take().expect("the set whose views were replaced");
+        self.current_separate_set = with_separate_set_cache(context.descriptor_pool, |cache| {
+            cache.with_feedback(
+                &self.shared.device,
+                context.scheduler,
+                self.separate_set_layout,
+                &self.separate_arrays,
+                &base,
+                feedback,
+            )
+        });
+        self.current_separate_set.is_some()
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn check_depth_feedback_loop(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        views: &[ImageViewInOut],
+        stages: &[bool; NUM_STAGES],
+        mut fragment_entry: usize,
+        views_retired: bool,
+        resolved_depth_feedback: &mut bool,
+        fragment_arrays: &[Option<Arc<Vec<ImageViewInOut>>>],
+    ) -> bool {
+        let texture_cache = &*context.texture_cache;
+        let runtime = &mut *context.texture_cache_runtime;
+        let depth_id = texture_cache.get_render_targets().depth_buffer_id;
+        if self.depth_feedback == DepthFeedback::None
+            || !stages[4]
+            || self.shared.mesh_emulation.is_some()
+            || !depth_id.is_valid()
+        {
+            runtime.end_depth_feedback();
+            return true;
+        }
+        let attachment = texture_cache.get_image_view(depth_id);
+        if attachment.samples() != vk::SampleCountFlags::TYPE_1
+            || get_format_type(attachment.format) != SurfaceType::Depth
+            || (self.depth_feedback == DepthFeedback::Reuse
+                && !runtime.matches_active_depth_feedback(attachment))
+        {
+            runtime.end_depth_feedback();
+            return true;
+        }
+        let matches = |sampled: &ImageView| {
+            sampled.format == attachment.format
+                && sampled.image_handle() == attachment.image_handle()
+                && sampled.range == attachment.range
+        };
+        let samples_attachment = |view: &ImageViewInOut| {
+            view.id.is_valid() && matches(texture_cache.get_image_view(view.id))
+        };
+        let (mut view_index, mut separate_entry) = self.fragment_texture_start(stages);
+        let mut feedback = Vec::new();
+        let mut arrays = fragment_arrays.iter();
+        for desc in &self.shared.stage_infos[4].texture_descriptors {
+            let separate = self.stage_separates[4] && is_separate_texture_array(desc);
+            let entry = if separate { &mut separate_entry } else { &mut fragment_entry };
+            let distinct = if desc.count >= HANDLE_ARRAY_MIN_COUNT {
+                arrays.next().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            let is_2d_texture_type = matches!(
+                desc.type_,
+                TextureType::Color2D | TextureType::ColorArray2D | TextureType::Color2DRect
+            );
+            if !is_2d_texture_type
+                || (separate
+                    && !views_retired
+                    && distinct.is_some_and(|distinct| !distinct.iter().any(samples_attachment)))
+            {
+                view_index += desc.count as usize;
+                *entry += desc.count as usize;
+                continue;
+            }
+            let first_entry = *entry;
+            *entry += desc.count as usize;
+            let elements = &views[view_index..view_index + desc.count as usize];
+            view_index += desc.count as usize;
+            for (view, entry) in elements.iter().zip(first_entry..) {
+                let id = view.id;
+                if !id.is_valid()
+                    || (views_retired && !texture_cache.slot_image_views.contains(id))
+                {
+                    continue;
+                }
+                let sampled = texture_cache.get_image_view(id);
+                if !matches(sampled) {
+                    continue;
+                }
+                // A reused slot or fallback descriptor can refer to a different Vulkan view.
+                let original = self.queued_view(context.guest_descriptor_queue, separate, entry);
+                if original == vk::ImageView::null() || original != sampled.handle(desc.type_) {
+                    continue;
+                }
+                let snapshot = runtime.resolve_depth_feedback(
+                    context.scheduler,
+                    context.memory_allocator,
+                    &texture_cache.slot_images,
+                    sampled,
+                    attachment,
+                    desc.type_,
+                    self.depth_feedback,
+                );
+                if snapshot != vk::ImageView::null() {
+                    *resolved_depth_feedback = true;
+                    if separate {
+                        feedback.push((entry, snapshot));
+                    } else {
+                        context.guest_descriptor_queue.replace_sampled_image(entry, snapshot);
+                    }
+                }
+            }
+        }
+        self.apply_separate_feedback(context, &feedback)
+    }
+
+    fn check_color_feedback_loop(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        views: &[ImageViewInOut],
+        stages: &[bool; NUM_STAGES],
+        mut fragment_entry: usize,
+        views_retired: bool,
+        fragment_arrays: &[Option<Arc<Vec<ImageViewInOut>>>],
+    ) -> bool {
+        const FORMAT: PixelFormat = PixelFormat::A2B10G10R10_UNORM;
+        let texture_cache = &*context.texture_cache;
+        if !stages[4]
+            || self.shared.mesh_emulation.is_some()
+            || self.writes_images
+            || !texture_cache.has_a2b10g10r10_color_rt()
+        {
+            return true;
+        }
+        let attachments: Vec<&ImageView> = texture_cache
+            .get_render_targets()
+            .color_buffer_ids
+            .iter()
+            .filter(|id| id.is_valid())
+            .map(|&id| texture_cache.get_image_view(id))
+            .filter(|attachment| {
+                attachment.format == FORMAT && attachment.samples() == vk::SampleCountFlags::TYPE_1
+            })
+            .collect();
+        if attachments.is_empty() {
+            return true;
+        }
+        let matches = |sampled: &ImageView, attachment: &ImageView| {
+            sampled.format == FORMAT
+                && sampled.image_handle() == attachment.image_handle()
+                && sampled.range == attachment.range
+        };
+        let samples_attachment = |view: &ImageViewInOut| {
+            view.id.is_valid()
+                && attachments
+                    .iter()
+                    .any(|attachment| matches(texture_cache.get_image_view(view.id), attachment))
+        };
+        let (mut view_index, mut separate_entry) = self.fragment_texture_start(stages);
+        let mut feedback = Vec::new();
+        let mut snapshots: Vec<(ImageViewId, vk::ImageView)> = Vec::new();
+        let mut arrays = fragment_arrays.iter();
+        for desc in &self.shared.stage_infos[4].texture_descriptors {
+            let separate = self.stage_separates[4] && is_separate_texture_array(desc);
+            let entry = if separate { &mut separate_entry } else { &mut fragment_entry };
+            let distinct = if desc.count >= HANDLE_ARRAY_MIN_COUNT {
+                arrays.next().and_then(Option::as_ref)
+            } else {
+                None
+            };
+            if desc.type_ != TextureType::Color2D
+                || desc.is_depth
+                || (separate
+                    && !views_retired
+                    && distinct.is_some_and(|distinct| !distinct.iter().any(samples_attachment)))
+            {
+                view_index += desc.count as usize;
+                *entry += desc.count as usize;
+                continue;
+            }
+            let first_entry = *entry;
+            *entry += desc.count as usize;
+            let elements = &views[view_index..view_index + desc.count as usize];
+            view_index += desc.count as usize;
+            for (view, entry) in elements.iter().zip(first_entry..) {
+                let id = view.id;
+                if !id.is_valid()
+                    || (views_retired && !texture_cache.slot_image_views.contains(id))
+                {
+                    continue;
+                }
+                let sampled = texture_cache.get_image_view(id);
+                if sampled.format != FORMAT {
+                    continue;
+                }
+                // A reused slot or fallback descriptor can refer to a different Vulkan view.
+                let original = self.queued_view(context.guest_descriptor_queue, separate, entry);
+                if original == vk::ImageView::null() || original != sampled.handle(desc.type_) {
+                    continue;
+                }
+                let mut snapshot = vk::ImageView::null();
+                if let Some(found) = snapshots.iter().find(|(snapshot_id, _)| *snapshot_id == id) {
+                    snapshot = found.1;
+                } else {
+                    for attachment in &attachments {
+                        if !matches(sampled, attachment) {
+                            continue;
+                        }
+                        snapshot = context.texture_cache_runtime.resolve_color_feedback(
+                            context.scheduler,
+                            context.memory_allocator,
+                            &texture_cache.slot_images,
+                            sampled,
+                            attachment,
+                        );
+                        if snapshot != vk::ImageView::null() {
+                            snapshots.push((id, snapshot));
+                            break;
+                        }
+                    }
+                }
+                if snapshot != vk::ImageView::null() {
+                    if separate {
+                        feedback.push((entry, snapshot));
+                    } else {
+                        context.guest_descriptor_queue.replace_sampled_image(entry, snapshot);
+                    }
+                }
+            }
+        }
+        self.apply_separate_feedback(context, &feedback)
+    }
+
+    /// The allocators that C++ makes in the constructor
+    fn make_allocators(&self, context: &ConfigureContext<'_, '_>) {
+        let Some(update_after_bind) = self.allocator_update_after_bind else {
+            return;
+        };
+        let shared = &*self.shared;
+        let mut allocator =
+            shared.descriptor_allocator.lock().unwrap_or_else(PoisonError::into_inner);
+        if allocator.is_some() {
+            return;
+        }
+        let Some(mesh_emulation) = &shared.mesh_emulation else {
+            *allocator = Some(context.descriptor_pool.allocator_infos(
+                &shared.device,
+                context.scheduler,
+                shared.descriptor_set_layout,
+                &shared.stage_infos,
+                update_after_bind,
+            ));
+            return;
+        };
+        // The set also holds the emulation's buffers.
+        let mut bank_infos = shared.stage_infos.to_vec();
+        bank_infos.push(Info {
+            storage_buffers_descriptors: vec![StorageBufferDescriptor {
+                cbuf_index: 0,
+                cbuf_offset: 0,
+                count: if mesh_emulation.has_task { 4 } else { 1 },
+                is_written: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        *allocator = Some(context.descriptor_pool.allocator_infos(
+            &shared.device,
+            context.scheduler,
+            shared.descriptor_set_layout,
+            &bank_infos,
+            update_after_bind,
+        ));
+        if mesh_emulation.has_task {
+            *shared.distribution_allocator.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(context.descriptor_pool.allocator_bank_info(
+                    &shared.device,
+                    context.scheduler,
+                    *shared.distribution_set_layout,
+                    &DescriptorBankInfo { storage_buffers: 4, score: 4, ..Default::default() },
+                ));
+        }
+    }
+
+    /// Writes the descriptors the stages queued and the push constants, then records the draw's state
+    /// and bindings. Returns false, and the draw is skipped, when the queued descriptor count does not
+    /// match the pipeline or no descriptor memory can be reserved.
+    fn configure_draw(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        rescaling: &RescalingPushConstant,
+        render_area: &RenderAreaPushConstant,
+        mesh_reads_target: bool,
+    ) -> bool {
+        if context.guest_descriptor_queue.has_rejected_texel_buffer() {
+            return false;
+        }
+        let framebuffer_id = textures!(context, get_framebuffer(self.color_slots));
+        self.draw_framebuffer = Some(framebuffer_id);
+        if context.texture_cache.framebuffer(framebuffer_id).misses_attachment() {
+            return false;
+        }
+        let shared = Arc::clone(&self.shared);
+        let num_entries = shared.num_descriptor_entries;
+        let update_count = context.guest_descriptor_queue.update_count();
+        if update_count != num_entries {
+            log_critical!(
+                "Graphics descriptor count mismatch: expected {num_entries}, got {update_count}"
+            );
+            return false;
+        }
+        let descriptor_data = DescriptorData(context.guest_descriptor_queue.update_data());
+        self.make_allocators(context);
+
+        let mut descriptor_buffer_offset = 0;
+        let mut descriptor_buffer_chunk = 0;
+        if shared.descriptor_set_layout != vk::DescriptorSetLayout::null()
+            && shared.uses_descriptor_buffer
+        {
+            let reuse_allocation = self.last_descriptor_buffer_generation
+                == context.descriptor_buffer_ring.current_generation()
+                // SAFETY: the queue has num_entries entries, compared above.
+                && unsafe {
+                    same_payload(&self.last_descriptor_payload, descriptor_data.get(), num_entries)
+                };
+            if reuse_allocation {
+                descriptor_buffer_offset = self.last_descriptor_buffer_offset;
+                descriptor_buffer_chunk = self.last_descriptor_buffer_chunk;
+                context.descriptor_buffer_ring.touch_frame(context.scheduler);
+            } else {
+                let alloc = context.descriptor_buffer_ring.allocate(
+                    context.memory_allocator,
+                    context.scheduler,
+                    context.state_tracker,
+                    self.descriptor_buffer_layout.size,
+                );
+                if alloc.host.is_null() {
+                    log_debug!("Failed to reserve descriptor memory, skipping draw");
+                    return false;
+                }
+                // SAFETY: the queue has as many entries as the pipeline has descriptors, and the ring gave the layout's size.
+                unsafe {
+                    write_descriptor_buffer(
+                        &shared.device,
+                        &self.descriptor_buffer_layout,
+                        descriptor_data.get(),
+                        alloc.host,
+                    );
+                }
+                descriptor_buffer_offset = alloc.offset;
+                descriptor_buffer_chunk = alloc.chunk;
+                self.last_descriptor_buffer_offset = alloc.offset;
+                self.last_descriptor_buffer_chunk = alloc.chunk;
+                self.last_descriptor_buffer_generation = alloc.generation;
+                self.keep_payload(descriptor_data, num_entries);
+            }
+        }
+
+        let is_rescaling = context.texture_cache.is_rescaling();
+        if shared.mesh_emulation.is_some() {
+            self.record_mesh_emulation_dispatch(
+                context,
+                framebuffer_id,
+                descriptor_data,
+                *rescaling.data(),
+                is_rescaling,
+                *render_area,
+                mesh_reads_target,
+            );
+        }
+        context.scheduler.request_renderpass(
+            context.state_tracker,
+            context.texture_cache.framebuffer(framebuffer_id),
+        );
+        // The render target update above can finish a tick, so the views this draw binds are stamped
+        // for the tick it records in.
+        let stamp = context.buffer_cache_runtime.arena().now(context.scheduler);
+        context.guest_descriptor_queue.restamp_texel_views(stamp);
+        let binding = PreparedBinding {
+            rescaling: *rescaling.data(),
+            render_area: *render_area,
+            descriptor_buffer_offset,
+            descriptor_buffer_chunk,
+            is_rescaling,
+            separate_set: self.current_separate_set.take(),
+        };
+        self.record_binding(context, binding, descriptor_data);
+        true
+    }
+
+    /// `last_descriptor_payload.assign`
+    fn keep_payload(&mut self, descriptor_data: DescriptorData, count: usize) {
+        self.last_descriptor_payload.clear();
+        if count != 0 {
+            // SAFETY: the queue has `count` entries, which configure_draw compared.
+            self.last_descriptor_payload.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(descriptor_data.get(), count)
+            });
+        }
+    }
+
+    /// The mesh program runs as a compute dispatch outside the render pass and writes the
+    /// triangles the draw then reads; both use the descriptor sets committed here.
+    #[expect(clippy::too_many_arguments)]
+    fn record_mesh_emulation_dispatch(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        framebuffer_id: FramebufferId,
+        descriptor_data: DescriptorData,
+        rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+        is_rescaling: bool,
+        render_area: RenderAreaPushConstant,
+        mesh_reads_target: bool,
+    ) {
+        // The draws the emulation's dispatch commits (a descriptor set and arguments per chunk), for
+        // the draw command it feeds. Where dispatches are hoisted, a later one of this pipeline can
+        // run before an earlier draw reads them, so each pair has a cell of its own; elsewhere the
+        // pipeline's member does.
+        let draws_cell: Option<Arc<Mutex<MeshEmulationDraws>>> =
+            self.hoists_mesh_dispatches().then(Arc::default);
+        let draws = Arc::clone(draws_cell.as_ref().unwrap_or(&self.mesh_draws));
+        let shared = Arc::clone(&self.shared);
+        let build = Arc::clone(&self.build);
+        let chunks = std::mem::take(&mut self.mesh_chunks);
+        let dispatch = move |cmdbuf: CommandBuffer| {
+            // The whole wrapper, which may go to another thread
+            let descriptor_data = descriptor_data;
+            let mut draws = draws.lock().unwrap_or_else(PoisonError::into_inner);
+            draws.clear();
+            if build.failed() {
+                return;
+            }
+            shared.dispatch_mesh_emulation(
+                cmdbuf,
+                descriptor_data,
+                &chunks,
+                &rescaling,
+                is_rescaling,
+                &render_area,
+                &mut draws,
+            );
+        };
+        // Ending the render pass for every dispatch reopens it for every draw, which a tile
+        // based GPU pays for with a load and a store of the targets. While the pass the previous
+        // emulated mesh draw began is still the active one and this draw continues it, nothing
+        // but draws of that pass was recorded since, and the dispatch reads none of what they
+        // render, so it runs at the slot left before that pass and the pass stays open
+        // (Scheduler::open_hoist_slot). A program that writes buffers or images stays in its
+        // place: an earlier draw of the pass could read them.
+        let hoists = self.hoists_mesh_dispatches() && !self.writes_storage;
+        if hoists
+            && self.is_built()
+            && !mesh_reads_target
+            && context.scheduler.can_hoist(context.texture_cache.framebuffer(framebuffer_id))
+        {
+            context.scheduler.hoist(dispatch);
+        } else {
+            context.scheduler.request_outside_render_pass_operation_context();
+            if !self.is_built() {
+                let build = Arc::clone(&self.build);
+                let may_build = !self.shared.worker_only_build;
+                context.scheduler.record(move |_cmdbuf| build.wait(may_build));
+            }
+            context.scheduler.record(dispatch);
+            if hoists {
+                context.scheduler.open_hoist_slot();
+            }
+        }
+        self.pending_mesh_draws = draws_cell;
+    }
+
+    fn record_binding(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        binding: PreparedBinding,
+        descriptor_data: DescriptorData,
+    ) {
+        let shared = Arc::clone(&self.shared);
+        let scheduler = &mut *context.scheduler;
+        if self.writes_storage {
+            scheduler.note_render_pass_stores();
+        }
+        if !self.is_built() {
+            // Wait for the pipeline to be built
+            let build = Arc::clone(&self.build);
+            let may_build = !shared.worker_only_build;
+            scheduler.record(move |_cmdbuf| {
+                let begin = Instant::now();
+                build.wait(may_build);
+                HOLD_TIME_NS.fetch_add(begin.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            });
+        }
+        let has_set = shared.descriptor_set_layout != vk::DescriptorSetLayout::null();
+        let is_mesh_emulation = shared.mesh_emulation.is_some();
+        let update_rescaling =
+            scheduler.update_rescaling(binding.is_rescaling, self.is_mesh_pipeline());
+        let bind_pipeline =
+            scheduler.update_graphics_pipeline(context.state_tracker, std::ptr::from_ref(self));
+        let bind_descriptor_buffer = has_set
+            && shared.uses_descriptor_buffer
+            && scheduler.update_descriptor_buffer_chunk(binding.descriptor_buffer_chunk);
+
+        let mut update_descriptors = true;
+        if has_set
+            && !is_mesh_emulation
+            && !shared.uses_push_descriptor
+            && !shared.uses_descriptor_buffer
+        {
+            let count = shared.num_descriptor_entries;
+            update_descriptors = bind_pipeline
+                // SAFETY: the queue has `count` entries, which configure_draw compared.
+                || !unsafe {
+                    same_payload(&self.last_descriptor_payload, descriptor_data.get(), count)
+                };
+            if update_descriptors {
+                self.keep_payload(descriptor_data, count);
+            }
+        }
+        let push_stages = if is_mesh_emulation {
+            vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE
+        } else if self.is_mesh_pipeline() {
+            vk::ShaderStageFlags::ALL_GRAPHICS
+                | vk::ShaderStageFlags::TASK_EXT
+                | vk::ShaderStageFlags::MESH_EXT
+        } else {
+            vk::ShaderStageFlags::ALL_GRAPHICS
+        };
+        let overwrites_offset_zero = binding.render_area.uses_render_area
+            || is_mesh_emulation
+            || !self.is_built()
+            || self.failed();
+        let scheduler = &mut *context.scheduler;
+        let update_rescaling_words =
+            scheduler.update_rescaling_words(push_stages, &binding.rescaling, overwrites_offset_zero);
+        if let Some(separate_set) = &binding.separate_set {
+            separate_set.use_at(scheduler.current_tick());
+        }
+        let binding_info = bind_descriptor_buffer.then(|| {
+            BindingInfo(context.descriptor_buffer_ring.binding_info(binding.descriptor_buffer_chunk))
+        });
+        let worker = scheduler.worker_state();
+        let build = Arc::clone(&self.build);
+        scheduler.record(move |cmdbuf| {
+            // The whole wrapper, which may go to another thread
+            let descriptor_data = descriptor_data;
+            if let Some(binding_info) = &binding_info {
+                cmdbuf.bind_descriptor_buffers_ext(&[binding_info.0]);
+            }
+            if bind_pipeline {
+                let pipeline = shared.pipeline();
+                let missing = pipeline == vk::Pipeline::null() || build.failed();
+                worker.set_graphics_pipeline_missing(missing);
+                if missing {
+                    return;
+                }
+                cmdbuf.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
+            }
+            shared.record_bindings(
+                cmdbuf,
+                &binding,
+                descriptor_data,
+                push_stages,
+                update_rescaling_words,
+                update_rescaling,
+                update_descriptors,
+            );
+        });
+    }
+}
+
+impl Shared {
+    /// The push constants and descriptors of a draw: the recorded command of `RecordBinding` after the pipeline's bind
+    #[expect(clippy::too_many_arguments)]
+    fn record_bindings(
+        &self,
+        cmdbuf: CommandBuffer,
+        binding: &PreparedBinding,
+        descriptor_data: DescriptorData,
+        push_stages: vk::ShaderStageFlags,
+        update_rescaling_words: bool,
+        update_rescaling: bool,
+        update_descriptors: bool,
+    ) {
+        let layout = self.pipeline_layout;
+        if update_rescaling_words {
+            push_constants_at(
+                cmdbuf,
+                layout,
+                push_stages,
+                RESCALING_LAYOUT_WORDS_OFFSET,
+                &binding.rescaling,
+            );
+        }
+        if update_rescaling || self.mesh_emulation.is_some() {
+            let scale_down_factor: f32 =
+                if binding.is_rescaling { CONFIG_DOWN_FACTOR } else { 1.0 };
+            push_constants_at(
+                cmdbuf,
+                layout,
+                push_stages,
+                RESCALING_LAYOUT_DOWN_FACTOR_OFFSET,
+                &scale_down_factor,
+            );
+        }
+        if binding.render_area.uses_render_area {
+            let primitive_id_base = self
+                .mesh_emulation
+                .as_ref()
+                .is_some_and(|mesh_emulation| mesh_emulation.primitive_id_base);
+            let offset = if primitive_id_base {
+                MESH_EMULATION_RENDER_AREA_OFFSET
+            } else {
+                RENDERAREA_LAYOUT_OFFSET
+            };
+            push_constants_at(cmdbuf, layout, push_stages, offset, &binding.render_area.words);
+        }
+        if self.descriptor_set_layout == vk::DescriptorSetLayout::null() {
+            return;
+        }
+        if self.mesh_emulation.is_none() && self.num_descriptor_entries != 0 {
+            if self.uses_descriptor_buffer {
+                cmdbuf.set_descriptor_buffer_offsets_ext(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[0],
+                    &[binding.descriptor_buffer_offset],
+                );
+            } else if self.uses_push_descriptor {
+                // SAFETY: the queue has an entry for each descriptor of the template.
+                unsafe {
+                    cmdbuf.push_descriptor_set_with_template_khr(
+                        *self.descriptor_update_template,
+                        layout,
+                        0,
+                        descriptor_data.get().cast(),
+                    );
+                }
+            } else if update_descriptors {
+                let descriptor_set = commit(&self.descriptor_allocator);
+                // SAFETY: the queue has an entry for each descriptor of the template.
+                unsafe {
+                    self.device.get_logical().update_descriptor_set(
+                        descriptor_set,
+                        *self.descriptor_update_template,
+                        descriptor_data.get().cast(),
+                    );
+                }
+                cmdbuf.bind_descriptor_sets(
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+            }
+        }
+        if let Some(separate_set) = &binding.separate_set {
+            cmdbuf.bind_descriptor_sets(
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                1,
+                &[separate_set.handle],
+                &[],
+            );
+        }
+    }
+
+    /// The dispatches of an emulated mesh draw: the command that `ConfigureDraw` records for them
+    #[expect(clippy::too_many_arguments)]
+    fn dispatch_mesh_emulation(
+        &self,
+        cmdbuf: CommandBuffer,
+        descriptor_data: DescriptorData,
+        chunks: &[MeshEmulationChunk],
+        rescaling: &[u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+        is_rescaling: bool,
+        render_area: &RenderAreaPushConstant,
+        draws: &mut MeshEmulationDraws,
+    ) {
+        const COMPUTE: vk::PipelineBindPoint = vk::PipelineBindPoint::COMPUTE;
+        let mesh_emulation = self.mesh_emulation.as_ref().expect("a pipeline with mesh emulation");
+        let has_task = mesh_emulation.has_task;
+        let (Some(built), [first_chunk, ..]) = (self.built.get(), chunks) else {
+            return;
+        };
+        if built.pipeline.is_null()
+            || built.mesh_compute_pipeline.is_null()
+            || (has_task
+                && (built.task_compute_pipeline.is_null() || built.distribution_pipeline.is_null()))
+        {
+            return;
+        }
+        let layout = self.pipeline_layout;
+        let bind_program_state = |descriptor_set: vk::DescriptorSet, first_group: u32| {
+            let push_stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
+            push_constants_at(cmdbuf, layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET, rescaling);
+            let down_factor: f32 = if is_rescaling { CONFIG_DOWN_FACTOR } else { 1.0 };
+            push_constants_at(
+                cmdbuf,
+                layout,
+                push_stages,
+                RESCALING_LAYOUT_DOWN_FACTOR_OFFSET,
+                &down_factor,
+            );
+            if render_area.uses_render_area {
+                push_constants_at(
+                    cmdbuf,
+                    layout,
+                    push_stages,
+                    MESH_EMULATION_RENDER_AREA_OFFSET,
+                    &render_area.words,
+                );
+            }
+            push_constants_at(cmdbuf, layout, push_stages, MESH_EMULATION_BASE_OFFSET, &first_group);
+            cmdbuf.bind_descriptor_sets(COMPUTE, layout, 0, &[descriptor_set], &[]);
+        };
+        let memory_barrier = |src_access, dst_access, src_stages, dst_stages| {
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access);
+            cmdbuf.pipeline_barrier_memory(
+                src_stages,
+                dst_stages,
+                vk::DependencyFlags::empty(),
+                &barrier,
+            );
+        };
+        // The scheduler orders earlier compute writes only before the next render pass
+        // (COMPUTE -> ALL_GRAPHICS); these dispatches run before it, and the programs read
+        // what the game's compute passes wrote (foliage instance lists, for one).
+        memory_barrier(
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
+        let num_entries = self.num_descriptor_entries;
+        let mut entries: Vec<DescriptorUpdateEntry> = Vec::with_capacity(num_entries + 4);
+        if num_entries != 0 {
+            // SAFETY: the queue has num_entries entries, which configure_draw compared.
+            entries.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(descriptor_data.get(), num_entries)
+            });
+        }
+        let mut sets = Vec::with_capacity(chunks.len());
+        cmdbuf.bind_pipeline(
+            COMPUTE,
+            if has_task { *built.task_compute_pipeline } else { *built.mesh_compute_pipeline },
+        );
+        for chunk in chunks {
+            entries.truncate(num_entries);
+            entries.push(DescriptorUpdateEntry { buffer: chunk.output });
+            if has_task {
+                entries.extend(
+                    chunk.task_buffers[..3].iter().map(|&buffer| DescriptorUpdateEntry { buffer }),
+                );
+            }
+            let set = commit(&self.descriptor_allocator);
+            // SAFETY: the template has the guest's descriptors and then the emulation's buffers.
+            unsafe {
+                self.device.get_logical().update_descriptor_set(
+                    set,
+                    *self.descriptor_update_template,
+                    entries.as_ptr().cast(),
+                );
+            }
+            sets.push(set);
+            bind_program_state(set, chunk.first_group);
+            cmdbuf.dispatch(chunk.groups, 1, 1);
+            if !has_task || chunk.first_group == 0 {
+                draws.push(MeshEmulationDraw {
+                    descriptor_set: set,
+                    args: chunk.task_buffers[2],
+                    vertices: chunk.groups * mesh_emulation.vertices_per_group(),
+                    primitive_base: chunk.first_group * mesh_emulation.max_primitives,
+                });
+            }
+        }
+        if has_task {
+            memory_barrier(
+                vk::AccessFlags::SHADER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
+            let mut args = first_chunk.task_buffers[2];
+            let last_args = chunks[chunks.len() - 1].task_buffers[2];
+            args.range = last_args.offset - args.offset + last_args.range;
+            cmdbuf.bind_pipeline(COMPUTE, *built.distribution_pipeline);
+            let distribution_layout = *self.distribution_layout;
+            for chunk in chunks {
+                let set = commit(&self.distribution_allocator);
+                let mut buffers = chunk.task_buffers;
+                buffers[2] = args;
+                let writes: [vk::WriteDescriptorSet<'_>; 4] = std::array::from_fn(|binding| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(&buffers[binding]))
+                });
+                self.device.get_logical().update_descriptor_sets(&writes, &[]);
+                let constants = MeshEmulationDistributionConstants {
+                    tasks: chunk.groups,
+                    payload_words: mesh_emulation.payload_stride,
+                    capacity_words: (chunk.output.range / 4) as u32,
+                    block_words: mesh_emulation.block_words,
+                    vertices_per_group: mesh_emulation.vertices_per_group(),
+                    max_groups: self.device.get_max_compute_work_group_count()[0],
+                    args_base_words: ((chunk.task_buffers[2].offset - args.offset) / 4) as u32,
+                };
+                cmdbuf.bind_descriptor_sets(COMPUTE, distribution_layout, 0, &[set], &[]);
+                push_constants_at(
+                    cmdbuf,
+                    distribution_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    &constants,
+                );
+                cmdbuf.dispatch(1, 1, 1);
+                memory_barrier(
+                    vk::AccessFlags::SHADER_WRITE,
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::INDIRECT_COMMAND_READ
+                        | vk::AccessFlags::HOST_READ,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::DRAW_INDIRECT
+                        | vk::PipelineStageFlags::HOST,
+                );
+            }
+            cmdbuf.bind_pipeline(COMPUTE, *built.mesh_compute_pipeline);
+            for (chunk, &set) in chunks.iter().zip(&sets) {
+                bind_program_state(set, 0);
+                let chunk_args = &chunk.task_buffers[2];
+                cmdbuf.dispatch_indirect(chunk_args.buffer, chunk_args.offset);
+            }
+        }
+        memory_barrier(
+            vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::ALL_GRAPHICS,
+        );
+    }
+}
