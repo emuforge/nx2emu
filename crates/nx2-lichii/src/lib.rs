@@ -35,4 +35,5 @@ pub mod vulkan_common;
 pub use renderer::{
     Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
 };
+pub use renderer_vulkan::vk_frame_dump::{self, Readbacks};
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};

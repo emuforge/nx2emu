@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nx2_core::{Drawing, Machine, Options, hid};
+use nx2_lichii::Readbacks;
+use nx2_lichii::vk_frame_dump::Pictures as StepPictures;
 use nx2_types::COUNTER_HZ;
 use pictures::Pictures;
 
@@ -33,11 +35,16 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                --card-times FROM-TO says how long the card took for what between two pictures
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
-     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:STEP]]
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:FIRST[-LAST]] [--step-pictures each|passes] [--step-buffers]]
                           [--no-validation] [--times] [--card-times FROM-TO] [--exact] [--strict] [--cache FOLDER]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
                                With --times it only says when, and reads no picture. Take --no-validation with it.
-                               With --exact no texture loses quality to take less memory";
+                               With --exact no texture loses quality to take less memory.
+                               --steps says of each draw, clear and launch before that picture what it used, in steps.txt.
+                               --step-pictures writes colour target 0 after each of them, or each colour target when a
+                               pass ends, and in both cases the images that a launch wrote, with their values' range.
+                               --step-buffers writes what the buffers of each have on the card, up to 4 MiB, and compares it with
+                               the guest's memory";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -73,7 +80,7 @@ fn mount(file: &Path) -> Result<(), String> {
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
     let (mut validation, mut is_timed, mut is_exact) = (true, false, false);
-    let (mut cache, mut card_times) = (None, None);
+    let (mut cache, mut card_times, mut readbacks) = (None, None, Readbacks::default());
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -89,9 +96,22 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 rest
             }
             ["--steps", number, rest @ ..] => {
-                let (picture, first) = number.split_once(':').unwrap_or((number, "0"));
+                let (picture, range) = number.split_once(':').unwrap_or((number, "0"));
+                let (first, last) = range.split_once('-').unwrap_or((range, "999999999"));
                 let number = |text: &str| text.parse().map_err(|_| USAGE.to_owned());
-                steps = Some((number(picture)?, number(first)?));
+                steps = Some((number(picture)?, number(first)?..=number(last)?));
+                rest
+            }
+            ["--step-pictures", "each", rest @ ..] => {
+                readbacks.pictures = StepPictures::Steps;
+                rest
+            }
+            ["--step-pictures", "passes", rest @ ..] => {
+                readbacks.pictures = StepPictures::Passes;
+                rest
+            }
+            ["--step-buffers", rest @ ..] => {
+                readbacks.buffers = true;
                 rest
             }
             ["--cache", name, rest @ ..] => {
@@ -121,6 +141,8 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
         Some(folder) => {
             let card = card.map(str::to_owned);
             let options = nx2_lichii::Options { card, validation, exact_textures: is_exact, cache };
+            let steps =
+                steps.map(|(picture, numbers)| replay::Steps { picture, numbers, readbacks });
             replay::frames(file, strict, folder, options, steps, is_timed, card_times)
         }
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),

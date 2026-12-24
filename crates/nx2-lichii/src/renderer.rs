@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -38,7 +38,8 @@ use crate::framebuffer_config::{
 use crate::memory_manager::MemoryManagers;
 use crate::rasterizer_interface::{DiskResourceLoadCallback, Gpu, Operation};
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
-use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo};
+use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
+use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
 use crate::share::{Pictures, Shares, Side};
 use crate::surface::android::PixelFormat;
 use crate::vulkan_common::vulkan_device::SHADER_DIR;
@@ -266,12 +267,16 @@ pub struct Images {
 
 /// A draw, clear or launch, for whoever looks for a fault.
 pub struct Step {
+    /// How many there were before it in this picture.
+    pub number: usize,
     /// The call, in words.
     pub what: String,
-    /// The programs, targets and textures that it used. Empty here.
+    /// The programs, targets, state, buffers and textures that it used.
     pub uses: Vec<String>,
-    /// The first colour target of the last draw or clear, after it. `None` here.
-    pub target: Option<Frame>,
+    /// The buffers that it had, when they are wanted.
+    pub buffers: Vec<BufferData>,
+    /// What was read back, as [`Readbacks`] says: a name, the statistics of its values, and the picture.
+    pub pictures: Vec<(String, String, Option<Frame>)>,
 }
 
 /// Gets a line for each thing that is not supported or went wrong, once for each. It is called with the renderer's lock
@@ -279,8 +284,10 @@ pub struct Step {
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct Telling {
-    /// How many steps are not told before the first one.
-    skip: usize,
+    /// The number of the next step.
+    number: usize,
+    /// The steps that are told.
+    steps: RangeInclusive<usize>,
     each: Box<dyn FnMut(Step) + Send>,
 }
 
@@ -301,6 +308,11 @@ pub(crate) fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn frame_of(picture: Picture) -> (String, String, Option<Frame>) {
+    let Picture { name, stats, width, height, rgba } = picture;
+    (name, stats, (!rgba.is_empty()).then_some(Frame { width, height, rgba }))
+}
+
 /// An operation runs once.
 fn operation(func: FenceFunction) -> Operation {
     let mut func = Some(func);
@@ -319,15 +331,23 @@ impl Inner {
     }
 
     /// Tells of a draw, clear or launch once the card has done it.
-    fn told(&mut self, what: impl FnOnce() -> String) {
+    fn told(
+        &mut self,
+        compute: Option<bool>,
+        what: impl FnOnce() -> String,
+        uses: impl FnOnce(&RasterizerVulkan) -> Vec<String>,
+    ) {
         let Some(telling) = &mut self.telling else { return };
-        if telling.skip > 0 {
-            telling.skip -= 1;
-            return;
-        }
+        let number = telling.number;
+        telling.number += 1;
         let rasterizer = &mut self.renderer.rasterizer;
-        rasterizer.scheduler.finish(&mut rasterizer.state_tracker);
-        (telling.each)(Step { what: what(), uses: Vec::new(), target: None });
+        if telling.steps.contains(&number) {
+            let (pictures, buffers) = rasterizer.finish_step(compute);
+            let pictures = pictures.into_iter().map(frame_of).collect();
+            let uses = uses(rasterizer);
+            (telling.each)(Step { number, what: what(), uses, buffers, pictures });
+        }
+        rasterizer.frame_dump.is_capturing = telling.steps.contains(&telling.number);
     }
 
     fn left_out(&mut self, why: &str) {
@@ -519,10 +539,32 @@ impl VulkanRenderer {
         Images::default()
     }
 
-    /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
-    /// finding out what goes wrong in one: it waits for the card each time.
-    pub fn tell(&self, skip: usize, each: Option<Box<dyn FnMut(Step) + Send>>) {
-        lock(&self.inner).telling = each.map(|each| Telling { skip, each });
+    /// Calls `each` after each of these draws, clears and launches, counted from now on, and reads back what `readbacks`
+    /// says. For finding out what goes wrong in one: it waits for the card each time.
+    pub fn tell(
+        &self,
+        steps: RangeInclusive<usize>,
+        readbacks: Readbacks,
+        each: Box<dyn FnMut(Step) + Send>,
+    ) {
+        let mut inner = lock(&self.inner);
+        let dump = &mut inner.renderer.rasterizer.frame_dump;
+        dump.start(readbacks);
+        dump.is_capturing = steps.contains(&0);
+        inner.telling = Some(Telling { number: 0, steps, each });
+    }
+
+    /// Ends [`Self::tell`], with the picture's last pass.
+    pub fn tell_no_more(&self) {
+        let mut inner = lock(&self.inner);
+        let Some(mut telling) = inner.telling.take() else { return };
+        let rasterizer = &mut inner.renderer.rasterizer;
+        let (pictures, _) = rasterizer.finish_step(None);
+        let pictures: Vec<_> = pictures.into_iter().map(frame_of).collect();
+        let (draws, dispatches) = rasterizer.frame_dump.counts();
+        rasterizer.frame_dump.stop();
+        let what = format!("the end, after {draws} draws and {dispatches} launches");
+        (telling.each)(Step { number: telling.number, what, uses: Vec::new(), buffers: Vec::new(), pictures });
     }
 
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.
@@ -624,7 +666,15 @@ impl Renderer for VulkanRenderer {
             } else {
                 inner.left_out("a draw that the rasterizer skips");
             }
-            inner.told(|| format!("draw {:?}, {} instances", draw.kind, draw.instances));
+            let (maxwell3d, gpu_memory) = (&*channel.maxwell3d, channel.gpu_memory);
+            inner.told(
+                is_drawn.then_some(false),
+                || {
+                    let skipped = if is_drawn { "" } else { ", skipped" };
+                    format!("draw {:?}, {} instances{skipped}", draw.kind, draw.instances)
+                },
+                |rasterizer| rasterizer.describe_draw(maxwell3d, gpu_memory, true),
+            );
         });
     }
 
@@ -632,14 +682,24 @@ impl Renderer for VulkanRenderer {
         self.with_channel(state, |inner, channel| {
             inner.renderer.rasterizer.draw_texture(channel);
             inner.report.draws += 1;
-            inner.told(|| "draw of a texture".to_owned());
+            let (maxwell3d, gpu_memory) = (&*channel.maxwell3d, channel.gpu_memory);
+            inner.told(
+                None,
+                || "draw of a texture".to_owned(),
+                |rasterizer| rasterizer.describe_draw(maxwell3d, gpu_memory, false),
+            );
         });
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
         self.with_channel(state, |inner, channel| {
             inner.renderer.rasterizer.clear(channel, clear.layers);
-            inner.told(|| format!("clear {:#x}, {} layers", clear.flags, clear.layers));
+            let (maxwell3d, gpu_memory) = (&*channel.maxwell3d, channel.gpu_memory);
+            inner.told(
+                None,
+                || format!("clear {:#x}, {} layers", clear.flags, clear.layers),
+                |rasterizer| rasterizer.describe_draw(maxwell3d, gpu_memory, false),
+            );
         });
     }
 
@@ -655,7 +715,12 @@ impl Renderer for VulkanRenderer {
                 return false;
             }
             inner.report.launches += 1;
-            inner.told(|| "launch".to_owned());
+            let kepler_compute = &*channel.kepler_compute;
+            inner.told(
+                Some(true),
+                || "launch".to_owned(),
+                |rasterizer| rasterizer.describe_dispatch(kepler_compute),
+            );
             true
         })
     }

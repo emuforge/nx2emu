@@ -1697,6 +1697,13 @@ impl PipelineCache {
         self.current_pipeline.map(|pipeline| unsafe { &mut *pipeline })
     }
 
+    /// The pipeline of the last draw, for `replay --steps`.
+    #[must_use]
+    pub fn bound_graphics_pipeline(&self) -> Option<&GraphicsPipeline> {
+        // SAFETY: as in `current`.
+        self.current_pipeline.map(|pipeline| unsafe { &*pipeline })
+    }
+
     /// Marks the current pipeline used. Gives it when it is built, or what built_pipeline gives.
     fn use_current(
         &mut self,

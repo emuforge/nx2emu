@@ -10,7 +10,7 @@
 //!   in part, 1206-2246), and the deferred bindings (`RecordPreparedBinding`, 3863-3890 in part, 3894-3896):
 //!   only the recorders of EDEN_NX2_SPLIT use them.
 //! - `OcarinaFsrLodBias` (3253), one game's setting.
-//! - `RecordingSampledTextures` (2319, 2860), the frame dumps, and `HandleTableNotes` (2639-2648), the shader dumps.
+//! - `HandleTableNotes` (2639-2648), the shader dumps.
 //! - The zones of `Nx2Profile` with the counts that only they report (2556, 2700-2715, 2791), `BufferArena::SideScope`,
 //!   `Nx2Activity` and `GPU::Logging`.
 //
@@ -71,6 +71,7 @@ use crate::renderer_vulkan::vk_descriptor_pool::{
     DescriptorAllocator, DescriptorBankInfo, DescriptorPool, PipelineLayoutCache,
 };
 use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
+use crate::renderer_vulkan::vk_frame_dump::recording_sampled_textures;
 use crate::renderer_vulkan::vk_pipeline_cache::evicted_pointer_slots;
 use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_prebuild::Prebuilt;
 use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_records::pipeline_key;
@@ -2245,6 +2246,12 @@ impl GraphicsPipeline {
         self.draw_framebuffer.map(|id| texture_cache.framebuffer(id))
     }
 
+    /// The number of [`Self::draw_framebuffer`].
+    #[must_use]
+    pub const fn draw_framebuffer_id(&self) -> Option<FramebufferId> {
+        self.draw_framebuffer
+    }
+
     #[must_use]
     pub fn dynamic_attribute_types(&self) -> u64 {
         self.shared.key.state.attribute_types
@@ -3763,7 +3770,7 @@ impl GraphicsPipeline {
 
         let images = self.resolve_images(context, captured_delta);
         let bound_view_serial = context.texture_cache.image_view_removal_serial();
-        if draw_reuse_probe_enabled() {
+        if draw_reuse_probe_enabled() || recording_sampled_textures() {
             self.note_sampled_images(&images);
         }
         if captured_delta {

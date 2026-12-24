@@ -56,6 +56,7 @@ use crate::renderer_vulkan::vk_compute_pipeline::{BindCommand, ComputePipeline, 
 use crate::renderer_vulkan::vk_depth_stencil_download::is_d24s8_dma_layout;
 use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
 use crate::renderer_vulkan::vk_fence_manager::FenceManager;
+use crate::renderer_vulkan::vk_frame_dump::{BufferData, FrameDump, Picture};
 use crate::renderer_vulkan::vk_graphics_pipeline::{
     DeltaBlocker, GraphicsPipeline, MeshEmulationChunk, MeshEmulationChunks,
 };
@@ -77,7 +78,9 @@ use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
 use crate::texture_cache::image_view_base::ImageViewFlagBits;
 use crate::texture_cache::texture_cache_base::{RasterizerFlush, TextureCache};
-use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID, Offset2D, Region2D};
+use crate::texture_cache::types::{
+    Extent3D, FramebufferId, ImageViewId, NULL_IMAGE_ID, Offset2D, Region2D,
+};
 use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::texture_cache::util as texture_util;
 use crate::vulkan_common::vulkan_device::Device;
@@ -1313,6 +1316,10 @@ pub struct RasterizerVulkan {
     pub fence_manager: FenceManager,
 
     draw_counter: u32,
+    /// Off until `replay --steps` starts it.
+    pub frame_dump: FrameDump,
+    /// The program of the last dispatch and the images that it writes, while steps are told.
+    last_launch: (u64, Vec<ImageViewId>),
     draw_counter_tick: u64,
     render_trace_frame: u64,
     render_trace_draws: u32,
@@ -1625,6 +1632,8 @@ impl RasterizerVulkan {
             accelerate_dma: AccelerateDMA,
             fence_manager,
             draw_counter: 0,
+            frame_dump: FrameDump::default(),
+            last_launch: (0, Vec::new()),
             draw_counter_tick: 0,
             render_trace_frame: 0,
             render_trace_draws: 0,
@@ -2093,6 +2102,7 @@ impl RasterizerVulkan {
             || draw.maxwell3d != std::ptr::from_ref(maxwell3d)
             || draw.topology != draw_state.topology
             || !draw_state.inline_index_draw_indexes.is_empty()
+            || self.frame_dump.is_counting
         {
             return full(FullDraw::Kind);
         }
@@ -2769,6 +2779,10 @@ impl RasterizerVulkan {
             .draw_framebuffer(&self.texture_cache)
             .map(|framebuffer| (framebuffer.render_area(), framebuffer.layers()));
         self.trace_render_state(channel.maxwell3d, is_indexed, "configured", framebuffer);
+        if self.frame_dump.is_counting {
+            self.frame_dump_pass(pipeline.draw_framebuffer_id());
+            self.frame_dump.note_draw();
+        }
         if render_trace::sample_frame(self.render_trace_frame) && self.render_trace_draws <= 2048 {
             log_info!(
                 "Render trace pipeline: frame={} draw={} hashes={:016x?} dynamic_vertex_input={}",
@@ -3007,6 +3021,9 @@ impl RasterizerVulkan {
         let sampler = textures!(self, get_sampler_id(draw_texture_state.src_sampler, false));
         let texture_id = textures!(self, get_image_view_index(draw_texture_state.src_texture));
         let framebuffer_id = textures!(self, get_framebuffer(0xff));
+        if self.frame_dump.is_counting {
+            self.frame_dump_pass(Some(framebuffer_id));
+        }
 
         // The resolution scale is 1, so ScaleSrc and ScaleDst are only the conversion.
         let point = |x: f32, y: f32| vk::Offset2D { x: x as i32, y: y as i32 };
@@ -3157,6 +3174,292 @@ impl RasterizerVulkan {
     }
 }
 
+/// `replay --steps`.
+impl RasterizerVulkan {
+    /// `FrameDumpPass`
+    fn frame_dump_pass(&mut self, framebuffer_id: Option<FramebufferId>) {
+        let Some(framebuffer_id) = framebuffer_id else { return };
+        let framebuffer = self.texture_cache.framebuffer(framebuffer_id);
+        if !self.frame_dump.is_other_pass(framebuffer) {
+            return;
+        }
+        if self.frame_dump.end_pass(&self.memory_allocator, &mut self.scheduler) {
+            self.scheduler.request_renderpass(&mut self.state_tracker, framebuffer);
+        }
+        let colors = self
+            .texture_cache
+            .get_render_targets()
+            .color_buffer_ids
+            .iter()
+            .enumerate()
+            .filter(|(slot, id)| id.is_valid() && framebuffer.color_attachment(*slot).is_some())
+            .map(|(slot, id)| {
+                let view = self.texture_cache.get_image_view(*id);
+                (slot, &self.texture_cache.slot_images[view.image_id], view)
+            });
+        let depth_id = self.texture_cache.get_render_targets().depth_buffer_id;
+        let depth = depth_id.is_valid().then(|| {
+            let view = self.texture_cache.get_image_view(depth_id);
+            (&self.texture_cache.slot_images[view.image_id], view)
+        });
+        self.frame_dump.begin_pass(&self.device, framebuffer, colors, depth);
+    }
+
+    /// What was read back since the last call, once the card has done all that was recorded.
+    /// `compute`: a dispatch or a draw that has buffers.
+    pub fn finish_step(&mut self, compute: Option<bool>) -> (Vec<Picture>, Vec<BufferData>) {
+        self.scheduler.flush_deferred_clear();
+        self.frame_dump.read_step(&self.memory_allocator, &mut self.scheduler);
+        if let Some(compute) = compute.filter(|_| self.frame_dump.wanted.buffers) {
+            self.frame_dump_buffers(compute);
+        }
+        self.frame_dump.drain(&mut self.scheduler, &mut self.state_tracker)
+    }
+
+    /// `FrameDumpBuffers`, with the host's data and the guest's.
+    fn frame_dump_buffers(&mut self, compute: bool) {
+        const BUFFER_CAP: u32 = 4 << 20;
+        let Self { buffer_cache, device_memory, frame_dump, memory_allocator, scheduler, .. } = self;
+        let mut read = |name: String, binding: &Binding, size: u32, host: Option<&_>, offset| {
+            let size = size.min(BUFFER_CAP);
+            let device = binding.device_addr;
+            let mut name = format!("{name}: {device:#x}, {size} bytes");
+            if buffer_cache.is_region_gpu_modified(device, size as usize) {
+                name += ", written by the card";
+            }
+            let mut guest = vec![0; size as usize];
+            device_memory.read_block_unsafe(device, &mut guest);
+            let host: Option<&vk_buffer_cache::Buffer> = host;
+            match host {
+                Some(host) => {
+                    let host = (host.handle(), offset);
+                    frame_dump.record_buffer(memory_allocator, scheduler, host, name, guest);
+                }
+                None => frame_dump.note_buffer(format!("{name}, without a host buffer")),
+            }
+        };
+        buffer_cache.for_each_bound_buffer(
+            compute,
+            |stage, storage, index, written, binding, size, host, offset| {
+                let kind = if storage { "storage" } else { "uniforms" };
+                let written = if written { " written" } else { "" };
+                read(
+                    format!("{kind} stage {stage} [{index}]{written}"),
+                    binding,
+                    size,
+                    host,
+                    offset,
+                );
+            },
+        );
+        if !compute {
+            buffer_cache.for_each_bound_vertex_buffer(|is_index, slot, binding, host, offset| {
+                let name =
+                    if is_index { "indices".to_owned() } else { format!("vertex buffer {slot}") };
+                read(name, binding, binding.size, host, offset);
+            });
+        }
+    }
+
+    fn describe_view(&self, id: ImageViewId) -> String {
+        let view = self.texture_cache.get_image_view(id);
+        let image = &self.texture_cache.slot_images[view.image_id];
+        format!(
+            "{} {}x{} at {:#x} level {} layers {}+{} of a {:?} {} {}x{}x{}, {} layers, {} levels, {:?}",
+            view.format,
+            view.size.width,
+            view.size.height,
+            view.gpu_addr,
+            view.range.base.level,
+            view.range.base.layer,
+            view.range.extent.layers,
+            image.info.r#type,
+            image.info.format,
+            image.info.size.width,
+            image.info.size.height,
+            image.info.size.depth,
+            image.info.resources.layers,
+            image.info.resources.levels,
+            image.flags
+        )
+    }
+
+    fn describe_buffers(&self, compute: bool, lines: &mut Vec<String>) {
+        self.buffer_cache.for_each_bound_buffer(
+            compute,
+            |stage, storage, index, written, binding: &Binding, size, _, _| {
+                lines.push(format!(
+                    "  {} stage {stage} [{index}]{}: {:#x}, {size} bytes",
+                    if storage { "storage" } else { "uniforms" },
+                    if written { " written" } else { "" },
+                    binding.gpu_addr
+                ));
+            },
+        );
+    }
+
+    /// The programs, targets, textures and state of the draw or clear that was just made.
+    pub fn describe_draw(
+        &self,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
+        is_draw: bool,
+    ) -> Vec<String> {
+        let regs = &*maxwell3d.regs;
+        let mut lines = Vec::new();
+        let pipeline = self.pipeline_cache.bound_graphics_pipeline().filter(|_| is_draw);
+        if let Some(pipeline) = pipeline {
+            let hashes = pipeline.shader_hashes().iter().enumerate().filter(|(_, hash)| **hash != 0);
+            let programs: Vec<_> = hashes.map(|(at, hash)| format!("{at}:{hash:016x}")).collect();
+            lines.push(format!(
+                "  programs {}{}{}",
+                programs.join(" "),
+                if pipeline.is_mesh_pipeline() { ", mesh" } else { "" },
+                if pipeline.is_built() { "" } else { ", not built" }
+            ));
+        }
+        let targets = self.texture_cache.get_render_targets();
+        for (slot, id) in targets.color_buffer_ids.iter().enumerate().filter(|(_, id)| id.is_valid())
+        {
+            let blend = if regs.blend_per_target_enabled != 0 {
+                let blend = &regs.blend_per_target[slot];
+                [
+                    (blend.color_op.0, blend.color_source.0, blend.color_dest.0),
+                    (blend.alpha_op.0, blend.alpha_source.0, blend.alpha_dest.0),
+                ]
+            } else {
+                let blend = &regs.blend;
+                [
+                    (blend.color_op.0, blend.color_source.0, blend.color_dest.0),
+                    (blend.alpha_op.0, blend.alpha_source.0, blend.alpha_dest.0),
+                ]
+            };
+            lines.push(format!(
+                "  target {slot}: {}, mask {:#x}{}",
+                self.describe_view(*id),
+                regs.color_mask[slot].raw,
+                if regs.blend.enable[slot] != 0 {
+                    format!(", blend (op, source, dest) {blend:x?}")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        if targets.depth_buffer_id.is_valid() {
+            lines.push(format!("  depth: {}", self.describe_view(targets.depth_buffer_id)));
+        }
+        let viewport = &regs.viewport_transform[0];
+        let range = &regs.viewports[0];
+        let scissor = &regs.scissor_test[0];
+        lines.push(format!(
+            "  viewport scale {} {} {} translate {} {} {} depth {}..{}, scissor {} {}..{} {}..{}, \
+             clip {}x{}",
+            viewport.scale_x,
+            viewport.scale_y,
+            viewport.scale_z,
+            viewport.translate_x,
+            viewport.translate_y,
+            viewport.translate_z,
+            range.depth_range_near,
+            range.depth_range_far,
+            scissor.enable,
+            scissor.min_x(),
+            scissor.max_x(),
+            scissor.min_y(),
+            scissor.max_y(),
+            regs.surface_clip.width(),
+            regs.surface_clip.height()
+        ));
+        if !is_draw {
+            lines.push(format!(
+                "  clears to {:?}, depth {}, stencil {}",
+                regs.clear_color, regs.clear_depth, regs.clear_stencil
+            ));
+            return lines;
+        }
+        lines.push(format!(
+            "  raster {} depth test {} write {} func {:#x} mode {} bounds {}, stencil {}, cull {} face \
+             {:#x} front {:#x}, alpha test {}, {:?}",
+            regs.rasterize_enable,
+            regs.depth_test_enable,
+            regs.depth_write_enabled,
+            regs.depth_test_func.0,
+            regs.depth_mode.0,
+            regs.depth_bounds_enable,
+            regs.stencil_enable,
+            regs.gl_cull_test_enabled,
+            regs.gl_cull_face.0,
+            regs.gl_front_face.0,
+            regs.alpha_test_enabled,
+            maxwell3d.draw_manager.draw_state.topology
+        ));
+        lines.push(format!(
+            "  indices {:#x} to {:#x}",
+            regs.index_buffer.start_address(),
+            regs.index_buffer.end_address()
+        ));
+        for (binding, stream) in regs.vertex_streams.iter().enumerate() {
+            if stream.is_enabled() && !regs.is_mesh_enabled() {
+                lines.push(format!(
+                    "  vertices {binding}: {:#x} to {:#x}, stride {}, in memory {:x?}",
+                    stream.address(),
+                    regs.vertex_stream_limits[binding].address(),
+                    stream.stride(),
+                    gpu_memory.get_submapped_device_range(stream.address(), 1 << 21)
+                ));
+            }
+        }
+        let attributes = regs.vertex_attrib_format.iter().enumerate();
+        for (index, attribute) in attributes.filter(|(_, attribute)| attribute.constant() == 0) {
+            if !regs.is_mesh_enabled() {
+                lines.push(format!(
+                    "  attribute {index}: buffer {} offset {} {:?} {:?}",
+                    attribute.buffer(),
+                    attribute.offset(),
+                    attribute.size(),
+                    attribute.r#type()
+                ));
+            }
+        }
+        if !self.frame_dump.wanted.buffers {
+            self.describe_buffers(false, &mut lines);
+        }
+        for image in pipeline.map_or(&[][..], GraphicsPipeline::sampled_images) {
+            lines.push(format!(
+                "  texture stage {} {:#x}: {}",
+                image.stage,
+                image.tic,
+                self.describe_view(image.id)
+            ));
+        }
+        lines
+    }
+
+    /// The resources of the dispatch that was just made.
+    pub fn describe_dispatch(&self, kepler_compute: &KeplerCompute) -> Vec<String> {
+        let mut lines = Vec::new();
+        let qmd = &kepler_compute.launch_description;
+        lines.push(format!(
+            "  program {:016x}, groups {} {} {}, of {} {} {}{}",
+            self.last_launch.0,
+            qmd.grid_dim_x(),
+            qmd.grid_dim_y(),
+            qmd.grid_dim_z(),
+            qmd.block_dim_x(),
+            qmd.block_dim_y(),
+            qmd.block_dim_z(),
+            if kepler_compute.get_indirect_compute_address().is_some() { ", indirect" } else { "" }
+        ));
+        if !self.frame_dump.wanted.buffers {
+            self.describe_buffers(true, &mut lines);
+        }
+        for id in &self.last_launch.1 {
+            lines.push(format!("  writes {}", self.describe_view(*id)));
+        }
+        lines
+    }
+}
+
 /// Clears.
 impl RasterizerVulkan {
     pub fn clear(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
@@ -3215,6 +3518,9 @@ impl RasterizerVulkan {
             {
                 framebuffer_id = textures!(self, get_color_clear_framebuffer(slot as u32));
             }
+        }
+        if self.frame_dump.is_counting {
+            self.frame_dump_pass(Some(framebuffer_id));
         }
         let framebuffer = self.texture_cache.framebuffer(framebuffer_id);
         let render_area = framebuffer.render_area();
@@ -3594,6 +3900,7 @@ impl RasterizerVulkan {
         self.flush_work(channel.maxwell3d, true);
         self.flush_caching(channel);
         self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
+        self.frame_dump.end_pass(&self.memory_allocator, &mut self.scheduler);
 
         let mut native_key = 0;
         let pipeline = self.pipeline_cache.current_compute_pipeline(
@@ -3609,6 +3916,20 @@ impl RasterizerVulkan {
         self.buffer_cache.nx2_collect_list_copies(true);
         let mut byte_addressed_shadow = None;
         let result = self.dispatch_compute_impl(channel, pipeline, &mut byte_addressed_shadow);
+        if let Some(shader_hash) = self.frame_dump.take_launch() {
+            // SAFETY: as in `dispatch_compute_impl`.
+            let written = unsafe { &*pipeline }.written_images().iter().map(|id| {
+                let view = self.texture_cache.get_image_view(*id);
+                (&self.texture_cache.slot_images[view.image_id], view)
+            });
+            self.frame_dump.capture_dispatch(
+                &self.device,
+                &self.memory_allocator,
+                &mut self.scheduler,
+                shader_hash,
+                written,
+            );
+        }
         self.buffer_cache.nx2_collect_list_copies(false);
         if let Some(shadow) = byte_addressed_shadow {
             self.texture_cache_runtime.retire_byte_addressed_shadow(&self.scheduler, &shadow);
@@ -3659,6 +3980,10 @@ impl RasterizerVulkan {
         self.collect_compute_storage_writes(&mut written_storage_buffers);
         let shader_hash = pipeline.shader_hash();
         self.trace_pending_cpu_writes(true, &[shader_hash]);
+        if self.frame_dump.is_counting {
+            self.frame_dump.note_launch(shader_hash);
+            self.last_launch = (shader_hash, pipeline.written_images().to_vec());
+        }
 
         let shadow = byte_addressed_shadow.clone();
         if let Some(list_slot) = list_slot {
@@ -4893,6 +5218,7 @@ impl RasterizerVulkan {
             );
         }
         let (image_view, _scaled) = image_view?;
+        self.frame_dump.end_pass(&self.memory_allocator, &mut self.scheduler);
 
         queries!(self, None, notify_segment(false));
 

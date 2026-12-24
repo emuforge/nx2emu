@@ -19,6 +19,7 @@ pub mod vk_compute_pipeline;
 pub mod vk_depth_stencil_download;
 pub mod vk_descriptor_pool;
 pub mod vk_fence_manager;
+pub mod vk_frame_dump;
 pub mod vk_graphics_pipeline;
 pub mod vk_master_semaphore;
 pub mod vk_multi_range_buffer;

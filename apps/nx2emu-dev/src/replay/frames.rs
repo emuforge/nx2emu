@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +12,8 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_lichii::{Given, Images, MemoryUse, Messages, Options, Report, Step, VulkanRenderer};
+use nx2_lichii::vk_frame_dump::BufferData;
+use nx2_lichii::{Given, Images, MemoryUse, Messages, Options, Readbacks, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -23,6 +26,17 @@ impl Clock for Watch {
     }
 }
 
+/// Which draws, clears and launches are told of.
+#[derive(Clone)]
+pub struct Steps {
+    /// The picture that they are for.
+    pub picture: usize,
+    /// The first and the last one, counted from the picture before.
+    pub numbers: RangeInclusive<usize>,
+    /// What is read back from the card.
+    pub readbacks: Readbacks,
+}
+
 /// Reads each picture back when it is shown.
 struct Pictures {
     /// The files are written on their own thread. When each picture came is printed.
@@ -33,8 +47,7 @@ struct Pictures {
     given: Given,
     report: Arc<Mutex<Report>>,
     folder: PathBuf,
-    /// The picture whose steps are told, and the folder for them.
-    steps: Option<(usize, usize)>,
+    steps: Option<Steps>,
     /// Only the times are wanted, and no picture is read back.
     is_timed: bool,
     card_times: Option<CardTimes>,
@@ -43,23 +56,43 @@ struct Pictures {
 impl Pictures {
     /// Tells the steps of the next picture when it is the wanted one.
     fn next(&self, renderer: &VulkanRenderer, number: usize) {
-        let Some((wanted, first)) = self.steps else { return };
-        if number != wanted {
-            return renderer.tell(0, None);
+        let Some(steps) = &self.steps else { return };
+        if number != steps.picture {
+            return renderer.tell_no_more();
         }
-        let (folder, mut count) = (self.folder.clone(), first);
+        let folder = self.folder.clone();
+        let mut lines = match File::create(folder.join("steps.txt")) {
+            Ok(lines) => BufWriter::new(lines),
+            Err(why) => return println!("steps.txt: {why}"),
+        };
         renderer.tell(
-            first,
-            Some(Box::new(move |step: Step| {
-                println!("step {count}: {}", step.what);
-                step.uses.iter().for_each(|line| println!("{line}"));
-                if let Some(target) = step.target
-                    && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
-                {
-                    println!("{why}");
+            steps.numbers.clone(),
+            steps.readbacks,
+            Box::new(move |step: Step| {
+                let mut text = format!("step {}: {}\n", step.number, step.what);
+                step.uses.iter().for_each(|line| text += &format!("{line}\n"));
+                for BufferData { line, hash, data } in step.buffers {
+                    text += &format!("  {line}\n");
+                    let file = folder.join(format!("buffer_{hash:016x}.bin"));
+                    if !data.is_empty()
+                        && !file.exists()
+                        && let Err(why) = std::fs::write(&file, data)
+                    {
+                        println!("{}: {why}", file.display());
+                    }
                 }
-                count += 1;
-            })),
+                for (name, stats, picture) in step.pictures {
+                    text += &format!("  picture {name}: {stats}\n");
+                    let file = folder.join(format!("step-{:05}-{name}.png", step.number));
+                    if let Some(picture) = picture
+                        && let Err(why) = save(&file, &picture)
+                    {
+                        println!("{why}");
+                    }
+                }
+                // What cannot be written is missing in the file.
+                let _ = lines.write_all(text.as_bytes());
+            }),
         );
     }
 }
@@ -100,14 +133,13 @@ impl Watcher for Pictures {
 
 /// Runs the recording, with the validation layer where there is one and it is wanted. The renderer's log and the layer's
 /// messages are printed.
-/// With `steps`, a picture's number and a step's, each draw, clear and launch from that step on before that picture is
-/// printed, too, and has a picture of its target.
+/// With `steps`, steps.txt gets the draws, clears and launches before one picture.
 pub fn frames(
     file: &Path,
     strict: bool,
     folder: &Path,
     options: Options,
-    steps: Option<(usize, usize)>,
+    steps: Option<Steps>,
     is_timed: bool,
     card_times: Option<CardTimes>,
 ) -> Result<(), String> {
@@ -137,7 +169,7 @@ pub fn frames(
                 start: Instant::now(),
                 report,
                 folder,
-                steps,
+                steps: steps.clone(),
                 given: Given::default(),
                 is_timed,
                 card_times: card_times.clone(),

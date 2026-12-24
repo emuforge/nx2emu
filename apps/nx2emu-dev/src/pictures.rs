@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::replay::CardTimes;
 use nx2_core::Watcher;
 use nx2_gpu::{Frame, Renderer};
-use nx2_lichii::{Report, Step, VulkanRenderer};
+use nx2_lichii::{Readbacks, Report, Step, VulkanRenderer};
 
 /// The files are written on their own thread, so that the game does not wait for them.
 pub struct Pictures {
@@ -100,16 +100,17 @@ impl Pictures {
 /// Writes each step from now on, with the time until the card had done it. A step that never ends is the last one.
 fn tell(renderer: &VulkanRenderer, file: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::create(file)?;
-    let (mut count, mut last) = (0, Instant::now());
+    let mut last = Instant::now();
     renderer.tell(
-        0,
-        Some(Box::new(move |step: Step| {
-            let mut text = format!("step {count}, {:?}: {}\n", last.elapsed(), step.what);
+        0..=usize::MAX,
+        Readbacks::default(),
+        Box::new(move |step: Step| {
+            let mut text = format!("step {}, {:?}: {}\n", step.number, last.elapsed(), step.what);
             step.uses.iter().for_each(|line| text += &format!("{line}\n"));
             // What cannot be written is missing in the file.
             let _ = file.write_all(text.as_bytes());
-            (count, last) = (count + 1, Instant::now());
-        })),
+            last = Instant::now();
+        }),
     );
     Ok(())
 }
