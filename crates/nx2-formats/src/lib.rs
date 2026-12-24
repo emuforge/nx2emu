@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod bytes;
+mod cache;
 mod disk;
 mod npdm;
 mod nso;
+mod nup;
 mod nx;
 mod romfs;
 mod tree;
@@ -59,26 +61,39 @@ impl std::error::Error for OpenError {}
 ///
 /// All tables are checked here, and a game's data when it is read: it can still turn out to be damaged then.
 pub fn open(path: &Path) -> Result<Title, OpenError> {
-    archive(path).and_then(nx::Archive::title).map_err(|why| in_file(path, &why))
+    let title = archive(path).and_then(|archive| match archive {
+        Archive::Nx(archive) => archive.title(),
+        Archive::Nup(archive) => archive.title(),
+    });
+    title.map_err(|why| in_file(path, &why))
 }
 
 /// Reads the whole file and checks every byte of it. This takes as long as the disk needs.
 pub fn verify(path: &Path) -> Result<(), OpenError> {
-    archive(path).and_then(|archive| archive.verify()).map_err(|why| in_file(path, &why))
+    let checked = archive(path).and_then(|archive| match archive {
+        Archive::Nx(archive) => archive.verify(),
+        Archive::Nup(archive) => archive.verify(),
+    });
+    checked.map_err(|why| in_file(path, &why))
 }
 
 fn in_file(path: &Path, why: &Fault) -> OpenError {
     OpenError(format!("{}: {why}", path.display()))
 }
 
-fn archive(path: &Path) -> bytes::Result<nx::Archive> {
+enum Archive {
+    Nx(nx::Archive),
+    Nup(nup::Archive),
+}
+
+fn archive(path: &Path) -> bytes::Result<Archive> {
     let file: File = Arc::new(Disk::open(path)?);
     let mut magic = [0; 4];
-    if file.read_at(0, &mut magic).is_ok() && magic == *b"NUP\x01" {
-        return Err(Fault::Unsupported("it is a .nup file, and those are not supported yet"));
+    if file.read_at(0, &mut magic).is_ok() && magic == nup::MAGIC {
+        return nup::Archive::open(file).map(Archive::Nup);
     }
     if !nx::is_nx(&file) {
         return Err(Fault::Unsupported("it is not a .nx or .nup file, and nx2emu opens no others"));
     }
-    nx::Archive::open(file)
+    nx::Archive::open(file).map(Archive::Nx)
 }

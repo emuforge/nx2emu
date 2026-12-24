@@ -68,6 +68,12 @@ macro_rules! tests {
                 assert_eq!(space.compare_exchange(BASE, 5_u64, 6), Ok(0), "it writes nothing");
                 assert_eq!(space.store_exclusive(BASE.add(0x40), mark, 0_u64, 1), Ok(false));
                 assert_eq!(store(mark, 1), Ok(true));
+                // Another value by an exchange, and back by a plain store.
+                space.write(BASE, 0_u64).unwrap();
+                let mark = space.load_exclusive::<u64>(BASE).unwrap().1;
+                assert_eq!(space.compare_exchange(BASE, 0_u64, 7), Ok(0));
+                space.write(BASE, 0_u64).unwrap();
+                assert_eq!(space.store_exclusive(BASE, mark, 0_u64, 1), Ok(false));
                 let unaligned = Fault { address: BASE.add(4), kind: FaultKind::Unaligned };
                 assert_eq!(space.load_exclusive::<u64>(BASE.add(4)), Err(unaligned));
             }

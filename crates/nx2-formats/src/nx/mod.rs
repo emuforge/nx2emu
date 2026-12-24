@@ -241,7 +241,7 @@ fn choose(catalog: &Catalog) -> Result<u32> {
 }
 
 /// The name that the console gives an icon, from the language in the catalog.
-fn icon_name(language: &str) -> String {
+pub(crate) fn icon_name(language: &str) -> String {
     let name = match language {
         "en-us" => "AmericanEnglish",
         "en-gb" => "BritishEnglish",

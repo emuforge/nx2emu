@@ -2,19 +2,28 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Read;
+use std::sync::Arc;
 
 use nx2_mem::PhysicalMemory;
-use nx2_types::{Fence, GpuVa, PAddr};
+use nx2_types::{Fence, GpuVa, PAddr, Table};
 
-use crate::classes::Class;
+use crate::counters::Counters;
 use crate::gpu::{Counts, Gpu};
-use crate::port::SYNCPOINTS;
+use crate::null::NullRenderer;
+use crate::port::{Layer, SpaceId, SpaceKind};
+use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
 use crate::trace::{BlobName, Record, TraceError, TraceLayer, TraceReader};
 
 /// Gigabytes of memory for each of the layouts that a recording can name. The last is that of a Switch 2, with 2 more
 /// that Lichii keeps for its own graphics service.
 const LAYOUTS: [u64; 5] = [4, 6, 8, 10, 14];
+
+struct Waiting {
+    number: u32,
+    layers: Vec<Layer>,
+    fences: Vec<Fence>,
+}
 
 /// What happened up to a present.
 #[derive(Clone, Debug)]
@@ -29,6 +38,13 @@ pub struct Shown {
     pub ready: bool,
 }
 
+/// The base-2 logarithm of the height of a block of an image that is shown. Recordings do not have it, and
+/// 4 is a guess.
+const BLOCK_HEIGHT: u32 = 4;
+
+/// Makes a renderer for a memory.
+pub type MakeRenderer = Box<dyn FnMut(&PhysicalMemory) -> Box<dyn Renderer>>;
+
 /// Runs a recording.
 pub struct Replay {
     /// The graphics processor.
@@ -39,7 +55,10 @@ pub struct Replay {
     pub snapshot: u64,
     blobs: HashMap<BlobName, Vec<u8>>,
     /// Presents whose fences are not reached.
-    waiting: VecDeque<(u32, Vec<Fence>)>,
+    waiting: VecDeque<Waiting>,
+    renderer: MakeRenderer,
+    /// The name of the space that images of presents are in: the addresses of the device.
+    space: SpaceId,
     before: Counts,
     presents: u32,
     restored: bool,
@@ -51,8 +70,19 @@ impl Replay {
     /// One that has read nothing yet. With `strict` it stops at the first thing that is not understood.
     #[must_use]
     pub fn new(strict: bool) -> Self {
+        Self::with_renderer(
+            strict,
+            Box::new(|memory| Box::new(NullRenderer::new(memory.clone(), drop))),
+        )
+    }
+
+    /// One that draws. `renderer` makes the renderer once the size of the memory is known. It can be called twice, and
+    /// what it made first is dropped.
+    #[must_use]
+    pub fn with_renderer(strict: bool, mut renderer: MakeRenderer) -> Self {
+        let mut spaces = Table::default();
         Self {
-            gpu: Self::gpu(LAYOUTS[4], strict),
+            gpu: Self::gpu(LAYOUTS[4], strict, &mut renderer),
             records: Default::default(),
             snapshot: 0,
             blobs: HashMap::new(),
@@ -61,13 +91,16 @@ impl Replay {
             presents: 0,
             restored: false,
             with_state: BTreeSet::new(),
+            renderer,
+            space: spaces.insert(SpaceKind),
         }
     }
 
-    fn gpu(gigabytes: u64, strict: bool) -> Gpu {
+    fn gpu(gigabytes: u64, strict: bool, renderer: &mut MakeRenderer) -> Gpu {
         let physical = PhysicalMemory::new(gigabytes << 30);
-        let mut gpu =
-            Gpu::new(Memory { physical, device: Some(Space::default()) }, SYNCPOINTS as usize);
+        let renderer = renderer(&physical);
+        let memory = Memory { physical, device: Some(Space::default()) };
+        let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), renderer);
         gpu.shared.strict = strict;
         gpu
     }
@@ -105,7 +138,7 @@ impl Replay {
                 let layout = digit.and_then(|digit| digit.to_digit(10));
                 if let Some(layout) = layout {
                     let size = LAYOUTS.get(layout as usize).ok_or("an unknown memory layout")?;
-                    self.gpu = Self::gpu(*size, shared.strict);
+                    self.gpu = Self::gpu(*size, shared.strict, &mut self.renderer);
                 }
                 1
             }
@@ -168,7 +201,7 @@ impl Replay {
                 // Recordings that Lichii makes itself have no state, and send to 3D without binding it.
                 for (id, channel) in &mut self.gpu.channels {
                     if !self.with_state.contains(id) {
-                        channel.bind(0, Class::Threed);
+                        channel.as_generated();
                     }
                 }
                 11
@@ -185,8 +218,11 @@ impl Replay {
                 self.presents += 1;
                 let fence =
                     |(id, value): (i32, u32)| Some(Fence { id: id.try_into().ok()?, value });
-                self.waiting
-                    .push_back((self.presents, fences.into_iter().filter_map(fence).collect()));
+                self.waiting.push_back(Waiting {
+                    number: self.presents,
+                    layers: layers.iter().map(|layer| self.layer(layer)).collect(),
+                    fences: fences.into_iter().filter_map(fence).collect(),
+                });
                 self.settle();
                 let counts = self.gpu.shared.counts;
                 let shown = Shown {
@@ -209,21 +245,43 @@ impl Replay {
         Ok(None)
     }
 
-    /// Runs what can run, and lets go of the presents that are ready, in their order.
+    fn layer(&self, layer: &TraceLayer) -> Layer {
+        // Bit 0 flips from side to side, which no layer here has, and bit 1 from top to bottom.
+        let [left, top, right, bottom] = layer.crop.map(|side| side.max(0).cast_unsigned());
+        Layer {
+            address: GpuVa(layer.address + u64::from(layer.offset)),
+            space: self.space,
+            width: layer.width,
+            height: layer.height,
+            stride: layer.stride,
+            format: layer.format,
+            block_height_log2: BLOCK_HEIGHT,
+            crop: [left, top, right, bottom],
+            flip_y: layer.transform & 2 != 0,
+        }
+    }
+
+    /// Runs what can run, and shows the presents that are ready, in their order.
     fn settle(&mut self) {
         self.gpu.run();
-        let values = &self.gpu.shared.syncpoints;
-        let reached = |fence: &Fence| {
-            values.get(fence.id as usize).is_some_and(|value| fence.reached(*value))
-        };
-        while self.waiting.front().is_some_and(|(_, fences)| fences.iter().all(reached)) {
+        self.gpu.shared.finish();
+        let shared = &mut self.gpu.shared;
+        while let Some(Waiting { layers, fences, .. }) = self.waiting.front() {
+            let reached = |fence: &Fence| fence.reached(shared.syncpoints.value(fence.id));
+            if !fences.iter().all(reached) {
+                break;
+            }
+            // Images of a recording are at addresses of the device.
+            let device = shared.memory.device.as_ref();
+            let translate = |layer: &Layer| device?.find(layer.address)?.target.map(PAddr);
+            shared.renderer.present(layers, fences, &translate);
             self.waiting.pop_front();
         }
     }
 
     /// The numbers of the presents that never became ready.
     pub fn waiting(&self) -> impl Iterator<Item = u32> {
-        self.waiting.iter().map(|(number, _)| *number)
+        self.waiting.iter().map(|present| present.number)
     }
 }
 
@@ -286,7 +344,7 @@ mod tests {
         result.unwrap();
         let of = |shown: &Shown| (shown.ready, shown.counts.submits, shown.counts.clears);
         assert_eq!(shown.iter().map(of).collect::<Vec<_>>(), [(false, 1, 0), (true, 1, 1)]);
-        assert_eq!((replay.waiting().count(), replay.gpu.shared.syncpoints[5]), (0, 1));
+        assert_eq!((replay.waiting().count(), replay.gpu.shared.syncpoints.value(5)), (0, 1));
         assert!(replay.gpu.shared.unknown.is_empty(), "{:?}", replay.gpu.shared.unknown);
         assert_eq!((replay.snapshot, replay.records[12], replay.records[13]), (9, 2, 2));
     }

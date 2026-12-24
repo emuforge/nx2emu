@@ -424,6 +424,14 @@ fn exclusive_accesses() {
     run_in(&space, &mut t, (0xd5033f5f, "clrex"));
     run_in(&space, &mut t, store);
     assert_eq!(t.x[0], 1);
+    run_in(&space, &mut t, (0xc85f7c24, "ldxr x4, [x1]"));
+    run_in(&space, &mut t, (0x88007c22, "stxr w0, w2, [x1]"));
+    assert_eq!(t.x[0], 1, "another size");
+    run_in(&space, &mut t, (0xc85f7c24, "ldxr x4, [x1]"));
+    t.x[1] += 8;
+    run_in(&space, &mut t, store);
+    t.x[1] -= 8;
+    assert_eq!((t.x[0], space.read(VAddr(DATA))), (1, Ok([1_u64, 6])), "another address");
     run_in(&space, &mut t, (0xc87f9424, "ldaxp x4, x5, [x1]"));
     run_in(&space, &mut t, (0xc8208c22, "stlxp w0, x2, x3, [x1]"));
     assert_eq!((t.x[4], t.x[5], t.x[0]), (1, 6, 0));

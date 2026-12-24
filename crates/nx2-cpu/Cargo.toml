@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[features]
-# Lets a development tool see each instruction. Never in an app.
-observe = []
-
 [dependencies]
 nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
