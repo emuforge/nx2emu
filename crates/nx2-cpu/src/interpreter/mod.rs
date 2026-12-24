@@ -67,6 +67,12 @@ fn condition(t: &ThreadContext, code: u32) -> bool {
     holds != (code & 1 == 1)
 }
 
+/// Does an instruction that only has to do with registers of vectors and of numbers, but for one of X and the flags. Says
+/// whether it is one.
+pub fn arithmetic(t: &mut ThreadContext, op: Op, word: u32) -> bool {
+    simd::execute(t, op, word) || fp::execute(t, op, word) || crypto::execute(t, op, word)
+}
+
 impl ThreadContext {
     /// Xn, or zero for 31.
     fn x(&self, n: u32) -> u64 {
@@ -145,9 +151,7 @@ impl Interpreter {
             _ => {
                 if !integer::execute(t, op, word)
                     && !self.access(t, op, word)?
-                    && !simd::execute(t, op, word)
-                    && !fp::execute(t, op, word)
-                    && !crypto::execute(t, op, word)
+                    && !arithmetic(t, op, word)
                 {
                     return Err(Exit::Undefined(word));
                 }

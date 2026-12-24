@@ -1,10 +1,12 @@
 //! A core: runs generated code, and gives everything else to the interpreter.
 
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, LazyLock};
 
-use nx2_cpu::{Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, atomic_access};
+use nx2_cpu::{
+    Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, patterns,
+};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
@@ -16,7 +18,7 @@ use crate::translate::{
 };
 use crate::{Counts, check};
 
-/// No exception traps, numbers round to the nearest, and denormal ones are kept.
+/// No exception traps, and denormal numbers are kept.
 const MXCSR: u64 = 0x1f80;
 
 pub struct Core {
@@ -28,6 +30,28 @@ pub struct Core {
     decoder: Decoder,
     pub counts: Arc<Counts>,
     check: bool,
+}
+
+/// The bits of MXCSR for the rounding of FPCR, whose modes 1 and 2 are the other way around.
+fn rounding(fpcr: u32) -> u64 {
+    [0, 2, 1, 3][(fpcr >> 22 & 3) as usize] << 13
+}
+
+/// All operations, by their numbers.
+static OPERATIONS: LazyLock<Vec<Op>> = LazyLock::new(|| {
+    let mut all: Vec<Op> = patterns().map(|(op, ..)| op).collect();
+    all.sort_by_key(|&op| op as usize);
+    all.dedup();
+    assert!(all.iter().enumerate().all(|(n, &op)| op as usize == n), "each has a pattern");
+    all
+});
+
+/// An [`Outside`](crate::translate::Outside).
+unsafe extern "C" fn outside(t: *mut ThreadContext, counts: *const Counts, op: usize, word: u32) {
+    // SAFETY: generated code gives what it got from `run_code`, which has both while the code runs.
+    let (t, counts) = unsafe { (&mut *t, &*counts) };
+    counts.interpreted[op].fetch_add(1, Relaxed);
+    assert!(arithmetic(t, OPERATIONS[op], word), "{:?} is no arithmetic", OPERATIONS[op]);
 }
 
 /// An [`Atomic`](crate::translate::Atomic).
@@ -113,7 +137,8 @@ impl Core {
         // Generated code takes it for a signed number.
         let given = (*budget).min(i64::MAX as u64);
         self.table.budget().store(given, Relaxed);
-        self.table.control().store(MXCSR, Relaxed);
+        self.table.control().store(MXCSR | rounding(t.fpcr), Relaxed);
+        self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, &self.space);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =

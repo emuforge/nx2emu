@@ -222,5 +222,6 @@ fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));
-    assert_eq!((jit.counts().faults(), jit.counts().checked()), (1, 1));
+    assert_eq!(jit.counts().interpreted(), [(Op::FdivScalar, 1)]);
+    assert_eq!((jit.counts().faults(), jit.counts().checked()), (0, 1));
 }

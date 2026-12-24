@@ -41,7 +41,7 @@ impl Random {
     }
 }
 
-/// What the made blocks have, and what ends them.
+/// What the made blocks have, with all arithmetic of numbers and vectors, and what ends them.
 const INSIDE: &[Op] = &[
     Op::LogicShift,
     Op::AddSubShift,
@@ -80,109 +80,8 @@ const INSIDE: &[Op] = &[
     Op::LdStSimdUnscaled,
     Op::LdStSimdUnsigned,
     Op::PairSimd,
-    Op::ModifiedImm,
-    Op::InsGeneral,
-    Op::InsElement,
-    Op::Umov,
-    Op::DupScalar,
-    Op::DupGeneral,
-    Op::DupElement,
-    Op::Logic,
-    Op::FmovReg,
-    Op::FmovImm,
-    Op::FmovGen,
-    Op::FabsScalar,
-    Op::FnegScalar,
-    Op::FaddScalar,
-    Op::FsubScalar,
-    Op::FmulScalar,
-    Op::FnmulScalar,
-    Op::FdivScalar,
-    Op::FsqrtScalar,
-    Op::FmaddScalar,
-    Op::Fcmp,
-    Op::Fcsel,
-    Op::Fcvt,
-    Op::CvtfInt,
-    Op::FcvtInt,
-    Op::Cvtf,
-    Op::Fadd,
-    Op::Fsub,
-    Op::Fmul,
-    Op::Fmla,
-    Op::Fmls,
-    Op::FmulElement,
-    Op::FmlaFmlsElement,
-    Op::FrintScalar,
-    Op::AddSub,
-    Op::Cmgt,
-    Op::Cmge,
-    Op::CmtstCmeq,
-    Op::CmgtCmgeZero,
-    Op::CmeqCmleZero,
-    Op::CmltZero,
-    Op::AbsNeg,
-    Op::Not,
-    Op::Cnt,
-    Op::Rev64,
-    Op::Rev32Vector,
-    Op::Rev16Vector,
-    Op::AddpScalar,
-    Op::Xtn,
-    Op::Shll,
-    Op::Uzp,
-    Op::Trn,
-    Op::Zip,
-    Op::Ext,
-    Op::MaxInt,
-    Op::MinInt,
-    Op::Abd,
-    Op::Aba,
-    Op::ShrImm,
-    Op::SraImm,
-    Op::ShlSli,
-    Op::Shll2,
-    Op::AddSubLong,
-    Op::AddSubWide,
-    Op::Mull,
-    Op::MlalMlsl,
-    Op::MulElement,
-    Op::MlaMlsElement,
-    Op::Mul,
-    Op::MlaMls,
-    Op::AddPair,
-    Op::AddAcross,
-    Op::Shl,
-    Op::AddLongAcross,
-    Op::Shrn,
-    Op::Table,
     Op::Structures,
     Op::StructureElement,
-    Op::FmaxScalar,
-    Op::FminScalar,
-    Op::FmaxnmScalar,
-    Op::FminnmScalar,
-    Op::Fccmp,
-    Op::Fmax,
-    Op::Fmin,
-    Op::Fmaxnm,
-    Op::Fminnm,
-    Op::Fdiv,
-    Op::Fsqrt,
-    Op::Fcmeq,
-    Op::Fcmge,
-    Op::Fcmgt,
-    Op::Facge,
-    Op::Facgt,
-    Op::Fabs,
-    Op::Fneg,
-    Op::FcmgtZero,
-    Op::FcmgeZero,
-    Op::FcmeqZero,
-    Op::FcmleZero,
-    Op::FcmltZero,
-    Op::Fcvtzs,
-    Op::FaddpScalar,
     Op::Crc32,
     Op::Cas,
     Op::Casp,
@@ -216,6 +115,9 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
     const CODE: u64 = 0x10_0000_0000;
     const DATA: u64 = 0x10_1000_0000;
     let patterns: Vec<_> = patterns().collect();
+    let arithmetic = patterns.iter().map(|p| p.0).filter(|&op| op as usize >= Op::FmovReg as usize);
+    let mut inside: Vec<_> = INSIDE.iter().copied().chain(arithmetic).collect();
+    inside.dedup();
     let mut random = Random(seed);
     let word_of = |random: &mut Random, ops: &[Op]| loop {
         let op = ops[random.below(ops.len() as u64) as usize];
@@ -293,6 +195,10 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
             before.sp = DATA + 2 * PAGE_SIZE;
             (before.tpidr_el0, before.tpidrro_el0) = (random.next(), random.next());
             before.nzcv = (random.below(16) as u32) << 28;
+            if random.below(4) == 0 {
+                // Default NaNs, small numbers as zero, and the ways to round.
+                before.fpcr = random.next() as u32 & 0x03c0_0000;
+            }
             let page = |n: u64, random: &mut Random| {
                 let words = (0..PAGE_SIZE / 8).flat_map(|_| random.next().to_le_bytes());
                 (DATA + n * PAGE_SIZE, words.collect())
@@ -304,7 +210,7 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
             let mut now = before.clone();
             let mut words = Vec::new();
             for _ in 0..1 + random.below(40) {
-                let word = word_of(&mut random, INSIDE);
+                let word = word_of(&mut random, &inside);
                 space.memory().write(PAddr(4 * PAGE_SIZE + now.pc % PAGE_SIZE), word);
                 let mut after = now.clone();
                 let good = cpu.run(&mut after, 1) == Exit::Preempted
