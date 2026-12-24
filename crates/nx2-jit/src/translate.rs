@@ -312,6 +312,10 @@ struct Block {
     used: (u64, u64),
     /// All that is held stays where it is, as the block is a loop.
     fixed: bool,
+    /// The guest registers whose number is in the program.
+    known: [Option<u64>; 64],
+    /// The word of the next instruction, when it follows in the block.
+    next: Option<u32>,
     now: usize,
     length: usize,
     flags: Flags,
@@ -434,6 +438,8 @@ impl Block {
             pinned: 0,
             used: (0, 0),
             fixed: false,
+            known: [None; 64],
+            next: None,
             now: 0,
             length: trace.steps.len(),
             flags: Flags::Memory,
@@ -503,6 +509,7 @@ impl Block {
             (self.pinned, self.now, self.wanted) = (0, n, (wanted[n], wanted[n + 1]));
             self.pc = step.pc;
             let next = trace.steps.get(n + 1).map(|step| step.pc);
+            self.next = trace.steps.get(n + 1).map(|step| step.word);
             end = Some(step.pc.wrapping_add(4));
             let Some((target, conditional)) = jump(step) else {
                 if step.op == Op::BranchReg && next.is_some() {
@@ -766,6 +773,7 @@ impl Block {
         self.used.0 |= 1 << guest;
         if changed {
             self.used.1 |= 1 << guest;
+            self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
         }
         let held = self.held[reg as usize].as_mut().expect("it was just set");
@@ -1051,6 +1059,7 @@ impl Block {
                 };
                 let to = self.result(d);
                 self.number(to, address);
+                self.known[d as usize] = (d != 31).then_some(address);
             }
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => self.add_or_subtract(op, word),
             Op::LogicImm | Op::LogicShift => self.logic(op, word),
@@ -1058,7 +1067,24 @@ impl Block {
                 let by = 16 * bits(word, 21, 2);
                 let value = u64::from(bits(word, 5, 16)) << by;
                 let mask = if wide { u64::MAX } else { 0xffff_ffff };
-                match bits(word, 29, 2) {
+                let kind = bits(word, 29, 2);
+                let known = self.known.get(d as usize).copied().flatten().filter(|_| d != 31);
+                let made = match kind {
+                    0 => Some(!value & mask),
+                    2 => Some(value),
+                    _ => known.map(|known| (known & !(0xffff << by) | value) & mask),
+                };
+                if let Some(made) = made.filter(|_| d != 31) {
+                    // Another MOVK for the same register makes the number itself. Its word differs in the number and the place.
+                    let more = |next: u32| next & 0xff80_001f == word & 0x8000_001f | 0x7280_0000;
+                    if !self.next.is_some_and(more) {
+                        let to = self.result(d);
+                        self.number(to, made);
+                    }
+                    self.known[d as usize] = Some(made);
+                    return false;
+                }
+                match kind {
                     3 if d != 31 => {
                         self.clobber();
                         let to = self.hold(d, true, true);
@@ -1432,6 +1458,7 @@ impl Block {
             _ => 1 << bits(word, 0, 5),
         } & 0x7fff_ffff_u64;
         self.checked &= !changed;
+        self.known = [None; 64];
         if self.fixed {
             return self.load_all();
         }

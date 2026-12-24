@@ -169,6 +169,53 @@ fn six_cores_see_changed_code() {
     });
 }
 
+/// Numbers that are made in parts, also with a part that comes later, is for 32 bits, or follows another change.
+#[test]
+fn numbers_in_parts_are_right() {
+    let movz = |d: u32, part: u32, n: u32| 0xd280_0000 | part << 21 | n << 5 | d;
+    let movn = |d: u32, part: u32, n: u32| 0x9280_0000 | part << 21 | n << 5 | d;
+    let movk = |d: u32, part: u32, n: u32| 0xf280_0000 | part << 21 | n << 5 | d;
+    let short = |word: u32| word & 0x7fff_ffff;
+    // add x3, x3, #1; adr x5, .; subs x9, x9, #1
+    let (add, adr, count) = (0x9100_0463, 0x1000_0005, 0xf100_0529);
+    let mut code = vec![movz(0, 0, 0x1234), movk(0, 1, 0x5678), movk(0, 3, 0x9abc), movk(0, 0, 1)];
+    code.extend([movn(1, 2, 0xff), movk(1, 0, 7), short(movk(1, 1, 8)), movk(1, 2, 9)]);
+    code.extend([short(movn(2, 0, 5)), short(movk(2, 1, 0x7777)), movk(2, 3, 0xffff)]);
+    code.extend([
+        movz(3, 0, 0xffff),
+        add,
+        movk(3, 1, 3),
+        movz(4, 0, 3),
+        movk(3, 0, 4),
+        adr,
+        movk(5, 2, 6),
+    ]);
+    code.extend([
+        movk(6, 1, 6),
+        short(movk(7, 0, 7)),
+        movz(8, 0, 1),
+        movz(31, 0, 5),
+        movk(31, 0, 5),
+        movk(8, 0, 2),
+    ]);
+    // b.ne to the start, and brk #0
+    code.extend([
+        count,
+        0x5400_0001 | (-(code.len() as i32 + 1) as u32 & 0x7_ffff) << 5,
+        0xd420_0000,
+    ]);
+    let space = space_with(&code);
+    let run = |cpu: &mut dyn Cpu| {
+        let mut t = at(CODE);
+        (t.x[6], t.x[7], t.x[9]) = (u64::MAX, u64::MAX, 3);
+        (cpu.run(&mut t, 1000), t.pc, t.x)
+    };
+    let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+    assert_eq!(expected.0, Exit::Breakpoint(0));
+    assert_eq!(expected.2[0], 0x9abc_0000_5678_0001);
+    assert_eq!(run(&mut *jit().core(&space, Arc::new(Still))), expected);
+}
+
 /// Accesses with vector registers do not leave generated code.
 #[test]
 fn vector_accesses_are_translated() {

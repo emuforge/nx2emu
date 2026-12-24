@@ -274,6 +274,7 @@ impl Block {
             self.load_all();
             self.flags = Flags::Memory;
             self.checked = 0;
+            self.known = [None; 64];
             return;
         }
         self.translated(op, word);
