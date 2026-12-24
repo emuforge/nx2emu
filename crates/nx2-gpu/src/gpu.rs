@@ -255,11 +255,55 @@ pub struct Channel {
     pub hold: Option<Hold>,
 }
 
+/// What programs expect of the 3D engine's registers before they write them. The values are Lichii's
+/// (`Maxwell3D::InitializeRegisterDefaults`).
+fn first_state(registers: &mut [u32]) {
+    let mut set = |offset: usize, value: u32| registers[offset / 4] = value;
+    let one = 1.0f32.to_bits();
+    for viewport in 0..16 {
+        // The depth range from 0 to 1, and a swizzle that keeps x, y, z and w.
+        set(0xc0c + viewport * 0x10, one);
+        set(0xa18 + viewport * 0x20, 0x6420);
+    }
+    // Blending: add, one, zero, for colour and alpha.
+    let blend = [(4, 1), (8, 2), (0xc, 1), (0x10, 1), (0x14, 2)];
+    for (offset, value) in blend {
+        set(0x133c + offset, value);
+        (0..8).for_each(|target| set(0x1e00 + target * 0x20 + offset, value));
+    }
+    set(0x1358, 1);
+    (0..8).for_each(|target| set(0x1e18 + target * 0x20, 1));
+    // The stencil test: keep, always, and all bits.
+    for side in [0x1384, 0x1598] {
+        for (offset, value) in [(0, 1), (4, 1), (8, 1), (0xc, 0x207)] {
+            set(side + offset, value);
+        }
+    }
+    for mask in [0x1398, 0x139c, 0xf58, 0xf5c] {
+        set(mask, u32::MAX);
+    }
+    set(0x1594, 1);
+    set(0x130c, 0x207);
+    // Front faces are clockwise, and the back is what culling takes away.
+    set(0x191c, 0x900);
+    set(0x1920, 0x405);
+    set(0x1518, one);
+    (0..8).for_each(|target| set(0x1a00 + target * 4, 0x1111));
+    // Attributes are constant.
+    (0..32).for_each(|attribute| set(0x1160 + attribute * 4, 1 << 6));
+    for (offset, value) in [(0x37c, 1), (0xfac, 1), (0x15b8, 1), (0x13b0, one), (0x13b4, one)] {
+        set(offset, value);
+    }
+    set(0xdac, 0x1b02);
+    set(0xdb0, 0x1b02);
+}
+
 impl Channel {
     fn new(space: u32) -> Self {
         let mut registers = std::array::from_fn(|_| vec![0; METHODS]);
         // Draws are on until a list switches them off. That it starts so is Lichii's.
         registers[Class::Threed as usize][0x556] = 1;
+        first_state(&mut registers[Class::Threed as usize]);
         Self {
             space,
             queue: VecDeque::new(),

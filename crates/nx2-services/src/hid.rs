@@ -3,7 +3,8 @@
 //! The layout of that memory is Lichii's, which has it from the first Switch.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Reply, Signal};
 use nx2_types::{COUNTER_HZ, Clock, ResultCode};
@@ -17,6 +18,9 @@ use crate::saves::lock;
 const SIZE: u64 = 0x4_0000;
 /// States that a list keeps.
 const ENTRIES: u64 = 17;
+/// How often there is a new state of buttons and touches, and one of motion, in ticks: 4 and 5 ms. Lichii has them from the
+/// number of states in a second on a console.
+const EACH: [u64; 2] = [COUNTER_HZ / 250, COUNTER_HZ / 200];
 /// Players with a controller that is not a part of the console.
 pub const PLAYERS: usize = 8;
 /// Where each player's part starts, and its size.
@@ -27,6 +31,9 @@ const BUTTONS: u64 = 0x28;
 const BUTTONS_SIZE: u64 = 0x350;
 const MOTION: u64 = 0x1758;
 const MOTION_SIZE: u64 = 0x708;
+/// The list of touches, and how many fingers a state has room for.
+const TOUCHES: u64 = 0x400;
+const FINGERS: usize = 16;
 /// How the controllers of the first Switch's kind are held.
 const CONDITION: u64 = 0x3_e200;
 
@@ -107,6 +114,15 @@ impl Pad {
     }
 }
 
+/// A finger on the console's screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Touch {
+    /// Its number, which stays the same as long as it touches.
+    pub finger: u32,
+    /// From the left and from the top, on a screen of 1280 by 720.
+    pub at: [u32; 2],
+}
+
 /// The controller as the game sees it. The numbers are its place in the lists and its bit in the styles.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -140,7 +156,7 @@ impl View {
             buttons.chain(motion).chain([0x4228]).map(move |at| PADS + n * PAD + at)
         });
         // Controllers for developers, touches, two mice, the keyboard, three buttons of the console, and gestures.
-        let others = [0, 0x400, 0x3400, 0x3800, 0x4c00, 0x4e00, 0x5000, 0x3_ba00, 0x3_dc00];
+        let others = [0, TOUCHES, 0x3400, 0x3800, 0x4c00, 0x4e00, 0x5000, 0x3_ba00, 0x3_dc00];
         for list in players.chain(others) {
             memory.write(list + 8, ENTRIES);
         }
@@ -183,35 +199,60 @@ impl View {
         self.shown[player] = style;
     }
 
-    /// Adds a state to a player's lists. `passed` is the time since the last one in nanoseconds.
-    fn add(&self, player: usize, pad: &Pad, number: u64, passed: u64) {
+    /// Adds a state to a player's list of buttons.
+    fn press(&self, player: usize, pad: &Pad, number: u64) {
         let Some(style) = self.shown[player] else { return };
         // Connected, by a cable. For two halves, each of them too.
-        let (list, connected, motions) = match style {
-            Style::Full => (0, 0b11, 0..1),
-            Style::TwoHalves => (2, 0b11_1111, 2..4),
+        let (list, connected) = match style {
+            Style::Full => (0, 0b11),
+            Style::TwoHalves => (2, 0b11_1111),
         };
-        let at = PADS + player as u64 * PAD;
         let stick = |[x, y]: [i16; 2]| {
             u64::from(i32::from(x) as u32) | u64::from(i32::from(y) as u32) << 32
         };
         let state = [number, pad.bits(), stick(pad.left), stick(pad.right), connected];
+        let at = PADS + player as u64 * PAD;
         self.push(at + BUTTONS + list * BUTTONS_SIZE, number, &state);
+    }
 
-        let Motion { acceleration, turning, turned, axes } = pad.motion;
+    /// Adds a state to a player's lists of motion.
+    fn turn(&self, player: usize, motion: &Motion, number: u64) {
+        const PASSED: u64 = EACH[1] * 1_000_000_000 / COUNTER_HZ;
+        let Some(style) = self.shown[player] else { return };
+        let Motion { acceleration, turning, turned, axes } = motion;
         let mut floats = [0_u32; 20];
-        let parts = [acceleration, turning, turned, axes[0], axes[1], axes[2]];
+        let parts = [*acceleration, *turning, *turned, axes[0], axes[1], axes[2]];
         for (float, value) in floats.iter_mut().zip(parts.as_flattened()) {
             *float = value.to_bits();
         }
         // It is connected.
         floats[18] = 1;
         let mut state = [0; 12];
-        (state[0], state[1]) = (passed, number);
+        (state[0], state[1]) = (PASSED, number);
         for (two, value) in floats.as_chunks::<2>().0.iter().zip(&mut state[2..]) {
             *value = u64::from(two[0]) | u64::from(two[1]) << 32;
         }
-        motions.for_each(|list| self.push(at + MOTION + list * MOTION_SIZE, number, &state));
+        let lists = match style {
+            Style::Full => 0..1,
+            Style::TwoHalves => 2..4,
+        };
+        let at = PADS + player as u64 * PAD;
+        lists.for_each(|list| self.push(at + MOTION + list * MOTION_SIZE, number, &state));
+    }
+
+    /// Adds a state to the list of touches: each finger with what is new about it.
+    fn touch(&self, fingers: &[(Touch, u32)], number: u64) {
+        /// How wide a touch is. A guess.
+        const WIDE: u64 = 15;
+        let mut state = [0; 2 + FINGERS * 5];
+        (state[0], state[1]) = (number, fingers.len() as u64);
+        for ((touch, news), words) in fingers.iter().zip(state[2..].as_chunks_mut::<5>().0) {
+            // The first is a time, which Lichii leaves at zero, and the last an angle.
+            words[1] = u64::from(*news) | u64::from(touch.finger) << 32;
+            words[2] = u64::from(touch.at[0]) | u64::from(touch.at[1]) << 32;
+            words[3] = WIDE | WIDE << 32;
+        }
+        self.push(TOUCHES, number, &state);
     }
 
     /// Adds a state to a list.
@@ -230,8 +271,11 @@ impl View {
     }
 }
 
-/// What happens at a time: ticks of the console's clock, a player, and the controller.
-type Input = (u64, usize, Option<Pad>);
+/// What a player does.
+enum Input {
+    Pad(usize, Option<Pad>),
+    Touches(Vec<Touch>),
+}
 
 struct Known {
     player: u32,
@@ -241,8 +285,12 @@ struct Known {
 
 struct State {
     pads: [Option<Pad>; PLAYERS],
-    /// The number of the next state.
-    number: u64,
+    touches: Vec<Touch>,
+    /// The fingers of the last state.
+    touched: Vec<Touch>,
+    /// The number of the last state of buttons and touches, and of motion, and when the next ones are due.
+    numbers: [u64; 2],
+    due: [u64; 2],
     styles: u32,
     players: Vec<u32>,
     hold: u32,
@@ -250,32 +298,83 @@ struct State {
     known: Vec<Known>,
     /// The console's, once a game has asked for the controllers.
     clock: Option<Arc<dyn Clock>>,
-    /// When the last state was added.
-    last: u64,
-    /// What is still to come, by time.
-    coming: VecDeque<Input>,
+    /// What is still to come, by time in ticks of the console's clock.
+    coming: VecDeque<(u64, Input)>,
 }
 
 impl State {
-    fn now(&self) -> u64 {
-        self.clock.as_ref().map_or(0, |clock| clock.ticks())
-    }
-
-    /// Takes the inputs whose time has come, and returns whom to tell. Each makes a state, so that no press is too short.
-    fn take_inputs(&mut self) -> Vec<Arc<dyn Signal>> {
-        let now = self.now();
+    /// Goes on to now: inputs and new states in the order of their times. Returns whom to tell. Each input makes a state, so
+    /// that no press is too short.
+    fn go_on(&mut self) -> Vec<Arc<dyn Signal>> {
+        /// What a host that was late by more than this many states has missed is left out.
+        const MOST: u64 = ENTRIES - 1;
         let mut tell = Vec::new();
-        while let Some((_, player, pad)) = self.coming.pop_front_if(|(at, ..)| *at <= now) {
-            let Some(place) = self.pads.get_mut(player) else { continue };
-            let other = place.is_some() != pad.is_some();
-            *place = pad;
-            if other {
-                tell.extend(self.show());
+        let Some(now) = self.clock.as_ref().map(|clock| clock.ticks()) else { return tell };
+        for (due, each) in self.due.iter_mut().zip(EACH) {
+            *due = (*due).max(now.saturating_sub(MOST * each));
+        }
+        loop {
+            let [buttons, motion] = self.due;
+            let next = buttons.min(motion).min(now + 1);
+            if let Some((_, input)) = self.coming.pop_front_if(|(at, _)| *at <= next.min(now)) {
+                tell.extend(self.take(input));
+            } else if next > now {
+                return tell;
+            } else if buttons <= motion {
+                self.due[0] += EACH[0];
+                self.press();
             } else {
-                self.add();
+                self.due[1] += EACH[1];
+                self.numbers[1] += 1;
+                self.each_pad(|view, player, pad| view.turn(player, &pad.motion, self.numbers[1]));
             }
         }
-        tell
+    }
+
+    /// Takes an input, makes a state of it, and returns whom to tell.
+    fn take(&mut self, input: Input) -> Vec<Arc<dyn Signal>> {
+        match input {
+            Input::Pad(player, pad) => {
+                if let Some(place) = self.pads.get_mut(player) {
+                    let other = place.is_some() != pad.is_some();
+                    *place = pad;
+                    if other {
+                        return self.show();
+                    }
+                }
+            }
+            Input::Touches(mut touches) => {
+                touches.truncate(FINGERS);
+                self.touches = touches;
+            }
+        }
+        self.press();
+        Vec::new()
+    }
+
+    fn each_pad(&self, f: impl Fn(&View, usize, &Pad)) {
+        for view in self.views.values() {
+            for (player, pad) in self.pads.iter().enumerate() {
+                if let Some(pad) = pad {
+                    f(view, player, pad);
+                }
+            }
+        }
+    }
+
+    /// Adds a state of buttons and touches. A finger is new in its first state, and has one more when it is gone.
+    fn press(&mut self) {
+        const NEW: u32 = 1;
+        const GONE: u32 = 2;
+        self.numbers[0] += 1;
+        let number = self.numbers[0];
+        self.each_pad(|view, player, pad| view.press(player, pad, number));
+        let has = |all: &[Touch], one: &Touch| all.iter().any(|t| t.finger == one.finger);
+        let there = self.touches.iter().map(|t| (*t, if has(&self.touched, t) { 0 } else { NEW }));
+        let gone = self.touched.iter().filter(|t| !has(&self.touches, t)).map(|t| (*t, GONE));
+        let fingers: Vec<_> = there.chain(gone).take(FINGERS).collect();
+        self.views.values().for_each(|view| view.touch(&fingers, number));
+        self.touched.clone_from(&self.touches);
     }
 
     /// Makes the memory say who is there, and returns whom to tell.
@@ -292,53 +391,45 @@ impl State {
                 }
             }
         }
-        self.add();
+        self.press();
         let known = self.known.iter();
         let tell = known.filter(|k| changed.get(k.player as usize) == Some(&true));
         tell.map(|k| k.signal.clone()).collect()
-    }
-
-    /// Adds the state of now to all lists.
-    fn add(&mut self) {
-        self.number += 1;
-        let now = self.now();
-        let passed = u128::from(now - self.last.min(now)) * 1_000_000_000 / u128::from(COUNTER_HZ);
-        self.last = now;
-        for view in self.views.values() {
-            for (player, pad) in self.pads.iter().enumerate() {
-                if let Some(pad) = pad {
-                    view.add(player, pad, self.number, passed as u64);
-                }
-            }
-        }
     }
 }
 
 /// The controllers. A handle that is cheap to clone; the front end has one too.
 #[derive(Clone)]
-pub struct Pads(Arc<Mutex<State>>);
+pub struct Pads {
+    state: Arc<Mutex<State>>,
+    /// Whether states come by themselves. In a test, the test asks for them.
+    alone: bool,
+}
 
 impl Pads {
     /// The first player has a controller from the start.
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(alone: bool) -> Self {
         let mut pads = [None; PLAYERS];
         pads[0] = Some(Pad::default());
-        Self(Arc::new(Mutex::new(State {
+        let state = State {
             pads,
-            number: 0,
+            touches: Vec::new(),
+            touched: Vec::new(),
+            numbers: [0; 2],
+            due: [0; 2],
             styles: 0,
             players: Vec::new(),
             hold: 1,
             views: BTreeMap::new(),
             known: Vec::new(),
             clock: None,
-            last: 0,
             coming: VecDeque::new(),
-        })))
+        };
+        Self { state: Arc::new(Mutex::new(state)), alone }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.0)
+        lock(&self.state)
     }
 
     /// Changes something, and then tells who waits for it, without the lock.
@@ -350,34 +441,70 @@ impl Pads {
         tell.iter().for_each(|signal| signal.signal());
     }
 
+    /// The first game that asks for the memory starts the clock of the states.
+    fn start(&self, clock: Arc<dyn Clock>) {
+        let mut state = self.state();
+        if state.clock.is_some() {
+            return;
+        }
+        state.due = [clock.ticks(); 2];
+        state.clock = Some(clock);
+        if self.alone {
+            let state = Arc::downgrade(&self.state);
+            let thread = std::thread::Builder::new().name("inputs".into());
+            // Without a thread there is no input, and the game still runs.
+            if let Err(error) = thread.spawn(move || Self::run(&state)) {
+                eprintln!("no controllers, as their thread did not start: {error}");
+            }
+        }
+    }
+
+    /// Goes on in time until the console is gone. While its clock stands still, so does this.
+    fn run(state: &Weak<Mutex<State>>) {
+        while let Some(state) = state.upgrade() {
+            Self::go_on(&state);
+            drop(state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn go_on(state: &Mutex<State>) {
+        let tell = lock(state).go_on();
+        tell.iter().for_each(|signal| signal.signal());
+    }
+
+    fn at(&self, at: u64, input: Input) {
+        let mut state = self.state();
+        let place = state.coming.partition_point(|(time, _)| *time <= at);
+        state.coming.insert(place, (at, input));
+    }
+
+    fn now(&self, input: Input) {
+        let tell = self.state().take(input);
+        tell.iter().for_each(|signal| signal.signal());
+    }
+
     /// What a player does from a time on, in ticks of the console's clock ([`Clock::ticks`]), or `None` without a controller.
     ///
-    /// For tests and recordings. Inputs are looked at with each refresh of the display, by time, and those with the same time
-    /// in the order in which they came.
+    /// For tests and recordings. Inputs are taken by time, and those with the same time in the order in which they came. The
+    /// game can see them some milliseconds later.
     pub fn set_at(&self, at: u64, player: usize, pad: Option<Pad>) {
-        let mut state = self.state();
-        let place = state.coming.partition_point(|(time, ..)| *time <= at);
-        state.coming.insert(place, (at, player, pad));
+        self.at(at, Input::Pad(player, pad));
     }
 
     /// What a player does from now on, or `None` without a controller. Players count from 0, and there are [`PLAYERS`].
     pub fn set(&self, player: usize, pad: Option<Pad>) {
-        self.change(|state| {
-            if let Some(place) = state.pads.get_mut(player) {
-                *place = pad;
-            }
-        });
+        self.now(Input::Pad(player, pad));
     }
-}
 
-/// Games look at more than the last state, so there is a new one with each refresh of the display.
-impl Signal for Pads {
-    fn signal(&self) {
-        let mut state = self.state();
-        let tell = state.take_inputs();
-        state.add();
-        drop(state);
-        tell.iter().for_each(|signal| signal.signal());
+    /// The fingers on the screen from a time on, as with [`Pads::set_at`].
+    pub fn touch_at(&self, at: u64, touches: Vec<Touch>) {
+        self.at(at, Input::Touches(touches));
+    }
+
+    /// The fingers on the screen from now on: at most 16.
+    pub fn touch(&self, touches: Vec<Touch>) {
+        self.now(Input::Touches(touches));
     }
 }
 
@@ -655,9 +782,8 @@ impl AppletResource {
                 self.memory = Some(memory);
                 let pieces = call.kernel.memory_pieces(memory);
                 let pieces = Pieces(call.memory().memory().clone(), pieces);
-                let clock = call.kernel.clock().clone();
+                self.pads.start(call.kernel.clock().clone());
                 self.pads.change(|state| {
-                    state.clock = Some(clock);
                     state.views.insert(self.number, View::new(pieces, state.hold));
                 });
                 memory
@@ -717,7 +843,7 @@ mod tests {
 
     fn setup() -> Setup {
         let mut kernel = FakeKernel::new();
-        let pads = Pads::new();
+        let pads = Pads::new(false);
         let mut hid = Probe::new(Controllers(pads.clone()));
         let mut resource: Probe<AppletResource> = hid.opens(&mut kernel, 0, &[0; 8]);
         let mut handle = || {
@@ -754,6 +880,21 @@ mod tests {
         fn style(&self, player: u64) -> u64 {
             self.memory.read(PADS + player * PAD)
         }
+        fn pass(&mut self, ticks: u64) {
+            self.kernel.ticks_pass(ticks);
+            Pads::go_on(&self.pads.state);
+        }
+        /// The last touches: a finger and what is new about it, and where.
+        fn touches(&self) -> Vec<([u32; 2], [u32; 2])> {
+            let entry = TOUCHES + 0x20 + self.memory.read(TOUCHES + 0x10) * 0x298;
+            let two = |at| {
+                let word = self.memory.read(entry + at);
+                [word as u32, (word >> 32) as u32]
+            };
+            (0..self.memory.read(entry + 0x10))
+                .map(|n| (two(0x20 + n * 0x28), two(0x28 + n * 0x28)))
+                .collect()
+        }
     }
 
     #[test]
@@ -766,6 +907,7 @@ mod tests {
         s.supports(&[0, 1, 32], 0b111);
         assert!(s.kernel.is_signalled(event), "it is there now");
         assert_eq!((s.style(0), s.style(1)), (1, 0));
+        s.pass(0);
         let first = s.last(0, 0).expect("a state")[0];
 
         let buttons = buttons::A | buttons::DOWN;
@@ -777,17 +919,23 @@ mod tests {
         let directions = 1 << 16 | 1 << 21;
         let expected = [first + 1, 0x8001 | directions, 0x5_ffff_8001, 0x7fff_0000_0000, 3];
         assert_eq!(s.last(0, 0), Some(expected));
+        s.pass(EACH[1]);
         // How it moves. The first of its numbers are the time that passed and the state's number.
         let list = PADS + MOTION;
         let entry = list + 0x20 + s.memory.read(list + 0x10) * 0x68;
         let words: Vec<_> = (0..13).map(|n| s.memory.read(entry + n * 8)).collect();
-        assert_eq!((words[0], words[2]), ((first + 1) * 2, first + 1));
+        assert_eq!(words[..3], [4, 5_000_000, 2]);
         let float = |n: usize| f32::from_bits((words[3 + n / 2] >> (n % 2 * 32)) as u32);
         assert_eq!([2, 3, 9, 13, 17].map(float), [-1., 0.5, 1., 1., 1.]);
         assert_eq!(words[12], 1);
-        // With each refresh, and past the end of the list.
-        (0..40).for_each(|_| s.pads.signal());
-        assert_eq!(s.last(0, 0).expect("a state")[..2], [first + 41, expected[1]]);
+        // 250 states of buttons and 200 of motion in a second, and past the end of the lists.
+        assert_eq!(s.last(0, 0).expect("a state")[0], first + 2);
+        (0..200).for_each(|_| s.pass(EACH[1]));
+        assert_eq!(s.last(0, 0).expect("a state")[..2], [first + 252, expected[1]]);
+        assert_eq!(s.memory.read(list + 0x20 + s.memory.read(list + 0x10) * 0x68 + 0x10), 202);
+        // A host that was late writes no more than the list has room for.
+        s.pass(COUNTER_HZ * 10);
+        assert_eq!(s.last(0, 0).expect("a state")[0], first + 252 + ENTRIES);
         assert_eq!(s.memory.read(PADS + BUTTONS + 0x18), 16);
 
         // A second player comes. One that the game does not know does not.
@@ -804,7 +952,7 @@ mod tests {
 
         s.resource.session.close(&mut s.kernel);
         let before = s.memory.read(PADS + PAD + BUTTONS + 2 * BUTTONS_SIZE + 0x10);
-        s.pads.signal();
+        s.pass(COUNTER_HZ);
         assert_eq!(s.memory.read(PADS + PAD + BUTTONS + 2 * BUTTONS_SIZE + 0x10), before);
     }
 
@@ -812,27 +960,61 @@ mod tests {
     fn inputs_come_at_their_time() {
         let mut s = setup();
         s.supports(&[0, 1], 1);
+        s.pass(0);
         let press = |buttons| Some(Pad { buttons, ..Pad::default() });
         let now = s.kernel.clock().ticks();
-        s.pads.set_at(now + 2 * COUNTER_HZ, 0, None);
-        s.pads.set_at(now + COUNTER_HZ, 0, press(buttons::A));
-        s.pads.set_at(now + COUNTER_HZ, 1, press(buttons::X));
-        s.pads.set_at(now + COUNTER_HZ, 0, press(buttons::B));
-        s.pads.signal();
+        s.pads.set_at(now + 4 * EACH[0], 0, None);
+        s.pads.set_at(now + EACH[0], 0, press(buttons::A));
+        s.pads.set_at(now + EACH[0], 1, press(buttons::X));
+        s.pads.set_at(now + EACH[0] + 1, 0, press(buttons::B));
+        s.pass(EACH[0] - 1);
         assert_eq!((s.last(0, 0).expect("a state")[1], s.style(1)), (0, 0));
-        s.kernel.seconds_pass(1);
-        s.pads.signal();
-        // One after the other, although no refresh came between them: A, then player 2, then B, then the refresh.
+        s.pass(EACH[0] + 1);
+        // Although nobody looked between them: A, player 2, the state that was due, B, and the next one.
         let list = PADS + BUTTONS;
         let last = s.memory.read(list + 0x10);
-        let pressed = [3, 2, 1, 0]
+        let pressed = [4, 3, 2, 1, 0]
             .map(|n| s.memory.read(list + 0x20 + (last + ENTRIES - n) % ENTRIES * 0x30 + 0x10));
-        assert_eq!(pressed, [buttons::A, buttons::A, buttons::B, buttons::B].map(u64::from));
+        let [a, b] = [buttons::A, buttons::B].map(u64::from);
+        assert_eq!(pressed, [a, a, a, b, b]);
         assert_eq!((s.style(1), s.last(1, 0).expect("a state")[1]), (1, u64::from(buttons::X)));
         assert_eq!(s.style(0), 1);
-        s.kernel.seconds_pass(1);
-        s.pads.signal();
+        s.pass(2 * EACH[0]);
         assert_eq!(s.style(0), 0);
+    }
+
+    #[test]
+    fn a_game_sees_the_fingers() {
+        let mut s = setup();
+        let touch = |finger, x| Touch { finger, at: [x, 700] };
+        s.pads.touch(vec![touch(3, 20)]);
+        assert_eq!(s.touches(), [([1, 3], [20, 700])]);
+        s.pads.touch_at(s.kernel.clock().ticks() + 1, vec![touch(3, 25), touch(4, 1279)]);
+        s.pass(1);
+        assert_eq!(s.touches(), [([0, 3], [25, 700]), ([1, 4], [1279, 700])]);
+        s.pads.touch(vec![touch(4, 1279)]);
+        assert_eq!(s.touches(), [([0, 4], [1279, 700]), ([2, 3], [25, 700])]);
+        s.pass(EACH[0]);
+        assert_eq!(s.touches(), [([0, 4], [1279, 700])]);
+        s.pads.touch(vec![Touch::default(); 20]);
+        assert_eq!(s.touches().len(), FINGERS);
+    }
+
+    /// On its own thread, until the console is gone.
+    #[test]
+    fn states_come_by_themselves() {
+        let kernel = FakeKernel::new();
+        let pads = Pads::new(true);
+        pads.start(kernel.clock().clone());
+        kernel.ticks_pass(EACH[0]);
+        while pads.state().numbers[0] == 0 {
+            std::thread::yield_now();
+        }
+        let state = Arc::downgrade(&pads.state);
+        drop(pads);
+        while state.strong_count() > 0 {
+            std::thread::yield_now();
+        }
     }
 
     #[test]
