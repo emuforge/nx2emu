@@ -7,6 +7,7 @@
 mod behind;
 pub mod classes;
 mod counters;
+pub mod device_ranges;
 mod front;
 pub mod gpu;
 pub mod mme;
@@ -18,10 +19,12 @@ mod queued;
 mod renderer;
 mod replay;
 pub mod space;
+pub mod sparse_regions;
 mod state;
 pub mod trace;
 
 pub use counters::Counters;
+pub use device_ranges::{DeviceMemory, DeviceRanges};
 pub use front::{FrontEnd, Refresh};
 pub use null::{Call, NullRenderer};
 pub use port::{
@@ -34,4 +37,5 @@ pub use renderer::{
     Mappings, Query, QueryKind, Renderer, ShaderStage, Upcoming,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
+pub use sparse_regions::SparseRegions;
 pub use trace::{Record, TraceError, TraceReader};

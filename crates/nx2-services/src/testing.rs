@@ -5,10 +5,13 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nx2_gpu::{GpuPort, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints, Watcher};
+use nx2_gpu::{
+    DeviceRanges, GpuPort, MapFlags, Present, SpaceId, SpaceKind, SparseRegions, SubmitError,
+    Syncpoints, Watcher,
+};
 use nx2_kernel::ipc::{
     Buffer, Direction, EventId, EventKind, Give, KernelCalls, MemoryId, MemoryKind, Object,
-    Outcome, Protocol, Reply, Request, Session, Signal,
+    Outcome, Protocol, Reply, Request, Session, Signal, SystemMemory,
 };
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, ResultCode, Table, VAddr};
@@ -62,6 +65,7 @@ pub struct FakeKernel {
     /// Memory of the caller that services keep.
     pub kept: Vec<MemoryId>,
     held: AllHeld,
+    pub system: Arc<FakeSystem>,
     /// Whether a service ended the process.
     pub ended: bool,
 }
@@ -85,6 +89,7 @@ impl FakeKernel {
             next: 0x1_0000,
             kept: Vec::new(),
             held: AllHeld::default(),
+            system: Arc::default(),
             ended: false,
         }
     }
@@ -171,6 +176,9 @@ impl KernelCalls for FakeKernel {
     }
     fn memory_pieces(&self, memory: MemoryId) -> Vec<(PAddr, u64)> {
         self.pieces[&memory].clone()
+    }
+    fn system_memory(&self) -> Arc<dyn SystemMemory> {
+        self.system.clone()
     }
     fn hold_pages(&mut self, pieces: &[(PAddr, u64)]) -> Box<dyn Send + Sync> {
         self.held.lock().expect("no test failed in it").push(pieces.to_vec());
@@ -440,7 +448,38 @@ enum Work {
     Map(GpuVa, PAddr, u64, MapFlags),
     Unmap(GpuVa, u64, bool),
     Kind(GpuVa, u64, u8),
+    Tile(u64, u64, Vec<(PAddr, u64)>),
+    Release(u64, u64),
     Call(Box<dyn FnOnce() + Send>),
+}
+
+/// The system's memory: what is taken now. It starts at [`FakeSystem::START`], and nothing is given out twice.
+#[derive(Default)]
+pub struct FakeSystem(Mutex<(u64, Vec<(PAddr, u64)>)>);
+
+impl FakeSystem {
+    pub const START: u64 = 0x4000_0000;
+
+    pub fn taken(&self) -> Vec<(PAddr, u64)> {
+        self.0.lock().expect("no test failed in it").1.clone()
+    }
+}
+
+impl SystemMemory for FakeSystem {
+    fn take(&self, size: u64) -> Option<Vec<(PAddr, u64)>> {
+        let (next, taken) = &mut *self.0.lock().expect("no test failed in it");
+        let piece = (PAddr(Self::START + *next), size);
+        *next += size;
+        taken.push(piece);
+        Some(vec![piece])
+    }
+    fn give_back(&self, pieces: &[(PAddr, u64)]) {
+        let (_, taken) = &mut *self.0.lock().expect("no test failed in it");
+        for piece in pieces {
+            let at = taken.iter().position(|taken| taken == piece).expect("it was taken");
+            taken.remove(at);
+        }
+    }
 }
 
 /// Pages that somebody holds.
@@ -490,6 +529,19 @@ pub struct FakeGpu {
     channels: Mutex<Vec<FakeChannel>>,
     /// Pictures that were handed in and that nobody took yet.
     pub presents: Mutex<Vec<Present>>,
+    pub sparse_regions: Arc<SparseRegions>,
+    device_ranges: FakeRanges,
+    /// `publish` of each tile.
+    pub published: Mutex<Vec<bool>>,
+}
+
+/// The device addresses of a console with 4 GiB.
+struct FakeRanges(Arc<DeviceRanges>);
+
+impl Default for FakeRanges {
+    fn default() -> Self {
+        Self(Arc::new(DeviceRanges::new(1 << 32)))
+    }
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
@@ -555,6 +607,19 @@ impl FakeGpu {
                         page.1 = kind;
                     }
                 }),
+                Work::Tile(device, size, pieces) => {
+                    let ranges = &self.device_ranges.0;
+                    ranges.unmap(device, size);
+                    let mut at = device;
+                    for (memory, length) in pieces {
+                        ranges.map(at, memory, length);
+                        at += length;
+                    }
+                }
+                Work::Release(device, size) => {
+                    self.device_ranges.0.unmap(device, size);
+                    self.device_ranges.0.free(device, size);
+                }
                 Work::Call(f) => calls.push(f),
             }
         }
@@ -565,10 +630,17 @@ impl FakeGpu {
         calls.into_iter().for_each(|call| call());
     }
 
-    /// Where a graphics address leads, and its page kind.
-    pub fn page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
+    /// The device address of a page, and its kind.
+    pub fn device_page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
         let spaces = self.spaces.lock().expect("no test failed in it");
         spaces[&id].pages.get(&(at / 0x1000)).copied()
+    }
+
+    /// Where a graphics address leads in memory, and its page kind.
+    pub fn page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
+        let (page, kind) = self.device_page(id, at)?;
+        let place = if page == SPARSE { None } else { self.device_ranges.0.find(page.0, 1).0 };
+        Some((place.unwrap_or(SPARSE), kind))
     }
 
     fn give(&self, id: SpaceId, work: Work) {
@@ -580,6 +652,26 @@ impl FakeGpu {
 impl GpuPort for FakeGpu {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.syncpoints.clone().unwrap_or_else(|| self.counters.clone())
+    }
+    fn sparse_regions(&self) -> Arc<SparseRegions> {
+        self.sparse_regions.clone()
+    }
+    fn device_ranges(&self) -> Arc<DeviceRanges> {
+        self.device_ranges.0.clone()
+    }
+    fn remap_tile(
+        &self,
+        id: SpaceId,
+        device: u64,
+        size: u64,
+        pieces: Vec<(PAddr, u64)>,
+        publish: bool,
+    ) {
+        self.published.lock().expect("no test failed in it").push(publish);
+        self.give(id, Work::Tile(device, size, pieces));
+    }
+    fn release_range(&self, id: SpaceId, device: u64, size: u64) {
+        self.give(id, Work::Release(device, size));
     }
     fn create_space(&self, bits: u32) -> SpaceId {
         let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);

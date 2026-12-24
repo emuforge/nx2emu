@@ -18,6 +18,7 @@ use nx2_types::{Fence, GpuVa, PAddr};
 
 use crate::behind::{Behind, Notes, Payload};
 use crate::classes::METHODS;
+use crate::device_ranges::DeviceRanges;
 use crate::port::Layer;
 use crate::qmd;
 use crate::renderer::{
@@ -194,7 +195,7 @@ struct Thread {
 }
 
 impl Thread {
-    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory, ending: Arc<AtomicBool>) -> Self {
+    fn new(renderer: Box<dyn Renderer>, memory: Memory, ending: Arc<AtomicBool>) -> Self {
         let (chunks, work) = sync_channel(WAITING);
         let (give, empty) = channel();
         let (answer, answers) = channel();
@@ -204,7 +205,7 @@ impl Thread {
             renderer,
             behind: Behind::default(),
             notes: notes.clone(),
-            memory: Memory { physical, device: None },
+            memory,
             spaces: BTreeMap::new(),
             mirrors: Vec::new(),
             answer,
@@ -613,9 +614,14 @@ impl Queue {
 
     /// Starts a thread for the renderer. It ends, with all work done, when this is dropped, but for [`Queue::ending`].
     #[must_use]
-    pub fn with_thread(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
+    pub fn with_thread(
+        renderer: Box<dyn Renderer>,
+        physical: PhysicalMemory,
+        ranges: Arc<DeviceRanges>,
+    ) -> Self {
+        let memory = Memory { physical, device: None, ranges, sparse_regions: Arc::default() };
         let ending = Arc::<AtomicBool>::default();
-        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending)
+        Self(Way::Thread(Box::new(Thread::new(renderer, memory, ending.clone()))), ending)
     }
 
     /// Set by whoever turns the console off: what is not drawn yet is left out then.
@@ -1000,7 +1006,7 @@ mod tests {
             waits: 0,
         };
         let mut queue = make(Box::new(looks), physical.clone());
-        let mut memory = Memory { physical, device: None };
+        let mut memory = Memory::new(physical);
         let mut random = Random(seed);
         let mut spaces: Vec<Space> = (0..3).map(|_| Space::default()).collect();
         let mut engines: Vec<_> = (0..4)
@@ -1128,7 +1134,11 @@ mod tests {
         let mut prepared = false;
         for seed in 0..4 {
             let mut direct = run(|renderer, _| Queue::direct(renderer), seed);
-            let mut threaded = run(Queue::with_thread, seed);
+            let with_thread = |renderer, physical: PhysicalMemory| {
+                let ranges = Memory::new(physical.clone()).ranges;
+                Queue::with_thread(renderer, physical, ranges)
+            };
+            let mut threaded = run(with_thread, seed);
             assert_eq!(direct.pop().unwrap(), "prepared: false");
             prepared |= threaded.pop().unwrap() == "prepared: true";
             assert_eq!(direct.len(), threaded.len());
@@ -1150,8 +1160,8 @@ mod tests {
             prepared: Vec::new(),
             waits: 0,
         };
-        let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
-        let memory = Memory { physical, device: None };
+        let memory = Memory::new(physical.clone());
+        let mut queue = Queue::with_thread(Box::new(looks), physical, memory.ranges.clone());
         let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));
         let mut dirty = Dirty::ALL;
         let mut state = State {

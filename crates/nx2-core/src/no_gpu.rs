@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nx2_gpu::{
-    Counters, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind, SubmitError, Syncpoints,
+    Counters, DeviceRanges, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind, SparseRegions,
+    SubmitError, Syncpoints,
 };
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
@@ -35,6 +36,8 @@ struct Tables {
 /// No graphics processor.
 pub struct NoGpu {
     counters: Arc<Counters>,
+    sparse_regions: Arc<SparseRegions>,
+    device_ranges: Arc<DeviceRanges>,
     refresh: Refresh,
     clock: Arc<dyn Clock>,
     memory: PhysicalMemory,
@@ -47,9 +50,11 @@ impl NoGpu {
     pub fn new(clock: Arc<dyn Clock>, memory: PhysicalMemory) -> Self {
         Self {
             clock,
+            device_ranges: Arc::new(DeviceRanges::new(memory.size())),
             memory,
             tables: Mutex::default(),
             counters: Arc::default(),
+            sparse_regions: Arc::default(),
             refresh: Refresh::default(),
             wanted: Arc::default(),
         }
@@ -76,6 +81,12 @@ impl GpuPort for NoGpu {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.counters.clone()
     }
+    fn sparse_regions(&self) -> Arc<SparseRegions> {
+        self.sparse_regions.clone()
+    }
+    fn device_ranges(&self) -> Arc<DeviceRanges> {
+        self.device_ranges.clone()
+    }
     fn create_space(&self, _bits: u32) -> SpaceId {
         let mut state = self.state();
         let id = state.names.insert(SpaceKind);
@@ -92,6 +103,18 @@ impl GpuPort for NoGpu {
     }
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool) {
         self.change(space, |space| space.unmap(at, size, sparse));
+    }
+    fn remap_tile(&self, _: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>, _: bool) {
+        self.device_ranges.unmap(device, size);
+        let mut at = device;
+        for (memory, length) in pieces {
+            self.device_ranges.map(at, memory, length);
+            at += length;
+        }
+    }
+    fn release_range(&self, _: SpaceId, device: u64, size: u64) {
+        self.device_ranges.unmap(device, size);
+        self.device_ranges.free(device, size);
     }
     fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8) {
         self.change(space, |space| space.set_kind(at, size, kind));
@@ -135,7 +158,11 @@ impl GpuPort for NoGpu {
         {
             what += &format!(", the first list has {size} words at {at:#x}:");
             for n in 0..size.min(SHOWN) {
-                let read = |at| self.memory.read::<u32>(at);
+                // A place in a sparse region can have no memory.
+                let read = |at: PAddr| {
+                    let (place, _) = self.device_ranges.find(at.0, 4);
+                    place.map_or(0, |place| self.memory.read::<u32>(place))
+                };
                 let word = space.word(GpuVa(at + n * 4), read, |id| self.counters.value(id));
                 what += &word.map_or_else(|| " nothing".into(), |word| format!(" {word:08x}"));
             }

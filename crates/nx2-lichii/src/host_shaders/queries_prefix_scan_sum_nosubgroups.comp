@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: Copyright 2015 Graham Sellers, Richard Wright Jr. and Nicholas Haemel
+// SPDX-License-Identifier: MIT
+
+// Code obtained from OpenGL SuperBible, Seventh Edition by Graham Sellers, Richard Wright Jr. and
+// Nicholas Haemel. Modified to suit needs.
+
+#version 460 core
+
+#extension GL_GOOGLE_include_directive : require
+
+#define LOCAL_RESULTS 4
+#include "queries_prefix_scan_common.glsl"
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint first_slot = lane * LOCAL_RESULTS;
+    uvec2 results[LOCAL_RESULTS];
+    LoadLanePrefixes(first_slot, results);
+    const uvec2 base = WorkgroupPrefixBase(lane, results[LOCAL_RESULTS - 1]);
+    WritePrefixes(first_slot, results, base);
+}

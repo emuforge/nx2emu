@@ -190,6 +190,8 @@ pub trait KernelCalls {
     fn allocate_system(&mut self, size: u64) -> Result<Vec<(nx2_types::PAddr, u64)>, ResultCode>;
     /// Gives back what [`KernelCalls::allocate_system`] gave.
     fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]);
+    /// The same memory, for a service that takes and gives back some of it on other threads.
+    fn system_memory(&self) -> Arc<dyn SystemMemory>;
     /// Keeps pages of main memory from being given to anything else until the hold is dropped, on any thread. What the game
     /// does with its addresses in between changes nothing for the holder. Holds can overlap. A kernel for tests that has
     /// no use for it can leave it out.
@@ -202,6 +204,14 @@ pub trait KernelCalls {
     fn release_memory(&mut self, memory: MemoryId);
     /// Ends the process once the request is answered.
     fn exit_process(&mut self);
+}
+
+/// The system's part of main memory, from any thread. It has a lock of its own, and never waits for the kernel's.
+pub trait SystemMemory: Send + Sync {
+    /// Takes `size` bytes, a multiple of the page size, in pieces. They are zero. `None` when there is not enough.
+    fn take(&self, size: u64) -> Option<Vec<(nx2_types::PAddr, u64)>>;
+    /// Gives back what [`SystemMemory::take`] gave.
+    fn give_back(&self, pieces: &[(nx2_types::PAddr, u64)]);
 }
 
 /// Signals one event from any thread.

@@ -1,16 +1,19 @@
 //! What the caches use of `core/device_memory_manager` (.h, .inc) of Lichii, over the guest memory
 //! and the page tracker of `nx2-mem`.
 //!
-//! A device address is a physical one here, so mapping, unmapping and kept writes have no part in
-//! it. The tracker has a watch and no end of it: a page whose count falls to zero may report one
-//! write more, which finds nothing to do.
+//! A device address below the end of memory is a physical one here. Those above it are of sparse
+//! regions, whose memory `nx2_gpu::device_ranges` has: the front end maps and unmaps it there. Kept
+//! writes are left out. The tracker has a watch and no end of it: a page whose count falls to zero
+//! may report one write more, which finds nothing to do.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! SPDX-License-Identifier: GPL-2.0-or-later
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering, fence};
 
+use nx2_gpu::device_ranges::{DEVICE_SPACE, DeviceMemory, DeviceRanges};
 use nx2_mem::PhysicalMemory;
 use nx2_types::PAddr;
 
@@ -28,45 +31,62 @@ pub trait DeviceTracker: Send + Sync {
 }
 
 pub struct MaxwellDeviceMemoryManager {
-    memory: PhysicalMemory,
+    memory: DeviceMemory,
+    /// The counts of all pages of the device's address space.
     cached_pages: Box<[AtomicU8]>,
 }
 
-fn range(addr: DAddr, size: u64) -> std::ops::Range<PAddr> {
-    PAddr(addr)..PAddr(addr + size)
+fn range(addr: PAddr, size: u64) -> std::ops::Range<PAddr> {
+    addr..PAddr(addr.0 + size)
 }
 
 impl MaxwellDeviceMemoryManager {
+    /// The front end has the same `ranges`.
     #[must_use]
-    pub fn new(memory: PhysicalMemory) -> Self {
-        let pages = memory.size().div_ceil(DEVICE_PAGESIZE);
-        Self { memory, cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect() }
+    pub fn new(memory: PhysicalMemory, ranges: Arc<DeviceRanges>) -> Self {
+        let pages = DEVICE_SPACE.max(memory.size()).div_ceil(DEVICE_PAGESIZE);
+        Self {
+            memory: DeviceMemory { physical: memory, ranges },
+            cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+        }
     }
 
     #[must_use]
     pub fn physical(&self) -> &PhysicalMemory {
-        &self.memory
+        &self.memory.physical
     }
 
-    /// The part of a range that is memory.
-    fn within(&self, address: DAddr, size: usize) -> usize {
-        self.memory.size().saturating_sub(address).min(size as u64) as usize
+    #[must_use]
+    pub fn ranges(&self) -> &Arc<DeviceRanges> {
+        &self.memory.ranges
     }
 
-    /// Bytes outside of memory read as zero.
+    /// `GetPointer`: where a device address is in memory, or `None` when nothing is behind it.
+    #[must_use]
+    pub fn get_pointer(&self, address: DAddr) -> Option<PAddr> {
+        self.memory.ranges.find(address, 1).0
+    }
+
+    /// `TranslationGeneration`: changes whenever other memory is behind device addresses.
+    #[must_use]
+    pub fn translation_generation(&self) -> u64 {
+        self.memory.ranges.generation()
+    }
+
+    /// `ApplyOpOnPAddr`: calls `operation` with each device address that leads to a place in memory.
+    pub fn apply_op_on_paddr(&self, address: PAddr, mut operation: impl FnMut(DAddr)) {
+        operation(address.0);
+        self.memory.ranges.device_addresses(address).into_iter().for_each(operation);
+    }
+
+    /// Bytes without memory read as zero.
     pub fn read_block_unsafe(&self, address: DAddr, dest: &mut [u8]) {
-        let (inside, outside) = dest.split_at_mut(self.within(address, dest.len()));
-        if !inside.is_empty() {
-            self.memory.copy_out(PAddr(address), inside);
-        }
-        outside.fill(0);
+        self.memory.read_block_unsafe(address, dest);
     }
 
+    /// Bytes without memory are lost. `MemoryManager::write_block_unsafe` gives a sparse region's block some first.
     pub fn write_block_unsafe(&self, address: DAddr, src: &[u8]) {
-        let inside = &src[..self.within(address, src.len())];
-        if !inside.is_empty() {
-            self.memory.copy_in(PAddr(address), inside);
-        }
+        self.memory.write_block_unsafe(address, src);
     }
 
     #[must_use]
@@ -87,11 +107,13 @@ impl MaxwellDeviceMemoryManager {
         self.write_block_unsafe(address, &value.to_le_bytes());
     }
 
-    /// `Common::AtomicCompareAndSwap` on the word at an aligned address in memory: whether `expected` was there, and `value`
-    /// is there now.
+    /// `Common::AtomicCompareAndSwap` on the word at an aligned address: whether `expected` was there, and `value`
+    /// is there now. `false` without memory.
     #[must_use]
     pub fn compare_and_swap_u32(&self, address: DAddr, value: u32, expected: u32) -> bool {
-        self.memory.compare_exchange(PAddr(address), expected, value) == expected
+        self.get_pointer(address).is_some_and(|place| {
+            self.memory.physical.compare_exchange(place, expected, value) == expected
+        })
     }
 
     /// Whether every page of the range is cached: the guest's writes to it reach the rasterizer.
@@ -107,23 +129,37 @@ impl MaxwellDeviceMemoryManager {
     /// Whether no page of the range has memory, so that all of it reads as zero.
     #[must_use]
     pub fn is_range_unbacked_zero(&self, addr: DAddr, size: usize) -> bool {
-        size == 0 || addr >= self.memory.size()
+        // The end of the range is within the address space.
+        size == 0
+            || addr.checked_add(size as u64).is_some_and(|end| end <= DEVICE_SPACE)
+                && self.memory.ranges.is_unbacked(addr, size as u64)
     }
 
     /// Traps the guest's next read of these pages, to learn which GPU writes the CPU reads.
     pub fn arm_read_traps(&self, addr: DAddr, size: usize) {
-        self.memory.tracker().mark_gpu_written(range(addr, size as u64));
+        let mut done = 0;
+        while done < size as u64 {
+            let (place, bytes) = self.memory.ranges.find(addr + done, size as u64 - done);
+            if let Some(place) = place {
+                self.memory.physical.tracker().mark_gpu_written(range(place, bytes));
+            }
+            done += bytes;
+        }
     }
 
-    /// Calls `f` with each watched page the guest wrote. The page is watched again first while a
-    /// cache still counts on it.
+    /// Calls `f` with each watched page the guest wrote, by every device address that it has. The page is watched again
+    /// first while a cache still counts on one of them.
     pub fn take_all_written(&self, mut f: impl FnMut(DAddr)) {
-        let tracker = self.memory.tracker();
+        let tracker = self.memory.physical.tracker();
         tracker.take_all_written(|page| {
-            if self.is_range_cached(page.0, DEVICE_PAGESIZE as usize) {
-                tracker.watch(range(page.0, DEVICE_PAGESIZE));
+            let mut is_cached = false;
+            self.apply_op_on_paddr(page, |address| {
+                is_cached |= self.is_range_cached(address, DEVICE_PAGESIZE as usize);
+            });
+            if is_cached {
+                tracker.watch(range(page, DEVICE_PAGESIZE));
             }
-            f(page.0);
+            self.apply_op_on_paddr(page, &mut f);
         });
     }
 }
@@ -140,23 +176,30 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
         for &(addr, size) in ranges {
             let page_end = (addr + size as u64).div_ceil(DEVICE_PAGESIZE);
             let page_end = page_end.min(self.cached_pages.len() as u64);
-            let mut cache_begin = 0;
+            let mut cache_begin = PAddr(0);
             let mut cache_bytes = 0;
-            let mut release_pending = |cache_begin: u64, cache_bytes: &mut u64| {
+            let release_pending = |cache_begin: PAddr, cache_bytes: &mut u64| {
                 if *cache_bytes > 0 {
-                    let begin = cache_begin << DEVICE_PAGEBITS;
-                    self.memory.tracker().watch(range(begin, *cache_bytes));
+                    self.memory.physical.tracker().watch(range(cache_begin, *cache_bytes));
                     *cache_bytes = 0;
                 }
             };
             for page in addr >> DEVICE_PAGEBITS..page_end {
+                // A page without memory is not counted.
+                let Some(place) = self.get_pointer(page << DEVICE_PAGEBITS) else {
+                    release_pending(cache_begin, &mut cache_bytes);
+                    continue;
+                };
+                if place.0 != cache_begin.0 + cache_bytes {
+                    release_pending(cache_begin, &mut cache_bytes);
+                }
                 let count = &self.cached_pages[page as usize];
                 let new_count =
                     count.fetch_add(delta as u8, Ordering::Release).wrapping_add(delta as u8);
                 watch_changed |= new_count == u8::from(delta > 0);
                 if delta > 0 && new_count == 1 {
                     if cache_bytes == 0 {
-                        cache_begin = page;
+                        cache_begin = place;
                     }
                     cache_bytes += DEVICE_PAGESIZE;
                 } else {

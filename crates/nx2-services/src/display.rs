@@ -117,7 +117,8 @@ impl DisplaySession {
         gpu.present(Present {
             layers: vec![layer],
             fences: fence(words[20], words[22]).into_iter().collect(),
-            refreshes: words[10] >> 16,
+            // nx2_gsv.h:2838
+            refreshes: (words[10] >> 16).clamp(1, 4),
             released: Box::new(move || {
                 drop(hold);
                 released();
