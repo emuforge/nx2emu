@@ -52,7 +52,7 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 | `--anisotropy` | `auto`, `game`, `2`, `4`, `8`, `16` |
 | `--textures` | `bc3`, `bc1`, `exact`. With `bc1` a texture has no colour where its alpha is below one half |
 | `--memory` | `conservative`, `aggressive` |
-| `--wait-for-shaders` | no value: each draw waits for its program |
+| `--wait-for-shaders` | no value: each draw waits for its program. A replay always waits |
 
 Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, the graphics
 processor's front end runs the lists and their macros with a renderer that draws and computes nothing
