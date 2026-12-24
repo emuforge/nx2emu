@@ -37,13 +37,17 @@ impl Default for Settings {
 /// The choices of [`Settings::resolution`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Resolution {
-    /// 1/2 of the width and of the height.
+    /// 1/4 of the width and of the height.
+    Quarter,
+    /// 1/2 of both.
     Half,
     /// 3/4 of both.
     ThreeQuarters,
     /// As the game asks for.
     #[default]
     Native,
+    /// 5/4 of both.
+    FiveQuarters,
     /// 3/2 of both.
     OneAndAHalf,
     /// Twice both.
@@ -52,10 +56,18 @@ pub enum Resolution {
     Triple,
     /// Four times both.
     Quadruple,
+    /// Five times both.
+    Quintuple,
+    /// Six times both.
+    Sextuple,
+    /// Seven times both.
+    Septuple,
+    /// Eight times both.
+    Octuple,
 }
 
 impl Resolution {
-    /// All, from small to large.
+    /// Those that the app offers, from small to large. `nx2emu-dev` takes all.
     pub const ALL: [Self; 7] = [
         Self::Half,
         Self::ThreeQuarters,
@@ -70,13 +82,19 @@ impl Resolution {
     #[must_use]
     pub const fn scale(self) -> (u32, u32) {
         match self {
+            Self::Quarter => (1, 2),
             Self::Half => (1, 1),
             Self::ThreeQuarters => (3, 2),
             Self::Native => (1, 0),
+            Self::FiveQuarters => (5, 2),
             Self::OneAndAHalf => (3, 1),
             Self::Double => (2, 0),
             Self::Triple => (3, 0),
             Self::Quadruple => (4, 0),
+            Self::Quintuple => (5, 0),
+            Self::Sextuple => (6, 0),
+            Self::Septuple => (7, 0),
+            Self::Octuple => (8, 0),
         }
     }
 }

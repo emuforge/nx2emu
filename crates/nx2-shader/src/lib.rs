@@ -16,6 +16,8 @@ mod spirv;
 mod structure;
 mod together;
 
+pub use spirv::Rescaling;
+
 use std::fmt;
 
 /// The stage a program is for.
@@ -174,6 +176,16 @@ pub trait Environment {
     fn target(&mut self, _index: u32) -> TexelKind {
         TexelKind::Float
     }
+    /// For a vertex program: whether its positions are pixels of the render area, as the viewport's transform is off.
+    fn is_in_pixels(&mut self) -> bool {
+        false
+    }
+    /// The constant buffer in which the console itself provides parameters to programs that copy to a whole render target. When
+    /// there is one, reads of such a block give what follows from the render area's size, see
+    /// [`Translation::reads_render_area`].
+    fn blit_constants(&mut self) -> Option<u8> {
+        None
+    }
 }
 
 /// Sizes that a compute launch sets.
@@ -224,6 +236,8 @@ pub struct HostProfile {
     pub meshes_by_address: bool,
     /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
     pub cooperative_matrix: Option<[u32; 3]>,
+    /// The host draws at another size than the console.
+    pub rescaling: Option<Rescaling>,
 }
 
 /// A resource that a translated program uses, in the order of its binding numbers.
@@ -296,6 +310,11 @@ pub struct Translation {
     pub inputs: u128,
     /// The program is only right in subgroups of 32 invocations.
     pub needs_subgroup32: bool,
+    /// The program reads the words of [`Rescaling`].
+    pub reads_rescaling: bool,
+    /// The program reads the size of the render area: four floats at the start of the push constants, its width, its height, 0 and
+    /// 0. The words of [`Rescaling`] are at the same place, as in Lichii, so a program with both has wrong bits for its textures.
+    pub reads_render_area: bool,
     /// Blocks that run in a loop with a switch, as their control flow has no structure. 0 when it has one.
     pub unstructured_blocks: u32,
 }

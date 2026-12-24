@@ -20,7 +20,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod drawing;
 mod mesh;
+mod render_area;
+mod rescaling;
 pub use mesh::Layout;
+use render_area::BlitConstants;
+pub use rescaling::Rescaling;
 
 /// The numbers of SPIR-V's instructions and constants that are used here, with the specification's names.
 #[expect(non_upper_case_globals, reason = "the specification's names")]
@@ -84,6 +88,7 @@ mod op {
     pub const FSub: u16 = 131;
     pub const IMul: u16 = 132;
     pub const FMul: u16 = 133;
+    pub const UDiv: u16 = 134;
     pub const FDiv: u16 = 136;
     pub const UMulExtended: u16 = 151;
     pub const SMulExtended: u16 = 152;
@@ -94,6 +99,7 @@ mod op {
     pub const LogicalNot: u16 = 168;
     pub const Select: u16 = 169;
     pub const IEqual: u16 = 170;
+    pub const INotEqual: u16 = 171;
     pub const ULessThan: u16 = 176;
     pub const SLessThan: u16 = 177;
     pub const FOrdEqual: u16 = 180;
@@ -261,6 +267,9 @@ struct Writer<'a> {
     texel: Option<((u16, Vec<Value>), Id)>,
     /// The number of the last meeting that a lane with more to do came to, and how often this one has met the others.
     meetings: Option<[Id; 2]>,
+    /// The push constants of [`Rescaling`], and those with the render area's size.
+    rescaling_words: Option<Id>,
+    render_area: Option<Id>,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -272,6 +281,9 @@ pub struct Kinds {
     of_primitives: BTreeSet<u8>,
     /// Places of components that a program reads and nothing writes.
     unwritten: BTreeSet<u8>,
+    /// A vertex program's positions are pixels.
+    position_is_in_pixels: bool,
+    blit_constants: Option<BlitConstants>,
     /// Depth and stencil are tested before a pixel program runs.
     tests_early: bool,
     /// Locations that a vertex program writes times the position's w. 0 when it writes none of them, or no position.
@@ -299,6 +311,8 @@ impl Kinds {
                 .point_size()
                 .filter(|_| matches!(stage, Stage::Vertex | Stage::Mesh)),
             is_y_negated: environment.is_y_negated(),
+            position_is_in_pixels: stage == Stage::Vertex && environment.is_in_pixels(),
+            blit_constants: BlitConstants::of(stage, program, environment),
             ..Self::default()
         };
         if kinds.has_two_sources {
@@ -422,6 +436,8 @@ pub fn write(
         denormals: Denormals::new(program, stage),
         texel: None,
         meetings: None,
+        rescaling_words: None,
+        render_area: None,
     };
     writer.module()
 }
@@ -680,6 +696,8 @@ impl Writer<'_> {
             outputs: self.used[1],
             primitive_outputs: self.for_primitives,
             reads_point: self.attributes.contains_key(&184),
+            reads_rescaling: self.rescaling_words.is_some(),
+            reads_render_area: self.render_area.is_some(),
         })
     }
 
@@ -878,6 +896,10 @@ impl Writer<'_> {
             {
                 shared.insert(condition);
             }
+        }
+        // These stand in for other arguments.
+        if let Some(constants) = &self.kinds.blit_constants {
+            shared.extend(constants.without_bias.values());
         }
         shared.retain(|&value| !matches!(program.op(value), Op::Const(_) | Op::Bool(_)));
         let (int, truth) = (self.int(), self.truth());
@@ -1197,6 +1219,7 @@ impl Writer<'_> {
         let float = self.float();
         let mut ids = Vec::new();
         for &argument in self.program.arguments(value) {
+            let argument = self.float_source(argument);
             let mut bits = self.value(argument);
             if flush && !self.denormals.never(argument) {
                 bits = self.flushed(bits);
@@ -1360,7 +1383,11 @@ impl Writer<'_> {
                 Input::Convergence => unreachable!("such a program is refused"),
             },
             Op::LoadConstant { bank } => {
-                if let Op::Const(offset) = program.op(program.arguments(value)[0]) {
+                let constants = self.kinds.blit_constants.as_ref();
+                if let Some(offset) = constants.and_then(|constants| constants.word(program, value))
+                {
+                    self.blit_constant(offset)
+                } else if let Op::Const(offset) = program.op(program.arguments(value)[0]) {
                     let [row, word] = [offset / 16, offset / 4 % 4].map(|x| self.number(x));
                     self.load_constant(bank, row, word, (Some(offset), offset))
                 } else if let Some((start, more)) = self.row_of(value) {
@@ -1452,9 +1479,15 @@ impl Writer<'_> {
                     writer.on_ints(code, &[group, x[0], which])
                 })
             }
-            Op::Attribute { place, .. } => self.attribute(place, what),
+            Op::Attribute { place, .. } => {
+                let bits = self.attribute(place, what);
+                self.rescaled_position(place, bits)
+            }
             Op::Sample { .. } => self.sample(what, &x),
-            Op::TextureSize { texture, place } => self.texture_size(texture, place, x[0]),
+            Op::TextureSize { texture, place } => {
+                let size = self.texture_size(texture, place, x[0]);
+                self.rescaled_size(texture, place, size)
+            }
             Op::ImageLoad { image, component } => {
                 let (int, zero) = (self.int(), self.number(0));
                 let guard = *x.last().expect("a guard");
@@ -1488,9 +1521,15 @@ impl Writer<'_> {
             Op::TextureLevel { texture, is_kept } => self.texture_level(texture, is_kept, &x),
             Op::Export(output) => {
                 let (at, kind) = self.output(output);
+                let from = program.arguments(value)[0];
+                let from = if kind == float { self.float_source(from) } else { from };
+                let bits = self.value(from);
                 self.only_where(value, x[1], |writer| {
                     let int = writer.int();
-                    let bits = x[0];
+                    let bits = match output {
+                        Output::Attribute(27) => writer.rescaled_point_size(bits),
+                        _ => writer.position_from_pixels(output, bits),
+                    };
                     let id =
                         if kind == int { bits } else { writer.emit(op::Bitcast, kind, &[bits]) };
                     writer.plain(op::Store, &[at, id]);
@@ -1652,6 +1691,7 @@ impl Writer<'_> {
         let mut rest = rest.iter().copied();
         let is_texel = how == Sampling::Texel;
         let mut parts = place.to_vec();
+        let has_offsets = !is_texel || !self.rescale_texel(number, offsets, &mut parts);
         if !is_texel {
             for (at, part) in parts.iter_mut().enumerate() {
                 let code = if at < axes { op::Bitcast } else { op::ConvertUToF };
@@ -1684,7 +1724,7 @@ impl Writer<'_> {
             mask |= if how == Sampling::Bias { BIAS } else { LEVEL };
             options.push(if is_texel { level } else { self.emit(op::Bitcast, float, &[level]) });
         }
-        if offsets != [0; 3] {
+        if has_offsets && offsets != [0; 3] {
             mask |= OFFSETS;
             let signed = self.kind(TexelKind::Sint);
             let numbers: Vec<Id> = offsets[..axes]
@@ -1736,7 +1776,7 @@ impl Writer<'_> {
     }
 
     /// An image, the type of its components, and the place that the first arguments give.
-    fn image(&mut self, number: u16, x: &[Id]) -> (Id, Id, Id) {
+    fn image(&mut self, number: u16, x: &[Id], is_read: bool) -> (Id, Id, Id) {
         let Texture { bank, offset, kind, texel, .. } = self.program.images[usize::from(number)];
         let of = self.kind(texel);
         let (axes, is_array) = kind.axes();
@@ -1773,20 +1813,23 @@ impl Writer<'_> {
             self.images.insert(number, variable);
             variable
         });
-        let count = axes + usize::from(is_array);
-        let place = if count == 1 {
-            x[0]
+        let mut place = x[..axes + usize::from(is_array)].to_vec();
+        if is_read {
+            self.rescale_image_read(number, &mut place);
+        }
+        let place = if let [one] = place[..] {
+            one
         } else {
             let int = self.int();
-            let several = self.global(op::TypeVector, &[int, count as u32]);
-            self.emit(op::CompositeConstruct, several, &x[..count])
+            let several = self.global(op::TypeVector, &[int, place.len() as u32]);
+            self.emit(op::CompositeConstruct, several, &place)
         };
         (self.emit(op::Load, image, &[variable]), of, place)
     }
 
     /// The four components of a texel as words.
     fn image_load(&mut self, number: u16, x: &[Id]) -> Id {
-        let (image, of, place) = self.image(number, x);
+        let (image, of, place) = self.image(number, x, true);
         let four = self.global(op::TypeVector, &[of, 4]);
         let texel = self.emit(op::ImageRead, four, &[image, place]);
         let int = self.int();
@@ -1795,7 +1838,7 @@ impl Writer<'_> {
     }
 
     fn image_atomic(&mut self, number: u16, atomic: Atomic, x: &[Id]) -> Id {
-        let (_, of, place) = self.image(number, x);
+        let (_, of, place) = self.image(number, x, false);
         let variable = self.images[&number];
         let zero = self.number(0);
         let scope = self.number(1);
@@ -1807,7 +1850,7 @@ impl Writer<'_> {
     }
 
     fn image_store(&mut self, number: u16, x: &[Id]) {
-        let (image, of, place) = self.image(number, x);
+        let (image, of, place) = self.image(number, x, false);
         let is_int = of == self.int();
         let parts: Vec<Id> = x[x.len() - 5..x.len() - 1]
             .iter()

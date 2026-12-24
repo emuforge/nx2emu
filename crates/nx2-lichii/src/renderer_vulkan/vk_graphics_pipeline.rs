@@ -39,6 +39,7 @@ use nx2_gpu::formats::{DepthFormat, RenderTargetFormat};
 use crate::buffer_cache::buffer_cache_base::{BufferCache, UniformBufferSizes};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::cache_types::{DAddr, GPUVAddr};
+use crate::common::settings as common_settings;
 use crate::common::thread_worker::ThreadWorker;
 use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
@@ -122,8 +123,6 @@ pub const NUM_STAGES: usize = MAX_SHADER_STAGE;
 
 /// `Settings::values.sample_shading`, in percent
 const SAMPLE_SHADING: u32 = 0;
-/// `Settings::values.resolution_info.down_factor` at the console's own resolution
-const CONFIG_DOWN_FACTOR: f32 = 1.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -4852,8 +4851,9 @@ impl Shared {
             );
         }
         if update_rescaling || self.mesh_emulation.is_some() {
+            let config_down_factor = common_settings::values.resolution_info.down_factor;
             let scale_down_factor: f32 =
-                if binding.is_rescaling { CONFIG_DOWN_FACTOR } else { 1.0 };
+                if binding.is_rescaling { config_down_factor } else { 1.0 };
             push_constants_at(
                 cmdbuf,
                 layout,
@@ -4961,7 +4961,8 @@ impl Shared {
                 RESCALING_LAYOUT_WORDS_OFFSET,
                 rescaling,
             );
-            let down_factor: f32 = if is_rescaling { CONFIG_DOWN_FACTOR } else { 1.0 };
+            let config_down_factor = common_settings::values.resolution_info.down_factor;
+            let down_factor: f32 = if is_rescaling { config_down_factor } else { 1.0 };
             push_constants_at(
                 cmdbuf,
                 layout,

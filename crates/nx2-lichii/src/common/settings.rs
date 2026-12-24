@@ -1,8 +1,18 @@
-//! `common/settings.h` of Lichii: the values that the texture cache reads, at the desktop's defaults.
+//! `common/settings.h` and `common/settings.cpp` of Lichii: the settings that the renderer reads.
+//!
+//! [`set_values`] takes those that a player can choose, when a renderer starts. None of them is `runtime_modifiable`
+//! in C++, so a change needs a new start. The others stay at the desktop's defaults.
+//!
+//! Left out: `ResolutionScaleLockedTo1X` (settings.cpp:451-460), which is for four single games.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::ops::Deref;
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolutionScalingInfo {
@@ -32,11 +42,36 @@ impl ResolutionScalingInfo {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `TranslateResolutionInfo`
+#[must_use]
+pub const fn translate_resolution_info(resolution: Resolution) -> ResolutionScalingInfo {
+    let (up_scale, down_shift) = resolution.scale();
+    let unit = 1_u32 << down_shift;
+    ResolutionScalingInfo {
+        up_scale,
+        down_shift,
+        up_factor: up_scale as f32 / unit as f32,
+        down_factor: unit as f32 / up_scale as f32,
+        active: up_scale != 1 || down_shift != 0,
+        downscale: up_scale < unit,
+    }
+}
+
+/// `AstcRecompression`: what a card without ASTC gets such textures as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AstcRecompression {
     Uncompressed,
     Bc1,
+    #[default]
     Bc3,
+}
+
+/// `VramUsageMode`: how much of the card's memory the caches may fill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VramUsageMode {
+    #[default]
+    Conservative,
+    Aggressive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +81,10 @@ pub enum AstcDecodeMode {
     CpuAsynchronous,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `AnisotropyMode`: how much is added to the anisotropic filtering that a game asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnisotropyMode {
+    #[default]
     Automatic,
     Default,
     X2,
@@ -84,10 +121,12 @@ pub enum GpuUnswizzleChunk {
 }
 
 /// `Settings::Values`
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Values {
     pub resolution_info: ResolutionScalingInfo,
     pub accelerate_astc: AstcDecodeMode,
+    pub astc_recompression: AstcRecompression,
+    pub vram_usage_mode: VramUsageMode,
     pub max_anisotropy: AnisotropyMode,
     pub barrier_feedback_loops: bool,
     pub fix_bloom_effects: bool,
@@ -98,18 +137,11 @@ pub struct Values {
     pub gpu_unswizzle_chunk_size: GpuUnswizzleChunk,
 }
 
-/// `Settings::values`
-#[allow(non_upper_case_globals)]
-pub static values: Values = Values {
-    resolution_info: ResolutionScalingInfo {
-        up_scale: 1,
-        down_shift: 0,
-        up_factor: 1.0,
-        down_factor: 1.0,
-        active: false,
-        downscale: false,
-    },
+static DEFAULTS: Values = Values {
+    resolution_info: translate_resolution_info(Resolution::Native),
     accelerate_astc: AstcDecodeMode::Gpu,
+    astc_recompression: AstcRecompression::Bc3,
+    vram_usage_mode: VramUsageMode::Conservative,
     max_anisotropy: AnisotropyMode::Automatic,
     barrier_feedback_loops: true,
     fix_bloom_effects: false,
@@ -120,28 +152,74 @@ pub static values: Values = Values {
     gpu_unswizzle_chunk_size: GpuUnswizzleChunk::Medium,
 };
 
-pub const fn reactive_flushing() -> bool {
+/// What the last start chose, or null for [`DEFAULTS`].
+static CURRENT: AtomicPtr<Values> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Reads as the [`Values`] of the last start.
+pub struct Current;
+
+impl Deref for Current {
+    type Target = Values;
+
+    fn deref(&self) -> &Values {
+        // SAFETY: null, or a box that `set_values` leaked and nothing changes.
+        unsafe { CURRENT.load(Ordering::Acquire).as_ref() }.unwrap_or(&DEFAULTS)
+    }
+}
+
+/// `Settings::values`
+#[allow(non_upper_case_globals)]
+pub static values: Current = Current;
+
+/// Takes the player's settings, before a start's device is made: `UpdateRescalingInfo` (settings.cpp:462-467), and what
+/// core.cpp:530 does to the last game's override. They hold for all renderers of the process, as in C++. A few bytes stay for
+/// each start whose settings are others than the last one's.
+pub fn set_values(settings: &Settings) {
+    set_astc_recompression_override(None);
+    let new = Values {
+        resolution_info: translate_resolution_info(settings.resolution),
+        max_anisotropy: match settings.anisotropy {
+            Anisotropy::Automatic => AnisotropyMode::Automatic,
+            Anisotropy::Game => AnisotropyMode::Default,
+            Anisotropy::X2 => AnisotropyMode::X2,
+            Anisotropy::X4 => AnisotropyMode::X4,
+            Anisotropy::X8 => AnisotropyMode::X8,
+            Anisotropy::X16 => AnisotropyMode::X16,
+        },
+        astc_recompression: match settings.texture_compression {
+            TextureCompression::Uncompressed => AstcRecompression::Uncompressed,
+            TextureCompression::Bc1 => AstcRecompression::Bc1,
+            TextureCompression::Bc3 => AstcRecompression::Bc3,
+        },
+        vram_usage_mode: match settings.memory_use {
+            MemoryUse::Conservative => VramUsageMode::Conservative,
+            MemoryUse::Aggressive => VramUsageMode::Aggressive,
+        },
+        ..DEFAULTS
+    };
+    if *values != new {
+        CURRENT.store(Box::into_raw(Box::new(new)), Ordering::Release);
+    }
+}
+
+pub fn reactive_flushing() -> bool {
     values.use_reactive_flushing
 }
 
-/// `values.astc_recompression`
-const ASTC_RECOMPRESSION: AstcRecompression = AstcRecompression::Bc3;
-
 /// 0 without an override, else the value plus one.
-static ASTC_RECOMPRESSION_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+static ASTC_RECOMPRESSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 /// The ASTC recompression in effect: astc_recompression, unless the renderer picked another one
 pub fn get_astc_recompression() -> AstcRecompression {
-    match ASTC_RECOMPRESSION_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+    match ASTC_RECOMPRESSION_OVERRIDE.load(Ordering::Relaxed) {
         1 => AstcRecompression::Uncompressed,
         2 => AstcRecompression::Bc1,
         3 => AstcRecompression::Bc3,
-        _ => ASTC_RECOMPRESSION,
+        _ => values.astc_recompression,
     }
 }
 
 pub fn set_astc_recompression_override(recompression: Option<AstcRecompression>) {
     let value = recompression.map_or(0, |value| value as u8 + 1);
-    ASTC_RECOMPRESSION_OVERRIDE.store(value, std::sync::atomic::Ordering::Relaxed);
+    ASTC_RECOMPRESSION_OVERRIDE.store(value, Ordering::Relaxed);
 }

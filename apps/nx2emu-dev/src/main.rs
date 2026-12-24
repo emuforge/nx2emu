@@ -50,7 +50,7 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                --step-buffers writes what the buffers of each have on the card, up to 4 MiB, and compares it with
                                the guest's memory
 SETTINGS are those of the app that the renderer reads. The first of each is the default:
-     --resolution 1|1/2|3/4|3/2|2|3|4
+     --resolution 1|1/4|1/2|3/4|5/4|3/2|2|3|4|5|6|7|8
      --anisotropy auto|game|2|4|8|16
      --textures bc3|bc1|exact  what becomes of ASTC on a card that cannot read it
      --memory conservative|aggressive
@@ -167,13 +167,19 @@ fn setting<'a, 'b>(settings: &mut Settings, options: &'a [&'b str]) -> Option<&'
     match *name {
         "--resolution" => {
             settings.resolution = match *value {
+                "1/4" => Resolution::Quarter,
                 "1/2" => Resolution::Half,
                 "3/4" => Resolution::ThreeQuarters,
                 "1" => Resolution::Native,
+                "5/4" => Resolution::FiveQuarters,
                 "3/2" => Resolution::OneAndAHalf,
                 "2" => Resolution::Double,
                 "3" => Resolution::Triple,
                 "4" => Resolution::Quadruple,
+                "5" => Resolution::Quintuple,
+                "6" => Resolution::Sextuple,
+                "7" => Resolution::Septuple,
+                "8" => Resolution::Octuple,
                 _ => return None,
             }
         }

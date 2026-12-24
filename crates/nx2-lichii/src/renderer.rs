@@ -32,6 +32,7 @@ use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
 use crate::cache_types::{DAddr, GPUVAddr};
+use crate::common::settings;
 use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
@@ -423,6 +424,7 @@ impl VulkanRenderer {
                 cache.display()
             ));
         }
+        settings::set_values(&options.settings);
         let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone(), device_ranges));
         let mut renderer = RendererVulkan::new(
             options,

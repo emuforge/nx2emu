@@ -34,16 +34,17 @@ use self::pipeline_binary::{
     PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDevicePipelineBinaryPropertiesKHR,
 };
 use self::push_descriptor_policy::should_disable_push_descriptors;
-use self::settings::{ExtendedDynamicState, MeshShaderMode, VramUsageMode};
+use self::settings::{ExtendedDynamicState, MeshShaderMode};
 use super::vma;
 use super::vulkan_wrapper::{
     self as vkw, DeviceDispatch, InstanceDispatch, PhysicalDevice, Queue, log_error, log_info,
     log_warning,
 };
+use crate::common::settings::{self as common_settings, VramUsageMode};
 
 const GIB: u64 = 1 << 30;
 
-/// The settings that Lichii's device reads, with their defaults on the desktop (`common/settings.h`).
+/// The settings that only Lichii's device reads, with their defaults on the desktop (`common/settings.h`).
 pub mod settings {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ExtendedDynamicState {
@@ -60,14 +61,6 @@ pub mod settings {
         Compute,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum VramUsageMode {
-        Conservative,
-        Aggressive,
-    }
-
-    /// `settings.h:655`
-    pub const VRAM_USAGE_MODE: VramUsageMode = VramUsageMode::Conservative;
     /// `settings.h:750`
     pub const ENABLE_COMPUTE_PIPELINES: bool = false;
     /// `settings.h:835`
@@ -84,8 +77,6 @@ pub mod settings {
     pub const RENDERER_SHADER_FEEDBACK: bool = false;
     /// `settings.h:898`
     pub const USE_GRAPHICS_PIPELINE_LIBRARY: bool = true;
-    /// `resolution_info.ScaleUp(1)` at the console's own resolution.
-    pub const RESOLUTION_SCALE_UP_1: u64 = 1;
     /// `CurrentProgramIsSwitch2()`: this emulator runs nothing else.
     pub const CURRENT_PROGRAM_IS_SWITCH2: bool = true;
 }
@@ -2691,7 +2682,7 @@ impl DeviceInfo {
                 );
             }
         }
-        let aggressive = settings::VRAM_USAGE_MODE == VramUsageMode::Aggressive;
+        let aggressive = common_settings::values.vram_usage_mode == VramUsageMode::Aggressive;
         if self.is_integrated {
             let available_memory =
                 self.device_access_memory.wrapping_sub(device_initial_usage) as i64;
@@ -2713,7 +2704,8 @@ impl DeviceInfo {
             if !aggressive {
                 // Account for resolution scaling in memory limits
                 let normal_memory = 6 * GIB;
-                let scaler_memory = GIB * settings::RESOLUTION_SCALE_UP_1;
+                let scaler_memory =
+                    GIB * u64::from(common_settings::values.resolution_info.scale_up(1));
                 self.device_access_memory =
                     self.device_access_memory.min(normal_memory + scaler_memory);
             }

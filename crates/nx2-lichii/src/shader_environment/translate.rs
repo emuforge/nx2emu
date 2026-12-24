@@ -14,7 +14,9 @@
 //!   `is_bindless_cbuf`, `write_extent`, `is_multisample`, `demoted_conditional_barrier`, `orders_warp_shared_memory` and
 //!   the coherent flags keep their defaults. An image always counts as read.
 //! - `RuntimeInfo`: see [`unsupported_runtime_info`], which says so in the log when a pipeline needs one of them.
-//! - Rescaling and render area push constants are never read by a program.
+//!
+//! `RescalingPass`, `PositionPass` and `BlitConstantsPass` are done by nx2-shader (`spirv/rescaling.rs` and
+//! `spirv/render_area.rs` there).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -26,7 +28,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use nx2_shader::isa::{self, Field, Value};
 use nx2_shader::{
-    AlphaTest, Comparison, ComputeSizes, HostProfile, Resource, TexelKind, TextureKind, Translation,
+    AlphaTest, Comparison, ComputeSizes, HostProfile, Rescaling, Resource, TexelKind, TextureKind,
+    Translation,
 };
 
 use super::log::log_warning;
@@ -39,6 +42,7 @@ use super::shader_info::{
 use super::{
     Environment, NATIVE_HEADER_SIZE, OutputTopology, ProgramHeader, ShaderError, ShaderResult,
 };
+use crate::common::settings::{self, ResolutionScalingInfo};
 use crate::surface::{PixelFormat, is_pixel_format_signed_integer};
 
 /// `Shader::IR::Program`
@@ -70,6 +74,8 @@ pub struct Body {
     mesh: [u32; 3],
     primitive_header: Option<[u32; 32]>,
     support_float16: bool,
+    /// `ReadViewportTransformState` is 0 for a vertex program
+    is_in_pixels: bool,
 }
 
 impl Program {
@@ -127,6 +133,9 @@ fn texture_type(kind: TextureKind) -> TextureType {
     }
 }
 
+/// The bank that the root tables are read from, and root table 0 is at its start.
+const FIRST_ROOT_TABLE: u8 = 17;
+
 /// Banks 24-31 are NVN2's 256-byte root tables (Maxwell3D::RootTables). The pipelines have 18 banks,
 /// so they are read from bank 17, which games never bind, one after another: bank 24 + n at
 /// byte n * 256. A direct offset past its table is rejected. An indexed form's offset is a signed
@@ -160,7 +169,9 @@ fn lower_root_table(bits: u128) -> ShaderResult<u128> {
     }
     let raw_offset = (bits >> 38) as u32 & 0xffff;
     let cleared = bits & !(0x1f_ffff << 38);
-    Ok(cleared | u128::from((raw_offset + base) & 0xffff) << 38 | 17 << 54)
+    Ok(cleared
+        | u128::from((raw_offset + base) & 0xffff) << 38
+        | u128::from(FIRST_ROOT_TABLE) << 54)
 }
 
 /// The environment as nx2-shader asks it, and a record of its answers. nx2-shader takes no errors
@@ -292,6 +303,14 @@ impl nx2_shader::Environment for Recording<'_> {
     fn primitive_header(&self) -> Option<[u32; 32]> {
         self.body.primitive_header
     }
+
+    fn is_in_pixels(&mut self) -> bool {
+        self.body.is_in_pixels
+    }
+
+    fn blit_constants(&mut self) -> Option<u8> {
+        Some(FIRST_ROOT_TABLE)
+    }
 }
 
 /// The recorded answers, and those of the runtime info
@@ -355,6 +374,12 @@ impl nx2_shader::Environment for Replaying<'_> {
     fn primitive_header(&self) -> Option<[u32; 32]> {
         self.body.primitive_header
     }
+    fn is_in_pixels(&mut self) -> bool {
+        self.body.is_in_pixels
+    }
+    fn blit_constants(&mut self) -> Option<u8> {
+        Some(FIRST_ROOT_TABLE)
+    }
     fn is_of_primitive(&mut self, location: u32) -> bool {
         location < 32 && self.runtime_info.per_primitive_generics >> location & 1 != 0
     }
@@ -410,7 +435,14 @@ impl nx2_shader::Environment for Replaying<'_> {
     }
 }
 
-fn host_profile(profile: &Profile, support_float16: bool) -> HostProfile {
+/// `Settings::values.resolution_info`, and the first bits of a stage's textures and images
+fn rescaling(first_texture: u32, first_image: u32) -> Option<Rescaling> {
+    let ResolutionScalingInfo { up_scale, down_shift, active, .. } =
+        settings::values.resolution_info;
+    active.then_some(Rescaling { up_scale, down_shift, first_texture, first_image })
+}
+
+fn host_profile(profile: &Profile, support_float16: bool, bindings: &Bindings) -> HostProfile {
     HostProfile {
         float16: support_float16,
         int8: profile.support_int8,
@@ -427,6 +459,7 @@ fn host_profile(profile: &Profile, support_float16: bool) -> HostProfile {
         storage_alignment: profile.min_ssbo_alignment.max(1) as u32,
         meshes_by_address: false,
         cooperative_matrix: None,
+        rescaling: rescaling(bindings.texture_scaling_index, bindings.image_scaling_index),
     }
 }
 
@@ -728,6 +761,7 @@ pub fn translate_program(
         }
         result => result?,
     };
+    let is_in_pixels = body.is_in_pixels;
     let info = &mut program.info;
     info.nvn_buffer_base = match stage {
         Stage::VertexA | Stage::VertexB | Stage::Task => 0x110,
@@ -744,6 +778,8 @@ pub fn translate_program(
     }
     // The pipelines ask the driver for subgroups of 32 when a program votes.
     info.uses_subgroup_vote = translation.needs_subgroup32;
+    info.uses_rescaling_uniform = translation.reads_rescaling;
+    info.uses_render_area = translation.reads_render_area || is_in_pixels;
     if stage != Stage::Compute {
         gather_info_from_header(&sph, stage, info);
     }
@@ -784,6 +820,7 @@ fn run(
 ) -> ShaderResult<(Translation, Body)> {
     let stage = env.shader_stage();
     let primitive_header = env.mesh_primitive_header().raw;
+    let is_in_pixels = stage == Stage::VertexB && env.read_viewport_transform_state() == 0;
     let body = Body {
         header: *env.sph(),
         compute: ComputeSizes {
@@ -794,6 +831,7 @@ fn run(
         mesh: *env.mesh_registers(),
         primitive_header: (primitive_header != [0; 32]).then_some(primitive_header),
         support_float16: host_info.support_float16,
+        is_in_pixels,
         ..Body::default()
     };
     // What a program uses does not depend on these; emit_spirv has the pipeline's own profile.
@@ -803,6 +841,7 @@ fn run(
         nonuniform_indexing: true,
         formatless_reads: !host_info.needs_typeless_read_formats,
         storage_alignment: host_info.min_ssbo_alignment.max(1) as u32,
+        rescaling: rescaling(0, 0),
         ..HostProfile::default()
     };
     let mut recording = Recording { env, body, error: None, bind_null_pointers };
@@ -1042,7 +1081,7 @@ pub fn emit_spirv(
     let body = body.ok_or_else(|| ShaderError::Logic("Emitting a program's summary".to_owned()))?;
     warn_unsupported_runtime_info(profile, runtime_info, program);
     let mut replaying = Replaying { body, runtime_info, stage: program.stage, missing: None };
-    let host = host_profile(profile, body.support_float16);
+    let host = host_profile(profile, body.support_float16, bindings);
     let result = nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host);
     if let Some(what) = replaying.missing {
         return Err(ShaderError::Logic(format!("Emitting reads what translating did not: {what}")));
