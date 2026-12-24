@@ -2785,7 +2785,7 @@ impl RasterizerVulkan {
         );
         zeros.mapped_span_mut()[..slice_bytes].fill(0);
         let (buffer, offset) = (zeros.buffer, zeros.offset);
-        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.request_outside_render_pass_operation_context();
         self.scheduler.record(move |cmdbuf| {
             // Earlier passes may still be reading or writing the volume.
             let clear_waits = vk::MemoryBarrier::default()
@@ -3371,7 +3371,7 @@ impl RasterizerVulkan {
                 return;
             }
             let (indirect_buffer, indirect_offset) = slots.dispatch_arguments(list_slot);
-            self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+            self.scheduler.request_outside_render_pass_operation_context();
             self.scheduler.note_compute_writes();
             let prepared_storage =
                 self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
@@ -3408,7 +3408,7 @@ impl RasterizerVulkan {
             );
             let indirect_buffer = self.buffer_cache.get_buffer(buffer).handle();
             let indirect_offset = u64::from(offset);
-            self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+            self.scheduler.request_outside_render_pass_operation_context();
             self.scheduler.note_compute_writes();
             let prepared_storage =
                 self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
@@ -3435,7 +3435,7 @@ impl RasterizerVulkan {
         if dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2] {
             return;
         }
-        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.request_outside_render_pass_operation_context();
         self.scheduler.note_compute_writes();
         let prepared_storage =
             self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
@@ -4133,7 +4133,7 @@ impl RasterizerVulkan {
         } else {
             vk::PipelineStageFlags::ALL_COMMANDS
         };
-        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.request_outside_render_pass_operation_context();
         self.scheduler.record(move |cmdbuf| {
             // Later work waits for the earlier work and sees its writes.
             let wfi_barrier = vk::MemoryBarrier::default()
