@@ -1,0 +1,210 @@
+//! The recompiler against the interpreter, with programs that are made here.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+mod made;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use made::Still;
+use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext};
+use nx2_jit::{Jit, Options};
+use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
+use nx2_types::{PAddr, VAddr};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x2000;
+
+fn jit() -> Jit {
+    Jit::new(Options::default()).expect("a processor with BMI1, BMI2 and LZCNT")
+}
+
+/// A page of code, and one of data.
+fn space_with(code: &[u32]) -> AddressSpace {
+    let space = AddressSpace::new(PhysicalMemory::new(0x2000), 39);
+    space.map(VAddr(CODE), PAddr(0), 0x1000, Permission::RX).unwrap();
+    space.map(VAddr(DATA), PAddr(0x1000), 0x1000, Permission::RW).unwrap();
+    write(&space, 0, code);
+    space
+}
+
+fn write(space: &AddressSpace, at: u64, code: &[u32]) {
+    (0..).zip(code).for_each(|(n, &word)| space.memory().write(PAddr(at + 4 * n), word));
+}
+
+fn at(pc: u64) -> ThreadContext {
+    ThreadContext { pc, ..Default::default() }
+}
+
+#[test]
+fn made_blocks_do_the_same_as_in_the_interpreter() {
+    let sums = made::compare(&jit(), &made::made(4000));
+    assert!(sums.wrong.is_empty(), "{sums}");
+}
+
+#[test]
+fn a_fault_and_a_watched_page_are_as_in_the_interpreter() {
+    // str x1, [x0]; adds x5, x1, x1; ldr x2, [x0]; ldr x3, [x4, #8]; brk #0
+    let code = [0xf900_0001, 0xab01_0025, 0xf940_0002, 0xf940_0483, 0xd420_0000];
+    let run = |core: &dyn Fn(&AddressSpace) -> Box<dyn Cpu>| {
+        let space = space_with(&code);
+        let mut cpu = core(&space);
+        let pages = PAddr(0x1000)..PAddr(0x2000);
+        space.memory().tracker().watch(pages.clone());
+        let mut t = at(CODE);
+        (t.x[0], t.x[1], t.x[4]) = (DATA, 1 << 63, 0x7000);
+        let exit = cpu.run(&mut t, 100);
+        let mut written = Vec::new();
+        space.memory().tracker().take_written(pages, |page| written.push(page));
+        (exit, t.pc, t.x, t.nzcv, written.len())
+    };
+    let expected = run(&|space| Box::new(Interpreter::new(space.clone(), Arc::new(Still))));
+    assert!(matches!(expected, (Exit::MemoryFault(_), 0x100c, _, 0x7000_0000, 1)), "{expected:?}");
+    assert_eq!(run(&|space| jit().core(space, Arc::new(Still))), expected);
+}
+
+#[test]
+fn no_address_leaves_the_address_space() {
+    // ldr x1, [x0]; ldr x1, [x0, x2]; str x1, [x0, #-8]!; ldp x1, x3, [x0, #-16]
+    for word in [0xf940_0001, 0xf862_6801, 0xf81f_8c01, 0xa97f_0c01] {
+        let space = space_with(&[word, 0xd420_0000]);
+        let jit = jit();
+        let (mut cpu, mut other) =
+            (jit.core(&space, Arc::new(Still)), Interpreter::new(space.clone(), Arc::new(Still)));
+        for bit in 0..64 {
+            for near in [-16_i64, -8, 0, 8] {
+                let mut t = at(CODE);
+                (t.x[0], t.x[1]) = ((1_u64 << bit).wrapping_add_signed(near), 7);
+                let mut expected = t.clone();
+                let exit = other.run(&mut expected, 9);
+                assert_eq!(cpu.run(&mut t, 9), exit, "{word:#x} at bit {bit} and {near}");
+                assert_eq!((t.pc, t.x), (expected.pc, expected.x));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_budget_ends_at_the_same_instruction() {
+    // add x0, x0, #1; add x1, x1, #1; cbnz x0, #-8
+    let space = space_with(&[0x9100_0400, 0x9100_0421, 0xb5ff_ffc0]);
+    let mut cpu = jit().core(&space, Arc::new(Still));
+    for budget in 0..200 {
+        let mut t = at(CODE);
+        assert_eq!(cpu.run(&mut t, budget), Exit::Preempted);
+        let done = (budget / 3, budget % 3);
+        assert_eq!(t.x[..2], [done.0 + u64::from(done.1 > 0), done.0 + u64::from(done.1 > 1)]);
+        assert_eq!(t.pc, CODE + 4 * done.1);
+    }
+}
+
+#[test]
+fn what_is_not_translated_is_counted_by_name() {
+    // add x0, x0, #1; dmb ish; brk #3
+    let space = space_with(&[0x9100_0400, 0xd503_3bbf, 0xd420_0060]);
+    let jit = jit();
+    let mut t = at(CODE);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 9), Exit::Breakpoint(3));
+    assert_eq!(jit.counts().interpreted(), [(Op::Barrier, 1)]);
+}
+
+/// Six cores run a loop that calls a function. Each time the function changes, no core runs the old one any more once it
+/// has seen the change, as a program expects that does it with IC IVAU and a flag.
+#[test]
+fn six_cores_see_changed_code() {
+    // The loop: ldar x3, [x0]; bl 0x1100; ldar x4, [x0]; sub x4, x4, x3; cbnz x4, loop; cmp x2, x3; b.ge loop; brk #1
+    // The function: movz x2, #N; ret
+    let code = [
+        0xc8df_fc03_u32,
+        0x9400_003f,
+        0xc8df_fc04,
+        0xcb03_0084,
+        0xb5ff_ff84,
+        0xeb03_005f,
+        0x54ff_ff4a,
+        0xd420_0020,
+    ];
+    let function = |n: u32| 0xd280_0002 | n << 5;
+    let space = space_with(&code);
+    write(&space, 0x100, &[function(0), 0xd65f_03c0]);
+    // The change: ic ivau, x0; brk #0
+    write(&space, 0x200, &[0xd50b_7520, 0xd420_0000]);
+    let (jit, stop) = (jit(), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            let mut cpu = jit.core(&space, Arc::new(Still));
+            let stop = &stop;
+            scope.spawn(move || {
+                let mut t = at(CODE);
+                t.x[0] = DATA;
+                while !stop.load(Ordering::Relaxed) {
+                    assert_eq!(cpu.run(&mut t, 1000), Exit::Preempted, "it ran an old function");
+                }
+            });
+        }
+        let mut cpu = jit.core(&space, Arc::new(Still));
+        for n in 1..2000 {
+            write(&space, 0x100, &[function(n)]);
+            let mut t = at(CODE + 0x200);
+            t.x[0] = CODE + 0x100;
+            assert_eq!(cpu.run(&mut t, 9), Exit::Breakpoint(0));
+            space.write(VAddr(DATA), u64::from(n)).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert!(jit.counts().blocks() > 2000);
+}
+
+#[test]
+fn unmapped_code_and_changed_permissions_are_seen() {
+    let space = space_with(&[0x9100_0400, 0xd420_0000]);
+    let mut cpu = jit().core(&space, Arc::new(Still));
+    let mut run = || cpu.run(&mut at(CODE), 9);
+    assert_eq!(run(), Exit::Breakpoint(0));
+    space.protect(VAddr(CODE), 0x1000, Permission::RW).unwrap();
+    assert!(matches!(run(), Exit::MemoryFault(_)));
+    space.protect(VAddr(CODE), 0x1000, Permission::RX).unwrap();
+    assert_eq!(run(), Exit::Breakpoint(0));
+    space.unmap(VAddr(CODE), 0x1000).unwrap();
+    assert!(matches!(run(), Exit::MemoryFault(_)));
+    // Other code at the same address.
+    write(&space, 0x1000, &[0xd420_0040]);
+    space.map(VAddr(CODE), PAddr(0x1000), 0x1000, Permission::RX).unwrap();
+    assert_eq!(run(), Exit::Breakpoint(2));
+}
+
+/// Four cores jump through a page of short blocks, with room for only a part of them.
+#[test]
+fn full_memory_starts_again() {
+    // add x0, x0, #1; b.al #4 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
+    let mut code: Vec<u32> = [0x9100_0400, 0x5400_002e].repeat(500);
+    code.extend([0xd100_0421, 0xb5ff_e0c1 & !31 | 1, 0xd420_0000]);
+    let back = (-1001_i32 as u32 & 0x7_ffff) << 5;
+    code[1001] = 0xb500_0001 | back;
+    let space = space_with(&code);
+    let options = Options { code_size: 0x8000, ..Default::default() };
+    let jit = Jit::new(options).expect("as above");
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let mut cpu = jit.core(&space, Arc::new(Still));
+            scope.spawn(move || {
+                let mut t = at(CODE);
+                t.x[1] = 20;
+                assert_eq!(cpu.run(&mut t, u64::MAX), Exit::Breakpoint(0));
+                assert_eq!(t.x[0], 20 * 500);
+            });
+        }
+    });
+    assert!(jit.counts().blocks() > 1000, "it never got full: {}", jit.counts().blocks());
+}
+
+#[test]
+fn the_checking_mode_finds_no_difference() {
+    let space =
+        space_with(&[0x9100_0400, 0xf900_0041, 0xf940_0043, 0xd100_0421, 0xb5ff_ff81, 0xd420_0000]);
+    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let mut t = at(CODE);
+    (t.x[1], t.x[2]) = (50, DATA);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 1000), Exit::Breakpoint(0));
+    assert_eq!((t.x[0], t.x[3], jit.counts().checked()), (50, 1, 51));
+}

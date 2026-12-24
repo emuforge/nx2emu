@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
@@ -36,6 +36,9 @@ struct Extent {
     permission: Permission,
 }
 
+/// Is told of an address and a size.
+type Listener = Box<dyn Fn(VAddr, u64) + Send + Sync>;
+
 /// By the first page.
 type Extents = BTreeMap<u64, Extent>;
 
@@ -46,6 +49,7 @@ pub(super) struct Inner {
     table: Table<AtomicU64>,
     extents: RwLock<Extents>,
     view: OnceLock<View>,
+    listeners: RwLock<Vec<Listener>>,
 }
 
 /// A process's address space: a handle that is cheap to clone.
@@ -63,6 +67,7 @@ impl AddressSpace {
             table: Table::new((limit / PAGE_SIZE) as usize),
             extents: RwLock::default(),
             view: OnceLock::new(),
+            listeners: RwLock::default(),
         }))
     }
 
@@ -112,6 +117,8 @@ impl AddressSpace {
         if let Some(view) = self.0.view.get() {
             view.unmap(at.0, size);
         }
+        drop(extents);
+        self.0.tell(at, size);
         Ok(())
     }
 
@@ -126,6 +133,8 @@ impl AddressSpace {
             self.0.fill_table(first, extent);
             self.0.show(first, extent, false);
         }
+        drop(extents);
+        self.0.tell(at, size);
         Ok(())
     }
 
@@ -286,11 +295,18 @@ impl AddressSpace {
         Ok(Some(found))
     }
 
+    /// Calls `listener` after memory is unmapped or its permission changes, before that call returns. It is for those
+    /// who keep something that they made from code.
+    pub fn on_change(&self, listener: impl Fn(VAddr, u64) + Send + Sync + 'static) {
+        let mut all = self.0.listeners.write().unwrap_or_else(PoisonError::into_inner);
+        all.push(Box::new(listener));
+    }
+
     /// Where address 0 of the guest is in the host, for generated code that accesses guest memory directly.
     ///
     /// The host faults where the guest may not do the access, and also where the [`Tracker`](super::Tracker) has to be
     /// told of it. After a fault, do the access with the functions here: they tell it, or return the guest's fault.
-    /// Pages that only allow execution cannot be read here.
+    /// Pages that only allow execution cannot be read here. For 128 KB on both sides of it every access faults.
     ///
     /// The address is valid for as long as this address space, and only for instructions that Rust does not see.
     #[must_use]
@@ -393,6 +409,11 @@ fn cut_out(extents: &mut Extents, range: &Range<u64>) -> Result<Vec<u64>, MapErr
 impl Inner {
     fn write(&self) -> RwLockWriteGuard<'_, Extents> {
         self.extents.write().expect("no panic under the lock")
+    }
+
+    fn tell(&self, at: VAddr, size: u64) {
+        let all = self.listeners.read().unwrap_or_else(PoisonError::into_inner);
+        all.iter().for_each(|listener| listener(at, size));
     }
 
     fn fill_table(&self, first: u64, extent: Extent) {
