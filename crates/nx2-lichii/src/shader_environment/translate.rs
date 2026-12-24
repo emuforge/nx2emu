@@ -25,7 +25,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nx2_shader::isa::{self, Field, Value};
-use nx2_shader::{ComputeSizes, HostProfile, Resource, TexelKind, TextureKind, Translation};
+use nx2_shader::{
+    AlphaTest, Comparison, ComputeSizes, HostProfile, Resource, TexelKind, TextureKind, Translation,
+};
 
 use super::log::log_warning;
 use super::shader_info::{
@@ -373,6 +375,34 @@ impl nx2_shader::Environment for Replaying<'_> {
     }
     fn tests_early(&self) -> bool {
         self.runtime_info.force_early_z
+    }
+    fn times_w(&self) -> u32 {
+        self.runtime_info.noperspective_outputs
+    }
+    fn undoes_w(&self) -> bool {
+        self.runtime_info.scaled_noperspective_inputs
+    }
+    fn alpha_test(&self) -> Option<AlphaTest> {
+        let how = match self.runtime_info.alpha_test_func? {
+            CompareFunction::Never => Comparison::Never,
+            CompareFunction::Less => Comparison::Less,
+            CompareFunction::Equal => Comparison::Equal,
+            CompareFunction::LessThanEqual => Comparison::LessEqual,
+            CompareFunction::Greater => Comparison::Greater,
+            CompareFunction::NotEqual => Comparison::NotEqual,
+            CompareFunction::GreaterThanEqual => Comparison::GreaterEqual,
+            CompareFunction::Always => return None,
+        };
+        Some(AlphaTest { how, with: self.runtime_info.alpha_test_reference.to_bits() })
+    }
+    fn has_two_sources(&self) -> bool {
+        self.runtime_info.dual_source_blend
+    }
+    fn point_size(&self) -> Option<u32> {
+        self.runtime_info.fixed_state_point_size.map(f32::to_bits)
+    }
+    fn is_y_negated(&self) -> bool {
+        self.runtime_info.y_negate
     }
     fn target(&mut self, index: u32) -> TexelKind {
         let types = &self.runtime_info.color_output_types;
@@ -976,26 +1006,14 @@ pub fn unsupported_runtime_info(
         matches!(kind, AttributeType::SignedScaled | AttributeType::UnsignedScaled)
     };
     [
-        (runtime_info.y_negate, "a negated y direction"),
-        (
-            is_fragment
-                && runtime_info.alpha_test_func.is_some_and(|func| func != CompareFunction::Always),
-            "an alpha test",
-        ),
         (
             runtime_info.convert_depth_mode && !profile.support_native_ndc,
             "depth from -1 to 1 on a device without VK_EXT_depth_clip_control",
         ),
-        (runtime_info.fixed_state_point_size.is_some_and(|size| size != 1.0), "a fixed point size"),
-        (is_fragment && runtime_info.dual_source_blend, "dual source blending"),
         (is_fragment && runtime_info.quantize_frag_depth_d24, "depth rounded to 24 bits"),
         (runtime_info.xfb_count != 0, "transform feedback"),
         (runtime_info.mesh_as_compute, "mesh programs as compute"),
         (runtime_info.generic_input_types.iter().any(scaled), "scaled integer attributes"),
-        (
-            runtime_info.noperspective_outputs != 0,
-            "outputs scaled for interpolation without perspective",
-        ),
     ]
     .into_iter()
     .filter_map(|(needed, what)| needed.then_some(what))

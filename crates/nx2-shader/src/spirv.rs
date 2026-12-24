@@ -13,11 +13,12 @@ use crate::numbers::{low_zeros, most, split};
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
 use crate::{
-    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, TextureKind,
-    Translation,
+    AlphaTest, ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind,
+    TextureKind, Translation,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod drawing;
 mod mesh;
 pub use mesh::Layout;
 
@@ -96,8 +97,11 @@ mod op {
     pub const ULessThan: u16 = 176;
     pub const SLessThan: u16 = 177;
     pub const FOrdEqual: u16 = 180;
+    pub const FOrdNotEqual: u16 = 182;
     pub const FOrdLessThan: u16 = 184;
+    pub const FOrdGreaterThan: u16 = 186;
     pub const FOrdLessThanEqual: u16 = 188;
+    pub const FOrdGreaterThanEqual: u16 = 190;
     pub const ShiftRightLogical: u16 = 194;
     pub const ShiftRightArithmetic: u16 = 195;
     pub const ShiftLeftLogical: u16 = 196;
@@ -129,6 +133,7 @@ mod op {
     pub const Branch: u16 = 249;
     pub const BranchConditional: u16 = 250;
     pub const Switch: u16 = 251;
+    pub const Kill: u16 = 252;
     pub const Return: u16 = 253;
     pub const Unreachable: u16 = 255;
     pub const GroupNonUniformAll: u16 = 334;
@@ -269,13 +274,37 @@ pub struct Kinds {
     unwritten: BTreeSet<u8>,
     /// Depth and stencil are tested before a pixel program runs.
     tests_early: bool,
+    /// Locations that a vertex program writes times the position's w. 0 when it writes none of them, or no position.
+    times_w: u32,
+    /// A pixel program's inputs in proportion on the screen come from such outputs.
+    undoes_w: bool,
+    /// Of a colour that the pixel program has.
+    alpha_test: Option<AlphaTest>,
+    /// The first two colours are the sources of one target's blending.
+    has_two_sources: bool,
+    /// The bits of the size of a point that has no other.
+    point_size: Option<u32>,
+    is_y_negated: bool,
 }
 
 impl Kinds {
     /// Asks for those that a program uses.
     pub fn of(stage: Stage, program: &Program, environment: &mut dyn Environment) -> Self {
-        let tests_early = stage == Stage::Fragment && environment.tests_early();
-        let mut kinds = Self { tests_early, ..Self::default() };
+        let is_pixel = stage == Stage::Fragment;
+        let mut kinds = Self {
+            tests_early: is_pixel && environment.tests_early(),
+            undoes_w: is_pixel && environment.undoes_w(),
+            has_two_sources: is_pixel && environment.has_two_sources(),
+            point_size: environment
+                .point_size()
+                .filter(|_| matches!(stage, Stage::Vertex | Stage::Mesh)),
+            is_y_negated: environment.is_y_negated(),
+            ..Self::default()
+        };
+        if kinds.has_two_sources {
+            kinds.targets.extend([0, 1].map(|index| (index, environment.target(index.into()))));
+        }
+        let (mut written, mut has_position) = (0_u32, false);
         for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
             match program.op(value) {
                 Op::Attribute { place: place @ 32..160, .. } if stage == Stage::Vertex => {
@@ -295,12 +324,23 @@ impl Kinds {
                         kinds.of_primitives.insert(location);
                     }
                 }
+                Op::Export(Output::Attribute(28..=31)) => has_position = true,
+                Op::Export(Output::Attribute(place @ 32..160)) => {
+                    written |= 1 << ((place - 32) / 4)
+                }
                 Op::Export(Output::Color(place)) => {
                     let ask = || environment.target(u32::from(place / 4));
                     kinds.targets.entry(place / 4).or_insert_with(ask);
                 }
                 _ => {}
             }
+        }
+        // The w of a position that is not written is 1.
+        if stage == Stage::Vertex && has_position {
+            kinds.times_w = written & environment.times_w();
+        }
+        if is_pixel && kinds.targets.get(&0) == Some(&TexelKind::Float) {
+            kinds.alpha_test = environment.alpha_test();
         }
         kinds
     }
@@ -548,12 +588,14 @@ impl Writer<'_> {
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
-        // The body of a task or mesh program is a function, so that what follows it is done by lanes that ended early, too.
-        let body = if is_mesh { self.id() } else { self.main };
+        // The body is a function where something follows it, so that lanes that ended early do that, too.
+        let has_epilogue = is_mesh || self.has_drawing_epilogue();
+        let body = if has_epilogue { self.id() } else { self.main };
         self.plain(op::Function, &[void, body, 0, kind]);
         let entry = self.id();
         self.start(entry);
         self.declare_variables();
+        self.declare_outputs();
         self.early_at = self.code.len();
         if ops(Box::new(|op| op == Op::Meet)) {
             self.declare_meetings();
@@ -578,14 +620,18 @@ impl Writer<'_> {
         if self.is_by_address() && self.resources.len() > TASK_ROW as usize {
             return Err(Error::Other("a task or mesh program has too many buffers".into()));
         }
-        if is_mesh {
+        if has_epilogue {
             let main = self.main;
             self.plain(op::Function, &[void, main, 0, kind]);
             let entry = self.id();
             self.start(entry);
             self.emit(op::FunctionCall, void, &[body]);
-            self.epilogue();
-            if self.stage == Stage::Mesh {
+            if is_mesh {
+                self.epilogue();
+            } else {
+                self.drawing_epilogue();
+            }
+            if self.stage != Stage::Task {
                 self.plain(op::Return, &[]);
             }
             self.plain(op::FunctionEnd, &[]);
@@ -1307,6 +1353,10 @@ impl Writer<'_> {
                     let y = self.on_ints(op::ShiftLeftLogical, &[y, one]);
                     self.on_ints(op::BitwiseOr, &[x, y])
                 }
+                Input::YDirection => {
+                    let y = if self.kinds.is_y_negated { -1.0_f32 } else { 1.0 };
+                    self.number(y.to_bits())
+                }
                 Input::Convergence => unreachable!("such a program is refused"),
             },
             Op::LoadConstant { bank } => {
@@ -1893,6 +1943,7 @@ impl Writer<'_> {
                 match between {
                     _ if of_primitive => {}
                     Between::Flat => put(&mut self.decorations, op::Decorate, &[variable, 14]),
+                    Between::Screen if self.kinds.undoes_w => {}
                     Between::Screen => put(&mut self.decorations, op::Decorate, &[variable, 13]),
                     Between::Space => {}
                 }
@@ -1915,6 +1966,12 @@ impl Writer<'_> {
         if place == INSTANCE {
             let first = self.attribute(FIRST_INSTANCE, what);
             return self.on_ints(op::ISub, &[loaded, first]);
+        }
+        if self.kinds.undoes_w
+            && matches!(what, Op::Attribute { place: 32.., between: Between::Screen, .. })
+            && !self.kinds.of_primitives.contains(&((place - 32) / 4))
+        {
+            return self.without_w(loaded);
         }
         if kind == int { loaded } else { self.on_ints(op::Bitcast, &[loaded]) }
     }
@@ -1944,7 +2001,13 @@ impl Writer<'_> {
                         _ => None,
                     };
                     let kind = self.kind(of.unwrap_or(TexelKind::Float));
-                    (kind, vec![(30, key.1 / 4), (31, key.1 % 4)])
+                    let (location, component) = (key.1 / 4, key.1 % 4);
+                    if self.kinds.has_two_sources && location < 2 {
+                        // Both are of location 0, and the index says which of the two it is.
+                        (kind, vec![(30, 0), (31, component), (32, location)])
+                    } else {
+                        (kind, vec![(30, location), (31, component)])
+                    }
                 }
                 3 => (float, vec![(11, 22)]),
                 _ => {
@@ -1960,6 +2023,13 @@ impl Writer<'_> {
                     Some(self.global(op::ConstantComposite, &[kind, x, y, z, w]))
                 }
                 Output::Attribute(32..) => {
+                    Some(self.global(op::Constant, &[float, unwritten(key.1 % 4)]))
+                }
+                Output::Attribute(27) => {
+                    let size = self.kinds.point_size;
+                    size.map(|size| self.global(op::Constant, &[float, size]))
+                }
+                Output::Color(0..8) if self.kinds.has_two_sources && kind == float => {
                     Some(self.global(op::Constant, &[float, unwritten(key.1 % 4)]))
                 }
                 _ => None,

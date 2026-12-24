@@ -10,8 +10,8 @@ use nx2_shader::eval::{self, Memory, Place};
 use nx2_shader::ir::{Instruction, Op, Program, Value};
 use nx2_shader::isa::assemble;
 use nx2_shader::{
-    ComputeSizes, Environment, HostProfile, Resource, Stage, TexelKind, TextureKind, Translation,
-    lift, translate,
+    AlphaTest, ComputeSizes, Environment, HostProfile, Resource, Stage, TexelKind, TextureKind,
+    Translation, lift, translate,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +22,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 mod lichii;
 #[path = "shaders/mesh.rs"]
 mod mesh;
+#[path = "shaders/state.rs"]
+mod state;
+use state::State;
 
 const LANES: usize = 32;
 /// Words that each lane reads and writes.
@@ -1915,6 +1918,7 @@ struct Drawn {
     /// The mesh registers, and the header for whole primitives.
     mesh: [u32; 3],
     of_primitives: Option<[u32; 32]>,
+    state: State,
 }
 
 /// Where memory has the bank once more, and where the bank has this address.
@@ -1970,6 +1974,24 @@ impl Environment for Drawn {
     }
     fn attribute(&mut self, location: u32) -> TexelKind {
         if location == 2 { TexelKind::Uint } else { TexelKind::Float }
+    }
+    fn times_w(&self) -> u32 {
+        self.state.times_w
+    }
+    fn undoes_w(&self) -> bool {
+        self.state.undoes_w
+    }
+    fn alpha_test(&self) -> Option<AlphaTest> {
+        self.state.alpha_test
+    }
+    fn has_two_sources(&self) -> bool {
+        self.state.has_two_sources
+    }
+    fn point_size(&self) -> Option<u32> {
+        self.state.point_size
+    }
+    fn is_y_negated(&self) -> bool {
+        self.state.is_y_negated
     }
     fn target(&mut self, index: u32) -> TexelKind {
         if index == 1 { self.second } else { TexelKind::Float }
@@ -2492,6 +2514,7 @@ fn a_triangle() {
                 second: TexelKind::Float,
                 mesh: [0; 3],
                 of_primitives: None,
+                state: State::default(),
             };
             let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
             let translation =
@@ -2624,6 +2647,7 @@ fn whole_colours_and_a_sample_mask() {
                 second,
                 mesh: [0; 3],
                 of_primitives: None,
+                state: State::default(),
             };
             let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
             let translation = translate(stage, set(stage), &mut drawn, &host);
@@ -2944,6 +2968,7 @@ fn textures() {
             second: TexelKind::Float,
             mesh: [0; 3],
             of_primitives: None,
+            state: State::default(),
         };
         let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
         let translation = translate(stage, set(stage), &mut drawn, &host).expect("a translation");

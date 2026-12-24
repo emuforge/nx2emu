@@ -72,6 +72,28 @@ pub enum TexelKind {
     Uint,
 }
 
+/// How two floats are compared. Each is false where one of them is not a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Comparison {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+}
+
+/// What the first target's alpha has to be for a pixel to be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AlphaTest {
+    /// How it is compared.
+    pub how: Comparison,
+    /// The bits of the float that it is compared with.
+    pub with: u32,
+}
+
 /// What a program can ask about the state it runs in. **Whoever implements it writes down each answer:** the
 /// translation can be used again only where all of them are the same.
 pub trait Environment {
@@ -120,6 +142,32 @@ pub trait Environment {
     }
     /// For a pixel program: depth and stencil are tested, and written, before it runs, whatever it does.
     fn tests_early(&self) -> bool {
+        false
+    }
+    /// For a vertex program: the generic outputs that the pixel program has interpolated in proportion on the screen, a bit for
+    /// each location. They are written times the position's w. That needs a pixel program with
+    /// [`Environment::undoes_w`]. A corner behind the camera is then cut off without an error, as in Lichii.
+    fn times_w(&self) -> u32 {
+        0
+    }
+    /// For a pixel program: inputs in proportion on the screen come from [`Environment::times_w`].
+    fn undoes_w(&self) -> bool {
+        false
+    }
+    /// For a pixel program: the test of its first colour's alpha, or `None` when all pass.
+    fn alpha_test(&self) -> Option<AlphaTest> {
+        None
+    }
+    /// For a pixel program: its colours 0 and 1 are the two sources of the first target's blending.
+    fn has_two_sources(&self) -> bool {
+        false
+    }
+    /// The bits of the size of a point, for a vertex or mesh program that draws points and does not write a size itself.
+    fn point_size(&self) -> Option<u32> {
+        None
+    }
+    /// Whether `SR_Y_DIRECTION` is -1, and not 1.
+    fn is_y_negated(&self) -> bool {
         false
     }
     /// What the colour target at an index holds, for the same reason.
