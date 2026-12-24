@@ -186,6 +186,35 @@ fn draws_write_the_pixels_that_a_model_works_out() {
 }
 
 #[test]
+fn a_position_without_depth_and_scale_is_a_place_on_the_screen() {
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        let vertex = "
+            ALD R0, RZ, 0x80, RZ, more=0x1
+            AST RZ, 0x70, RZ, R0, more=0x1
+            EXIT PT";
+        put_program(&bench.guest, PROGRAMS[0], vertex, [0; 32]);
+        // The depth is 0 of -1 to 1, so it is 0.5 in the target.
+        state.set(0x12cc, 1).set(0x12e8, 1).set(0x130c, 0x207);
+        let place = [8, 4, 40, 30];
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners(place, 9.0).concat()));
+        bench.guest.copy_in(PAddr(CONSTANTS + 0x10), &bytes_of(&[1.0; 4]));
+        let kind = DrawKind::Array { first: 0, count: 4 };
+        let draw = Draw { kind, topology: 7, first_instance: 0, instances: 1, inline_indices: &[] };
+        bench.renderer.draw(&mut state, &draw);
+        let inside = |i: u32| {
+            (place[0]..place[2]).contains(&(i % SIZE[0]))
+                && (place[1]..place[3]).contains(&(i / SIZE[0]))
+        };
+        let all = 0..SIZE[0] * SIZE[1];
+        let colours: Vec<u8> = all.clone().flat_map(|i| [u8::from(inside(i)) * 255; 4]).collect();
+        assert!(bench.target(COLOURS, 0, COLOUR) == colours);
+        let depths: Vec<f32> = all.map(|i| if inside(i) { 0.5 } else { 0.0 }).collect();
+        assert!(bench.target(DEPTHS, 0, vk::ImageAspectFlags::DEPTH) == bytes_of(&depths));
+    });
+}
+
+#[test]
 fn the_time_in_a_report_is_in_nanoseconds() {
     each_card(&[], |bench| {
         bench.guest.copy_in(PAddr(0), &[7; 40]);
