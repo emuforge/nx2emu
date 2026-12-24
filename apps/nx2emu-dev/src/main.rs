@@ -19,11 +19,12 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
                           [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
-                          [--inputs FILE]
+                          [--inputs FILE] [--times FILE]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
-                               what a player, from 0, holds from a time on, with the bits of the buttons in hex
+                               what a player, from 0, holds from a time on, with the bits of the buttons in hex.
+                               --times writes when the clock starts and when a picture is handed over
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
@@ -107,6 +108,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             }
             ["--inputs", name, rest @ ..] => {
                 inputs = Some(Path::new(*name));
+                rest
+            }
+            ["--times", name, rest @ ..] => {
+                machine.times = Some(nx2_core::Times::new(Path::new(*name))?);
                 rest
             }
             ["--every", number, rest @ ..] => {

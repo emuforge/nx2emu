@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, Start};
-use nx2_core::{Card, Live, hid};
+use nx2_core::{Card, Live, Times, hid};
 
 /// A game that runs.
 pub struct Game {
@@ -16,6 +16,7 @@ pub struct Game {
     /// Width for height of the last picture.
     shape: f64,
     sharing: Sharing,
+    times: Option<Times>,
 }
 
 /// Whether the renderer's pictures go to the window without a copy through memory.
@@ -45,11 +46,15 @@ impl Game {
     pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
         let title = nx2_core::open(path).map_err(|why| why.to_string())?;
         let waker = start.waker();
+        // For measuring, see `nx2_core::Times`.
+        let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
+        let times = times.transpose()?;
         let live = Live::start(
             &title,
             nx2_core::Start {
                 saves: start.folder("saves")?,
                 card: Card::default(),
+                times: times.clone(),
                 on_picture: Arc::new(move || waker.wake()),
             },
         )?;
@@ -62,7 +67,14 @@ impl Game {
             plugged,
             shape: 16.0 / 9.0,
             sharing: Sharing::Unknown,
+            times,
         }))
+    }
+
+    fn note_shown(&self) {
+        if let Some(times) = &self.times {
+            times.note("shown");
+        }
     }
 
     /// Whether the window can take the renderer's buffers. A window is there from its first picture on.
@@ -95,6 +107,7 @@ impl Game {
             screen.share(buffers.collect())?;
         }
         let Some(picture) = shared.picture else { return Ok(()) };
+        self.note_shown();
         let [width, height] = picture.size;
         self.shape = f64::from(width) / f64::from(height.max(1));
         screen.shared(SharedPicture {
@@ -152,6 +165,7 @@ impl Console for Game {
         }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
+            self.note_shown();
             self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
             screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
         }
