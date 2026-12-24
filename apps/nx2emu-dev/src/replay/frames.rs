@@ -173,6 +173,7 @@ pub fn print_images(images: &Images) {
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("images dropped to have room: {}", report.dropped);
+    println!("copies from image to image of what several have: {}", report.shared);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
     println!("{:?}", report.given);
