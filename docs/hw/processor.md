@@ -76,8 +76,13 @@ are the safety against it: an operation goes in only together with them.
 - **Registers** stay in the host's from one instruction to the next: up to eight of X and SP, and up to twelve of V. They
   are written back where a block ends and before the interpreter's function needs them.
 - **A loop** whose last jump goes to its start, and that uses no more registers than that, keeps them for all of its rounds.
+- **A block follows the usual way.** At first it goes on behind each conditional jump, and counts how often it is left at
+  each one. After 4,096 runs it is made again and goes where each jump mostly went, without counting. In a game, 65% of
+  the runs of blocks ended at a jump in their middle before, and nearly three quarters of those jumps are taken at least
+  nine times in ten. What is learned about a jump also serves other blocks, and is forgotten when its code changes.
 - **Flags** are worked out only when somebody can see them. That is looked for up to eight instructions behind each way
-  out, and an access to memory there counts, as it can fault.
+  out, and an access to memory there counts, as it can fault. Between blocks they are kept as LAHF and SETO give them, and
+  only get Arm's order when generated code comes back.
 - **What is not translated** is done by the interpreter's function. For arithmetic and vectors, the block calls it and goes
   on. `boot --jit` shows by name how often, at the end.
 - **Exclusive and atomic accesses** follow the same versions as the interpreter, with two locked instructions of the host
@@ -139,7 +144,7 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 - **The recompiler against the interpreter:** `crates/nx2-jit/tests/blocks` compares registers, flags, memory and exits
   for 4,000 made blocks. Every fourth ends with an access at a random address, which mostly faults, and every fourth has another FPCR.
   2,000 made programs with jumps and calls and 2,000 small loops run in parts of 3 to 1,000 instructions, and are compared
-  after each. Other tests are for
+  after each, also where blocks are made again after one, two or seven runs. Other tests are for
   the budget, watched pages, addresses outside of the address space, code that changes under six cores, and full memory. The
   32 programs and the list above run on it too. `cargo run --release -p nx2-jit --example probe -- compare 1000000` does
   the same with more blocks, and names the operation at which one goes wrong. Made code allows no stores to itself: what a
