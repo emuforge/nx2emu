@@ -463,16 +463,26 @@ fn read_file(path: &str) -> (String, Vec<(Case, State)>) {
     (source, records)
 }
 
-/// Prints where `ours` differs, by operation, with some examples of each.
-fn compare(mut ours: Ours, records: &[(Case, State)], examples: usize) {
+/// Prints where `ours` differs, by operation, with some examples of each. `unsure` gives the flags of FPSR that are only
+/// counted, from FPCR and FPSR.
+fn compare(
+    mut ours: Ours,
+    records: &[(Case, State)],
+    examples: usize,
+    unsure: fn(u32, u32) -> u32,
+) {
     let mut found: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
     let mut runs: BTreeMap<String, usize> = BTreeMap::new();
-    let mut different = 0;
+    let (mut different, mut flags) = (0, 0);
     for (case, theirs) in records {
         let op = format!("{:?}", decode(case.word).expect("a known instruction"));
         *runs.entry(op.clone()).or_default() += 1;
         let before = case.before();
         let (mine, _) = ours.run(case.word, &before);
+        let mut theirs = theirs.clone();
+        let unsure = unsure(theirs.fpcr, theirs.fpsr) & (mine.fpsr ^ theirs.fpsr);
+        theirs.fpsr ^= unsure;
+        flags += usize::from(unsure != 0);
         let same_registers = mine.registers().into_iter().zip(theirs.registers());
         let mut fields: Vec<_> = same_registers.filter(|(a, b)| a.1 != b.1).collect();
         let what = if theirs.status != mine.status {
@@ -526,6 +536,9 @@ fn compare(mut ours: Ours, records: &[(Case, State)], examples: usize) {
         }
     }
     println!("{} cases of {} operations, {different} differ", records.len(), runs.len());
+    if flags != 0 {
+        println!("{flags} of the others have other flags in FPSR that are not sure");
+    }
     for (what, (count, examples)) in found {
         let op = what.split(':').next().unwrap_or("");
         println!("{count:6} of {:6} {what}", runs[op]);
@@ -604,7 +617,7 @@ fn main() {
         Some("compare") => {
             let (source, records) = read_file(text(1));
             println!("Compared with {source}");
-            compare(Ours::new(), &records, number(2, 1) as usize);
+            compare(Ours::new(), &records, number(2, 1) as usize, |_, _| 0);
         }
         Some("recompiler") => {
             let (source, records) = read_file(text(1));
@@ -612,7 +625,7 @@ fn main() {
             let jit =
                 nx2_jit::Jit::new(nx2_jit::Options::default()).expect("a host that it is for");
             let ours = Ours::with(|space| jit.core(space, Arc::new(NoClock)));
-            compare(ours, &records, number(2, 1) as usize);
+            compare(ours, &records, number(2, 1) as usize, nx2_jit::unsure_flags);
             println!("{}", jit.counts());
         }
         #[cfg(target_arch = "aarch64")]

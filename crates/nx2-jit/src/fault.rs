@@ -1,4 +1,5 @@
-//! The host's signal for an access that it does not allow, when generated code did it.
+//! The host's signals for an access that it does not allow, and for a small number that the guest wants to be zero, when
+//! generated code did it.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -42,8 +43,10 @@ const POOL_NUMBERS: [i32; POOL.len()] = [
     libc::REG_R14,
 ];
 
-/// What handled the signal before.
-static BEFORE: OnceLock<libc::sigaction> = OnceLock::new();
+const SIGNALS: [i32; 2] = [libc::SIGSEGV, libc::SIGFPE];
+
+/// What handled the signals before.
+static BEFORE: OnceLock<[libc::sigaction; 2]> = OnceLock::new();
 
 /// Lets generated code return when it faults. It does nothing that a signal must not: no lock and no allocation.
 extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
@@ -65,7 +68,8 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
 }
 
 fn pass_on(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
-    match BEFORE.get() {
+    let place = SIGNALS.iter().position(|&known| known == signal);
+    match BEFORE.get().zip(place).map(|(before, place)| &before[place]) {
         Some(before) if before.sa_sigaction > libc::SIG_IGN => {
             if before.sa_flags & libc::SA_SIGINFO != 0 {
                 type Handler = extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void);
@@ -87,19 +91,19 @@ fn pass_on(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
     }
 }
 
-/// Puts the handler in place, once for the process.
+/// Puts the handlers in place, once for the process.
 pub fn catch() {
     BEFORE.get_or_init(|| {
         // SAFETY: the handler has the type that SA_SIGINFO asks for. All zeros is a valid value of the structure.
-        unsafe {
+        SIGNALS.map(|signal| unsafe {
             let mut before: libc::sigaction = std::mem::zeroed();
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_fault as *const () as usize;
             action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-            let result = libc::sigaction(libc::SIGSEGV, &raw const action, &raw mut before);
+            let result = libc::sigaction(signal, &raw const action, &raw mut before);
             assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
             before
-        }
+        })
     });
 }
 

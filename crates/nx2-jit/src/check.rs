@@ -10,7 +10,7 @@ use nx2_types::VAddr;
 
 use crate::core::{Back, Core};
 use crate::trace::Trace;
-use crate::translate::{bit, bits, sign_extend, structure_size};
+use crate::translate::{bit, bits, is_vector, sign_extend, structure_size};
 
 /// The kernel and the graphics processor can write to memory between the two runs. Then the next try is the same in both.
 const TRIES: usize = 5;
@@ -88,11 +88,12 @@ fn generated(
         };
         for _ in 0..count {
             done += 1;
+            let arithmetic = core.word(t.pc).and_then(decode).is_some_and(is_vector);
             let exit = core.interpreter.run(t, 1);
             if exit != Exit::Preempted {
                 return (Some(exit), done);
             }
-            if matches!(back, Back::Fault) {
+            if matches!(back, Back::Fault) && !arithmetic {
                 return (None, done);
             }
         }
@@ -157,7 +158,7 @@ fn differences(
         ("SP", now.sp == t.sp),
         ("NZCV", now.nzcv == t.nzcv),
         ("V", now.v == t.v),
-        ("FPSR", now.fpsr == t.fpsr),
+        ("FPSR", (now.fpsr ^ t.fpsr) & !crate::unsure_flags(t.fpcr, t.fpsr) == 0),
         ("memory", stores()),
     ]
     .into_iter()

@@ -60,7 +60,7 @@ relies on it: others can take its head and put it back meanwhile, with another e
 ## The recompiler
 
 `nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It needs Linux and a
-processor with BMI1, BMI2, LZCNT, SSE4.1 and FMA. `nx2emu-dev boot FILE --jit` uses it.
+processor with BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2 and FMA. `nx2emu-dev boot FILE --jit` uses it.
 
 **Why our own emitter.** Ours and one with Cranelift ran the same blocks in the same small recompiler, on a busy
 computer, three rounds each. In a game's start, ours took 108 to 132 ns to translate an instruction, and Cranelift 7,000 to
@@ -69,18 +69,29 @@ in registers and flags. The code was 19% to 26% smaller, and there is one large 
 two translators, and not of what Cranelift can do at best. The risk of our own is a mistake with registers. The made blocks
 are the safety against it: an operation goes in only together with them.
 
-- **What is not translated** runs in the interpreter for that one instruction, and is counted by its name. `boot --jit`
-  shows the counts at the end.
-- **Floating point** uses the host's instructions while FPCR is 0, and the host's flags become those of FPSR. A result
-  that is NaN or the smallest normal number is done again by the interpreter: which NaN comes out, and whether the other
-  was an underflow, is not the same on both processors.
+- **A block follows the program:** over a jump to where it goes, into a function and back out of it, and on behind a
+  conditional jump forward. It ends at a conditional jump back, or at the eighth conditional jump. The way out in the
+  middle writes back only what has changed until there.
+- **A loop** whose last jump goes to its start, and that uses at most nine registers, keeps them in the host's for all of
+  its rounds.
+- **Flags** are worked out only when somebody can see them. That is looked for up to eight instructions behind each way
+  out, and an access to memory there counts, as it can fault.
+- **What is not translated** is done by the interpreter's function. For arithmetic and vectors, the block calls it and goes
+  on. `boot --jit` shows by name how often, at the end.
+- **Exclusive and atomic accesses** call the interpreter's function too, so that there is one monitor.
+- **Floating point** uses the host's instructions, with FPCR's rounding and its small numbers as zero, and the host's flags
+  become those of FPSR. The interpreter's function does it when the result is NaN, infinite or the smallest normal number:
+  which NaN comes out, and whether the last was an underflow, is not the same on both processors, and the host says
+  nothing of a small number times infinity. A small operand that is to be zero stops the host, and the interpreter does
+  that instruction.
 - **One code cache for all cores of an address space.** Blocks go to the next one through a slot each, and a jump to a
   register looks into a table that each core has.
 - **Memory** is accessed through `AddressSpace::host_view`. An address is checked before its first use in a block, as the
   guest's 64 bits could otherwise reach memory of the host. When the host faults, the registers are brought to where they
   were before the instruction, and the interpreter does it: it tells the renderer's tracker, or gives the guest's fault.
 - **Changed code:** IC IVAU, an unmapping and a change of permission take blocks away. No core starts such a block
-  after that. One that is in it comes to its end first, as on a console before its next ISB.
+  after that. One that is in it comes to its end first, or to the end of a loop's round, as on a console before its next
+  ISB.
 
 **Where it differs from the interpreter:**
 
@@ -88,6 +99,10 @@ are the safety against it: an operation goes in only together with them.
   whole budget later (100,000 instructions). The interpreter looks at each instruction.
 - When a store of two registers crosses into a page that does not allow it, the first part can be written already. The fault
   and the registers are the same.
+- When FPCR wants small numbers to be zero, four flags of FPSR can differ: a result that became zero is also inexact, a
+  small operand next to NaN or an infinite one is not told, and one that is small can bring the flags for an invalid
+  operation or a division by zero. All results are the same. `nx2_jit::unsure_flags` says when.
+- When the instructions of a run are used up, NZCV can be old if the program overwrites it before it reads it.
 - A store is seen by other cores later than a load behind it, as Arm allows. The interpreter never shows that.
 
 ## Where the facts are from
@@ -114,14 +129,17 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 - **A list without locks** under four threads, 100,000 rounds each, never has one element in two threads. A version that
   compared only the value broke it in 10 of 10 runs.
 - **The recompiler against the interpreter:** `crates/nx2-jit/tests/blocks` compares registers, flags, memory and exits
-  for 4,000 made blocks. Every fourth ends with an access at a random address, which mostly faults. Other tests are for
+  for 4,000 made blocks. Every fourth ends with an access at a random address, which mostly faults, and every fourth has another FPCR.
+  2,000 made programs with jumps and calls and 2,000 small loops run in parts of 3 to 1,000 instructions, and are compared
+  after each. Other tests are for
   the budget, watched pages, addresses outside of the address space, code that changes under six cores, and full memory. The
   32 programs and the list above run on it too. `cargo run --release -p nx2-jit --example probe -- compare 1000000` does
   the same with more blocks, and names the operation at which one goes wrong. Made code allows no stores to itself: what a
   block does that changes itself without IC IVAU is open, and there the two differ.
 - **In a game:** `nx2emu-dev boot FILE --check-jit` runs each block in both, and stops at the first difference in
   registers, flags, stores or exits. Only one of the six cores runs at a time then. It does not see what depends on the
-  order between cores, nor links, as each block ends there.
+  order between cores, nor links, as each block ends there. Exclusive accesses are left to the interpreter, as a store
+  of this kind works only once.
 - The `blocks` example counts what a game's start runs and records its most frequent blocks as input for `probe`. Such a
   file has the game's code, and never goes into the repository.
 
@@ -135,6 +153,9 @@ the first line runs them on its own processor, and the second shows on any compu
 cargo run --release -p nx2-jit --example vectors -- run RESULTS
 cargo run --release -p nx2-jit --example vectors -- compare RESULTS 3
 ```
+
+`vectors recompiler RESULTS` compares the recompiler with such a file, and `vectors words RESULTS WORDS 8 1` makes one with
+cases for a list of instruction words, which `blocks words` counts in a game.
 
 RESULTS says what the processor has, what was not run and why, and which instructions it refused. Branches, WFE and WFI
 are never run this way. `crates/nx2-jit/examples/vectors/pack.sh vectors.tar` packs only the crates that this needs, for
