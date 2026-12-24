@@ -10,7 +10,7 @@ use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Reply, Signal};
 use nx2_types::{COUNTER_HZ, Clock, ResultCode};
 
 use crate::framework::{
-    Answer, Call, Command, Interface, Out, done, event, fixed, named, real, results,
+    Answer, Call, Command, Interface, Out, Params, done, event, fixed, guess, named, real, results,
 };
 use crate::graphics::Pieces;
 use crate::saves::lock;
@@ -139,6 +139,27 @@ impl Style {
             _ => None,
         }
     }
+
+    /// Its number in the handles of motors and sensors.
+    fn number(self) -> u8 {
+        match self {
+            Self::Full => 3,
+            Self::TwoHalves => 5,
+        }
+    }
+}
+
+/// The players, the console itself (32) and one that is not known (16).
+const PLACES: usize = PLAYERS + 2;
+
+/// Where a player's part is in the memory, and what was set for it here.
+fn place(player: u32) -> Result<usize, ResultCode> {
+    match player {
+        0..=7 => Ok(player as usize),
+        32 => Ok(PLAYERS),
+        16 => Ok(PLAYERS + 1),
+        _ => Err(BAD_PLAYER),
+    }
 }
 
 /// One game's memory.
@@ -171,7 +192,7 @@ impl View {
     }
 
     /// Writes what does not change while a controller is there.
-    fn connect(&mut self, player: usize, style: Option<Style>) {
+    fn connect(&mut self, player: usize, style: Option<Style>, single: bool) {
         /// The colors of a controller's body and buttons, which are ours.
         const COLORS: [u64; 2] = [0xff2d_2d2d, 0xffe6_e6e6];
         const NO_COLOR: u64 = 2;
@@ -195,7 +216,7 @@ impl View {
         self.memory.write(at + 0x4198, battery[0] << 32);
         self.memory.write(at + 0x41a0, battery[1] | battery[2] << 32);
         // Last, as a game looks at this first.
-        self.memory.write(at, bit);
+        self.memory.write(at, bit | u64::from(single) << 32);
         self.shown[player] = style;
     }
 
@@ -271,6 +292,28 @@ impl View {
     }
 }
 
+/// What a game set for each player's sensor of motion.
+#[derive(Clone, Copy)]
+struct Sensor {
+    on: bool,
+    fused: bool,
+    fusion: [f32; 2],
+    drift: u32,
+}
+
+impl Sensor {
+    /// From a console, by Lichii.
+    const FUSION: [f32; 2] = [0.03, 0.4];
+    const STANDARD_DRIFT: u32 = 1;
+    const NEW: Self =
+        Self { on: true, fused: true, fusion: Self::FUSION, drift: Self::STANDARD_DRIFT };
+}
+
+/// Which motor: the number of a style, a player, and left (0) or right (1).
+type Motor = [u8; 3];
+/// How strong and how fast the low part is, and the high part, as floats.
+type Shaking = [u8; 16];
+
 /// What a player does.
 enum Input {
     Pad(usize, Option<Pad>),
@@ -300,6 +343,18 @@ struct State {
     clock: Option<Arc<dyn Clock>>,
     /// What is still to come, by time in ticks of the console's clock.
     coming: VecDeque<(u64, Input)>,
+    /// Which player of the game each player of the front end is.
+    seats: [usize; PLAYERS],
+    /// The game disconnected it. It comes back when a button changes.
+    asleep: [bool; PLAYERS],
+    /// By the places of [`place`].
+    single: [bool; PLACES],
+    sensors: [Sensor; PLACES],
+    protected: [bool; PLACES],
+    handheld: u64,
+    may_shake: bool,
+    /// What the game last sent to each motor.
+    shaking: BTreeMap<Motor, Shaking>,
 }
 
 impl State {
@@ -326,7 +381,11 @@ impl State {
             } else {
                 self.due[1] += EACH[1];
                 self.numbers[1] += 1;
-                self.each_pad(|view, player, pad| view.turn(player, &pad.motion, self.numbers[1]));
+                self.each_pad(|view, player, pad| {
+                    let motion =
+                        if self.sensors[player].on { pad.motion } else { Motion::default() };
+                    view.turn(player, &motion, self.numbers[1]);
+                });
             }
         }
     }
@@ -335,8 +394,12 @@ impl State {
     fn take(&mut self, input: Input) -> Vec<Arc<dyn Signal>> {
         match input {
             Input::Pad(player, pad) => {
-                if let Some(place) = self.pads.get_mut(player) {
-                    let other = place.is_some() != pad.is_some();
+                if let Some(&player) = self.seats.get(player) {
+                    let place = &mut self.pads[player];
+                    let buttons = |pad: &Option<Pad>| pad.map(|pad| pad.buttons);
+                    let wakes = self.asleep[player] && buttons(place) != buttons(&pad);
+                    let other = wakes || place.is_some() != pad.is_some();
+                    self.asleep[player] &= !wakes;
                     *place = pad;
                     if other {
                         return self.show();
@@ -362,6 +425,26 @@ impl State {
         }
     }
 
+    /// The controller of a player, unless the game disconnected it.
+    fn style(&self, player: usize) -> Option<Style> {
+        let known = self.players.contains(&(player as u32));
+        let there = known && self.pads[player].is_some() && !self.asleep[player];
+        Style::of(self.styles).filter(|_| there)
+    }
+
+    /// Whether a motor's controller is there, as the kind that the handle names.
+    fn has(&self, [style, player, _]: Motor) -> bool {
+        let there = (usize::from(player) < PLAYERS).then(|| self.style(player.into())).flatten();
+        there.map(Style::number) == Some(style)
+    }
+
+    /// Takes what a motor should do.
+    fn shake(&mut self, motor: Motor, how: Shaking) {
+        if self.has(motor) {
+            self.shaking.insert(motor, how);
+        }
+    }
+
     /// Adds a state of buttons and touches. A finger is new in its first state, and has one more when it is gone.
     fn press(&mut self) {
         const NEW: u32 = 1;
@@ -380,13 +463,12 @@ impl State {
     /// Makes the memory say who is there, and returns whom to tell.
     fn show(&mut self) -> Vec<Arc<dyn Signal>> {
         let mut changed = [false; PLAYERS];
-        let style = Style::of(self.styles);
+        let styles: [_; PLAYERS] = std::array::from_fn(|player| self.style(player));
         for view in self.views.values_mut() {
             for (player, changed) in changed.iter_mut().enumerate() {
-                let wanted = self.pads[player].is_some() && self.players.contains(&(player as u32));
-                let wanted = style.filter(|_| wanted);
+                let wanted = styles[player];
                 if view.shown[player] != wanted {
-                    view.connect(player, wanted);
+                    view.connect(player, wanted, self.single[player]);
                     *changed = true;
                 }
             }
@@ -424,6 +506,14 @@ impl Pads {
             known: Vec::new(),
             clock: None,
             coming: VecDeque::new(),
+            seats: std::array::from_fn(|player| player),
+            asleep: [false; PLAYERS],
+            single: [false; PLACES],
+            sensors: [Sensor::NEW; PLACES],
+            protected: [false; PLACES],
+            handheld: 0,
+            may_shake: true,
+            shaking: BTreeMap::new(),
         };
         Self { state: Arc::new(Mutex::new(state)), alone }
     }
@@ -541,10 +631,7 @@ impl Controllers {
     /// Signalled when a player's controller comes, goes or is another one, and once at the start.
     fn style_event(&mut self, call: &mut Call<'_>) -> Answer {
         let player = call.params().u32()?;
-        // The players, one that is not known (16), and the console itself (32).
-        if !matches!(player, 0..=7 | 16 | 32) {
-            return Err(BAD_PLAYER.into());
-        }
+        place(player)?;
         let mut state = self.0.state();
         if let Some(known) = state.known.iter().find(|known| known.player == player) {
             return event(known.event);
@@ -568,13 +655,284 @@ impl Controllers {
     fn hold(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u64(self.0.state().hold.into()).reply()
     }
-    /// The lists of motion are always written.
-    fn motion(&mut self, _: &mut Call<'_>) -> Answer {
+    /// The controller is gone for the game until its player presses or lets go of a button.
+    fn disconnect(&mut self, call: &mut Call<'_>) -> Answer {
+        let place = place(call.params().u32()?)?;
+        self.0.change(|state| {
+            if let Some(asleep) = state.asleep.get_mut(place) {
+                *asleep = true;
+            }
+        });
         done()
     }
-    /// No controller shakes yet.
-    fn vibrate(&mut self, _: &mut Call<'_>) -> Answer {
+    /// The four lights that say which player a controller is.
+    fn lights(&mut self, call: &mut Call<'_>) -> Answer {
+        const LIGHTS: [u64; PLAYERS] = [0b1, 0b11, 0b111, 0b1111, 0b1001, 0b101, 0b1101, 0b110];
+        let player = call.params().u32()? as usize;
+        Out::new().u64(LIGHTS.get(player).copied().unwrap_or(0)).reply()
+    }
+    /// Whether the two halves of a player's controller are two controllers. A gamepad is one, and stays one.
+    fn set_single(&mut self, call: &Call<'_>, single: bool) -> Result<(), ResultCode> {
+        let place = place(call.params().u32()?)?;
+        self.0.change(|state| {
+            state.single[place] = single;
+            for view in state.views.values() {
+                let at = PADS + place as u64 * PAD;
+                let style = view.memory.read(at) & 0xffff_ffff;
+                view.memory.write(at, style | u64::from(single) << 32);
+            }
+        });
+        let state = self.0.state();
+        if single && place < PLAYERS && state.style(place) == Some(Style::TwoHalves) {
+            call.journal.once("hid: a pair of halves is not made into two controllers".into());
+        }
+        Ok(())
+    }
+    fn single(&mut self, call: &mut Call<'_>) -> Answer {
+        self.set_single(call, true)?;
         done()
+    }
+    /// Whether the other half is another player now, and which.
+    fn single_with_place(&mut self, call: &mut Call<'_>) -> Answer {
+        self.set_single(call, true)?;
+        Out::new().bool(false).u32(0).reply()
+    }
+    fn dual(&mut self, call: &mut Call<'_>) -> Answer {
+        self.set_single(call, false)?;
+        done()
+    }
+    /// Only two halves can become one, and there are none here.
+    fn merge(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        place(params.u32()?)?;
+        place(params.u32()?)?;
+        Err(NOT_HALVES.into())
+    }
+    fn set_handheld(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let (_, mode) = (params.i64()?, params.i64()?);
+        let mode = u64::try_from(mode).ok().filter(|mode| *mode < 3).ok_or(results::UNKNOWN)?;
+        self.0.state().handheld = mode;
+        done()
+    }
+    fn handheld(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(self.0.state().handheld).reply()
+    }
+    /// Two players change their controllers.
+    fn swap(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let (one, other) = (place(params.u32()?)?, place(params.u32()?)?);
+        if one >= PLAYERS || other >= PLAYERS {
+            return done();
+        }
+        let mut state = self.0.state();
+        state.pads.swap(one, other);
+        state.asleep.swap(one, other);
+        for seat in &mut state.seats {
+            *seat = match *seat {
+                seat if seat == one => other,
+                seat if seat == other => one,
+                seat => seat,
+            };
+        }
+        let mut tell = state.show();
+        let known = state.known.iter();
+        let both = known.filter(|k| [one, other].contains(&(k.player as usize)));
+        tell.extend(both.map(|k| k.signal.clone()));
+        drop(state);
+        tell.iter().for_each(|signal| signal.signal());
+        done()
+    }
+    fn protect(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let on = params.bool()?;
+        let place = place(params.u32()?)?;
+        self.0.state().protected[place] = on;
+        done()
+    }
+    fn is_protected(&mut self, call: &mut Call<'_>) -> Answer {
+        let place = place(call.params().u32()?)?;
+        Out::new().bool(self.0.state().protected[place]).reply()
+    }
+    /// Since version 2 of the console's software the mode is always this one.
+    fn communication(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(3).reply()
+    }
+    fn no(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bool(false).reply()
+    }
+    /// Nothing is made of touches, so the list stays empty.
+    fn gestures(&mut self, call: &mut Call<'_>) -> Answer {
+        call.journal.once("hid: gestures are not recognised".into());
+        done()
+    }
+
+    /// The sensor that a handle names: a style, a player, and which of two.
+    fn sensor<T>(
+        &self,
+        params: &mut Params<'_>,
+        change: impl FnOnce(&mut Sensor, &mut Params<'_>) -> Result<T, ResultCode>,
+    ) -> Result<T, ResultCode> {
+        let [_, player, index, _] = params.bytes::<4>(4)?;
+        let place = place(player.into())?;
+        if index > 2 {
+            return Err(BAD_SENSOR);
+        }
+        change(&mut self.0.state().sensors[place], params)
+    }
+    fn start_motion(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |sensor, _| {
+            sensor.on = true;
+            Ok(())
+        })?;
+        done()
+    }
+    /// From then on the states are those of one that lies on a table.
+    fn stop_motion(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |sensor, _| {
+            sensor.on = false;
+            Ok(())
+        })?;
+        done()
+    }
+    fn is_fused(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bool(self.sensor(&mut call.params(), |sensor, _| Ok(sensor.fused))?).reply()
+    }
+    /// The front end gives motion that is fused already. What a game sets is kept for it, here and below.
+    fn fuse(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let on = params.bool()?;
+        self.sensor(&mut params, |sensor, _| {
+            sensor.fused = on;
+            Ok(())
+        })?;
+        done()
+    }
+    fn set_fusion(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |sensor, params| {
+            let fusion = [params.f32()?, params.f32()?];
+            if !(0. ..=1.).contains(&fusion[0]) {
+                return Err(BAD_FUSION);
+            }
+            sensor.fusion = fusion;
+            Ok(())
+        })?;
+        done()
+    }
+    fn fusion(&mut self, call: &mut Call<'_>) -> Answer {
+        let [one, two] = self.sensor(&mut call.params(), |sensor, _| Ok(sensor.fusion))?;
+        Out::new().f32(one).f32(two).reply()
+    }
+    fn reset_fusion(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |sensor, _| {
+            (sensor.fused, sensor.fusion) = (true, Sensor::FUSION);
+            Ok(())
+        })?;
+        done()
+    }
+    fn set_drift(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |sensor, params| {
+            sensor.drift = params.u32()?;
+            Ok(())
+        })?;
+        done()
+    }
+    fn drift(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().u32(self.sensor(&mut call.params(), |sensor, _| Ok(sensor.drift))?).reply()
+    }
+    fn reset_drift(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |it, _| {
+            it.drift = Sensor::STANDARD_DRIFT;
+            Ok(())
+        })?;
+        done()
+    }
+    /// It does not turn.
+    fn at_rest(&mut self, call: &mut Call<'_>) -> Answer {
+        let [_, player, _, _] = call.params().bytes::<4>(4)?;
+        let on = self.sensor(&mut call.params(), |sensor, _| Ok(sensor.on))?;
+        let pad = self.0.state().pads.get(usize::from(player)).copied().flatten();
+        let turns = pad.is_some_and(|pad| pad.motion.turning != [0.; 3]);
+        Out::new().bool(!(on && turns)).reply()
+    }
+    fn no_sensor_update(&mut self, call: &mut Call<'_>) -> Answer {
+        self.sensor(&mut call.params(), |_, _| Ok(()))?;
+        Out::new().bool(false).reply()
+    }
+
+    fn motor_info(&mut self, call: &mut Call<'_>) -> Answer {
+        let [style, _, index] = motor(call.params().bytes::<4>(4)?)?;
+        // What kind of motor, and on which side.
+        let kind = match style {
+            3..=7 => 1,
+            8 => 2,
+            13 => 3,
+            _ => 0,
+        };
+        let side = if kind == 1 && index < 2 { u32::from(index) + 1 } else { 0 };
+        Out::new().u32(kind).u32(side).reply()
+    }
+    /// What a motor should do is kept for the game. No host's controller shakes yet.
+    fn shake(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let motor = motor(params.bytes::<4>(4)?)?;
+        self.0.state().shake(motor, params.bytes::<16>(4)?);
+        done()
+    }
+    fn shakes(&mut self, call: &mut Call<'_>) -> Answer {
+        let motor = motor(call.params().bytes::<4>(4)?)?;
+        let how = self.0.state().shaking.get(&motor).copied().unwrap_or_else(|| {
+            let still = [0_f32, 160., 0., 320.].map(f32::to_le_bytes);
+            std::array::from_fn(|n| still[n / 4][n % 4])
+        });
+        Out::new().bytes(4, &how).reply()
+    }
+    fn shake_all(&mut self, call: &mut Call<'_>) -> Answer {
+        let (handles, how) = (call.read(0)?, call.read(1)?);
+        let (handles, how) = (handles.as_chunks::<4>().0, how.as_chunks::<16>().0);
+        if handles.len() != how.len() {
+            return Err(NOT_AS_MANY.into());
+        }
+        for (handle, how) in handles.iter().zip(how) {
+            self.0.state().shake(motor(*handle)?, *how);
+        }
+        done()
+    }
+    /// The same with a mode, which nothing uses. As in Lichii, a handle that is not known is no error.
+    fn shake_all_in_mode(&mut self, call: &mut Call<'_>) -> Answer {
+        let (Ok(handles), Ok(how)) = (call.read(0), call.read(1)) else { return done() };
+        for (handle, how) in handles.as_chunks::<4>().0.iter().zip(how.as_chunks::<16>().0) {
+            if let Ok(motor) = motor(*handle) {
+                self.0.state().shake(motor, *how);
+            }
+        }
+        done()
+    }
+    fn permit(&mut self, call: &mut Call<'_>) -> Answer {
+        self.0.state().may_shake = call.params().bool()?;
+        done()
+    }
+    fn is_permitted(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bool(self.0.state().may_shake).reply()
+    }
+    /// For the motors of other controllers, which are never there.
+    fn shake_other(&mut self, call: &mut Call<'_>) -> Answer {
+        motor(call.params().bytes::<4>(4)?)?;
+        done()
+    }
+    fn shake_simply(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        params.bool()?;
+        motor(params.bytes::<4>(4)?)?;
+        done()
+    }
+    fn shakes_other(&mut self, call: &mut Call<'_>) -> Answer {
+        motor(call.params().bytes::<4>(4)?)?;
+        Out::new().u64(0).reply()
+    }
+    fn is_mounted(&mut self, call: &mut Call<'_>) -> Answer {
+        let motor = motor(call.params().bytes::<4>(4)?)?;
+        Out::new().bool(self.0.state().has(motor)).reply()
     }
     fn vibration_list(&mut self, call: &mut Call<'_>) -> Answer {
         call.session(VibrationList)
@@ -582,16 +940,32 @@ impl Controllers {
 }
 
 const BAD_PLAYER: ResultCode = ResultCode::new(202, 709);
+const BAD_SENSOR: ResultCode = ResultCode::new(202, 107);
+const BAD_FUSION: ResultCode = ResultCode::new(202, 423);
+const NOT_HALVES: ResultCode = ResultCode::new(202, 601);
+const NOT_AS_MANY: ResultCode = ResultCode::new(202, 131);
+
+/// The motor that a handle names.
+fn motor([style, player, index, _]: [u8; 4]) -> Result<Motor, ResultCode> {
+    if !matches!(style, 3..=8 | 13 | 32 | 33) {
+        return Err(ResultCode::new(202, 122));
+    }
+    place(player.into()).map_err(|_| ResultCode::new(202, 123))?;
+    if index > 2 {
+        return Err(ResultCode::new(202, 124));
+    }
+    Ok([style, player, index])
+}
 
 impl Interface for Controllers {
     const NAME: &'static str = "hid";
     const CMIF: &'static [Command<Self>] = &[
         real(0, "CreateAppletResource", 8, 0, Self::create),
-        named(1, "ActivateDebugPad"),
+        fixed(1, "ActivateDebugPad", 8, 0, Self::nothing),
         real(11, "ActivateTouchScreen", 8, 0, Self::nothing),
-        named(21, "ActivateMouse"),
+        fixed(21, "ActivateMouse", 8, 0, Self::nothing),
         named(26, "ActivateDebugMouse"),
-        named(31, "ActivateKeyboard"),
+        fixed(31, "ActivateKeyboard", 8, 0, Self::nothing),
         named(32, "SendKeyboardLockKeyEvent"),
         named(40, "AcquireXpadIdEventHandle"),
         named(41, "ReleaseXpadIdEventHandle"),
@@ -600,64 +974,64 @@ impl Interface for Controllers {
         named(56, "ActivateJoyXpad"),
         named(58, "GetJoyXpadLifoHandle"),
         named(59, "GetJoyXpadIds"),
-        named(60, "ActivateSixAxisSensor"),
-        named(61, "DeactivateSixAxisSensor"),
+        fixed(60, "ActivateSixAxisSensor", 4, 0, Self::nothing),
+        fixed(61, "DeactivateSixAxisSensor", 4, 0, Self::nothing),
         named(62, "GetSixAxisSensorLifoHandle"),
         named(63, "ActivateJoySixAxisSensor"),
         named(64, "DeactivateJoySixAxisSensor"),
         named(65, "GetJoySixAxisSensorLifoHandle"),
-        real(66, "StartSixAxisSensor", 16, 0, Self::motion),
-        named(67, "StopSixAxisSensor"),
-        named(68, "IsSixAxisSensorFusionEnabled"),
-        named(69, "EnableSixAxisSensorFusion"),
-        named(70, "SetSixAxisSensorFusionParameters"),
-        named(71, "GetSixAxisSensorFusionParameters"),
-        named(72, "ResetSixAxisSensorFusionParameters"),
+        real(66, "StartSixAxisSensor", 16, 0, Self::start_motion),
+        real(67, "StopSixAxisSensor", 16, 0, Self::stop_motion),
+        real(68, "IsSixAxisSensorFusionEnabled", 16, 1, Self::is_fused),
+        real(69, "EnableSixAxisSensorFusion", 16, 0, Self::fuse),
+        real(70, "SetSixAxisSensorFusionParameters", 24, 0, Self::set_fusion),
+        real(71, "GetSixAxisSensorFusionParameters", 16, 8, Self::fusion),
+        real(72, "ResetSixAxisSensorFusionParameters", 16, 0, Self::reset_fusion),
         named(73, "SetAccelerometerParameters"),
         named(74, "GetAccelerometerParameters"),
         named(75, "ResetAccelerometerParameters"),
         named(76, "SetAccelerometerPlayMode"),
         named(77, "GetAccelerometerPlayMode"),
         named(78, "ResetAccelerometerPlayMode"),
-        named(79, "SetGyroscopeZeroDriftMode"),
-        named(80, "GetGyroscopeZeroDriftMode"),
-        named(81, "ResetGyroscopeZeroDriftMode"),
-        named(82, "IsSixAxisSensorAtRest"),
-        named(83, "IsFirmwareUpdateAvailableForSixAxisSensor"),
+        real(79, "SetGyroscopeZeroDriftMode", 16, 0, Self::set_drift),
+        real(80, "GetGyroscopeZeroDriftMode", 16, 4, Self::drift),
+        real(81, "ResetGyroscopeZeroDriftMode", 16, 0, Self::reset_drift),
+        real(82, "IsSixAxisSensorAtRest", 16, 1, Self::at_rest),
+        fixed(83, "IsFirmwareUpdateAvailableForSixAxisSensor", 16, 1, Self::no_sensor_update),
         named(84, "EnableSixAxisSensorUnalteredPassthrough"),
         named(85, "IsSixAxisSensorUnalteredPassthroughEnabled"),
         named(86, "StoreSixAxisSensorCalibrationParameter"),
         named(87, "LoadSixAxisSensorCalibrationParameter"),
         named(88, "GetSixAxisSensorIcInformation"),
         named(89, "ResetIsSixAxisSensorDeviceNewlyAssigned"),
-        named(91, "ActivateGesture"),
+        fixed(91, "ActivateGesture", 16, 0, Self::gestures),
         named(92, "SetGestureOutputRanges"),
         real(100, "SetSupportedNpadStyleSet", 16, 0, Self::set_styles),
         real(101, "GetSupportedNpadStyleSet", 8, 4, Self::styles),
         real(102, "SetSupportedNpadIdType", 8, 0, Self::set_players),
         real(103, "ActivateNpad", 8, 0, Self::nothing),
-        named(104, "DeactivateNpad"),
+        fixed(104, "DeactivateNpad", 8, 0, Self::nothing),
         real(106, "AcquireNpadStyleSetUpdateEventHandle", 24, 0, Self::style_event),
-        named(107, "DisconnectNpad"),
-        named(108, "GetPlayerLedPattern"),
+        real(107, "DisconnectNpad", 16, 0, Self::disconnect),
+        real(108, "GetPlayerLedPattern", 4, 8, Self::lights),
         real(109, "ActivateNpadWithRevision", 16, 0, Self::nothing),
         real(120, "SetNpadJoyHoldType", 16, 0, Self::set_hold),
         real(121, "GetNpadJoyHoldType", 8, 8, Self::hold),
-        named(122, "SetNpadJoyAssignmentModeSingleByDefault"),
-        named(123, "SetNpadJoyAssignmentModeSingle"),
-        named(124, "SetNpadJoyAssignmentModeDual"),
-        named(125, "MergeSingleJoyAsDualJoy"),
-        named(126, "StartLrAssignmentMode"),
-        named(127, "StopLrAssignmentMode"),
-        named(128, "SetNpadHandheldActivationMode"),
-        named(129, "GetNpadHandheldActivationMode"),
-        named(130, "SwapNpadAssignment"),
-        named(131, "IsUnintendedHomeButtonInputProtectionEnabled"),
-        named(132, "EnableUnintendedHomeButtonInputProtection"),
-        named(133, "SetNpadJoyAssignmentModeSingleWithDestination"),
-        named(134, "SetNpadAnalogStickUseCenterClamp"),
-        named(135, "SetNpadCaptureButtonAssignment"),
-        named(136, "ClearNpadCaptureButtonAssignment"),
+        real(122, "SetNpadJoyAssignmentModeSingleByDefault", 16, 0, Self::single),
+        real(123, "SetNpadJoyAssignmentModeSingle", 24, 0, Self::single),
+        real(124, "SetNpadJoyAssignmentModeDual", 16, 0, Self::dual),
+        real(125, "MergeSingleJoyAsDualJoy", 16, 0, Self::merge),
+        fixed(126, "StartLrAssignmentMode", 8, 0, Self::nothing),
+        fixed(127, "StopLrAssignmentMode", 8, 0, Self::nothing),
+        real(128, "SetNpadHandheldActivationMode", 16, 0, Self::set_handheld),
+        real(129, "GetNpadHandheldActivationMode", 8, 8, Self::handheld),
+        real(130, "SwapNpadAssignment", 16, 0, Self::swap),
+        real(131, "IsUnintendedHomeButtonInputProtectionEnabled", 16, 1, Self::is_protected),
+        real(132, "EnableUnintendedHomeButtonInputProtection", 16, 0, Self::protect),
+        real(133, "SetNpadJoyAssignmentModeSingleWithDestination", 24, 8, Self::single_with_place),
+        fixed(134, "SetNpadAnalogStickUseCenterClamp", 16, 0, Self::nothing),
+        fixed(135, "SetNpadCaptureButtonAssignment", 24, 0, Self::nothing),
+        fixed(136, "ClearNpadCaptureButtonAssignment", 8, 0, Self::nothing),
         named(137, "Unknown137"),
         named(138, "Unknown138"),
         named(139, "Unknown139"),
@@ -665,21 +1039,21 @@ impl Interface for Controllers {
         named(150, "Unknown150"),
         named(151, "Unknown151"),
         named(160, "Unknown160"),
-        named(200, "GetVibrationDeviceInfo"),
-        named(201, "SendVibrationValue"),
-        named(202, "GetActualVibrationValue"),
+        real(200, "GetVibrationDeviceInfo", 4, 8, Self::motor_info),
+        fixed(201, "SendVibrationValue", 32, 0, Self::shake),
+        real(202, "GetActualVibrationValue", 16, 16, Self::shakes),
         real(203, "CreateActiveVibrationDeviceList", 0, 0, Self::vibration_list),
-        named(204, "PermitVibration"),
-        named(205, "IsVibrationPermitted"),
-        named(206, "SendVibrationValues"),
-        named(207, "SendVibrationGcErmCommand"),
-        named(208, "GetActualVibrationGcErmCommand"),
-        named(209, "BeginPermitVibrationSession"),
-        named(210, "EndPermitVibrationSession"),
-        named(211, "IsVibrationDeviceMounted"),
-        named(212, "SendVibrationValueInBool"),
+        real(204, "PermitVibration", 1, 0, Self::permit),
+        real(205, "IsVibrationPermitted", 0, 1, Self::is_permitted),
+        fixed(206, "SendVibrationValues", 8, 0, Self::shake_all),
+        fixed(207, "SendVibrationGcErmCommand", 24, 0, Self::shake_other),
+        fixed(208, "GetActualVibrationGcErmCommand", 16, 8, Self::shakes_other),
+        fixed(209, "BeginPermitVibrationSession", 8, 0, Self::nothing),
+        fixed(210, "EndPermitVibrationSession", 0, 0, Self::nothing),
+        real(211, "IsVibrationDeviceMounted", 16, 1, Self::is_mounted),
+        fixed(212, "SendVibrationValueInBool", 16, 0, Self::shake_simply),
         named(213, "SendVibrationValueInMode"),
-        fixed(214, "SendVibrationValuesInMode", 16, 0, Self::vibrate),
+        fixed(214, "SendVibrationValuesInMode", 16, 0, Self::shake_all_in_mode),
         named(220, "IsOunceVibrationDeviceMounted"),
         named(300, "ActivateConsoleSixAxisSensor"),
         named(301, "StartConsoleSixAxisSensor"),
@@ -694,8 +1068,8 @@ impl Interface for Controllers {
         named(310, "ResetSevenSixAxisSensorTimestamp"),
         named(311, "Unknown311"),
         named(312, "Unknown312"),
-        named(320, "EnableNpadImu"),
-        named(321, "DisableNpadImu"),
+        guess(320, "EnableNpadImu", 0, 0, Self::nothing),
+        guess(321, "DisableNpadImu", 0, 0, Self::nothing),
         named(322, "Unknown322"),
         named(323, "Unknown323"),
         named(324, "Unknown324"),
@@ -739,10 +1113,10 @@ impl Interface for Controllers {
         named(528, "GetPalmaBluetoothAddress"),
         named(529, "SetDisallowedPalmaConnection"),
         named(550, "Unknown550"),
-        named(1000, "SetNpadCommunicationMode"),
-        named(1001, "GetNpadCommunicationMode"),
+        fixed(1000, "SetNpadCommunicationMode", 16, 0, Self::nothing),
+        fixed(1001, "GetNpadCommunicationMode", 8, 8, Self::communication),
         named(1002, "SetTouchScreenConfiguration"),
-        named(1003, "IsFirmwareUpdateNeededForNotification"),
+        fixed(1003, "IsFirmwareUpdateNeededForNotification", 16, 1, Self::no),
         fixed(1004, "SetTouchScreenResolution", 16, 0, Self::nothing),
         named(1005, "Unknown1005"),
         named(1270, "DeleteButtonConfigStorageRight"),
@@ -1000,6 +1374,146 @@ mod tests {
         assert_eq!(s.touches().len(), FINGERS);
     }
 
+    /// Little-endian words, with zeros up to `size` bytes.
+    fn words(words: &[u32], size: usize) -> Vec<u8> {
+        let mut data: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        data.resize(size, 0);
+        data
+    }
+
+    #[test]
+    fn a_disconnected_controller_comes_back_with_a_button() {
+        let mut s = setup();
+        s.supports(&[0, 1, 32], 1);
+        let event = s.hid.event(&mut s.kernel, 106, &[0; 24]);
+        s.kernel.clear(event);
+        s.hid.gives(&mut s.kernel, 107, &[0; 16], &[]);
+        assert!(s.kernel.is_signalled(event));
+        assert_eq!((s.style(0), s.memory.read(PADS + 0x4188)), (0, 0));
+        s.kernel.clear(event);
+        // The front end says every time that it is there, and a stick is no button.
+        s.pads.set(0, Some(Pad { left: [0x7fff, 0], ..Pad::default() }));
+        assert_eq!((s.style(0), s.kernel.is_signalled(event)), (0, false));
+        s.pads.set(0, Some(Pad { buttons: buttons::A, ..Pad::default() }));
+        assert_eq!((s.style(0), s.kernel.is_signalled(event)), (1, true));
+        assert_eq!(s.last(0, 0).expect("a state")[1], u64::from(buttons::A));
+        // One without a controller, and the console itself.
+        s.kernel.clear(event);
+        s.hid.gives(&mut s.kernel, 107, &words(&[1], 16), &[]);
+        s.hid.gives(&mut s.kernel, 107, &words(&[32], 16), &[]);
+        assert_eq!((s.style(0), s.kernel.is_signalled(event)), (1, false));
+        s.hid.fails(&mut s.kernel, 107, &words(&[9], 16), BAD_PLAYER);
+    }
+
+    #[test]
+    fn two_players_change_their_controllers() {
+        let mut s = setup();
+        s.supports(&[0, 1], 1);
+        s.hid.gives(&mut s.kernel, 130, &words(&[0, 1], 16), &[]);
+        assert_eq!([0, 1].map(|n| s.style(n)), [0, 1]);
+        s.pads.set(0, Some(Pad { buttons: buttons::B, ..Pad::default() }));
+        assert_eq!([0, 1].map(|n| s.style(n)), [0, 1]);
+        assert_eq!(s.last(1, 0).expect("a state")[1], u64::from(buttons::B));
+    }
+
+    #[test]
+    fn a_game_reads_back_what_it_set() {
+        let mut s = setup();
+        s.supports(&[0, 32], 1);
+        let kernel = &mut s.kernel;
+        // Whether two halves are one, in the memory too.
+        s.hid.gives(kernel, 122, &[0; 16], &[]);
+        assert_eq!(s.memory.read(PADS), 1 | 1 << 32);
+        s.hid.gives(kernel, 124, &[0; 16], &[]);
+        assert_eq!(s.memory.read(PADS), 1);
+        s.hid.gives(kernel, 123, &words(&[32], 24), &[]);
+        assert_eq!(s.memory.read(PADS + 8 * PAD), 1 << 32);
+        s.hid.gives(kernel, 133, &[0; 24], &[0; 8]);
+        assert_eq!(s.memory.read(PADS), 1 | 1 << 32);
+        s.hid.fails(kernel, 125, &words(&[0, 1], 16), NOT_HALVES);
+        s.hid.gives(kernel, 128, &words(&[0, 0, 2], 16), &[]);
+        s.hid.gives(kernel, 129, &[0; 8], &words(&[2], 8));
+        s.hid.fails(kernel, 128, &words(&[0, 0, 3], 16), results::UNKNOWN);
+        s.hid.gives(kernel, 132, &words(&[1, 32], 16), &[]);
+        s.hid.gives(kernel, 131, &words(&[32], 16), &[1, 0, 0, 0]);
+        s.hid.gives(kernel, 131, &[0; 16], &[0, 0, 0, 0]);
+        s.hid.gives(kernel, 1001, &[0; 8], &words(&[3], 8));
+        s.hid.gives(kernel, 108, &words(&[6], 4), &words(&[0b1101], 8));
+        s.hid.gives(kernel, 108, &words(&[32], 4), &[0; 8]);
+
+        // Motion: the handle of the first player's full controller.
+        let float = f32::to_bits;
+        let handle = 3;
+        s.hid.gives(kernel, 68, &words(&[handle], 16), &[1, 0, 0, 0]);
+        s.hid.gives(kernel, 69, &words(&[0, handle], 16), &[]);
+        s.hid.gives(kernel, 68, &words(&[handle], 16), &[0, 0, 0, 0]);
+        s.hid.gives(kernel, 70, &words(&[handle, float(0.5), float(2.)], 24), &[]);
+        s.hid.gives(kernel, 71, &words(&[handle], 16), &words(&[float(0.5), float(2.)], 8));
+        s.hid.fails(kernel, 70, &words(&[handle, float(1.5), 0], 24), BAD_FUSION);
+        s.hid.gives(kernel, 72, &words(&[handle], 16), &[]);
+        s.hid.gives(kernel, 71, &words(&[handle], 16), &words(&[float(0.03), float(0.4)], 8));
+        s.hid.gives(kernel, 68, &words(&[handle], 16), &[1, 0, 0, 0]);
+        s.hid.gives(kernel, 79, &words(&[handle, 2], 16), &[]);
+        s.hid.gives(kernel, 80, &words(&[handle], 16), &words(&[2], 4));
+        s.hid.gives(kernel, 81, &words(&[handle], 16), &[]);
+        s.hid.gives(kernel, 80, &words(&[handle], 16), &words(&[1], 4));
+        s.hid.gives(kernel, 83, &words(&[handle], 16), &[0, 0, 0, 0]);
+        s.hid.fails(kernel, 66, &words(&[handle | 9 << 8], 16), BAD_PLAYER);
+        s.hid.fails(kernel, 66, &words(&[handle | 3 << 16], 16), BAD_SENSOR);
+        let motion = Motion { turning: [0.5, 0., 0.], ..Motion::default() };
+        s.pads.set(0, Some(Pad { motion, ..Pad::default() }));
+        s.hid.gives(kernel, 82, &words(&[handle], 16), &[0, 0, 0, 0]);
+        s.hid.gives(kernel, 67, &words(&[handle], 16), &[]);
+        s.hid.gives(kernel, 82, &words(&[handle], 16), &[1, 0, 0, 0]);
+        // Turning is the fourth of the floats behind the time and the number.
+        let turning = |s: &mut Setup| {
+            s.pass(EACH[1]);
+            let list = PADS + MOTION;
+            let entry = list + 0x20 + s.memory.read(list + 0x10) * 0x68;
+            f32::from_bits((s.memory.read(entry + 0x20) >> 32) as u32)
+        };
+        assert_eq!(turning(&mut s), 0.);
+        s.hid.gives(&mut s.kernel, 66, &words(&[handle], 16), &[]);
+        assert_eq!(turning(&mut s), 0.5);
+    }
+
+    #[test]
+    fn motors_keep_what_they_were_sent() {
+        let mut s = setup();
+        s.supports(&[0, 1], 1);
+        let kernel = &mut s.kernel;
+        let [left, right, other] = [3, 3 | 1 << 16, 3 | 1 << 8];
+        s.hid.gives(kernel, 200, &words(&[left], 4), &words(&[1, 1], 8));
+        s.hid.gives(kernel, 200, &words(&[right], 4), &words(&[1, 2], 8));
+        s.hid.gives(kernel, 200, &words(&[8], 4), &words(&[2, 0], 8));
+        s.hid.fails(kernel, 200, &words(&[9], 4), ResultCode::new(202, 122));
+        s.hid.gives(kernel, 211, &words(&[left], 16), &[1, 0, 0, 0]);
+        s.hid.gives(kernel, 211, &words(&[other], 16), &[0, 0, 0, 0]);
+        let still = words(&[0, 160_f32.to_bits(), 0, 320_f32.to_bits()], 16);
+        s.hid.gives(kernel, 202, &words(&[left], 16), &still);
+        s.hid.gives(kernel, 201, &words(&[left, 1, 2, 3, 4], 32), &[]);
+        s.hid.gives(kernel, 202, &words(&[left], 16), &words(&[1, 2, 3, 4], 16));
+        // Nobody holds this one.
+        s.hid.gives(kernel, 201, &words(&[other, 1, 2, 3, 4], 32), &[]);
+        s.hid.gives(kernel, 202, &words(&[other], 16), &still);
+        for command in [206, 214] {
+            let value = |n| [words(&[n; 4], 16), words(&[n + 1; 4], 16)].concat();
+            let data = [words(&[left, right], 8), value(command)].concat();
+            kernel.space.copy_in(VAddr(AT), &data).expect("mapped");
+            let two = [buffer(0, 8, Direction::In, true), buffer(8, 32, Direction::In, true)];
+            s.hid.gives_with(kernel, command, &[0; 16], &two, &[]);
+            s.hid.gives(kernel, 202, &words(&[right], 16), &words(&[command + 1; 4], 16));
+        }
+        let uneven = [buffer(0, 8, Direction::In, true), buffer(8, 16, Direction::In, true)];
+        assert_eq!(s.hid.full(kernel, 206, &[0; 8], &uneven, &[]).result, NOT_AS_MANY);
+        s.hid.gives(kernel, 205, &[], &[1, 0, 0, 0]);
+        s.hid.gives(kernel, 204, &[0], &[]);
+        s.hid.gives(kernel, 205, &[], &[0, 0, 0, 0]);
+        s.hid.gives(kernel, 207, &words(&[8], 24), &[]);
+        s.hid.gives(kernel, 208, &words(&[8], 16), &[0; 8]);
+        s.hid.gives(kernel, 212, &words(&[1, 13], 16), &[]);
+    }
+
     /// On its own thread, until the console is gone.
     #[test]
     fn states_come_by_themselves() {
@@ -1022,8 +1536,40 @@ mod tests {
         let mut s = setup();
         s.supports(&[0], 7);
         let kernel = &mut s.kernel;
-        for (command, size) in [(11, 8), (66, 16), (103, 8), (109, 16), (214, 16), (1004, 16)] {
+        for (command, size) in [
+            (1, 8),
+            (11, 8),
+            (21, 8),
+            (31, 8),
+            (60, 4),
+            (61, 4),
+            (66, 16),
+            (91, 16),
+            (103, 8),
+            (104, 8),
+            (109, 16),
+            (126, 8),
+            (127, 8),
+            (134, 16),
+            (135, 24),
+            (136, 8),
+            (209, 8),
+            (210, 0),
+            (214, 16),
+            (320, 0),
+            (321, 0),
+            (1000, 16),
+            (1004, 16),
+        ] {
             s.hid.gives(kernel, command, &vec![0; size], &[]);
+        }
+        s.hid.gives(kernel, 1003, &[0; 16], &[0, 0, 0, 0]);
+        // What these answer is looked at in the tests above.
+        for command in (67..=72).chain(79..=83).chain([107, 108]).chain(122..=125) {
+            let _ = s.hid.call(kernel, command, &[0; 24]);
+        }
+        for command in (128..=133).chain(200..=202).chain(204..=208).chain([211, 212, 1001]) {
+            let _ = s.hid.call(kernel, command, &[0; 32]);
         }
         s.hid.gives(kernel, 101, &[0; 8], &[7, 0, 0, 0]);
         s.hid.gives(kernel, 121, &[0; 8], &1_u64.to_le_bytes());

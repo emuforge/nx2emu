@@ -724,21 +724,73 @@ Nothing is answered yet.
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
 | 0 | CreateAppletResource | 8 | 0 | works |
+| 1 | ActivateDebugPad | 8 | 0 | fixed |
 | 11 | ActivateTouchScreen | 8 | 0 | works |
+| 21 | ActivateMouse | 8 | 0 | fixed |
+| 31 | ActivateKeyboard | 8 | 0 | fixed |
+| 60 | ActivateSixAxisSensor | 4 | 0 | fixed |
+| 61 | DeactivateSixAxisSensor | 4 | 0 | fixed |
 | 66 | StartSixAxisSensor | 16 | 0 | works |
+| 67 | StopSixAxisSensor | 16 | 0 | works |
+| 68 | IsSixAxisSensorFusionEnabled | 16 | 1 | works |
+| 69 | EnableSixAxisSensorFusion | 16 | 0 | works |
+| 70 | SetSixAxisSensorFusionParameters | 24 | 0 | works |
+| 71 | GetSixAxisSensorFusionParameters | 16 | 8 | works |
+| 72 | ResetSixAxisSensorFusionParameters | 16 | 0 | works |
+| 79 | SetGyroscopeZeroDriftMode | 16 | 0 | works |
+| 80 | GetGyroscopeZeroDriftMode | 16 | 4 | works |
+| 81 | ResetGyroscopeZeroDriftMode | 16 | 0 | works |
+| 82 | IsSixAxisSensorAtRest | 16 | 1 | works |
+| 83 | IsFirmwareUpdateAvailableForSixAxisSensor | 16 | 1 | fixed |
+| 91 | ActivateGesture | 16 | 0 | fixed |
 | 100 | SetSupportedNpadStyleSet | 16 | 0 | works |
 | 101 | GetSupportedNpadStyleSet | 8 | 4 | works |
 | 102 | SetSupportedNpadIdType | 8 | 0 | works |
 | 103 | ActivateNpad | 8 | 0 | works |
+| 104 | DeactivateNpad | 8 | 0 | fixed |
 | 106 | AcquireNpadStyleSetUpdateEventHandle | 24 | 0 | works |
+| 107 | DisconnectNpad | 16 | 0 | works |
+| 108 | GetPlayerLedPattern | 4 | 8 | works |
 | 109 | ActivateNpadWithRevision | 16 | 0 | works |
 | 120 | SetNpadJoyHoldType | 16 | 0 | works |
 | 121 | GetNpadJoyHoldType | 8 | 8 | works |
+| 122 | SetNpadJoyAssignmentModeSingleByDefault | 16 | 0 | works |
+| 123 | SetNpadJoyAssignmentModeSingle | 24 | 0 | works |
+| 124 | SetNpadJoyAssignmentModeDual | 16 | 0 | works |
+| 125 | MergeSingleJoyAsDualJoy | 16 | 0 | works |
+| 126 | StartLrAssignmentMode | 8 | 0 | fixed |
+| 127 | StopLrAssignmentMode | 8 | 0 | fixed |
+| 128 | SetNpadHandheldActivationMode | 16 | 0 | works |
+| 129 | GetNpadHandheldActivationMode | 8 | 8 | works |
+| 130 | SwapNpadAssignment | 16 | 0 | works |
+| 131 | IsUnintendedHomeButtonInputProtectionEnabled | 16 | 1 | works |
+| 132 | EnableUnintendedHomeButtonInputProtection | 16 | 0 | works |
+| 133 | SetNpadJoyAssignmentModeSingleWithDestination | 24 | 8 | works |
+| 134 | SetNpadAnalogStickUseCenterClamp | 16 | 0 | fixed |
+| 135 | SetNpadCaptureButtonAssignment | 24 | 0 | fixed |
+| 136 | ClearNpadCaptureButtonAssignment | 8 | 0 | fixed |
+| 200 | GetVibrationDeviceInfo | 4 | 8 | works |
+| 201 | SendVibrationValue | 32 | 0 | fixed |
+| 202 | GetActualVibrationValue | 16 | 16 | works |
 | 203 | CreateActiveVibrationDeviceList | 0 | 0 | works |
+| 204 | PermitVibration | 1 | 0 | works |
+| 205 | IsVibrationPermitted | 0 | 1 | works |
+| 206 | SendVibrationValues | 8 | 0 | fixed |
+| 207 | SendVibrationGcErmCommand | 24 | 0 | fixed |
+| 208 | GetActualVibrationGcErmCommand | 16 | 8 | fixed |
+| 209 | BeginPermitVibrationSession | 8 | 0 | fixed |
+| 210 | EndPermitVibrationSession | 0 | 0 | fixed |
+| 211 | IsVibrationDeviceMounted | 16 | 1 | works |
+| 212 | SendVibrationValueInBool | 16 | 0 | fixed |
 | 214 | SendVibrationValuesInMode | 16 | 0 | fixed |
+| 320 | EnableNpadImu | 0 | 0 | guess |
+| 321 | DisableNpadImu | 0 | 0 | guess |
+| 1000 | SetNpadCommunicationMode | 16 | 0 | fixed |
+| 1001 | GetNpadCommunicationMode | 8 | 8 | fixed |
+| 1003 | IsFirmwareUpdateNeededForNotification | 16 | 1 | fixed |
 | 1004 | SetTouchScreenResolution | 16 | 0 | fixed |
 
-None: 1 ActivateDebugPad, 21 ActivateMouse, 26 ActivateDebugMouse, 31 ActivateKeyboard, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 60 ActivateSixAxisSensor, 61 DeactivateSixAxisSensor, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 67 StopSixAxisSensor, 68 IsSixAxisSensorFusionEnabled, 69 EnableSixAxisSensorFusion, 70 SetSixAxisSensorFusionParameters, 71 GetSixAxisSensorFusionParameters, 72 ResetSixAxisSensorFusionParameters, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 79 SetGyroscopeZeroDriftMode, 80 GetGyroscopeZeroDriftMode, 81 ResetGyroscopeZeroDriftMode, 82 IsSixAxisSensorAtRest, 83 IsFirmwareUpdateAvailableForSixAxisSensor, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 91 ActivateGesture, 92 SetGestureOutputRanges, 104 DeactivateNpad, 107 DisconnectNpad, 108 GetPlayerLedPattern, 122 SetNpadJoyAssignmentModeSingleByDefault, 123 SetNpadJoyAssignmentModeSingle, 124 SetNpadJoyAssignmentModeDual, 125 MergeSingleJoyAsDualJoy, 126 StartLrAssignmentMode, 127 StopLrAssignmentMode, 128 SetNpadHandheldActivationMode, 129 GetNpadHandheldActivationMode, 130 SwapNpadAssignment, 131 IsUnintendedHomeButtonInputProtectionEnabled, 132 EnableUnintendedHomeButtonInputProtection, 133 SetNpadJoyAssignmentModeSingleWithDestination, 134 SetNpadAnalogStickUseCenterClamp, 135 SetNpadCaptureButtonAssignment, 136 ClearNpadCaptureButtonAssignment, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 200 GetVibrationDeviceInfo, 201 SendVibrationValue, 202 GetActualVibrationValue, 204 PermitVibration, 205 IsVibrationPermitted, 206 SendVibrationValues, 207 SendVibrationGcErmCommand, 208 GetActualVibrationGcErmCommand, 209 BeginPermitVibrationSession, 210 EndPermitVibrationSession, 211 IsVibrationDeviceMounted, 212 SendVibrationValueInBool, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 320 EnableNpadImu, 321 DisableNpadImu, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1000 SetNpadCommunicationMode, 1001 GetNpadCommunicationMode, 1002 SetTouchScreenConfiguration, 1003 IsFirmwareUpdateNeededForNotification, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
+None: 26 ActivateDebugMouse, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 92 SetGestureOutputRanges, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1002 SetTouchScreenConfiguration, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
 
 ## IAppletResource
 
