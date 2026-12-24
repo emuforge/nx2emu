@@ -49,6 +49,66 @@ macro_rules! tests {
             }
 
             #[test]
+            fn an_exclusive_store_fails_after_any_exchange_there() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                space.map(BASE.add(0x1000), PAddr(0), 0x1000, Permission::RW).unwrap();
+                let store = |mark, new| space.store_exclusive(BASE, mark, 0_u64, new);
+                let mark = || space.load_exclusive::<u64>(BASE).unwrap().1;
+                let before = mark();
+                assert_eq!(store(before, 0), Ok(true));
+                assert_eq!(store(before, 0), Ok(false), "it wrote there itself");
+                // The same value, a neighbour in the 64 bytes, and through another mapping.
+                for at in [0, 0x3c, 0x1000] {
+                    let mark = mark();
+                    assert_eq!(space.compare_exchange(BASE.add(at), 0_u32, 0), Ok(0));
+                    assert_eq!(store(mark, 1), Ok(false));
+                }
+                let mark = mark();
+                assert_eq!(space.compare_exchange(BASE, 5_u64, 6), Ok(0), "it writes nothing");
+                assert_eq!(space.store_exclusive(BASE.add(0x40), mark, 0_u64, 1), Ok(false));
+                assert_eq!(store(mark, 1), Ok(true));
+                let unaligned = Fault { address: BASE.add(4), kind: FaultKind::Unaligned };
+                assert_eq!(space.load_exclusive::<u64>(BASE.add(4)), Err(unaligned));
+            }
+
+            #[test]
+            fn exclusive_stores_of_many_threads_see_each_exchange() {
+                const THREADS: u64 = 4;
+                const EACH: u64 = 100_000;
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                // The value goes to 1 and back to 0. It is the count next to it that shows an exchange that was missed.
+                let count = BASE.add(0x40);
+                std::thread::scope(|scope| {
+                    for _ in 0..THREADS {
+                        scope.spawn(|| {
+                            for _ in 0..EACH {
+                                loop {
+                                    let (value, mark) = space.load_exclusive::<u64>(BASE).unwrap();
+                                    let old = space.read::<u64>(count).unwrap();
+                                    if value == 0
+                                        && space.store_exclusive(BASE, mark, 0, 1_u64).unwrap()
+                                    {
+                                        assert_eq!(
+                                            space.read(count),
+                                            Ok(old),
+                                            "a store was missed"
+                                        );
+                                        space.write(count, old + 1).unwrap();
+                                        break;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                                assert_eq!(space.compare_exchange(BASE, 1_u64, 0), Ok(1));
+                            }
+                        });
+                    }
+                });
+                assert_eq!(space.read(count), Ok(THREADS * EACH));
+            }
+
+            #[test]
             fn a_fault_says_when_only_its_top_byte_is_wrong() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();

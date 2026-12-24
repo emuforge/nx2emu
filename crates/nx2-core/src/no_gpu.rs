@@ -10,6 +10,7 @@ use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
 
 use crate::spaces::Space;
+use crate::walk::{Job, Walk, list};
 
 /// How many counters there are.
 const COUNTERS: usize = nx2_gpu::SYNCPOINTS as usize;
@@ -101,7 +102,7 @@ impl Syncpoints for Counters {
 #[derive(Default)]
 struct Tables {
     names: Table<SpaceKind>,
-    spaces: HashMap<SpaceId, Space>,
+    spaces: HashMap<SpaceId, Arc<Mutex<Space>>>,
     channels: HashMap<u32, SpaceId>,
     next_channel: u32,
 }
@@ -113,17 +114,22 @@ pub struct NoGpu {
     clock: Arc<dyn Clock>,
     memory: PhysicalMemory,
     tables: Mutex<Tables>,
+    /// Goes through the command lists, when that is asked for. Without it the first one ends the run.
+    pub walk: Option<Arc<Walk>>,
     /// The first call that needed one.
     pub wanted: Arc<OnceLock<String>>,
 }
 
 impl NoGpu {
-    pub fn new(clock: Arc<dyn Clock>, memory: PhysicalMemory) -> Self {
+    pub fn new(clock: Arc<dyn Clock>, memory: PhysicalMemory, walk: bool) -> Self {
+        let counters = Arc::new(Counters::new());
+        let start = || Walk::start(counters.clone(), memory.clone(), clock.clone());
         Self {
+            walk: walk.then(start),
             clock,
             memory,
             tables: Mutex::default(),
-            counters: Arc::new(Counters::new()),
+            counters,
             refresh: Mutex::default(),
             wanted: Arc::default(),
         }
@@ -134,11 +140,23 @@ impl NoGpu {
     }
 
     fn change(&self, space: SpaceId, f: impl FnOnce(&mut Space)) {
-        self.state().spaces.get_mut(&space).map(f);
+        // At once, also when command lists wait. A game changes nothing that they still need.
+        let space = self.state().spaces.get(&space).cloned();
+        if let Some(space) = space {
+            f(&mut space.lock().unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     fn end(&self, call: &str) {
         let _ = self.wanted.set(format!("{call}: the graphics processor is not there yet"));
+    }
+}
+
+impl Drop for NoGpu {
+    fn drop(&mut self) {
+        if let Some(walk) = &self.walk {
+            walk.stop();
+        }
     }
 }
 
@@ -149,7 +167,7 @@ impl GpuPort for NoGpu {
     fn create_space(&self, _bits: u32) -> SpaceId {
         let mut state = self.state();
         let id = state.names.insert(SpaceKind);
-        state.spaces.insert(id, Space::default());
+        state.spaces.insert(id, Arc::default());
         id
     }
     fn destroy_space(&self, space: SpaceId) {
@@ -169,9 +187,12 @@ impl GpuPort for NoGpu {
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa) {
         self.change(space, |space| space.map_syncpoints(at));
     }
-    fn after(&self, _: SpaceId, f: Call) {
-        // There is no work that it could be after.
-        f();
+    fn after(&self, space: SpaceId, f: Call) {
+        match &self.walk {
+            Some(walk) => walk.after(space, f),
+            // There is no work that it could be after.
+            None => f(),
+        }
     }
     fn open_channel(&self, space: SpaceId) -> u32 {
         let mut state = self.state();
@@ -182,25 +203,35 @@ impl GpuPort for NoGpu {
     }
     fn close_channel(&self, channel: u32) {
         self.state().channels.remove(&channel);
+        if let Some(walk) = &self.walk {
+            walk.close(channel);
+        }
     }
     fn submit(
         &self,
         channel: u32,
         entries: &[u64],
         wait: &[Fence],
-        _: &[(u32, u32)],
+        raise: &[(u32, u32)],
     ) -> Result<(), SubmitError> {
         let state = self.state();
-        let space = *state.channels.get(&channel).ok_or(SubmitError::NoChannel)?;
-        let space = state.spaces.get(&space).ok_or(SubmitError::NoSpace)?;
+        let space_id = *state.channels.get(&channel).ok_or(SubmitError::NoChannel)?;
+        let space = state.spaces.get(&space_id).ok_or(SubmitError::NoSpace)?.clone();
+        drop(state);
+        if let Some(walk) = &self.walk {
+            let (entries, wait, raise) = (entries.to_vec(), wait.to_vec(), raise.to_vec());
+            walk.submit(channel, Job { space, space_id, entries, wait, raise });
+            return Ok(());
+        }
+        let space = space.lock().unwrap_or_else(PoisonError::into_inner);
         let mut what = format!(
             "command lists for channel {channel}: {} entries, {} fences to wait for",
             entries.len(),
             wait.len()
         );
-        // An entry has an address of 40 bits, and the number of words from bit 42 on.
-        let list = |entry: &u64| (entry & 0xff_ffff_fffc, entry >> 42 & 0x1f_ffff);
-        if let Some((at, size)) = entries.iter().map(list).find(|(_, size)| *size > 0) {
+        if let Some((at, size)) =
+            entries.iter().map(|&entry| list(entry)).find(|(_, size)| *size > 0)
+        {
             what += &format!(", the first list has {size} words at {at:#x}:");
             for n in 0..size.min(SHOWN) {
                 let read = |at| self.memory.read::<u32>(at);
@@ -217,8 +248,14 @@ impl GpuPort for NoGpu {
     fn time(&self) -> u64 {
         self.clock.ticks() * (1_000_000_000 / COUNTER_HZ)
     }
-    fn present(&self, _: Present) {
-        self.end("present");
+    fn present(&self, present: Present) {
+        match &self.walk {
+            Some(walk) => walk.present(present),
+            None => {
+                self.end("present");
+                (present.released)();
+            }
+        }
     }
     fn on_refresh(&self, f: Option<Refresh>) {
         // The thread of the one before ends when nothing has its function any more.
@@ -257,7 +294,7 @@ mod tests {
     #[test]
     fn a_command_list_ends_the_run_and_is_shown() {
         let memory = PhysicalMemory::new(0x10000);
-        let gpu = NoGpu::new(Arc::new(Still), memory.clone());
+        let gpu = NoGpu::new(Arc::new(Still), memory.clone(), false);
         assert_eq!(gpu.time(), 64);
         let space = gpu.create_space(40);
         let channel = gpu.open_channel(space);

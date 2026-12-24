@@ -105,6 +105,7 @@ fn crc32(mut crc: u32, value: u64, bytes: u32, castagnoli: bool) -> u32 {
 }
 
 /// Does `op` when it is one of the operations here, and says whether it was.
+#[inline(always)] // Most instructions are here, and a call costs 4% of all time.
 pub fn execute(t: &mut ThreadContext, op: Op, word: u32) -> bool {
     let wide = bit(word, 31);
     let size = if wide { 64 } else { 32 };
