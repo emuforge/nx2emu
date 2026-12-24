@@ -148,9 +148,74 @@ impl Tiles {
         });
     }
 
+    /// Copies a rectangle of `size` bytes in a row and rows from a slice in blocks to another one, GOB by GOB. `false` when a
+    /// GOB of one does not go into a GOB of the other. For each side: its blocks, the size of the slice and its number, the
+    /// place of the rectangle in it, and from where on the bytes of the layer are given.
+    pub fn copy(
+        [from, to]: [(Self, [u32; 3], [u32; 2], u64); 2],
+        source: &[u8],
+        target: &mut [u8],
+        [wide, high]: [u32; 2],
+    ) -> bool {
+        let (tiles, _, at, _) = from;
+        let same = |axis: usize, gob: u32| (at[axis] ^ to.2[axis]).is_multiple_of(gob);
+        if tiles.pitch != 0
+            || to.0.pitch != 0
+            || tiles.old != to.0.old
+            || !same(0, 64)
+            || !same(1, 8)
+        {
+            return false;
+        }
+        let gob = |(tiles, size, at, base): (Self, [u32; 3], [u32; 2], u64), x: u32, y: u32| {
+            let x = (at[0] & !63) + x;
+            let y = (at[1] & !7) + y;
+            (tiles.gob(size, x, y) - base) as usize
+        };
+        let (left, top) = (at[0] & 63, at[1] & 7);
+        let (right, bottom) = (left + wide, top + high);
+        for y in (0..bottom).step_by(8) {
+            let lines = top.max(y) - y..(bottom - y).min(8);
+            for x in (0..right).step_by(64) {
+                let columns = left.max(x) - x..(right - x).min(64);
+                let source = &source[gob(from, x, y)..][..512];
+                let target = &mut target[gob(to, x, y)..][..512];
+                if lines.len() == 8 && columns.len() == 64 {
+                    target.copy_from_slice(source);
+                    continue;
+                }
+                for line in lines.clone() {
+                    for column in columns.start / 16..columns.end.div_ceil(16) {
+                        let start = piece(column as usize, line as usize, tiles.old);
+                        let part = columns.start.max(column * 16) - column * 16
+                            ..(columns.end - column * 16).min(16);
+                        let part = start + part.start as usize..start + part.end as usize;
+                        target[part.clone()].copy_from_slice(&source[part]);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Where the GOB is in its layer that has a byte of a row of a slice.
+    fn gob(self, [row, height, slice]: [u32; 3], x: u32, y: u32) -> u64 {
+        let inside =
+            y >> 3 & ((1 << self.height) - 1) | (slice & ((1 << self.depth) - 1)) << self.height;
+        u64::from(slice >> self.depth) * self.of_slice(row, height)
+            + (u64::from(y >> (3 + self.height)) * u64::from(self.gobs(row)) + u64::from(x / 64))
+                * self.block()
+            + (u64::from(inside) << 9)
+    }
+
     /// The same for a whole slice.
     pub fn put_rows(self, rows: &[u8], memory: &mut [u8], row: u32, height: u32, slice: u32) {
         self.put(rows, memory, 0, [row, height, slice], Rect { x: 0..row, y: 0..height });
+    }
+
+    /// The GOBs side by side in a slice, and its blocks from top to bottom.
+    pub fn blocks(self, [row, height, _]: [u32; 3]) -> [u32; 2] {
+        [self.gobs(row), height.div_ceil(8 << self.height)]
     }
 
     /// Bytes of a block.

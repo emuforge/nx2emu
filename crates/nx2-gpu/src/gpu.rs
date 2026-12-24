@@ -1097,6 +1097,12 @@ impl Context<'_> {
             }
             Class::Upload if self.upload(class, method, value) => {}
             Class::Copy if method == 0xc0 => self.copy(value),
+            // `SET_DST_ORIGIN` and `SET_SRC_ORIGIN` are the older way to write the origins that have a register for x and y.
+            Class::Copy if method == 0x1c8 || method == 0x1cf => {
+                let at = if method == 0x1c8 { 0x1d3 } else { 0x1d1 };
+                let registers = &mut self.channel.registers[class as usize];
+                registers[at..at + 2].copy_from_slice(&[value & 0xffff, value >> 16]);
+            }
             Class::Twod if method == 0x237 => {
                 self.shared.counts.blits += 1;
                 let blit = |renderer: &mut dyn Renderer, state: &mut dyn EngineState| {
@@ -2075,6 +2081,24 @@ mod tests {
         let table = gpu.channels[&1].root_tables.as_ref().unwrap()[3];
         assert_eq!((table[62], table[63], table[0]), (7, 8, 9));
         assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn the_origin_of_a_copy_is_what_was_written_last() {
+        let mut gpu = gpu();
+        list(
+            &mut gpu,
+            1,
+            &[
+                send(4, 0, &[0xc7b5]),
+                send(4, 0x1c8, &[7 << 16 | 3]),
+                send(4, 0x1d1, &[1, 2]),
+                send(4, 0x1cf, &[9 << 16 | 8]),
+                send(4, 0x1d2, &[0x1_0005]),
+            ],
+        );
+        let registers = &gpu.channels[&1].registers[Class::Copy as usize];
+        assert_eq!(registers[0x1d1..0x1d5], [8, 0x1_0005, 3, 7]);
     }
 
     #[test]

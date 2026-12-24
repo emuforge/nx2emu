@@ -99,10 +99,20 @@ impl Buffers {
         if self.is_drawn(range) { Err(Error::Drawn(range.start, range.end)) } else { Ok(()) }
     }
 
+    /// Whether the card wrote some of the range that guest memory does not have.
+    pub fn is_on_card(&self, range: Range<u64>) -> bool {
+        self.on_card.any(range)
+    }
+
     /// Whether images have something of the range that memory does not.
     pub fn is_drawn(&self, range: &Range<u64>) -> bool {
         let first = self.drawn.partition_point(|drawn| drawn.end <= range.start);
         self.drawn.get(first).is_some_and(|drawn| drawn.start < range.end)
+    }
+
+    /// Whether [`Buffers::sync`] can give the range: no image has something of its pages.
+    pub fn can_sync(&self, range: &Range<u64>) -> bool {
+        !self.is_drawn(&pages(range))
     }
 
     /// What images have that memory does not, from now on.
@@ -183,14 +193,33 @@ impl Buffers {
         out: &mut [u8],
     ) -> Result<(), Error> {
         let range = at.0..at.0 + out.len() as u64;
-        self.is_back(&range)?;
+        self.bring(recorder, &range)?;
+        self.watch(&range);
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// The same for bytes that nobody keeps: later writes of the guest to them are not noted.
+    pub fn read_once(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let range = at.0..at.0 + out.len() as u64;
+        self.bring(recorder, &range)?;
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// Guest memory has everything of the range but the payloads that are still to be written.
+    fn bring(&mut self, recorder: &mut Recorder, range: &Range<u64>) -> Result<(), Error> {
+        self.is_back(range)?;
         self.look();
         if self.on_card.any(range.clone()) {
             self.download(recorder, range.clone())?;
-            self.unmark(&range);
+            self.unmark(range);
         }
-        self.watch(&range);
-        Self::copy_out(&self.guest, &recorder.writes, &range, out);
         Ok(())
     }
 

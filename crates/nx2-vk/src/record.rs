@@ -131,6 +131,8 @@ pub struct Recorder {
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
     pub astc: crate::astc::Decoder,
+    /// Copies between rows and blocks.
+    pub mover: crate::moves::Mover,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -215,6 +217,7 @@ impl Recorder {
             calls: Vec::new(),
             waiter: Some((sender, thread)),
             astc: crate::astc::Decoder::default(),
+            mover: crate::moves::Mover::default(),
         })
     }
 
@@ -693,6 +696,7 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
+        self.mover.close(&self.gpu);
         for buffer in self.astc.close(&self.gpu) {
             self.destroy(buffer);
         }

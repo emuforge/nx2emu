@@ -213,14 +213,17 @@ pub fn decode(
         let to = decoder.filled;
         decoder.filled += bytes;
         // The set has a part of the buffer that every card allows, and the program counts from its start.
-        let base = offset / MOST * MOST;
+        let base = if recorder.uploaded(blocks) == 0 { 0 } else { offset / MOST * MOST };
         let number = recorder.number();
         let all = |buffer, range| vk::DescriptorBufferInfo { buffer, offset: 0, range };
         let set = match decoder.set {
             Some((set, buffer, from, of)) if (buffer, from, of) == (blocks, base, number) => set,
             _ => {
-                let there = recorder.uploaded(blocks) - base;
-                let range = there.min(gpu.limits.max_storage_buffer_range.into());
+                // Another buffer is no larger than the card allows.
+                let range = match recorder.uploaded(blocks) {
+                    0 => vk::WHOLE_SIZE,
+                    size => (size - base).min(gpu.limits.max_storage_buffer_range.into()),
+                };
                 let from = vk::DescriptorBufferInfo { buffer: blocks, offset: base, range };
                 let set = decoder.decode.set(recorder, from, all(pixels, MOST))?;
                 decoder.set = Some((set, blocks, base, number));
