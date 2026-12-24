@@ -29,7 +29,7 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                --sound writes a WAV
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
-     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE] [--strict]
                                draws it and writes each picture that is shown as a PNG";
 
 fn main() -> ExitCode {
@@ -64,7 +64,7 @@ fn mount(file: &Path) -> Result<(), String> {
 }
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
-    let (mut strict, mut folder, mut card) = (false, None, None);
+    let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -79,12 +79,16 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 card = Some(*name);
                 rest
             }
+            ["--steps", number, rest @ ..] => {
+                steps = Some(number.parse().map_err(|_| USAGE.to_owned())?);
+                rest
+            }
             _ => return Err(USAGE.into()),
         };
     }
     match folder {
-        Some(folder) => replay::frames(file, strict, folder, card),
-        None if card.is_none() => replay::replay(file, strict),
+        Some(folder) => replay::frames(file, strict, folder, card, steps),
+        None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
     }
 }

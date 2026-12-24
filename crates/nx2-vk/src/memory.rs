@@ -159,6 +159,10 @@ impl Memory {
         }
         // Something large gets a block of its own, which goes when it does.
         let size = if needs.size > BLOCK / 2 { needs.size } else { BLOCK };
+        let heap = self.gpu.memory.memory_types[kind as usize].heap_index as usize;
+        if size > self.gpu.memory.memory_heaps[heap].size {
+            return Err(Error::NoMemoryType("something larger than all of its memory"));
+        }
         let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind);
         // SAFETY: `kind` is a memory type of this card.
         let memory =

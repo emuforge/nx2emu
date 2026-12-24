@@ -81,14 +81,16 @@ struct Layout {
 }
 
 impl Layout {
+    /// A header, whose address is that of the first layer that is seen.
     fn header(self, at: u64, first_layer: u32) -> [u32; 8] {
+        let at = at + self.layer() * u64::from(first_layer);
         let kind = if self.layers == 1 { 1 } else { 5 };
         [
             0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
             at as u32,
-            (at >> 32) as u32 | 3 << 21 | (first_layer >> 3) << 16,
+            (at >> 32) as u32 | 3 << 21,
             self.blocks << 3 | (self.levels - 1) << 28,
-            (self.size[0] - 1) | (first_layer & 7) << 16 | kind << 23,
+            (self.size[0] - 1) | kind << 23,
             (self.size[1] - 1) | (self.layers - first_layer - 1) << 16 | 1 << 31,
             0,
             (self.levels - 1) << 4,
@@ -254,7 +256,8 @@ fn a_texture_with_holes_has_what_is_mapped_and_zeros() {
         }
         assert!(there > 150 && holes > 10, "{there} and {holes}");
         let used = bench.renderer.memory_use().used;
-        assert!(used < 64 << 20, "{used:#x} bytes for 3 MiB of blocks");
+        // Each first layer that is seen makes an image, and each of the 24 has the blocks that it sees.
+        assert!(used < 128 << 20, "{used:#x} bytes for 3 MiB of blocks");
     });
 }
 
