@@ -26,6 +26,7 @@ pub mod vk_pipeline_cache_data;
 pub mod vk_pipeline_cache_prebuild;
 pub mod vk_pipeline_cache_records;
 
+use crate::shader_environment::log::log_critical;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -539,7 +540,7 @@ fn make_runtime_info(
     let has_geometry = key.unique_hashes[4] != 0 && !programs[4].is_geometry_passthrough;
     let gl_ndc = key.state.ndc_minus_one_to_one() != 0;
     let point_size = f32::from_bits(key.state.point_size);
-    let topology = PrimitiveTopology(key.state.topology());
+    let topology = key.state.topology();
     match stage {
         Stage::VertexB => {
             if !has_geometry {
@@ -740,7 +741,7 @@ fn make_compute_module(
     kept_spirv: &mut Vec<u8>,
 ) -> VkResult<vkw::ShaderModule> {
     *kept_spirv = spirv_bytes(code);
-    build_guest_shader(device, code, shader_hash)
+    Ok(build_guest_shader(device, code, shader_hash))
 }
 
 fn emit_compute_module(
