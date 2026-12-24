@@ -1652,7 +1652,7 @@ impl BufferCache {
         self.draw_generation += 1;
         let keep = &mut self.uniform_keep;
         let sync_serial = nx2_fast_draw::sync_serial();
-        let host_serial = gpu_memory.map_serial();
+        let host_serial = gpu_memory.host_pointer_serial();
         let memory_id = Some(gpu_memory.get_id());
         let known = delta.filter(|delta| {
             !delta.no_uniform_keeps
