@@ -678,7 +678,7 @@ impl RateLimit {
 }
 
 /// `VideoCommon::RenderTrace` (`render_trace.h`)
-mod render_trace {
+pub mod render_trace {
     use std::sync::LazyLock;
 
     pub fn enabled() -> bool {
