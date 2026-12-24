@@ -96,8 +96,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             [which @ ("--jit" | "--check-jit"), rest @ ..] => {
                 let options =
                     nx2_jit::Options { check: *which == "--check-jit", ..Default::default() };
-                let jit = nx2_jit::Jit::new(options)
-                    .ok_or("the processor has no BMI1, BMI2, LZCNT, SSE4.1 or FMA")?;
+                let jit = nx2_jit::Jit::new(options).ok_or(
+                    "the processor has no BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2 or FMA",
+                )?;
                 counts = Some(jit.counts());
                 machine.cpu = Some(Box::new(move |space, clock| jit.core(space, clock)));
                 rest

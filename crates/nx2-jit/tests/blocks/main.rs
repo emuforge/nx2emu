@@ -16,7 +16,7 @@ const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 
 fn jit() -> Jit {
-    Jit::new(Options::default()).expect("a processor with BMI1, BMI2 and LZCNT")
+    Jit::new(Options::default()).expect("a processor that the recompiler is for")
 }
 
 /// A page of code, and one of data.
@@ -47,6 +47,7 @@ fn made_blocks_do_the_same_as_in_the_interpreter() {
 fn made_programs_do_the_same_as_in_the_interpreter() {
     let mut sums = made::Sums::default();
     made::compare_programs(&jit(), &made::programs(1, 2000), &mut sums);
+    made::compare_programs(&jit(), &made::loops(1, 2000), &mut sums);
     assert!(sums.wrong.is_empty(), "{sums}");
 }
 
@@ -166,6 +167,27 @@ fn six_cores_see_changed_code() {
         }
         stop.store(true, Ordering::Relaxed);
     });
+}
+
+/// The flags are overwritten behind the jump, but not before a load that faults.
+#[test]
+fn a_fault_behind_a_jump_shows_the_flags() {
+    // cmp x1, #1; b.eq end; ldr x2, [x0]; cmp x1, #0; brk #0; end: brk #1. And: cmp x1, #1; b 0x1100, with the same there.
+    let straight = [0xf100_043f, 0x5400_0080, 0xf940_0002, 0xf100_003f, 0xd420_0000, 0xd420_0020];
+    let far = [0xf100_043f, 0x5400_07e1, 0xd420_0020];
+    let behind = [0xf940_0002, 0xf100_003f, 0xd420_0000];
+    for code in [&straight[..], &far] {
+        let space = space_with(code);
+        write(&space, 0x100, &behind);
+        let (mut one, mut other) =
+            (Interpreter::new(space.clone(), Arc::new(Still)), jit().core(&space, Arc::new(Still)));
+        let (mut expected, mut t) = (at(CODE), at(CODE));
+        (expected.x[0], t.x[0]) = (0x7000, 0x7000);
+        let exit = one.run(&mut expected, 100);
+        assert!(matches!(exit, Exit::MemoryFault(_)));
+        assert_eq!(other.run(&mut t, 100), exit);
+        assert_eq!((t.pc, t.nzcv), (expected.pc, expected.nzcv));
+    }
 }
 
 /// A loop that only ends when the function in it has changed, and that has nearly no end of instructions to do.

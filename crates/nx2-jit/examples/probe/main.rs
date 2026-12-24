@@ -82,7 +82,7 @@ fn work(jit: Option<&Jit>, rounds: u64) {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let jit = Jit::new(Options::default()).expect("a processor with BMI1, BMI2 and LZCNT");
+    let jit = Jit::new(Options::default()).expect("a processor that the recompiler is for");
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["compare", count, ref files @ ..] => {
             let (count, mut sums): (usize, _) =
@@ -97,6 +97,8 @@ fn main() {
             for (seed, first) in (1000..).zip((0..count / 4).step_by(PART)) {
                 let programs = made::programs(seed, PART.min(count / 4 - first));
                 made::compare_programs(&jit, &programs, &mut sums);
+                let loops = made::loops(seed, PART.min(count / 4 - first));
+                made::compare_programs(&jit, &loops, &mut sums);
             }
             println!("programs: {sums}");
             for file in files {

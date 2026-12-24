@@ -56,7 +56,8 @@ pub struct Jit {
 }
 
 impl Jit {
-    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2, LZCNT, SSE4.1 or FMA.
+    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ,
+    /// AVX2 or FMA.
     #[must_use]
     pub fn new(options: Options) -> Option<Self> {
         let counts = Counts {
@@ -170,4 +171,28 @@ impl fmt::Display for Counts {
         write!(f, "{sum} of {all} instructions ({part:.3}%) were for the interpreter:")?;
         interpreted.iter().take(80).try_for_each(|(op, count)| write!(f, " {op:?} {count}"))
     }
+}
+
+/// The flags of FPSR that generated code may have different from the interpreter's `fpsr`. There are some only when FPCR wants
+/// small numbers to be zero, as the host has other rules for its flags then: a result that became zero is inexact too, a
+/// small operand next to NaN or an infinite one is not told, and an instruction that stops at a small operand can have set
+/// the flags for an invalid operation and a division by zero already.
+#[must_use]
+pub fn unsure_flags(fpcr: u32, fpsr: u32) -> u32 {
+    const INVALID: u32 = 1;
+    const DIVIDED_BY_ZERO: u32 = 1 << 1;
+    const UNDERFLOW: u32 = 1 << 3;
+    const INEXACT: u32 = 1 << 4;
+    const SMALL_OPERAND: u32 = 1 << 7;
+    if fpcr >> 24 & 1 == 0 {
+        return 0;
+    }
+    let mut unsure = 0;
+    if fpsr & UNDERFLOW != 0 {
+        unsure |= INEXACT;
+    }
+    if fpsr & SMALL_OPERAND != 0 {
+        unsure |= SMALL_OPERAND | INVALID | DIVIDED_BY_ZERO;
+    }
+    unsure
 }
