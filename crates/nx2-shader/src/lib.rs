@@ -239,7 +239,7 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-/// Translates a program.
+/// Translates a program. All its bindings are in the descriptor set `set`, so each stage of a pipeline needs its own.
 pub fn translate(
     stage: Stage,
     set: u32,

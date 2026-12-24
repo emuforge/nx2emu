@@ -1004,7 +1004,8 @@ fn nested_control_flow() {
 fn floats() {
     let gpu = Gpu::new();
     let mut near: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut twice = 0;
+    let (mut twice, mut zeros) = (0, 0);
+    let is_llvmpipe = gpu.as_ref().is_some_and(|gpu| gpu.is_llvmpipe);
     let mut worst: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for round in rounds(12) {
         let mut random = Random(seed(3000) + u64::from(round));
@@ -1090,10 +1091,22 @@ fn floats() {
             let (name, line) = &names[at % WORDS];
             let (x, y) = (f32::from_bits(a), f32::from_bits(b));
             twice += u32::from(a != b && b == split[at] && !x.is_nan());
+            // llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros.
+            let is_zero = is_llvmpipe
+                && match *name {
+                    "F2I" => false,
+                    // Both halves, or those that differ, are zeros.
+                    "HALF" => [0, 16].iter().all(|&half| {
+                        let (a, b) = (a >> half & 0xffff, b >> half & 0xffff);
+                        a == b || (a | b) == 0x8000
+                    }),
+                    _ => x == 0.0 && y == 0.0,
+                };
+            zeros += u32::from(is_zero && a != b);
             let same = a == b
                 || b == split[at]
-                || (!matches!(*name, "F2I" | "HALF")
-                    && ((x.is_nan() && y.is_nan()) || (x == 0.0 && y == 0.0)));
+                || is_zero
+                || (!matches!(*name, "F2I" | "HALF") && x.is_nan() && y.is_nan());
             // The distance in steps from one float to the next.
             let steps = if same {
                 0
@@ -1126,6 +1139,7 @@ fn floats() {
         seed(3000)
     );
     eprintln!("{twice} fused products were rounded before the sum");
+    eprintln!("{zeros} zeros have the other sign, which is only let through on llvmpipe");
     let mut wrong = String::new();
     for (name, (steps, line)) in &worst {
         if *steps != 0 {

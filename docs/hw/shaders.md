@@ -219,6 +219,13 @@ trace's 1,200 rectangles with our translations and compares four pictures with L
 replays go through its filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
 neighbours. The trace is not in the repository, and without it the test says that it was skipped.
 
+**One fault of Mesa's compiler for Intel is not avoided.** For `!(a & b)`, `!(a | b)` and `!(a ^ b)` it leaves out the inner operation and reads `a` and `b`
+again where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`). If one of them was given a new value in between, it takes the new one. Seen in Mesa 25.0.7 on
+an Arc A750, in one of 1,000 programs of `calls_and_tables`, where a `PLOP3` writes a predicate that it also reads. To see it:
+`NX2_SHADER_SEED=700000 NX2_SHADER_FIRST=174 NX2_SHADER_ROUNDS=1`. llvmpipe agrees with the evaluator there.
+
+llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros. The test counts those there, and lets them through on no other driver.
+
 On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and
 the test counts those and does not compare them. The cause is not known. The same modules are right on an Arc A750.
 
