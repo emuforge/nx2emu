@@ -3,7 +3,7 @@
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
-use crate::tiling;
+use crate::{Images, tiling};
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +43,8 @@ pub struct Shape {
     pub low_stencil: bool,
     /// The image keeps every bit that memory has. A depth of 24 bits in one of 32 does not.
     pub is_exact: bool,
+    /// Decoded pixels are not made smaller again.
+    pub keeps_pixels: bool,
 }
 
 /// A part of an image that is in one piece of memory.
@@ -109,9 +111,9 @@ pub struct Targets {
     picture: u64,
 }
 
-/// From how many bytes of pixels in the first level on, ASTC becomes BC3. The number is a guess: the colours of smaller images
+/// From how many bytes of pixels in the first level on, ASTC becomes BC7. The number is a guess: the colours of smaller images
 /// stay exact.
-const ENCODED: u64 = 64 << 20;
+const ENCODED: u64 = 1 << 20;
 
 /// Targets are found by the blocks of memory of this size that they are in.
 const BLOCK: u64 = 64 << 10;
@@ -190,7 +192,7 @@ impl Shape {
             0x14..=0x16 => gpu.depth_format(number) == format::depth(number).first().copied(),
             _ => true,
         };
-        Self { is_exact, ..self }
+        Self { is_exact, keeps_pixels: gpu.exact_textures, ..self }
     }
 
     /// The bytes it takes in memory.
@@ -215,8 +217,8 @@ impl Shape {
         None
     }
 
-    /// The format that the image has on the card. ASTC is decoded, and becomes BC3 where the pixels would take much: Lichii
-    /// does that with all ASTC of this console on cards with less than 20 GiB.
+    /// The format that the image has on the card. ASTC is decoded, and becomes BC7 where the pixels would take much. Lichii
+    /// makes BC3 of all ASTC of this console on cards with less than 20 GiB.
     pub fn on_card(&self) -> vk::Format {
         let format = format::on_card(self.format);
         if self.is_encoded() { format::encoded(format) } else { format }
@@ -225,7 +227,8 @@ impl Shape {
     /// Whether decoded pixels are made smaller again.
     pub fn is_encoded(&self) -> bool {
         let pixels = u64::from(self.width) * u64::from(self.height) * u64::from(self.layers);
-        format::is_decoded(self.format) && !self.volume && pixels * 4 >= ENCODED
+        let can_be = format::is_decoded(self.format) && !self.volume && !self.keeps_pixels;
+        can_be && pixels * 4 >= ENCODED
     }
 
     /// Whether an image of this shape can stand for one of `other`.
@@ -535,6 +538,23 @@ impl Targets {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
+    }
+
+    /// The card's memory that images have.
+    pub fn images(&self) -> Images {
+        let mut formats: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+        for target in &self.list {
+            let format = format!("{:?}", target.shape.on_card());
+            formats.entry(format).or_default()[usize::from(target.sparse.is_some())] +=
+                target.size();
+        }
+        let mut list: Vec<_> = self.list.iter().map(|target| (target.size(), target)).collect();
+        list.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let largest = list.into_iter().take(10).map(|(size, target)| {
+            let Shape { layers, levels, .. } = target.shape;
+            (format!("{}, {layers} layers, {levels} levels", target.shape.name()), size)
+        });
+        Images { formats, largest: largest.collect() }
     }
 
     /// The target.

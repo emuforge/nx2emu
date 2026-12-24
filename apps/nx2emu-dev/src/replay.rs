@@ -9,7 +9,7 @@ use std::path::Path;
 
 use std::sync::{Arc, Mutex};
 
-pub use frames::{frames, print, save};
+pub use frames::{frames, print, print_images, save};
 use nx2_gpu::{Call, NullRenderer, Record, Replay, TraceReader};
 
 fn open(file: &Path) -> Result<TraceReader<BufReader<File>>, String> {

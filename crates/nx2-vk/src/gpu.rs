@@ -147,6 +147,9 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
+    /// Textures that the card cannot read keep the exact colours of their pixels, whatever memory that takes. For comparing
+    /// pictures.
+    pub exact_textures: bool,
 }
 
 /// What went wrong.
@@ -293,6 +296,8 @@ pub struct Gpu {
     pub reduces: bool,
     /// For samplers with any border colour, when the card can.
     pub borders: Option<Borders>,
+    /// [`Options::exact_textures`].
+    pub exact_textures: bool,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -663,6 +668,7 @@ impl Gpu {
                     sparse: card.sparse,
                     reduces: card.reduces,
                     borders: card.borders,
+                    exact_textures: options.exact_textures,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     meshes: card.meshes.map(|limits| {
