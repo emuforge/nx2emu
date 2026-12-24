@@ -288,14 +288,9 @@ impl GpuPort for FrontEnd {
         self.send(Job::Tile(device, size, pieces, publish));
     }
     fn release_range(&self, space: SpaceId, device: u64, size: u64) {
-        let number = self.names().spaces.get(&space).copied();
-        match number {
-            Some(number) => self.send(Job::Release(number, device, size)),
-            None => {
-                self.device_ranges.unmap(device, size);
-                self.device_ranges.free(device, size);
-            }
-        }
+        // No space has the number 0, so that nothing is waited for when this one is gone. The caches are told in any case.
+        let number = self.names().spaces.get(&space).copied().unwrap_or(0);
+        self.send(Job::Release(number, device, size));
     }
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa) {
         self.change(space, Mapping::Syncpoints { at: at.0 });

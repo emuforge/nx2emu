@@ -249,7 +249,13 @@ impl Context<'_> {
     /// `DispatchCalls`.
     pub(crate) fn dispatch_calls(&mut self) {
         self.channel.dma_pusher.dma_state.is_last_call = true;
-        while !self.shared.is_stopping() && self.step() {}
+        while !self.shared.is_stopping() && self.step() {
+            // This stands in for C++'s fencing thread (`ReleaseThreadFunc`, fence_manager.h:502), which releases fences while a
+            // list runs. Here it happens between two entries, on the one thread.
+            if self.shared.renderer.has_pending_fences() {
+                self.release_fences(false);
+            }
+        }
         // `OnCommandListEnd`, after `FlushCommands`. Others start their work when all channels have come to a stop.
         if self.shared.renderer.is_rasterizer() {
             self.shared.renderer.flush_commands();
