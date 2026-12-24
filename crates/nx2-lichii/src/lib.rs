@@ -7,6 +7,7 @@ pub mod cache_types;
 pub mod delayed_destruction_ring;
 pub mod dirty_flags;
 pub mod fence_manager;
+pub mod host_shaders;
 pub mod invalidation_accumulator;
 pub mod page_filter;
 pub mod query_cache;
