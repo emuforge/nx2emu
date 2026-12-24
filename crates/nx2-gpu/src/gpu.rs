@@ -2041,6 +2041,9 @@ mod tests {
         }
         fn wait_for_idle(&mut self) {}
         fn submit(&mut self) {}
+        fn latest(&mut self, _: PAddr, _: &mut [u8]) -> bool {
+            false
+        }
         fn flush(&mut self, _: PAddr, _: u64) {}
         fn invalidate(&mut self, _: PAddr, _: u64) {}
         fn present(

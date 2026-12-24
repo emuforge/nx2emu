@@ -103,6 +103,11 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   those read is rounded to the nearest: the host turns it into its own unit first, which costs more than the last bit.
 - **Exact floats or fast ones.** All of this holds with `HostProfile::exact_floats`, which the tests use. The renderer does
   without: directed rounding is rounding to the nearest, and in a program where one instruction flushes, all do.
+- **Constant buffers with a computed offset.** Where the offset is a multiple of 16 and a number, the four words of a row are found in the same
+  way, so that the driver reads them together. The end is checked only where the largest offset that is possible lies behind it (`numbers.rs`).
+  The same goes for shared and local memory.
+- **Rounding towards zero.** A product of an instruction that flushes denormals goes one float back when the nearest is too far from zero. That
+  takes 13 instructions, and the module's mode can flush them.
 - **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
   program adds the rest.
 
@@ -118,7 +123,7 @@ The console runs 32 lanes together, and programs can see that: `VOTE`, `SHFL`, t
 - `BRA.DIV` and `BRA.CONV` are errors in all stages.
 - **Barriers that some lanes miss.** `BAR` waits for the lanes that still run. A host's barrier waits for all of a workgroup, and Vulkan wants all to
   come to the same instruction. On the A750 it is not enough that lanes that have ended wait in a loop of their own: that hung, probably because its EUs run in pairs that share
-  one instruction pointer. So a program with a barrier in a loop, or one that a lane can end without, is split at its barriers (`meeting.rs`). A loop runs each lane's next part, and
+  one instruction pointer. So a program whose lanes can go different ways around a barrier (`together.rs`) is split at its barriers (`meeting.rs`). A loop runs each lane's next part, and
   all lanes meet behind it until none has a part left. This takes one word of shared memory more than the program asks for. The test
   is `lanes_that_end_early`.
 

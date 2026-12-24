@@ -142,6 +142,9 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
     fn submit(&mut self) {
         (self.record)(Call::Submit);
     }
+    fn latest(&mut self, _at: PAddr, _out: &mut [u8]) -> bool {
+        false
+    }
     fn flush(&mut self, at: PAddr, size: u64) {
         (self.record)(Call::Flush { at, size });
     }

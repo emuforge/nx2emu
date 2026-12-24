@@ -299,6 +299,21 @@ fn floats_are_rounded_as_the_instruction_says() {
             let expected = nearest(x * y, to);
             let same = product == expected || product.is_nan() && expected.is_nan();
             assert!(same, "{a:#x} * {b:#x} {to}: {product:e} {expected:e}");
+            let flushed = |x: f32| if x.is_subnormal() { 0.0_f32.copysign(x) } else { x };
+            // Also products near the least normal number, and near 2^-79.
+            let exponent = |product: i32| {
+                let exponent = (127 + product - (a >> 23 & 255) as i32).clamp(1, 254);
+                b & 0x807f_ffff | (exponent as u32) << 23
+            };
+            for b in [b, exponent(0), exponent(1), exponent(27), exponent(47), exponent(49)] {
+                let values = mov(2, a) + &mov(3, b);
+                let product = float(values + &format!("FMUL.{to}.FTZ R0, R2, R3"));
+                let [x, y] = [a, b].map(|x| f64::from(flushed(f32::from_bits(x))));
+                let expected = flushed(nearest(x * y, to));
+                let same = product.to_bits() == expected.to_bits()
+                    || product.is_nan() && expected.is_nan();
+                assert!(same, "{a:#x} * {b:#x} FTZ.{to}: {product:e} {expected:e}");
+            }
             let far = (a >> 23 & 255).abs_diff(b >> 23 & 255) > 28;
             if !far || x == 0.0 || y == 0.0 {
                 let sum = float(format!("FADD.{to} R0, R2, R3"));
@@ -337,4 +352,38 @@ fn floats_are_rounded_as_the_instruction_says() {
     }
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RM R0, R2, -R2")), 0x8000_0000);
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RP R0, R2, -R2")), 0);
+}
+
+/// Lanes meet in one place only where they can go apart around a barrier.
+#[test]
+fn a_barrier_that_all_lanes_pass_stays_where_it_is() {
+    let meets = |least: &str, inside: &str| {
+        let text = format!(
+            "S2R R0, 0x21
+            MOV R1, RZ, lanes=0xf
+            MOV R2, RZ, lanes=0xf
+            BAR.SYNC
+            {inside}
+            IADD3 R2, PT, PT, R2, 0x3, RZ, !PT, !PT
+            IADD3 R1, PT, PT, R1, 0x1, RZ, !PT, !PT
+            ISETP.U32.AND.LT P0, PT, R1, {least}, PT, PT
+            @P0 BRA -0x70, PT
+            EXIT PT"
+        );
+        let program = lift(Stage::Compute, &mut World::new(&text), true).unwrap();
+        let mut values = program.blocks.iter().flat_map(|block| &block.instructions);
+        values.any(|&value| program.op(value) == crate::ir::Op::Meet)
+    };
+    let own = "ISETP.U32.AND.LT P1, PT, R0, 0x4, PT, PT";
+    let skip = &format!("{own}\n@P1 BRA 0x10, PT");
+    let end = &format!("{own}\n@P1 EXIT PT");
+    let nothing = "NOP\nNOP";
+    for least in ["0x4", "c[0x0][0x20]"] {
+        assert!(!meets(least, nothing));
+        assert!(!meets(least, skip));
+        assert!(meets(least, end));
+    }
+    // The lane says how often, by itself or through what a branch left.
+    assert!(meets("R0", nothing));
+    assert!(meets("R2", skip));
 }

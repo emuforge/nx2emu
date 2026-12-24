@@ -75,6 +75,9 @@ impl Renderer for Watched {
     fn submit(&mut self) {
         self.renderer.submit();
     }
+    fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
+        self.renderer.latest(at, out)
+    }
     fn flush(&mut self, at: PAddr, size: u64) {
         self.renderer.flush(at, size);
     }

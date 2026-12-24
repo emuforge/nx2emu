@@ -271,6 +271,29 @@ impl Lift {
         (sum, self.emit(add, &[rest_a, rest_b]))
     }
 
+    /// A product that is rounded towards zero, where denormals are zero. A result that the nearest puts too far from zero goes one
+    /// float back. Not a number and infinities from infinite factors stay.
+    fn product_cut(&mut self, a: Value, b: Value) -> Value {
+        let (mul, fused) = (Op::FloatMul { flush: true }, Op::FloatFused { flush: true });
+        let product = self.emit(mul, &[a, b]);
+        // What a product below 2^-79 lacks can be a denormal. Its factors are below 2^48, so they can grow by 2^64.
+        let size = self.with(Op::And, product, !SIGN);
+        let small = self.with(Op::Less { signed: false }, size, 49 << 23);
+        let (one, large) = (self.number(0x3f80_0000), self.number(0x5f80_0000));
+        let scale = self.emit(Op::Select, &[small, large, one]);
+        let grown = self.emit(mul, &[a, scale]);
+        let minus = self.with(Op::Xor, product, SIGN);
+        let minus = self.emit(mul, &[minus, scale]);
+        let error = self.emit(fused, &[grown, b, minus]);
+        let sign = self.with(Op::And, product, SIGN);
+        let more = self.emit(Op::Xor, &[error, sign]);
+        let too_far = self.with(Op::FloatLess { flush: true }, more, 0);
+        let less = self.with(Op::Add, product, !0);
+        let result = self.emit(Op::Select, &[too_far, less, product]);
+        let result = self.flushed(result, true);
+        self.or_nearest(result, mul, &[a, b])
+    }
+
     pub(super) fn product_rounded(
         &mut self,
         a: Value,
@@ -280,6 +303,9 @@ impl Lift {
     ) -> Value {
         if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatMul { flush }, &[a, b]);
+        }
+        if flush && to == Rounding::Zero {
+            return self.product_cut(a, b);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
         let exact = Op::FloatMul { flush: false };

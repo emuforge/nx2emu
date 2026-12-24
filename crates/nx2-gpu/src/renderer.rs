@@ -259,9 +259,7 @@ pub trait Renderer: Send {
     fn flush(&mut self, at: PAddr, size: u64);
     /// Gives the bytes from `at` on as the next commands would see them, without waiting for the card, and lets those come
     /// after all work so far. `false` when only waiting can tell.
-    fn latest(&mut self, _at: PAddr, _out: &mut [u8]) -> bool {
-        false
-    }
+    fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool;
     /// Guest memory of the range was written, not by the processor: copies of it are out of date.
     fn invalidate(&mut self, at: PAddr, size: u64);
     /// Shows a picture. `fences` are reached. `translate` looks up the layers' addresses.
