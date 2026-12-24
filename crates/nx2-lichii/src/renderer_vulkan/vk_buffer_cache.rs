@@ -841,6 +841,8 @@ pub struct BufferCacheRuntime {
     uniform_buffer_alignment: u32,
     storage_buffer_alignment: u32,
     arena: BufferArena,
+    /// The uploads' pool while the arena queues, whose memory is free by the arena's stamps.
+    upload_pool: Option<StagingBufferPool>,
     quad_array_index_buffer: QuadIndexBuffer,
     quad_strip_index_buffer: QuadIndexBuffer,
     null_buffer: vkw::Buffer,
@@ -865,19 +867,29 @@ pub struct BufferCacheRuntime {
 impl BufferCacheRuntime {
     #[must_use]
     pub fn new(
-        device: Arc<Device>,
+        device: &Arc<Device>,
+        memory_allocator: &MemoryAllocator,
         scheduler: &mut Scheduler,
         staging_pool: &mut StagingBufferPool,
+        _guest_descriptor_queue: &mut GuestDescriptorQueue,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         descriptor_pool: &mut DescriptorPool,
     ) -> Self {
+        let arena = BufferArena::new(Arc::clone(device), scheduler);
+        let quad_index_pass = QuadIndexedPass::new(
+            Arc::clone(device),
+            scheduler,
+            descriptor_pool,
+            staging_pool,
+            compute_pass_descriptor_queue,
+        );
         let driver_id = device.get_driver_id();
         let enable_vertex_repack = vertex_repack_enabled();
         let static_vertex_repack =
             static_vertex_repack_enabled(device.get_min_vertex_input_binding_stride_alignment());
         let vertex_repack_pass = enable_vertex_repack.then(|| {
             VertexRepackPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_pool,
@@ -895,17 +907,22 @@ impl BufferCacheRuntime {
         };
         let uint8_pass = device.supports_uint8_indices().then(|| {
             Uint8Pass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_pool,
                 compute_pass_descriptor_queue,
             )
         });
+        // Only the split's packets fill the C++'s `render_uniform_pool` and `render_inline_ring`.
+        let upload_pool = scheduler.buffer_arena_enabled().then(|| {
+            StagingBufferPool::new(device, memory_allocator, scheduler, arena.clock().cloned(), 2)
+        });
         Self {
             uniform_buffer_alignment: device.get_uniform_buffer_alignment() as u32,
             storage_buffer_alignment: device.get_storage_buffer_alignment() as u32,
-            arena: BufferArena::new(Arc::clone(&device), scheduler),
+            arena,
+            upload_pool,
             quad_array_index_buffer: QuadIndexBuffer::new(QuadKind::Array),
             quad_strip_index_buffer: QuadIndexBuffer::new(QuadKind::Strip),
             null_buffer: vkw::Buffer::default(),
@@ -913,16 +930,10 @@ impl BufferCacheRuntime {
             vertex_repack_pass,
             vertex_repack_mask: 0,
             static_vertex_repack,
-            quad_index_pass: QuadIndexedPass::new(
-                Arc::clone(&device),
-                scheduler,
-                descriptor_pool,
-                staging_pool,
-                compute_pass_descriptor_queue,
-            ),
+            quad_index_pass,
             retired_sparse_sources: VecDeque::new(),
             retired_texel_views: DelayedDestructionRing::default(),
-            multi_range_buffers: MultiRangeBufferCache::new(&device),
+            multi_range_buffers: MultiRangeBufferCache::new(device),
             multi_range_sources: Vec::with_capacity(16),
             multi_range_total: 0,
             last_stream_uniform: StreamUniformRef::default(),
@@ -930,7 +941,7 @@ impl BufferCacheRuntime {
             max_dynamic_storage_buffers,
             usage_tracked: HashSet::new(),
             nx2_list_slots: Nx2ListSlots::default(),
-            device,
+            device: Arc::clone(device),
         }
     }
 
@@ -1245,6 +1256,17 @@ impl Runtime<'_> {
         self.staging_pool.request(self.memory_allocator, self.scheduler, size, usage, deferred)
     }
 
+    /// `UploadPool().Request(size, MemoryUsage::Upload)`
+    fn request_upload(&mut self, size: usize) -> StagingBufferRef {
+        let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
+        pool.request(self.memory_allocator, self.scheduler, size, MemoryUsage::Upload, false)
+    }
+
+    /// `UploadPool()`
+    fn upload_pool(&self) -> &StagingBufferPool {
+        self.this.upload_pool.as_ref().unwrap_or(&*self.staging_pool)
+    }
+
     fn release_staging_memory(&mut self) {
         self.staging_pool.release_memory(self.scheduler);
     }
@@ -1351,8 +1373,11 @@ impl Runtime<'_> {
         {
             self.this.retired_sparse_sources.pop_front();
         }
-        self.this.arena.tick_frame();
+        self.this.arena.tick_frame(self.scheduler);
         self.this.retired_texel_views.tick();
+        if let Some(upload_pool) = &mut self.this.upload_pool {
+            upload_pool.tick_frame(self.memory_allocator, self.scheduler);
+        }
         let tracked: Vec<BufferId> = self.this.usage_tracked.iter().copied().collect();
         for id in tracked {
             let current = &mut slot_buffers[id];
@@ -1367,7 +1392,7 @@ impl Runtime<'_> {
 
     #[must_use]
     pub fn upload_staging_buffer(&mut self, size: usize) -> StagingBufferRef {
-        self.request_staging(size, MemoryUsage::Upload, false)
+        self.request_upload(size)
     }
 
     #[must_use]
@@ -1453,7 +1478,7 @@ impl Runtime<'_> {
             return;
         }
         let vk_copies: Vec<vk::BufferCopy> = copies.iter().map(make_buffer_copy).collect();
-        let stream = src_buffer == self.staging_pool.stream_buf();
+        let stream = src_buffer == self.upload_pool().stream_buf();
         if stream && can_reorder_upload {
             self.arena_copy(src_buffer, dst_buffer, &vk_copies, CopyMode::UploadBuffer, false);
             return;
@@ -1596,7 +1621,7 @@ impl Runtime<'_> {
     }
 
     pub fn bind_host_uint8_index_buffer(&mut self, indices: &[u8]) {
-        let mut staging = self.request_staging(indices.len() * 2, MemoryUsage::Upload, false);
+        let mut staging = self.request_upload(indices.len() * 2);
         for (widened, index) in staging.mapped_span_mut().chunks_exact_mut(2).zip(indices) {
             let index = if *index == 0xff { 0xffff } else { u16::from(*index) };
             widened.copy_from_slice(&index.to_ne_bytes());
@@ -1817,7 +1842,7 @@ impl Runtime<'_> {
         _binding_index: u32,
         size: u32,
     ) -> &mut [u8] {
-        let staging = self.request_staging(size as usize, MemoryUsage::Upload, false);
+        let staging = self.request_upload(size as usize);
         self.this.last_stream_uniform = StreamUniformRef {
             buffer: staging.buffer,
             device_address: staging.device_address,
@@ -1843,7 +1868,7 @@ impl Runtime<'_> {
     #[must_use]
     pub fn is_stream_uniform_alive(&self, reference: &StreamUniformRef) -> bool {
         reference.stream_epoch0 != 0
-            && self.staging_pool.is_stream_range_reusable(
+            && self.upload_pool().is_stream_range_reusable(
                 u64::from(reference.offset),
                 reference.alloc_size as usize,
                 reference.stream_epoch0,
@@ -1857,7 +1882,8 @@ impl Runtime<'_> {
     /// not even started on it.
     pub fn rebind_stream_uniform(&mut self, reference: &StreamUniformRef, size: u32) {
         if reference.stream_epoch0 != 0 {
-            self.staging_pool.touch_stream_range(
+            let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
+            pool.touch_stream_range(
                 self.scheduler,
                 u64::from(reference.offset),
                 reference.alloc_size as usize,
@@ -1887,7 +1913,6 @@ impl Runtime<'_> {
             return false;
         }
         let scheduler = &mut *self.scheduler;
-        let state_tracker = &mut *self.state_tracker;
         self.this.nx2_list_slots.patch(
             device_addr,
             size,
@@ -1896,7 +1921,7 @@ impl Runtime<'_> {
             |word| device_memory.read_u32(word),
             reader,
             |src, dst, copies| {
-                nx2_list_slots::record_copies(scheduler, state_tracker, src, dst, copies);
+                nx2_list_slots::record_copies(scheduler, src, dst, copies);
             },
         )
     }

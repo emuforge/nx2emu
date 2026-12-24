@@ -1,8 +1,8 @@
 //! `video_core/renderer_vulkan/nx2_list_slots` (.h, .cpp) of Lichii.
 //!
-//! The arena takes no commands of its own without the split, so the copies are recorded on the
-//! scheduler and an owed word waits for a tick. The statistics and checks of
-//! EDEN_NX2_LIST_INDIRECT_CHECK are not here.
+//! `BufferArena::Collecting()` is false without the split, so the copies are recorded on the
+//! scheduler, which plays what the arena queued first, and an owed word waits for a tick. The
+//! statistics and checks of EDEN_NX2_LIST_INDIRECT_CHECK are not here.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
@@ -94,13 +94,12 @@ fn create_download_buffer(memory_allocator: &MemoryAllocator, size: u64) -> Buff
 /// writes may be read by an earlier dispatch or copy), before every read and write after.
 pub fn record_copies(
     scheduler: &mut Scheduler,
-    state_tracker: &mut StateTracker,
     src: vk::Buffer,
     dst: vk::Buffer,
     regions: &[vk::BufferCopy],
 ) {
     Scheduler::count_copy(1);
-    scheduler.request_outside_render_pass_operation_context(state_tracker);
+    scheduler.request_outside_render_pass_operation_context();
     let list = regions.to_vec();
     scheduler.record(move |cmdbuf: CommandBuffer| {
         let read_barrier = vk::MemoryBarrier::default()
@@ -189,7 +188,7 @@ impl Nx2ListSlots {
         &mut self,
         memory_allocator: &MemoryAllocator,
         scheduler: &mut Scheduler,
-        state_tracker: &mut StateTracker,
+        _state_tracker: &mut StateTracker,
         src: vk::Buffer,
         src_offset: u64,
         count: u32,
@@ -198,7 +197,7 @@ impl Nx2ListSlots {
         if src == vk::Buffer::null() || slot >= SLOT_COUNT || count == 0 || count > SLOT_WORDS {
             return;
         }
-        self.prepare(memory_allocator, scheduler, state_tracker);
+        self.prepare(memory_allocator, scheduler);
         let base = u64::from(slot) * u64::from(SLOT_BYTES);
         let dispatch = base + u64::from(DISPATCH_OFFSET);
         self.copies.clear();
@@ -210,7 +209,7 @@ impl Nx2ListSlots {
             self.copies.push(buffer_copy(src_offset + 4, dispatch + 4, 2));
             self.copies.push(buffer_copy(src_offset + 8, dispatch + 8, 2));
         }
-        record_copies(scheduler, state_tracker, src, *self.buffer, &self.copies);
+        record_copies(scheduler, src, *self.buffer, &self.copies);
     }
 
     /// The word at `device_addr` was just written `value` (a placeholder) by an inline upload;
@@ -219,7 +218,7 @@ impl Nx2ListSlots {
         &mut self,
         memory_allocator: &MemoryAllocator,
         scheduler: &mut Scheduler,
-        state_tracker: &mut StateTracker,
+        _state_tracker: &mut StateTracker,
         device_addr: DAddr,
         value: u32,
         guest_word: u32,
@@ -236,7 +235,7 @@ impl Nx2ListSlots {
         self.holds[slot as usize] += 1;
         // The slot word's host copy, which land_taken reads once this tick ran. The slot stays held
         // while the word is owed, so no later snapshot changes it before then.
-        self.prepare(memory_allocator, scheduler, state_tracker);
+        self.prepare(memory_allocator, scheduler);
         if self.landing.is_null() {
             self.landing = create_download_buffer(
                 memory_allocator,
@@ -249,7 +248,7 @@ impl Nx2ListSlots {
             u64::from(slot) * u64::from(SLOT_WORD_BYTES) + word_offset,
             4,
         );
-        record_copies(scheduler, state_tracker, *self.buffer, *self.landing, &[copy]);
+        record_copies(scheduler, *self.buffer, *self.landing, &[copy]);
         record_host_barrier(scheduler);
         self.owed.note(device_addr, value, scheduler.current_tick());
         true
@@ -445,7 +444,7 @@ impl Nx2ListSlots {
                     u64::from(SLOT_WORD_BYTES),
                 ));
             }
-            record_copies(scheduler, state_tracker, *self.buffer, *self.readback, &self.copies);
+            record_copies(scheduler, *self.buffer, *self.readback, &self.copies);
             record_host_barrier(scheduler);
             scheduler.finish(state_tracker);
             self.readback.invalidate();
@@ -465,12 +464,7 @@ impl Nx2ListSlots {
     }
 
     /// The slots' buffer, created on first use, zero-filled.
-    fn prepare(
-        &mut self,
-        memory_allocator: &MemoryAllocator,
-        scheduler: &mut Scheduler,
-        state_tracker: &mut StateTracker,
-    ) {
+    fn prepare(&mut self, memory_allocator: &MemoryAllocator, scheduler: &mut Scheduler) {
         if self.buffer.is_some() {
             return;
         }
@@ -484,7 +478,7 @@ impl Nx2ListSlots {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         self.buffer =
             memory_allocator.create_buffer(&ci, MemoryUsage::DeviceLocal).expect("vkCreateBuffer");
-        scheduler.request_outside_render_pass_operation_context(state_tracker);
+        scheduler.request_outside_render_pass_operation_context();
         let dst = *self.buffer;
         scheduler.record(move |cmdbuf: CommandBuffer| {
             let write_barrier = vk::MemoryBarrier::default()
