@@ -343,6 +343,9 @@ fn write_translation(it: &Translation, out: &mut Vec<u32>) {
         primitive_outputs,
         inputs,
         needs_subgroup32,
+        // This renderer asks for neither.
+        reads_rescaling: _,
+        reads_render_area: _,
         unstructured_blocks,
     } = it;
     out.push(resources.len() as u32);
@@ -394,6 +397,8 @@ fn read_translation(from: &mut Words<'_>) -> Option<Translation> {
         primitive_outputs,
         inputs,
         needs_subgroup32,
+        reads_rescaling: false,
+        reads_render_area: false,
         unstructured_blocks,
     })
 }
@@ -469,6 +474,8 @@ mod tests {
             primitive_outputs: 9 << 60,
             inputs: u128::MAX,
             needs_subgroup32: false,
+            reads_rescaling: false,
+            reads_render_area: false,
             unstructured_blocks: 2,
         };
         let program = Entry {
