@@ -3,36 +3,89 @@
 use nx2_types::{GpuVa, PAddr};
 
 use crate::classes::{Class, METHODS};
-use crate::qmd::Words;
-use crate::renderer::{Dirty, EngineState, Mappings, ShaderStage};
+use crate::engines::Engines;
+use crate::engines::fermi_2d::Fermi2D;
+use crate::engines::kepler_compute::{KeplerCompute, NUM_CONST_BUFFERS};
+use crate::engines::maxwell_3d::{MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, ShaderStageInfo};
+use crate::engines::maxwell_dma::MaxwellDMA;
+use crate::memory_manager::{CachedWrites, Caching, MemoryManager};
+use crate::native_qmd::Descriptor;
+use crate::renderer::{ChannelEngines, Dirty, EngineState, Mappings, ShaderStage};
 use crate::space::{Memory, Space};
 
 /// Groups of stages that share their constant buffers.
-pub(crate) const GROUPS: usize = 8;
+pub(crate) const GROUPS: usize = MAX_SHADER_STAGE;
 /// Constant buffers of a group.
-pub(crate) const SLOTS: usize = 32;
-/// Constant buffers by group and slot: address and size.
-pub(crate) type Constants = [[Option<(GpuVa, u32)>; SLOTS]; GROUPS];
+pub(crate) const SLOTS: usize = MAX_CONST_BUFFERS;
+/// Constant buffers by group and slot.
+pub(crate) type Constants = [ShaderStageInfo; GROUPS];
 
 /// Where an engine's constant buffers are.
+#[derive(Clone, Copy)]
 pub(crate) enum Bound<'a> {
     Threed(&'a Constants),
-    Compute(&'a Words),
+    Compute(&'a Descriptor),
     None,
 }
 
 /// Eight root tables of 64 words.
 pub(crate) type RootTables = [[u32; 64]; 8];
 
-pub(crate) struct State<'a> {
-    pub registers: &'a [u32],
-    pub dirty: &'a mut Dirty,
-    pub bound: Bound<'a>,
-    pub root_tables: Option<&'a RootTables>,
-    /// The number of the channel's address space.
+/// What the state is of.
+pub(crate) enum Source<'a> {
+    /// A class of a channel.
+    Engines(&'a mut Engines, Class),
+    /// A copy on the renderer's side, for a renderer that is not written after Lichii's.
+    Mirror {
+        registers: &'a [u32],
+        dirty: &'a mut Dirty,
+        bound: Bound<'a>,
+        root_tables: Option<&'a RootTables>,
+    },
+}
+
+/// A channel's address space, as a renderer sees it.
+pub(crate) struct GpuMemory<'a> {
+    /// The number of the address space.
     pub number: u32,
     pub space: Option<&'a Space>,
     pub memory: &'a Memory,
+    /// Writes that the renderer's caches were not told of.
+    pub caching: Option<&'a mut Caching>,
+}
+
+pub(crate) struct State<'a> {
+    pub source: Source<'a>,
+    pub gpu_memory: GpuMemory<'a>,
+    /// Only the 3D class has groups of registers. For the others all counts as changed until it is taken.
+    others: Dirty,
+}
+
+impl<'a> State<'a> {
+    pub const fn new(source: Source<'a>, gpu_memory: GpuMemory<'a>) -> Self {
+        Self { source, gpu_memory, others: Dirty::ALL }
+    }
+
+    pub fn bound(&self) -> Bound<'_> {
+        match &self.source {
+            Source::Engines(engines, Class::Threed) => {
+                Bound::Threed(&engines.maxwell_3d.state.shader_stages)
+            }
+            Source::Engines(..) => Bound::None,
+            Source::Mirror { bound, .. } => *bound,
+        }
+    }
+
+    pub fn root_tables(&self) -> Option<&RootTables> {
+        match &self.source {
+            Source::Engines(engines, Class::Threed) => {
+                let tables = &engines.maxwell_3d.root_tables;
+                tables.loaded.then_some(&tables.tables)
+            }
+            Source::Engines(..) => None,
+            Source::Mirror { root_tables, .. } => *root_tables,
+        }
+    }
 }
 
 /// The pipeline slot whose registers have a stage's program. Task and mesh programs lie in others' slots, as Lichii
@@ -49,32 +102,18 @@ fn pipeline(registers: &[u32], stage: ShaderStage) -> usize {
     }
 }
 
-impl EngineState for State<'_> {
+impl EngineState for GpuMemory<'_> {
     fn registers(&self) -> &[u32] {
-        self.registers
+        &[]
     }
     fn dirty(&self) -> Dirty {
-        *self.dirty
+        Dirty::default()
     }
     fn take_dirty(&mut self) -> Dirty {
-        std::mem::take(self.dirty)
+        Dirty::default()
     }
-    fn constant_buffer(&self, stage: ShaderStage, slot: u32) -> Option<(GpuVa, u32)> {
-        let slot = slot as usize;
-        match self.bound {
-            Bound::Threed(constants) if stage != ShaderStage::Compute => {
-                // SET_PIPELINE_BINDING of the slot.
-                let slot_of = 0x804 + pipeline(self.registers, stage) * 16;
-                *constants[(self.registers[slot_of] & 7) as usize].get(slot)?
-            }
-            // CONSTANT_BUFFER_VALID and the words behind it, of version 3.0.
-            Bound::Compute(qmd) if slot < 8 && qmd[20] >> slot & 1 == 1 => {
-                let (low, high) = (qmd[32 + slot * 2], qmd[33 + slot * 2]);
-                let address = u64::from(high & 0x1_ffff) << 32 | u64::from(low);
-                Some((GpuVa(address), (high >> 19) << 4))
-            }
-            _ => None,
-        }
+    fn constant_buffer(&self, _: ShaderStage, _: u32) -> Option<(GpuVa, u32)> {
+        None
     }
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)> {
         let (place, left, _) = self.memory.find(self.space?, at)?;
@@ -86,12 +125,112 @@ impl EngineState for State<'_> {
     fn page_kind(&self, at: GpuVa) -> u8 {
         self.space.and_then(|space| space.find(at)).map_or(0, |found| found.kind)
     }
-    fn root_table(&self, table: usize) -> Option<&[u32; 64]> {
-        self.root_tables?.get(table)
-    }
     fn mappings(&self) -> Mappings {
         let changes = self.space.map_or(0, |space| self.memory.changes(space));
         Mappings { space: self.number, changes }
+    }
+    fn memory_manager(&self) -> Option<MemoryManager<'_>> {
+        Some(MemoryManager { space: self.space, memory: self.memory })
+    }
+    fn flush_caching(&mut self) -> CachedWrites {
+        let memory = MemoryManager { space: self.space, memory: self.memory };
+        self.caching
+            .as_deref_mut()
+            .map_or_else(CachedWrites::default, |caching| caching.flush(memory))
+    }
+}
+
+impl EngineState for State<'_> {
+    fn registers(&self) -> &[u32] {
+        match &self.source {
+            Source::Engines(engines, class) => engines.registers(*class),
+            Source::Mirror { registers, .. } => registers,
+        }
+    }
+    fn dirty(&self) -> Dirty {
+        match &self.source {
+            Source::Engines(engines, Class::Threed) => engines.maxwell_3d.groups,
+            Source::Engines(..) => self.others,
+            Source::Mirror { dirty, .. } => **dirty,
+        }
+    }
+    fn take_dirty(&mut self) -> Dirty {
+        std::mem::take(match &mut self.source {
+            Source::Engines(engines, Class::Threed) => &mut engines.maxwell_3d.groups,
+            Source::Engines(..) => &mut self.others,
+            Source::Mirror { dirty, .. } => dirty,
+        })
+    }
+    fn constant_buffer(&self, stage: ShaderStage, slot: u32) -> Option<(GpuVa, u32)> {
+        let slot = slot as usize;
+        match self.bound() {
+            Bound::Threed(constants) if stage != ShaderStage::Compute => {
+                // SET_PIPELINE_BINDING of the slot.
+                let registers = self.registers();
+                let slot_of = 0x804 + pipeline(registers, stage) * 16;
+                let group = constants.get((registers[slot_of] & 7) as usize)?;
+                let buffer = group.const_buffers.get(slot).filter(|buffer| buffer.enabled)?;
+                Some((GpuVa(buffer.address), buffer.size))
+            }
+            // CONSTANT_BUFFER_VALID and the words behind it, of version 3.0.
+            Bound::Compute(qmd) if slot < NUM_CONST_BUFFERS && qmd[20] >> slot & 1 == 1 => {
+                let (low, high) = (qmd[32 + slot * 2], qmd[33 + slot * 2]);
+                let address = u64::from(high & 0x1_ffff) << 32 | u64::from(low);
+                Some((GpuVa(address), (high >> 19) << 4))
+            }
+            _ => {
+                let Source::Engines(engines, Class::Compute) = &self.source else { return None };
+                let launch = &engines.kepler_compute.launch_description;
+                let buffer = launch.const_buffer_config.get(slot)?;
+                let is_enabled = launch.const_buffer_enable_mask() >> slot & 1 == 1;
+                is_enabled.then(|| (GpuVa(buffer.address()), buffer.size()))
+            }
+        }
+    }
+    fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)> {
+        self.gpu_memory.translate(at)
+    }
+    fn gap(&self, at: GpuVa) -> u64 {
+        self.gpu_memory.gap(at)
+    }
+    fn page_kind(&self, at: GpuVa) -> u8 {
+        self.gpu_memory.page_kind(at)
+    }
+    fn root_table(&self, table: usize) -> Option<&[u32; 64]> {
+        self.root_tables()?.get(table)
+    }
+    fn mappings(&self) -> Mappings {
+        self.gpu_memory.mappings()
+    }
+    fn channel(&mut self) -> Option<ChannelEngines<'_>> {
+        let Source::Engines(engines, _) = &mut self.source else { return None };
+        Some(ChannelEngines {
+            maxwell_3d: &mut engines.maxwell_3d,
+            kepler_compute: &mut engines.kepler_compute,
+            gpu_memory: &mut self.gpu_memory,
+        })
+    }
+    fn maxwell_3d(&self) -> Option<&Maxwell3D> {
+        let Source::Engines(engines, _) = &self.source else { return None };
+        Some(&engines.maxwell_3d)
+    }
+    fn kepler_compute(&self) -> Option<&KeplerCompute> {
+        let Source::Engines(engines, _) = &self.source else { return None };
+        Some(&engines.kepler_compute)
+    }
+    fn fermi_2d(&self) -> Option<&Fermi2D> {
+        let Source::Engines(engines, _) = &self.source else { return None };
+        Some(&engines.fermi_2d)
+    }
+    fn maxwell_dma(&self) -> Option<&MaxwellDMA> {
+        let Source::Engines(engines, _) = &self.source else { return None };
+        Some(&engines.maxwell_dma)
+    }
+    fn memory_manager(&self) -> Option<MemoryManager<'_>> {
+        self.gpu_memory.memory_manager()
+    }
+    fn flush_caching(&mut self) -> CachedWrites {
+        self.gpu_memory.flush_caching()
     }
 }
 

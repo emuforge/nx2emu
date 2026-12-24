@@ -5,20 +5,33 @@
 #![forbid(unsafe_code)]
 
 mod behind;
+pub mod cache_types;
 pub mod classes;
+mod control;
 mod counters;
+pub mod dirty_flags;
+mod dma_pusher;
+pub mod engines;
+pub mod formats;
 mod front;
 pub mod gpu;
+pub mod invalidation_accumulator;
+mod log;
+mod macro_engine;
+pub mod memory_manager;
 pub mod mme;
+pub mod native_qmd;
 mod null;
+pub mod nx2;
 mod port;
 pub mod pushbuffer;
-pub mod qmd;
+pub mod query_cache;
 mod queued;
 mod renderer;
 mod replay;
 pub mod space;
 mod state;
+pub mod textures;
 pub mod trace;
 
 pub use counters::Counters;
@@ -30,8 +43,9 @@ pub use port::{
 };
 pub use queued::Queue;
 pub use renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Later,
-    Mappings, Query, QueryKind, Renderer, ShaderStage, Upcoming,
+    ChannelEngines, Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, FenceFunction,
+    Frame, GpuQuery, GpuWrittenList, IndexFormat, Later, Mappings, Query, QueryKind,
+    RasterizerDownloadArea, Renderer, ShaderStage, Upcoming,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
 pub use trace::{Record, TraceError, TraceReader};

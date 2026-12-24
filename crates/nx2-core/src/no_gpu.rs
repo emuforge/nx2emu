@@ -99,6 +99,9 @@ impl GpuPort for NoGpu {
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa) {
         self.change(space, |space| space.map_syncpoints(at));
     }
+    fn semaphore_region(&self, _: GpuVa, _: bool) {
+        // Nothing releases a semaphore that would have to be mirrored.
+    }
     fn after(&self, _: SpaceId, f: Call) {
         // There is no work that it could be after.
         f();

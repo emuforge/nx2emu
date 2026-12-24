@@ -2,11 +2,11 @@
 //!
 //! Its numbers and meanings are Lichii's, mostly guesses.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use nx2_kernel::ipc::{KernelCalls, Signal};
-use nx2_types::ResultCode;
+use nx2_types::{GpuVa, ResultCode};
 
 use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, done, event, guess, named, real, results,
@@ -19,6 +19,9 @@ use crate::spaces::{END, FIRST, Spaces, pieces};
 
 /// Jobs that can run at a time. Each has an event.
 const JOBS: u32 = 32;
+/// Memory of this size holds the semaphores of queues: the graphics processor releases them in the second page, and waits for
+/// them in the first (nx2_gsv.h:547-551).
+const SEMAPHORES: u64 = 0x2000;
 /// Numbers for devices. 0 is not a valid one.
 const DEVICES: usize = 256;
 
@@ -27,7 +30,8 @@ struct Shared {
     /// Signalled when the job of its number is done.
     jobs: Events<u32>,
     devices: Vec<bool>,
-    memories: BTreeSet<u32>,
+    /// Where they start, and their sizes.
+    memories: BTreeMap<u32, (u64, u64)>,
 }
 
 /// The session. A second one, from command 22, is for the same jobs.
@@ -83,10 +87,15 @@ impl GpuSession {
             let what = "graphics processor session 101: words 4 on are not understood";
             call.journal.once(format!("{what}: {rest:x?}"));
         }
-        let pieces = pieces(call.memory(), long(&words, 0), long(&words, 2))?;
+        let (first, last) = (long(&words, 0), long(&words, 2));
+        let pieces = pieces(call.memory(), first, last)?;
         let hold = call.kernel.hold_pages(&pieces);
         let memory = self.spaces.add_memory(pieces, Arc::new(hold))?;
-        lock(&self.shared).memories.insert(memory);
+        let size = last - first + 1;
+        if size == SEMAPHORES {
+            self.spaces.gpu.semaphore_region(GpuVa(first), true);
+        }
+        lock(&self.shared).memories.insert(memory, (first, size));
         Out::new().u32(memory).reply()
     }
     /// The game uses the memory for something else once the job is done.
@@ -94,8 +103,15 @@ impl GpuSession {
         let [memory, job] = words(call)?;
         let done_signal = self.job(job, call)?;
         self.spaces.remove_memory(memory, done_signal)?;
-        lock(&self.shared).memories.remove(&memory);
+        let gone = lock(&self.shared).memories.remove(&memory);
+        self.no_semaphores(gone);
         done()
+    }
+    /// The semaphores of a memory that is gone are not mirrored any more.
+    fn no_semaphores(&self, gone: Option<(u64, u64)>) {
+        if let Some((first, SEMAPHORES)) = gone {
+            self.spaces.gpu.semaphore_region(GpuVa(first), false);
+        }
     }
     /// It is done at once: work that the game hands in from here on sees the memory.
     ///
@@ -253,8 +269,9 @@ impl Interface for GpuSession {
         if Arc::strong_count(&self.shared) == 1 {
             let mut shared = lock(&self.shared);
             shared.jobs.close(kernel);
-            for memory in std::mem::take(&mut shared.memories) {
+            for (memory, place) in std::mem::take(&mut shared.memories) {
                 let _ = self.spaces.remove_memory(memory, Arc::new(Nobody));
+                self.no_semaphores(Some(place));
             }
         }
     }
@@ -404,6 +421,20 @@ mod tests {
         assert_eq!(s.kernel.held(), [vec![(PAddr(0), PAGE)]]);
         s.work();
         assert!(s.kernel.held().is_empty());
+    }
+
+    #[test]
+    fn memory_of_two_pages_has_semaphores() {
+        let mut s = Setup::new();
+        let regions = |s: &Setup| s.port.semaphore_regions.lock().expect("no test failed").clone();
+        let first = s.memory(AT..AT + 2 * PAGE);
+        s.memory(AT + 2 * PAGE..AT + 3 * PAGE);
+        s.memory(AT + 4 * PAGE..AT + 6 * PAGE);
+        assert_eq!(regions(&s), [AT, AT + 4 * PAGE]);
+        s.does(102, &words(&[first, 2]));
+        assert_eq!(regions(&s), [AT + 4 * PAGE]);
+        s.gpu.session.close(&mut s.kernel);
+        assert!(regions(&s).is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Runs a recording: puts its snapshot back, then does what was recorded, in order.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use nx2_types::{Fence, GpuVa, PAddr, Table};
 
 use crate::counters::Counters;
 use crate::gpu::{Counts, Gpu};
+use crate::memory_manager::Mapping;
 use crate::null::NullRenderer;
 use crate::port::{Layer, SpaceId, SpaceKind};
 use crate::queued::Queue;
@@ -63,8 +64,6 @@ pub struct Replay {
     before: Counts,
     presents: u32,
     restored: bool,
-    /// Channels that the snapshot has a state for.
-    with_state: BTreeSet<i32>,
 }
 
 impl Replay {
@@ -91,7 +90,6 @@ impl Replay {
             before: Counts::default(),
             presents: 0,
             restored: false,
-            with_state: BTreeSet::new(),
             renderer,
             space: spaces.insert(SpaceKind),
         }
@@ -151,16 +149,19 @@ impl Replay {
                 2
             }
             Record::Map { space, kind, at, device, size, sparse } => {
-                let space = shared.spaces.get_mut(&space).ok_or("a mapping without its space")?;
-                match sparse {
-                    true => space.map_sparse(GpuVa(at), size),
-                    false => space.map(GpuVa(at), device, size, kind as u8),
+                let mapping = match sparse {
+                    true => Mapping::MapSparse { at, size },
+                    false => Mapping::Map { at, target: device, size, kind: kind as u8 },
+                };
+                if !shared.change_space(space, mapping) {
+                    return Err("a mapping without its space".into());
                 }
                 3
             }
             Record::Unmap { space, at, size } => {
-                let space = shared.spaces.get_mut(&space).ok_or("a mapping without its space")?;
-                space.unmap(GpuVa(at), size);
+                if !shared.change_space(space, Mapping::Unmap { at, size }) {
+                    return Err("a mapping without its space".into());
+                }
                 4
             }
             Record::DeviceMap { device, physical, size } => {
@@ -179,7 +180,6 @@ impl Replay {
             }
             Record::State { kind, channel, data } => {
                 self.gpu.restore(kind, channel, &data)?;
-                self.with_state.insert(channel);
                 8
             }
             Record::Blob { name, data } => {
@@ -203,12 +203,6 @@ impl Replay {
             }
             Record::SnapshotEnd => {
                 self.restored = true;
-                // Recordings that Lichii makes itself have no state, and send to 3D without binding it.
-                for (id, channel) in &mut self.gpu.channels {
-                    if !self.with_state.contains(id) {
-                        channel.as_generated();
-                    }
-                }
                 11
             }
             Record::Submit(submit) => {
@@ -268,8 +262,14 @@ impl Replay {
 
     /// Runs what can run, and shows the presents that are ready, in their order.
     fn settle(&mut self) {
-        self.gpu.run();
-        self.gpu.shared.finish();
+        loop {
+            self.gpu.run();
+            // What a channel waits for can be in the renderer's work.
+            let is_held = self.gpu.channels.values().any(|channel| channel.hold.is_some());
+            if !self.gpu.shared.finish() || !is_held || self.gpu.shared.stopped.is_some() {
+                break;
+            }
+        }
         let shared = &mut self.gpu.shared;
         while let Some(Waiting { layers, fences, .. }) = self.waiting.front() {
             let reached = |fence: &Fence| fence.reached(shared.syncpoints.value(fence.id));
@@ -303,10 +303,11 @@ mod tests {
 
     /// Two channels. The first waits for a value that the second writes after the first present.
     fn records() -> Vec<(u32, Vec<u8>)> {
-        let release = |how| [1 << 29 | 5 << 16 | 0x17, AT as u32 + 0x800, 0, 1, 0, how];
-        let (mut first, _) = list(&release(0));
+        // 1 waits for the value, and 2 writes it.
+        let release = |how| [1 << 29 | 4 << 16 | 4, 0, AT as u32 + 0x800, 1, how];
+        let (mut first, _) = list(&release(1));
         first.extend(bytes(&[4 << 29 | 1 << 16 | 0x674, 4 << 29 | (5 << 8 | 1) << 16 | 0x1d], &[]));
-        let (second, second_size) = list(&release(1));
+        let (second, second_size) = list(&release(2 | 1 << 24));
         let blob = |name: u8, data: &[u8]| (9, [vec![name; 16], data.to_vec()].concat());
         let memory = |at: u64, size: usize, name: u8| {
             (10, [bytes(&[], &[at, size as u64]), vec![name; 16]].concat())

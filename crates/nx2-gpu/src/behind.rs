@@ -1,15 +1,16 @@
-//! What reads memory in order with the renderer's work: compute launches, whose words can come from commands before them, and
-//! semaphores that count. It runs on the renderer's side, so that the front end does not wait for what is read.
+//! What reads memory in order with the work of a renderer that is not written after Lichii's: compute launches, whose words
+//! can come from commands before them, and semaphores that count. It runs on the renderer's side, so that the front end does
+//! not wait for what is read.
 
 use std::ops::Range;
 
 use nx2_types::{GpuVa, PAddr};
 
 use crate::gpu::Counts;
-use crate::qmd::{self, Launches, Release, Words, reduce};
-use crate::renderer::{Dirty, Dispatch, Query, QueryKind, Renderer};
+use crate::native_qmd::{Descriptor, Host, NativeQmdScheduler, reduce};
+use crate::renderer::{Dirty, Dispatch, EngineState, Query, QueryKind, Renderer};
 use crate::space::{Memory, Space};
-use crate::state::{Bound, State};
+use crate::state::{Bound, GpuMemory, Source, State};
 
 /// A payload for memory once the work before it is done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub(crate) struct Notes {
 /// Launches, and what they need.
 #[derive(Default)]
 pub(crate) struct Behind {
-    pub launches: Launches,
+    pub launches: NativeQmdScheduler,
     pub notes: Notes,
 }
 
@@ -87,14 +88,14 @@ pub(crate) const fn query(address: PAddr, kind: QueryKind, payload: u64, size: u
 }
 
 impl Behind {
-    /// Writes a payload, after all work before it.
+    /// Writes a payload, after all work before it. Whether there is a place for it.
     pub fn release(
         &mut self,
         renderer: &mut dyn Renderer,
         memory: &Memory,
         space: Option<&Space>,
         payload: &Payload,
-    ) {
+    ) -> bool {
         let Payload { at, mut value, size, reduction, who } = *payload;
         if let (Some((way, signed)), Some(space)) = (reduction, space) {
             let (wide, mut old) = (size == 2, [0; 8]);
@@ -105,8 +106,12 @@ impl Behind {
         match place(memory, space, at, size, who) {
             Ok(Some(address)) => renderer.query(&query(address, QueryKind::Payload, value, size)),
             Ok(None) => {}
-            Err(why) => self.notes.unknown.push(why),
+            Err(why) => {
+                self.notes.unknown.push(why);
+                return false;
+            }
         }
+        true
     }
 
     /// Does an action on the launch at an address, with the state of the compute engine.
@@ -118,50 +123,64 @@ impl Behind {
         argument: u32,
     ) {
         let mut launches = std::mem::take(&mut self.launches);
-        launches.signal(at, argument, &mut Host { behind: self, renderer, state });
+        let error = launches.signal(at, argument, &mut Launcher { behind: self, renderer, state });
+        self.notes.unknown.extend(error.map(|error| format!("a compute launch: {error}")));
         self.launches = launches;
     }
 }
 
-struct Host<'a> {
+struct Launcher<'a> {
     behind: &'a mut Behind,
     renderer: &'a mut dyn Renderer,
     state: &'a State<'a>,
 }
 
-impl qmd::Host for Host<'_> {
-    fn read(&mut self, address: u64) -> Option<Words> {
+impl Host for Launcher<'_> {
+    fn read(&mut self, address: u64) -> Option<Descriptor> {
         let mut bytes = [0; 256];
-        if !read(self.renderer, self.state.memory, self.state.space?, address, &mut bytes) {
+        let GpuMemory { memory, space, .. } = self.state.gpu_memory;
+        if !read(self.renderer, memory, space?, address, &mut bytes) {
             return None;
         }
         let words = bytes.as_chunks::<4>().0;
         Some(std::array::from_fn(|index| u32::from_le_bytes(words[index])))
     }
-    fn launch(&mut self, words: &Words, work: bool) {
-        if !work {
-            self.behind.notes.counts.empty += 1;
-            return;
-        }
+    fn dispatch(&mut self, qmd: &Descriptor) -> bool {
         self.behind.notes.counts.dispatches += 1;
         let mut dirty = Dirty::ALL;
-        let State { registers, number, space, memory, .. } = *self.state;
-        let bound = Bound::Compute(words);
-        let mut state =
-            State { registers, dirty: &mut dirty, bound, root_tables: None, number, space, memory };
-        self.renderer.dispatch(&mut state, &Dispatch { qmd: words });
+        let source = Source::Mirror {
+            registers: self.state.registers(),
+            dirty: &mut dirty,
+            bound: Bound::Compute(qmd),
+            root_tables: None,
+        };
+        let GpuMemory { number, space, memory, .. } = self.state.gpu_memory;
+        let mut state = State::new(source, GpuMemory { number, space, memory, caching: None });
+        self.renderer.dispatch(&mut state, &Dispatch { qmd });
+        true
     }
-    fn release(&mut self, it: Release) {
+    fn empty(&mut self) {
+        self.behind.notes.counts.empty += 1;
+    }
+    fn release(&mut self, address: u64, payload: u32, flags: u32) -> bool {
+        // As `Context::release` of kepler_compute.rs.
+        let four_words = flags >> 30 == 0;
+        let reduction = if flags & 1 << 26 != 0 {
+            Some((flags >> 20 & 7, flags >> 24 & 1 != 0))
+        } else if !four_words && flags & 1 << 19 != 0 {
+            // The larger one, without a sign.
+            Some((2, false))
+        } else {
+            None
+        };
         let payload = Payload {
-            at: it.address,
-            value: it.payload.into(),
-            size: if it.long { 4 } else { 1 },
-            reduction: it.reduction,
+            at: address,
+            value: payload.into(),
+            size: if four_words { 4 } else { 1 },
+            reduction,
             who: "a compute launch's release",
         };
-        self.behind.release(self.renderer, self.state.memory, self.state.space, &payload);
-    }
-    fn unknown(&mut self, what: String) {
-        self.behind.notes.unknown.push(what);
+        let GpuMemory { memory, space, .. } = self.state.gpu_memory;
+        self.behind.release(self.renderer, memory, space, &payload)
     }
 }

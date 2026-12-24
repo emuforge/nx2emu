@@ -1,0 +1,276 @@
+//! `video_core/nx2.h` of Lichii, the part about semaphores: releases that are written a second time, and the channels that wait
+//! for a value.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// C++ has one of each for the process, and here [`Semaphores`] has those of a console. Left out:
+// - the pages that the card wrote and those with command lists (nx2.h:46-161), which are with the buffer cache:
+//   `Renderer::may_be_gpu_written` asks it;
+// - the sparse regions (300-503), whose tiles this crate takes from the mappings;
+// - `Nx2PendingWake` (511-578) and `WordStored` (672-692), as the front end's thread looks again by itself after a time.
+#![allow(missing_docs, reason = "the names are those of the C++ file")]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use nx2_mem::PhysicalMemory;
+use nx2_types::PAddr;
+
+use crate::memory_manager::{DAddr, GPUVAddr};
+
+/// `GpuSemaphoreOperation::AcquireEqual`.
+pub const ACQUIRE_EQUAL: u32 = 1;
+/// `GpuSemaphoreOperation::WriteLong`.
+pub const WRITE_LONG: u32 = 2;
+/// `GpuSemaphoreOperation::AcquireGequal`.
+pub const ACQUIRE_GEQUAL: u32 = 4;
+/// `GpuSemaphoreOperation::AcquireMask`.
+pub const ACQUIRE_MASK: u32 = 8;
+
+const MAX_DIRECT_WORDS: usize = 1024;
+/// One per channel suspended at once.
+pub const MAX_WAITERS: usize = 64;
+
+/// `PendingAcquire::Matches`.
+#[must_use]
+pub const fn matches(operation: u32, value: u32, current: u32) -> bool {
+    match operation {
+        ACQUIRE_EQUAL => current == value,
+        ACQUIRE_GEQUAL => current >= value,
+        ACQUIRE_MASK => current & value != 0,
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Word {
+    value: u32,
+    guest: u32,
+}
+
+#[derive(Default)]
+struct MirrorShadow {
+    direct_words: HashSet<u64>,
+    words: HashMap<u64, Word>,
+}
+
+struct Slot {
+    owner: i32,
+    address: DAddr,
+    value: u32,
+    operation: u32,
+    latched: bool,
+}
+
+/// `g_nx2_semaphore_regions`, `Nx2MirrorShadow` and `Nx2SemaphoreWaiters`. A renderer that writes reports to memory itself
+/// calls [`Semaphores::note_direct_release`], [`Semaphores::diverts`], [`Semaphores::set`] and [`Semaphores::on_write`] where
+/// Lichii's query cache does.
+///
+/// NVN2 queues release their progress values into the second page of a two-page GPU-accessible
+/// region and GPU acquires read the same offsets in the first page (the CPU polls the second).
+/// Something on the console copies one into the other; until that is known, the puller mirrors
+/// releases that land in a second page.
+///
+/// Some first-page words also get direct releases of their own counter (a queue's fence at
+/// offset 0). A mirrored release into such a word would show the guest CPU another counter's
+/// progress, so its waits end before the work they wait for has run. Mirrored releases into
+/// those words go to a table instead, and only GPU acquires read it. Words only the mirror
+/// writes keep getting guest memory writes. Keyed by device word address.
+#[derive(Default)]
+pub struct Semaphores {
+    /// Where regions start.
+    regions: Mutex<HashSet<GPUVAddr>>,
+    shadow: Mutex<MirrorShadow>,
+    waiters: Mutex<Vec<Slot>>,
+}
+
+fn lock<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
+    it.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Semaphores {
+    /// `Nx2AddSemaphoreRegion`.
+    pub fn add_semaphore_region(&self, start: GPUVAddr) {
+        lock(&self.regions).insert(start);
+    }
+
+    /// `Nx2RemoveSemaphoreRegion`: the region's memory was destroyed, stop mirroring into it.
+    pub fn remove_semaphore_region(&self, start: GPUVAddr) {
+        lock(&self.regions).remove(&start);
+    }
+
+    /// `Nx2ClearSemaphoreRegions`.
+    pub fn clear_semaphore_regions(&self) {
+        lock(&self.regions).clear();
+        *lock(&self.shadow) = MirrorShadow::default();
+    }
+
+    fn in_semaphore_first_page(&self, address: GPUVAddr) -> bool {
+        lock(&self.regions).contains(&(address & !0xfff))
+    }
+
+    /// `Nx2SemaphoreMirror`: the address in the first page that mirrors a release at `address`.
+    #[must_use]
+    pub fn semaphore_mirror(&self, address: GPUVAddr) -> Option<GPUVAddr> {
+        let start = (address & !0xfff).checked_sub(0x1000)?;
+        lock(&self.regions).contains(&start).then(|| address - 0x1000)
+    }
+
+    /// `NoteDirectRelease`: a release that is not the mirror's landed at `gpu_address` (`device_address`).
+    pub fn note_direct_release(&self, device_address: DAddr, gpu_address: GPUVAddr) {
+        if !self.in_semaphore_first_page(gpu_address) {
+            return;
+        }
+        let word = device_address & !3;
+        let mut shadow = lock(&self.shadow);
+        if shadow.direct_words.len() < MAX_DIRECT_WORDS {
+            shadow.direct_words.insert(word);
+        }
+        shadow.words.remove(&word);
+    }
+
+    /// `NoteCombinedRelease`: a direct release that combines with the word it lands on (a QMD max or reduction) took guest
+    /// memory from `guest_before` to `guest_after`. While the word holds a mirrored value, GPU acquires
+    /// see `combine(mirrored)`, what the word would hold without the shadow. Returns what they see.
+    pub fn note_combined_release(
+        &self,
+        device_address: DAddr,
+        gpu_address: GPUVAddr,
+        guest_before: u32,
+        guest_after: u32,
+        combine: impl FnOnce(u32) -> u32,
+    ) -> u32 {
+        let mirrored = self.read(device_address, guest_before);
+        self.note_direct_release(device_address, gpu_address);
+        let Some(mirrored) = mirrored else { return guest_after };
+        let seen = combine(mirrored);
+        self.set(device_address, seen, guest_after);
+        seen
+    }
+
+    /// `Diverts`: whether a mirrored release into this word goes to the table instead of guest memory.
+    #[must_use]
+    pub fn diverts(&self, device_address: DAddr) -> bool {
+        lock(&self.shadow).direct_words.contains(&(device_address & !3))
+    }
+
+    /// `Set`. `guest` is what guest memory holds at the word now.
+    pub fn set(&self, device_address: DAddr, value: u32, guest: u32) {
+        lock(&self.shadow).words.insert(device_address & !3, Word { value, guest });
+    }
+
+    /// `Read`: the mirrored value of a word whose guest memory holds `guest`, or none. Once the guest word
+    /// changed (a direct release or a CPU write), it is newer than the mirrored value.
+    #[must_use]
+    pub fn read(&self, device_address: DAddr, guest: u32) -> Option<u32> {
+        let word = device_address & !3;
+        let mut shadow = lock(&self.shadow);
+        let found = *shadow.words.get(&word)?;
+        if found.guest != guest {
+            shadow.words.remove(&word);
+            return None;
+        }
+        Some(found.value)
+    }
+
+    /// `Nx2SemaphoreWaiters::Add`: `false`, and nothing is latched for `owner`, when [`MAX_WAITERS`] others wait already.
+    #[must_use]
+    pub fn add(&self, owner: i32, address: DAddr, value: u32, operation: u32) -> bool {
+        let mut waiters = lock(&self.waiters);
+        waiters.retain(|slot| slot.owner != owner);
+        if waiters.len() >= MAX_WAITERS {
+            return false;
+        }
+        waiters.push(Slot { owner, address, value, operation, latched: false });
+        true
+    }
+
+    /// `Nx2SemaphoreWaiters::Remove`.
+    pub fn remove(&self, owner: i32) {
+        lock(&self.waiters).retain(|slot| slot.owner != owner);
+    }
+
+    /// `Nx2SemaphoreWaiters::Latched`.
+    #[must_use]
+    pub fn latched(&self, owner: i32) -> bool {
+        lock(&self.waiters).iter().any(|slot| slot.owner == owner && slot.latched)
+    }
+
+    /// `Nx2SemaphoreWaiters::OnWrite`: a GPU write of `value` to the word at `device_address`.
+    ///
+    /// Releases are written in bursts when fences signal, and waiters go on only between command
+    /// lists, so an acquire-equal could miss its value. Writes latch the waiters they satisfy.
+    pub fn on_write(&self, device_address: DAddr, value: u32) {
+        for slot in lock(&self.waiters).iter_mut() {
+            if slot.address == device_address && matches(slot.operation, slot.value, value) {
+                slot.latched = true;
+            }
+        }
+    }
+
+    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:136-140): the word is changed, and nobody is told.
+    pub(crate) fn reduce(
+        memory: &PhysicalMemory,
+        device_address: DAddr,
+        combine: impl FnOnce(u32) -> u32,
+    ) {
+        let mut word = [0; 4];
+        memory.copy_out(PAddr(device_address), &mut word);
+        let value = combine(u32::from_le_bytes(word));
+        memory.copy_in(PAddr(device_address), &value.to_le_bytes());
+    }
+
+    /// A release that combines with the word in memory: what the fences of `ProcessNativeMethod` do for a QMD's
+    /// (kepler_compute.cpp:521-536, 562-574).
+    pub(crate) fn combine(
+        &self,
+        memory: &PhysicalMemory,
+        (device_address, gpu_address): (DAddr, GPUVAddr),
+        combine: impl Fn(u32) -> u32,
+    ) {
+        let mut word = [0; 4];
+        memory.copy_out(PAddr(device_address), &mut word);
+        let guest = u32::from_le_bytes(word);
+        let value = combine(guest);
+        memory.copy_in(PAddr(device_address), &value.to_le_bytes());
+        let seen = self.note_combined_release(device_address, gpu_address, guest, value, combine);
+        self.on_write(device_address, seen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_with_a_counter_of_its_own_keeps_the_mirrored_one_apart() {
+        let semaphores = Semaphores::default();
+        semaphores.add_semaphore_region(0x1_0000);
+        assert_eq!(semaphores.semaphore_mirror(0x1_1010), Some(0x1_0010));
+        assert_eq!(semaphores.semaphore_mirror(0x1_0010), None);
+        assert!(!semaphores.diverts(0x40));
+        semaphores.note_direct_release(0x40, 0x1_0040);
+        assert!(semaphores.diverts(0x40));
+        semaphores.set(0x40, 7, 1);
+        assert_eq!(semaphores.read(0x40, 1), Some(7));
+        assert_eq!(semaphores.note_combined_release(0x40, 0x1_0040, 1, 5, |now| now.max(5)), 7);
+        // The word in memory changed, which is newer.
+        assert_eq!(semaphores.read(0x40, 6), None);
+        assert_eq!(semaphores.read(0x40, 5), None);
+    }
+
+    #[test]
+    fn a_value_that_was_there_for_a_moment_counts() {
+        let semaphores = Semaphores::default();
+        assert!(semaphores.add(1, 0x40, 5, ACQUIRE_EQUAL));
+        semaphores.on_write(0x40, 4);
+        semaphores.on_write(0x44, 5);
+        assert!(!semaphores.latched(1));
+        semaphores.on_write(0x40, 5);
+        semaphores.on_write(0x40, 6);
+        assert!(semaphores.latched(1) && !semaphores.latched(2));
+        semaphores.remove(1);
+        assert!(!semaphores.latched(1));
+    }
+}

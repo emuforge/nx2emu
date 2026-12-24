@@ -14,8 +14,9 @@ const LONGEST: u32 = 1_000_000;
 pub trait Host {
     /// The value of a register of the class.
     fn read(&mut self, method: u32) -> u32;
-    /// Writes a method. It can add to the end of `fifo`, which the macro reads its parameters from, and change `data`.
-    fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]);
+    /// Writes a method. It can add to the end of `fifo`, which the macro reads its parameters from, and change `data`. `false`
+    /// for a method that a macro cannot write, which ends it.
+    fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]) -> bool;
 }
 
 /// The code of macros. Each instruction is taken apart once, when it runs first.
@@ -360,7 +361,7 @@ impl Machine {
                     self.aim(get(&self.numbers, it.method[lane]));
                 }
                 if it.emit[lane] != 0 {
-                    self.emit(get(&self.numbers, it.emit[lane]), fifo, data, host);
+                    self.emit(get(&self.numbers, it.emit[lane]), fifo, data, host)?;
                 }
             }
         }
@@ -437,7 +438,7 @@ impl Machine {
                 self.aim(output(it.method[lane])?);
             }
             if it.emit[lane] != 0 {
-                self.emit(output(it.emit[lane])?, fifo, data, host);
+                self.emit(output(it.emit[lane])?, fifo, data, host)?;
             }
         }
         Ok(self.goes_on(it.end))
@@ -548,9 +549,18 @@ impl Machine {
         (self.method, self.step) = (to & 0xfff, to >> 12 & 15);
     }
 
-    fn emit(&mut self, value: u32, fifo: &mut Vec<u32>, data: &mut [u32], host: &mut impl Host) {
-        host.write(self.method, value, fifo, data);
+    fn emit(
+        &mut self,
+        value: u32,
+        fifo: &mut Vec<u32>,
+        data: &mut [u32],
+        host: &mut impl Host,
+    ) -> Result<(), &'static str> {
+        if !host.write(self.method, value, fifo, data) {
+            return Err("it writes a method that it cannot");
+        }
         self.method += self.step;
+        Ok(())
     }
 
     /// Goes to the next instruction. Whether there is none.
@@ -619,11 +629,12 @@ pub(crate) mod tests {
         fn read(&mut self, method: u32) -> u32 {
             method * 10
         }
-        fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, _: &mut [u32]) {
+        fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, _: &mut [u32]) -> bool {
             self.0.push((method, value));
             if method == 0x158 {
                 fifo.push(0xabc);
             }
+            true
         }
     }
 
