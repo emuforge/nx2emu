@@ -23,8 +23,8 @@ use nx2_gpu::memory_manager as front;
 use nx2_gpu::nx2::Semaphores;
 use nx2_gpu::query_cache::types::QueryType;
 use nx2_gpu::{
-    Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, FenceFunction, Frame, GpuQuery,
-    GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions,
+    Clear, Copy2d, DeviceRanges, Dispatch, Draw, DrawKind, EngineState, FenceFunction, Frame,
+    GpuQuery, GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr};
@@ -348,25 +348,28 @@ impl Inner {
 struct Reader(Weak<Mutex<Inner>>);
 
 impl ReadBack for Reader {
-    /// `GPU::OnCPURead`. The GPU thread flushes there and the reading thread waits for the downloads: here the reading thread
-    /// does both, with the renderer's lock.
+    /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. The GPU thread flushes
+    /// there and the reading thread waits for the downloads: here the reading thread does both, with the renderer's lock.
     fn read_back(&self, page: PAddr) {
         let Some(inner) = self.0.upgrade() else { return };
         let mut inner = lock(&inner);
         let rasterizer = &mut inner.renderer.rasterizer;
         rasterizer.note_cpu_writes();
-        let area = rasterizer.get_flush_area(page.0, PAGE_SIZE);
-        if area.preemtive {
-            return;
-        }
-        let size = area.end_address - area.start_address;
-        // In flight: an earlier read's downloads cover the area, only finish_read is left.
-        if !area.in_flight {
-            // Apply collected guest writes before downloading GPU data over guest memory.
-            rasterizer.invalidate_gpu_cache();
-            rasterizer.flush_region_for_read(area.start_address, size);
-        }
-        rasterizer.finish_read(area.start_address, size);
+        let device_memory = Arc::clone(&rasterizer.device_memory);
+        device_memory.apply_op_on_paddr(page, |address| {
+            let area = rasterizer.get_flush_area(address, PAGE_SIZE);
+            if area.preemtive {
+                return;
+            }
+            let size = area.end_address - area.start_address;
+            // In flight: an earlier read's downloads cover the area, only finish_read is left.
+            if !area.in_flight {
+                // Apply collected guest writes before downloading GPU data over guest memory.
+                rasterizer.invalidate_gpu_cache();
+                rasterizer.flush_region_for_read(area.start_address, size);
+            }
+            rasterizer.finish_read(area.start_address, size);
+        });
     }
 }
 
@@ -384,11 +387,14 @@ pub struct VulkanRenderer {
 
 impl VulkanRenderer {
     /// Opens a card. `guest` is main memory, whose tracker calls this renderer from now on. `clock` gives the time in reports.
+    /// `sparse_regions` and `device_ranges` are those of the front end.
     pub fn new(
         guest: PhysicalMemory,
         options: &Options,
         clock: Arc<dyn Clock>,
         log: Log,
+        sparse_regions: Arc<SparseRegions>,
+        device_ranges: Arc<DeviceRanges>,
     ) -> Result<Self, Error> {
         if let Some(cache) = &options.cache
             && SHADER_DIR.get_or_init(|| cache.clone()) != cache
@@ -403,12 +409,12 @@ impl VulkanRenderer {
                 "graphics card: nx2-lichii recompresses textures as Lichii does, not to exact colours",
             );
         }
-        let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone()));
+        let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone(), device_ranges));
         let mut renderer = RendererVulkan::new(
             options,
             Gpu::new(clock),
             Arc::clone(&device_memory),
-            Arc::default(),
+            Arc::clone(&sparse_regions),
         )?;
         if options.cache.is_some() {
             let mut callback: DiskResourceLoadCallback = Box::new(|_, _, _| {});
@@ -421,7 +427,7 @@ impl VulkanRenderer {
         let side = Arc::new(Side::new(&renderer.device));
         let inner = Inner {
             renderer,
-            managers: MemoryManagers::new(device_memory),
+            managers: MemoryManagers::new(device_memory, sparse_regions),
             shares: Shares::default(),
             side,
             pictures: 0,
@@ -433,11 +439,6 @@ impl VulkanRenderer {
         let inner = Arc::new(Mutex::new(inner));
         guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
         Ok(Self { inner, guest })
-    }
-
-    /// The sparse regions that the services write down, which the front end has too. Before the first command.
-    pub fn set_sparse_regions(&self, sparse_regions: Arc<SparseRegions>) {
-        lock(&self.inner).renderer.rasterizer.texture_cache_runtime.sparse_regions = sparse_regions;
     }
 
     /// The card's name with its driver.

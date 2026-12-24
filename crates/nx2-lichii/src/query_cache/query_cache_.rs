@@ -487,7 +487,9 @@ impl QueryCacheBase {
             }
         }
         let semaphores = context.gpu.semaphores();
-        if mirrored && semaphores.diverts(cpu_addr) {
+        if context.device_memory.get_pointer(cpu_addr).is_none() {
+            // Unmapped: nothing to write.
+        } else if mirrored && semaphores.diverts(cpu_addr) {
             let guest = context.device_memory.read_u32(cpu_addr);
             semaphores.set(cpu_addr, payload, guest);
         } else if has_timestamp {
@@ -860,7 +862,9 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
         let wide = query_base.flags.has(QueryFlagBits::HAS_TIMESTAMP);
         finish_reads(&mut context, op_cpu_addr, if wide { 16 } else { 4 });
         let semaphores = context.gpu.semaphores();
-        if op.mirrored && semaphores.diverts(op_cpu_addr) {
+        if context.device_memory.get_pointer(op_cpu_addr).is_none() {
+            // Unmapped since the report: nothing to write.
+        } else if op.mirrored && semaphores.diverts(op_cpu_addr) {
             let guest = context.device_memory.read_u32(op_cpu_addr);
             semaphores.set(op_cpu_addr, query_base.value as u32, guest);
         } else if wide {
