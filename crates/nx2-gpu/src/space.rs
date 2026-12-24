@@ -33,6 +33,8 @@ pub struct Found {
 pub struct Space {
     ranges: BTreeMap<u64, Range>,
     syncpoints: Option<GpuVa>,
+    /// Goes up with each change.
+    changes: u64,
 }
 
 impl Space {
@@ -63,6 +65,7 @@ impl Space {
     }
 
     fn clear(&mut self, at: u64, size: u64) -> u64 {
+        self.changes += 1;
         let end = at.saturating_add(size);
         self.cut(at);
         self.cut(end);
@@ -105,6 +108,7 @@ impl Space {
 
     /// Changes the page kind of what is mapped in a range.
     pub fn set_kind(&mut self, at: GpuVa, size: u64, kind: u8) {
+        self.changes += 1;
         let end = at.0.saturating_add(size);
         self.cut(at.0);
         self.cut(end);
@@ -155,6 +159,12 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// Goes up with each change of what a space leads to.
+    #[must_use]
+    pub fn changes(&self, space: &Space) -> u64 {
+        space.changes + self.device.as_ref().map_or(0, |device| device.changes)
+    }
+
     /// Where `at` is in memory, how many bytes go on from there, and the page kind. The place is `None` for a sparse
     /// range.
     #[must_use]
@@ -228,6 +238,32 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_change_of_a_mapping_is_counted() {
+        let physical = PhysicalMemory::new(0x1_0000);
+        let mut memory = Memory { physical, device: Some(Space::default()) };
+        let mut space = Space::default();
+        let mut last = memory.changes(&space);
+        let mut changed = |memory: &Memory, space: &Space| {
+            let now = memory.changes(space);
+            assert!(now > last, "{now} after {last}");
+            last = now;
+        };
+        space.map(GpuVa(0x1_0000), 0x8000, 0x4000, 6);
+        changed(&memory, &space);
+        // It goes on where the first ends, so both become one range.
+        space.map(GpuVa(0x1_4000), 0xc000, 0x1000, 6);
+        changed(&memory, &space);
+        space.set_kind(GpuVa(0x1_0000), 0x1000, 9);
+        changed(&memory, &space);
+        space.map_sparse(GpuVa(0x2_0000), 0x1000);
+        changed(&memory, &space);
+        space.unmap(GpuVa(0x1_0000), 0x1000);
+        changed(&memory, &space);
+        memory.device.as_mut().unwrap().map(GpuVa(0x8000), 0, 0x1000, 0);
+        changed(&memory, &space);
+    }
 
     #[test]
     fn a_mapping_over_another_leaves_the_parts_around_it() {

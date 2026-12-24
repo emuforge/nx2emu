@@ -4,7 +4,7 @@ use nx2_types::{GpuVa, PAddr};
 
 use crate::classes::{Class, METHODS};
 use crate::qmd::Words;
-use crate::renderer::{Dirty, EngineState, ShaderStage};
+use crate::renderer::{Dirty, EngineState, Mappings, ShaderStage};
 use crate::space::{Memory, Space};
 
 /// Groups of stages that share their constant buffers.
@@ -25,6 +25,8 @@ pub(crate) struct State<'a> {
     pub registers: &'a [u32],
     pub dirty: &'a mut Dirty,
     pub bound: Bound<'a>,
+    /// The number of the channel's address space.
+    pub number: u32,
     pub space: Option<&'a Space>,
     pub memory: &'a Memory,
 }
@@ -76,6 +78,10 @@ impl EngineState for State<'_> {
     }
     fn page_kind(&self, at: GpuVa) -> u8 {
         self.space.and_then(|space| space.find(at)).map_or(0, |found| found.kind)
+    }
+    fn mappings(&self) -> Mappings {
+        let changes = self.space.map_or(0, |space| self.memory.changes(space));
+        Mappings { space: self.number, changes }
     }
 }
 

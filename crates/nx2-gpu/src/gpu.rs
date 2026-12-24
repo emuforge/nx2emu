@@ -860,6 +860,7 @@ impl Context<'_> {
                 (_, Some(qmd)) => Bound::Compute(qmd),
                 _ => Bound::None,
             },
+            number: channel.space,
             space: shared.spaces.get(&channel.space),
             memory: &shared.memory,
         };

@@ -1,0 +1,393 @@
+//! Guest memory on the card: one set of buffers, by physical address.
+//!
+//! A buffer holds a stretch of main memory. Two never overlap: when a range touches several, they become one. For each
+//! page a buffer knows whether it has the guest's bytes. `on_card` has the bytes that only the card has, and an upload
+//! leaves those alone.
+//!
+//! The order in [`Buffers::sync`] matters: a page is watched first and copied then, so that a write of the guest during
+//! the copy is seen the next time.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use ash::vk;
+use nx2_mem::PhysicalMemory;
+use nx2_types::{PAGE_SIZE, PAddr};
+
+use crate::gpu::Error;
+use crate::memory::Purpose;
+use crate::ranges::Ranges;
+use crate::record::{Buffer, Garbage, Recorder, Write};
+
+/// Buffers start and end at multiples of this, so that neighbours do not make many small ones.
+const STEP: u64 = 64 << 10;
+
+struct Entry {
+    buffer: Buffer,
+    /// Whether a page has the guest's bytes, but for those in `on_card`.
+    current: Vec<bool>,
+}
+
+impl Entry {
+    fn end(&self, start: u64) -> u64 {
+        start + self.buffer.size
+    }
+}
+
+/// All buffers.
+pub struct Buffers {
+    guest: PhysicalMemory,
+    /// By the address of their first byte.
+    entries: BTreeMap<u64, Entry>,
+    /// Bytes that are newer on the card than in guest memory.
+    on_card: Ranges,
+}
+
+fn pages(range: &Range<u64>) -> Range<u64> {
+    range.start & !(PAGE_SIZE - 1)..range.end.next_multiple_of(PAGE_SIZE)
+}
+
+/// The bytes of a write that are in `range`.
+fn common(write: &Write, range: &Range<u64>) -> Range<u64> {
+    let start = write.at.0.max(range.start);
+    start..(write.at.0 + write.data.len() as u64).min(range.end).max(start)
+}
+
+fn addresses(range: &Range<u64>) -> Range<PAddr> {
+    PAddr(range.start)..PAddr(range.end)
+}
+
+impl Buffers {
+    pub fn new(guest: PhysicalMemory) -> Self {
+        Self { guest, entries: BTreeMap::new(), on_card: Ranges::default() }
+    }
+
+    /// Whether `size` bytes from `at` on are main memory. The other methods rely on it.
+    pub fn has(&self, at: PAddr, size: u64) -> bool {
+        self.guest.contains(at, size)
+    }
+
+    /// The starts of the buffers that have a part of `range`.
+    fn touching(&self, range: &Range<u64>) -> Vec<u64> {
+        let before = self.entries.range(..=range.start).next_back();
+        let first = before.filter(|(start, entry)| entry.end(**start) > range.start);
+        let first = first.map_or(range.start, |(&start, _)| start);
+        self.entries.range(first..range.end.max(first)).map(|(&start, _)| start).collect()
+    }
+
+    /// The buffer that has all of `range`, and where the range is in it. Its content is not looked at.
+    fn find(
+        &mut self,
+        recorder: &mut Recorder,
+        range: &Range<u64>,
+    ) -> Result<(vk::Buffer, u64), Error> {
+        let touching = self.touching(range);
+        if let [start] = touching[..]
+            && let entry = &self.entries[&start]
+            && entry.end(start) >= range.end
+        {
+            return Ok((entry.buffer.handle, range.start - start));
+        }
+        let mut start = range.start & !(STEP - 1);
+        let mut end = range.end.next_multiple_of(STEP).min(self.guest.size());
+        // The wider range can touch more of them.
+        let touching = self.touching(&(start..end));
+        for &other in &touching {
+            start = start.min(other);
+            end = end.max(self.entries[&other].end(other));
+        }
+        if end - start > recorder.gpu.max_buffer {
+            return Err(Error::NoMemoryType("a buffer that is this large"));
+        }
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let buffer = recorder.buffer(end - start, usage, Purpose::Card)?;
+        let mut current = vec![false; ((end - start) / PAGE_SIZE) as usize];
+        if !touching.is_empty() {
+            recorder.full_barrier()?;
+            let commands = recorder.commands()?;
+            for other in touching {
+                let old = self.entries.remove(&other).expect("it was found above");
+                let copy =
+                    [vk::BufferCopy::default().dst_offset(other - start).size(old.buffer.size)];
+                // SAFETY: both are alive until the commands are done, and the old one is inside of the new one.
+                unsafe {
+                    recorder.gpu.device.cmd_copy_buffer(
+                        commands,
+                        old.buffer.handle,
+                        buffer.handle,
+                        &copy,
+                    );
+                }
+                let first = ((other - start) / PAGE_SIZE) as usize;
+                current[first..first + old.current.len()].copy_from_slice(&old.current);
+                recorder.retire(Garbage::Buffer(old.buffer));
+            }
+            recorder.full_barrier()?;
+        }
+        let handle = buffer.handle;
+        self.entries.insert(start, Entry { buffer, current });
+        Ok((handle, range.start - start))
+    }
+
+    /// Marks pages of one buffer.
+    fn set_current(&mut self, range: &Range<u64>, value: bool) {
+        for start in self.touching(range) {
+            let entry = self.entries.get_mut(&start).expect("it was found above");
+            let from = range.start.max(start) - start;
+            let to = range.end.min(entry.end(start)) - start;
+            entry.current[(from / PAGE_SIZE) as usize..to.div_ceil(PAGE_SIZE) as usize].fill(value);
+        }
+    }
+
+    /// Notes which pages the guest wrote since the last look.
+    fn look(&mut self, range: &Range<u64>) {
+        let mut written = Vec::new();
+        self.guest.tracker().take_written(addresses(range), |page| written.push(page.0));
+        for page in written {
+            self.set_current(&(page..page + PAGE_SIZE), false);
+        }
+    }
+
+    /// The buffer with `size` bytes from `at` on, with what the guest and the card wrote there so far, for the commands
+    /// that are recorded next.
+    pub fn sync(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        size: u64,
+    ) -> Result<(vk::Buffer, u64), Error> {
+        let range = at.0..at.0 + size;
+        let found = self.find(recorder, &range)?;
+        let whole = pages(&range);
+        self.look(&whole);
+        let start = range.start - found.1;
+        let current = &self.entries[&start].current;
+        let mut old: Vec<Range<u64>> = Vec::new();
+        for page in whole.step_by(PAGE_SIZE as usize) {
+            if !current[((page - start) / PAGE_SIZE) as usize] {
+                match old.last_mut() {
+                    Some(last) if last.end == page => last.end += PAGE_SIZE,
+                    _ => old.push(page..page + PAGE_SIZE),
+                }
+            }
+        }
+        if old.is_empty() {
+            return Ok(found);
+        }
+        let writes = recorder.writes.clone();
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+        for run in &old {
+            self.guest.tracker().watch(addresses(run));
+            for part in self.on_card.missing(run.clone()) {
+                let guest = &self.guest;
+                let (from, offset) = recorder.upload(part.end - part.start, |out| {
+                    // Writes that are not in guest memory yet are older than what the commands do next. The lock keeps
+                    // them from being done between the copy and the look at the list.
+                    let writes = writes.lock();
+                    guest.copy_out(PAddr(part.start), out);
+                    for write in &*writes {
+                        let both = common(write, &part);
+                        let from = |base: u64| {
+                            both.start.wrapping_sub(base) as usize
+                                ..both.end.wrapping_sub(base) as usize
+                        };
+                        if !both.is_empty() {
+                            out[from(part.start)].copy_from_slice(&write.data[from(write.at.0)]);
+                        }
+                    }
+                })?;
+                let copy = vk::BufferCopy {
+                    src_offset: offset,
+                    dst_offset: part.start - start,
+                    size: part.end - part.start,
+                };
+                copies.push((from, copy));
+            }
+        }
+        recorder.full_barrier()?;
+        let commands = recorder.commands()?;
+        for (from, copy) in copies {
+            // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
+            unsafe { recorder.gpu.device.cmd_copy_buffer(commands, from, found.0, &[copy]) };
+        }
+        recorder.full_barrier()?;
+        for run in &old {
+            self.set_current(run, true);
+        }
+        Ok(found)
+    }
+
+    /// The buffer for commands that write all `size` bytes from `at` on. Call [`Buffers::written`] once they are recorded.
+    pub fn sync_for_write(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        size: u64,
+    ) -> Result<(vk::Buffer, u64), Error> {
+        let range = at.0..at.0 + size;
+        let whole = pages(&range);
+        // Only the pages at the ends keep some of the guest's bytes.
+        let inner = range.start.next_multiple_of(PAGE_SIZE)..range.end & !(PAGE_SIZE - 1);
+        let found = self.find(recorder, &range)?;
+        if inner.start < inner.end {
+            self.look(&inner);
+            self.guest.tracker().watch(addresses(&inner));
+            self.set_current(&inner, true);
+            for end in [whole.start..inner.start, inner.end..whole.end] {
+                if !end.is_empty() {
+                    self.sync(recorder, PAddr(end.start), end.end - end.start)?;
+                }
+            }
+        } else {
+            self.sync(recorder, PAddr(whole.start), whole.end - whole.start)?;
+        }
+        Ok(found)
+    }
+
+    /// The commands recorded so far wrote these bytes, and guest memory does not have them.
+    pub fn written(&mut self, at: PAddr, size: u64) {
+        let range = at.0..at.0 + size;
+        self.on_card.add(range.clone());
+        self.guest.tracker().mark_gpu_written(addresses(&range));
+    }
+
+    /// Takes the mark from the pages where guest memory has everything.
+    fn unmark(&self, range: &Range<u64>) {
+        for page in pages(range).step_by(PAGE_SIZE as usize) {
+            let page = page..page + PAGE_SIZE;
+            if !self.on_card.any(page.clone()) {
+                self.guest.tracker().clear_gpu_written(addresses(&page));
+            }
+        }
+    }
+
+    /// Writes `data` to guest memory and to the card's copy, in order with the commands.
+    pub fn write(&mut self, recorder: &mut Recorder, at: PAddr, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let range = at.0..at.0 + data.len() as u64;
+        self.write_copy(recorder, at, data)?;
+        // A payload that is still to come would undo it, so then it waits in the same line.
+        let waits = recorder.writes.lock().iter().any(|write| !common(write, &range).is_empty());
+        if waits {
+            recorder.write_after(at, data.to_vec())?;
+        } else {
+            self.guest.copy_in(at, data);
+        }
+        self.on_card.remove(range.clone());
+        self.unmark(&range);
+        Ok(())
+    }
+
+    /// Writes `data` to the card's copy, where there is one. A page that is out of date gets it with its next upload.
+    fn write_copy(&mut self, recorder: &mut Recorder, at: PAddr, data: &[u8]) -> Result<(), Error> {
+        let range = at.0..at.0 + data.len() as u64;
+        let touching = self.touching(&range);
+        if touching.is_empty() {
+            return Ok(());
+        }
+        let (from, offset) = recorder.upload(data.len() as u64, |out| out.copy_from_slice(data))?;
+        recorder.full_barrier()?;
+        let commands = recorder.commands()?;
+        for start in touching {
+            let entry = &self.entries[&start];
+            let part = range.start.max(start)..range.end.min(entry.end(start));
+            let copy = [vk::BufferCopy {
+                src_offset: offset + part.start - range.start,
+                dst_offset: part.start - start,
+                size: part.end - part.start,
+            }];
+            // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
+            unsafe {
+                recorder.gpu.device.cmd_copy_buffer(commands, from, entry.buffer.handle, &copy);
+            }
+        }
+        recorder.full_barrier()
+    }
+
+    /// Writes `data` to guest memory once all work so far is done. The commands after it see it at once.
+    pub fn write_later(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        data: Vec<u8>,
+    ) -> Result<(), Error> {
+        self.write_copy(recorder, at, &data)?;
+        let range = at.0..at.0 + data.len() as u64;
+        self.on_card.remove(range.clone());
+        self.unmark(&range);
+        recorder.write_after(at, data)
+    }
+
+    /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
+    pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
+        let parts = self.on_card.within(range.clone());
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut copies = Vec::new();
+        let mut size = 0;
+        for part in &parts {
+            for start in self.touching(part) {
+                let entry = &self.entries[&start];
+                let part = part.start.max(start)..part.end.min(entry.end(start));
+                let length = part.end - part.start;
+                let copy = vk::BufferCopy {
+                    src_offset: part.start - start,
+                    dst_offset: size,
+                    size: length,
+                };
+                copies.push((entry.buffer.handle, copy, part.start));
+                size += length;
+            }
+        }
+        recorder.full_barrier()?;
+        let bytes = recorder.read_back(size, |device, commands, to| {
+            for (from, copy, _) in &copies {
+                // SAFETY: the buffers live until the commands are done, and the ranges are inside of them.
+                unsafe { device.cmd_copy_buffer(commands, *from, to, &[*copy]) };
+            }
+        })?;
+        for (_, copy, at) in copies {
+            let from = copy.dst_offset as usize;
+            self.guest.copy_in(PAddr(at), &bytes[from..from + copy.size as usize]);
+        }
+        self.on_card.remove(range);
+        Ok(())
+    }
+
+    /// Guest memory of the range has everything, payloads included, when it returns.
+    pub fn flush(&mut self, recorder: &mut Recorder, at: PAddr, size: u64) -> Result<(), Error> {
+        let range = at.0..at.0 + size;
+        let waits = recorder.writes.lock().iter().any(|write| !common(write, &range).is_empty());
+        if waits {
+            recorder.finish()?;
+        }
+        if self.on_card.any(range.clone()) {
+            self.download(recorder, range.clone())?;
+            self.unmark(&range);
+        }
+        Ok(())
+    }
+
+    /// Guest memory of the range is newer than the card's copy.
+    pub fn invalidate(&mut self, at: PAddr, size: u64) {
+        let range = at.0..at.0 + size;
+        self.on_card.remove(range.clone());
+        self.unmark(&range);
+        self.set_current(&range, false);
+    }
+
+    /// Everything, to be destroyed.
+    pub fn close(&mut self) -> Vec<Garbage> {
+        let entries = std::mem::take(&mut self.entries);
+        entries.into_values().map(|entry| Garbage::Buffer(entry.buffer)).collect()
+    }
+}

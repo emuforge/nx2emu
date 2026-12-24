@@ -1,0 +1,502 @@
+//! The card: which one, what it must be able to do, and what its driver says.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use ash::{ext, vk};
+
+use crate::format;
+
+/// How long anything waits for the card. A longer wait means that it does not answer any more.
+pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// Held while an instance or a device is made or destroyed. The Vulkan loader (1.4.309) looks through its list of instances
+/// in `vkGetDeviceProcAddr` without a lock, and crashes when another thread destroys one meanwhile.
+static OPENING: Mutex<()> = Mutex::new(());
+
+const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// How the renderer is started.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Part of the name of the card to use. Without it: a card of its own, then one in the processor, then software.
+    pub card: Option<String>,
+    /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
+    pub validation: bool,
+}
+
+/// What went wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// There is no Vulkan driver to load.
+    NoVulkan(String),
+    /// Validation was asked for, and its layer is not installed.
+    NoValidation,
+    /// No card fits. Each one's name with what it lacks.
+    NoCard {
+        /// The name that was asked for.
+        wanted: Option<String>,
+        /// The cards there are, and what is missing on each.
+        cards: Vec<(String, Vec<String>)>,
+    },
+    /// A call failed.
+    Call(&'static str, vk::Result),
+    /// The card did not finish in time.
+    NoAnswer(&'static str),
+    /// There is no memory of the kind that is needed.
+    NoMemoryType(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoVulkan(why) => write!(f, "Vulkan cannot be loaded: {why}"),
+            Self::NoValidation => {
+                write!(
+                    f,
+                    "validation was asked for, and VK_LAYER_KHRONOS_validation is not installed"
+                )
+            }
+            Self::NoCard { wanted, cards } => {
+                match wanted {
+                    Some(name) => write!(f, "no graphics card named \"{name}\" can be used.")?,
+                    None => write!(f, "no graphics card can be used.")?,
+                }
+                if cards.is_empty() {
+                    write!(f, " The driver names none.")?;
+                }
+                for (name, missing) in cards {
+                    if missing.is_empty() {
+                        write!(f, " {name}: has another name.")?;
+                    } else {
+                        write!(f, " {name}: lacks {}.", missing.join(", "))?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Call(what, why) => write!(f, "{what} failed: {why}"),
+            Self::NoAnswer(what) => {
+                write!(f, "the graphics card did not answer in {} s ({what})", LIMIT.as_secs())
+            }
+            Self::NoMemoryType(what) => write!(f, "the graphics card has no memory for {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Names a failed call.
+pub trait Named<T> {
+    /// The value, or the error with the call's name.
+    fn named(self, what: &'static str) -> Result<T, Error>;
+}
+
+impl<T> Named<T> for Result<T, vk::Result> {
+    fn named(self, what: &'static str) -> Result<T, Error> {
+        self.map_err(|why| Error::Call(what, why))
+    }
+}
+
+/// What the validation layer said. It can be read after the renderer is gone, for what was not cleaned up.
+#[derive(Debug, Default)]
+pub struct Messages(Mutex<Vec<String>>);
+
+impl Messages {
+    /// Takes them.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// The card, open for use.
+pub struct Gpu {
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub family: u32,
+    /// The card's name and its driver.
+    pub name: String,
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    pub limits: vk::PhysicalDeviceLimits,
+    /// The largest buffer.
+    pub max_buffer: u64,
+    has_budget: bool,
+    physical: vk::PhysicalDevice,
+    instance: ash::Instance,
+    debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// The messenger has its address, so it outlives the instance.
+    pub messages: Arc<Messages>,
+    /// Why the card is not used any more.
+    failure: OnceLock<Error>,
+    _entry: ash::Entry,
+}
+
+/// Keeps a message of the validation layer.
+unsafe extern "system" fn message(
+    _severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut c_void,
+) -> vk::Bool32 {
+    // SAFETY: Vulkan gives a valid structure with a text that ends in 0, and `user` is the `Messages` of `Gpu`, which
+    // lives until the instance is gone.
+    let (text, messages) = unsafe {
+        let text = (*data).p_message;
+        let text = if text.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(text).to_string_lossy().into_owned()
+        };
+        (text, &*user.cast::<Messages>())
+    };
+    messages.0.lock().unwrap_or_else(PoisonError::into_inner).push(text);
+    vk::FALSE
+}
+
+fn text(chars: &[c_char]) -> String {
+    let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Undoes the start when a later step of it fails.
+struct Opening {
+    instance: ash::Instance,
+    debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    messages: Arc<Messages>,
+}
+
+impl Opening {
+    fn close(&mut self) {
+        // SAFETY: called once, by whoever owns these last, when nothing made from the instance is left. The
+        // messenger goes before the instance, and the messages are dropped after both.
+        unsafe {
+            if let Some((debug, messenger)) = self.debug.take() {
+                debug.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+struct Card {
+    physical: vk::PhysicalDevice,
+    kind: vk::PhysicalDeviceType,
+    name: String,
+    driver: String,
+    family: Option<u32>,
+    limits: vk::PhysicalDeviceLimits,
+    max_buffer: u64,
+    has_budget: bool,
+    missing: Vec<String>,
+}
+
+impl Card {
+    fn look(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self, Error> {
+        let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: `physical` is of this instance, and the instance is of Vulkan 1.3 (as are the calls below).
+        let version = unsafe { instance.get_physical_device_properties(physical) }.api_version;
+        let new = version >= vk::API_VERSION_1_3;
+        if new {
+            properties = properties.push_next(&mut maintenance);
+        }
+        // SAFETY: as above. The chain has only structures that this version knows.
+        unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+        let base = properties.properties;
+        let mut missing = Vec::new();
+        if !new {
+            missing.push(format!(
+                "Vulkan 1.3 (it has {}.{})",
+                vk::api_version_major(version),
+                vk::api_version_minor(version)
+            ));
+        }
+
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut extensions = Vec::new();
+        if new {
+            let mut features =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut v12).push_next(&mut v13);
+            // SAFETY: as above.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            for (has, feature) in [
+                (v12.timeline_semaphore, "timelineSemaphore"),
+                (v13.synchronization2, "synchronization2"),
+                (v13.dynamic_rendering, "dynamicRendering"),
+            ] {
+                if has == vk::FALSE {
+                    missing.push(feature.to_owned());
+                }
+            }
+            // SAFETY: as above.
+            extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
+                .named("vkEnumerateDeviceExtensionProperties")?;
+        }
+
+        // What the console's 3D class allows.
+        let limits = base.limits;
+        for (has, needed, limit) in [
+            (limits.max_image_dimension2_d, 16384, "maxImageDimension2D"),
+            (limits.max_image_dimension3_d, 2048, "maxImageDimension3D"),
+            (limits.max_image_array_layers, 2048, "maxImageArrayLayers"),
+            (limits.max_framebuffer_layers, 2048, "maxFramebufferLayers"),
+            (limits.max_color_attachments, 8, "maxColorAttachments"),
+        ] {
+            if has < needed {
+                missing.push(format!("{limit} of {needed} (it has {has})"));
+            }
+        }
+
+        // SAFETY: as above.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+        let family = families.iter().position(|family| family.queue_flags.contains(all));
+        if family.is_none() {
+            missing.push("a queue for graphics and compute".to_owned());
+        }
+        Ok(Self {
+            physical,
+            kind: base.device_type,
+            name: text(&base.device_name),
+            driver: format!("{} {}", text(&driver.driver_name), text(&driver.driver_info)),
+            family: family.map(|family| family as u32),
+            limits,
+            max_buffer: maintenance.max_buffer_size,
+            has_budget: extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ext::memory_budget::NAME)),
+            missing,
+        })
+    }
+
+    fn rank(&self) -> u32 {
+        match self.kind {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+            _ => 3,
+        }
+    }
+}
+
+/// Memory of the card, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// What the renderer holds, also the parts that are free for the next image or buffer.
+    pub held: u64,
+    /// What of it is in use.
+    pub used: u64,
+    /// What this program uses, as the driver counts it. `None` when the driver does not say.
+    pub driver: Option<u64>,
+    /// What this program can use before things get slow, as the driver estimates it.
+    pub budget: Option<u64>,
+    /// How much the card has.
+    pub size: u64,
+}
+
+impl Gpu {
+    /// Opens a card.
+    pub fn open(options: &Options) -> Result<Self, Error> {
+        let _one_at_a_time = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: loading the system's Vulkan loader runs its start code, which is what every Vulkan program relies on.
+        let entry =
+            unsafe { ash::Entry::load() }.map_err(|why| Error::NoVulkan(why.to_string()))?;
+        let mut layers = Vec::new();
+        let mut extensions = Vec::new();
+        if options.validation {
+            // SAFETY: the entry is loaded.
+            let there = unsafe { entry.enumerate_instance_layer_properties() }
+                .named("vkEnumerateInstanceLayerProperties")?;
+            if !there.iter().any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION)) {
+                return Err(Error::NoValidation);
+            }
+            layers.push(VALIDATION.as_ptr());
+            extensions.push(ext::debug_utils::NAME.as_ptr());
+        }
+        let about = vk::ApplicationInfo::default()
+            .application_name(c"nx2emu")
+            .api_version(vk::API_VERSION_1_3);
+        let checks = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut features =
+            vk::ValidationFeaturesEXT::default().enabled_validation_features(&checks);
+        let mut info = vk::InstanceCreateInfo::default()
+            .application_info(&about)
+            .enabled_layer_names(&layers)
+            .enabled_extension_names(&extensions);
+        if options.validation {
+            info = info.push_next(&mut features);
+        }
+        // SAFETY: the names are texts of the program, and the layer was found above.
+        let instance = unsafe { entry.create_instance(&info, None) }.named("vkCreateInstance")?;
+        let mut opening = Opening { instance, debug: None, messages: Arc::default() };
+        match Self::with_instance(&entry, &mut opening, options) {
+            Ok((card, device, family)) => {
+                // SAFETY: the family was given one queue, and `physical` is of this instance.
+                let (queue, memory) = unsafe {
+                    (
+                        device.get_device_queue(family, 0),
+                        opening.instance.get_physical_device_memory_properties(card.physical),
+                    )
+                };
+                Ok(Self {
+                    device,
+                    queue,
+                    family,
+                    name: format!("{} ({})", card.name, card.driver.trim()),
+                    memory,
+                    limits: card.limits,
+                    max_buffer: card.max_buffer,
+                    has_budget: card.has_budget,
+                    physical: card.physical,
+                    instance: opening.instance,
+                    debug: opening.debug,
+                    messages: opening.messages,
+                    failure: OnceLock::new(),
+                    _entry: entry,
+                })
+            }
+            Err(error) => {
+                opening.close();
+                Err(error)
+            }
+        }
+    }
+
+    fn with_instance(
+        entry: &ash::Entry,
+        opening: &mut Opening,
+        options: &Options,
+    ) -> Result<(Card, ash::Device, u32), Error> {
+        let instance = opening.instance.clone();
+        if options.validation {
+            let debug = ext::debug_utils::Instance::new(entry, &instance);
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION)
+                .pfn_user_callback(Some(message))
+                .user_data(Arc::as_ptr(&opening.messages).cast_mut().cast());
+            // SAFETY: the extension is on, and `messages` outlives the instance.
+            let messenger = unsafe { debug.create_debug_utils_messenger(&info, None) }
+                .named("vkCreateDebugUtilsMessengerEXT")?;
+            opening.debug = Some((debug, messenger));
+        }
+        // SAFETY: the instance is open.
+        let physical =
+            unsafe { instance.enumerate_physical_devices() }.named("vkEnumeratePhysicalDevices")?;
+        let mut cards = physical
+            .into_iter()
+            .map(|physical| Card::look(&instance, physical))
+            .collect::<Result<Vec<_>, _>>()?;
+        cards.sort_by_key(Card::rank);
+        let fits = |card: &Card| {
+            card.missing.is_empty()
+                && options
+                    .card
+                    .as_ref()
+                    .is_none_or(|wanted| card.name.to_lowercase().contains(&wanted.to_lowercase()))
+        };
+        let Some(index) = cards.iter().position(fits) else {
+            let cards = cards.into_iter().map(|card| (card.name, card.missing)).collect();
+            return Err(Error::NoCard { wanted: options.card.clone(), cards });
+        };
+        let card = cards.swap_remove(index);
+        let family = card.family.expect("a card without a queue lacks something");
+
+        let priorities = [1.0];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities)];
+        let names: Vec<_> =
+            card.has_budget.then_some(ext::memory_budget::NAME.as_ptr()).into_iter().collect();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .dynamic_rendering(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&names)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        // SAFETY: the card has the queue family, the features and the extension, as was checked above.
+        let device = unsafe { instance.create_device(card.physical, &info, None) }
+            .named("vkCreateDevice")?;
+        Ok((card, device, family))
+    }
+
+    /// Whether images of `format` can be `features` with the driver's own layout.
+    pub fn supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
+        // SAFETY: `physical` is of this instance.
+        unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
+            .optimal_tiling_features
+            .contains(features)
+    }
+
+    /// The first format for a depth target that this card has.
+    pub fn depth_format(&self, number: u32) -> Option<vk::Format> {
+        let needed = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+        format::depth(number).iter().copied().find(|&format| self.supports(format, needed))
+    }
+
+    /// The driver's numbers for the card's own memory.
+    pub fn memory_use(&self) -> MemoryUse {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.has_budget {
+            properties = properties.push_next(&mut budget);
+        }
+        // SAFETY: `physical` is of this instance, and the budget is only asked for when the extension is there.
+        unsafe {
+            self.instance.get_physical_device_memory_properties2(self.physical, &mut properties);
+        };
+        let mut out = MemoryUse::default();
+        if self.has_budget {
+            (out.driver, out.budget) = (Some(0), Some(0));
+        }
+        for (index, heap) in self.memory.memory_heaps_as_slice().iter().enumerate() {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                out.size += heap.size;
+                out.driver = out.driver.map(|sum| sum + budget.heap_usage[index]);
+                out.budget = out.budget.map(|sum| sum + budget.heap_budget[index]);
+            }
+        }
+        out
+    }
+
+    /// Notes that the card cannot be used any more, when `error` means that. The first reason stays.
+    pub fn check(&self, error: &Error) {
+        if matches!(error, Error::NoAnswer(_) | Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) {
+            let _ = self.failure.set(error.clone());
+        }
+    }
+
+    /// Why the card is not used any more.
+    pub fn failure(&self) -> Option<&Error> {
+        self.failure.get()
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if matches!(self.failure(), Some(Error::NoAnswer(_))) {
+            // The card may still be at work. To take its memory away now is not allowed, and to wait could last forever.
+            // The messenger stays too, and it has the address of the messages.
+            std::mem::forget(self.messages.clone());
+            return;
+        }
+        let _one_at_a_time = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: whoever made something with the device has destroyed it, as each holds this in an `Arc`.
+        unsafe { self.device.destroy_device(None) };
+        Opening {
+            instance: self.instance.clone(),
+            debug: self.debug.take(),
+            messages: self.messages.clone(),
+        }
+        .close();
+    }
+}

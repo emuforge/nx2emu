@@ -166,7 +166,7 @@ impl Console {
         let pads = hid::Pads::new();
         graphics.refresh.add((crate::framework::token(), u32::MAX), Arc::new(pads.clone()));
         let controllers = pads.clone();
-        let sound = sound::Sound::new(graphics.refresh.clone());
+        let sound = sound::Sound::new(true);
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         ports

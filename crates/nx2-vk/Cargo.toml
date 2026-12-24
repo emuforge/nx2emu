@@ -13,9 +13,9 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-gpu = { path = "../nx2-gpu" }
 nx2-shader = { path = "../nx2-shader" }
-
-[dev-dependencies]
 ash = "0.38.0"
+png = "0.18.1"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ fn only_its_own_containers_are_opened() {
         assert!(refusal(name, &other).contains("not a .nx or .nup file"));
     }
     assert!(refusal("empty.nx", &[]).contains("not a .nx or .nup file"));
-    assert!(refusal("a.nup", b"NUP\x01rest").contains("not supported yet"));
+    assert!(refusal("a.nup", b"NUP\x01rest").contains("ends too early"));
     assert!(refusal("short.nx", b"NXAR").contains("ends too early"));
     assert!(nx2_formats::open(Path::new(env!("CARGO_MANIFEST_DIR"))).is_err());
     assert!(nx2_formats::open(Path::new("/no/such/file.nx")).is_err());

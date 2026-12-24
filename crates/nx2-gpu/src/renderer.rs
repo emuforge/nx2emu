@@ -64,6 +64,15 @@ impl std::ops::BitOr for Dirty {
     }
 }
 
+/// An address space, and how often its mappings changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Mappings {
+    /// The number of the address space. Channels can have different ones.
+    pub space: u32,
+    /// Goes up with each change.
+    pub changes: u64,
+}
+
 /// An engine's registers at the time of a call.
 pub trait EngineState {
     /// All registers of the class, by method number divided by 4. The meaning is in NVIDIA's class headers.
@@ -79,6 +88,8 @@ pub trait EngineState {
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)>;
     /// The kind of the page that `at` is in.
     fn page_kind(&self, at: GpuVa) -> u8;
+    /// Which mappings hold now. While this is the same, what [`EngineState::translate`] gave is still true.
+    fn mappings(&self) -> Mappings;
 }
 
 /// The size of an index.
@@ -215,7 +226,8 @@ pub trait Renderer: Send {
     /// Launches compute work with the compute engine's state.
     fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>);
     /// Does a copy with the registers of the 2D or the copy engine. When it returns `false`, the front end does it in
-    /// guest memory, after a [`Renderer::flush`] and before an [`Renderer::invalidate`].
+    /// guest memory: after a [`Renderer::flush`] of the source and of the destination, as values that are still to be
+    /// written there would land on top of it, and before an [`Renderer::invalidate`] of the destination.
     fn copy(&mut self, state: &mut dyn EngineState, copy: Copy2d) -> bool;
     /// The command list writes `data` to memory, in order with the draws. The renderer writes it to guest memory too.
     fn inline_write(&mut self, at: PAddr, data: &[u8]);
