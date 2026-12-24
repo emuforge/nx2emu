@@ -1,8 +1,8 @@
 //! `video_core/renderer_vulkan/nx2_list_slots` (.h, .cpp) of Lichii.
 //!
-//! The arena takes no commands of its own without the split, so the copies are recorded on the
-//! scheduler and an owed word waits for a tick. The statistics and checks of
-//! EDEN_NX2_LIST_INDIRECT_CHECK are not here.
+//! `BufferArena::Collecting()` is false without the split, so the copies are recorded on the
+//! scheduler, which plays what the arena queued first, and an owed word waits for a tick. The
+//! statistics and checks of EDEN_NX2_LIST_INDIRECT_CHECK are not here.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
