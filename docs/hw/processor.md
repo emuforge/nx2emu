@@ -25,9 +25,8 @@ too slow to play with.
 | Memory tagging | all tags are 0 |
 | FCADD, FCMLA, SHA-3, SHA-512, SM3, SM4 | missing |
 
-**Not modelled:** the alignment check of the stack pointer, and WFE and YIELD as anything but NOP. An exclusive store
-succeeds when the value in memory is still the one that was loaded, also when another core has written the same value in
-between. An address with anything in its top byte, such as a tag, is a fault here for a load, a store or an instruction
+**Not modelled:** the alignment check of the stack pointer, and WFE and YIELD as anything but NOP. What an exclusive store does not
+notice is [below](#exclusive-accesses). An address with anything in its top byte, such as a tag, is a fault here for a load, a store or an instruction
 fetch. A processor that is set up to ignore that byte does the access. How the console sets it up is not known.
 `AddressSpace::tagged` says when a fault is only for that reason.
 
