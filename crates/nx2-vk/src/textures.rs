@@ -5,12 +5,13 @@
 use ash::vk;
 use nx2_gpu::EngineState;
 use nx2_shader::{TexelKind, TextureKind};
-use nx2_types::GpuVa;
+use nx2_types::{GpuVa, PAddr};
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
 use crate::record::Recorder;
 use crate::regs::Regs;
+use crate::targets::Index;
 use crate::tiles::Tiles;
 
 /// An entry of either table.
@@ -56,14 +57,14 @@ pub fn indices(handle: u32, linked: bool) -> [u32; 2] {
     if linked { [handle, handle] } else { [handle & 0xf_ffff, handle >> 20] }
 }
 
-/// Reads an entry. `None` when the table does not have it.
+/// Where an entry is, and its words. `None` when the table does not have it.
 pub fn entry(
     state: &dyn EngineState,
     recorder: &mut Recorder,
     buffers: &mut Buffers,
     table: Table,
     index: u32,
-) -> Result<Option<Entry>, Error> {
+) -> Result<Option<(PAddr, Entry)>, Error> {
     let regs = Regs(state.registers());
     if index > regs.get(table as usize + 8) {
         return Ok(None);
@@ -73,7 +74,64 @@ pub fn entry(
     if left < 32 || !buffers.has(from, 32) {
         return Ok(None);
     }
-    buffers.words(recorder, from).map(Some)
+    Ok(Some((from, buffers.words(recorder, from)?)))
+}
+
+/// What the image of a handle depends on, but for memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Name {
+    space: u32,
+    /// Both tables, with their highest indices.
+    tables: [u32; 6],
+    handle: u32,
+    linked: bool,
+    kind: TextureKind,
+    /// As a texture, whether it is compared, and as an image, whether it is written.
+    pub used: Used,
+}
+
+/// How a program uses what a handle names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Used {
+    Texture { compares: bool },
+    Image { is_written: bool },
+}
+
+impl Name {
+    pub fn new(
+        state: &dyn EngineState,
+        (handle, linked): (u32, bool),
+        kind: TextureKind,
+        used: Used,
+    ) -> Self {
+        let regs = Regs(state.registers());
+        let table = |table: Table| [0, 4, 8].map(|more| regs.get(table as usize + more));
+        let ([a, b, c], [d, e, f]) = (table(Table::Textures), table(Table::Samplers));
+        let tables = [a, b, c, d, e, f];
+        Self { space: state.mappings().space, tables, handle, linked, kind, used }
+    }
+}
+
+/// An entry as it was with a stamp of its page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub at: PAddr,
+    pub stamp: u64,
+    pub words: Entry,
+}
+
+/// What a handle named, for as long as nothing of this changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Known {
+    /// The mappings' number.
+    pub changes: u64,
+    /// How often images were dropped.
+    pub drops: u64,
+    pub texture: Read,
+    pub sampler: Option<Read>,
+    pub index: Index,
+    pub view: vk::ImageView,
+    pub through: vk::Sampler,
 }
 
 fn colour(number: u32, component: u32, srgb: bool) -> Option<(vk::Format, vk::Format)> {

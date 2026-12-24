@@ -65,7 +65,7 @@ use record::{Attachments, Garbage, Recorder};
 use regs::{ClearFlags, Rect, Regs, Surface};
 use sparse::{Place, Room};
 use targets::{Piece, Shape, Targets, View};
-use textures::{Format, SamplerKey, Table, Texture};
+use textures::{Entry, Format, Known, Name, Read, SamplerKey, Table, Texture, Used};
 use tiles::Tiles;
 
 /// Gets a line for each thing that is not supported or went wrong, once for each. It is called with the renderer's lock
@@ -142,7 +142,12 @@ struct Telling {
 }
 
 /// An image as a program sees it, and what its texels are.
-type Seen = (targets::Index, View, TexelKind);
+struct Seen {
+    entry: (PAddr, Entry),
+    index: targets::Index,
+    view: View,
+    texels: TexelKind,
+}
 
 /// An image that a program uses.
 struct ImageUse {
@@ -175,6 +180,7 @@ struct Inner {
     pictures: u64,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
+    handles: QuickMap<Name, Known>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
     places: QuickMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
@@ -243,6 +249,7 @@ impl VulkanRenderer {
             pictures: 0,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
+            handles: QuickMap::default(),
             places: QuickMap::default(),
             room,
             limits,
@@ -1417,7 +1424,7 @@ impl Inner {
             self.empty("a texture that is not in the table");
             return Ok(Ok(None));
         };
-        let texture = match Texture::new(&entry) {
+        let texture = match Texture::new(&entry.1) {
             Ok(texture) if texture.can_be(kind) => texture,
             Ok(texture) => {
                 self.empty(&format!("a texture that is {:?} and not {kind:?}", texture.kind));
@@ -1519,13 +1526,76 @@ impl Inner {
             levels: if is_image { 1 } else { texture.seen_levels },
             swizzle: if is_image { [vk::ComponentSwizzle::IDENTITY; 4] } else { texture.swizzle },
         };
-        Ok(Ok(Some((index, view, texture.texels))))
+        Ok(Ok(Some(Seen { entry, index, view, texels: texture.texels })))
     }
 
     /// Counts something that a program sees as empty.
     fn empty(&mut self, what: &str) {
         *self.report.empty.entry(what.to_owned()).or_default() += 1;
         self.say(format!("graphics card: {what} is read as zeros"));
+    }
+
+    /// What a handle names, if that is known and nothing changed since.
+    fn known(&mut self, state: &dyn EngineState, name: &Name) -> Result<Option<Known>, Error> {
+        let Some(known) = self.handles.get_mut(name) else { return Ok(None) };
+        self.buffers.look();
+        let is_same =
+            known.changes == state.mappings().changes && known.drops == self.targets.drops;
+        if !is_same || self.telling.is_some() {
+            return Ok(None);
+        }
+        for read in std::iter::once(&mut known.texture).chain(&mut known.sampler) {
+            let stamp = self.buffers.stamp(&(read.at.0..read.at.0 + 32));
+            if stamp != read.stamp || self.buffers.is_drawn(&(read.at.0..read.at.0 + 32)) {
+                // Another entry in the page can be what is new.
+                if self.buffers.words(&mut self.recorder, read.at)? != read.words {
+                    return Ok(None);
+                }
+                read.stamp = stamp;
+            }
+        }
+        let known = *known;
+        self.spread();
+        let is_written = name.used == Used::Image { is_written: true };
+        Ok(self.targets.is_ready(known.index, is_written).then_some(known))
+    }
+
+    /// Keeps what a handle names. A sampler comes with its entry.
+    fn note(
+        &mut self,
+        state: &dyn EngineState,
+        name: Name,
+        seen: Seen,
+        view: vk::ImageView,
+        sampler: Option<((PAddr, Entry), vk::Sampler)>,
+    ) -> Result<(), Error> {
+        /// More are not kept.
+        const MOST: usize = 1 << 16;
+        let mut read = |(at, words): (PAddr, Entry)| {
+            // The guest can have written another one since.
+            let is_same = self.buffers.words(&mut self.recorder, at)? == words;
+            let stamp = self.buffers.stamp(&(at.0..at.0 + 32));
+            Ok(is_same.then_some(Read { at, stamp, words }))
+        };
+        let Some(texture) = read(seen.entry)? else { return Ok(()) };
+        let entry = sampler.map(|(entry, _)| read(entry)).transpose()?;
+        if entry == Some(None) {
+            return Ok(());
+        }
+        let known = Known {
+            changes: state.mappings().changes,
+            drops: self.targets.drops,
+            texture,
+            sampler: entry.flatten(),
+            index: seen.index,
+            view,
+            through: sampler.map_or(vk::Sampler::null(), |(_, sampler)| sampler),
+        };
+        if self.handles.len() >= MOST {
+            self.handles.clear();
+        }
+        self.handles.insert(name, known);
+        Ok(())
     }
 
     /// The texture and the sampler of a handle.
@@ -1538,21 +1608,30 @@ impl Inner {
         compares: bool,
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
+        let name = Name::new(state, (handle, linked), kind, Used::Texture { compares });
+        if let Some(Known { index, view, through, .. }) = self.known(state, &name)? {
+            uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
+            return Ok(Ok(Bound::Texture(
+                view,
+                through,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )));
+        }
         let [texture, sampler] = textures::indices(handle, linked);
         let seen = match self.seen(state, texture, kind, [false; 2])? {
             Ok(seen) => seen,
             Err(why) => return Ok(Err(why)),
         };
         let table = Table::Samplers;
-        let words = textures::entry(state, &mut self.recorder, &mut self.buffers, table, sampler)?;
-        if words.is_none() {
+        let entry = textures::entry(state, &mut self.recorder, &mut self.buffers, table, sampler)?;
+        if entry.is_none() {
             self.empty("a sampler that is not in the table");
         }
-        let words = words.unwrap_or_default();
-        let through = seen.as_ref().map(|(_, view, texels)| (view, *texels));
+        let words = entry.map_or(Entry::default(), |(_, words)| words);
+        let through = seen.as_ref().map(|seen| (&seen.view, seen.texels));
         let key = SamplerKey::new(&self.gpu, words, compares, through);
         let view = match seen {
-            Some((index, view, _)) => {
+            Some(Seen { index, view, .. }) => {
                 let view = self.targets.target(index).look(&self.recorder, view)?;
                 uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
                 view
@@ -1573,6 +1652,9 @@ impl Inner {
                 sampler
             }
         };
+        if let (Some(seen), Some(entry)) = (seen, entry) {
+            self.note(state, name, seen, view, Some((entry, sampler)))?;
+        }
         Ok(Ok(Bound::Texture(view, sampler, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)))
     }
 
@@ -1586,10 +1668,17 @@ impl Inner {
         is_written: bool,
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
+        let name = Name::new(state, (handle, linked), kind, Used::Image { is_written });
+        if let Some(Known { index, view, .. }) = self.known(state, &name)? {
+            uses.images.push(ImageUse { index, view, is_image: true, is_written });
+            return Ok(Ok(Bound::Image(view)));
+        }
         let [index, _] = textures::indices(handle, linked);
         Ok(match self.seen(state, index, kind, [true, is_written])? {
-            Ok(Some((index, view, _))) => {
-                let view = self.targets.target(index).look(&self.recorder, view)?;
+            Ok(Some(seen)) => {
+                let index = seen.index;
+                let view = self.targets.target(index).look(&self.recorder, seen.view)?;
+                self.note(state, name, seen, view, None)?;
                 uses.images.push(ImageUse { index, view, is_image: true, is_written });
                 Ok(Bound::Image(view))
             }

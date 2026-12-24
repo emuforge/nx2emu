@@ -100,6 +100,8 @@ pub struct Targets {
     /// Those that have pixels that memory does not have, and a number that is another one after each change of the set.
     owners: BTreeSet<usize>,
     pub owned: u64,
+    /// How often some were dropped, which changes the numbers of the others.
+    pub drops: u64,
     /// Which of them have memory in a block of [`BLOCK`] bytes.
     blocks: QuickMap<u64, Vec<usize>>,
     /// What [`Targets::get`] found before, by the address of the place. That is kept so that no other one gets its address.
@@ -457,6 +459,7 @@ impl Targets {
         let last = kept.take();
         let owners = std::mem::take(&mut self.owners);
         self.owned += 1;
+        self.drops += 1;
         self.names.clear();
         self.blocks.clear();
         // The new numbers of those that stay.
@@ -493,6 +496,21 @@ impl Targets {
     pub fn newer_than(&self, index: Index) -> Vec<Index> {
         let near = self.list[index.0].near.iter().copied();
         near.filter(|other| self.owners.contains(other)).map(Index).collect()
+    }
+
+    /// Whether an image has all that memory and the others have, so that commands can use it. It counts as used then. The card
+    /// writes to it when `is_written`.
+    pub fn is_ready(&mut self, index: Index, is_written: bool) -> bool {
+        let target = &mut self.list[index.0];
+        if is_written {
+            target.write();
+        }
+        if target.is_stale() || target.near.iter().any(|other| self.owners.contains(other)) {
+            return false;
+        }
+        self.count += 1;
+        (target.drawn, target.picture) = (self.count, self.picture);
+        true
     }
 
     /// The memory of images that have it only in parts.

@@ -162,7 +162,7 @@ impl Asking<'_, '_> {
                 None
             }
             Ok(None) => None,
-            Ok(Some(entry)) => match Texture::new(&entry) {
+            Ok(Some((_, entry))) => match Texture::new(&entry) {
                 Ok(texture) => Some((texture.kind, texture.texels)),
                 Err(why) => {
                     self.why = Some(why);
