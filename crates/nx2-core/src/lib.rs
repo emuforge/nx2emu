@@ -119,6 +119,7 @@ impl Machine {
             }
             Drawing::Card(mut card, watcher, log) => {
                 card.settings = options.settings;
+                log(&format!("{:?}", card.settings));
                 let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
                 let guest = memory.clone();
                 let renderer =
