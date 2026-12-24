@@ -7,3 +7,4 @@ pub mod lru_cache;
 pub mod scratch_buffer;
 pub mod settings;
 pub mod slot_vector;
+pub mod thread_worker;

@@ -5,12 +5,15 @@
 pub mod buffer_cache;
 pub mod cache_types;
 pub mod common;
+pub mod compatible_formats;
 pub mod delayed_destruction_ring;
 pub mod dirty_flags;
 pub mod fence_manager;
+pub mod fermi_2d;
 pub mod gpu;
 pub mod invalidation_accumulator;
 pub mod maxwell_3d;
+pub mod maxwell_dma;
 pub mod memory_manager;
 pub mod page_filter;
 pub mod query_cache;

@@ -35,6 +35,12 @@ impl Default for SlotId {
     }
 }
 
+impl From<u32> for SlotId {
+    fn from(index: u32) -> Self {
+        Self { index }
+    }
+}
+
 pub struct SlotVector<T> {
     values: Vec<Option<T>>,
     stored_bitset: Vec<u64>,
