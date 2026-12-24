@@ -1,0 +1,123 @@
+//! The console, as forge-app sees one.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use forge_app::screen::Screen;
+use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, Start};
+use nx2_core::{Card, Live, hid};
+
+/// A game that runs.
+pub struct Game {
+    live: Option<Live>,
+    program_id: u64,
+    version: String,
+    plugged: [bool; PLAYERS],
+    /// Width for height of the last picture.
+    shape: f64,
+}
+
+const OFF: &str = "the console is off";
+
+/// What a player holds.
+fn pad(input: &Input) -> hid::Pad {
+    let [left_x, left_y, right_x, right_y, ..] = input.axes;
+    hid::Pad {
+        buttons: input.buttons,
+        left: [left_x, left_y],
+        right: [right_x, right_y],
+        ..hid::Pad::default()
+    }
+}
+
+impl Game {
+    /// Turns the console on with the game at `path`.
+    pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
+        let title = nx2_core::open(path).map_err(|why| why.to_string())?;
+        let waker = start.waker();
+        let live = Live::start(
+            &title,
+            nx2_core::Start {
+                saves: start.folder("saves")?,
+                card: Card::default(),
+                on_picture: Arc::new(move || waker.wake()),
+            },
+        )?;
+        let mut plugged = [false; PLAYERS];
+        plugged[0] = true;
+        Ok(Box::new(Self {
+            live: Some(live),
+            program_id: title.program_id,
+            version: title.version.to_string(),
+            plugged,
+            shape: 16.0 / 9.0,
+        }))
+    }
+}
+
+impl Console for Game {
+    fn data(&self) -> Vec<u8> {
+        let mut data = b"nx2 ".to_vec();
+        data.extend(self.program_id.to_le_bytes());
+        data
+    }
+    fn about(&self) -> (&'static str, String) {
+        ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
+    }
+    fn pace(&self) -> Pace {
+        Pace::Own
+    }
+    fn run(&mut self, running: bool) {
+        if let Some(live) = &self.live {
+            live.run(running);
+        }
+    }
+    fn turn_off(&mut self) {
+        self.live = None;
+    }
+    fn axes(&self) -> &'static [Axis] {
+        &crate::AXES
+    }
+    fn plug(&mut self, player: usize, plugged: bool) {
+        // The first player always has one, as a game waits for it.
+        self.plugged[player] = plugged || player == 0;
+    }
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        let live = self.live.as_ref().ok_or(OFF)?;
+        for (player, (input, plugged)) in input.iter().zip(self.plugged).enumerate() {
+            live.pads().set(player, plugged.then(|| pad(input)));
+        }
+        live.ended().map_or(Ok(()), Err)
+    }
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let live = self.live.as_ref().ok_or(OFF)?;
+        if let Some(frame) = live.picture() {
+            self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
+            screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+        }
+        Ok(())
+    }
+    fn square(&self) -> f64 {
+        self.shape
+    }
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+    fn sound_rate(&self) -> f64 {
+        48_000.0
+    }
+    fn frame_rate(&self) -> f64 {
+        60.0
+    }
+    fn set(&mut self, _setting: usize, _value: i32) {}
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        Err("nx2emu does not have save states yet".into())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> Result<(), String> {
+        Err("nx2emu does not have save states yet".into())
+    }
+    fn battery(&self) -> Option<&[u8]> {
+        // Saved games are files in the data folder.
+        None
+    }
+}

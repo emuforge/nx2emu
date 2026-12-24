@@ -1,6 +1,7 @@
 //! The machine: wires the parts of nx2emu together. A front end uses this crate and no other.
 #![forbid(unsafe_code)]
 
+mod live;
 mod no_gpu;
 mod spaces;
 mod watched;
@@ -8,7 +9,7 @@ mod watched;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
@@ -19,8 +20,11 @@ use nx2_services::Console;
 use nx2_types::{COUNTER_HZ, Clock};
 use nx2_vk::VulkanRenderer;
 
+pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
+pub use nx2_services::hid;
+pub use nx2_vk::Options as Card;
 pub use watched::{Watched, Watcher};
 
 /// What becomes of the command lists.
@@ -33,6 +37,15 @@ pub enum Drawing {
     Count,
     /// They are drawn on a card. The last gets the renderer's log.
     Card(nx2_vk::Options, Box<dyn Watcher>, nx2_vk::Log),
+}
+
+/// The fastest processor for this host: the recompiler, or the interpreter where that does not run.
+#[must_use]
+pub fn fastest_cpu() -> CpuFactory {
+    match nx2_jit::Jit::new(nx2_jit::Options::default()) {
+        Some(jit) => Box::new(move |space, clock| jit.core(space, clock)),
+        None => Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
+    }
 }
 
 /// How a machine is started.
@@ -53,6 +66,8 @@ pub struct Options {
 /// A console with a game in it.
 pub struct Machine {
     kernel: Kernel,
+    time: Arc<HostClock>,
+    pads: hid::Pads,
     /// The first call that needed a graphics processor.
     wanted: Arc<OnceLock<String>>,
     /// The graphics processor's front end.
@@ -78,7 +93,8 @@ impl Machine {
         let name = format!("nx2emu-saves-{}-{number}", std::process::id());
         let temporary = options.saves.is_none().then(|| Temporary(std::env::temp_dir().join(name)));
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
-        let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
+        let time = Arc::new(HostClock::new());
+        let clock: Arc<dyn Clock> = time.clone();
         let memory = PhysicalMemory::new(MEMORY_SIZE);
         let renderer: Option<Box<dyn Renderer>> = match options.drawing {
             Drawing::End => None,
@@ -110,6 +126,7 @@ impl Machine {
             saves: saves.expect("one of the two"),
             strict: options.strict,
         });
+        let pads = services.pads().clone();
         let mut kernel = Kernel::new(Config {
             memory,
             cpu: options.cpu.unwrap_or_else(|| {
@@ -121,7 +138,7 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, wanted, front, _saves: temporary })
+        Ok(Self { kernel, time, pads, wanted, front, _saves: temporary })
     }
 
     /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
@@ -129,7 +146,14 @@ impl Machine {
         self.front.as_ref().map(|front| front.report())
     }
 
+    /// The controllers and the touch screen.
+    #[must_use]
+    pub fn pads(&self) -> &hid::Pads {
+        &self.pads
+    }
+
     /// Runs until the game ends, or until `stop` is set: then it gives `None`, and can go on with another call.
+    /// The console's time stands still in between.
     pub fn run(&mut self, stop: &AtomicBool) -> Option<Stopped> {
         let (halt, done) = (AtomicBool::new(false), AtomicBool::new(false));
         let ended = std::thread::scope(|scope| {
@@ -143,7 +167,10 @@ impl Machine {
             });
             // Also when a core panics.
             let _done = Done(&done);
-            self.kernel.run(&halt)
+            self.time.go_on();
+            let ended = self.kernel.run(&halt);
+            self.time.stand_still();
+            ended
         });
         let wanted = || self.wanted.get().map(|call| Stopped::Unknown(call.clone()));
         ended.or_else(wanted)
@@ -159,16 +186,76 @@ impl Drop for Done<'_> {
     }
 }
 
-/// Time as the host has it. The counter starts with the machine.
-struct HostClock(Instant);
+/// Time as the host has it, but for pauses. The counter starts at 0, and stands still at first.
+struct HostClock {
+    start: Instant,
+    /// The ticks in all pauses until now.
+    lost: AtomicU64,
+    /// What it shows during a pause, or [`HostClock::RUNS`].
+    paused: AtomicU64,
+}
+
+impl HostClock {
+    const RUNS: u64 = u64::MAX;
+
+    fn new() -> Self {
+        Self { start: Instant::now(), lost: AtomicU64::new(0), paused: AtomicU64::new(0) }
+    }
+    /// Ticks since the start, pauses included.
+    fn all(&self) -> u64 {
+        let ticks = self.start.elapsed().as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
+        u64::try_from(ticks).expect("a machine does not run for centuries")
+    }
+    fn go_on(&self) {
+        let paused = self.paused.load(Ordering::Acquire);
+        if paused != Self::RUNS {
+            self.lost.store(self.all() - paused, Ordering::Relaxed);
+            self.paused.store(Self::RUNS, Ordering::Release);
+        }
+    }
+    fn stand_still(&self) {
+        self.paused.store(self.ticks(), Ordering::Release);
+    }
+}
 
 impl Clock for HostClock {
     fn ticks(&self) -> u64 {
-        let ticks = self.0.elapsed().as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
-        u64::try_from(ticks).expect("a machine does not run for centuries")
+        match self.paused.load(Ordering::Acquire) {
+            Self::RUNS => self.all().saturating_sub(self.lost.load(Ordering::Relaxed)),
+            paused => paused,
+        }
     }
     fn unix_seconds(&self) -> i64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         i64::try_from(now.as_secs()).expect("the date is in this age")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_stands_still_in_a_pause_and_goes_on_from_there() {
+        let clock = HostClock::new();
+        let wait = || std::thread::sleep(Duration::from_millis(20));
+        let ticks = |ms: u64| COUNTER_HZ / 1000 * ms;
+        wait();
+        assert_eq!(clock.ticks(), 0);
+        clock.go_on();
+        wait();
+        clock.stand_still();
+        let paused = clock.ticks();
+        assert!(paused >= ticks(20));
+        wait();
+        assert_eq!(clock.ticks(), paused);
+        let before = clock.all();
+        clock.go_on();
+        let gone = clock.all() - before;
+        assert!(clock.ticks() >= paused);
+        wait();
+        // Nothing of the pause is in it.
+        assert!(clock.ticks() >= paused + ticks(20));
+        assert!(clock.ticks() <= paused + clock.all() - before + gone);
     }
 }
