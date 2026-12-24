@@ -1563,6 +1563,28 @@ fn lanes_together() {
     });
 }
 
+/// Lanes that only read from others in their group of four need no group of 32 on the host.
+#[test]
+fn lanes_in_fours() {
+    let make = |random: &mut Random| {
+        let mut text = START.to_string();
+        for at in 20..36 {
+            let (a, by) = (register(random), 1 + random.below(3));
+            // As far as the group of four, or as all lanes.
+            let limit = random.pick(&[0x1c03, 0x1f]);
+            let _ = writeln!(text, "SHFL.BFLY R{at}, P{}, {a}, {by:#x}, {limit:#x}", at % 4);
+            let b = register(random);
+            let _ = writeln!(text, "IADD3 R{at}, PT, PT, R{at}, {b}, RZ, !PT, !PT");
+        }
+        text += STORE;
+        (text.clone(), World::new(program(&text), || random.word()))
+    };
+    let (_, mut world) = make(&mut Random(1));
+    let host = HostProfile { subgroup32: true, ..HostProfile::default() };
+    assert!(!translate(Stage::Compute, 0, &mut world, &host).unwrap().needs_subgroup32);
+    compare_all(rounds(24), seed(9000), make);
+}
+
 /// Constants whose place each lane finds itself: in rows of four words, in single words, and behind the buffer's end.
 #[test]
 fn constants_by_index() {

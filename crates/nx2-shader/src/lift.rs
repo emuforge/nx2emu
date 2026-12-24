@@ -1178,11 +1178,11 @@ impl Lift {
                     Some("FROM_8") => 8,
                     _ => return Err(unsupported()),
                 };
-                // The part is the number of the byte.
+                // The part is the number of the byte or the half. After Lichii.
                 let part = instruction.source(Field::B).map_or(0, |source| u32::from(source.part));
-                refuse(bits == 32 && part != 0)?;
+                refuse(part >= 32 / bits)?;
                 if bits < 32 {
-                    let by = self.number(part * 8);
+                    let by = self.number(part * bits);
                     x = self.emit(Op::ShiftRight { signed: false }, &[x, by]);
                     x = self.extend(x, bits, signed);
                 }

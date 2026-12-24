@@ -176,6 +176,8 @@ pub fn print(report: &Report) {
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
     println!("{:?}", report.given);
+    println!("waits, by who asked, and their time:");
+    report.waits.iter().for_each(|(who, count)| println!("  {who}: {count:?}"));
     let mut again = report.loaded.clone();
     again.retain(|_, count| *count > 1);
     for (title, counts) in [

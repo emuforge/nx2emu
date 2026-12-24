@@ -118,6 +118,8 @@ The console runs 32 lanes together, and programs can see that: `VOTE`, `SHFL`, t
 - **Compute** programs with such instructions set `Translation::needs_subgroup32`. The host has to run them with a required subgroup size of 32 and
   full subgroups. The lane's number is then the host's. Vulkan does not promise in which order invocations get their numbers. On the A750 it is the
   order of the local index, which the test compares.
+- **Lanes in fours.** Where all that lanes do together is to read from the lane with their number xor 1, 2 or 3 (`SHFL.BFLY`), any group of four lanes or
+  more gives the same, and `needs_subgroup32` is not set. No host with smaller groups is known here, and nothing checks for one.
 - **Vertex and pixel shaders** cannot have a required size: the A750 only takes one for compute. So `VOTE`, the lane's number and its masks are errors
   there, which name the instruction. In a pixel shader, `SHFL` inside of its quad and `FSWZADD` are right for any size, and are translated.
 - `BRA.DIV` and `BRA.CONV` are errors in all stages.

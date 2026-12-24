@@ -71,8 +71,9 @@ zeros, and writes there are lost. The limit of 16 MB is a choice. A card without
 An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
 memory it reads as zeros.
 
-- For each byte, at most one image has something that memory does not have. That image is written to guest memory when something else reads
-  the bytes: another image, a buffer, the front end's copies, or a flush. Then the reader loads them. This waits for the card, and
+- For each byte, at most one image has something that memory does not have. That image is written to memory when something else reads
+  the bytes: another image, a buffer, a copy, or a flush. Then the reader loads them. Between images, buffers and copies this stays on the
+  card. It waits for the card for a guest that reads, for depth and stencil, and for images that have memory only in parts.
   `VulkanRenderer::report` counts it for each image.
 - Drawing to an image makes all others over its bytes out of date.
 - A clear of all of an image drops what others inside of its bytes had.
@@ -93,6 +94,21 @@ memory it reads as zeros.
   that does not scale. With the origin in the centre it is the edge of the first pixel, after Lichii.
 - Not supported: operations other than a plain copy, colour keys, scaling a volume, blits inside of one image, and blits between integers and
   other numbers. The log names them.
+
+## Copies
+
+`dma.rs` does what the copy engine starts with `LAUNCH_DMA`, after `clc7b5.h`.
+
+- Copies, remaps and fills work on bytes, between rows and blocks in any combination. What only images have of them goes to memory first,
+  and an image over the destination is loaded again when it is used next.
+- `moves.rs` does this on the card when only the card has some of the bytes, so that nobody waits. `move.comp` copies words between
+  rows and blocks. Otherwise the processor copies, GOB by GOB where both sides allow it.
+- It waits for the card when only that has the bytes and places are not multiples of 4 bytes, when both sides have memory in common, or
+  when a remap changes the order of components.
+- With a remap, lengths, widths and origins count pixels, and what lies outside of an image is left out. Both are Lichii's reading.
+- A copy of rows between a page with blocks and one without keeps the order of the bytes, which is a guess: Lichii moves them inside of
+  each GOB. The log says when it happens.
+- Not supported: blocks wider than one GOB, and physical addresses. The log names them.
 
 ## Textures, images and storage buffers
 
@@ -121,8 +137,11 @@ nothing is uploaded, draws share one rendering.
   32 bits.
 - **Depths** from -w to w are left to `VK_EXT_depth_clip_control`.
 - A colour that the pixel program does not write leaves its target alone.
+- **A target that the draw also reads.** One that it does not write is read where it is: a colour is then no target of the draw,
+  and depths are tested in a layout for reading. For one that it writes, the programs get a copy made before the draw. Lichii reads the
+  target itself.
 
-Guesses: an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
+Guesses: no draw needs to see its own pixels in a target that it reads, an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
 ## Textures that take much
@@ -149,16 +168,14 @@ The references are Lichii's replays without the two filters that it puts over pi
 |---|---|---|
 | `sample`, `draws` and `uploads`, made by Lichii | 4 of 4 pictures each are the same | the same |
 | Loading map of Mario Kart World | not run | 0 of 30 are the same |
+| A race of Mario Kart World | not run | 0 of 30 are the same |
 
 - The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
-- In the loading map every picture shows the map in step with Lichii's, and nearly all of the difference is how ASTC is packed. The
-  mean difference of a colour's part, of 255, over 30 pictures:
-
-  | | Lichii's pictures | Our exact pixels |
-  |---|---|---|
-  | our BC7 | 2.25 | 1.12 |
-  | our exact pixels | 2.50 | 0 |
-  | BC3 with Lichii's encoder, for this comparison only | 0.14 | 2.42 |
+- In the loading map a colour's part differs by 2.3 of 255 on average. Nearly all of it is ASTC, which Lichii packs again as BC3 and
+  we as BC7. With all of it packed as BC3, and with Lichii's decoder without our two corrections, 98% of the pixels are the same and
+  the average is 0.03. The rest is not explained. From the pixels that ASTC has without packing, BC7 is 1.1 away and BC3 2.4.
+- In the race a colour's part differs by 2.9 to 3.7 of 255 on average in the four pictures measured. How much of it is ASTC is not known. The draws with mesh programs
+  are left out there.
 
 ## Not there yet
 
@@ -167,7 +184,7 @@ Each of these has a line in the log when it is first needed.
 - Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
 - Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
   Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
-- A draw that samples a target it draws to.
+- A draw that writes a target which it also uses as an image without a sampler, or one with holes.
 - The alpha test, the depth bounds test, logic operations, stipples and alpha to coverage.
 - Targets with several samples in a pixel, and volumes of depths.
 - More than one layer in a picture.

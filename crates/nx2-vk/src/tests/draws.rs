@@ -186,6 +186,35 @@ fn draws_write_the_pixels_that_a_model_works_out() {
 }
 
 #[test]
+fn a_position_without_depth_and_scale_is_a_place_on_the_screen() {
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        let vertex = "
+            ALD R0, RZ, 0x80, RZ, more=0x1
+            AST RZ, 0x70, RZ, R0, more=0x1
+            EXIT PT";
+        put_program(&bench.guest, PROGRAMS[0], vertex, [0; 32]);
+        // The depth is 0 of -1 to 1, so it is 0.5 in the target.
+        state.set(0x12cc, 1).set(0x12e8, 1).set(0x130c, 0x207);
+        let place = [8, 4, 40, 30];
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners(place, 9.0).concat()));
+        bench.guest.copy_in(PAddr(CONSTANTS + 0x10), &bytes_of(&[1.0; 4]));
+        let kind = DrawKind::Array { first: 0, count: 4 };
+        let draw = Draw { kind, topology: 7, first_instance: 0, instances: 1, inline_indices: &[] };
+        bench.renderer.draw(&mut state, &draw);
+        let inside = |i: u32| {
+            (place[0]..place[2]).contains(&(i % SIZE[0]))
+                && (place[1]..place[3]).contains(&(i / SIZE[0]))
+        };
+        let all = 0..SIZE[0] * SIZE[1];
+        let colours: Vec<u8> = all.clone().flat_map(|i| [u8::from(inside(i)) * 255; 4]).collect();
+        assert!(bench.target(COLOURS, 0, COLOUR) == colours);
+        let depths: Vec<f32> = all.map(|i| if inside(i) { 0.5 } else { 0.0 }).collect();
+        assert!(bench.target(DEPTHS, 0, vk::ImageAspectFlags::DEPTH) == bytes_of(&depths));
+    });
+}
+
+#[test]
 fn the_time_in_a_report_is_in_nanoseconds() {
     each_card(&[], |bench| {
         bench.guest.copy_in(PAddr(0), &[7; 40]);
@@ -195,6 +224,77 @@ fn the_time_in_a_report_is_in_nanoseconds() {
         let words: [u64; 5] = std::array::from_fn(|at| bench.guest.read(PAddr(at as u64 * 8)));
         let old = u64::from_le_bytes([7; 8]);
         assert_eq!(words, [5, 3_000_000_000, old, 3_000_000_000, old]);
+    });
+}
+
+#[test]
+fn targets_that_only_share_a_page_are_written_back_one_by_one() {
+    each_card(&[], |bench| {
+        // 16 x 8 pixels are one block of 512 bytes. So eight of them are in a page.
+        let clear = |bench: &mut Bench, index: u64, value: f32| {
+            let mut state = State::new();
+            state.colour(0, 0x1000 + index * 0x200, 0xd5, [16, 8, 1], false);
+            state.set(0x10f8, 1 << 4).set(0xd6c, 16 << 16).set(0xd70, 8 << 16);
+            state.values([value.to_bits(); 4]);
+            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        };
+        for round in [0.2, 0.6] {
+            (0..16).for_each(|index| clear(bench, index, round));
+            // Commands ask for one of them, and the guest for another one.
+            let part = (round * 255.0f32).round() as u8;
+            let wanted = 0x1600..0x1800;
+            lock(&bench.renderer.inner).run("bytes", |inner| inner.bring_back(&wanted));
+            assert_eq!(bench.on_card(0x1600, 0x200), [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1a00), 0x200);
+            let mut memory = [0; 0x200];
+            bench.guest.copy_out(PAddr(0x1a00), &mut memory);
+            assert_eq!(memory, [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1000), 0x2000);
+            let mut memory = [0; 0x2000];
+            bench.guest.copy_out(PAddr(0x1000), &mut memory);
+            assert!(memory == [part; 0x2000]);
+        }
+        let report = bench.renderer.report();
+        assert_eq!(report.left_out.len(), 0, "{report:?}");
+    });
+}
+
+#[test]
+fn images_whose_blocks_overlap_but_not_their_pixels_are_both_kept() {
+    each_card(&[], |bench| {
+        // Blocks of 2 GOBs. The first target has 8 rows, so that the second GOB of each block is not its own. The other one
+        // has its rows there: it is the second level of nothing that the renderer knows.
+        let target = |at: u64, blocks: u32| {
+            let mut state = State::new();
+            state.colour(0, at, 0xd5, [16, 8, 1], false);
+            state.set(0x814, blocks << 4).set(0x10f8, 1 << 4).set(0xd6c, 16 << 16);
+            state.set(0xd70, 8 << 16);
+            state
+        };
+        for round in 0..3 {
+            let parts = [0x10 + round, 0x80 + round];
+            for ((at, blocks), part) in [(0x2000, 1), (0x2200, 0)].into_iter().zip(parts) {
+                let mut state = target(at, blocks);
+                state.values([(f32::from(part) / 255.0).to_bits(); 4]);
+                bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+                if part == parts[0] {
+                    continue;
+                }
+                // As after a launch that wrote both.
+                let mut inner = lock(&bench.renderer.inner);
+                let first = inner.targets.at(PAddr(0x2000)).unwrap();
+                inner.targets.target(first).is_current();
+                inner.targets.set_only_here(first, true);
+                inner.note_owners();
+            }
+            bench.renderer.flush(PAddr(0x2000), 0x400);
+            let mut memory = [0; 0x400];
+            bench.guest.copy_out(PAddr(0x2000), &mut memory);
+            assert_eq!(memory[..0x200], [parts[0]; 0x200], "round {round}");
+            assert_eq!(memory[0x200..], [parts[1]; 0x200], "round {round}");
+        }
+        let report = bench.renderer.report();
+        assert_eq!(report.left_out.len(), 0, "{report:?}");
     });
 }
 
@@ -532,13 +632,8 @@ fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
 }
 
 #[test]
-fn a_draw_reads_the_targets_that_it_does_not_write() {
-    let refused = ["colour", "depth"].map(|kind| {
-        format!(
-            "graphics card: a draw or launch is left out: it reads a {kind} target that it writes"
-        )
-    });
-    each_card(&refused.each_ref().map(String::as_str), |bench| {
+fn a_draw_reads_its_own_targets_as_they_were_before_it() {
+    each_card(&[], |bench| {
         let [width, height] = SIZE;
         // The depths as a texture, red in all channels.
         let depths = [
@@ -581,22 +676,36 @@ fn a_draw_reads_the_targets_that_it_does_not_write() {
                 assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat(), "step {step}");
             }
         }
-        assert!(bench.renderer.report().left_out.is_empty());
 
-        // The colour target as a texture: a draw that keeps its colours is done, and one that writes them is not.
+        // Now it writes the depths, too: 0.5 over all but 0.625.
         reading.set(0x12e8, 1);
-        bench.renderer.draw(&mut reading, &all);
+        for red in [159, 128] {
+            let at = if red == 159 { [40, 7] } else { [3, 40] };
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &texel_at(at, SIZE, 0));
+            bench.renderer.draw(&mut reading, &all);
+            for (pixel, _) in model.iter_mut().zip(0..).filter(|(_, i)| i % width < 32) {
+                *pixel = [red; 4];
+            }
+            assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat(), "{red}");
+        }
+
+        // The colours as a texture: what is on the right goes everywhere, and then a draw that keeps them.
         let colours =
             [depths[0] & !0x7_ffff | 0x08 | 0x2492 << 7 & 0x7_ff80, (VA + COLOURS) as u32];
         let words = colours.into_iter().chain(depths[2..].iter().copied());
         let data: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
         bench.renderer.inline_write(PAddr(TABLES + 5 * 32), &data);
+        bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &texel_at([40, 7], SIZE, 0));
+        let right = model[40];
+        assert_ne!(right, model[0]);
+        reading.set(0x12cc, 0);
         bench.renderer.draw(&mut reading, &all);
+        model.fill(right);
+        assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat());
         let draws = bench.renderer.report().draws;
-        reading.set(0x1a00, 0);
-        bench.renderer.draw(&mut reading, &all);
+        bench.renderer.draw(reading.set(0x1a00, 0), &all);
         let report = bench.renderer.report();
-        assert_eq!((report.draws, report.left_out.values().sum::<u64>()), (draws + 1, 2));
+        assert!(report.draws == draws + 1 && report.left_out.is_empty(), "{report:?}");
         assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat());
     });
 }
