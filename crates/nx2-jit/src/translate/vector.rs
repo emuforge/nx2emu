@@ -200,6 +200,13 @@ impl Block {
         self.place();
     }
 
+    /// Four times the same 32 bits. Changes RAX.
+    fn four(&mut self, to: Reg, value: u64) {
+        self.number(RAX, value | value << 32);
+        self.xmm_from(to, RAX);
+        self.sse(0x66, false, 0x0f6c, to, to); // PUNPCKLQDQ
+    }
+
     /// Stops at a small number in XMM0 when FPCR wants it to be zero. Most arithmetic does that by itself. Changes XMM1.
     fn stop_at_small(&mut self, vector: bool, f: Format) {
         self.sse(0, false, 0x0f57, 1, 1);
@@ -578,19 +585,27 @@ impl Block {
             }
             Op::Fcvtzs => {
                 self.load_vector(0, if bit(word, 30) { 16 } else { 8 }, Self::v(n, 0));
-                self.stop_at_small(true, f);
-                self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
-                // The host gives the highest bit alone for all that does not fit a signed number.
-                if !bit(word, 29) {
-                    self.number(RAX, 0x8000_0000_8000_0000);
-                    self.xmm_from(1, RAX);
-                    self.sse(0x66, false, 0x0f6c, 1, 1);
-                    self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
+                if bit(word, 29) {
+                    // From 0 to the last number below 2^31. The host's flags would be wrong for others.
+                    self.four(1, 0x4eff_ffff);
+                    self.sse(0, false, 0x0f28, 2, 0);
+                    self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xd1]); // PMAXUD
+                    self.sse(0x66, false, 0x0f76, 1, 2); // PCMPEQD
+                    self.sse(0, false, 0x0f50, RAX, 1);
+                    self.ri(false, 7, RAX, 15);
+                    self.give_up(NOT_EQUAL);
+                    self.stop_at_small(true, f);
+                    self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
+                } else {
+                    self.stop_at_small(true, f);
+                    self.sse(0xf3, false, 0x0f5b, 0, 0);
+                    // What the host gives for all that does not fit.
+                    self.four(1, 0x8000_0000);
+                    self.sse(0x66, false, 0x0f76, 1, 0);
+                    self.sse(0, false, 0x0f50, RAX, 1);
+                    self.rr(false, 0x85, RAX, RAX);
+                    self.give_up(NOT_EQUAL);
                 }
-                // For unsigned ones, what is negative and what is 2^31 or more has that bit too.
-                self.sse(0, false, 0x0f50, RAX, u8::from(!bit(word, 29)));
-                self.rr(false, 0x85, RAX, RAX);
-                self.give_up(NOT_EQUAL);
             }
             Op::FsqrtScalar => {
                 self.number_of(0, n, f);
