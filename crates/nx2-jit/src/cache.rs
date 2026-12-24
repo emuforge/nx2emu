@@ -21,8 +21,8 @@ use crate::Counts;
 use crate::trace::Trace;
 use crate::translate::{
     self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC,
-    WORD_BUDGET, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_OUTSIDE, WORD_SPACE,
-    WORD_STACK, WORDS,
+    WORD_BUDGET, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_SPACE, WORD_STACK,
+    WORD_VERSIONS, WORDS,
 };
 
 /// For each of the two parts of a block. Checked when one is added.
@@ -91,6 +91,7 @@ impl Table {
     pub fn atomic(&self, function: Atomic, space: &AddressSpace) {
         self.entries[WORD_ATOMIC].store(function as usize as u64, Relaxed);
         self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
+        self.entries[WORD_VERSIONS].store(space.versions().as_ptr() as u64, Relaxed);
     }
 
     /// What the interpreter's arithmetic is done with. The counts have to be there while the core is inside.
@@ -158,9 +159,9 @@ pub struct Cache {
     size: usize,
     /// Where the call of the first block returns.
     pub back: usize,
-    /// Where blocks call the interpreter's arithmetic.
+    /// What blocks call and jump to, as in [`translate::Shared`].
     outside: usize,
-    /// Where they go when a lookup finds nothing.
+    atomic: usize,
     miss: usize,
     state: Mutex<State>,
     /// How many blocks were made.
@@ -198,6 +199,7 @@ impl Cache {
             size,
             back: start + shared.back,
             outside: start + shared.outside,
+            atomic: start + shared.atomic,
             miss: start + shared.miss,
             state: Mutex::default(),
             blocks,
@@ -223,7 +225,6 @@ impl Cache {
 
     pub fn table(&self) -> Arc<Table> {
         let table = Arc::new(Table::new());
-        table.entries[WORD_OUTSIDE].store(self.outside as u64, Relaxed);
         let mut state = self.lock();
         // Those of cores that are gone.
         state.tables.retain(|table| Arc::strong_count(table) > 1);
@@ -307,6 +308,8 @@ impl Cache {
         let around = Around {
             far: state.used[1] as i64 - state.used[0] as i64,
             miss: self.miss as i64 - start,
+            outside: self.outside as i64 - start,
+            atomic: self.atomic as i64 - start,
         };
         let made = translate::translate(trace, first as u32, around);
         let code = self.put(state, 0, &made.code);

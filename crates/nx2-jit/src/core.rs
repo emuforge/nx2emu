@@ -1,13 +1,13 @@
 //! A core: runs generated code, and gives everything else to the interpreter.
 
 use std::cell::Cell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::{Arc, LazyLock};
 
 use nx2_cpu::{
     Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, patterns,
 };
-use nx2_mem::AddressSpace;
+use nx2_mem::{AddressSpace, Version};
 use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
@@ -159,6 +159,11 @@ impl Core {
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
                 let (place, pc, length) = self.cache.place(stopped.code);
+                if place.exchanges {
+                    // SAFETY: the code has it there, and the space, which has the versions, lives as long as `self`.
+                    let version = unsafe { &*(stopped.rcx as *const Version) };
+                    version.0.fetch_sub(1, Release);
+                }
                 place.restore(t, &stopped);
                 t.pc = pc;
                 // The block has counted all of its instructions at its start.

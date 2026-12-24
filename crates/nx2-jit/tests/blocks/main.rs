@@ -72,6 +72,82 @@ fn a_fault_and_a_watched_page_are_as_in_the_interpreter() {
     assert_eq!(run(&|space| jit().core(space, Arc::new(Still))), expected);
 }
 
+/// Each kind and size of atomic access: one that works, one after another exchange there, and where it is not allowed.
+#[test]
+fn atomic_accesses_are_as_in_the_interpreter() {
+    let mut words = Vec::new();
+    for size in 0..4 {
+        // CASAL w3, w1, [x0], and LDADDAL, LDCLRAL, LDEORAL, LDSETAL, LDSMAXAL and SWPAL w3, w1, [x0], and without a result
+        words.push(0x08e3_fc01 | size << 30);
+        for kind in [0, 1, 2, 3, 4, 8] {
+            words.push(0x38e3_0001 | size << 30 | kind << 12);
+            words.push(0x38e3_001f | size << 30 | kind << 12);
+        }
+    }
+    let exclusive = |size: u32| [0x085f_fc02 | size << 30, 0x0804_fc01 | size << 30];
+    let mut programs: Vec<Vec<u32>> = words.into_iter().map(|word| vec![word]).collect();
+    for size in 0..4 {
+        let [load, store] = exclusive(size);
+        programs.push(vec![load, store]);
+        programs.push(vec![load, store, store]);
+        // An exchange in between, which writes the same value, another address, and another size.
+        programs.push(vec![load, 0x38ff_1005 | size << 30, store]);
+        programs.push(vec![load, 0x9100_2000, store]);
+        programs.push(vec![load, exclusive((size + 1) % 4)[1]]);
+    }
+    let run = |core: &dyn Fn(&AddressSpace) -> Box<dyn Cpu>,
+               code: &[u32],
+               start: &dyn Fn(&mut ThreadContext),
+               watched: bool| {
+        let mut code = code.to_vec();
+        code.push(0xd420_0000);
+        let space = space_with(&code);
+        for n in 0..0x200 {
+            space.memory().write(PAddr(0x1000 + 8 * n), 0x1122_3344_5566_7788_u64);
+        }
+        let pages = PAddr(0x1000)..PAddr(0x2000);
+        if watched {
+            space.memory().tracker().watch(pages.clone());
+        }
+        let mut t = at(CODE);
+        (t.x[2], t.x[3], t.x[4], t.x[5]) = (2, 0x5566_7788, 4, 5);
+        t.x[1] = 0xfedc_ba98_7654_3210;
+        start(&mut t);
+        let mut cpu = core(&space);
+        let exit = cpu.run(&mut t, 100);
+        let mut written = 0;
+        space.memory().tracker().take_written(pages, |_| written += 1);
+        // No version is left behind as taken.
+        assert!(space.versions().iter().all(|version| version.0.load(Ordering::SeqCst) & 1 == 0));
+        let all: Vec<u64> =
+            (0..0x200).map(|n| space.memory().read(PAddr(0x1000 + 8 * n))).collect();
+        (exit, t.pc, t.x, t.nzcv, written, all)
+    };
+    let jit = jit();
+    for code in &programs {
+        for (x0, x3) in [
+            (DATA, 0x5566_7788),
+            (DATA + 8, 0x1122_3344_5566_7788),
+            (DATA + 1, 3),
+            (CODE, 0),
+            (0x9000, 0),
+        ] {
+            for watched in [false, true] {
+                let start =
+                    |t: &mut ThreadContext| (t.x[0], t.x[3], t.nzcv) = (x0, x3, 0x9000_0000);
+                let expected = run(
+                    &|space| Box::new(Interpreter::new(space.clone(), Arc::new(Still))),
+                    code,
+                    &start,
+                    watched,
+                );
+                let found = run(&|space| jit.core(space, Arc::new(Still)), code, &start, watched);
+                assert_eq!(found, expected, "{code:08x?} at {x0:x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn no_address_leaves_the_address_space() {
     // ldr x1, [x0]; ldr x1, [x0, x2]; str x1, [x0, #-8]!; ldp x1, x3, [x0, #-16]

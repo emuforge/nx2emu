@@ -11,7 +11,7 @@ use nx2_cpu::{Op, ThreadContext};
 
 use super::{
     Address, Block, CC_ALWAYS, Cold, Flags, HeldVector, POOL, RAX, RCX, RDX, Reg, VECTORS,
-    WORD_NUMBERS, WORD_OUTSIDE, bit, bits, integer, sign_extend,
+    WORD_NUMBERS, bit, bits, integer, sign_extend,
 };
 
 /// A number's format, for scalars and lanes.
@@ -41,7 +41,7 @@ impl Format {
 /// The host's conditions, for [`Block::give_up`].
 const NOT_BELOW: u8 = 3;
 const EQUAL: u8 = 4;
-const NOT_EQUAL: u8 = 5;
+pub(super) const NOT_EQUAL: u8 = 5;
 const ABOVE_OR_EQUAL: u8 = 3;
 const NEGATIVE: u8 = 8;
 const PARITY: u8 = 10;
@@ -429,7 +429,8 @@ impl Block {
     fn outside(&mut self, op: Op, word: u32) {
         self.number(RDX, op as u64);
         self.number(RCX, word.into());
-        self.rm(0, false, 0xff, 2, Self::table(WORD_OUTSIDE), false);
+        self.byte(0xe8); // CALL
+        self.distance(self.around.outside);
     }
 
     /// Loads Xd and Vd, whichever is held.
@@ -478,8 +479,7 @@ impl Block {
             self.held = after;
             self.reload(bits(word, 0, 5));
             self.byte(0xe9);
-            let distance = cold.back - (self.here() + 4);
-            self.code.extend((distance as i32).to_le_bytes());
+            self.distance(cold.back);
         }
     }
 

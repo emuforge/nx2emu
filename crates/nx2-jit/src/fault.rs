@@ -16,6 +16,7 @@ pub struct Stopped {
     pub pool: [u64; POOL.len()],
     pub vectors: [u128; VECTORS.len()],
     pub flags: u64,
+    pub rcx: u64,
 }
 
 /// What the handler needs of the code that runs on this thread.
@@ -62,13 +63,14 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
     };
     let pool = POOL_NUMBERS.map(|number| registers[number as usize] as u64);
     let flags = registers[libc::REG_EFL as usize] as u64;
+    let rcx = registers[libc::REG_RCX as usize] as u64;
     // SAFETY: the kernel always gives them for a 64-bit program.
     let all = unsafe { &(*machine.fpregs)._xmm };
     let vectors = VECTORS.map(|reg| {
         let [a, b, c, d] = all[reg as usize].element.map(u128::from);
         a | b << 32 | c << 64 | d << 96
     });
-    running.stopped.set(Some(Stopped { code, pool, vectors, flags }));
+    running.stopped.set(Some(Stopped { code, pool, vectors, flags, rcx }));
     registers[libc::REG_RIP as usize] = running.back as i64;
     registers[libc::REG_RSP as usize] = running.stack.load(Relaxed) as i64;
     registers[libc::REG_RAX as usize] = EXIT_FAULT as i64;

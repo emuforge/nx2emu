@@ -3,6 +3,7 @@
 //! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
 //! the guest's flags stay in the host's for as long as nothing overwrites them. See [`host_can`] for what it needs.
 
+mod atomic;
 mod integer;
 mod vector;
 
@@ -33,9 +34,9 @@ pub const WORD_MXCSR: usize = 2;
 /// What an atomic access is done with: the address space, and a function, which is an [`Atomic`].
 pub const WORD_SPACE: usize = 4;
 pub const WORD_ATOMIC: usize = 5;
-/// Where the interpreter's arithmetic is called: the host's address of what [`entry`] made for it, a function, which is an
-/// [`Outside`], and its counts.
-pub const WORD_OUTSIDE: usize = 6;
+/// The versions of [`nx2_mem::Version`].
+pub const WORD_VERSIONS: usize = 6;
+/// What the interpreter's arithmetic is done with: a function, which is an [`Outside`], and its counts.
 pub const WORD_ARITHMETIC: usize = 7;
 pub const WORD_COUNTS: usize = 8;
 /// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign, the largest number that
@@ -126,8 +127,10 @@ pub struct Link {
 pub struct Around {
     /// Its code that is seldom needed.
     pub far: i64,
-    /// The code for a lookup that finds nothing.
+    /// See [`Shared`].
     pub miss: i64,
+    pub outside: i64,
+    pub atomic: i64,
 }
 
 /// Code that can fault, up to the next place, and how to get the guest's registers back from there.
@@ -141,6 +144,8 @@ pub struct Place {
     /// The same for [`VECTORS`].
     vectors: [u8; VECTORS.len()],
     flags: Flags,
+    /// The core has bit 0 of the [`nx2_mem::Version`] whose address is in RCX, and the exchange is not done.
+    pub exchanges: bool,
 }
 
 const NOTHING: u8 = 0xff;
@@ -398,6 +403,7 @@ struct Block {
     before: Registers,
     given_up: Vec<i64>,
     cold: Vec<Cold>,
+    slow: Vec<atomic::Slow>,
     sides: Vec<Side>,
     again: Option<Again>,
 }
@@ -476,6 +482,9 @@ pub struct Shared {
     /// What a block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX. It keeps all
     /// registers of [`POOL`] and [`VECTORS`].
     pub outside: usize,
+    /// The same for the interpreter's atomic accesses, with the word and the number in [`ATOMIC`] in RDX and RCX. EAX is not 0
+    /// when it could not be done.
+    pub atomic: usize,
     /// For a lookup that finds nothing: the address is in RDX.
     pub miss: usize,
 }
@@ -501,9 +510,6 @@ pub fn shared() -> Shared {
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
-    let outside = code.len();
-    code.extend([0x57, 0x56]); // PUSH RDI and RSI
-    code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
     let keep = |code: &mut Vec<u8>, load: bool| {
         for n in 0..12_u8 {
             let reg = n + 4;
@@ -517,21 +523,29 @@ pub fn shared() -> Shared {
             code.extend((192 + 8 * u32::from(n)).to_le_bytes());
         }
     };
-    keep(&mut code, false);
-    table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
-    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
-    table(&mut code, &[0x49, 0x8b, 0xb7], WORD_COUNTS); // MOV RSI
-    code.extend(CONTEXT);
-    table(&mut code, &[0x41, 0xff, 0x97], WORD_ARITHMETIC); // CALL
-    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
-    keep(&mut code, true);
-    code.extend([0x48, 0x81, 0xc4, 0xe0, 0, 0, 0]); // ADD RSP, 224
-    code.extend([0x5e, 0x5f, 0xc3]);
+    let mut calls = |function: usize, argument: usize| {
+        let start = code.len();
+        code.extend([0x57, 0x56]); // PUSH RDI and RSI
+        code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
+        keep(&mut code, false);
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
+        table(&mut code, &[0x49, 0x8b, 0xb7], argument); // MOV RSI
+        code.extend(CONTEXT);
+        table(&mut code, &[0x41, 0xff, 0x97], function); // CALL
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
+        keep(&mut code, true);
+        code.extend([0x48, 0x81, 0xc4, 0xe0, 0, 0, 0]); // ADD RSP, 224
+        code.extend([0x5e, 0x5f, 0xc3]);
+        start
+    };
+    let outside = calls(WORD_ARITHMETIC, WORD_COUNTS);
+    let atomic = calls(WORD_ATOMIC, WORD_SPACE);
     let miss = code.len();
     code.extend([0x48, 0x89, 0x97]); // MOV
     code.extend(Block::slot(REG_PC).offset.to_le_bytes());
     code.extend([0x31, 0xc0, 0xc3]); // XOR EAX, EAX, which is EXIT_GO_ON
-    Shared { code, back, outside, miss }
+    Shared { code, back, outside, atomic, miss }
 }
 
 /// ADD RDI, -[`AHEAD`]: the start of the context, for a function.
@@ -563,6 +577,7 @@ impl Block {
             before: Registers::default(),
             given_up: Vec::new(),
             cold: Vec::new(),
+            slow: Vec::new(),
             sides: Vec::new(),
             again: None,
         }
@@ -586,6 +601,12 @@ impl Block {
         if count != 0 {
             self.ri(false, 0, RBP, count as i32);
         }
+    }
+
+    /// The end of a jump or a call that goes to `position`.
+    fn distance(&mut self, position: i64) {
+        let distance = position - (self.here() + 4);
+        self.code.extend((distance as i32).to_le_bytes());
     }
 
     /// The jump that ends at `from` goes to what comes next.
@@ -695,6 +716,7 @@ impl Block {
             self.go_on(side.target);
         }
         self.cold_code();
+        self.slow_code();
         self.arrive(late);
         self.give_back(self.length);
         self.leave(start, EXIT_LATE);
@@ -936,7 +958,14 @@ impl Block {
             _ => NOTHING,
         });
         let at = self.code.len() as u32;
-        self.places.push(Place { at, index: self.now as u8, held, vectors, flags: self.flags });
+        self.places.push(Place {
+            at,
+            index: self.now as u8,
+            held,
+            vectors,
+            flags: self.flags,
+            exchanges: false,
+        });
     }
 
     /// Faults when the address is not in the address space. Changes RCX, and no flags.
@@ -1578,47 +1607,6 @@ impl Block {
         self.byte(0xc0 | (to & 7) << 3 | from & 7);
     }
 
-    /// An access for which others must not write in between: a function does it, as memory notes each of them.
-    fn atomic(&mut self, op: Op, word: u32) {
-        self.save_flags();
-        self.write_all_back();
-        self.written();
-        self.code.extend([0x57, 0x56, 0x48, 0x83, 0xec, 8]); // PUSH RDI and RSI, SUB RSP, 8
-        self.code.extend(CONTEXT);
-        self.rm(0, true, 0x8b, RSI, Self::table(WORD_SPACE), false);
-        self.number(RDX, word.into());
-        let kind = ATOMIC.iter().position(|&known| known == op).expect("the caller has looked");
-        self.number(RCX, kind as u64);
-        self.rm(0, false, 0xff, 2, Self::table(WORD_ATOMIC), false);
-        self.code.extend([0x48, 0x83, 0xc4, 8, 0x5e, 0x5f]);
-        self.rr(false, 0x85, RAX, RAX);
-        self.code.extend([0x74, 0]);
-        let start = self.code.len();
-        self.leave(self.pc, EXIT_ATOMIC | (self.now as u64 | (self.length as u64) << 8) << 8);
-        self.code[start - 1] = (self.code.len() - start) as u8;
-        let changed = match op {
-            Op::Stxr | Op::Stxp | Op::Cas => 1 << bits(word, 16, 5),
-            Op::Casp => 3 << bits(word, 16, 5),
-            Op::Ldxp => 1 << bits(word, 0, 5) | 1 << bits(word, 10, 5),
-            _ => 1 << bits(word, 0, 5),
-        } & 0x7fff_ffff_u64;
-        self.checked &= !changed;
-        self.known = [None; 64];
-        if !self.fixed_vectors {
-            self.held.vectors = Default::default();
-        }
-        if self.fixed {
-            return self.load_all();
-        }
-        for reg in POOL {
-            let held = &mut self.held.general[reg as usize];
-            // The host's functions keep the others.
-            if (8..12).contains(&reg) || held.is_some_and(|held| changed >> held.guest & 1 == 1) {
-                *held = None;
-            }
-        }
-    }
-
     fn add_or_subtract(&mut self, op: Op, word: u32) {
         let (wide, subtract, flags) = (bit(word, 31), bit(word, 30), bit(word, 29));
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
@@ -1852,8 +1840,7 @@ impl Block {
         let entry = Address { base, index: Some((RAX, 0)), offset };
         self.rm(0, true, 0x3b, RDX, entry, false);
         self.code.extend([0x0f, 0x85]); // JNE
-        let distance = self.around.miss - (self.here() + 4);
-        self.code.extend((distance as i32).to_le_bytes());
+        self.distance(self.around.miss);
         self.rm(0, false, 0xff, 4, Address { offset: offset + 8, ..entry }, false); // JMP
     }
 }
