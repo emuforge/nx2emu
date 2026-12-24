@@ -81,6 +81,20 @@ behind all lists before it that could run, and a list that still waits sees the 
 - The page of syncpoint values can be read, and waited for. Writes to it go nowhere.
 - What is not understood is logged once, and the channel goes on.
 
+### When a picture is shown
+
+`present_pacer.rs`, after Lichii's file of that name. Each present has a word with how many refreshes after the picture before
+it is shown (1 to 4), and the rate that it counts at. A game changes between 60 and 30 pictures a second with it, at any
+present.
+
+- A picture that is up to one interval late is shown when it is ready, and the next one is due as if it had come in time.
+  When one is later than that, the count begins anew at the last refresh.
+- The display's event and the pictures go by the same refreshes. A game that counts events finds its pictures at them.
+- A present never waits. The image before is free again when the next one is shown, and its fence says so. The time that a
+  recorder gets is when the picture was due, or ready when that is later.
+- The display has 60 Hz until a game says that it can do 120 (`SetDisplayModeCapability`).
+- Out of the dock, the display shows the top left 1920x1080 of an image at most.
+
 ## Address spaces
 
 `space.rs` keeps mappings as ranges with a page kind. A sparse range reads as zero, and writes to it go nowhere. In

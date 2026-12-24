@@ -484,7 +484,7 @@ mod tests {
     fn setup() -> Setup {
         let mut kernel = FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
-        let mut graphics = Graphics::new(gpu.clone());
+        let mut graphics = Graphics::in_dock(gpu.clone());
         graphics.decoders = Arc::new(|name| (name == "video/vp9").then(|| Box::new(Fake) as _));
         let mut server = Probe::new(GraphicsServer::new(graphics)).tipc();
         let k = &mut kernel;
