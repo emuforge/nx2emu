@@ -22,6 +22,7 @@
 - [The hardware](hw/README.md)
   - [The processor](hw/processor.md)
   - [Game files](hw/game-files.md)
+  - [ZBIC](hw/zbic.md)
   - [The services](hw/services.md)
   - [Saves](hw/saves.md)
   - [Shader instructions](hw/shaders.md)
