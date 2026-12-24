@@ -819,8 +819,10 @@ impl Buffers {
         if !self.on_card.any(range.clone()) {
             return Ok(());
         }
-        let near = range.start.saturating_sub(NEAR)..range.end + NEAR;
-        self.download_all(recorder, &[near])
+        let near = range.start.saturating_sub(NEAR)..(range.end + NEAR).min(self.guest.size());
+        self.download_all(recorder, std::slice::from_ref(&near))?;
+        self.unmark(&near);
+        Ok(())
     }
 
     /// Guest memory of the range has everything, payloads included, when it returns.
@@ -833,7 +835,6 @@ impl Buffers {
         }
         if self.on_card.any(range.clone()) {
             self.download_near(recorder, &range)?;
-            self.unmark(&range);
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
 use super::PhysicalMemory;
-use super::host::{Table, View};
+use super::host::{Access, Table, View};
 use crate::monitor::{Held, Mark, Monitor};
 use crate::types::{Atomic, Fault, FaultKind, MapError, Permission, Region};
 
@@ -131,6 +131,7 @@ impl AddressSpace {
         if !self.0.memory.contains(physical, size) {
             return Err(MapError::OutOfRange);
         }
+        let _protection = self.0.memory.tracker().protection();
         let mut extents = self.0.write();
         let before = extents.range(..range.end).next_back();
         if before.is_some_and(|(first, extent)| first + extent.pages > range.start) {
@@ -164,6 +165,7 @@ impl AddressSpace {
     /// Changes what a mapping allows. Every page has to be mapped.
     pub fn protect(&self, at: VAddr, size: u64, permission: Permission) -> Result<(), MapError> {
         let range = self.pages_of(at, size)?;
+        let protection = self.0.memory.tracker().protection();
         let mut extents = self.0.write();
         for first in cut_out(&mut extents, &range)? {
             let extent = extents.get_mut(&first).expect("an extent that was found");
@@ -173,6 +175,7 @@ impl AddressSpace {
             self.0.show(first, extent, false);
         }
         drop(extents);
+        drop(protection);
         self.0.tell(at, size);
         Ok(())
     }
@@ -353,8 +356,10 @@ impl AddressSpace {
         if let Some(view) = self.0.view.get() {
             return view.base();
         }
-        // First, so that a change of the tracker's state from now on comes here.
-        self.0.memory.tracker().add_view(Arc::downgrade(&self.0));
+        // Under one lock, so that a change of the tracker's state comes here, or was before and is seen below.
+        let tracker = self.0.memory.tracker();
+        let mut protection = tracker.protection();
+        tracker.add_view(&mut protection, Arc::downgrade(&self.0));
         let extents = self.0.write();
         if self.0.view.set(View::new(self.0.limit)).is_ok() {
             for (&first, &extent) in &*extents {
@@ -466,7 +471,7 @@ impl Inner {
         }
     }
 
-    /// Brings the view in line with an extent. The caller has the lock.
+    /// Brings the view in line with an extent. The caller has the lock, and that of [`Tracker::protection`](super::Tracker).
     fn show(&self, first: u64, extent: Extent, map: bool) {
         let Some(view) = self.view.get() else { return };
         let tracker = self.memory.tracker();
@@ -476,7 +481,7 @@ impl Inner {
             let access = tracker.access(page + done, extent.permission);
             let same = (page + done..page + extent.pages)
                 .take_while(|&page| tracker.access(page, extent.permission) == access);
-            // A state that changes between the two looks is brought in line by that change.
+            // Whoever changes the state between the two looks waits for the lock, and brings the view in line then.
             let count = (same.count() as u64).max(1);
             let (at, size) = ((first + done) * PAGE_SIZE, count * PAGE_SIZE);
             if map {
@@ -489,16 +494,14 @@ impl Inner {
         }
     }
 
-    /// The state of these pages of main memory has changed.
-    pub(super) fn refresh(&self, pages: Range<u64>) {
-        if self.view.get().is_none() {
-            return;
-        }
-        // Two changes of the same page must not cross, so that the protection is that of the last state.
-        let extents = self.extents.write().expect("no panic under the lock");
+    /// Allows this in the view, where these pages of main memory are and the mapping allows it, too.
+    pub(super) fn protect_view(&self, pages: Range<u64>, access: Access) {
+        let Some(view) = self.view.get() else { return };
+        // A mapping that is made or changed waits for the caller's lock, and one that goes away for this one.
+        let extents = self.extents.read().expect("no panic under the lock");
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
         for (first, part) in places.get_or_insert_with(|| Places::new(&extents)).within(&pages) {
-            self.show(first, part, false);
+            view.protect(first * PAGE_SIZE, part.pages * PAGE_SIZE, access.within(part.permission));
         }
     }
 }
