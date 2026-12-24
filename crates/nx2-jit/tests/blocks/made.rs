@@ -233,6 +233,8 @@ impl Pair {
             ("X", t.x == expected.x),
             ("SP", t.sp == expected.sp),
             ("NZCV", t.nzcv == expected.nzcv),
+            ("V", t.v == expected.v),
+            ("FPSR", t.fpsr == expected.fpsr),
             ("memory", memory == other_memory),
         ]
         .into_iter()
