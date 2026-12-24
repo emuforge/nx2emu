@@ -9,20 +9,21 @@ use std::sync::Arc;
 use ash::vk;
 use nx2_types::{GpuVa, PAddr};
 
+use crate::astc;
 use crate::buffers::Buffers;
 use crate::format;
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
-use crate::tiles::Tiles;
+use crate::tiles::{Rect, Tiles};
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     /// Where it is.
     pub at: PAddr,
-    /// The format of the image.
+    /// The format in the guest's memory. The card's image can have another, by [`format::on_card`].
     pub format: vk::Format,
     /// Width in pixels.
     pub width: u32,
@@ -111,9 +112,9 @@ impl Shape {
             format => format::pixel_bytes(format, vk::ImageAspectFlags::COLOR),
         };
         let [width, height, slices] = self.level(level);
-        let block = format::block(self.format);
-        let rows = height.div_ceil(block);
-        let row = width.div_ceil(block) * bytes;
+        let [wide, tall] = format::block(self.format);
+        let rows = height.div_ceil(tall);
+        let row = width.div_ceil(wide) * bytes;
         let mut tiles = self.tiles;
         // A level that is not larger than one block has no wider rows.
         if row <= 64 << tiles.wide || rows <= 8 << tiles.height || slices < 1 << tiles.depth {
@@ -310,7 +311,7 @@ impl Targets {
             |target: &Target| format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR;
         (0..self.list.len())
             .filter(|&i| self.list[i].place.start() == Some(at.0) && colour(&self.list[i]))
-            .filter(|&i| format::block(self.list[i].shape.format) == 1)
+            .filter(|&i| format::block(self.list[i].shape.format) == [1, 1])
             .max_by_key(|&i| self.list[i].drawn)
             .map(Index)
     }
@@ -421,8 +422,9 @@ fn usage(gpu: &Gpu, format: vk::Format) -> vk::ImageUsageFlags {
 impl Shape {
     /// Calls `make` with what an image of this shape is made with.
     fn made<T>(&self, gpu: &Gpu, make: impl FnOnce(vk::ImageCreateInfo<'_>) -> T) -> T {
-        let srgb = format::srgb(self.format);
-        let formats = [self.format, srgb.unwrap_or(self.format)];
+        let format = format::on_card(self.format);
+        let srgb = format::srgb(format);
+        let formats = [format, srgb.unwrap_or(format)];
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
         let mut flags = vk::ImageCreateFlags::empty();
         if self.volume {
@@ -437,13 +439,13 @@ impl Shape {
         };
         let mut info = vk::ImageCreateInfo::default()
             .image_type(kind)
-            .format(self.format)
+            .format(format)
             .extent(vk::Extent3D { width: self.width, height: self.height, depth })
             .mip_levels(self.levels)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage(gpu, self.format));
+            .usage(usage(gpu, format));
         if srgb.is_some() {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             info = info.push_next(&mut list);
@@ -478,7 +480,7 @@ impl Target {
         place: Arc<Place>,
     ) -> Result<Option<Self>, Error> {
         let gpu = recorder.gpu.clone();
-        if !sparse::fits(&gpu, &shape, usage(&gpu, shape.format)) {
+        if !sparse::fits(&gpu, &shape, usage(&gpu, format::on_card(shape.format))) {
             return Ok(None);
         }
         let made = shape.made(&gpu, |info| {
@@ -625,6 +627,26 @@ impl Target {
             let size = u64::from(row) * u64::from(rows);
             let from = &memory[start as usize..];
             let slice = if self.shape.volume { layer } else { 0 };
+            if format::is_decoded(self.shape.format) {
+                // In strips, as there is a limit for the pixels that are made at once.
+                let [width, _, _] = self.shape.level(level);
+                let [_, tall] = format::block(self.shape.format);
+                let strip = (astc::MOST / (u64::from(width) * 4 * u64::from(tall) * 8)) as u32 * 8;
+                for top in (0..rows).step_by(strip.max(8) as usize) {
+                    let rect = Rect { x: 0..row, y: top..(top + strip.max(8)).min(rows) };
+                    let bytes = rect.x.len() * rect.y.len();
+                    let (buffer, offset) = recorder.upload(bytes as u64, |to| {
+                        tiles.take(from, 0, to, [row, rows, slice], rect.clone());
+                    })?;
+                    let mut copy = sparse::copy(&self.shape, layer, level, &rect, offset);
+                    if self.shape.volume {
+                        copy.image_subresource.base_array_layer = 0;
+                        copy.image_offset.z = layer as i32;
+                    }
+                    sparse::decode(recorder, self.image, self.shape.format, (buffer, copy))?;
+                }
+                continue;
+            }
             for &(aspect, one) in &planes {
                 let (buffer, offset) = if one == 0 {
                     recorder.upload(size, |to| tiles.rows(from, to, row, rows, slice))?
@@ -671,7 +693,9 @@ impl Target {
             self.only_here = false;
             return Ok(true);
         }
-        let Some(planes) = self.planes() else { return Ok(false) };
+        // What is decoded cannot be drawn to.
+        let planes = self.planes().filter(|_| !format::is_decoded(self.shape.format));
+        let Some(planes) = planes else { return Ok(false) };
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         for (level, layer, start) in self.parts() {
@@ -842,7 +866,7 @@ impl Target {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             ),
         ] {
-            let both = [self.shape.format, wanted.format];
+            let both = [format::on_card(self.shape.format), wanted.format];
             if both.into_iter().all(|format| recorder.gpu.supports(format, feature)) {
                 usage |= more;
             }
@@ -872,6 +896,7 @@ impl Target {
     ) -> Result<Vec<u8>, Error> {
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         let Shape { format, width, height, volume, .. } = self.shape;
+        let format = format::on_card(format);
         read_image(recorder, self.image, (format, aspect), [width, height], layer, volume)
     }
 }

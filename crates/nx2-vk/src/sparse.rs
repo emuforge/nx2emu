@@ -214,7 +214,7 @@ struct Block {
 /// How the card cuts an image into blocks.
 #[derive(Clone, Copy, Debug)]
 struct Grid {
-    /// Bytes of a row of a block, and its rows. A row of a compressed format has 4 pixels.
+    /// Bytes of a row of a block in the guest's memory, and its rows. A row of a compressed format has several pixels.
     row: u32,
     rows: u32,
     /// The same in pixels.
@@ -272,7 +272,7 @@ pub fn fits(gpu: &Gpu, shape: &Shape, usage: vk::ImageUsageFlags) -> bool {
         && shape.tiles.pitch == 0
         && format::aspects(shape.format) == vk::ImageAspectFlags::COLOR
         && gpu.sparse.is_some_and(|sparse| bytes.end - bytes.start <= sparse.space)
-        && gpu.can_be_sparse(shape.format, usage)
+        && gpu.can_be_sparse(format::on_card(shape.format), usage)
 }
 
 /// The flags that such an image is made with.
@@ -299,12 +299,15 @@ impl Grid {
         };
         let it = all.iter().find(has_colour)?;
         let size = it.format_properties.image_granularity;
-        let side = format::block(shape.format);
-        let row = size.width / side * format::pixel_bytes(shape.format, COLOUR);
-        let rows = size.height / side;
+        let [wide, tall] = format::block(shape.format);
+        let row = size.width / wide * format::pixel_bytes(shape.format, COLOUR);
+        let rows = size.height / tall;
+        let has_whole = size.width.is_multiple_of(wide) && size.height.is_multiple_of(tall);
+        let is_full = u64::from(row) * u64::from(rows) == needs.alignment;
         let single = vk::SparseImageFormatFlags::SINGLE_MIPTAIL;
         let is_single = it.format_properties.flags.contains(single);
-        let fits = u64::from(row) * u64::from(rows) == needs.alignment
+        let fits = has_whole
+            && (is_full || format::is_decoded(shape.format))
             && row.is_multiple_of(64)
             && rows.is_multiple_of(8)
             && row != 0;
@@ -443,11 +446,17 @@ impl Binds {
 }
 
 /// A copy between a rectangle of an image and a buffer.
-fn copy(shape: &Shape, layer: u32, level: u32, rect: &Rect, offset: u64) -> vk::BufferImageCopy {
-    let side = format::block(shape.format);
+pub fn copy(
+    shape: &Shape,
+    layer: u32,
+    level: u32,
+    rect: &Rect,
+    offset: u64,
+) -> vk::BufferImageCopy {
+    let [wide, tall] = format::block(shape.format);
     let bytes = format::pixel_bytes(shape.format, COLOUR);
     let [width, height, _] = shape.level(level);
-    let (x, y) = (rect.x.start / bytes * side, rect.y.start * side);
+    let (x, y) = (rect.x.start / bytes * wide, rect.y.start * tall);
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
         .image_subresource(
@@ -459,10 +468,30 @@ fn copy(shape: &Shape, layer: u32, level: u32, rect: &Rect, offset: u64) -> vk::
         )
         .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
         .image_extent(vk::Extent3D {
-            width: (rect.x.end / bytes * side).min(width) - x,
-            height: (rect.y.end * side).min(height) - y,
+            width: (rect.x.end / bytes * wide).min(width) - x,
+            height: (rect.y.end * tall).min(height) - y,
             depth: 1,
         })
+}
+
+/// Records what decodes blocks from a buffer, and copies the pixels to an image that is ready for it.
+pub fn decode(
+    recorder: &mut Recorder,
+    image: vk::Image,
+    format: vk::Format,
+    (blocks, copy): (vk::Buffer, vk::BufferImageCopy),
+) -> Result<(), Error> {
+    let size = [copy.image_extent.width, copy.image_extent.height];
+    let from = (blocks, copy.buffer_offset);
+    let (pixels, offset) = crate::astc::decode(recorder, from, size, format::block(format))?;
+    let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+    let commands = recorder.commands()?;
+    let copy = [copy.buffer_offset(offset)];
+    // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
+    unsafe {
+        recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &copy);
+    }
+    Ok(())
 }
 
 fn area(rect: &Rect) -> usize {
@@ -523,7 +552,7 @@ impl Sparse {
             .base_mip_level(block.level)
             .level_count(if block.level < grid.tail { 1 } else { vk::REMAINING_MIP_LEVELS })
             .layer_count(1)];
-        if format::block(shape.format) == 1 {
+        if format::block(format::on_card(shape.format)) == [1, 1] {
             let zero = vk::ClearColorValue::default();
             // SAFETY: the image lives until the commands are done, was made to be copied to, and is in this layout.
             unsafe {
@@ -655,6 +684,12 @@ impl Sparse {
                 Ok(_) if recorder.number() != number => {}
                 Ok((copies, loaded)) => {
                     self.bind(recorder, image, shape, &mut fresh)?;
+                    if format::is_decoded(shape.format) {
+                        for (buffer, copy) in copies {
+                            decode(recorder, image, shape.format, (buffer, copy))?;
+                        }
+                        break loaded;
+                    }
                     let commands = recorder.commands()?;
                     for copies in copies.chunk_by(|a, b| a.0 == b.0) {
                         let regions: Vec<_> = copies.iter().map(|copy| copy.1).collect();

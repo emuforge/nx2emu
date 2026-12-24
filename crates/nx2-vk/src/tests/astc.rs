@@ -1,0 +1,158 @@
+//! ASTC textures, which the card's program makes pixels of.
+
+use std::collections::BTreeMap;
+
+use super::draws::*;
+use super::holes::{BLOCK, HOLES, Mapped, POOL, tables};
+use super::samplers::seen;
+use super::*;
+
+/// Takes the nearest texel.
+const NEAREST: [u32; 8] = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0, 0, 0, 0, 0, 0];
+
+/// A header with colours as they are. The size is in pixels.
+fn header(format: u32, at: u64, size: [u32; 2], blocks: u32, layers: u32) -> [u32; 8] {
+    [
+        format | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+        at as u32,
+        (at >> 32) as u32 | 3 << 21,
+        blocks << 3,
+        (size[0] - 1) | if layers == 1 { 1 } else { 5 } << 23,
+        (size[1] - 1) | (layers - 1) << 16 | 1 << 31,
+        0,
+        0,
+    ]
+}
+
+/// A block of 4 x 4 with two colours of 8 bits for each part and a weight of 2 bits for each pixel, and its pixels.
+fn block(random: &mut Random) -> (u128, [[u8; 4]; 16]) {
+    // The grid of weights is 4 x 4, there is one pair of colours, and they are given as they are, without alpha.
+    let mut bits = 0x42 | 8 << 13;
+    let mut ends = [[0u32; 3]; 2];
+    for part in 0..3 {
+        let (a, b) = (random.next(256), random.next(256));
+        // The second colour is not the darker one. Otherwise they are turned around.
+        (ends[0][part], ends[1][part]) = (a.min(b), a.max(b));
+        bits |= u128::from(ends[0][part]) << (17 + part * 16);
+        bits |= u128::from(ends[1][part]) << (25 + part * 16);
+    }
+    let mut pixels = [[0xff; 4]; 16];
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        let weight = random.next(4);
+        // Weights go down from the last bit, the lowest bit of each first.
+        bits |= u128::from(weight & 1) << (127 - index * 2);
+        bits |= u128::from(weight >> 1) << (126 - index * 2);
+        let weight = [0, 21, 43, 64][weight as usize];
+        for part in 0..3 {
+            let sum = ends[0][part] * 257 * (64 - weight) + ends[1][part] * 257 * weight;
+            pixel[part] = ((sum + 32) / 64 / 257) as u8;
+        }
+    }
+    (bits, pixels)
+}
+
+/// A block of one colour.
+fn plain(colour: [u8; 4]) -> [u8; 16] {
+    let parts = u64::from_le_bytes(std::array::from_fn(|i| colour[i / 2]));
+    (u128::from(parts) << 64 | 0xffff_ffff_ffff_fdfc).to_le_bytes()
+}
+
+#[test]
+fn blocks_become_the_pixels_that_the_format_says() {
+    const IMAGE: u64 = 0x26_0000;
+    // 11 x 7 blocks, of which the last ones go over the edges.
+    let size = [43, 26];
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        tables(&mut state);
+        let mut random = Random(77);
+        let tiles = Tiles { height: 1, ..Tiles::default() };
+        let mut memory = vec![0; 0x2000];
+        let mut texels = vec![[0; 4]; 44 * 28];
+        for (x, y) in (0..7).flat_map(|y| (0..11).map(move |x| (x, y))) {
+            let (bits, pixels) = block(&mut random);
+            let at = crate::tiles::tests::place(x * 16, y, 0, 11 * 16, 7, tiles);
+            memory[at..at + 16].copy_from_slice(&bits.to_le_bytes());
+            for (index, pixel) in pixels.into_iter().enumerate() {
+                texels[(y * 4 + index / 4) * 44 + x * 4 + index % 4] = pixel;
+            }
+        }
+        bench.guest.copy_in(PAddr(IMAGE), &memory);
+        let header = header(0x40, VA + IMAGE, size, 1, 1);
+        for step in 0..80 {
+            let (x, y) = (random.next(size[0]), random.next(size[1]));
+            let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
+            let pixel = seen(bench, &mut state, header, NEAREST, place);
+            let wanted = texels[(y * 44 + x) as usize];
+            // The card's program rounds, and the formula cuts off.
+            assert!(
+                pixel.iter().zip(&wanted).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "step {step}: {x}, {y}: {wanted:?} {pixel:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn an_image_with_holes_can_have_blocks_too() {
+    // 512 x 1024 blocks of 8 x 8 in each of 8 layers. The program sees the first layer.
+    let size = [4096, 8192];
+    let (row, rows) = (512 * 16, 1024);
+    let tiles = Tiles { height: 4, ..Tiles::default() };
+    each_card(&[], |bench| {
+        let mut state =
+            Mapped { state: drawing(&bench.guest), blocks: BTreeMap::new(), changes: 0 };
+        tables(&mut state.state);
+        let mut random = Random(5);
+        let mut colours = vec![[0u8; 4]; (BLOCK / 16) as usize * 8];
+        let mut memory = Vec::new();
+        for colour in &mut colours {
+            *colour = std::array::from_fn(|_| random.next(256) as u8);
+            memory.extend(plain(*colour));
+        }
+        bench.guest.copy_in(PAddr(POOL), &memory);
+        let header = header(0x44, HOLES, size, 4, 8);
+        let mut there_count = 0;
+        for step in 0..60 {
+            let block = u64::from(random.next(128));
+            let to = POOL + u64::from(random.next(8)) * BLOCK;
+            state.map(block, Some(to));
+            if step % 3 == 0 {
+                let index = random.next(colours.len() as u32) as usize;
+                colours[index] = std::array::from_fn(|_| random.next(256) as u8);
+                let at = PAddr(POOL + index as u64 * 16);
+                bench.renderer.inline_write(at, &plain(colours[index]));
+            }
+            // A pixel of a block of the format that is in the mapped memory, and then one anywhere.
+            let (x, y) = if step % 2 == 0 {
+                let place = block * BLOCK / (512 << 4);
+                let across = row as u64 / 64;
+                let left = (place % across) as u32 * 4 + random.next(4);
+                (left * 8 + random.next(8), (place / across) as u32 * 1024 + random.next(1024))
+            } else {
+                (random.next(size[0]), random.next(size[1]))
+            };
+            let at = crate::tiles::tests::place(
+                x as usize / 8 * 16,
+                y as usize / 8,
+                0,
+                row,
+                rows,
+                tiles,
+            );
+            let at = at as u64;
+            let there = state.blocks.get(&(at / BLOCK));
+            there_count += u32::from(there.is_some());
+            let wanted =
+                there.map_or([0; 4], |to| colours[((to + at % BLOCK - POOL) / 16) as usize]);
+            let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
+            let pixel = seen(bench, &mut state, header, NEAREST, place);
+            assert_eq!(pixel, wanted, "step {step}: {x}, {y}");
+        }
+        let used = bench.renderer.memory_use().used;
+        assert!(there_count > 30);
+        assert!(bench.renderer.inner.lock().unwrap().targets.sparse_bytes() != 0);
+        // The buffer for pixels has 64 MiB. All of the image would have 1 GiB.
+        assert!(used < 256 << 20, "{used:#x} bytes");
+    });
+}

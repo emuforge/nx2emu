@@ -26,7 +26,7 @@ pub enum Table {
 /// What a texture's image is made with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// The image's format and the view's.
+    /// The format in memory, and the view's.
     Colour(vk::Format, vk::Format),
     /// The number of a depth format, and whether the stencil is seen in place of the depth.
     Depth(u32, bool),
@@ -129,9 +129,24 @@ fn colour(number: u32, component: u32, srgb: bool) -> Option<(vk::Format, vk::Fo
         0x26 => of([none, F::BC3_UNORM_BLOCK, none, none, none]),
         0x27 => of([F::BC4_SNORM_BLOCK, F::BC4_UNORM_BLOCK, none, none, none]),
         0x28 => of([F::BC5_SNORM_BLOCK, F::BC5_UNORM_BLOCK, none, none, none]),
+        0x40 => of([none, F::ASTC_4X4_UNORM_BLOCK, none, none, none]),
+        0x41 => of([none, F::ASTC_5X5_UNORM_BLOCK, none, none, none]),
+        0x42 => of([none, F::ASTC_6X6_UNORM_BLOCK, none, none, none]),
+        0x44 => of([none, F::ASTC_8X8_UNORM_BLOCK, none, none, none]),
+        0x45 => of([none, F::ASTC_10X10_UNORM_BLOCK, none, none, none]),
+        0x46 => of([none, F::ASTC_12X12_UNORM_BLOCK, none, none, none]),
+        0x50 => of([none, F::ASTC_5X4_UNORM_BLOCK, none, none, none]),
+        0x51 => of([none, F::ASTC_6X5_UNORM_BLOCK, none, none, none]),
+        0x52 => of([none, F::ASTC_8X6_UNORM_BLOCK, none, none, none]),
+        0x53 => of([none, F::ASTC_10X8_UNORM_BLOCK, none, none, none]),
+        0x54 => of([none, F::ASTC_12X10_UNORM_BLOCK, none, none, none]),
+        0x55 => of([none, F::ASTC_8X5_UNORM_BLOCK, none, none, none]),
+        0x56 => of([none, F::ASTC_10X5_UNORM_BLOCK, none, none, none]),
+        0x57 => of([none, F::ASTC_10X6_UNORM_BLOCK, none, none, none]),
         _ => none,
     };
-    let view = if srgb { crate::format::srgb(format).unwrap_or(format) } else { format };
+    let shown = crate::format::on_card(format);
+    let view = if srgb { crate::format::srgb(shown).unwrap_or(shown) } else { shown };
     (format != none).then_some((format, view))
 }
 

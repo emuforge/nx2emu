@@ -130,6 +130,7 @@ pub struct Recorder {
     /// Fences since the last submission.
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
+    pub astc: crate::astc::Decoder,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -213,6 +214,7 @@ impl Recorder {
             writes,
             calls: Vec::new(),
             waiter: Some((sender, thread)),
+            astc: crate::astc::Decoder::default(),
         })
     }
 
@@ -577,6 +579,7 @@ impl Recorder {
                 None => self.buffer(
                     taken.max(CHUNK),
                     vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::UNIFORM_BUFFER
                         | vk::BufferUsageFlags::VERTEX_BUFFER
                         | vk::BufferUsageFlags::INDEX_BUFFER,
@@ -598,6 +601,12 @@ impl Recorder {
         // The card reads only what was handed out before, up to `at`.
         fill(chunk.buffer.part.bytes(at..at + size));
         Ok((chunk.buffer.handle, at))
+    }
+
+    /// Bytes of a buffer from [`Recorder::upload`].
+    pub fn uploaded(&self, buffer: vk::Buffer) -> u64 {
+        let all = self.chunk.iter().chain(self.full.iter().map(|(_, chunk)| chunk));
+        all.map(|chunk| &chunk.buffer).find(|it| it.handle == buffer).map_or(0, |it| it.size)
     }
 
     /// Records copies into a new buffer with `copy`, hands everything in, waits, and gives the bytes.
@@ -676,6 +685,9 @@ impl Recorder {
         let chunks = self.chunk.take().into_iter().chain(self.full.drain(..).map(|(_, c)| c));
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
+        }
+        if let Some(pixels) = self.astc.close(&self.gpu) {
+            self.destroy(pixels);
         }
         let last = self.pool_of_sets.take().map(|(pool, _)| pool);
         for pool in self.idle_pools.drain(..).chain(last) {

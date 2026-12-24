@@ -8,6 +8,7 @@
 //!
 //! What works and what does not is in `docs/hw/graphics-card.md`.
 
+mod astc;
 mod buffers;
 mod clear;
 mod draw;
@@ -1209,6 +1210,9 @@ impl Inner {
             Err(why) => return Ok(Err(format!("{why} are not supported"))),
         };
         let (image, view, number) = match texture.format {
+            Format::Colour(image, _) if is_image && format::is_decoded(image) => {
+                return Ok(Err("an image that is compressed is not supported".to_owned()));
+            }
             // An image has no sRGB.
             Format::Colour(image, _) if is_image => (image, image, 0),
             Format::Colour(image, view) => (image, view, 0),

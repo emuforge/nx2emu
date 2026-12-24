@@ -11,10 +11,21 @@ const IMAGE: u64 = 0x26_0000;
 /// The colour of a draw that takes a texture at a place, with the header and the sampler that are given.
 fn taken(bench: &mut Bench, header: [u32; 8], sampler: [u32; 8], place: [f32; 2]) -> [u8; 4] {
     let mut state = drawing(&bench.guest);
+    tables(&mut state);
+    seen(bench, &mut state, header, sampler, place)
+}
+
+/// The same with a state that has the tables and a target.
+pub fn seen(
+    bench: &mut Bench,
+    state: &mut dyn EngineState,
+    header: [u32; 8],
+    sampler: [u32; 8],
+    place: [f32; 2],
+) -> [u8; 4] {
     let mut program = [0; 32];
     program[18] = 0xf;
     put_program(&bench.guest, PROGRAMS[1], TEXEL, program);
-    tables(&mut state);
     header_of(bench, 5, header);
     header_of(bench, 0x1000 / 32 + 3, sampler);
     bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.0).concat()));
@@ -28,7 +39,7 @@ fn taken(bench: &mut Bench, header: [u32; 8], sampler: [u32; 8], place: [f32; 2]
         instances: 1,
         inline_indices: &[],
     };
-    bench.renderer.draw(&mut state, &draw);
+    bench.renderer.draw(state, &draw);
     assert!(bench.renderer.report().left_out.is_empty(), "{:?}", bench.renderer.report());
     let seen = bench.target(COLOURS, 0, COLOUR);
     let pixels = seen.as_chunks::<4>().0;

@@ -10,22 +10,22 @@ use super::*;
 use crate::tiles;
 
 /// Where the textures with holes are, in blocks of 64 KiB that the test maps one by one.
-const HOLES: u64 = 0x20_0000_0000;
-const BLOCK: u64 = 0x1_0000;
+pub const HOLES: u64 = 0x20_0000_0000;
+pub const BLOCK: u64 = 0x1_0000;
 /// The memory that is mapped there.
-const POOL: u64 = 0x40_0000;
+pub const POOL: u64 = 0x40_0000;
 const POOLED: u32 = 48;
 pub const TABLES: u64 = 0x24_0000;
 
 /// The engine's state with a map of blocks beside the plain addresses.
-struct Mapped {
-    state: State,
-    blocks: BTreeMap<u64, u64>,
-    changes: u64,
+pub struct Mapped {
+    pub state: State,
+    pub blocks: BTreeMap<u64, u64>,
+    pub changes: u64,
 }
 
 impl Mapped {
-    fn map(&mut self, block: u64, to: Option<u64>) {
+    pub fn map(&mut self, block: u64, to: Option<u64>) {
         match to {
             Some(to) => self.blocks.insert(block, to),
             None => self.blocks.remove(&block),

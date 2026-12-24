@@ -11,6 +11,7 @@ use nx2_types::{COUNTER_HZ, GpuVa, VAddr};
 
 use super::*;
 
+mod astc;
 mod draws;
 mod holes;
 mod samplers;
