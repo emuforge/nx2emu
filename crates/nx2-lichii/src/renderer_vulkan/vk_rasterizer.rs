@@ -71,6 +71,7 @@ use crate::renderer_vulkan::vk_update_descriptor::{
 };
 use crate::renderer_vulkan::{maxwell_to_vk, vk_buffer_cache, vk_texture_cache};
 use crate::shader_environment::shader_info::{TextureType, spirv};
+use crate::shader_environment::{ShaderError, ShaderResult};
 use crate::surface;
 use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
@@ -3579,9 +3580,17 @@ impl<T> Recorded<T> {
     }
 }
 
+fn native_compute_failure(channel: &ChannelInfo<'_>, what: &str) -> ShaderResult<()> {
+    if channel.kepler_compute.is_native_mode() {
+        return Err(ShaderError::Runtime(what.to_owned()));
+    }
+    Ok(())
+}
+
 /// Compute, queries and the list slots.
 impl RasterizerVulkan {
-    pub fn dispatch_compute(&mut self, channel: &mut ChannelInfo<'_>) {
+    /// Fails where C++ throws `Shader::RuntimeError`, which the compute engine catches: the dispatch is dropped.
+    pub fn dispatch_compute(&mut self, channel: &mut ChannelInfo<'_>) -> ShaderResult<()> {
         self.flush_work(channel.maxwell3d, true);
         self.flush_caching(channel);
         self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
@@ -3594,20 +3603,17 @@ impl RasterizerVulkan {
             &mut native_key,
         );
         let Some(pipeline) = pipeline else {
-            assert!(
-                !channel.kepler_compute.is_native_mode(),
-                "Native compute pipeline unavailable"
-            );
-            return;
+            return native_compute_failure(channel, "Native compute pipeline unavailable");
         };
         self.texture_cache_runtime.end_depth_feedback();
         self.buffer_cache.nx2_collect_list_copies(true);
         let mut byte_addressed_shadow = None;
-        self.dispatch_compute_impl(channel, pipeline, &mut byte_addressed_shadow);
+        let result = self.dispatch_compute_impl(channel, pipeline, &mut byte_addressed_shadow);
         self.buffer_cache.nx2_collect_list_copies(false);
         if let Some(shadow) = byte_addressed_shadow {
             self.texture_cache_runtime.retire_byte_addressed_shadow(&self.scheduler, &shadow);
         }
+        result
     }
 
     fn dispatch_compute_impl(
@@ -3615,7 +3621,7 @@ impl RasterizerVulkan {
         channel: &mut ChannelInfo<'_>,
         pipeline: *mut ComputePipeline,
         byte_addressed_shadow: &mut Option<ByteAddressedShadow>,
-    ) {
+    ) -> ShaderResult<()> {
         let recorded = Recorded(pipeline.cast_const());
         // SAFETY: the pipeline cache owns the pipeline in a box of its own and evicts pipelines only in `tick_frame`.
         let pipeline = unsafe { &mut *pipeline };
@@ -3645,13 +3651,9 @@ impl RasterizerVulkan {
         ) {
             ConfigureResult::Ready => {}
             ConfigureResult::Failed => {
-                assert!(
-                    !channel.kepler_compute.is_native_mode(),
-                    "Native compute resources unavailable"
-                );
-                return;
+                return native_compute_failure(channel, "Native compute resources unavailable");
             }
-            ConfigureResult::Skipped => return,
+            ConfigureResult::Skipped => return Ok(()),
         }
         let mut written_storage_buffers = ComputeStorageWrites::new();
         self.collect_compute_storage_writes(&mut written_storage_buffers);
@@ -3665,7 +3667,7 @@ impl RasterizerVulkan {
             let slots = self.buffer_cache_runtime.nx2_slots();
             if !slots.held(list_slot) {
                 log_error!("Nx2 list slot {} dispatched without a hold", list_slot);
-                return;
+                return Ok(());
             }
             let (indirect_buffer, indirect_offset) = slots.dispatch_arguments(list_slot);
             self.scheduler.request_outside_render_pass_operation_context();
@@ -3692,7 +3694,7 @@ impl RasterizerVulkan {
                 }
             });
             self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
-            return;
+            return Ok(());
         }
         if let Some(indirect_address) = indirect_address {
             // DispatchIndirect
@@ -3722,13 +3724,13 @@ impl RasterizerVulkan {
                 });
             });
             self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
-            return;
+            return Ok(());
         }
         let qmd = &channel.kepler_compute.launch_description;
         let dim = [qmd.grid_dim_x(), qmd.grid_dim_y(), qmd.grid_dim_z()];
         let max_dim = self.device.get_max_compute_work_group_count();
         if dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2] {
-            return;
+            return Ok(());
         }
         self.scheduler.request_outside_render_pass_operation_context();
         self.scheduler.note_compute_writes();
@@ -3754,6 +3756,7 @@ impl RasterizerVulkan {
             }
         });
         self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
+        Ok(())
     }
 
     /// The end of each kind of dispatch.
