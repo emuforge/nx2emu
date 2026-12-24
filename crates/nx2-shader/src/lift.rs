@@ -364,7 +364,7 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
                     returns.push((offset, value, to.wrapping_sub(base)));
                 }
             } else {
-                lift.instruction(instruction)?;
+                lift.instruction(instruction, environment)?;
             }
         }
         let (taken, not_taken) = ways[range];
@@ -886,7 +886,11 @@ impl Lift {
         self.emit(Op::ShiftRight { signed }, &[value, by])
     }
 
-    fn instruction(&mut self, instruction: &Instruction) -> Result<(), Error> {
+    fn instruction(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
         let offset = self.offset;
         let unsupported = || unsupported(offset, instruction);
         let refuse = |bad: bool| if bad { Err(unsupported()) } else { Ok(()) };
@@ -1464,6 +1468,7 @@ impl Lift {
             Code::Shfl => self.shuffle(instruction)?,
             Code::Fswzadd => self.swizzled(instruction)?,
             Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
+            Code::Tex | Code::Tld => self.texture(instruction, environment)?,
             Code::Kill if self.stage == Stage::Fragment => {
                 let also = self.predicate(instruction, Field::PredicateIn);
                 let when = self.emit(Op::Both, &[self.guard, also]);
@@ -1479,3 +1484,4 @@ mod drawing;
 mod numbers;
 #[cfg(test)]
 mod tests;
+mod textures;

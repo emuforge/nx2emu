@@ -5,7 +5,8 @@
 
 use crate::eval::edge;
 use crate::ir::{
-    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Rounding, Space, Value, Vote,
+    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Rounding, Sampling, Space,
+    Texture, Value, Vote,
 };
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
@@ -29,6 +30,13 @@ mod op {
     pub const TypeInt: u16 = 21;
     pub const TypeFloat: u16 = 22;
     pub const TypeVector: u16 = 23;
+    pub const CompositeConstruct: u16 = 80;
+    pub const TypeImage: u16 = 25;
+    pub const TypeSampledImage: u16 = 27;
+    pub const ImageSampleImplicitLod: u16 = 87;
+    pub const ImageSampleExplicitLod: u16 = 88;
+    pub const ImageFetch: u16 = 95;
+    pub const Image: u16 = 100;
     pub const TypeArray: u16 = 28;
     pub const TypeRuntimeArray: u16 = 29;
     pub const TypeStruct: u16 = 30;
@@ -117,6 +125,10 @@ mod op {
 const INPUT: u32 = 1;
 const UNIFORM: u32 = 2;
 const OUTPUT: u32 = 3;
+
+/// Places of attributes, in bytes divided by 4. The second is not the console's: it is what the host counts from.
+const INSTANCE: u8 = 190;
+const FIRST_INSTANCE: u8 = 189;
 const WORKGROUP: u32 = 4;
 const PRIVATE: u32 = 6;
 const FUNCTION: u32 = 7;
@@ -169,6 +181,8 @@ struct Writer<'a> {
     buffers: BTreeMap<Pointer, Id>,
     /// Shared memory's and local memory's words, by their storage class.
     words: BTreeMap<u32, Id>,
+    /// Textures by their number.
+    textures: BTreeMap<u16, Id>,
     /// Inputs that come from attributes, by their place, with their type.
     attributes: BTreeMap<u8, (Id, Id)>,
     /// Outputs with their type.
@@ -247,6 +261,7 @@ pub fn write(
         buffers: BTreeMap::new(),
         variables: BTreeMap::new(),
         words: BTreeMap::new(),
+        textures: BTreeMap::new(),
         attributes: BTreeMap::new(),
         outputs: BTreeMap::new(),
         used: [0; 2],
@@ -352,6 +367,7 @@ impl Writer<'_> {
         }
         let demotes = ops(Box::new(|op| op == Op::Discard));
         let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
+        let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
         // Hosts interpolate all components of a location in one way.
         let mut ways = BTreeMap::new();
         for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
@@ -366,7 +382,7 @@ impl Writer<'_> {
             }
         }
         let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
-        self.declare(&flushes, [counts_lanes, demotes, quads, depth]);
+        self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances]);
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
@@ -418,17 +434,19 @@ impl Writer<'_> {
             needs_subgroup32: counts_lanes,
             inputs: self.used[0],
             outputs: self.used[1],
-            ..Translation::default()
         })
     }
 
     /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
     /// host has no such mode, flushing is done by hand.
-    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 4]) {
-        let [counts_lanes, demotes, quads, depth] = uses;
+    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 5]) {
+        let [counts_lanes, demotes, quads, depth, instances] = uses;
         let mut capabilities = vec![1];
         if demotes {
             capabilities.push(5379);
+        }
+        if instances {
+            capabilities.push(4427);
         }
         if quads {
             capabilities.extend([61, 68]);
@@ -1034,6 +1052,7 @@ impl Writer<'_> {
                 })
             }
             Op::Attribute { place, .. } => self.attribute(place, what),
+            Op::Sample { texture, how, component } => self.sample(texture, how, component, &x),
             Op::Export(output) => {
                 let (at, kind) = self.output(output);
                 self.only_where(value, x[1], |writer| {
@@ -1158,6 +1177,50 @@ impl Writer<'_> {
         self.start(merge);
     }
 
+    /// A component's bits. Each component is a sample of its own, and drivers make one of those that are the same.
+    fn sample(&mut self, number: u16, how: Sampling, component: u8, x: &[Id]) -> Id {
+        const TWO_DIMENSIONS: u32 = 1;
+        const BIAS: u32 = 1;
+        const LEVEL: u32 = 2;
+        let Texture { bank, offset, kind, texel } = self.program.textures[usize::from(number)];
+        let (int, float) = (self.int(), self.float());
+        let of = self.kind(texel);
+        let image = self.global(op::TypeImage, &[of, TWO_DIMENSIONS, 0, 0, 0, 1, 0]);
+        let sampled = self.global(op::TypeSampledImage, &[image]);
+        let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
+            let (bank, offset) = (bank.into(), offset.into());
+            let resource = Resource::Texture { bank, offset, count: 1, kind, depth: false };
+            let variable = self.bind(0, sampled, resource);
+            self.textures.insert(number, variable);
+            variable
+        });
+        let texture = self.emit(op::Load, sampled, &[variable]);
+        let (x, last) = x.split_at(2);
+        let axis = if how == Sampling::Texel { int } else { float };
+        let pair = self.global(op::TypeVector, &[axis, 2]);
+        let mut parts = x.to_vec();
+        if axis == float {
+            for part in &mut parts {
+                *part = self.emit(op::Bitcast, float, &[*part]);
+            }
+        }
+        let place = self.emit(op::CompositeConstruct, pair, &parts);
+        let mut level = || self.emit(op::Bitcast, float, &[last[0]]);
+        let (code, words) = match how {
+            Sampling::Automatic => (op::ImageSampleImplicitLod, vec![texture, place]),
+            Sampling::Bias => (op::ImageSampleImplicitLod, vec![texture, place, BIAS, level()]),
+            Sampling::Level => (op::ImageSampleExplicitLod, vec![texture, place, LEVEL, level()]),
+            Sampling::Texel => {
+                let texture = self.emit(op::Image, image, &[texture]);
+                (op::ImageFetch, vec![texture, place, LEVEL, last[0]])
+            }
+        };
+        let four = self.global(op::TypeVector, &[of, 4]);
+        let value = self.emit(code, four, &words);
+        let value = self.emit(op::CompositeExtract, of, &[value, component.into()]);
+        if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
     fn kind(&mut self, kind: TexelKind) -> Id {
         match kind {
             TexelKind::Float => self.float(),
@@ -1203,8 +1266,13 @@ impl Writer<'_> {
                     decorations.push((BUILT_IN, 15));
                     self.global(op::TypeVector, &[float, 4])
                 }
-                190 | 191 => {
-                    decorations.push((BUILT_IN, if place == 190 { 43 } else { 42 }));
+                FIRST_INSTANCE | INSTANCE | 191 => {
+                    let which = match place {
+                        FIRST_INSTANCE => 4425,
+                        INSTANCE => 43,
+                        _ => 42,
+                    };
+                    decorations.push((BUILT_IN, which));
                     int
                 }
                 _ => {
@@ -1236,6 +1304,10 @@ impl Writer<'_> {
         if place == 255 {
             let (all, none) = (self.number(!0), self.number(0));
             return self.on_ints(op::Select, &[loaded, all, none]);
+        }
+        if place == INSTANCE {
+            let first = self.attribute(FIRST_INSTANCE, what);
+            return self.on_ints(op::ISub, &[loaded, first]);
         }
         if kind == int { loaded } else { self.on_ints(op::Bitcast, &[loaded]) }
     }

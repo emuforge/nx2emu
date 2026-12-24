@@ -102,7 +102,14 @@ impl Lift {
                 return Err(error);
             };
             let centroid = centroid && between != Between::Flat;
-            let value = self.emit(Op::Attribute { place, between, centroid }, &[]);
+            let mut value = self.emit(Op::Attribute { place, between, centroid }, &[]);
+            if between == Between::Space {
+                // The console gives the value divided by w, and the program multiplies by w. Hosts do both.
+                let place = *POSITION.end();
+                let w = Op::Attribute { place, between: Between::Flat, centroid: false };
+                let w = self.emit(w, &[]);
+                value = self.emit(Op::FloatMul { flush: false }, &[value, w]);
+            }
             return self.write(instruction, &[value]);
         }
         let others = [Field::Patch, Field::Physical, Field::Output];

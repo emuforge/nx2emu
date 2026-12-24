@@ -62,6 +62,12 @@ pub trait Environment {
     fn constant(&mut self, bank: u32, offset: u32) -> Option<u32>;
     /// The texture that a handle names, or `None` when the handle is not valid.
     fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)>;
+    /// The same for a handle in a constant buffer. Whoever keeps translations should answer this one itself, and write
+    /// down the kind: otherwise the handle's value is written down, and each other texture needs a new translation.
+    fn texture_in(&mut self, bank: u32, offset: u32) -> Option<(TextureKind, TexelKind)> {
+        let handle = self.constant(bank, offset)?;
+        self.texture(handle)
+    }
     /// Whether the 8 bytes at this place of a constant buffer are a graphics address that is mapped.
     fn is_pointer(&mut self, bank: u32, offset: u32) -> bool;
     /// The workgroup's size and the bytes of shared and of local memory, for compute.

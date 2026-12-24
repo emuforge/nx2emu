@@ -2,6 +2,7 @@
 //!
 //! A value is 32 bits or a truth value. Floats are their bits, and 64-bit numbers are two values. What an operation
 //! does is [`compute`], which folds constants and which the evaluator uses, so there is one definition of it.
+use crate::{TexelKind, TextureKind};
 
 /// The result of an instruction: its place in [`Program::instructions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,6 +90,32 @@ pub enum Quad {
     Across(u8),
     /// The pixel with this number.
     From(u8),
+}
+
+/// How a texture is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sampling {
+    /// The level comes from how the coordinates change between pixels.
+    Automatic,
+    /// The same, and the last argument is added to it.
+    Bias,
+    /// The last argument is the level.
+    Level,
+    /// The coordinates are a texel's whole numbers, and the last argument is the level.
+    Texel,
+}
+
+/// A texture that a program uses, by the place of its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture {
+    /// The handle's bank.
+    pub bank: u8,
+    /// The handle's place in it, in bytes.
+    pub offset: u16,
+    /// What it is.
+    pub kind: TextureKind,
+    /// What its texels are.
+    pub texel: TexelKind,
 }
 
 /// Where memory is.
@@ -313,6 +340,12 @@ pub enum Op {
         /// At the middle of the part of the pixel that is covered.
         centroid: bool,
     },
+    /// A component of a texture's value, by the texture's number in the program. Arguments: x, y, and what `how` says.
+    Sample {
+        texture: u16,
+        how: Sampling,
+        component: u8,
+    },
     /// Arguments: the value, and whether it happens.
     Export(Output),
     /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
@@ -359,12 +392,13 @@ impl Op {
         ) && !self.is_drawing()
     }
 
-    /// Whether only the stages that draw have it.
+    /// Whether it needs what draws, which `eval.rs` does not have.
     pub fn is_drawing(self) -> bool {
         matches!(
             self,
             Self::Quad(_)
                 | Self::Attribute { .. }
+                | Self::Sample { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -457,6 +491,8 @@ pub struct Program {
     pub instructions: Vec<Instruction>,
     /// The blocks. The first is the entry, and nothing goes back to it.
     pub blocks: Vec<Block>,
+    /// The textures that its samples name by number.
+    pub textures: Vec<Texture>,
 }
 
 fn flushed(bits: u32) -> u32 {
@@ -557,6 +593,7 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Shuffle
         | Op::Quad(_)
         | Op::Attribute { .. }
+        | Op::Sample { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }

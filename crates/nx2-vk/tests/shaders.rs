@@ -391,9 +391,11 @@ impl Gpu {
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
         let mut demote = vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures::default()
             .shader_demote_to_helper_invocation(true);
+        let mut draws =
+            vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
         if version >= vk::API_VERSION_1_3 {
-            info = info.push_next(&mut rendering).push_next(&mut demote);
+            info = info.push_next(&mut rendering).push_next(&mut demote).push_next(&mut draws);
         }
         if subgroup32 {
             info = info.push_next(&mut control);
@@ -1294,6 +1296,17 @@ fn calls_and_tables() {
     });
 }
 
+/// The handle of the texture that draws have.
+const HANDLE: u32 = 0x1234;
+
+/// Texels on each side of its first level. The second and last one has half of that.
+const TEXELS: usize = 4;
+
+/// What is in it.
+fn texel(level: usize, x: usize, y: usize, component: usize) -> f32 {
+    (level * 1000 + y * 100 + x * 10 + component) as f32 + 0.5
+}
+
 /// Pixels on each side of what is drawn.
 const SIDE: usize = 8;
 
@@ -1314,8 +1327,8 @@ impl Environment for Drawn {
     fn constant(&mut self, _: u32, offset: u32) -> Option<u32> {
         self.bank.get(offset as usize / 4).copied()
     }
-    fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
-        None
+    fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
+        (handle == HANDLE).then_some((TextureKind::D2, TexelKind::Float))
     }
     fn is_pointer(&mut self, _: u32, _: u32) -> bool {
         false
@@ -1359,12 +1372,12 @@ impl Gpu {
         // SAFETY: every object is of this device, lives until the commands have ended, and is destroyed once. Both modules
         // have passed spirv-val. The copies stay in the mapped ranges.
         unsafe {
-            let image = |format, usage, aspect_mask| {
+            let image_of = |format, usage, aspect_mask, extent: vk::Extent2D, level_count| {
                 let info = vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(extent.into())
-                    .mip_levels(1)
+                    .mip_levels(level_count)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .usage(usage | vk::ImageUsageFlags::TRANSFER_SRC);
@@ -1377,7 +1390,7 @@ impl Gpu {
                 device.bind_image_memory(image, memory, 0).expect("memory for the image");
                 let range = vk::ImageSubresourceRange {
                     aspect_mask,
-                    level_count: 1,
+                    level_count,
                     layer_count: 1,
                     ..Default::default()
                 };
@@ -1389,6 +1402,24 @@ impl Gpu {
                 let view = device.create_image_view(&info, None).expect("a view");
                 (image, memory, view, aspect_mask)
             };
+            let image = |format, usage, aspect| image_of(format, usage, aspect, extent, 1);
+            let texels = vk::Extent2D { width: TEXELS as u32, height: TEXELS as u32 };
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+            let texture = image_of(COLOR, usage, vk::ImageAspectFlags::COLOR, texels, 2);
+            let mut words = Vec::new();
+            for level in 0..2 {
+                let side = TEXELS >> level;
+                for at in 0..side * side * 4 {
+                    let value = texel(level, at / 4 % side, at / 4 / side, at % 4);
+                    words.push(value.to_bits());
+                }
+            }
+            let filled = self.buffer(&words, vk::BufferUsageFlags::TRANSFER_SRC);
+            let info = vk::SamplerCreateInfo::default()
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(vk::LOD_CLAMP_NONE);
+            let sampler = device.create_sampler(&info, None).expect("a sampler");
             let color = |_| {
                 let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
                 image(COLOR, usage, vk::ImageAspectFlags::COLOR)
@@ -1408,10 +1439,17 @@ impl Gpu {
                     .module(modules[at])
                     .name(c"main")
             });
-            let bindings = [vk::DescriptorSetLayoutBinding::default()
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(flags[0] | flags[1])];
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(flags[0] | flags[1]),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(flags[1]),
+            ];
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             let layouts = [device.create_descriptor_set_layout(&info, None).expect("a layout")];
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
@@ -1472,10 +1510,16 @@ impl Gpu {
                 device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None);
             let pipeline = pipelines.expect("a pipeline")[0];
 
-            let sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 1,
-            }];
+            let sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    descriptor_count: 1,
+                },
+            ];
             let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
             let descriptors = device.create_descriptor_pool(&info, None).expect("descriptors");
             let info = vk::DescriptorSetAllocateInfo::default()
@@ -1491,7 +1535,17 @@ impl Gpu {
                 .dst_set(sets[0])
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&whole);
-            device.update_descriptor_sets(&[write], &[]);
+            let whole = [vk::DescriptorImageInfo {
+                sampler,
+                image_view: texture.2,
+                image_layout: vk::ImageLayout::GENERAL,
+            }];
+            let sampled = vk::WriteDescriptorSet::default()
+                .dst_set(sets[0])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&whole);
+            device.update_descriptor_sets(&[write, sampled], &[]);
 
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
@@ -1503,25 +1557,41 @@ impl Gpu {
             // Everything before is done and seen by everything after: slow, and simple.
             let barrier = |old_layout, new_layout| {
                 let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-                let barriers = images.map(|(image, _, _, aspect_mask)| {
-                    vk::ImageMemoryBarrier::default()
-                        .src_access_mask(access)
-                        .dst_access_mask(access)
-                        .old_layout(old_layout)
-                        .new_layout(new_layout)
-                        .image(image)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask,
-                            level_count: 1,
-                            layer_count: 1,
-                            ..Default::default()
-                        })
-                });
+                let barriers =
+                    [images[0], images[1], images[2], texture].map(|(image, _, _, aspect_mask)| {
+                        vk::ImageMemoryBarrier::default()
+                            .src_access_mask(access)
+                            .dst_access_mask(access)
+                            .old_layout(old_layout)
+                            .new_layout(new_layout)
+                            .image(image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask,
+                                level_count: vk::REMAINING_MIP_LEVELS,
+                                layer_count: 1,
+                                ..Default::default()
+                            })
+                    });
                 let all = vk::PipelineStageFlags::ALL_COMMANDS;
                 let none = vk::DependencyFlags::empty();
                 device.cmd_pipeline_barrier(list, all, all, none, &[], &[], &barriers);
             };
             barrier(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            let copies = [0, 1_u32].map(|mip_level| {
+                let side = TEXELS as u32 >> mip_level;
+                vk::BufferImageCopy::default()
+                    .buffer_offset(u64::from(mip_level) * (TEXELS * TEXELS * 16) as u64)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level,
+                        layer_count: 1,
+                        ..Default::default()
+                    })
+                    .image_extent(vk::Extent3D { width: side, height: side, depth: 1 })
+            });
+            let general = vk::ImageLayout::GENERAL;
+            device.cmd_copy_buffer_to_image(list, filled.buffer, texture.0, general, &copies);
+            barrier(general, general);
             let clear = |value| vk::ClearColorValue { float32: [value; 4] };
             let attachment = |at: usize, clear_value| {
                 vk::RenderingAttachmentInfo::default()
@@ -1544,7 +1614,7 @@ impl Gpu {
             device.cmd_bind_pipeline(list, graphics, pipeline);
             device.cmd_bind_descriptor_sets(list, graphics, layout, 0, &sets, &[]);
             device.cmd_bind_vertex_buffers(list, 0, &[vertices.buffer], &[0]);
-            device.cmd_draw(list, 3, 1, 0, 0);
+            device.cmd_draw(list, 3, 1, 0, 5);
             device.cmd_end_rendering(list);
             barrier(vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
             for ((image, _, _, aspect_mask), result) in images.iter().zip(&results) {
@@ -1581,12 +1651,13 @@ impl Gpu {
             for module in modules {
                 device.destroy_shader_module(module, None);
             }
-            for (image, memory, view, _) in images {
+            device.destroy_sampler(sampler, None);
+            for (image, memory, view, _) in images.into_iter().chain([texture]) {
                 device.destroy_image_view(view, None);
                 device.destroy_image(image, None);
                 device.free_memory(memory, None);
             }
-            for buffer in results.iter().chain([&constants, &vertices]) {
+            for buffer in results.iter().chain([&constants, &vertices, &filled]) {
                 device.destroy_buffer(buffer.buffer, None);
                 device.free_memory(buffer.memory, None);
             }
@@ -1605,8 +1676,9 @@ fn a_triangle() {
         ALD R4, RZ, 0x80, RZ, more=0x3
         ALD R8, RZ, 0x90, RZ, more=0x3
         ALD R12, RZ, 0xa0, RZ, more=0x1
-        ALD R14, RZ, 0x2fc, RZ
+        ALD R14, RZ, 0x2f8, RZ, more=0x1
         IADD3 R12, PT, PT, R12, R13, R14, !PT, !PT
+        IADD3 R12, PT, PT, R12, R15, RZ, !PT, !PT
         I2F.U.TO_F32.FROM_32 R12, R12
         FMUL R8, R8, c[0x0][0x0]
         AST RZ, 0x70, RZ, R4, more=0x3
@@ -1618,6 +1690,9 @@ fn a_triangle() {
     // R0 to R3 and R4 to R5 are the colours, and R9 the depth. The quad's right pixel less the left one is in R5.
     let pixel = "
         IPA.PASS R0, PT, 0x20, RZ
+        IPA.PASS R16, PT, 0x1f, RZ
+        MUFU.RCP R16, R16
+        FMUL R0, R0, R16
         IPA.PASS R1, PT, 0x25, RZ
         IPA.CONSTANT R2, PT, 0x2a, RZ
         IPA.CENTROID.PASS R3, PT, 0x2f, RZ
@@ -1698,7 +1773,12 @@ fn a_triangle() {
             let sum: f64 = share.iter().sum();
             let value: f64 =
                 (0..3).map(|corner| share[corner] * f64::from(brought[corner][component])).sum();
-            value / sum * if component == 0 { scale } else { 1.0 }
+            match component {
+                0 => value / sum * scale,
+                // This one is not multiplied by w in the program.
+                3 => value,
+                _ => value / sum,
+            }
         };
         for y in 0..SIDE {
             for x in 0..SIDE {
@@ -1747,4 +1827,60 @@ fn a_triangle() {
     eprintln!("{lost} values are NaN because of llvmpipe");
     let lines: Vec<&str> = wrong.lines().take(20).collect();
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.lines().count(), lines.join("\n"));
+}
+
+/// Reads each texel by its number, and samples both levels in the four ways that are translated.
+#[test]
+fn a_texture() {
+    let vertex = "
+        ALD R4, RZ, 0x80, RZ, more=0x3
+        AST RZ, 0x70, RZ, R4, more=0x3
+        EXIT PT";
+    let pixel = "
+        IPA.PASS R20, PT, 0x1c, RZ
+        IPA.PASS R21, PT, 0x1d, RZ
+        FMUL R22, R20, c[0x0][0x0]
+        FMUL R23, R21, c[0x0][0x0]
+        F2I.S.TO_32.FROM_F32.RZ R24, R20
+        F2I.S.TO_32.FROM_F32.RZ R25, R21
+        SHF.R.U32.HI R24, RZ, 0x1, R24
+        SHF.R.U32.HI R25, RZ, 0x1, R25
+        IADD3 R26, PT, PT, RZ, c[0x0][0x4], RZ, !PT, !PT
+        TLD.SCR.2D.LZ R0, R2, PT, R24, R25, c[0x0][0x40], mask=0xf
+        TEX.SCR.2D.LL R4, RZ, PT, R22, R26, c[0x0][0x40], mask=0x5
+        TEX.SCR.2D R6, RZ, PT, R22, R23, c[0x0][0x40], mask=0x2
+        TEX.SCR.2D.LB R7, RZ, PT, R22, R26, c[0x0][0x40], mask=0x8
+        EXIT PT";
+    let mut header = [0; 32];
+    header[18] = 0xff;
+    // What makes a pixel's place a coordinate, and the level, which is also what is added to the automatic one, -1.
+    let level = 3.0_f32;
+    let mut bank = vec![0; 17];
+    (bank[0], bank[1], bank[16]) = (0.125_f32.to_bits(), level.to_bits(), HANDLE);
+    let gpu = Gpu::new();
+    let translated = |stage, text: &str, header| {
+        let mut drawn = Drawn { code: program(text), header, bank: bank.clone() };
+        let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+        let translation = translate(stage, &mut drawn, &host).expect("a translation");
+        validate(&translation.spirv);
+        translation
+    };
+    let shaders =
+        [&translated(Stage::Vertex, vertex, [0; 32]), &translated(Stage::Fragment, pixel, header)];
+    let texture =
+        Resource::Texture { bank: 0, offset: 0x40, count: 1, kind: TextureKind::D2, depth: false };
+    assert_eq!(shaders[1].resources[1..], [texture]);
+    let Some(gpu) = &gpu else { return };
+    let vertices = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
+        .map(|[x, y]: [f32; 2]| [[x, y, 0.5, 1.0].map(f32::to_bits), [0; 4], [0; 4]]);
+    let [color, more, _] = gpu.draw(shaders, &bank, &vertices, "The texture");
+    for at in 0..SIDE * SIDE {
+        let (x, y) = (at % SIDE, at / SIDE);
+        let near = |component| texel(0, x / 2, y / 2, component);
+        let far = |component| texel(1, x / 4, y / 4, component);
+        let expected = [near(0), near(1), near(2), near(3), far(0), far(2), near(1), far(3)];
+        let found = [&color[at * 4..][..4], &more[at * 4..][..4]].concat();
+        let found: Vec<f32> = found.into_iter().map(f32::from_bits).collect();
+        assert_eq!(found, expected, "pixel {x} {y}");
+    }
 }

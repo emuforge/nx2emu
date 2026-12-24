@@ -39,7 +39,7 @@ pub fn run(
     assert!(places.len() <= LANES, "at most {LANES} lanes");
     let mut all = program.blocks.iter().flat_map(|block| &block.instructions);
     if all.any(|&value| program.op(value).is_drawing()) {
-        return Err("only compute programs can be run".into());
+        return Err("what draws and what reads textures cannot be run".into());
     }
     let mut values = vec![[0_u32; LANES]; program.instructions.len()];
     let mut at: Vec<Option<usize>> = vec![Some(0); places.len()];
