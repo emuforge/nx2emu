@@ -766,7 +766,11 @@ impl Buffers {
         if was {
             self.found[usize::from(!is_found)] += 1;
         }
-        if is_found { Ok(()) } else { self.download_all(recorder, &[near]) }
+        if !is_found {
+            self.download_all(recorder, std::slice::from_ref(&near))?;
+        }
+        self.unmark(&near);
+        Ok(())
     }
 
     /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.

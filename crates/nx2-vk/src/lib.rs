@@ -100,6 +100,8 @@ pub struct Report {
     pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// How often an image got what was drawn to another one from image to image.
+    pub shared: u64,
     /// Blits and copies from memory to memory: by the processor, and by the card.
     pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
@@ -545,6 +547,7 @@ impl Inner {
 
     fn store(&mut self, index: targets::Index) -> Result<(), Error> {
         self.spread();
+        self.catch_up(index, false)?;
         let shape = self.targets.target(index).shape;
         self.targets.set_only_here(index, false);
         self.note_owners();
@@ -571,7 +574,9 @@ impl Inner {
                 self.targets.written_from(&range, is_ours.then_some(index));
             }
             self.targets.target(index).is_current();
+            self.targets.stored(&mut self.recorder, index)?;
         } else {
+            self.targets.lose(index);
             self.say(format!("graphics card: {name} is not written to guest memory yet"));
         }
         Ok(())
@@ -628,7 +633,8 @@ impl Inner {
             && (changes, dropped) == (mappings.changes, self.targets.dropped)
         {
             self.targets.used(index);
-            self.refresh(index, all(&shape))?;
+            let all = all(&shape) && self.is_whole(index, &shape);
+            self.refresh(index, all)?;
             return Ok(Some(index));
         }
         let limits = self.gpu.limits;
@@ -770,29 +776,41 @@ impl Inner {
         if is_written {
             self.targets.target(index).write();
         }
+        let all = all && self.is_whole(index, &shape);
         self.refresh(index, all)?;
         Ok(Some(index))
+    }
+
+    /// Whether an image that was found for a shape has nothing more: no other layers and levels, which stay as they are when
+    /// all of the shape is written.
+    fn is_whole(&mut self, index: targets::Index, shape: &Shape) -> bool {
+        let found = self.targets.target(index).shape;
+        (found.levels, found.layers) == (shape.levels, shape.layers)
     }
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
         self.buffers.look();
         self.spread();
-        for other in self.targets.newer_than(index) {
-            let place = self.targets.target(index).place.clone();
-            let target = self.targets.target(other);
-            if all && target.place.is_in(&place) {
+        if all {
+            for other in self.targets.newer_inside(index) {
                 // Nobody can see it any more.
-                target.drop_content();
-                self.targets.set_only_here(other, false);
-            } else {
-                self.store(other)?;
+                self.targets.target(other).drop_content();
+                self.targets.lose(other);
             }
+        }
+        for other in self.targets.newer_than(index) {
+            self.store(other)?;
         }
         self.note_owners();
         let was_drawn = self.targets.is_only_here(index);
         let target = self.targets.target(index);
         if !target.is_stale() {
+            if all {
+                self.targets.needs_nothing(index);
+            } else {
+                self.catch_up(index, false)?;
+            }
             return Ok(());
         }
         let place = target.place.clone();
@@ -801,13 +819,24 @@ impl Inner {
         }
         if all {
             target.forget();
+            self.targets.needs_nothing(index);
             place.memory().iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
-        self.targets.set_only_here(index, false);
+        self.targets.lose(index);
         self.note_owners();
+        if self.targets.is_covered(index) {
+            self.targets.target(index).forget();
+            place.memory().iter().for_each(|range| self.buffers.watch(range));
+            return self.catch_up(index, true);
+        }
         let target = self.targets.target(index);
-        let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
+        // What only images have still is copied from them after this.
+        let mut drawn = Vec::new();
+        self.buffers.swap_drawn(&mut drawn);
+        let is_loaded = target.load(&mut self.recorder, &mut self.buffers);
+        self.buffers.swap_drawn(&mut drawn);
+        let is_loaded = is_loaded?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
         if !is_loaded {
             place.memory().iter().for_each(|range| self.buffers.watch(range));
@@ -821,6 +850,12 @@ impl Inner {
                     .to_owned(),
             );
         }
+        self.catch_up(index, true)
+    }
+
+    /// Copies what other images have of the same pixels that is newer, from image to image.
+    fn catch_up(&mut self, index: targets::Index, every: bool) -> Result<(), Error> {
+        self.report.shared += self.targets.catch_up(&mut self.recorder, index, every)?;
         Ok(())
     }
 

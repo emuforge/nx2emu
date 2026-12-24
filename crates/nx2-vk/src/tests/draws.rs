@@ -1142,3 +1142,232 @@ fn what_a_vertex_program_does_not_write_is_0_and_1_for_w() {
         }
     });
 }
+
+/// An array of 3 layers with 3 levels, and the parts of it that are targets of their own.
+fn array() -> Shape {
+    Shape {
+        at: PAddr(IMAGE),
+        format: vk::Format::R8G8B8A8_UNORM,
+        width: 128,
+        height: 96,
+        layers: 3,
+        volume: false,
+        levels: 3,
+        tiles: Tiles { height: 2, ..Tiles::default() },
+        low_stencil: false,
+        is_exact: true,
+        keeps_pixels: false,
+    }
+}
+
+/// One level of one layer of an image, as an image. `less` is how many of its rows are missing.
+fn one_part(all: &Shape, level: u32, layer: u32, less: u32) -> Shape {
+    let start: u64 = (0..level).map(|level| all.level_bytes(level)).sum();
+    let [width, height, _] = all.level(level);
+    Shape {
+        at: PAddr(all.at.0 + all.step() * u64::from(layer) + start),
+        width,
+        height: height - less,
+        layers: 1,
+        levels: 1,
+        tiles: all.rows(level).2,
+        ..*all
+    }
+}
+
+/// The image that the renderer has for a shape, which can have more layers and levels, and the bytes of all of them.
+fn pixels_of(bench: &Bench, shape: Shape) -> (Shape, Vec<u8>) {
+    let mut inner = lock(&bench.renderer.inner);
+    let bytes = shape.bytes();
+    let size = bytes.end - bytes.start;
+    let place = Place::new(vec![Piece { start: 0, at: Some(bytes.start), size }]);
+    let index = inner.shaped(shape, Arc::new(place), None, [false; 2]).unwrap().unwrap();
+    let inner = &mut *inner;
+    let target = inner.targets.target(index);
+    (target.shape, target.read_all(&mut inner.recorder).unwrap())
+}
+
+/// The same from memory.
+fn pixels_in(memory: &[u8], shape: &Shape) -> Vec<u8> {
+    let mut start = shape.at.0 as usize;
+    let mut all = Vec::new();
+    for level in 0..shape.levels {
+        let (row, rows, tiles) = shape.rows(level);
+        for layer in 0..u64::from(shape.layers) {
+            let from = &memory[start + (layer * shape.step()) as usize..];
+            let place = |i: u32| {
+                let (x, y) = ((i % row) as usize, (i / row) as usize);
+                tiles::tests::place(x, y, 0, row as usize, rows as usize, tiles)
+            };
+            all.extend((0..row * rows).map(|i| from[place(i)]));
+        }
+        start += shape.level_bytes(level) as usize;
+    }
+    all
+}
+
+/// A state with a target of a shape that has one level.
+fn target_of(shape: &Shape, number: u32) -> State {
+    let mut state = State::new();
+    state.colour(0, shape.at.0, number, [shape.width, shape.height, shape.layers], false);
+    state.set(0x814, shape.tiles.height << 4).set(0x81c, (shape.step() / 4) as u32);
+    state.set(0x10f8, 1 << 4);
+    state
+}
+
+#[test]
+fn layers_and_levels_that_are_drawn_one_by_one_are_read_as_one_image_without_memory() {
+    each_card(&[], |bench| {
+        let shape = array();
+        let mut expected = Vec::new();
+        for level in 0..3 {
+            for layer in 0..3 {
+                let part = one_part(&shape, level, layer, 0);
+                let mut state = target_of(&part, 0xd5);
+                let value = (level * 3 + layer + 1) as u8 * 16;
+                state.values([(f32::from(value) / 255.0).to_bits(); 4]);
+                state.set(0xd6c, part.width << 16).set(0xd70, part.height << 16);
+                bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+                expected.resize(expected.len() + (part.width * part.height * 4) as usize, value);
+            }
+        }
+        assert!(pixels_of(bench, shape) == (shape, expected.clone()));
+        // One of them again, and the whole gets only that.
+        let part = one_part(&shape, 1, 2, 0);
+        let mut state = target_of(&part, 0xd5);
+        state.values([1f32.to_bits(); 4]);
+        state.set(0xd6c, 32 << 16).set(0xd70, part.height << 16);
+        bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        let size = (part.width * part.height * 4) as usize;
+        let start = 3 * (shape.width * shape.height * 4) as usize + 2 * size;
+        for row in expected[start..start + size].chunks_exact_mut(part.width as usize * 4) {
+            row[..32 * 4].fill(255);
+        }
+        assert!(pixels_of(bench, shape) == (shape, expected.clone()));
+        let report = bench.renderer.report();
+        assert_eq!((report.stored.len(), report.loaded.len()), (0, 0), "{report:?}");
+        assert_eq!(report.shared, 10);
+    });
+}
+
+#[test]
+fn an_image_and_targets_that_are_parts_of_it_have_the_same_pixels() {
+    each_card(&[], |bench| {
+        let whole = array();
+        let layer = |layer: u32| Shape {
+            at: PAddr(whole.at.0 + whole.step() * u64::from(layer)),
+            layers: 1,
+            ..whole
+        };
+        let two = Shape { layers: 2, ..layer(1) };
+        let first =
+            Shape { levels: 1, tiles: Tiles { layer: whole.step(), ..whole.tiles }, ..whole };
+        let end = whole.bytes().end as usize;
+        let mut random = Random(77);
+        let mut memory = vec![0; end];
+        for byte in &mut memory[IMAGE as usize..] {
+            *byte = random.next(256) as u8;
+        }
+        bench.guest.copy_in(PAddr(IMAGE), &memory[IMAGE as usize..]);
+        for step in 0..400 {
+            let (level, at) = (random.next(3), random.next(3));
+            // Some have fewer rows, but as many blocks.
+            let part = one_part(&whole, level, at, random.next(2) * 3);
+            match random.next(8) {
+                0..=3 => {
+                    let shape = if random.next(4) == 0 { first } else { part };
+                    let number = [0xd5, 0xe4][random.next(2) as usize];
+                    let mut state = target_of(&shape, number);
+                    let value = random.next(256) as u8;
+                    let (bits, pixel) = match number {
+                        0xd5 => ((f32::from(value) / 255.0).to_bits(), [value; 4]),
+                        _ => (value.into(), [value, 0, 0, 0]),
+                    };
+                    state.values([bits; 4]);
+                    let mut rect = [0, 0, shape.width, shape.height];
+                    if random.next(3) != 0 {
+                        rect[0] = random.next(shape.width);
+                        rect[3] = 1 + random.next(shape.height);
+                    }
+                    state.set(0xd6c, rect[0] | rect[2] << 16).set(0xd70, rect[1] | rect[3] << 16);
+                    let start = random.next(shape.layers);
+                    let layers = 1 + random.next(shape.layers - start);
+                    let clear = Clear { flags: flags(0xf, 0, start), layers };
+                    bench.renderer.clear(&mut state, &clear);
+                    let (row, rows, tiles) = shape.rows(0);
+                    for layer in start..start + layers {
+                        let from = (shape.at.0 + shape.step() * u64::from(layer)) as usize;
+                        for y in rect[1]..rect[3] {
+                            for x in rect[0] * 4..rect[2] * 4 {
+                                let (row, rows) = (row as usize, rows as usize);
+                                let (x, y) = (x as usize, y as usize);
+                                let place = tiles::tests::place(x, y, 0, row, rows, tiles);
+                                memory[from + place] = pixel[x % 4];
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    let start = IMAGE + u64::from(random.next((end as u64 - IMAGE) as u32 - 64));
+                    let bytes: Vec<u8> = (0..64).map(|_| random.next(256) as u8).collect();
+                    bench.renderer.inline_write(PAddr(start), &bytes);
+                    memory[start as usize..][..64].copy_from_slice(&bytes);
+                }
+                5 if random.next(4) == 0 => {
+                    bench.renderer.flush(PAddr(IMAGE), end as u64 - IMAGE);
+                    let mut seen = vec![0; end - IMAGE as usize];
+                    bench.guest.copy_out(PAddr(IMAGE), &mut seen);
+                    assert!(seen == memory[IMAGE as usize..], "step {step}: memory");
+                }
+                _ => {
+                    let shape = [whole, layer(at), two, first, part][random.next(5) as usize];
+                    let (found, seen) = pixels_of(bench, shape);
+                    assert!(seen == pixels_in(&memory, &found), "step {step}: {shape:?}");
+                }
+            }
+        }
+        assert!(bench.renderer.report().shared > 100);
+    });
+}
+
+#[test]
+fn layers_of_depths_that_are_drawn_one_by_one_are_read_as_one_image_without_memory() {
+    each_card(&[], |bench| {
+        for (number, format) in [(0x13, vk::Format::D16_UNORM), (0xa, vk::Format::D32_SFLOAT)] {
+            let all = Shape { format, levels: 1, ..array() };
+            let depths = [0.25f32, 0.5, 0.75];
+            for (layer, depth) in (0..).zip(depths) {
+                let part = one_part(&all, 0, layer, 0);
+                let mut state = State::new();
+                state.depth(part.at.0, number, [part.width, part.height, 1]);
+                state.set(0xfec, part.tiles.height << 4).set(0xd90, depth.to_bits());
+                state.set(0xd6c, part.width << 16).set(0xd70, part.height << 16);
+                bench.renderer.clear(&mut state, &Clear { flags: 1, layers: 1 });
+            }
+            let mut inner = lock(&bench.renderer.inner);
+            let bytes = all.bytes();
+            let size = bytes.end - bytes.start;
+            let place = Place::new(vec![Piece { start: 0, at: Some(bytes.start), size }]);
+            let index = inner.shaped(all, Arc::new(place), None, [false; 2]).unwrap().unwrap();
+            let inner = &mut *inner;
+            let target = inner.targets.target(index);
+            for (layer, depth) in (0..).zip(depths) {
+                let seen = target.read(&mut inner.recorder, layer, vk::ImageAspectFlags::DEPTH);
+                let pixel = match number {
+                    0x13 => ((depth * 65535.0).round() as u16).to_le_bytes().to_vec(),
+                    _ => depth.to_le_bytes().to_vec(),
+                };
+                let seen = seen.unwrap();
+                assert!(
+                    seen.chunks_exact(pixel.len()).all(|it| it == pixel),
+                    "{number:#x} {layer}"
+                );
+            }
+            // The next format is over the same memory.
+            assert_eq!(inner.report.loaded.len(), 0);
+            inner.targets.forget_all(&mut inner.recorder);
+        }
+        let report = bench.renderer.report();
+        assert_eq!((report.stored.len(), report.shared), (0, 6), "{report:?}");
+    });
+}

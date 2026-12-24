@@ -176,6 +176,8 @@ pub fn print(report: &Report) {
     println!(
         "pages that the guest read back: {found} from a copy, {waited} after a wait for all work"
     );
+
+    println!("copies from image to image of what several have: {}", report.shared);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
     println!("the picture that waited longest for them: {:?}", report.longest);
