@@ -500,6 +500,14 @@ impl Recorder {
         Ok(())
     }
 
+    /// Waits for the card and gives back the memory of all that was retired.
+    pub fn release(&mut self) -> Result<(), Error> {
+        // Garbage waits for the submission after it, so there has to be one.
+        self.begun()?;
+        self.finish()?;
+        self.clean()
+    }
+
     /// Calls a function once the work so far is done and its writes are in guest memory. It goes out with the next
     /// submission.
     pub fn call_after(&mut self, call: Call) {

@@ -238,6 +238,8 @@ pub struct Sparse {
     pub bytes: u64,
     /// The bytes of the image that memory may have newer.
     dirty: Ranges,
+    /// Blocks got none of the card's memory, as there was no room.
+    pub lacks: bool,
     /// Blocks that lost all of the guest's memory. They are full of zeros.
     empty: BTreeSet<Block>,
     /// The card may write to it, so that all blocks with the guest's memory have some of the card's.
@@ -518,6 +520,7 @@ impl Sparse {
             parts: HashMap::new(),
             bytes: 0,
             dirty,
+            lacks: false,
             empty: BTreeSet::new(),
             is_written: false,
             zeros: None,
@@ -600,6 +603,15 @@ impl Sparse {
     /// Memory has just got what is in the image.
     pub fn is_current(&mut self) {
         self.dirty = Ranges::default();
+    }
+
+    /// There is room again for blocks that got no memory.
+    pub fn retry(&mut self, place: &Place) {
+        if std::mem::take(&mut self.lacks) {
+            for &[_, size, start] in &place.sorted {
+                self.dirty.add(start..start + size);
+            }
+        }
     }
 
     /// Memory of the range was written.
@@ -715,6 +727,7 @@ impl Sparse {
             }
         };
         self.is_current();
+        self.lacks |= loaded.refused != 0;
         Ok(loaded)
     }
 

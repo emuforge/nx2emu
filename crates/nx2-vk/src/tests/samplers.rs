@@ -109,3 +109,74 @@ fn a_sampler_takes_the_least_or_the_most_of_the_texels() {
         }
     });
 }
+
+#[test]
+fn images_that_no_picture_uses_make_room_for_others() {
+    const TEXELS: u64 = 0x40_0000;
+    const EACH: u64 = 0x4_0000;
+    const FAR: PAddr = PAddr(0xc0_0000);
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        tables(&mut state);
+        let mut random = Random(3);
+        // Textures of 256 x 256 with one colour each: 256 KiB.
+        let colours: Vec<[u8; 4]> =
+            (0..24).map(|_| std::array::from_fn(|_| random.next(256) as u8)).collect();
+        let texture = |index: usize| {
+            let at = VA + TEXELS + index as u64 * EACH;
+            [
+                0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+                at as u32,
+                (at >> 32) as u32 | 3 << 21,
+                4 << 3,
+                255 | 1 << 23,
+                255 | 1 << 31,
+                0,
+                0,
+            ]
+        };
+        for (index, colour) in colours.iter().enumerate() {
+            let at = PAddr(TEXELS + index as u64 * EACH);
+            bench.guest.copy_in(at, &colour.repeat(256 * 256));
+        }
+        let nearest = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0xfff << 12, 0, 0, 0, 0, 0];
+        let taken = |bench: &Bench| bench.renderer.inner.lock().unwrap().recorder.memory.taken;
+        // A target that only the card has, and that nothing uses again.
+        let mut other = State::new();
+        other.colour(0, FAR.0, 0xd5, [64, 48, 1], false);
+        other.values([51, 102, 153, 204].map(|part| (part as f32 / 255.0).to_bits()));
+        bench.renderer.clear(&mut other, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        seen(bench, &mut state, texture(0), nearest, [0.5; 2]);
+        let base = taken(bench);
+        bench.renderer.inner.lock().unwrap().limits = [base + 6 * EACH, base + 10 * EACH];
+        let mut most = 0;
+        for round in 0..240usize {
+            // A few textures at a time, and later others.
+            let index = (round / 40 * 4 + round % 4) % colours.len();
+            let seen = seen(bench, &mut state, texture(index), nearest, [0.5; 2]);
+            assert_eq!(seen, colours[index], "round {round}");
+            bench.renderer.present(&[], &[], &|_| None);
+            most = most.max(taken(bench));
+        }
+        // Without any memory left, a draw drops what no draw of this picture used.
+        let few = taken(bench) + EACH / 2;
+        {
+            let mut inner = bench.renderer.inner.lock().unwrap();
+            (inner.limits, inner.recorder.memory.most) = ([u64::MAX; 2], few);
+        }
+        for (index, colour) in colours.iter().enumerate().take(12) {
+            let seen = seen(bench, &mut state, texture(index), nearest, [0.5; 2]);
+            assert_eq!(seen, *colour, "texture {index}");
+            bench.renderer.present(&[], &[], &|_| None);
+        }
+        let report = bench.renderer.report();
+        assert!(report.dropped >= 12, "{report:?}");
+        assert!(most < base + 14 * EACH, "{base:#x} {most:#x}");
+        bench.renderer.flush(FAR, 4);
+        let mut bytes = [0; 4];
+        bench.guest.copy_out(FAR, &mut bytes);
+        assert_eq!(bytes, [51, 102, 153, 204]);
+        // It went to memory when it was dropped, and not only now.
+        assert_eq!(report.stored.len(), 1, "{report:?}");
+    });
+}

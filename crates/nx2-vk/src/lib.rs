@@ -85,6 +85,8 @@ pub struct Report {
     pub empty: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// Images that were dropped to have room for others.
+    pub dropped: u64,
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
@@ -149,6 +151,8 @@ struct Inner {
     places: HashMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
     room: u64,
+    /// From how much of the card's memory on images are dropped that no picture used for some time, and for a short time.
+    limits: [u64; 2],
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
     report: Report,
@@ -194,7 +198,8 @@ impl VulkanRenderer {
     ) -> Result<Self, Error> {
         let gpu = Arc::new(Gpu::open(options)?);
         // Half of the card, as all else has to fit too.
-        let room = gpu.memory_use().size / 2;
+        let size = gpu.memory_use().size;
+        let (room, limits) = (size / 2, [size / 2, size / 4 * 3]);
         let inner = Inner {
             recorder: Recorder::new(gpu.clone(), guest.clone(), clock)?,
             gpu,
@@ -209,6 +214,7 @@ impl VulkanRenderer {
             samplers: HashMap::new(),
             places: HashMap::new(),
             room,
+            limits,
             stores_wait: false,
             report: Report::default(),
             telling: None,
@@ -333,12 +339,52 @@ impl Inner {
 
     /// Runs a part of the work. When it reads what only an image has, that is written back, and it starts again.
     fn again(&mut self, mut work: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let mut is_full = false;
         loop {
             match work(self) {
                 Err(Error::Drawn(from, to)) => self.bring_back(&(from..to))?,
+                Err(Error::Call(_, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) if !is_full => {
+                    is_full = true;
+                    self.collect(true)?;
+                    self.recorder.release()?;
+                }
                 other => return other,
             }
         }
+    }
+
+    /// Drops images that were not used for some time when the card's memory gets scarce, or when it `is_full`. The base is
+    /// Lichii's `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
+    fn collect(&mut self, is_full: bool) -> Result<(), Error> {
+        let taken = self.recorder.memory.taken;
+        let (age, limit) = match self.limits {
+            _ if is_full => (1, self.limits[0].min(taken / 4 * 3)),
+            [_, high] if taken >= high => (10, high),
+            [low, _] if taken >= low => (25, low),
+            [low, _] if self.targets.lacks() => (10, low.min(taken / 4 * 3)),
+            _ => return Ok(()),
+        };
+        let (mut gone, mut freed) = (Vec::new(), 0);
+        for index in self.targets.unused(age) {
+            if taken - freed < limit {
+                break;
+            }
+            let target = self.targets.target(index);
+            if target.only_here {
+                // It would be lost.
+                if !target.can_be_stored() {
+                    continue;
+                }
+                self.store(index)?;
+            }
+            freed += self.targets.target(index).size();
+            gone.push(index);
+        }
+        if !gone.is_empty() {
+            self.report.dropped += gone.len() as u64;
+            self.targets.drop_all(&mut self.recorder, &gone, &mut self.last);
+        }
+        Ok(())
     }
 
     /// Writes the images that have something of a range to guest memory.
@@ -1627,7 +1673,10 @@ impl Renderer for VulkanRenderer {
     ) {
         lock(&self.inner).run("showing a picture", |inner| {
             inner.again(|inner| inner.present(layers, translate))?;
-            inner.targets.trim(&mut inner.recorder)
+            inner.targets.trim(&mut inner.recorder)?;
+            inner.collect(false)?;
+            inner.targets.next_picture();
+            Ok(())
         });
     }
 

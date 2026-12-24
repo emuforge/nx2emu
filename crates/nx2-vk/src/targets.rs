@@ -79,6 +79,8 @@ pub struct Target {
     layout: vk::ImageLayout,
     /// When it was last drawn to, as a count.
     pub drawn: u64,
+    /// The last picture that it was used for.
+    picture: u64,
     /// Its bytes in memory are newer than the image.
     stale: bool,
     /// The image has pixels that memory does not have.
@@ -90,6 +92,7 @@ pub struct Target {
 pub struct Targets {
     list: Vec<Target>,
     count: u64,
+    picture: u64,
 }
 
 /// A number for a target in the list.
@@ -209,7 +212,7 @@ impl Targets {
                 self.list.len() - 1
             }
         };
-        self.list[index].drawn = self.count;
+        (self.list[index].drawn, self.list[index].picture) = (self.count, self.picture);
         Ok(Index(index))
     }
 
@@ -238,7 +241,7 @@ impl Targets {
             }
         };
         let target = &mut self.list[index];
-        target.drawn = self.count;
+        (target.drawn, target.picture) = (self.count, self.picture);
         target.move_to(place);
         Ok(Some(Index(index)))
     }
@@ -247,6 +250,49 @@ impl Targets {
     pub fn is_sparse(&self, shape: &Shape, name: (u32, GpuVa)) -> bool {
         let has_name = |target: &&Target| target.sparse.as_ref().is_some_and(|it| it.name == name);
         self.list.iter().filter(has_name).any(|target| target.shape.has(shape))
+    }
+
+    /// Whether an image did not get all of the memory that it needs.
+    pub fn lacks(&self) -> bool {
+        self.list.iter().any(|target| target.sparse.as_ref().is_some_and(|sparse| sparse.lacks))
+    }
+
+    /// What is used from now on is for the next picture.
+    pub fn next_picture(&mut self) {
+        self.picture += 1;
+    }
+
+    /// The images that no picture used for a while, the oldest first.
+    pub fn unused(&self, pictures: u64) -> Vec<Index> {
+        let mut all: Vec<_> = (0..self.list.len())
+            .filter(|&i| self.list[i].picture + pictures <= self.picture)
+            .map(Index)
+            .collect();
+        all.sort_by_key(|index| self.list[index.0].drawn);
+        all
+    }
+
+    /// Destroys images, the last use of which can still be running. `kept` is the same image before and after this.
+    pub fn drop_all(&mut self, recorder: &mut Recorder, gone: &[Index], kept: &mut Option<Index>) {
+        let mut place = 0;
+        let last = kept.take();
+        for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
+            if gone.contains(&Index(number)) {
+                recorder.retire(target.into_garbage());
+                continue;
+            }
+            if last == Some(Index(number)) {
+                *kept = Some(Index(place));
+            }
+            self.list.push(target);
+            place += 1;
+        }
+        // Some may have been refused memory before.
+        for target in &mut self.list {
+            if let Some(sparse) = &mut target.sparse {
+                sparse.retry(&target.place);
+            }
+        }
     }
 
     /// The images other than `index` that have something of its memory that memory does not have.
@@ -473,6 +519,7 @@ impl Target {
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
             drawn: 0,
+            picture: 0,
             stale: true,
             only_here: false,
         })
@@ -507,6 +554,7 @@ impl Target {
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
             drawn: 0,
+            picture: 0,
             stale: true,
             only_here: false,
         };
@@ -779,6 +827,17 @@ impl Target {
                 pixel[depth.clone()].copy_from_slice(&from[..depth.len()]);
             }
         }
+    }
+
+    /// Whether [`Target::store`] can write it to guest memory.
+    pub fn can_be_stored(&self) -> bool {
+        self.sparse.is_some() || self.planes().is_some() && !format::is_decoded(self.shape.format)
+    }
+
+    /// The card's memory that it has.
+    pub fn size(&self) -> u64 {
+        let parts: u64 = self.parts.iter().map(|part| part.size).sum();
+        parts + self.sparse.as_ref().map_or(0, |sparse| sparse.bytes)
     }
 
     fn into_garbage(self) -> Garbage {

@@ -115,6 +115,7 @@ pub fn frames(
 
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
+    println!("images dropped to have room: {}", report.dropped);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
     for (title, counts) in [
