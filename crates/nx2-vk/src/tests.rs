@@ -11,19 +11,24 @@ use nx2_types::{COUNTER_HZ, GpuVa, VAddr};
 
 use super::*;
 
+mod astc;
+mod astc_model;
+mod copies;
 mod draws;
 mod holes;
+mod samplers;
 
 const MEMORY: u64 = 16 << 20;
 /// Where graphics addresses start in the tests.
 const VA: u64 = 0x5_0000_0000;
 
-/// Registers of the 3D engine that a test writes.
-struct State(Vec<u32>);
+/// Registers of the 3D engine that a test writes, and parts of memory that are mapped a second time: where from [`VA`] on,
+/// where in memory, and how many bytes.
+struct State(Vec<u32>, Vec<[u64; 3]>);
 
 impl State {
     fn new() -> Self {
-        let mut state = Self(vec![0; 0x1000]);
+        let mut state = Self(vec![0; 0x1000], Vec::new());
         // The surface clip lets everything through.
         state.set(0xff4, 0xffff << 16).set(0xff8, 0xffff << 16);
         state
@@ -72,8 +77,13 @@ impl EngineState for State {
         (bank == 3 && size != 0).then_some((at, size))
     }
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)> {
-        let at = at.0.checked_sub(VA).filter(|&at| at < MEMORY)?;
-        Some((PAddr(at), MEMORY - at))
+        let at = at.0.checked_sub(VA)?;
+        if at < MEMORY {
+            return Some((PAddr(at), MEMORY - at));
+        }
+        let is_in = |[start, _, size]: &&[u64; 3]| (*start..start + size).contains(&at);
+        let [start, place, size] = self.1.iter().find(is_in)?;
+        Some((PAddr(place + at - start), start + size - at))
     }
     fn page_kind(&self, _: GpuVa) -> u8 {
         0

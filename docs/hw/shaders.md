@@ -88,13 +88,17 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   way back, and on the A750 they take 10% more instructions, and 34% at most. The others are the same as without the rule.
 - **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
   blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
-- **Calls and tables.** A function is translated again for each place that calls it, up to 16 calls deep. A return has to be proven to
-  go back to its call. The targets of `BRX` are read from its table in a constant buffer, so the table is part of what a translation rests on.
+- **Calls and tables.** A call is a jump, and not every one has a return. A return goes to the offset that its register holds, so the
+  registers that returns read are followed from where they are written, also through copies, and a function is translated again for each place that it returns to.
+  Each return is then proven to go there. The targets of `BRX` are read from its table in a constant buffer, so the table is part of what a translation rests on.
 - **Atomics.** 32-bit integers, and float additions through a loop of compare and exchange. Increment, decrement and float addition have no
   counterpart that every host has.
 - **Half floats and directed rounding.** Integer and 32-bit float instructions do both, so no host needs 16-bit floats. A half result is rounded once.
 - **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
   has no such mode, integer instructions do it.
+- **Exact floats or fast ones.** The two lines before this one are true with `HostProfile::exact_floats`, which the tests
+  use. The renderer does without: directed rounding is rounding to the nearest, and a program with any instruction that
+  flushes does so everywhere. In the programs of a race this halves the code.
 - **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
   program adds the rest.
 
@@ -154,7 +158,8 @@ the results, the first two go to one place, and the others to another.
 - **The kind of a texture is the instruction's,** also where the handle names another, as a host can look at a texture in several ways. `TXQ`
   does not say a kind, so there it is the bound one.
 - **The level** of `TEX` comes from the neighbouring pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
-- **Offsets** have to be known numbers, as hosts want that.
+- **Offsets** go to the host as they are when they are known numbers. Others are added to the coordinates: to a texel's numbers for `TLD`, and divided by the size
+  of the first level for `TEX` with `LZ`. For `TLD4`, and for a sample at another level, they are refused.
 
 ### What this rests on
 
@@ -191,13 +196,13 @@ generation. NAK is at commit `f725b21c` of Mesa.
 decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
 them.
 
-**The entry point** is `main`. There are no push constants and no specialization constants.
+**The entry point** is `main`. There are no specialization constants, and push constants only for meshes by address.
 
 **`Environment`.** `header` is the 32 words in front of the program and `instruction(0)` is the first one behind them. `constant` gives a bank's word at the time of the draw: it is
 asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
 have to match the formats of the pipeline.
 
-**`HostProfile`.** What is used today is `subgroup32`, the three float controls and `storage_alignment`. The others may stay at their defaults.
+**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `exact_floats`, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
 
 **Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
 
@@ -208,8 +213,22 @@ have to match the formats of the pipeline.
   their locations, and this belongs to its key.
 - With `needs_subgroup32` the stage needs a required subgroup size of 32, as a compute stage does. The device says in `requiredSubgroupSizeStages` whether it can.
 
-- **On Intel, Mesa before 25.1 cannot do it.** Task and mesh programs there take the address of a descriptor set from a wrong register, and read 0 from every buffer, also in
-  GLSL. The compiler replaces `load_uniform` in `brw_compile_mesh.cpp`, and the address comes as `load_push_constant`. Seen with 25.0.7 on an Arc A750, and right with 26.1.6.
+- **On Intel, Mesa before 25.1 loses the descriptor sets of these stages.** Every buffer reads as 0, also from GLSL, and also a pushed one: the set's address comes
+  as `load_push_constant`, where `brw_compile_mesh.cpp` handles `load_uniform` only. By the source, textures have the same fault, and 24.2.8 has it too. Seen with
+  25.0.7 on an Arc A750, and right with 26.1.6. The way around it is `HostProfile::meshes_by_address`.
+
+**Meshes by address.** With `HostProfile::meshes_by_address`, task and mesh programs have no descriptors, and `Translation::first_row` is set. It needs `bufferDeviceAddress`.
+Ask the driver whether to use it: `driverID` is `INTEL_OPEN_SOURCE_MESA` and `driverVersion` is below 25.1.0. The same modules are right on the A750 with 26.1.6 and on llvmpipe, so
+mistaking the version does no harm there.
+
+- Each draw has a table in a buffer, at a multiple of 16. Row `first_row + n` is for `resources[n]`: the address that the descriptor would start at, as two words with the lower one first, the size
+  in bytes, and 0. Mesh programs have the rows from 0 on, and task programs those from 64 on.
+- The pipeline's layout has 32 bytes of push constants for the task and the mesh stage, of those that the pipeline has. Words 0 and 1 are the table's address, and words 2 and 3 are the same
+  address again. The others are 0. That driver hands on the pushed words two places further than they belong, and the program reads words 2 and 3, so it finds the address either way.
+- The size is the real one. Behind it a read gives 0, and a write does nothing, as the program compares by itself. A constant buffer needs 16 bytes at least; give one that is not bound 16 bytes of 0.
+- The buffers' memory needs `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`, and the buffers `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`. Barriers and lifetimes are as for descriptors.
+- A program with a texture or an image is refused.
+- The set of the stage is empty.
 
 **Left to the pipeline's state,** as the program's position is handed on unchanged:
 
@@ -309,7 +328,7 @@ Guesses:
 - Of task and mesh programs: more than 256 vertices or primitives, clip distances, the regions `PATCH` and `PRIM`, bytes of attributes, and reading its own lines with `SKEW`.
 - Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC` and `PIXLD`.
 - What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
-- Of textures: buffers, several samples, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers, a handle that is put together
+- Of textures: buffers, several samples, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers in `TLD4` and at other levels than the first, a handle that is put together
   from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have.
 - Of images: raw access (`SULD.D`, `SUST.D`), atomics with byte addresses, with floats, or that compare, `INC` and `DEC`, and stores that leave out a component before one that they have.
 - 64-bit floats. The A750 has none, so they need integer instructions.

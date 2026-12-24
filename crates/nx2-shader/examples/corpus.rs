@@ -1,10 +1,11 @@
 //! Translates every program that a recording of graphics work uses, and says what stops those that do not translate.
 //!
-//! `cargo run --release -p nx2-shader --example corpus -- TRACE [--spirv FOLDER]`
+//! `cargo run --release -p nx2-shader --example corpus -- TRACE [--spirv FOLDER] [--by-address]`
 //!
 //! Nothing is drawn. Constants, textures, vertex formats and targets are what the state has at the first draw or launch
 //! with the program. Each program counts once for each stage and content. Modules go to `spirv-val`, when it is there, and
 //! to FOLDER, which has to be outside of the repository, as they come from a game.
+//! `--by-address` is `HostProfile::meshes_by_address`.
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
@@ -177,6 +178,7 @@ struct Corpus {
     contents: HashSet<u64>,
     found: Vec<Found>,
     folder: Option<PathBuf>,
+    by_address: bool,
 }
 
 fn hash(of: &impl Hash) -> u64 {
@@ -247,6 +249,7 @@ impl Corpus {
             special_floats_kept: true,
             formatless_reads: true,
             storage_alignment: 4,
+            meshes_by_address: self.by_address,
             ..HostProfile::default()
         };
         let before = Instant::now();
@@ -398,15 +401,17 @@ impl<R: Renderer> Renderer for Watch<R> {
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let by_address = arguments.last() == Some(&"--by-address");
+    let arguments = &arguments[..arguments.len() - usize::from(by_address)];
     let (file, folder) = match arguments[..] {
         [file] => (file, None),
         [file, "--spirv", folder] => (file, Some(PathBuf::from(folder))),
-        _ => return Err("use: corpus TRACE [--spirv FOLDER]".into()),
+        _ => return Err("use: corpus TRACE [--spirv FOLDER] [--by-address]".into()),
     };
     let open = File::open(file).map_err(|why| format!("{file}: {why}"))?;
     let mut trace =
         TraceReader::new(BufReader::with_capacity(1 << 20, open)).map_err(|why| why.to_string())?;
-    let corpus = Arc::new(Mutex::new(Corpus { folder, ..Corpus::default() }));
+    let corpus = Arc::new(Mutex::new(Corpus { folder, by_address, ..Corpus::default() }));
     let shared = corpus.clone();
     let mut replay = Replay::with_renderer(
         false,

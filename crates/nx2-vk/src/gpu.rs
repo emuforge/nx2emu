@@ -47,6 +47,10 @@ struct Features {
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     input: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
     robust: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    /// Only with [`ext::custom_border_color`].
+    border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
+    /// Only with [`ext::border_color_swizzle`].
+    border_swizzle: vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
 }
 
 impl Features {
@@ -61,8 +65,20 @@ impl Features {
 
     /// Each feature that the renderer needs, by its name.
     fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 36] {
-        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input, robust } =
-            self;
+        let Self {
+            core,
+            v11,
+            v12,
+            v13,
+            clip,
+            dynamic,
+            restart,
+            provoking,
+            divisor,
+            input,
+            robust,
+            ..
+        } = self;
         [
             (&mut core.depth_bias_clamp, "depthBiasClamp"),
             (&mut core.depth_clamp, "depthClamp"),
@@ -226,6 +242,19 @@ pub struct SparseLimits {
     pub space: u64,
 }
 
+/// What a card can do for borders of any colour.
+#[derive(Clone, Copy, Debug)]
+pub struct Borders {
+    /// A sampler does not have to say which format it is for, but for a few formats of 16 bits.
+    pub without_format: bool,
+    /// The order of the channels in a view can be told to the sampler.
+    pub swizzles: bool,
+    /// The sampler finds that out by itself.
+    pub from_image: bool,
+    /// How many of these samplers there can be.
+    pub most: usize,
+}
+
 /// The card, open for use.
 pub struct Gpu {
     pub device: ash::Device,
@@ -245,6 +274,10 @@ pub struct Gpu {
     pub outside: Option<crate::share::Outside>,
     /// For images that have memory only in parts, when the card can.
     pub sparse: Option<SparseLimits>,
+    /// Samplers can take the least or the most of the texels in place of their average.
+    pub reduces: bool,
+    /// For samplers with any border colour, when the card can.
+    pub borders: Option<Borders>,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -263,9 +296,15 @@ unsafe extern "system" fn message(
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     user: *mut c_void,
 ) -> vk::Bool32 {
-    // SAFETY: Vulkan gives a valid structure with a text that ends in 0, and `user` is the `Messages` of `Gpu`, which
+    // SAFETY: Vulkan gives a valid structure with texts that end in 0, and `user` is the `Messages` of `Gpu`, which
     // lives until the instance is gone.
     let (text, messages) = unsafe {
+        // Programs may give colours that no target takes. Vulkan drops them, and the layer warns.
+        let name = (*data).p_message_id_name;
+        let unused = c"Undefined-Value-ShaderOutputNotConsumed-DynamicRendering";
+        if !name.is_null() && CStr::from_ptr(name) == unused {
+            return vk::FALSE;
+        }
         let text = (*data).p_message;
         let text = if text.is_null() {
             String::new()
@@ -341,6 +380,8 @@ struct Card {
     /// The UUIDs of the device and the driver, when it can share.
     shares: Option<[[u8; 16]; 2]>,
     sparse: Option<SparseLimits>,
+    reduces: bool,
+    borders: Option<Borders>,
     missing: Vec<String>,
 }
 
@@ -382,7 +423,9 @@ impl Card {
         let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
         let lacks = EXTENSIONS.iter().filter(|name| new && !has(name));
         missing.extend(lacks.map(|name| name.to_string_lossy().into_owned()));
-        let mut parts = false;
+        let has_border = has(ext::custom_border_color::NAME);
+        let has_swizzle = has_border && has(ext::border_color_swizzle::NAME);
+        let (mut parts, mut reduces, mut borders) = (false, false, None);
         if missing.is_empty() {
             let mut all = Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -396,15 +439,36 @@ impl Card {
                 .push_next(&mut all.divisor)
                 .push_next(&mut all.input)
                 .push_next(&mut all.robust);
+            if has_border {
+                features = features.push_next(&mut all.border);
+            }
+            if has_swizzle {
+                features = features.push_next(&mut all.border_swizzle);
+            }
             // SAFETY: as above. The card has the extensions whose structures are in the chain.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
             all.core = features.features;
             parts = Features::sparse(&mut all.core).iter().all(|has| **has != vk::FALSE);
+            reduces = all.v12.sampler_filter_minmax != vk::FALSE;
+            borders = (all.border.custom_border_colors != vk::FALSE).then_some(Borders {
+                without_format: all.border.custom_border_color_without_format != vk::FALSE,
+                swizzles: all.border_swizzle.border_color_swizzle != vk::FALSE,
+                from_image: all.border_swizzle.border_color_swizzle_from_image != vk::FALSE,
+                most: 0,
+            });
             for (has, feature) in all.needed() {
                 if *has == vk::FALSE {
                     missing.push(feature.to_owned());
                 }
             }
+        }
+
+        if let Some(borders) = &mut borders {
+            let mut most = vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut most);
+            // SAFETY: as above. The card has the extension whose structure is in the chain.
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+            borders.most = most.max_custom_border_color_samplers as usize;
         }
 
         // What the console's 3D class allows.
@@ -457,6 +521,8 @@ impl Card {
             shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
                 .then_some(uuids),
             sparse,
+            reduces,
+            borders,
             missing,
         })
     }
@@ -538,6 +604,8 @@ impl Gpu {
                 Ok(Self {
                     outside,
                     sparse: card.sparse,
+                    reduces: card.reduces,
+                    borders: card.borders,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     host: card.host,
@@ -613,16 +681,20 @@ impl Gpu {
             .queue_priorities(&priorities)];
         let budget = card.has_budget.then_some(ext::memory_budget::NAME);
         let sharing = card.shares.iter().flat_map(|_| SHARING);
-        let names: Vec<_> =
-            EXTENSIONS.into_iter().chain(budget).chain(sharing).map(CStr::as_ptr).collect();
+        let border = card.borders.map(|_| ext::custom_border_color::NAME);
+        let swizzle = card.borders.filter(|borders| borders.swizzles);
+        let swizzle = swizzle.map(|_| ext::border_color_swizzle::NAME);
+        let more = budget.into_iter().chain(sharing).chain(border).chain(swizzle);
+        let names: Vec<_> = EXTENSIONS.into_iter().chain(more).map(CStr::as_ptr).collect();
         let mut on = Features::default();
+        on.v12.sampler_filter_minmax = card.reduces.into();
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
         }
         if card.sparse.is_some() {
             Features::sparse(&mut on.core).into_iter().for_each(|feature| *feature = vk::TRUE);
         }
-        let info = vk::DeviceCreateInfo::default()
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&names)
             .enabled_features(&on.core)
@@ -636,6 +708,16 @@ impl Gpu {
             .push_next(&mut on.divisor)
             .push_next(&mut on.input)
             .push_next(&mut on.robust);
+        if let Some(borders) = card.borders {
+            on.border.custom_border_colors = vk::TRUE;
+            on.border.custom_border_color_without_format = borders.without_format.into();
+            info = info.push_next(&mut on.border);
+            if borders.swizzles {
+                on.border_swizzle.border_color_swizzle = vk::TRUE;
+                on.border_swizzle.border_color_swizzle_from_image = borders.from_image.into();
+                info = info.push_next(&mut on.border_swizzle);
+            }
+        }
         // SAFETY: the card has the queue family, the features and the extensions, as was checked above.
         let device = unsafe { instance.create_device(card.physical, &info, None) }
             .named("vkCreateDevice")?;

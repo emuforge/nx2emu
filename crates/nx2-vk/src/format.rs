@@ -118,13 +118,68 @@ pub fn srgb(format: vk::Format) -> Option<vk::Format> {
     })
 }
 
-/// Pixels in a block of a compressed format to each side. 1 for others.
-pub fn block(format: vk::Format) -> u32 {
+/// Whether its colours are in sRGB.
+pub fn is_srgb(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::BC1_RGBA_SRGB_BLOCK
+            | F::BC2_SRGB_BLOCK
+            | F::BC3_SRGB_BLOCK
+            | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// The width and height of a block of an ASTC format.
+fn astc(format: vk::Format) -> Option<[u32; 2]> {
+    use vk::Format as F;
+    Some(match format {
+        F::ASTC_4X4_UNORM_BLOCK => [4, 4],
+        F::ASTC_5X4_UNORM_BLOCK => [5, 4],
+        F::ASTC_5X5_UNORM_BLOCK => [5, 5],
+        F::ASTC_6X5_UNORM_BLOCK => [6, 5],
+        F::ASTC_6X6_UNORM_BLOCK => [6, 6],
+        F::ASTC_8X5_UNORM_BLOCK => [8, 5],
+        F::ASTC_8X6_UNORM_BLOCK => [8, 6],
+        F::ASTC_8X8_UNORM_BLOCK => [8, 8],
+        F::ASTC_10X5_UNORM_BLOCK => [10, 5],
+        F::ASTC_10X6_UNORM_BLOCK => [10, 6],
+        F::ASTC_10X8_UNORM_BLOCK => [10, 8],
+        F::ASTC_10X10_UNORM_BLOCK => [10, 10],
+        F::ASTC_12X10_UNORM_BLOCK => [12, 10],
+        F::ASTC_12X12_UNORM_BLOCK => [12, 12],
+        _ => return None,
+    })
+}
+
+/// The width and height in pixels of a block of a compressed format. 1 for others.
+pub fn block(format: vk::Format) -> [u32; 2] {
     if (vk::Format::BC1_RGB_UNORM_BLOCK..=vk::Format::BC7_SRGB_BLOCK).contains(&format) {
-        4
+        [4, 4]
     } else {
-        1
+        astc(format).unwrap_or([1, 1])
     }
+}
+
+/// The format that views of an image name. ASTC is decoded.
+pub fn on_card(format: vk::Format) -> vk::Format {
+    if is_decoded(format) { vk::Format::R8G8B8A8_UNORM } else { format }
+}
+
+/// The same for an image that was encoded again, as BC3.
+pub fn encoded(format: vk::Format) -> vk::Format {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => vk::Format::BC3_UNORM_BLOCK,
+        vk::Format::R8G8B8A8_SRGB => vk::Format::BC3_SRGB_BLOCK,
+        other => other,
+    }
+}
+
+/// Whether the card's image has other bytes than the console's.
+pub fn is_decoded(format: vk::Format) -> bool {
+    astc(format).is_some()
 }
 
 /// The aspects of a format.
@@ -155,6 +210,7 @@ pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
         | F::BC6H_UFLOAT_BLOCK
         | F::BC6H_SFLOAT_BLOCK
         | F::BC7_UNORM_BLOCK => 16,
+        format if is_decoded(format) => 16,
         F::R32G32B32A32_SFLOAT | F::R32G32B32A32_SINT | F::R32G32B32A32_UINT => 16,
         F::R16G16B16A16_UNORM
         | F::R16G16B16A16_SNORM

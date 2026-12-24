@@ -1,22 +1,25 @@
 //! A core: runs generated code, and gives everything else to the interpreter.
 
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, LazyLock};
 
-use nx2_cpu::{Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, atomic_access};
+use nx2_cpu::{
+    Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, patterns,
+};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
+use crate::trace::Trace;
 use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_SVC, LONGEST, can, ends_a_block, supported,
+    EXIT_SVC, can,
 };
 use crate::{Counts, check};
 
-/// No exception traps, numbers round to the nearest, and denormal ones are kept.
+/// No exception traps, and denormal numbers are kept.
 const MXCSR: u64 = 0x1f80;
 
 pub struct Core {
@@ -28,6 +31,31 @@ pub struct Core {
     decoder: Decoder,
     pub counts: Arc<Counts>,
     check: bool,
+}
+
+/// MXCSR for generated code. The modes 1 and 2 of rounding are the other way around in FPCR. When small numbers are to be
+/// zero, the host does that for results, and one as an operand is an exception, for the interpreter.
+fn control(fpcr: u32) -> u64 {
+    let rounding = [0, 2, 1, 3][(fpcr >> 22 & 3) as usize] << 13;
+    let small = if fpcr >> 24 & 1 == 1 { 0x8100 } else { 0 };
+    (MXCSR | rounding) ^ small
+}
+
+/// All operations, by their numbers.
+static OPERATIONS: LazyLock<Vec<Op>> = LazyLock::new(|| {
+    let mut all: Vec<Op> = patterns().map(|(op, ..)| op).collect();
+    all.sort_by_key(|&op| op as usize);
+    all.dedup();
+    assert!(all.iter().enumerate().all(|(n, &op)| op as usize == n), "each has a pattern");
+    all
+});
+
+/// An [`Outside`](crate::translate::Outside).
+unsafe extern "C" fn outside(t: *mut ThreadContext, counts: *const Counts, op: usize, word: u32) {
+    // SAFETY: generated code gives what it got from `run_code`, which has both while the code runs.
+    let (t, counts) = unsafe { (&mut *t, &*counts) };
+    counts.interpreted[op].fetch_add(1, Relaxed);
+    assert!(arithmetic(t, OPERATIONS[op], word), "{:?} is no arithmetic", OPERATIONS[op]);
 }
 
 /// An [`Atomic`](crate::translate::Atomic).
@@ -83,28 +111,17 @@ impl Core {
         self.table.leave();
     }
 
-    fn word(&self, pc: u64) -> Option<u32> {
+    pub fn word(&self, pc: u64) -> Option<u32> {
         let mut word = [0; 4];
         self.space.fetch(VAddr(pc), &mut word).ok()?;
         Some(u32::from_le_bytes(word))
     }
 
     /// The instructions of the block at `pc`. Without any, the first one is for the interpreter.
-    pub fn words(&self, pc: u64) -> Vec<u32> {
-        let mut words = Vec::new();
-        while words.len() < LONGEST {
-            let Some(word) = self.word(pc.wrapping_add(4 * words.len() as u64)) else { break };
-            let Some(op) = supported(word) else { break };
-            // An exclusive store works only once, and the mode that checks does everything twice.
-            if self.check && matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp) {
-                break;
-            }
-            words.push(word);
-            if ends_a_block(op) {
-                break;
-            }
-        }
-        words
+    pub fn trace(&self, pc: u64) -> Trace {
+        // An exclusive store works only once, and the mode that checks does everything twice.
+        let once = |op| matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp);
+        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check)
     }
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
@@ -113,11 +130,12 @@ impl Core {
         // Generated code takes it for a signed number.
         let given = (*budget).min(i64::MAX as u64);
         self.table.budget().store(given, Relaxed);
-        self.table.control().store(MXCSR, Relaxed);
+        self.table.control().store(control(t.fpcr), Relaxed);
+        self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, &self.space);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
-            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.words(pc)));
+            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.trace(pc)));
         // The view is that of `self.space`, which lives as long as `self`.
         let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
         let running = Running {
@@ -140,11 +158,11 @@ impl Core {
             EXIT_LINK => return Back::GoOn(Some(number)),
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
-                let (place, block, words) = self.cache.place(stopped.code);
-                place.restore(t, &stopped.pool, stopped.flags);
-                t.pc = block + 4 * u64::from(place.index);
+                let (place, pc, length) = self.cache.place(stopped.code);
+                place.restore(t, &stopped);
+                t.pc = pc;
                 // The block has counted all of its instructions at its start.
-                *budget += words as u64 - u64::from(place.index);
+                *budget += length as u64 - u64::from(place.index);
             }
             EXIT_ATOMIC => *budget += u64::from((number >> 8) - (number & 0xff)),
             _ => {}

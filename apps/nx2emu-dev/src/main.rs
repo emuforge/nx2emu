@@ -19,18 +19,22 @@ const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
-                          [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
+                          [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card NAME] [--validate]]
                           [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
                                what a player, from 0, holds from a time on, with the bits of the buttons in hex.
                                --times writes when the clock starts and when a picture is handed over.
-                               --sound writes a WAV. --threads says at the end what the game's threads wait for
+                               --sound writes a WAV. --threads says at the end what the game's threads wait for.
+                               --steps writes each draw and launch from picture N on to steps.txt, which is slow,
+                               and all programs to the folder programs
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
-     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
-                               draws it and writes each picture that is shown as a PNG";
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE]
+                          [--no-validation] [--strict]
+                               draws it and writes each picture that is shown as a PNG, and says when it came.
+                               For times, take --no-validation";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -64,7 +68,8 @@ fn mount(file: &Path) -> Result<(), String> {
 }
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
-    let (mut strict, mut folder, mut card) = (false, None, None);
+    let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
+    let mut validation = true;
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -79,12 +84,20 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 card = Some(*name);
                 rest
             }
+            ["--steps", number, rest @ ..] => {
+                steps = Some(number.parse().map_err(|_| USAGE.to_owned())?);
+                rest
+            }
+            ["--no-validation", rest @ ..] => {
+                validation = false;
+                rest
+            }
             _ => return Err(USAGE.into()),
         };
     }
     match folder {
-        Some(folder) => replay::frames(file, strict, folder, card),
-        None if card.is_none() => replay::replay(file, strict),
+        Some(folder) => replay::frames(file, strict, folder, card, steps, validation),
+        None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
     }
 }
@@ -93,6 +106,7 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
     let mut counts = None;
     let mut sound = None;
+    let mut steps = None;
     let mut threads = false;
     let (mut folder, mut every, mut card, mut inputs) =
         (None, 60, nx2_vk::Options::default(), None);
@@ -124,6 +138,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 machine.times = Some(nx2_core::Times::new(Path::new(*name))?);
                 rest
             }
+            ["--steps", number, rest @ ..] => {
+                steps = Some(number.parse().map_err(|_| USAGE)?);
+                rest
+            }
             ["--every", number, rest @ ..] => {
                 every = number.parse().ok().filter(|number| *number > 0).ok_or(USAGE)?;
                 rest
@@ -140,8 +158,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             [which @ ("--jit" | "--check-jit"), rest @ ..] => {
                 let options =
                     nx2_jit::Options { check: *which == "--check-jit", ..Default::default() };
-                let jit = nx2_jit::Jit::new(options)
-                    .ok_or("the processor has no BMI1, BMI2, LZCNT, SSE4.1 or FMA")?;
+                let jit = nx2_jit::Jit::new(options).ok_or(
+                    "the processor has no BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2 or FMA",
+                )?;
                 counts = Some(jit.counts());
                 machine.cpu = Some(Box::new(move |space, clock| jit.core(space, clock)));
                 rest
@@ -162,7 +181,7 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
         };
     }
     let title = nx2_core::open(file).map_err(|why| why.to_string())?;
-    let pictures = folder.map(|folder| Pictures::new(folder, every)).transpose()?;
+    let pictures = folder.map(|folder| Pictures::new(folder, every, steps)).transpose()?;
     if let Some(pictures) = &pictures {
         let log = std::sync::Arc::new(|line: &str| eprintln!("{line}"));
         machine.drawing = Drawing::Card(card, pictures.watcher(), log);

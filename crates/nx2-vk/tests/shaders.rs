@@ -221,7 +221,8 @@ fn evaluate(world: &World) -> Vec<u32> {
 /// The same, with a change to the program first.
 fn evaluate_with(world: &World, change: impl FnOnce(&mut Program)) -> Vec<u32> {
     let mut world = world.clone();
-    let mut program = lift::lift(Stage::Compute, &mut world).expect("the program can be lifted");
+    let mut program =
+        lift::lift(Stage::Compute, &mut world, true).expect("the program can be lifted");
     change(&mut program);
     let place = |lane| Place { local: [lane as u32, 0, 0], group: [0; 3] };
     let places: Vec<Place> = (0..LANES).map(place).collect();
@@ -308,6 +309,8 @@ struct Gpu {
     meshes: Option<ash::ext::mesh_shader::Device>,
     /// A driver of Mesa's that was seen to have the faults of `said_otherwise`.
     has_faults: bool,
+    /// Whether buffers have addresses.
+    has_addresses: bool,
     /// Whether task and mesh programs can read a descriptor. On Intel, Mesa before 25.1 takes the set's address from a wrong register.
     has_mesh_sets: bool,
 }
@@ -391,8 +394,11 @@ impl Gpu {
             .push_next(&mut driver);
         let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
-        let mut features =
-            vk::PhysicalDeviceFeatures2::default().push_next(&mut control).push_next(&mut mesh);
+        let mut addresses = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut control)
+            .push_next(&mut mesh)
+            .push_next(&mut addresses);
         let given;
         // SAFETY: the device is one of this instance, which is of version 1.3.
         let (families, memory) = unsafe {
@@ -435,6 +441,7 @@ impl Gpu {
             denormals_flushed: controls.shader_denorm_flush_to_zero_float32 != 0,
             formatless_reads,
             special_floats_kept: controls.shader_signed_zero_inf_nan_preserve_float32 != 0,
+            exact_floats: true,
             storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
             ..HostProfile::default()
         };
@@ -454,6 +461,9 @@ impl Gpu {
             .shader_demote_to_helper_invocation(true);
         let mut draws =
             vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+        let has_addresses = addresses.buffer_device_address != 0;
+        let mut addresses =
+            vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
         let has_meshes = mesh.task_shader != 0 && mesh.mesh_shader != 0;
         let mut mesh =
             vk::PhysicalDeviceMeshShaderFeaturesEXT::default().task_shader(true).mesh_shader(true);
@@ -465,6 +475,9 @@ impl Gpu {
         }
         if version >= vk::API_VERSION_1_3 {
             info = info.push_next(&mut rendering).push_next(&mut demote).push_next(&mut draws);
+        }
+        if has_addresses {
+            info = info.push_next(&mut addresses);
         }
         if subgroup32 {
             info = info.push_next(&mut control);
@@ -483,6 +496,7 @@ impl Gpu {
             meshes,
             is_llvmpipe,
             has_faults,
+            has_addresses,
             has_mesh_sets,
             _entry: entry,
             instance,
@@ -507,9 +521,14 @@ impl Gpu {
             let kind = kinds.iter().enumerate().position(|(at, kind)| {
                 needs.memory_type_bits >> at & 1 != 0 && kind.property_flags.contains(wanted)
             });
-            let info = vk::MemoryAllocateInfo::default()
+            let mut addressed = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
                 .memory_type_index(kind.expect("memory that both sides see") as u32);
+            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+                info = info.push_next(&mut addressed);
+            }
             let memory = self.device.allocate_memory(&info, None).expect("memory");
             self.device.bind_buffer_memory(buffer, memory, 0).expect("memory for the buffer");
             let to = self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty());
@@ -518,6 +537,15 @@ impl Gpu {
             self.device.unmap_memory(memory);
             Buffer { buffer, memory, size }
         }
+    }
+
+    /// A buffer with an address.
+    fn addressed(&self, words: &[u32]) -> (Buffer, u64) {
+        let buffer = self.buffer(words, vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer);
+        // SAFETY: the buffer and its memory were made for this, and the device has the feature.
+        let address = unsafe { self.device.get_buffer_device_address(&info) };
+        (buffer, address)
     }
 
     /// Runs one workgroup, and gives what the output has after it.
@@ -1781,12 +1809,17 @@ struct Drawn {
     of_primitives: Option<[u32; 32]>,
 }
 
+/// Where memory has the bank once more, and where the bank has this address.
+const MEMORY: u64 = 0x5_0000_0000;
+const POINTER: u32 = 0x20;
+
 impl Memory for Drawn {
     fn constant(&mut self, _: u8, offset: u32) -> u32 {
         self.bank.get(offset as usize / 4).copied().unwrap_or(0)
     }
-    fn load(&mut self, _: u64, _: u8) -> Option<u32> {
-        None
+    fn load(&mut self, address: u64, _: u8) -> Option<u32> {
+        let offset = u32::try_from(address.checked_sub(MEMORY)?).ok()?;
+        Some(Memory::constant(self, 0, offset))
     }
     fn store(&mut self, _: u64, _: u8, _: u32) -> bool {
         false
@@ -1810,8 +1843,8 @@ impl Environment for Drawn {
         }
         Some((*KINDS.get(number)?, TexelKind::Float))
     }
-    fn is_pointer(&mut self, _: u32, _: u32) -> bool {
-        false
+    fn is_pointer(&mut self, _: u32, offset: u32) -> bool {
+        offset == POINTER
     }
     fn compute(&self) -> ComputeSizes {
         ComputeSizes::default()
@@ -1863,12 +1896,45 @@ impl Gpu {
         };
         let device = &self.device;
         let mut bank = bank.to_vec();
+        let ends = bank.len();
         bank.resize(0x1_0000 / 4, 0);
         let vertices =
             if let What::Triangle(vertices) = what { *vertices } else { &[[[0; 4]; 3]; 3] };
         let vertices: Vec<u32> = vertices.iter().flatten().flatten().copied().collect();
-        let constants = self.buffer(&bank, vk::BufferUsageFlags::UNIFORM_BUFFER);
+        let usage = vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;
+        let constants = self.buffer(&bank, usage);
         let vertices = self.buffer(&vertices, vk::BufferUsageFlags::VERTEX_BUFFER);
+        // The buffers of programs that read them by address, and a table of them. Behind each buffer are ones, which nobody reads.
+        let mut by_address = Vec::new();
+        let mut table = vec![0; 4 * 128];
+        for (_, shader) in shaders {
+            let first = shader.first_row.unwrap_or(0) as usize;
+            let resources = shader.resources.iter().filter(|_| shader.first_row.is_some());
+            for (row, resource) in
+                table.as_chunks_mut::<4>().0.iter_mut().skip(first).zip(resources)
+            {
+                // No more than there is, and no more than is read.
+                let words = match resource {
+                    Resource::ConstantBuffer { size, .. } => ends.min(*size as usize / 4),
+                    Resource::StorageBuffer { offset: POINTER, .. } => ends,
+                    other => panic!("{other:?} is not in a draw"),
+                };
+                let mut words = bank[..words].to_vec();
+                words.resize(words.len().next_multiple_of(4), 0);
+                let size = words.len() as u32 * 4;
+                words.extend([!0; 64]);
+                let (buffer, address) = self.addressed(&words);
+                row.copy_from_slice(&[address as u32, (address >> 32) as u32, size, 0]);
+                by_address.push(buffer);
+            }
+        }
+        let mut pushed = [0_u32; 8];
+        if !by_address.is_empty() {
+            let (buffer, address) = self.addressed(&table);
+            by_address.push(buffer);
+            let address = [address as u32, (address >> 32) as u32];
+            pushed[..4].copy_from_slice(&[address, address].concat());
+        }
         let pixels = SIDE * SIDE;
         let sizes = [pixels * 4, pixels * 4, pixels];
         let results =
@@ -1970,9 +2036,13 @@ impl Gpu {
                     Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
                     Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     Resource::Image { .. } => vk::DescriptorType::STORAGE_IMAGE,
+                    Resource::StorageBuffer { offset: POINTER, .. } => {
+                        vk::DescriptorType::STORAGE_BUFFER
+                    }
                     other => panic!("{other:?} is not in a draw"),
                 };
-                shader.resources.iter().map(kind).collect()
+                let resources = shader.resources.iter().filter(|_| shader.first_row.is_none());
+                resources.map(kind).collect()
             };
             let kinds: Vec<_> = shaders.iter().map(kinds_of).collect();
             // A set for each stage.
@@ -1991,7 +2061,15 @@ impl Gpu {
                 device.create_descriptor_set_layout(&info, None).expect("a layout")
             };
             let layouts: Vec<_> = (0..shaders.len()).map(set_layout).collect();
-            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            let of_meshes = shaders.iter().zip(&flags).filter(|((_, s), _)| s.first_row.is_some());
+            let of_meshes =
+                of_meshes.fold(vk::ShaderStageFlags::empty(), |all, (_, &one)| all | one);
+            let constants_pushed =
+                [vk::PushConstantRange::default().stage_flags(of_meshes).size(32)];
+            let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            if !of_meshes.is_empty() {
+                info = info.push_constant_ranges(&constants_pushed);
+            }
             let layout = device.create_pipeline_layout(&info, None).expect("a pipeline layout");
             let binding = [vk::VertexInputBindingDescription {
                 binding: 0,
@@ -2050,9 +2128,12 @@ impl Gpu {
                 device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None);
             let pipeline = pipelines.expect("a pipeline")[0];
 
-            let sizes =
-                [vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::COMBINED_IMAGE_SAMPLER]
-                    .map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 8 });
+            let sizes = [
+                vk::DescriptorType::UNIFORM_BUFFER,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ]
+            .map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 8 });
             let info = vk::DescriptorPoolCreateInfo::default().max_sets(3).pool_sizes(&sizes);
             let descriptors = device.create_descriptor_pool(&info, None).expect("descriptors");
             let info = vk::DescriptorSetAllocateInfo::default()
@@ -2077,7 +2158,7 @@ impl Gpu {
                         .dst_set(set)
                         .dst_binding(binding)
                         .descriptor_type(kind);
-                    let write = if kind == vk::DescriptorType::UNIFORM_BUFFER {
+                    let write = if texture.is_none() {
                         write.buffer_info(&buffer)
                     } else {
                         write.image_info(&image)
@@ -2147,6 +2228,10 @@ impl Gpu {
             device.cmd_bind_pipeline(list, graphics, pipeline);
             device.cmd_bind_descriptor_sets(list, graphics, layout, 0, &sets, &[]);
             device.cmd_bind_vertex_buffers(list, 0, &[vertices.buffer], &[0]);
+            if !of_meshes.is_empty() {
+                let bytes: Vec<u8> = pushed.iter().flat_map(|word| word.to_ne_bytes()).collect();
+                device.cmd_push_constants(list, layout, of_meshes, 0, &bytes);
+            }
             match (what, &self.meshes) {
                 (What::Meshes(count), Some(meshes)) => {
                     meshes.cmd_draw_mesh_tasks(list, *count, 1, 1)
@@ -2204,7 +2289,7 @@ impl Gpu {
                 device.destroy_image(image, None);
                 device.free_memory(memory, None);
             }
-            for buffer in results.iter().chain([&constants, &vertices]) {
+            for buffer in results.iter().chain([&constants, &vertices]).chain(&by_address) {
                 device.destroy_buffer(buffer.buffer, None);
                 device.free_memory(buffer.memory, None);
             }
@@ -2519,6 +2604,25 @@ fn textures() {
                 let (x, y) = (x / 2, y / 2);
                 let moved = |part| texel(0, (x + 1).min(3), y.saturating_sub(1), 0, part);
                 [moved(0), moved(1), moved(2), moved(3), 0.0, 0.0, 0.0, 0.0]
+            },
+        ),
+        (
+            "2D with offsets that depend on the place: 0 or 1, and 0 or -1",
+            "SHF.L.U32 R26, R25, 0x4, RZ
+            LOP3 R26, PT, R26, 0x10, RZ, 0xc0, !PT
+            IMAD.U32 R26, PT, R26, 0xf, RZ, !PT
+            LOP3 R30, PT, R24, 0x1, RZ, 0xc0, !PT
+            IADD3 R26, PT, PT, R26, R30, RZ, !PT, !PT
+            TEX.2D.LZ.AOFFI R0, R2, PT, R20, R26, c[0x0][0x48], mask=0xf
+            LOP3 R30, PT, R24, 0x2, RZ, 0xc0, !PT
+            SHF.R.U32.HI R30, RZ, 0x1, R30
+            IMAD.U32 R26, PT, R30, 0xf, RZ, !PT
+            TLD.2D.LZ.AOFFI R4, R6, PT, R24, R26, c[0x0][0x48], mask=0xf",
+            |x, y| {
+                let (x, y) = (x / 2, y / 2);
+                let one = |part| texel(0, (x + x % 2).min(3), y - y % 2, 0, part);
+                let other = |part| texel(0, x - x / 2, y, 0, part);
+                [one(0), one(1), one(2), one(3), other(0), other(1), other(2), other(3)]
             },
         ),
         (

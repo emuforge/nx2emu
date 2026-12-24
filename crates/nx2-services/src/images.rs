@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use nx2_gpu::{Layer, SYNCPOINTS, SpaceId, Syncpoints};
 use nx2_mem::AddressSpace;
 use nx2_types::{Fence, GpuVa, PAddr, ResultCode, VAddr};
+use nx2_video::Picture;
 
 use crate::framework::Call;
 use crate::saves::lock;
 use crate::spaces::{Hold, Spaces, codes};
-use crate::video::Picture;
 
 /// Pieces of memory, and images, that a session of the server can have.
 const MOST: usize = 0x1_0000;
@@ -226,8 +226,14 @@ impl Images {
         id: u32,
         spaces: &Spaces,
         (handle, offset, size): (u32, u64, u64),
+        (caller, at): (&AddressSpace, u64),
     ) -> Result<(), ResultCode> {
-        self.bind(id, spaces.part(handle, offset, size)?, None)
+        let pieces = spaces.part(handle, offset, size)?;
+        // The game's address for it comes along. The handle decides, should the two not agree.
+        let there = at.checked_add(size).and_then(|end| end.checked_sub(1));
+        let there = there.and_then(|last| crate::spaces::pieces(caller, at, last).ok());
+        let place = (there.as_ref() == Some(&pieces)).then(|| (caller.clone(), VAddr(at)));
+        self.bind(id, pieces, place)
     }
 
     pub fn add_pool(&self, wish: Wish, count: u32, memory: u32) -> Result<u32, ResultCode> {
@@ -631,5 +637,26 @@ mod tests {
         assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (1, 1));
         first.into_iter().for_each(|released| released());
         assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (0, 3));
+    }
+
+    /// A handle's memory gets the pictures of a movie where the game has it, and the handle decides where that is.
+    #[test]
+    fn a_movie_in_memory_of_a_handle() {
+        let Setup { kernel, spaces, .. } = setup();
+        let handle = add_memory(&kernel, &spaces, AT, AT + 0x7fff);
+        let images = Images::default();
+        let memory = images.add_memory(0x4000).expect("there is room");
+        let mut wish = Wish::default();
+        (wish[1], wish[2]) = (1, 1 << 16 | 1);
+        let id = images.add_video(wish, 1, memory).expect("it fits");
+        let picture = Picture { width: 2, height: 2, luma: vec![7; 4], color: vec![8; 2] };
+        assert!(!images.video(id).expect("it is there").write(&picture));
+        for (at, there) in [(AT + 0x1000, true), (AT, false), (0, false), (u64::MAX, false)] {
+            let part = (handle, 0x1000, 0x4000);
+            images.bind_part(memory, &spaces, part, (&kernel.space, at)).expect("it fits");
+            assert_eq!(images.video(id).expect("it is there").write(&picture), there);
+        }
+        assert_eq!(crate::testing::memory(&kernel, 0x1000, 3), [7, 7, 0]);
+        assert_eq!(crate::testing::memory(&kernel, 0, 3), [0; 3]);
     }
 }

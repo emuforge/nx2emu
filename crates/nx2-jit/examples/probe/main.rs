@@ -2,15 +2,16 @@
 //!
 //! ```text
 //! probe compare COUNT [FILE...]
-//! probe work jit|interpreter ROUNDS
+//! probe work jit|interpreter integers|maths ROUNDS
 //! ```
 //!
 //! `compare` makes COUNT blocks from random instructions, always the same ones. FILE is from the `blocks` example. No code
 //! or memory of it is ever printed: only counts, and operations by their names. `work` runs a program of our own
-//! (`work.c`), for `perf stat -e instructions:u,cycles:u`. For a game, `nx2emu-dev boot` has `--jit` and `--check-jit`.
+//! (`work.c` or `maths.c`), for `perf stat -e instructions:u,cycles:u`. For a game, `nx2emu-dev boot` has `--jit` and `--check-jit`.
 
 #[path = "../../tests/blocks/made.rs"]
 mod made;
+mod maths;
 mod work;
 
 use std::sync::Arc;
@@ -58,17 +59,22 @@ fn read_file(path: &str) -> Vec<Block> {
 const PART: usize = 10_000;
 
 /// Runs `work.c`, and gives what it leaves behind.
-fn work(jit: Option<&Jit>, rounds: u64) {
+fn work(jit: Option<&Jit>, program: &str, rounds: u64) {
+    let (start, words) = match program {
+        "integers" => (work::START, &work::WORDS[..]),
+        "maths" => (maths::START, &maths::WORDS[..]),
+        _ => panic!("integers or maths"),
+    };
     let space = AddressSpace::new(PhysicalMemory::new(0x4000), 39);
     space.map(VAddr(0x1000), PAddr(0), 0x1000, Permission::RX).expect("the code");
     space.map(VAddr(0x2000), PAddr(0x1000), 0x3000, Permission::RW).expect("the data");
-    let code: Vec<u8> = work::WORDS.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     space.memory().copy_in(PAddr(0), &code);
     let mut cpu: Box<dyn Cpu> = match jit {
         Some(jit) => jit.core(&space, Arc::new(Still)),
         None => Box::new(Interpreter::new(space.clone(), Arc::new(Still))),
     };
-    let mut t = ThreadContext { pc: work::START, sp: 0x5000, ..Default::default() };
+    let mut t = ThreadContext { pc: start, sp: 0x5000, ..Default::default() };
     (t.x[0], t.x[1]) = (0x2000, rounds);
     let exit = loop {
         let exit = cpu.run(&mut t, 100_000);
@@ -82,7 +88,7 @@ fn work(jit: Option<&Jit>, rounds: u64) {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let jit = Jit::new(Options::default()).expect("a processor with BMI1, BMI2 and LZCNT");
+    let jit = Jit::new(Options::default()).expect("a processor that the recompiler is for");
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["compare", count, ref files @ ..] => {
             let (count, mut sums): (usize, _) =
@@ -93,17 +99,27 @@ fn main() {
                 made::compare(&jit, &blocks, &mut sums);
             }
             println!("made here: {sums}\n{}", jit.counts());
+            let mut sums = made::Sums::default();
+            for (seed, first) in (1000..).zip((0..count / 4).step_by(PART)) {
+                let programs = made::programs(seed, PART.min(count / 4 - first));
+                made::compare_programs(&jit, &programs, &mut sums);
+                let loops = made::loops(seed, PART.min(count / 4 - first));
+                made::compare_programs(&jit, &loops, &mut sums);
+            }
+            println!("programs: {sums}");
             for file in files {
                 let mut sums = made::Sums::default();
                 made::compare(&jit, &read_file(file), &mut sums);
                 println!("recorded: {sums}");
             }
         }
-        ["work", "interpreter", rounds] => work(None, rounds.parse().expect("a number")),
-        ["work", "jit", rounds] => {
-            work(Some(&jit), rounds.parse().expect("a number"));
+        ["work", "interpreter", program, rounds] => {
+            work(None, program, rounds.parse().expect("a number"));
+        }
+        ["work", "jit", program, rounds] => {
+            work(Some(&jit), program, rounds.parse().expect("a number"));
             println!("{}", jit.counts());
         }
-        _ => panic!("compare COUNT [FILE...], or work jit|interpreter ROUNDS"),
+        _ => panic!("compare COUNT [FILE...], or work jit|interpreter integers|maths ROUNDS"),
     }
 }

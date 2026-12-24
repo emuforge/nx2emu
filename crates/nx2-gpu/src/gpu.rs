@@ -300,6 +300,13 @@ fn first_state(registers: &mut [u32]) {
     set(0x15cc, 1 << 16);
     set(0xdac, 0x1b02);
     set(0xdb0, 0x1b02);
+    bind_stages(registers);
+}
+
+/// Gives each program the constant buffers of its stage (SET_PIPELINE_BINDING), as programs expect that never set it.
+/// Lichii always takes the stage's.
+fn bind_stages(registers: &mut [u32]) {
+    (2..6).for_each(|pipeline| registers[0x804 + pipeline * 16] = pipeline as u32 - 1);
 }
 
 impl Channel {
@@ -683,6 +690,11 @@ impl Gpu {
                 let condition = &mut to.registers[Class::Threed as usize][0x556];
                 if all[45196 / 4 - 1] != 0 && *condition == 0 {
                     *condition = 1;
+                }
+                // And for the groups of constant buffers, which are all 0 in a recording of Lichii's.
+                let registers = &mut to.registers[Class::Threed as usize];
+                if (0..6).all(|pipeline| registers[0x804 + pipeline * 16] == 0) {
+                    bind_stages(registers);
                 }
             }
             3 => {
@@ -2124,6 +2136,30 @@ mod tests {
             ]
         );
         assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_program_has_its_stages_constants_before_any_are_chosen() {
+        let mut gpu = gpu();
+        let found = Arc::new(Mutex::new(Vec::new()));
+        gpu.shared.renderer = Box::new(Looks(found.clone()));
+        list(
+            &mut gpu,
+            1,
+            &[
+                bind(),
+                // The slot 3 of the vertex stage, and that of the pixel stage.
+                send(0, 0x8e0, &[0x200, 1, 0x5000]),
+                send(0, 0x904, &[3 << 4 | 1]),
+                send(0, 0x8e0, &[0x100, 1, 0x3000]),
+                send(0, 0x904 + 4 * 8, &[3 << 4 | 1]),
+                send(0, 0x586, &[0]),
+                send(0, 0x35d, &[0, 3]),
+                send(0, 0x585, &[0]),
+            ],
+        );
+        let found = found.lock().unwrap();
+        assert_eq!(found[0].0, Some((GpuVa(0x1_0000_3000), 0x100)));
     }
 
     #[test]

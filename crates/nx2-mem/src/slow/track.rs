@@ -62,6 +62,16 @@ impl Tracker {
         }
     }
 
+    /// [`Tracker::take_written`] for all of memory, in no order.
+    pub fn take_all_written(&self, mut f: impl FnMut(PAddr)) {
+        self.state().watched.retain(|page, is_written| {
+            if *is_written {
+                f(PAddr(page << PAGE_BITS));
+            }
+            !*is_written
+        });
+    }
+
     /// The card has newer content of `range` than guest memory.
     pub fn mark_gpu_written(&self, range: Range<PAddr>) {
         self.state().on_card.extend(pages(&range));

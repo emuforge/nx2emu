@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,8 @@ struct Program {
     parts: Vec<Range<u64>>,
     /// Its memory was written since they were read.
     stale: bool,
+    /// The stamp of that memory then.
+    stamp: u64,
     /// The mappings that led there.
     mappings: Mappings,
     variants: Vec<Variant>,
@@ -276,6 +279,8 @@ impl Environment for Notes<'_, '_, '_> {
 pub struct Programs {
     list: HashMap<(ShaderStage, PAddr, GpuVa), Program>,
     count: u64,
+    /// Where each program goes that is translated, as the console has it and as the card gets it.
+    pub folder: Option<PathBuf>,
     /// Translations, and the time that they took.
     pub made: (u64, Duration),
 }
@@ -289,14 +294,6 @@ fn stages(stage: ShaderStage) -> (Stage, u32, vk::ShaderStageFlags) {
 }
 
 impl Programs {
-    /// Memory was written.
-    pub fn written(&mut self, range: &Range<u64>) {
-        for program in self.list.values_mut() {
-            program.stale |=
-                program.parts.iter().any(|part| part.start < range.end && range.start < part.end);
-        }
-    }
-
     /// The program at an address. The inner error says why it cannot be used.
     pub fn get(
         &mut self,
@@ -315,15 +312,17 @@ impl Programs {
             bytes: Vec::new(),
             parts: Vec::new(),
             stale: true,
+            stamp: 0,
             mappings: scene.state.mappings(),
             variants: Vec::new(),
         });
         let mappings = scene.state.mappings();
         program.stale |= std::mem::replace(&mut program.mappings, mappings) != mappings;
-        for part in &program.parts {
-            asking.buffers.look(part);
-            program.stale |= asking.buffers.has_changed(part);
-        }
+        asking.buffers.look();
+        let stamp = |buffers: &Buffers, parts: &[Range<u64>]| {
+            parts.iter().map(|part| buffers.stamp(part)).max().unwrap_or(0)
+        };
+        program.stale |= stamp(asking.buffers, &program.parts) != program.stamp;
         if program.stale {
             let mut bytes = vec![0; program.bytes.len().max(header(stage) as usize)];
             let mut parts = Vec::new();
@@ -339,6 +338,7 @@ impl Programs {
                 program.variants.clear();
                 program.bytes = bytes;
             }
+            program.stamp = stamp(asking.buffers, &parts);
             (program.parts, program.stale) = (parts, false);
         }
         for variant in &program.variants {
@@ -367,6 +367,14 @@ impl Programs {
         let shader = match translation {
             Ok(translation) => {
                 self.count += 1;
+                if let Some(folder) = &self.folder {
+                    let spirv: Vec<u8> =
+                        translation.spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    let file = |end| folder.join(format!("{}.{end}", self.count));
+                    // What cannot be written is missing there.
+                    let _ = std::fs::write(file("spv"), spirv);
+                    let _ = std::fs::write(file("bin"), &program.bytes);
+                }
                 make(&gpu, self.count, stage, translation)?
             }
             Err(why) => {

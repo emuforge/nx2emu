@@ -1,14 +1,15 @@
 //! Draws a recording on a card and writes each picture that is shown as a PNG.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Messages, Options, Report, VulkanRenderer};
+use nx2_vk::{Given, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -23,28 +24,89 @@ impl Clock for Watch {
 
 /// Reads each picture back when it is shown.
 struct Pictures {
-    frames: Arc<Mutex<Vec<Option<Frame>>>>,
+    /// The files are written on their own thread. When each picture came is printed.
+    files: Sender<(PathBuf, Frame)>,
+    count: usize,
+    start: Instant,
+    /// What the card had been given at the last picture.
+    given: Given,
     report: Arc<Mutex<Report>>,
+    folder: PathBuf,
+    /// The picture whose steps are told, and the folder for them.
+    steps: Option<usize>,
+}
+
+impl Pictures {
+    /// Tells the steps of the next picture when it is the wanted one.
+    fn next(&self, renderer: &VulkanRenderer, number: usize) {
+        let Some(wanted) = self.steps else { return };
+        if number != wanted {
+            return renderer.tell(None);
+        }
+        let (folder, mut count) = (self.folder.clone(), 0);
+        renderer.tell(Some(Box::new(move |step: Step| {
+            println!("step {count}: {}", step.what);
+            step.uses.iter().for_each(|line| println!("{line}"));
+            if let Some(target) = step.target
+                && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
+            {
+                println!("{why}");
+            }
+            count += 1;
+        })));
+    }
 }
 
 impl Watcher for Pictures {
+    fn started(&mut self, renderer: &VulkanRenderer) {
+        if self.steps.is_some() {
+            crate::pictures::keep_programs(renderer, &self.folder);
+        }
+        self.next(renderer, 0);
+    }
     fn shown(&mut self, renderer: &mut VulkanRenderer) {
-        let frame = renderer.read_frame();
-        self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(frame);
+        let (number, at) = (self.count, self.start.elapsed().as_secs_f64());
+        match renderer.read_frame() {
+            Some(frame) => {
+                println!("picture {number}: after {at:.3} s");
+                let file = self.folder.join(format!("frame-{number:04}.png"));
+                // The writer has ended after an error, which `frames` gives.
+                let _ = self.files.send((file, frame));
+            }
+            None => println!("picture {number}: after {at:.3} s, nothing is shown"),
+        }
+        let given = renderer.report().given;
+        println!("  {:?}", given - std::mem::replace(&mut self.given, given));
+        self.count += 1;
+        self.next(renderer, self.count);
     }
     fn ended(&mut self, renderer: &VulkanRenderer) {
         *self.report.lock().unwrap_or_else(PoisonError::into_inner) = renderer.report();
     }
 }
 
-/// Runs the recording, with the validation layer where there is one. The renderer's log and the layer's messages are printed.
-pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> Result<(), String> {
+/// Runs the recording, with the validation layer where there is one and it is wanted. The renderer's log and the layer's
+/// messages are printed.
+/// With `steps`, each draw, clear and launch before the picture with that number is printed, too, and has a picture of its
+/// target.
+pub fn frames(
+    file: &Path,
+    strict: bool,
+    folder: &Path,
+    card: Option<&str>,
+    steps: Option<usize>,
+    validation: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     let mut trace = super::open(file)?;
-    let options = Options { card: card.map(str::to_owned), validation: true };
-    let frames = Arc::<Mutex<Vec<Option<Frame>>>>::default();
+    let options = Options { card: card.map(str::to_owned), validation };
+    let (files, to_write) = channel::<(PathBuf, Frame)>();
+    let writer = std::thread::spawn(move || {
+        to_write.iter().try_for_each(|(path, frame)| save(&path, &frame))
+    });
     let messages = Arc::<Mutex<Vec<Arc<Messages>>>>::default();
     let report = Arc::<Mutex<Report>>::default();
-    let (pictures, heard, counts) = (frames.clone(), messages.clone(), report.clone());
+    let (folder, heard, counts) = (folder.to_owned(), messages.clone(), report.clone());
     let mut replay = Replay::with_renderer(
         strict,
         Box::new(move |memory| {
@@ -53,7 +115,16 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
             let renderer = VulkanRenderer::new(memory.clone(), &options, clock, log)
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
-            let pictures = Pictures { frames: pictures.clone(), report: counts.clone() };
+            let (files, folder, report) = (files.clone(), folder.clone(), counts.clone());
+            let pictures = Pictures {
+                files,
+                count: 0,
+                start: Instant::now(),
+                report,
+                folder,
+                steps,
+                given: Given::default(),
+            };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
     );
@@ -65,23 +136,22 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
     for line in messages.lock().map_err(|why| why.to_string())?.iter().flat_map(|all| all.take()) {
         println!("validation: {line}");
     }
-    std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
-    for (number, frame) in frames.lock().map_err(|why| why.to_string())?.iter().enumerate() {
-        match frame {
-            Some(frame) => save(&folder.join(format!("frame-{number:04}.png")), frame)?,
-            None => println!("picture {number}: nothing is shown"),
-        }
-    }
+    writer.join().map_err(|_| "the writer of the pictures panicked")??;
     result
 }
 
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
+    println!("images dropped to have room: {}", report.dropped);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
+    println!("{:?}", report.given);
+    let mut again = report.loaded.clone();
+    again.retain(|_, count| *count > 1);
     for (title, counts) in [
         ("left out", &report.left_out),
         ("seen as empty", &report.empty),
+        ("loaded more than once", &again),
         ("written back", &report.stored),
     ] {
         println!("{title}: {}", counts.values().sum::<u64>());
@@ -96,6 +166,7 @@ pub fn save(path: &Path, frame: &Frame) -> Result<(), String> {
     let file = File::create(path).map_err(|why| say(&why))?;
     let mut picture = png::Encoder::new(file, frame.width, frame.height);
     picture.set_color(png::ColorType::Rgba);
+    picture.set_compression(png::Compression::Fast);
     let mut picture = picture.write_header().map_err(|why| say(&why))?;
     picture.write_image_data(&frame.rgba).map_err(|why| say(&why))
 }

@@ -213,7 +213,13 @@ impl Console for Game {
     fn frame_rate(&self) -> f64 {
         60.0
     }
-    fn set(&mut self, _setting: usize, _value: i32) {}
+    fn set(&mut self, setting: usize, value: i32) {
+        if setting == crate::setting::DOCKED
+            && let Some(live) = &self.live
+        {
+            live.set_docked(value != 0);
+        }
+    }
     fn save(&mut self) -> Result<Vec<u8>, String> {
         Err("nx2emu does not have save states yet".into())
     }

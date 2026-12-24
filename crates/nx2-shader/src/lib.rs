@@ -142,8 +142,16 @@ pub struct HostProfile {
     /// 32-bit floats keep the sign of zero, infinities and what is not a number
     /// (`shaderSignedZeroInfNanPreserveFloat32`).
     pub special_floats_kept: bool,
+    /// Small numbers, and roundings other than to the nearest, are those of the console in every bit. That takes many
+    /// operations for each of the console's. Without it, a sum or a product is one operation of the host, roundings are to
+    /// the nearest (as in Lichii), and small numbers are zero in the whole program when any instruction says so (Lichii
+    /// leaves that case to the host).
+    pub exact_floats: bool,
     /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
     pub storage_alignment: u32,
+    /// Task and mesh programs read their buffers by address, for drivers that lose the descriptor sets of these stages. See
+    /// [`Translation::first_row`]. This needs `bufferDeviceAddress`.
+    pub meshes_by_address: bool,
     /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
     pub cooperative_matrix: Option<[u32; 3]>,
 }
@@ -205,6 +213,11 @@ pub struct Translation {
     pub resources: Vec<Resource>,
     /// Generic outputs, or colour outputs for the fragment stage: a bit for each component, four for each output.
     pub outputs: u128,
+    /// With [`HostProfile::meshes_by_address`], the resources of a task or mesh program are no descriptors. They are rows of a
+    /// table, from this one on, in the order of `resources`. A row has four words: the address that the descriptor would start at,
+    /// in two, the size in bytes, and 0. A constant buffer has at least 16 bytes. The table's address is a multiple of 16, and is
+    /// pushed twice, as words 0 and 1 and as words 2 and 3 of 32 bytes of push constants for both stages.
+    pub first_row: Option<u32>,
     /// Of a mesh program's outputs, those that a whole primitive has.
     pub primitive_outputs: u128,
     /// Generic inputs, in the same way.
@@ -261,7 +274,7 @@ pub fn translate(
     {
         return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
     }
-    let program = lift::lift(stage, environment)?;
+    let program = lift::lift(stage, environment, host.exact_floats)?;
     let pointers = pointers::find(&program, environment)?;
     let kinds = spirv::Kinds::of(stage, &program, environment);
     let layout = spirv::Layout::of(stage, environment)?;

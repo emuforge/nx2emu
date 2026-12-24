@@ -15,6 +15,7 @@ nx2-kernel = { path = "../nx2-kernel" }
 nx2-gpu = { path = "../nx2-gpu" }
 nx2-audio = { path = "../nx2-audio" }
 nx2-formats = { path = "../nx2-formats" }
+nx2-video = { path = "../nx2-video" }
 
 [lints]
 workspace = true

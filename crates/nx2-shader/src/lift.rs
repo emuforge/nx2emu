@@ -17,8 +17,8 @@ const LIMIT: usize = 1 << 17;
 
 type State = Vec<Value>;
 
-/// Where an instruction is: which calls led to it, as a number in [`Reached::calls`], and its offset. A function is there
-/// once for each way that calls it, so that each return has one place to go to.
+/// Where an instruction is: what is known of the registers that returns go by, as a number in [`Reached::links`], and
+/// its offset. A function is there once for each place that it returns to.
 type Site = (usize, u32);
 
 /// Instructions without a branch between them, by where they start and end.
@@ -35,8 +35,10 @@ struct Reached {
     code: BTreeMap<Site, Instruction>,
     /// Where blocks start.
     starts: BTreeSet<Site>,
-    /// For each number the offsets that calls return to, the innermost last.
-    calls: Vec<Vec<u32>>,
+    /// For each number the registers that say where a return goes, as far as that is known.
+    links: Vec<Links>,
+    /// The registers that are followed for that.
+    followed: BTreeSet<u8>,
     /// For each branch by a table: the register's possible values, and where each leads.
     tables: BTreeMap<Site, Vec<(u32, u32)>>,
 }
@@ -65,28 +67,62 @@ fn target(offset: u32, instruction: &Instruction) -> Result<u32, Error> {
         .ok_or_else(|| Error::Other(format!("the branch at {offset:#x} leaves the program")))
 }
 
-/// Calls in calls. More than this is a function that calls itself.
-const DEPTH: usize = 16;
+/// Registers with the offset that a return goes to.
+type Links = BTreeMap<u8, u32>;
 
-/// The place that a call or a return leads to: the numbers of the calls before it, and the offset.
-fn call(calls: &mut Vec<Vec<u32>>, site: Site, instruction: &Instruction) -> Result<Site, Error> {
-    let (at, offset) = site;
-    let mut stack = calls[at].clone();
-    let to = if instruction.op() == Code::Ret {
-        let back = stack.pop();
-        back.ok_or_else(|| Error::Other(format!("the return at {offset:#x} is in no call")))?
-    } else {
-        stack.push(offset + 16);
-        if stack.len() > DEPTH {
-            return Err(Error::Other(format!("the call at {offset:#x} is in too many others")));
+/// A call is a jump, and a return is one to a register. Some calls have no return and are only jumps.
+impl Reached {
+    fn number(&mut self, links: Links) -> usize {
+        self.links.iter().position(|known| *known == links).unwrap_or_else(|| {
+            self.links.push(links);
+            self.links.len() - 1
+        })
+    }
+
+    /// The number behind an instruction that does not jump.
+    fn after(&mut self, at: usize, instruction: &Instruction) -> usize {
+        let to = register(instruction, Field::Destination);
+        let Some(to) = to.filter(|to| self.followed.contains(to)) else { return at };
+        let mut links = self.links[at].clone();
+        links.remove(&to);
+        if instruction.guard().is_true() {
+            let value = match instruction.source(Field::B).map(|source| source.value) {
+                Some(isa::Value::Immediate(to)) if instruction.op() == Code::Mov => {
+                    // Other numbers are no place of an instruction.
+                    (to > 0 && to % 16 == 0 && to / 16 < LIMIT as u32).then_some(to)
+                }
+                _ => copied(instruction).and_then(|from| self.links[at].get(&from).copied()),
+            };
+            links.extend(value.map(|value| (to, value)));
         }
-        target(offset, instruction)?
+        self.number(links)
+    }
+
+    /// Where a return goes. The register is not followed on from there.
+    fn back(&mut self, at: usize, instruction: &Instruction) -> Option<Site> {
+        let mut links = self.links[at].clone();
+        let to = links.remove(&register(instruction, Field::A)?)?;
+        Some((self.number(links), to))
+    }
+}
+
+fn register(instruction: &Instruction, field: Field) -> Option<u8> {
+    match instruction.source(field)?.value {
+        isa::Value::Register(number) => (number != 255).then_some(number),
+        _ => None,
+    }
+}
+
+/// The register whose value an instruction hands on.
+fn copied(instruction: &Instruction) -> Option<u8> {
+    let is_zero = |field| {
+        instruction.source(field).is_some_and(|source| source.value == isa::Value::Register(255))
     };
-    let number = calls.iter().position(|known| *known == stack).unwrap_or_else(|| {
-        calls.push(stack);
-        calls.len() - 1
-    });
-    Ok((number, to))
+    match instruction.op() {
+        Code::Mov => register(instruction, Field::B),
+        Code::Imad if is_zero(Field::A) && is_zero(Field::B) => register(instruction, Field::C),
+        _ => None,
+    }
 }
 
 /// The targets of a branch by a register. They are in a constant buffer, and the index was limited before the table was
@@ -156,8 +192,28 @@ fn table(
 
 /// Everything that can be reached from the entry, and where blocks start.
 fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
-    let mut reached =
-        Reached { starts: BTreeSet::from([(0, 0)]), calls: vec![Vec::new()], ..Reached::default() };
+    let mut followed = BTreeSet::new();
+    loop {
+        let before = followed.len();
+        match walk(environment, &mut followed) {
+            Ok(Some(reached)) => return Ok(reached),
+            Err(error) if followed.len() == before => return Err(error),
+            _ => {}
+        }
+    }
+}
+
+/// The same, with the registers that are followed for returns. Without a result, it has found more of them.
+fn walk(
+    environment: &mut dyn Environment,
+    followed: &mut BTreeSet<u8>,
+) -> Result<Option<Reached>, Error> {
+    let mut reached = Reached {
+        starts: BTreeSet::from([(0, 0)]),
+        links: vec![Links::new()],
+        followed: followed.clone(),
+        ..Reached::default()
+    };
     let mut work = vec![(0, 0)];
     while let Some((calls, mut offset)) = work.pop() {
         while !reached.code.contains_key(&(calls, offset)) {
@@ -179,8 +235,27 @@ fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
                 Code::Bra if !instruction.has(Field::A) => {
                     targets.push((calls, target(offset, &instruction)?));
                 }
-                Code::Call | Code::Ret => {
-                    targets.push(call(&mut reached.calls, site, &instruction)?);
+                Code::Call => targets.push((calls, target(offset, &instruction)?)),
+                Code::Ret => {
+                    let Some(back) = reached.back(calls, &instruction) else {
+                        let before = followed.len();
+                        followed.extend(register(&instruction, Field::A));
+                        if followed.len() == before {
+                            // Its value may come from other registers.
+                            let writes = |to: &Instruction| {
+                                register(to, Field::Destination)
+                                    .is_some_and(|to| reached.followed.contains(&to))
+                            };
+                            let writers = reached.code.values().filter(|to| writes(to));
+                            followed.extend(writers.filter_map(copied));
+                        }
+                        if followed.len() > before {
+                            return Ok(None);
+                        }
+                        let text = format!("where the return at {offset:#x} goes is not known");
+                        return Err(Error::Other(text));
+                    };
+                    targets.push(back);
                 }
                 Code::Brx => {
                     let table = table(environment, &reached, site, &instruction)
@@ -192,6 +267,12 @@ fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
                 Code::Bra => return Err(unsupported(offset, &instruction)),
                 _ => {
                     offset += 16;
+                    let after = reached.after(calls, &instruction);
+                    if after != calls {
+                        reached.starts.extend([(calls, offset), (after, offset)]);
+                        work.push((after, offset));
+                        break;
+                    }
                     continue;
                 }
             }
@@ -204,11 +285,15 @@ fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
             }
         }
     }
-    Ok(reached)
+    Ok(Some(reached))
 }
 
-/// Reads a program from its entry.
-pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
+/// Reads a program from its entry. `exact` is [`crate::HostProfile::exact_floats`].
+pub fn lift(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    exact: bool,
+) -> Result<Program, Error> {
     let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
     for &site @ (calls, offset) in reached.code.keys() {
@@ -230,11 +315,16 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
     for range in &ranges {
         let calls = range.start.0;
         let site = (calls, range.end - 16);
-        let instruction = &reached.code[&site];
-        let next = by_start.get(&(calls, range.end)).copied();
+        let instruction = reached.code[&site];
+        let instruction = &instruction;
+        let after = match instruction.op() {
+            Code::Bra | Code::Call | Code::Ret | Code::Brx | Code::Exit => calls,
+            _ => reached.after(calls, instruction),
+        };
+        let next = by_start.get(&(after, range.end)).copied();
         let taken = match instruction.op() {
-            Code::Bra => Some(by_start[&(calls, target(site.1, instruction)?)]),
-            Code::Call | Code::Ret => Some(by_start[&call(&mut reached.calls, site, instruction)?]),
+            Code::Bra | Code::Call => Some(by_start[&(calls, target(site.1, instruction)?)]),
+            Code::Ret => reached.back(calls, instruction).map(|to| by_start[&to]),
             Code::Brx => {
                 let register = instruction.source(Field::A).expect("it has one").value;
                 let first = ranges.len() + cases.len();
@@ -293,6 +383,7 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
         guard: Value(0),
         stage,
         header: *environment.header(),
+        exact,
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -360,10 +451,11 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
                     lift.colors(taken);
                 }
                 if instruction.op() == Code::Ret {
-                    let to = reached.calls[start.0].last().copied().unwrap_or_default();
+                    let link = register(instruction, Field::A);
+                    let to = link.and_then(|link| reached.links[start.0].get(&link).copied());
                     let base = target(offset, instruction)?;
                     let value = lift.plain(instruction, Field::A, 0)?;
-                    returns.push((offset, value, to.wrapping_sub(base)));
+                    returns.push((offset, value, to.unwrap_or_default().wrapping_sub(base)));
                 }
             } else {
                 lift.instruction(instruction, environment)?;
@@ -397,7 +489,7 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
     }
     for (offset, value, expected) in returns {
         if !is_always(&lift.program, value, expected) {
-            let text = format!("the return at {offset:#x} may go elsewhere than behind its call");
+            let text = format!("the return at {offset:#x} may go elsewhere than it seemed");
             return Err(Error::Other(text));
         }
     }
@@ -435,6 +527,7 @@ struct Lift {
     guard: Value,
     stage: Stage,
     header: [u32; 32],
+    exact: bool,
 }
 
 impl Lift {

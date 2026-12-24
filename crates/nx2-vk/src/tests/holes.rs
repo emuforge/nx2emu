@@ -10,22 +10,22 @@ use super::*;
 use crate::tiles;
 
 /// Where the textures with holes are, in blocks of 64 KiB that the test maps one by one.
-const HOLES: u64 = 0x20_0000_0000;
-const BLOCK: u64 = 0x1_0000;
+pub const HOLES: u64 = 0x20_0000_0000;
+pub const BLOCK: u64 = 0x1_0000;
 /// The memory that is mapped there.
-const POOL: u64 = 0x40_0000;
+pub const POOL: u64 = 0x40_0000;
 const POOLED: u32 = 48;
-const TABLES: u64 = 0x24_0000;
+pub const TABLES: u64 = 0x24_0000;
 
 /// The engine's state with a map of blocks beside the plain addresses.
-struct Mapped {
-    state: State,
-    blocks: BTreeMap<u64, u64>,
-    changes: u64,
+pub struct Mapped {
+    pub state: State,
+    pub blocks: BTreeMap<u64, u64>,
+    pub changes: u64,
 }
 
 impl Mapped {
-    fn map(&mut self, block: u64, to: Option<u64>) {
+    pub fn map(&mut self, block: u64, to: Option<u64>) {
         match to {
             Some(to) => self.blocks.insert(block, to),
             None => self.blocks.remove(&block),
@@ -81,16 +81,17 @@ struct Layout {
 }
 
 impl Layout {
-    /// The header of one layer. Its address is that of the layer.
-    fn header(self, at: u64, layer: u32) -> [u32; 8] {
-        let at = at + self.layer() * u64::from(layer);
+    /// A header, whose address is that of the first layer that is seen.
+    fn header(self, at: u64, first_layer: u32) -> [u32; 8] {
+        let at = at + self.layer() * u64::from(first_layer);
+        let kind = if self.layers == 1 { 1 } else { 5 };
         [
             0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
             at as u32,
             (at >> 32) as u32 | 3 << 21,
             self.blocks << 3 | (self.levels - 1) << 28,
-            (self.size[0] - 1) | 1 << 23,
-            (self.size[1] - 1) | 1 << 31,
+            (self.size[0] - 1) | kind << 23,
+            (self.size[1] - 1) | (self.layers - first_layer - 1) << 16 | 1 << 31,
             0,
             (self.levels - 1) << 4,
         ]
@@ -140,13 +141,13 @@ impl Layout {
     }
 }
 
-fn header_of(bench: &Bench, index: u64, words: [u32; 8]) {
+pub fn header_of(bench: &Bench, index: u64, words: [u32; 8]) {
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     bench.guest.copy_in(PAddr(TABLES + index * 32), &bytes);
     bench.renderer.inner.lock().unwrap().buffers.invalidate(PAddr(TABLES), 0x2000);
 }
 
-fn tables(state: &mut State) {
+pub fn tables(state: &mut State) {
     let high = (VA >> 32) as u32;
     state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
     state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
@@ -255,7 +256,8 @@ fn a_texture_with_holes_has_what_is_mapped_and_zeros() {
         }
         assert!(there > 150 && holes > 10, "{there} and {holes}");
         let used = bench.renderer.memory_use().used;
-        assert!(used < 64 << 20, "{used:#x} bytes for 3 MiB of blocks");
+        // Each first layer that is seen makes an image, and each of the 24 has the blocks that it sees.
+        assert!(used < 128 << 20, "{used:#x} bytes for 3 MiB of blocks");
     });
 }
 

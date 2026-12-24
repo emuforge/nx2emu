@@ -88,10 +88,50 @@ pub enum Garbage {
 pub struct Attachments {
     /// The colour targets, null for a place without one.
     pub colours: Vec<vk::ImageView>,
-    /// The depth target, and which aspects it has.
-    pub depth: Option<(vk::ImageView, vk::ImageAspectFlags)>,
+    /// The depth target, which aspects it has, and its layout.
+    pub depth: Option<(vk::ImageView, vk::ImageAspectFlags, vk::ImageLayout)>,
     pub area: vk::Rect2D,
     pub layers: u32,
+}
+
+macro_rules! counts {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// What the card was given, for reports.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Given {
+            $($(#[$doc])* pub $name: u64,)*
+        }
+
+        impl std::ops::Sub for Given {
+            type Output = Self;
+            fn sub(self, before: Self) -> Self {
+                Self { $($name: self.$name - before.$name,)* }
+            }
+        }
+    };
+}
+
+counts! {
+    /// Draws.
+    draws,
+    /// Launches of compute programs.
+    launches,
+    /// Renderings that were begun by draws.
+    renderings,
+    /// Barriers.
+    barriers,
+    /// Descriptor sets.
+    sets,
+    /// Uploads.
+    uploads,
+    /// The bytes of these.
+    uploaded,
+    /// Submissions.
+    submissions,
+    /// How often the processor waited for a submission.
+    waits,
+    /// Microseconds that these took.
+    waited,
 }
 
 /// Descriptor sets in a pool.
@@ -115,6 +155,8 @@ pub struct Recorder {
     /// Counts how often images got memory, and whether the last time is newer than the last submission.
     binds: vk::Semaphore,
     bound: (u64, bool),
+    /// See [`Recorder::early`].
+    early: Option<vk::CommandBuffer>,
     current: Option<vk::CommandBuffer>,
     /// The rendering that is open in the commands.
     open: Option<Attachments>,
@@ -130,6 +172,8 @@ pub struct Recorder {
     /// Fences since the last submission.
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
+    pub astc: crate::astc::Decoder,
+    pub given: Given,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -201,6 +245,7 @@ impl Recorder {
             next: 1,
             binds,
             bound: (0, false),
+            early: None,
             current: None,
             open: None,
             pool_of_sets: None,
@@ -213,6 +258,8 @@ impl Recorder {
             writes,
             calls: Vec::new(),
             waiter: Some((sender, thread)),
+            astc: crate::astc::Decoder::default(),
+            given: Given::default(),
         })
     }
 
@@ -300,9 +347,8 @@ impl Recorder {
             .layer_count(wanted.layers)
             .color_attachments(&colours);
         let depth;
-        if let Some((view, aspects)) = wanted.depth {
-            depth =
-                attachment(view).image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        if let Some((view, aspects, layout)) = wanted.depth {
+            depth = attachment(view).image_layout(layout);
             if aspects.contains(vk::ImageAspectFlags::DEPTH) {
                 info = info.depth_attachment(&depth);
             }
@@ -312,6 +358,7 @@ impl Recorder {
         }
         // SAFETY: the views live until the commands are done, and the caller has checked the area and the layers.
         unsafe { self.gpu.device.cmd_begin_rendering(commands, &info) };
+        self.given.renderings += 1;
         self.open = Some(wanted.clone());
         Ok((commands, true))
     }
@@ -349,7 +396,10 @@ impl Recorder {
                 self.pool_of_sets = Some((pool, 0));
                 self.set(layout)
             }
-            sets => Ok(sets.named("vkAllocateDescriptorSets")?[0]),
+            sets => {
+                self.given.sets += 1;
+                Ok(sets.named("vkAllocateDescriptorSets")?[0])
+            }
         }
     }
 
@@ -377,6 +427,26 @@ impl Recorder {
             return Ok(commands);
         }
         self.clean()?;
+        let commands = self.new_commands()?;
+        self.current = Some(commands);
+        Ok(commands)
+    }
+
+    /// Commands that run before all that is recorded since the last submission, for copies to what those do not use yet. They
+    /// leave an open rendering alone. All work that was handed in is seen by them, and all of them by the others.
+    pub fn early(&mut self) -> Result<vk::CommandBuffer, Error> {
+        if let Some(commands) = self.early {
+            return Ok(commands);
+        }
+        // They are handed in with the others.
+        self.begun()?;
+        let commands = self.new_commands()?;
+        self.early = Some(commands);
+        self.full_barrier_in(commands);
+        Ok(commands)
+    }
+
+    fn new_commands(&mut self) -> Result<vk::CommandBuffer, Error> {
         let commands = match self.idle.pop() {
             Some(commands) => commands,
             None => {
@@ -393,7 +463,6 @@ impl Recorder {
         // SAFETY: the card is done with these commands, and beginning them again resets them.
         unsafe { self.gpu.device.begin_command_buffer(commands, &info) }
             .named("vkBeginCommandBuffer")?;
-        self.current = Some(commands);
         Ok(commands)
     }
 
@@ -415,9 +484,20 @@ impl Recorder {
             self.commands()?;
         }
         if let Some(commands) = self.current.take() {
-            // SAFETY: the commands are being recorded, and no rendering is open.
-            unsafe { self.gpu.device.end_command_buffer(commands) }.named("vkEndCommandBuffer")?;
-            let commands_info = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let early = self.early.take();
+            if let Some(early) = early {
+                self.full_barrier_in(early);
+            }
+            let all_commands: Vec<_> = early.into_iter().chain([commands]).collect();
+            for &commands in &all_commands {
+                // SAFETY: the commands are being recorded, and no rendering is open.
+                unsafe { self.gpu.device.end_command_buffer(commands) }
+                    .named("vkEndCommandBuffer")?;
+            }
+            let commands_info: Vec<_> = all_commands
+                .iter()
+                .map(|&commands| vk::CommandBufferSubmitInfo::default().command_buffer(commands))
+                .collect();
             let at = |semaphore, stages| {
                 vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stages)
             };
@@ -436,8 +516,9 @@ impl Recorder {
             unsafe { self.gpu.device.queue_submit2(self.gpu.queue, &submit, vk::Fence::null()) }
                 .named("vkQueueSubmit2")
                 .inspect_err(|error| self.gpu.check(error))?;
+            self.given.submissions += 1;
             self.bound.1 = false;
-            self.flying.push_back((self.next, commands));
+            self.flying.extend(all_commands.into_iter().map(|commands| (self.next, commands)));
             self.next += 1;
         }
         if (!self.calls.is_empty() || !self.writes.lock().is_empty())
@@ -493,9 +574,20 @@ impl Recorder {
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
+        let start = std::time::Instant::now();
         wait(&self.gpu, self.timeline, self.next - 1)?;
+        self.given.waits += 1;
+        self.given.waited += start.elapsed().as_micros() as u64;
         self.writes.apply(self.next - 1);
         Ok(())
+    }
+
+    /// Waits for the card and gives back the memory of all that was retired.
+    pub fn release(&mut self) -> Result<(), Error> {
+        // Garbage waits for the submission after it, so there has to be one.
+        self.begun()?;
+        self.finish()?;
+        self.clean()
     }
 
     /// Calls a function once the work so far is done and its writes are in guest memory. It goes out with the next
@@ -560,6 +652,8 @@ impl Recorder {
         // What a copy to an image, a uniform buffer and the largest pixel need.
         let step = self.gpu.limits.min_uniform_buffer_offset_alignment.max(16);
         let taken = size.next_multiple_of(step);
+        self.given.uploads += 1;
+        self.given.uploaded += size;
         if self.chunk.as_ref().is_none_or(|chunk| chunk.filled + taken > chunk.buffer.size) {
             if let Some(chunk) = self.chunk.take() {
                 self.full.push_back((self.next, chunk));
@@ -577,6 +671,7 @@ impl Recorder {
                 None => self.buffer(
                     taken.max(CHUNK),
                     vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::UNIFORM_BUFFER
                         | vk::BufferUsageFlags::VERTEX_BUFFER
                         | vk::BufferUsageFlags::INDEX_BUFFER,
@@ -598,6 +693,12 @@ impl Recorder {
         // The card reads only what was handed out before, up to `at`.
         fill(chunk.buffer.part.bytes(at..at + size));
         Ok((chunk.buffer.handle, at))
+    }
+
+    /// Bytes of a buffer from [`Recorder::upload`].
+    pub fn uploaded(&self, buffer: vk::Buffer) -> u64 {
+        let all = self.chunk.iter().chain(self.full.iter().map(|(_, chunk)| chunk));
+        all.map(|chunk| &chunk.buffer).find(|it| it.handle == buffer).map_or(0, |it| it.size)
     }
 
     /// Records copies into a new buffer with `copy`, hands everything in, waits, and gives the bytes.
@@ -630,6 +731,17 @@ impl Recorder {
         to: (vk::PipelineStageFlags2, vk::AccessFlags2),
     ) -> Result<(), Error> {
         let commands = self.commands()?;
+        self.barrier_in(commands, from, to);
+        Ok(())
+    }
+
+    /// The same in commands that have no open rendering.
+    fn barrier_in(
+        &mut self,
+        commands: vk::CommandBuffer,
+        from: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        to: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    ) {
         let barriers = [vk::MemoryBarrier2::default()
             .src_stage_mask(from.0)
             .src_access_mask(from.1)
@@ -638,14 +750,21 @@ impl Recorder {
         let info = vk::DependencyInfo::default().memory_barriers(&barriers);
         // SAFETY: the commands are being recorded, outside of any rendering.
         unsafe { self.gpu.device.cmd_pipeline_barrier2(commands, &info) };
-        Ok(())
+        self.given.barriers += 1;
     }
 
     /// All work before it is done, and seen, before any after it.
     pub fn full_barrier(&mut self) -> Result<(), Error> {
+        let commands = self.commands()?;
+        self.full_barrier_in(commands);
+        Ok(())
+    }
+
+    fn full_barrier_in(&mut self, commands: vk::CommandBuffer) {
         let all = vk::PipelineStageFlags2::ALL_COMMANDS;
         let written = vk::AccessFlags2::MEMORY_WRITE;
-        self.barrier((all, written), (all, written | vk::AccessFlags2::MEMORY_READ))
+        let to = (all, written | vk::AccessFlags2::MEMORY_READ);
+        self.barrier_in(commands, (all, written), to);
     }
 
     /// Hands in the rest, waits for it, and ends the thread, so that all fences are called. Whether the card is done, and
@@ -676,6 +795,9 @@ impl Recorder {
         let chunks = self.chunk.take().into_iter().chain(self.full.drain(..).map(|(_, c)| c));
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
+        }
+        for buffer in self.astc.close(&self.gpu) {
+            self.destroy(buffer);
         }
         let last = self.pool_of_sets.take().map(|(pool, _)| pool);
         for pool in self.idle_pools.drain(..).chain(last) {

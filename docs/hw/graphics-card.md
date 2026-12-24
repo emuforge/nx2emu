@@ -57,6 +57,15 @@ that touches several makes them one.
 of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round. Textures of BC7 and arrays of
 cubes whose header has the hint bit have that older order, as Lichii found.
 
+**ASTC.** Desktop cards cannot read it, so `astc.rs` decodes it to 8 bits a part when an image is loaded. This takes four times the
+memory with blocks of 4 x 4, and more with larger ones. Texels in sRGB are rounded like the others, after Lichii, where the
+specification rounds them in another way, so they can be one step off. Blocks with more range (HDR) are zeros, and are counted. Lichii
+gives them colours between 0 and 1.
+
+**Images with little memory.** The console's virtual textures can be larger than the card, with memory for a few parts. An image with
+16 MB or more without guest memory gets memory on the card only for the parts that have some (sparse residency). The rest reads as
+zeros, and writes there are lost. The limit of 16 MB is a choice. A card without this, such as llvmpipe, makes the whole image or fails.
+
 ## One memory as many images
 
 An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
@@ -69,6 +78,21 @@ memory it reads as zeros.
 - A clear of all of an image drops what others inside of its bytes had.
 - A guest thread that reads memory does not see what only an image has.
 - Depth of 24 bits that the card keeps in 32 is neither loaded nor written back.
+
+## Blits
+
+`copies.rs` does what the 2D class starts with `PIXELS_FROM_MEMORY_SRC_Y0_INT`.
+
+- A blit that does not scale, between surfaces of one format, copies bytes. It goes from memory to memory when no image has something
+  newer, so that no image is made: games copy the blocks of compressed textures as pixels of 16 bytes. Else the card copies from image
+  to image.
+- Any other is a draw into the destination. The program for it takes texels by numbers with 32 bits behind the point, so it is exact, and
+  computes the filter itself.
+- A surface can be one level of one layer of a larger image, and then that image is used.
+- With the origin in the corner, the source's place is that of the middle of the first pixel. NVN's driver sends 0.5 there for a blit
+  that does not scale. With the origin in the centre it is the edge of the first pixel, after Lichii.
+- Not supported: operations other than a plain copy, colour keys, scaling a volume, blits inside of one image, and blits between integers and
+  other numbers. The log names them.
 
 ## Textures, images and storage buffers
 
@@ -101,29 +125,42 @@ nothing is uploaded, draws share one rendering.
 Guesses: an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
+## Textures that take much
+
+- **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
+  that have the guest's and are not all zeros. The rest reads as zeros. A card that does not promise that has one block of zeros
+  for all of them. Where the card cannot have such an image, all of it gets memory, or reads as zeros when it is too large.
+- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. From 64 MiB of pixels on, a second program makes
+  BC3 of them, which takes a quarter and has colours of 5, 6 and 5 bits with two more between. The 64 MiB are a guess. Lichii does
+  the same with all ASTC on cards with less than 20 GiB. The decoder is Lichii's with two corrections, for weights of 4 and 5 bits
+  and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
+  oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
+
 ## Compared with Lichii
 
-`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. Lichii's replays put two filters over
-theirs (FXAA and ScaleForce). `EDEN_NX2_FRAME_DUMP` gives its targets without them, for frames that draw something, but not for the first
-one. These are the pixels that differ in Lichii's three synthetic recordings, of 36,864, by its dump of frames 1 to 3:
+`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. With `--steps PICTURE` it also prints
+what each draw, clear and launch before that picture used, and writes the first colour target after each.
+
+The references are Lichii's replays without the two filters that it puts over pictures (FXAA and ScaleForce).
 
 | Recording | llvmpipe | Arc A750 |
 |---|---|---|
-| `sample` (clears; frame 2 has no dump) | 0, 0 | 0, 0 |
-| `draws` | 0, 0, 0 | 6,108, 4,297, 4,860 |
-| `uploads` | 0, 0, 0 | 7,936, 6,753, 6,945 |
+| `sample`, `draws` and `uploads`, made by Lichii | 4 of 4 pictures each are the same | the same |
+| Loading map of Mario Kart World | not run | 0 of 30 are the same |
 
-On the A750 each difference is one step of 255. In `draws`, Lichii's value is always the lower one, and ours is closer to what
-both have on llvmpipe. Why Lichii's is lower there is not known. The two pictures of `sample` that the processor wrote are the
-same as the formula they were made with.
+- The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
+- In the loading map every picture shows the map in step with Lichii's, and a colour's part differs by 2.5 of 255 on average, most at
+  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels of images below 64 MiB. That this is the whole
+  difference is a guess: there is no reference without BC3 yet.
 
 ## Not there yet
 
 Each of these has a line in the log when it is first needed.
 
 - Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
-- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ASTC, ETC2 and A1B5G5R5 among them).
-  Arrays of textures in one binding, borders of other colours than black and white, and samplers that take the least or the most.
+- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
+  Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
 - A draw that samples a target it draws to.
 - The alpha test, the depth bounds test, logic operations, stipples and alpha to coverage.
 - Targets with several samples in a pixel, and volumes of depths.

@@ -14,6 +14,7 @@ report its problems here, and not to them.
 - **Commit:** `3fe63813e49c1d8f64a33ba8bdea84d1ff6e3a3e` (branch `nx2`, 2026-12-23). A later fix is ported
   one at a time, and named here with its commit.
 - **What is ported:** the program metadata and executables of `nx2-formats`, and four of its test files. The
+  renderer, `nx2-vk`, follows `src/video_core` in how it reads the console's state and textures. The
   processor's instructions follow dynarmic, and the `.nx` reader follows nxformat (below). The sound mixer, `nx2-audio`, is ported from
   `src/audio_core/renderer`, which is from yuzu (GPL-2.0-or-later) and later work in Eden and Lichii
   (GPL-3.0-or-later). What the console's own services and driver answer comes from Lichii's notes
@@ -26,6 +27,7 @@ report its problems here, and not to them.
 |---|---|---|---|
 | [dynarmic](https://github.com/merryhime/dynarmic), as changed in Lichii | merryhime and contributors; Eden and Lichii for later files | 0BSD, and GPL-3.0-or-later for files the forks added | the A64 decoder's bit patterns, the list and values of system registers, memory tags and pointer authentication (from files that are GPL-3.0-or-later) |
 | [nxformat](https://github.com/fab918/nxformat) 1.0.3 | fab918 | MIT (`crates/nx2-formats/LICENSE-nxformat`) | the `.nx` reader, and 27 of its test files |
+| [FasTC](http://gamma.cs.unc.edu/FasTC/), as changed in yuzu, Eden and Lichii | The University of North Carolina at Chapel Hill; later work by the authors of yuzu, Eden and Lichii | Apache-2.0 (`crates/nx2-vk/LICENSE-fastc`), and GPL-3.0-or-later for Lichii's files | decoding ASTC textures: `crates/nx2-vk/shaders/astc.comp` follows Lichii's `astc_decode.glsl`, and the tests' model follows its `astc.cpp` |
 
 ## Others
 
