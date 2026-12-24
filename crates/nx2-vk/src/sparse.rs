@@ -694,7 +694,8 @@ impl Sparse {
         (tiles.runs([row, rows, 0], rect), Level { start, size: [row, rows, 0], tiles })
     }
 
-    /// Loads what memory may have newer. The image is ready to be copied to.
+    /// Loads what memory may have newer. `make_ready` makes the image ready to be copied to. It is called when everything is
+    /// read, just before the copies.
     pub fn load(
         &mut self,
         (recorder, buffers): (&mut Recorder, &mut Buffers),
@@ -702,6 +703,7 @@ impl Sparse {
         shape: &Shape,
         place: &Place,
         room: Room,
+        make_ready: impl FnOnce(&mut Recorder) -> Result<(), Error>,
     ) -> Result<Loaded, Error> {
         let mut blocks = BTreeSet::new();
         for bytes in self.dirty.within(0..u64::MAX) {
@@ -717,6 +719,10 @@ impl Sparse {
                 Ok(_) if recorder.number() != number => {}
                 Ok((copies, loaded)) => {
                     self.bind(recorder, image, shape, &mut fresh)?;
+                    if copies.is_empty() {
+                        break loaded;
+                    }
+                    make_ready(recorder)?;
                     if format::is_decoded(shape.format) {
                         decode(recorder, image, shape, &copies)?;
                         break loaded;

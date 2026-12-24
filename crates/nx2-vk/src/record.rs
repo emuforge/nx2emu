@@ -157,6 +157,8 @@ pub struct Recorder {
     bound: (u64, bool),
     /// See [`Recorder::early`].
     early: Option<vk::CommandBuffer>,
+    /// Whether [`Recorder::commands`] gives the early ones.
+    pub is_early: bool,
     current: Option<vk::CommandBuffer>,
     /// The rendering that is open in the commands.
     open: Option<Attachments>,
@@ -246,6 +248,7 @@ impl Recorder {
             binds,
             bound: (0, false),
             early: None,
+            is_early: false,
             current: None,
             open: None,
             pool_of_sets: None,
@@ -318,6 +321,9 @@ impl Recorder {
 
     /// The commands that are being recorded, outside of any rendering.
     pub fn commands(&mut self) -> Result<vk::CommandBuffer, Error> {
+        if self.is_early {
+            return self.early();
+        }
         let commands = self.begun()?;
         if self.open.take().is_some() {
             // SAFETY: a rendering is open in these commands.
@@ -481,7 +487,9 @@ impl Recorder {
             return Err(failure.clone());
         }
         if self.current.is_some() {
+            let is_early = std::mem::take(&mut self.is_early);
             self.commands()?;
+            self.is_early = is_early;
         }
         if let Some(commands) = self.current.take() {
             let early = self.early.take();

@@ -78,6 +78,8 @@ pub struct Target {
     pub sparse: Option<Sparse>,
     views: Vec<(View, vk::ImageView)>,
     layout: vk::ImageLayout,
+    /// The number of the last commands ([`Recorder::number`]) that use it.
+    used: u64,
     /// When it was last drawn to, as a count.
     pub drawn: u64,
     /// The last picture that it was used for.
@@ -712,6 +714,7 @@ impl Target {
             sparse: None,
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
+            used: 0,
             drawn: 0,
             picture: 0,
             stale: true,
@@ -747,6 +750,7 @@ impl Target {
             sparse: Some(sparse),
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
+            used: 0,
             drawn: 0,
             picture: 0,
             stale: true,
@@ -760,6 +764,7 @@ impl Target {
                 return Err(error);
             }
             target.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            target.used = recorder.number();
         }
         Ok(Some(target))
     }
@@ -868,6 +873,38 @@ impl Target {
         };
         let memory = self.read_memory(recorder, buffers)?;
         self.stale = false;
+        self.ready_to_load(recorder);
+        let loaded = self.copy_in(recorder, &planes, &memory);
+        self.loaded(recorder, loaded).map(|()| true)
+    }
+
+    /// Lets the next commands be early ones, if those that are recorded now do not use the image yet.
+    fn ready_to_load(&mut self, recorder: &mut Recorder) {
+        let number = recorder.number();
+        let is_decoded = format::is_decoded(self.shape.format);
+        recorder.is_early = self.used != number && !(is_decoded && recorder.astc.busy == number);
+    }
+
+    /// Ends what [`Target::ready_to_load`] began. An image that was loaded early is ready to be read, which is what most are
+    /// loaded for, so that the other commands need no barrier.
+    fn loaded<T>(&mut self, recorder: &mut Recorder, result: Result<T, Error>) -> Result<T, Error> {
+        let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let is_ready = !recorder.is_early
+            || result.is_err()
+            || self.layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            || format::aspects(self.shape.format) != vk::ImageAspectFlags::COLOR;
+        let ready = if is_ready { Ok(()) } else { self.set_layout(recorder, layout) };
+        recorder.is_early = false;
+        ready.and(result)
+    }
+
+    /// Records the copies from the image's bytes.
+    fn copy_in(
+        &mut self,
+        recorder: &mut Recorder,
+        planes: &[(vk::ImageAspectFlags, u32)],
+        memory: &[u8],
+    ) -> Result<(), Error> {
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
         let mut coded = Vec::new();
@@ -896,7 +933,7 @@ impl Target {
                 }
                 continue;
             }
-            for &(aspect, one) in &planes {
+            for &(aspect, one) in planes {
                 let (buffer, offset) = if one == 0 {
                     recorder.upload(size, |to| tiles.rows(from, to, row, rows, slice))?
                 } else {
@@ -915,8 +952,7 @@ impl Target {
                 }
             }
         }
-        sparse::decode(recorder, self.image, &self.shape, &coded)?;
-        Ok(true)
+        sparse::decode(recorder, self.image, &self.shape, &coded)
     }
 
     /// The same for one that has memory only in parts: only what may be newer.
@@ -926,10 +962,14 @@ impl Target {
         buffers: &mut Buffers,
         room: Room,
     ) -> Result<Loaded, Error> {
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        self.set_layout(recorder, layout)?;
-        let Some(sparse) = &mut self.sparse else { return Ok(Loaded::default()) };
-        sparse.load((recorder, buffers), self.image, &self.shape, &self.place, room)
+        let Some(mut sparse) = self.sparse.take() else { return Ok(Loaded::default()) };
+        let (image, shape, place) = (self.image, self.shape, self.place.clone());
+        let loaded = sparse.load((recorder, buffers), image, &shape, &place, room, |recorder| {
+            self.ready_to_load(recorder);
+            self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        });
+        self.sparse = Some(sparse);
+        self.loaded(recorder, loaded)
     }
 
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
@@ -939,6 +979,7 @@ impl Target {
             let aspects = vk::ImageAspectFlags::COLOR;
             change_layout(recorder, self.image, aspects, self.layout, layout)?;
             self.layout = layout;
+            self.used = recorder.number();
             sparse.store((recorder, buffers), self.image, &self.shape, &self.place)?;
             return Ok(true);
         }
@@ -1075,6 +1116,7 @@ impl Target {
         recorder: &mut Recorder,
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
+        self.used = recorder.number();
         // Reads after reads need nothing.
         use vk::ImageLayout as L;
         if layout == self.layout

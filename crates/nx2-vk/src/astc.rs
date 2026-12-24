@@ -34,6 +34,9 @@ pub struct Decoder {
     set: Option<(vk::DescriptorSet, vk::Buffer, u64, u64)>,
     /// The set of the second program, and the number of the commands that it is for.
     encoding: Option<(vk::DescriptorSet, u64)>,
+    /// The number of the last commands that use the buffers, other than those of [`Recorder::early`]. In these commands no
+    /// early ones can decode: they would write what is still to be read.
+    pub busy: u64,
 }
 
 impl Program {
@@ -200,6 +203,9 @@ pub fn decode(
             }
         };
         let number = recorder.number();
+        if !recorder.is_early {
+            decoder.busy = number;
+        }
         let all = |buffer, range| vk::DescriptorBufferInfo { buffer, offset: 0, range };
         let mut done: Vec<(u64, [u32; 2])> = Vec::new();
         for ((blocks, offset), size) in pieces {
