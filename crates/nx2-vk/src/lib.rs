@@ -1084,7 +1084,7 @@ impl Inner {
             format: image,
             width: texture.width,
             height: texture.height,
-            layers: texture.first_layer + texture.layers,
+            layers: texture.layers,
             volume,
             levels: texture.levels,
             tiles: texture.tiles,
@@ -1123,6 +1123,10 @@ impl Inner {
         if !format::aspects(image).contains(aspects) {
             return Ok(Err(format!("a texture without {aspects:?}")));
         }
+        if shape.bytes().end - shape.bytes().start > 2 << 30 {
+            self.empty("a texture larger than 2 GB");
+            return Ok(Ok(None));
+        }
         let index = self.shaped(shape, pieces, false)?;
         let (kind, layers) = match kind {
             TextureKind::D3 => (vk::ImageViewType::TYPE_3D, 1),
@@ -1135,7 +1139,7 @@ impl Inner {
             format: view,
             kind,
             aspects,
-            first_layer: if volume { 0 } else { texture.first_layer },
+            first_layer: 0,
             layers,
             first_level: texture.first_level,
             levels: if is_image { 1 } else { texture.seen_levels },
