@@ -171,7 +171,7 @@ use crate::vulkan_common::vulkan_device::{
 };
 use crate::vulkan_common::vulkan_wrapper::{self as vkw, VkResult};
 
-/// `Settings::values`, as Lichii has them by default
+/// `Settings::values`, as Lichii has them by default. Those that a player can change are in `common::settings`.
 mod settings {
     pub const USE_VULKAN_DRIVER_PIPELINE_CACHE: bool = true;
     pub const BUILD_ALL_CACHED_SHADERS: bool = false;
