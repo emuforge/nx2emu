@@ -80,8 +80,9 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
   it can see a wrong message passing, load buffering or IRIW.
 - **A list without locks** under four threads, 100,000 rounds each, never has one element in two threads. A version that
   compared only the value broke it in 10 of 10 runs.
-- **Blocks for a recompiler:** `cargo run --release -p nx2-jit --example probe` runs 2,000 made blocks in the interpreter
-  and in a first translator with Cranelift, and compares registers, flags, memory and exits. The `blocks` example counts
+- **Blocks for a recompiler:** `cargo run --release -p nx2-jit --example probe` runs made blocks in the interpreter and in
+  two first translators, one with Cranelift and one with an x86-64 emitter of our own. It compares registers, flags,
+  memory and exits, and names the operation at which a block goes wrong. The `blocks` example counts
   what a game's start runs and records its most frequent blocks as further input. Such a file has the game's code, and
   never goes into the repository. Blocks that end with a memory fault are not compared yet, nor are vector registers.
 
