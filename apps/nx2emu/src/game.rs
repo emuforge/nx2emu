@@ -2,15 +2,19 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{Card, Live, SoundOut, Times, hid};
 
+use crate::notice::{self, Notice};
+
 /// A game that runs.
 pub struct Game {
     live: Option<Live>,
     program_id: u64,
+    name: String,
     version: String,
     plugged: [bool; PLAYERS],
     /// Width for height of the last picture.
@@ -18,6 +22,7 @@ pub struct Game {
     sharing: Sharing,
     times: Option<Times>,
     sound: Arc<Sound>,
+    notice: Notice,
 }
 
 /// The app's sound, once it has opened a device.
@@ -88,15 +93,22 @@ impl Game {
         live.run(true);
         let mut plugged = [false; PLAYERS];
         plugged[0] = true;
+        let version = match title.display_version.as_str() {
+            "" => title.version.to_string(),
+            version => version.to_owned(),
+        };
+        let notice = Notice::new(&title.name);
         Ok(Box::new(Self {
             live: Some(live),
             program_id: title.program_id,
-            version: title.version.to_string(),
+            name: title.name,
+            version,
             plugged,
             shape: 16.0 / 9.0,
             sharing: Sharing::Unknown,
             times,
             sound,
+            notice,
         }))
     }
 
@@ -120,6 +132,21 @@ impl Game {
         self.sharing == Sharing::On
     }
 
+    /// Without a picture of the game, says what the console does if the player has to wait.
+    fn notify(&mut self, screen: &mut Screen<'_>) {
+        let (made, making) = self.live.as_ref().map(Live::making).unwrap_or_default();
+        if let Some(pixels) = self.notice.look(made, making) {
+            screen.pixels(notice::SIZE.0, notice::SIZE.1).copy_from_slice(pixels);
+        }
+    }
+
+    /// The game has a new picture of this size.
+    fn came(&mut self, width: u32, height: u32) {
+        self.note_shown();
+        self.shape = f64::from(width) / f64::from(height.max(1));
+        self.notice.picture();
+    }
+
     /// Shows the new picture, if there is one, from the renderer's own buffer.
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let shared = self.live.as_ref().ok_or(OFF)?.shared()?;
@@ -135,10 +162,12 @@ impl Game {
             });
             screen.share(buffers.collect())?;
         }
-        let Some(picture) = shared.picture else { return Ok(()) };
-        self.note_shown();
+        let Some(picture) = shared.picture else {
+            self.notify(screen);
+            return Ok(());
+        };
         let [width, height] = picture.size;
-        self.shape = f64::from(width) / f64::from(height.max(1));
+        self.came(width, height);
         screen.shared(SharedPicture {
             id: picture.id,
             size: (width, height),
@@ -157,6 +186,9 @@ impl Console for Game {
     fn about(&self) -> (&'static str, String) {
         ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
     }
+    fn title(&self) -> Option<String> {
+        (!self.name.is_empty()).then(|| self.name.clone())
+    }
     fn pace(&self) -> Pace {
         Pace::Own
     }
@@ -166,7 +198,10 @@ impl Console for Game {
         }
     }
     fn turn_off(&mut self) {
-        self.live = None;
+        // It is turned on again next, and the card has no room for two.
+        if let Some(mut live) = self.live.take() {
+            live.turn_off(Duration::from_secs(10));
+        }
     }
     fn axes(&self) -> &'static [Axis] {
         &crate::AXES
@@ -194,9 +229,10 @@ impl Console for Game {
         }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
-            self.note_shown();
-            self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
+            self.came(frame.width, frame.height);
             screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+        } else {
+            self.notify(screen);
         }
         Ok(())
     }
