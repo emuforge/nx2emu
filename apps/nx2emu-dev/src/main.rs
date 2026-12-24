@@ -14,7 +14,7 @@ use nx2_core::{Machine, Options};
 const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
-     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing]
+     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing] [--jit | --check-jit]
                                runs it without a picture. A trace holds the game's own messages. Without
                                --no-drawing it ends at the first command list for the graphics processor
      nx2emu-dev replay TRACE [--strict]
@@ -54,6 +54,7 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
+    let mut counts = None;
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -62,6 +63,16 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             }
             ["--no-drawing", rest @ ..] => {
                 machine.no_drawing = true;
+                rest
+            }
+            // The second runs each block in the interpreter too, and stops at the first difference.
+            [which @ ("--jit" | "--check-jit"), rest @ ..] => {
+                let options =
+                    nx2_jit::Options { check: *which == "--check-jit", ..Default::default() };
+                let jit =
+                    nx2_jit::Jit::new(options).ok_or("the processor has no BMI1, BMI2 or LZCNT")?;
+                counts = Some(jit.counts());
+                machine.cpu = Some(Box::new(move |space, clock| jit.core(space, clock)));
                 rest
             }
             ["--trace", "svc", rest @ ..] => {
@@ -96,6 +107,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             Some(why) => format!("{why:?}"),
         }
     );
+    if let Some(counts) = counts {
+        eprintln!("{counts}");
+    }
     if let Some(left_out) = machine.left_out() {
         eprintln!("{left_out}");
     }
