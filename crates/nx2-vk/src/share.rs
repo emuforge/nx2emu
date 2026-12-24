@@ -108,6 +108,13 @@ impl Shares {
         self.slots.into_iter().chain(old).for_each(|slot| slot.destroy(gpu));
     }
 
+    /// The buffer with a number, its `ready` and its `released`.
+    #[cfg(test)]
+    pub fn of(&self, id: u32) -> (vk::Buffer, vk::Semaphore, vk::Semaphore) {
+        let slot = self.slots.iter().find(|slot| slot.id == id).expect("one of the buffers");
+        (slot.buffer, slot.ready, slot.released)
+    }
+
     /// Buffers of at least `size` bytes.
     fn fit(&mut self, gpu: &Gpu, size: u64) -> Result<(), Error> {
         if self.slots.first().is_some_and(|slot| slot.size >= size) {
@@ -169,7 +176,7 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
     let info = vk::BufferCreateInfo::default()
         .size(size)
-        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
         .push_next(&mut external);
     // SAFETY: the structures are complete and live until the call returns. So for all calls below. What is made is
     // destroyed by `undo`, or belongs to the result.
