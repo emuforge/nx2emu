@@ -228,51 +228,6 @@ fn the_time_in_a_report_is_in_nanoseconds() {
 }
 
 #[test]
-fn what_the_guest_writes_over_a_drawn_image_is_not_undone_by_the_drawing() {
-    each_card(&[], |bench| {
-        let space = AddressSpace::new(bench.guest.clone(), 36);
-        space.map(VAddr(0), PAddr(0), MEMORY, Permission::RW).unwrap();
-        // 16 x 8 pixels are one block of 512 bytes, so the two images over it do not have the same pixels.
-        const AT: u64 = 0x4000;
-        let clear = |bench: &mut Bench, size: [u32; 2], value: u8, all: bool| {
-            let mut state = State::new();
-            state.colour(0, AT, 0xd5, [size[0], size[1], 1], false);
-            let rows = if all { size[1] } else { 1 };
-            state.set(0x10f8, 1 << 4).set(0xd6c, size[0] << 16).set(0xd70, rows << 16);
-            state.values([(f32::from(value) / 255.0).to_bits(); 4]);
-            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
-        };
-        for round in 0..3u8 {
-            let (value, own) = (50 + round, 200 + round);
-            clear(bench, [16, 8], value, true);
-            let mut wanted = vec![value; 0x200];
-            let mut seen = vec![0; 0x200];
-            match round {
-                // The processor writes all of its bytes, or some.
-                0 => wanted.fill(own),
-                1 => wanted[0x100..0x140].fill(own),
-                // It only reads.
-                _ => space.copy_out(VAddr(AT), &mut seen).unwrap(),
-            }
-            if round == 2 {
-                assert!(seen == wanted, "the processor reads what was drawn");
-            } else {
-                let part = if round == 0 { 0..0x200 } else { 0x100..0x140 };
-                space.copy_in(VAddr(AT + part.start as u64), &wanted[part]).unwrap();
-            }
-            // Another image over the same bytes gets what is there now, but for the row that is cleared.
-            clear(bench, [32, 16], 7, false);
-            bench.renderer.flush(PAddr(AT), 0x200);
-            bench.guest.copy_out(PAddr(AT), &mut seen);
-            let cleared = seen.iter().filter(|&&byte| byte == 7).count();
-            assert_eq!(cleared, 64, "round {round}");
-            let is_right = seen.iter().zip(&wanted).all(|(&seen, &it)| seen == 7 || seen == it);
-            assert!(is_right, "round {round}: {seen:?}");
-        }
-    });
-}
-
-#[test]
 fn targets_that_only_share_a_page_are_written_back_one_by_one() {
     each_card(&[], |bench| {
         // 16 x 8 pixels are one block of 512 bytes. So eight of them are in a page.
@@ -399,13 +354,7 @@ fn a_target_and_a_picture_are_loaded_when_the_guest_wrote_them() {
         let translate = |layer: &Layer| Some(PAddr(layer.address.0 - VA));
         for round in 0..4 {
             let (memory, mut rows) = blocks(&mut random, size);
-            if round == 3 {
-                // Only a write that is not the processor's loses a drawing, as nobody asks for it before.
-                bench.guest.copy_in(PAddr(at), &memory);
-                bench.renderer.invalidate(PAddr(at), memory.len() as u64);
-            } else {
-                space.copy_in(VAddr(at), &memory).unwrap();
-            }
+            space.copy_in(VAddr(at), &memory).unwrap();
             if round != 0 {
                 bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
                 rows[..size[0] as usize * 4 * 4].fill(0);

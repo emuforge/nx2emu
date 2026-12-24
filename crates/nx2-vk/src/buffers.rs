@@ -111,9 +111,6 @@ pub struct Buffers {
     changes: Vec<Range<u64>>,
     /// What images have that memory does not, in order and apart. Whoever reads it gets [`Error::Drawn`].
     drawn: Vec<Range<u64>>,
-    /// The same, also while [`Buffers::swap_drawn`] lets it not count. The guest's threads cannot come to these pages without
-    /// asking for them.
-    shut: Vec<Range<u64>>,
     /// For each page a number that grows when somebody writes there.
     stamps: Vec<u64>,
     clock: u64,
@@ -144,37 +141,6 @@ fn common(write: &Write, range: &Range<u64>) -> Range<u64> {
     start..(write.at.0 + write.data.len() as u64).min(range.end).max(start)
 }
 
-/// Whether one of these, which are in order and apart, has bytes of `range`.
-fn meets(all: &[Range<u64>], range: &Range<u64>) -> bool {
-    let first = all.partition_point(|other| other.end <= range.start);
-    all.get(first).is_some_and(|other| other.start < range.end)
-}
-
-/// The bytes of `all` that `gone` does not have. Both are in order and apart.
-fn without(all: &[Range<u64>], gone: &[Range<u64>]) -> Vec<Range<u64>> {
-    let mut left = Vec::new();
-    let mut gone = gone.iter().peekable();
-    for range in all {
-        let mut at = range.start;
-        while at < range.end {
-            match gone.peek() {
-                Some(other) if other.end <= at => _ = gone.next(),
-                Some(other) if other.start < range.end => {
-                    if at < other.start {
-                        left.push(at..other.start);
-                    }
-                    at = other.end;
-                }
-                _ => {
-                    left.push(at..range.end);
-                    break;
-                }
-            }
-        }
-    }
-    left
-}
-
 fn addresses(range: &Range<u64>) -> Range<PAddr> {
     PAddr(range.start)..PAddr(range.end)
 }
@@ -192,7 +158,6 @@ impl Buffers {
             watched,
             changes: Vec::new(),
             drawn: Vec::new(),
-            shut: Vec::new(),
             stamps,
             clock: 0,
             words: QuickMap::default(),
@@ -216,7 +181,8 @@ impl Buffers {
 
     /// Whether images have something of the range that memory does not.
     pub fn is_drawn(&self, range: &Range<u64>) -> bool {
-        meets(&self.drawn, range)
+        let first = self.drawn.partition_point(|drawn| drawn.end <= range.start);
+        self.drawn.get(first).is_some_and(|drawn| drawn.start < range.end)
     }
 
     /// Lets nothing count as drawn, or what did before. An image is written back this way when another one has something newer
@@ -234,13 +200,6 @@ impl Buffers {
                 Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
                 _ => self.drawn.push(range),
             }
-        }
-        let old = std::mem::replace(&mut self.shut, self.drawn.clone());
-        for range in without(&self.shut, &old) {
-            self.guest.tracker().mark_gpu_written(addresses(&range));
-        }
-        for range in without(&old, &self.shut) {
-            self.unmark(&range);
         }
     }
 
@@ -684,7 +643,7 @@ impl Buffers {
     fn unmark(&self, range: &Range<u64>) {
         for page in pages(range).step_by(PAGE_SIZE as usize) {
             let page = page..page + PAGE_SIZE;
-            if !self.on_card.any(page.clone()) && !meets(&self.shut, &page) {
+            if !self.on_card.any(page.clone()) {
                 self.guest.tracker().clear_gpu_written(addresses(&page));
             }
         }
@@ -966,39 +925,5 @@ impl Buffers {
         self.entries.steps.fill(0);
         let entries = std::mem::take(&mut self.entries.list).into_iter().map(|entry| entry.buffer);
         entries.chain(sent).map(Garbage::Buffer).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_is_left_of_ranges_is_right_for_each_byte() {
-        let mut random = 1u32;
-        let mut next = |limit: u64| {
-            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            u64::from(random >> 8) % limit
-        };
-        for step in 0..5000 {
-            let mut some = || {
-                let mut at = 0;
-                let mut all = Vec::new();
-                for _ in 0..next(6) {
-                    let start = at + 1 + next(12);
-                    at = start + 1 + next(12);
-                    all.push(start..at);
-                }
-                all
-            };
-            let (all, gone) = (some(), some());
-            let left = without(&all, &gone);
-            let has = |all: &[Range<u64>], at: u64| all.iter().any(|range| range.contains(&at));
-            for at in 0..200 {
-                let wanted = has(&all, at) && !has(&gone, at);
-                assert_eq!(has(&left, at), wanted, "step {step}, byte {at}: {all:?} {gone:?}");
-                assert_eq!(meets(&all, &(at..at + 1)), has(&all, at), "step {step}, byte {at}");
-            }
-        }
     }
 }

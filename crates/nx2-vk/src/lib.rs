@@ -230,9 +230,7 @@ impl ReadBack for Reader {
     fn read_back(&self, page: PAddr) {
         let Some(inner) = self.0.upgrade() else { return };
         lock(&inner).run("reading back for the guest", |inner| {
-            let page = page.0..page.0 + PAGE_SIZE;
-            inner.bring_back(&page)?;
-            inner.buffers.read_back(&mut inner.recorder, &page)
+            inner.buffers.read_back(&mut inner.recorder, &(page.0..page.0 + PAGE_SIZE))
         });
     }
 }
