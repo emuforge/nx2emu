@@ -496,6 +496,120 @@ fn full_memory_starts_again() {
     assert!(jit.counts().blocks() > 200, "it never got full: {}", jit.counts().blocks());
 }
 
+/// Arithmetic with all pairs of numbers that are special, with and without small numbers as zero. An infinite result of
+/// operands that are not is for generated code.
+#[test]
+fn infinite_results_are_as_in_the_interpreter() {
+    // FMUL, FDIV, FADD, FSUB, FMADD, FCMP and FCMP with zero of numbers, and FMUL, FDIV, FADD, FMLA, FMUL by element, FCMGE and
+    // FACGT of vectors.
+    let words = [
+        0x1e22_0820,
+        0x1e22_1820,
+        0x1e22_2820,
+        0x1e22_3820,
+        0x1f02_0c20,
+        0x1e22_2020,
+        0x1e20_2028,
+        0x6e22_dc20,
+        0x6e22_fc20,
+        0x4e22_d420,
+        0x4e22_cc20,
+        0x4f82_9020,
+        0x6e22_e420,
+        0x6ea2_ec20,
+    ];
+    let special = [
+        0_u32,
+        1,
+        0x7f_ffff,
+        0x80_0000,
+        0x80_0001,
+        0x3f80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0x7fc0_0000,
+        0x7f80_0001,
+    ];
+    let numbers: Vec<u32> = special.iter().flat_map(|&n| [n, n | 1 << 31]).collect();
+    let jit = jit();
+    for double in [0, 1 << 22] {
+        for word in words.map(|word| word | double) {
+            let space = space_with(&[word, 0xd420_0000]);
+            let mut interpreter = Interpreter::new(space.clone(), Arc::new(Still));
+            let mut core = jit.core(&space, Arc::new(Still));
+            for (a, b) in numbers.iter().flat_map(|&a| numbers.iter().map(move |&b| (a, b))) {
+                let wide = |n: u32| {
+                    // The same kind of number: the exponent 0 or 1 or the largest, with the lowest bit.
+                    let exponent = match n >> 23 & 0xff {
+                        255 => 0x7ff,
+                        254 => 0x7fe,
+                        127 => 0x3ff,
+                        small => u64::from(small),
+                    };
+                    let rest = u64::from(n & 0x7f_ffff) << 29 | u64::from(n & 1);
+                    u128::from(u64::from(n >> 31) << 63 | exponent << 52 | rest)
+                };
+                // Ones in the other lanes.
+                let of = |n: u32| {
+                    if double == 0 {
+                        u128::from(n) | 0x3f80_0000_3f80_0000_3f80_0000 << 32
+                    } else {
+                        wide(n) | 0x3ff << 116
+                    }
+                };
+                for fpcr in [0, 1 << 24] {
+                    let run = |cpu: &mut dyn Cpu| {
+                        let mut t = at(CODE);
+                        (t.v[0], t.v[1], t.v[2], t.v[3]) = (of(b), of(a), of(b), of(a));
+                        t.fpcr = fpcr;
+                        let exit = cpu.run(&mut t, 10);
+                        let fpsr = t.fpsr;
+                        ((exit, t.nzcv), t.v, fpsr)
+                    };
+                    let (exit, v, fpsr) = run(&mut interpreter);
+                    let (other_exit, other_v, other_fpsr) = run(&mut *core);
+                    let what = format!("{word:08x} of {a:x} and {b:x} with {fpcr:x}");
+                    assert_eq!((other_exit, other_v), (exit, v), "{what}");
+                    let unsure = nx2_jit::unsure_flags(fpcr, fpsr);
+                    assert_eq!((fpsr ^ other_fpsr) & !unsure, 0, "{what}: {fpsr:x} {other_fpsr:x}");
+                }
+            }
+        }
+    }
+    let left = jit.counts().interpreted();
+    // A large number by a very small one, and one by zero, alone and in four lanes.
+    for (word, lanes) in [(0x1e22_1820, 1), (0x6e22_fc20, 0x1_0000_0001_0000_0001_0000_0001)] {
+        let mut core = jit.core(&space_with(&[word, 0xd420_0000]), Arc::new(Still));
+        for (a, b) in [(0x7f00_0000, 0x0080_0001), (0x3f80_0000, 0)] {
+            let mut t = at(CODE);
+            (t.v[1], t.v[2], t.fpcr) = (a * lanes, b * lanes, 1 << 24);
+            assert_eq!((core.run(&mut t, 10), t.v[0]), (Exit::Breakpoint(0), 0x7f80_0000 * lanes));
+        }
+    }
+    assert_eq!(jit.counts().interpreted(), left, "the interpreter was called");
+}
+
+/// Small operands that are to be zero, again and again: FMUL and FCMP come to look for them, and the host stops no more. FCVTZS
+/// does not, and its block is not made again for that.
+#[test]
+fn the_host_stops_only_a_few_times_at_small_operands() {
+    for (word, looks) in [(0x1e22_0820, true), (0x1e22_2020, true), (0x1e38_0020, false)] {
+        let space = space_with(&[word, 0xd420_0000]);
+        let run = |cpu: &mut dyn Cpu| {
+            let mut t = at(CODE);
+            (t.v[1], t.v[2], t.fpcr) = (0x0000_1234, 0x4000_0000, 1 << 24);
+            (cpu.run(&mut t, 10), t.x, t.v, t.nzcv, t.fpsr)
+        };
+        let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+        let jit = with(100, false);
+        let mut core = jit.core(&space, Arc::new(Still));
+        (0..50).for_each(|_| assert_eq!(run(&mut *core), expected, "{word:08x}"));
+        assert_eq!(jit.counts().faults(), if looks { 8 } else { 50 }, "{word:08x}");
+        // One of them starts behind the instruction.
+        assert_eq!(jit.counts().blocks(), if looks { 3 } else { 2 }, "{word:08x}");
+    }
+}
+
 /// A loop with a jump that is taken in all rounds but every eighth, one that is never taken, and one back to the start.
 #[test]
 fn a_block_is_made_again_along_the_usual_way() {

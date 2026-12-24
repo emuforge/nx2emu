@@ -151,7 +151,7 @@ impl Block {
         self.packed(0x6f, to, from);
     }
 
-    fn zeros(&mut self, to: Reg) {
+    pub(super) fn zeros(&mut self, to: Reg) {
         self.packed(0xef, to, to);
     }
 

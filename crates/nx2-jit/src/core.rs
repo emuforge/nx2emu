@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::{Arc, LazyLock};
 
 use nx2_cpu::{
-    Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, patterns,
+    Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, decode,
+    patterns,
 };
 use nx2_mem::{AddressSpace, Version};
 use nx2_types::{Clock, VAddr};
@@ -17,7 +18,7 @@ use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
     EXIT_OFTEN, EXIT_SVC, LONGEST, can,
 };
-use crate::{Counts, check};
+use crate::{Counts, check, translate};
 
 /// No exception traps, and denormal numbers are kept.
 const MXCSR: u64 = 0x1f80;
@@ -171,6 +172,11 @@ impl Core {
                 }
                 place.restore(t, &stopped);
                 t.pc = pc;
+                let can_look =
+                    |word| decode(word).is_some_and(|op| translate::operands(op, word).is_some());
+                if stopped.small && !place.small && self.word(pc).is_some_and(can_look) {
+                    self.cache.small(stopped.code, pc);
+                }
                 // The block has counted all of its instructions at its start.
                 *budget += length as u64 - u64::from(place.index);
             }

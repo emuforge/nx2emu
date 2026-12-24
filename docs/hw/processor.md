@@ -88,10 +88,12 @@ are the safety against it: an operation goes in only together with them.
 - **Exclusive and atomic accesses** follow the same versions as the interpreter, with two locked instructions of the host
   each. The interpreter's function does pairs, minimum and maximum, and what has to wait for another core.
 - **Floating point** uses the host's instructions, with FPCR's rounding and its small numbers as zero, and the host's flags
-  become those of FPSR. The interpreter's function does it when the result is NaN, infinite or the smallest normal number:
-  which NaN comes out, and whether the last was an underflow, is not the same on both processors, and the host says
-  nothing of a small number times infinity. A small operand that is to be zero stops the host, and the interpreter does
-  that instruction.
+  become those of FPSR. The interpreter's function does it when the result is NaN or the smallest normal number: which
+  NaN comes out, and whether the last was an underflow, is not the same on both processors. It also does it when the
+  result and an operand are infinite, as the host says nothing of a small number times infinity. An infinite result of
+  other operands has overflowed or was divided by zero, and the host's is right. A small operand that is to be zero stops the host, and the interpreter does
+  that instruction. A stop takes long, so after eight at one instruction its block is made again, and then looks for
+  small operands before most kinds of arithmetic.
 - **One code cache for all cores of an address space.** Blocks jump to the next one directly, and the distance of that jump
   is changed when the block is made or taken away. A jump to a register looks into a table that each core has.
 - **A call of the guest is a call of the host,** which also puts the address to return to on the host's stack. When a

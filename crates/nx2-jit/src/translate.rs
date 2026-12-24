@@ -8,6 +8,7 @@ mod integer;
 mod vector;
 
 pub use integer::structure_size;
+pub use vector::operands;
 
 use std::mem::offset_of;
 
@@ -156,6 +157,8 @@ pub struct Place {
     flags: Flags,
     /// The core has bit 0 of the [`nx2_mem::Version`] whose address is in RCX, and the exchange is not done.
     pub exchanges: bool,
+    /// The code has looked for small operands.
+    pub small: bool,
 }
 
 const NOTHING: u8 = 0xff;
@@ -414,6 +417,12 @@ struct Block {
     /// What was held before the arithmetic of this instruction, and the ends of the jumps to where it is given up.
     before: Registers,
     given_up: Vec<i64>,
+    /// The instruction had small operands before. See [`crate::trace::Usual`].
+    small: bool,
+    /// The end of the jump for when it has one now. There is no result then.
+    found_small: Option<i64>,
+    /// Where the last check of a result ends.
+    checked_result: i64,
     cold: Vec<Cold>,
     slow: Vec<atomic::Slow>,
     sides: Vec<Side>,
@@ -444,6 +453,10 @@ struct Side {
 
 /// An instruction that was given up: the jumps that lead here, where it goes on, and what is held before and after it.
 struct Cold {
+    /// See [`Block::found_small`].
+    small: Option<i64>,
+    /// Where the check of its result ends, when that can be right although it is infinite.
+    infinite: Option<i64>,
     from: Vec<i64>,
     back: i64,
     before: Registers,
@@ -634,6 +647,9 @@ impl Block {
             checked: 0,
             before: Registers::default(),
             given_up: Vec::new(),
+            small: false,
+            found_small: None,
+            checked_result: 0,
             cold: Vec::new(),
             slow: Vec::new(),
             sides: Vec::new(),
@@ -717,7 +733,7 @@ impl Block {
         for (n, step) in trace.steps.iter().enumerate() {
             (self.pinned, self.pinned_vectors) = (0, 0);
             (self.now, self.wanted) = (n, (wanted[n], wanted[n + 1]));
-            self.pc = step.pc;
+            (self.pc, self.small) = (step.pc, step.small);
             let next = trace.steps.get(n + 1).map(|step| step.pc);
             self.next = trace.steps.get(n + 1).map(|step| step.word);
             end = Some(step.pc.wrapping_add(4));
@@ -1065,6 +1081,7 @@ impl Block {
             vectors,
             flags: self.flags,
             exchanges: false,
+            small: self.small,
         });
     }
 

@@ -32,6 +32,8 @@ const LONGEST_CODE: usize = 0x8000;
 const CODE_FOR_TALLIES: usize = 64;
 /// How often a block at an address can be made to count.
 const COUNTED: u8 = 3;
+/// How often the host stops at small operands of an instruction, until code looks for them itself. A stop takes much longer.
+const STOPS: u32 = 8;
 
 /// The numbers of the pages that these are in, each once.
 fn pages_of(parts: &[(u64, u64)]) -> Vec<u64> {
@@ -168,6 +170,8 @@ struct State {
     /// What the blocks have counted: how often a conditional jump was taken, and how often it was come to.
     jumps: HashMap<u64, (u64, u64)>,
     usual: Usual,
+    /// How often the host has stopped at small operands of an instruction.
+    stops: HashMap<u64, u32>,
     /// How often a block at this address has been made to count.
     counted: HashMap<u64, u8>,
     /// The memory is full, and somebody waits until all cores have left it.
@@ -382,10 +386,24 @@ impl Cache {
             known.0 += if follows { seen - left } else { left };
             known.1 += seen;
             let usual = 2 * known.0 > known.1;
-            state.usual.insert(at, usual);
+            state.usual.taken.insert(at, usual);
             seen -= left;
         }
         self.take_away(&mut state, pc);
+    }
+
+    /// The host has stopped at a small operand of the instruction at `pc`, in the block with `code`. After some of these, the
+    /// block is taken away, and the next ones look for small operands.
+    pub fn small(&self, code: usize, pc: u64) {
+        let mut state = self.lock();
+        let stops = state.stops.entry(pc).or_default();
+        *stops += 1;
+        if *stops < STOPS.min(self.often) || self.often == 0 {
+            return;
+        }
+        state.usual.small.insert(pc);
+        let block = Self::made(&state, code).pc;
+        self.take_away(&mut state, block);
     }
 
     /// What the block at `pc` was made from, in the mode that checks.
@@ -500,23 +518,33 @@ impl Cache {
             self.take_away(&mut state, pc);
         }
         // Other code can be there next.
-        let State { usual, jumps, .. } = &mut *state;
-        if size / 4 < usual.len() as u64 {
+        let State { usual, jumps, stops, .. } = &mut *state;
+        if size / 4 < (usual.taken.len() + stops.len()) as u64 {
             for at in (start & !3..end).step_by(4) {
-                usual.remove(&at);
+                usual.taken.remove(&at);
+                usual.small.remove(&at);
                 jumps.remove(&at);
+                stops.remove(&at);
             }
         } else {
-            usual.retain(|at, _| !(start..end).contains(at));
-            jumps.retain(|at, _| !(start..end).contains(at));
+            let inside = |at: &u64| (start..end).contains(at);
+            usual.taken.retain(|at, _| !inside(at));
+            usual.small.retain(|at| !inside(at));
+            jumps.retain(|at, _| !inside(at));
+            stops.retain(|at, _| !inside(at));
         }
+    }
+
+    /// The block that has the host address `code`, in which the core still is.
+    fn made(state: &State, code: usize) -> &Made {
+        &state.made[state.made.partition_point(|made| made.code <= code) - 1]
     }
 
     /// What is known of the host address `code`, the address of its instruction, and the length of its block. The core has to
     /// be inside.
     pub fn place(&self, code: usize) -> (Place, u64, usize) {
         let state = self.lock();
-        let made = &state.made[state.made.partition_point(|made| made.code <= code) - 1];
+        let made = Self::made(&state, code);
         let after = made.places.partition_point(|place| place.at as usize <= code - made.code);
         let place = made.places[after - 1];
         let step = made.steps[place.index as usize];
