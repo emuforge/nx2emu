@@ -132,8 +132,12 @@ impl GpuSession {
         self.spaces.settle(words[0], ready)?;
         done()
     }
-    /// A region of a space, for memory that the game puts there with 216. Lichii has seen two kinds of them by a flag, and
-    /// gives memory of its own to the one without it. A game that never uses 216 there would need that.
+    /// A region of a space, for memory that the game puts there with 216. What it leaves out reads as zero: a texture of
+    /// which only a part is there.
+    ///
+    /// Word 5 has flags that differ between regions. Lichii gives memory of its own to those without 0x200, and leaves out
+    /// 216 there. A game was seen to give such regions memory for every page, or to make them larger than all of the
+    /// console's memory, so here they are like the others.
     fn create_region(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<10>(call)?;
         let ready = self.job(words[9], call)?;
@@ -268,7 +272,7 @@ mod tests {
 
     use crate::spaces::codes::{BAD_ADDRESS, NOT_MAPPED};
     use crate::testing::{AT, FakeGpu, FakeKernel, Probe, SPARSE, buffer};
-    use nx2_kernel::ipc::Direction;
+    use nx2_kernel::ipc::Direction::{self, In, Out as Write};
 
     const PAGE: u64 = 0x1000;
 
@@ -467,6 +471,31 @@ mod tests {
         assert!(!s.done(1));
         assert_eq!(seen(&s), [0; 6]);
         assert!(s.done(1));
+    }
+
+    /// As games keep the targets that they draw to: one memory, once for each page kind.
+    #[test]
+    fn one_memory_is_in_many_regions() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 2 * PAGE);
+        let kinds = [6_u8, 8, 0xb];
+        for (n, kind) in (0..).zip(kinds) {
+            let at = AT_GPU + n * 2 * PAGE;
+            let shape = [&range(1, at..at + 2 * PAGE)[..], &words(&[0xc, 1, 1, 1, 1])].concat();
+            s.does(214, &shape);
+            let mut request = [at, 2 * PAGE].map(u64::to_le_bytes).concat();
+            request.extend_from_slice(&[0, 1, 0, kind, 6, 0, 0, 0]);
+            request.extend_from_slice(&words(&[memory, 0, 0, 0]));
+            s.kernel.space.copy_in(VAddr(AT), &request).expect("mapped");
+            let buffers = [buffer(0, 40, In, false), buffer(0x100, 1, Write, false)];
+            let call = words(&[1, 0, 1, 40, 0, 1, 1]);
+            s.gpu.gives_with(&mut s.kernel, 216, &call, &buffers, &1_u64.to_le_bytes());
+        }
+        s.work();
+        let seen = |n: u64| s.port.page(s.ids[0], AT_GPU + n * PAGE).expect("mapped");
+        for (n, kind) in (0..).zip(kinds) {
+            assert_eq!([seen(2 * n), seen(2 * n + 1)], [(seen(0).0, kind), (seen(1).0, kind)]);
+        }
     }
 
     /// The spaces finish their work in either order.

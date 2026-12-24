@@ -2,15 +2,15 @@
 //!
 //! Voices go through their data in time and games are told so, but nothing is mixed: there is no sound yet.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object, Signal};
-use nx2_types::ResultCode;
+use nx2_types::{COUNTER_HZ, Clock, ResultCode};
 
 use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, done, event, fixed, guess, named, real,
 };
-use crate::graphics::Refresh;
 use crate::saves::lock;
 
 const TOO_SMALL: ResultCode = ResultCode::new(153, 4);
@@ -278,8 +278,10 @@ struct Effect {
 struct State {
     shape: Shape,
     active: bool,
-    /// Frames of 5 milliseconds, in thirds.
-    thirds: u64,
+    /// Frames that were played.
+    frames: u64,
+    /// Ticks of the console's clock up to which it has played.
+    until: u64,
     voices: Vec<Voice>,
     effects: Vec<Effect>,
     /// Address and size of the memory that a game has attached.
@@ -291,21 +293,26 @@ impl State {
         Self {
             shape,
             active: false,
-            thirds: 0,
+            frames: 0,
+            until: 0,
             voices: vec![Voice::default(); shape.voices],
             effects: vec![Effect::default(); shape.effects],
             pools: vec![(0, 0); shape.effects + shape.voices * 4],
         }
     }
 
-    /// Goes on for the 60th part of a second, and says whether something was played.
-    fn go_on(&mut self) -> bool {
-        if !self.active {
+    /// Plays up to a time in ticks, and says whether that was a frame or more.
+    fn play_until(&mut self, now: u64) -> bool {
+        const FRAME: u64 = COUNTER_HZ / 200;
+        /// What a host that was late by more than this has missed is not played.
+        const MOST: u64 = 20;
+        let due = now.saturating_sub(self.until) / FRAME;
+        self.until = if due > MOST { now } else { self.until + due * FRAME };
+        if due == 0 || !self.active {
             return false;
         }
-        let before = self.thirds / 3;
-        self.thirds += 10;
-        for _ in before..self.thirds / 3 {
+        for _ in 0..due.min(MOST) {
+            self.frames += 1;
             self.voices.iter_mut().for_each(Voice::play);
         }
         for effect in self.effects.iter_mut().filter(|effect| effect.kind != 0) {
@@ -392,7 +399,7 @@ impl State {
         parts[4] = vec![0; 0x10];
         parts[5] = vec![0; 0xb0];
         if number >= 5 {
-            parts[6].extend_from_slice(&(self.thirds / 3).to_le_bytes());
+            parts[6].extend_from_slice(&self.frames.to_le_bytes());
             parts[6].extend_from_slice(&[0; 8]);
         }
 
@@ -434,15 +441,24 @@ impl State {
 
 struct Playing {
     state: Mutex<State>,
+    clock: Arc<dyn Clock>,
     rendered: Arc<dyn Signal>,
 }
 
-/// The console's renderer runs every 5 milliseconds. Here it follows the display, and catches up with each refresh.
-impl Signal for Playing {
-    fn signal(&self) {
-        let played = lock(&self.state).go_on();
+impl Playing {
+    fn go_on(&self) {
+        let played = lock(&self.state).play_until(self.clock.ticks());
         if played {
             self.rendered.signal();
+        }
+    }
+
+    /// Goes on in time until the renderer is closed. While the console's clock stands still, so does this.
+    fn run(playing: &Weak<Self>) {
+        while let Some(playing) = playing.upgrade() {
+            playing.go_on();
+            drop(playing);
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -450,14 +466,23 @@ impl Signal for Playing {
 /// What all of these services share.
 #[derive(Clone)]
 pub struct Sound {
-    refresh: Arc<Refresh>,
+    /// Whether renderers go on by themselves. In a test, the test moves them.
+    alone: bool,
+    /// The renderer that was opened last.
+    #[cfg(test)]
+    last: Arc<Mutex<Weak<Playing>>>,
     /// Of the one output that has a volume.
     volume: Arc<Mutex<f32>>,
 }
 
 impl Sound {
-    pub(crate) fn new(refresh: Arc<Refresh>) -> Self {
-        Self { refresh, volume: Arc::new(Mutex::new(1.)) }
+    pub(crate) fn new(alone: bool) -> Self {
+        Self {
+            alone,
+            #[cfg(test)]
+            last: Arc::new(Mutex::new(Weak::new())),
+            volume: Arc::new(Mutex::new(1.)),
+        }
     }
 }
 
@@ -495,14 +520,24 @@ impl RendererManager {
         call.kernel.keep_memory(memory);
         call.journal.once("sound: voices are timed, but nothing is mixed yet".to_owned());
         let rendered = call.kernel.create_event();
-        let number = crate::framework::token();
-        let playing = Arc::new(Playing {
-            state: Mutex::new(State::new(shape)),
-            rendered: call.kernel.signaller(rendered),
-        });
-        self.0.refresh.add((number, 0), playing.clone());
-        let sound = self.0.clone();
-        call.session(Renderer { sound, number, playing, rendered, memory, limit: 100, drop: 1. })
+        let clock = call.kernel.clock().clone();
+        let mut state = State::new(shape);
+        state.until = clock.ticks();
+        let rendered_signal = call.kernel.signaller(rendered);
+        let playing =
+            Arc::new(Playing { state: Mutex::new(state), clock, rendered: rendered_signal });
+        #[cfg(test)]
+        {
+            *lock(&self.0.last) = Arc::downgrade(&playing);
+        }
+        if self.0.alone {
+            let playing = Arc::downgrade(&playing);
+            let thread = std::thread::Builder::new().name("sound".to_owned());
+            if thread.spawn(move || Playing::run(&playing)).is_err() {
+                call.journal.say("sound: the host gave no thread, so nothing is played");
+            }
+        }
+        call.session(Renderer { playing, rendered, memory, limit: 100, drop: 1. })
     }
     fn work_memory(&mut self, call: &mut Call<'_>) -> Answer {
         Shape::read(&call.params().bytes(4)?)?;
@@ -526,8 +561,6 @@ impl Interface for RendererManager {
 
 /// `IAudioRenderer`.
 pub struct Renderer {
-    sound: Sound,
-    number: u64,
     playing: Arc<Playing>,
     rendered: EventId,
     memory: MemoryId,
@@ -609,7 +642,7 @@ impl Interface for Renderer {
         named(14, "SetAsyncMemoryPoolControlEnabled"),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
-        self.sound.refresh.remove((self.number, 0));
+        lock(&self.playing.state).active = false;
         kernel.close_event(self.rendered);
         kernel.release_memory(self.memory);
     }
@@ -813,7 +846,7 @@ mod tests {
 
     struct Setup {
         kernel: FakeKernel,
-        refresh: Arc<Refresh>,
+        sound: Sound,
         renderer: Probe<Renderer>,
         memory: MemoryId,
     }
@@ -822,8 +855,8 @@ mod tests {
 
     fn setup() -> Setup {
         let mut kernel = FakeKernel::new();
-        let refresh = Arc::new(Refresh::default());
-        let mut client = Probe::new(AudioClient(Sound::new(refresh.clone())));
+        let sound = Sound::new(false);
+        let mut client = Probe::new(AudioClient(sound.clone()));
         let mut manager: Probe<RendererManager> = client.opens(&mut kernel, 2, &[]);
         let size = manager.call(&mut kernel, 1, &shape(b'@')).data;
         assert_eq!(long(&size, 0), 0x1000);
@@ -837,7 +870,7 @@ mod tests {
         let small = [&shape(b'@')[..], &[0; 20]].concat();
         manager.fails(&mut kernel, 0, &small, TOO_SMALL);
         manager.fails(&mut kernel, 1, &shape(b'A'), BAD_REVISION);
-        Setup { kernel, refresh, renderer, memory }
+        Setup { kernel, sound, renderer, memory }
     }
 
     impl Setup {
@@ -856,8 +889,10 @@ mod tests {
             let answer = self.update(&input(voice, &[], [0; 3], b'@'));
             (long(&answer, 0x90), word(&answer, 0x98))
         }
-        fn refreshes(&self, count: usize) {
-            (0..count).for_each(|_| self.refresh.signal());
+        /// Some frames pass.
+        fn frames(&self, count: u64) {
+            self.kernel.ticks_pass(count * COUNTER_HZ / 200);
+            lock(&self.sound.last).upgrade().expect("it is open").go_on();
         }
     }
 
@@ -867,38 +902,40 @@ mod tests {
         let event = s.renderer.event(&mut s.kernel, 7, &[]);
         let data = [(1000, false), (300, false)];
         assert_eq!(s.voice(&voice(0, true, &data, 2)), (0, 0));
-        s.refreshes(3);
+        s.frames(9);
         assert!(!s.kernel.is_signalled(event), "it was not started");
         s.renderer.gives(&mut s.kernel, 3, &[], &[1, 0, 0, 0]);
         s.renderer.gives(&mut s.kernel, 5, &[], &[]);
         s.renderer.gives(&mut s.kernel, 3, &[], &[0; 4]);
-        s.refreshes(1);
+        // Frames of 240 samples, of which there are only 1300. Between two frames there is no event.
+        s.frames(0);
+        assert!(!s.kernel.is_signalled(event));
+        s.frames(3);
         assert!(s.kernel.is_signalled(event));
-        // Three frames of 240 samples, then three more, but there are only 1300 samples.
         let same = voice(0, false, &[], 2);
         assert_eq!(s.voice(&same), (720, 0));
         assert!(!s.kernel.is_signalled(event));
-        s.refreshes(1);
+        s.frames(3);
         assert_eq!(s.voice(&same), (1300, 2));
-        s.refreshes(5);
+        s.frames(5);
         assert_eq!(s.voice(&same), (1300, 2));
         // Data without an end, in the third place. A pause keeps its place, and a stop gives it back.
         let mut endless = voice(0, false, &[(0, false), (0, false), (100, true)], 1);
         endless[0x78 + 0x1a] = 1;
         endless[0x78 + 0x38 + 0x1a] = 1;
         s.voice(&endless);
-        s.refreshes(3);
+        s.frames(10);
         assert_eq!(s.voice(&voice(2, false, &[], 1)), (1300 + 2400, 2));
-        s.refreshes(3);
+        s.frames(10);
         assert_eq!(s.voice(&voice(1, false, &[], 1)), (3700, 2));
-        s.refreshes(1);
+        s.frames(1);
         assert_eq!(s.voice(&voice(1, false, &[], 1)), (0, 3));
         // The game takes data back before it was played.
         let mut taken = voice(0, false, &[(1000, false); 4], 4);
         put(&mut taken, 0x58, 3);
         taken[0x171] = 1;
         s.voice(&taken);
-        s.refreshes(1);
+        s.frames(1);
         assert_eq!(s.voice(&voice(0, false, &[], 3)).1, 4);
     }
 
@@ -914,13 +951,13 @@ mod tests {
         assert_eq!(std::array::from_fn::<_, 10, _>(|n| word(&answer, 4 + n * 4)), sizes);
         assert_eq!((word(&answer, 0x3c) as usize, answer[0x40], answer[0xa0]), (SIZE, 5, 3));
         s.renderer.gives(&mut s.kernel, 5, &[], &[]);
-        s.refreshes(3);
+        s.frames(10);
         // Another size than it was attached with, then the right one. The effect is off.
         let mut other = pool(2);
         other[2] = 0x1000;
         let answer = s.update(&input(&unused, &other, [3, 0, 0], b'@'));
         assert_eq!((answer[0x40], answer[0xa0], long(&answer, SIZE - 0x10)), (0, 3, 10));
-        s.refreshes(1);
+        s.frames(1);
         let answer = s.update(&input(&unused, &pool(2), [3, 0, 0], b'@'));
         assert_eq!((answer[0x40], answer[0xa0]), (3, 4));
 
@@ -957,16 +994,48 @@ mod tests {
             s.renderer.gives(kernel, get, &[], &[0, 0, 0x20, 0x41]);
         }
         s.renderer.gives(kernel, 6, &[], &[]);
-        assert_eq!((s.refresh.count(), kernel.kept.contains(&s.memory)), (1, true));
+        assert!(kernel.kept.contains(&s.memory));
         s.renderer.session.close(kernel);
-        assert_eq!((s.refresh.count(), kernel.kept.contains(&s.memory)), (0, false));
+        assert!(!kernel.kept.contains(&s.memory));
         assert_eq!(kernel.events(), 0);
+    }
+
+    /// With the console's clock that stands still, nothing is played. A renderer that is closed ends its thread.
+    #[test]
+    fn it_goes_on_alone() {
+        let mut kernel = FakeKernel::new();
+        let rendered = kernel.create_event();
+        let mut state =
+            State::new(Shape::read(&shape(b'@').try_into().expect("its size")).expect("good"));
+        (state.active, state.until) = (true, kernel.clock().ticks());
+        let playing = Arc::new(Playing {
+            state: Mutex::new(state),
+            clock: kernel.clock().clone(),
+            rendered: kernel.signaller(rendered),
+        });
+        let weak = Arc::downgrade(&playing);
+        let thread = std::thread::spawn(move || Playing::run(&weak));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(lock(&playing.state).frames, 0);
+        kernel.ticks_pass(3 * COUNTER_HZ / 200);
+        while !kernel.is_signalled(rendered) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lock(&playing.state).frames, 3);
+        // A host that was asleep does not play it all.
+        kernel.seconds_pass(60);
+        while lock(&playing.state).frames == 3 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lock(&playing.state).frames, 23);
+        drop(playing);
+        thread.join().expect("it ends");
     }
 
     #[test]
     fn devices() {
         let kernel = &mut FakeKernel::new();
-        let mut manager = Probe::new(RendererManager(Sound::new(Arc::default())));
+        let mut manager = Probe::new(RendererManager(Sound::new(false)));
         let _: Probe<AudioDevice> = manager.opens(kernel, 2, &[0; 8]);
         let mut device: Probe<AudioDevice> = manager.opens(kernel, 4, &[0; 16]);
         let names = [buffer(0, 0x300, Write, false)];
