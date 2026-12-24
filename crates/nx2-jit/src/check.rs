@@ -9,7 +9,7 @@ use nx2_cpu::{Cpu, Exit, Op, ThreadContext, decode};
 use nx2_types::VAddr;
 
 use crate::core::{Back, Core};
-use crate::translate::{bit, bits, is_arithmetic, sign_extend};
+use crate::translate::{bit, bits, is_arithmetic, sign_extend, structure_size};
 
 /// The kernel and the graphics processor can write to memory between the two runs. Then the next try is the same in both.
 const TRIES: usize = 5;
@@ -193,6 +193,9 @@ fn stored(t: &ThreadContext, word: u32) -> Option<(u64, usize)> {
             let size = 4 << bits(word, 30, 2);
             let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
             (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
+        }
+        Op::Structures | Op::StructureElement if !bit(word, 22) => {
+            (0, u64::from(structure_size(op, word)))
         }
         Op::Stlr | Op::Cas | Op::AtomicOp => (0, single),
         Op::Casp => (0, if bit(word, 30) { 16 } else { 8 }),

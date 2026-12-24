@@ -9,7 +9,9 @@ use std::mem::offset_of;
 
 use nx2_cpu::{Op, ThreadContext};
 
-use super::{Address, Block, CC_ALWAYS, Flags, RAX, RCX, RDI, RDX, Reg, bit, bits, sign_extend};
+use super::{
+    Address, Block, CC_ALWAYS, Flags, RAX, RCX, RDI, RDX, Reg, bit, bits, integer, sign_extend,
+};
 
 /// A number's format, for scalars and lanes.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,8 +37,8 @@ impl Format {
 pub fn can(op: Op, word: u32) -> bool {
     use Op::{
         CvtfInt, FabsScalar, FaddScalar, Fcmp, Fcsel, Fcvt, FcvtInt, FdivScalar, FmaddScalar,
-        FmovGen, FmovImm, FmovReg, FmulScalar, FnegScalar, FnmulScalar, FrintScalar, FsqrtScalar,
-        FsubScalar,
+        FmaxScalar, FmaxnmScalar, FminScalar, FminnmScalar, FmovGen, FmovImm, FmovReg, FmulScalar,
+        FnegScalar, FnmulScalar, FrintScalar, FsqrtScalar, FsubScalar,
     };
     let half = bits(word, 22, 2) == 3;
     match op {
@@ -62,12 +64,21 @@ pub fn can(op: Op, word: u32) -> bool {
         Op::Cvtf => !bit(word, 20) && (bit(word, 28) || !bit(word, 29)),
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fmla | Op::Fmls => bit(word, 21),
         Op::FmulElement | Op::FmlaFmlsElement => bit(word, 23),
-        Op::Logic => !bit(word, 29) || bits(word, 22, 2) == 0,
-        Op::DupGeneral | Op::DupElement => {
-            // Lanes of 32 and 64 bits.
-            bits(word, 16, 2) == 0
-        }
-        _ => false,
+        FmaxScalar | FminScalar | FmaxnmScalar | FminnmScalar | Op::Fccmp => !half,
+        Op::Fmax | Op::Fmin | Op::Fmaxnm | Op::Fminnm | Op::Fdiv => bit(word, 21),
+        Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => bit(word, 21),
+        Op::Fabs
+        | Op::Fneg
+        | Op::Fsqrt
+        | Op::FcmgtZero
+        | Op::FcmgeZero
+        | Op::FcmeqZero
+        | Op::FcmleZero
+        | Op::FcmltZero => !bit(word, 20),
+        // Of signed numbers with 32 bits.
+        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22) && !bit(word, 29) && !bit(word, 28),
+        Op::FaddpScalar => bit(word, 29),
+        _ => integer::can(op, word),
     }
 }
 
@@ -108,19 +119,19 @@ fn modified_immediate(word: u32) -> u64 {
 
 impl Block {
     /// Byte `at` of Vn in the context.
-    fn v(n: u32, at: u32) -> Address {
+    pub(super) fn v(n: u32, at: u32) -> Address {
         let offset = offset_of!(ThreadContext, v) as u32 + 16 * n + at;
         Address { base: RDI, index: None, offset: offset as i32 }
     }
 
     /// An SSE instruction with two registers.
-    fn sse(&mut self, prefix: u8, wide: bool, opcode: u32, reg: Reg, rm: Reg) {
+    pub(super) fn sse(&mut self, prefix: u8, wide: bool, opcode: u32, reg: Reg, rm: Reg) {
         self.opcode(prefix, wide, opcode, reg, 0, rm, false);
         self.byte(0xc0 | (reg & 7) << 3 | rm & 7);
     }
 
     /// Loads the low 4, 8 or 16 bytes, and zeros above them.
-    fn load_vector(&mut self, to: Reg, size: u32, from: Address) {
+    pub(super) fn load_vector(&mut self, to: Reg, size: u32, from: Address) {
         match size {
             4 => self.rm(0xf3, false, 0x0f10, to, from, false),
             8 => self.rm(0xf3, false, 0x0f7e, to, from, false),
@@ -129,7 +140,7 @@ impl Block {
     }
 
     /// Vd is all of XMM`from`.
-    fn set_v(&mut self, d: u32, from: Reg) {
+    pub(super) fn set_v(&mut self, d: u32, from: Reg) {
         self.rm(0, false, 0x0f11, from, Self::v(d, 0), false);
     }
 
@@ -297,47 +308,7 @@ impl Block {
                 }
                 self.set_v(d, 0);
             }
-            Op::Logic => {
-                let size = if q { 16 } else { 8 };
-                self.load_vector(0, size, Self::v(n, 0));
-                self.load_vector(1, size, Self::v(m, 0));
-                let kind = bits(word, 22, 2);
-                if kind & 1 == 1 {
-                    // The second operand is inverted: a mask of ones in what is used of it.
-                    self.number(RAX, u64::MAX);
-                    self.sse(0x66, true, 0x0f6e, 2, RAX);
-                    if q {
-                        self.sse(0x66, false, 0x0f6c, 2, 2);
-                    }
-                    self.sse(0x66, false, 0x0fef, 1, 2);
-                }
-                let opcode = match (bit(word, 29), kind) {
-                    (true, _) => 0x0fef,
-                    (_, 0 | 1) => 0x0fdb,
-                    _ => 0x0feb,
-                };
-                self.sse(0x66, false, opcode, 0, 1);
-                self.set_v(d, 0);
-            }
             Op::InsGeneral | Op::InsElement | Op::Umov | Op::DupScalar => self.element(op, word),
-            Op::DupGeneral | Op::DupElement => {
-                let double = !bit(word, 18);
-                if op == Op::DupGeneral {
-                    let from = self.x(n, RAX);
-                    self.sse(0x66, double, 0x0f6e, 0, from);
-                } else {
-                    let (place, size) = if double { (m >> 4, 8) } else { (m >> 3, 4) };
-                    self.load_vector(0, size, Self::v(n, place * size));
-                }
-                self.sse(0x66, false, 0x0f70, 0, 0); // PSHUFD
-                // The upper two lanes are zero already when they are not wanted.
-                self.byte(match (double, q) {
-                    (true, _) => 0x44,
-                    (_, true) => 0,
-                    _ => 0xa0,
-                });
-                self.set_v(d, 0);
-            }
             Op::Fcsel => {
                 let holds = self.condition(bits(word, 12, 4));
                 self.number_of(0, m, f);
@@ -353,26 +324,61 @@ impl Block {
             }
             Op::Fcmp => {
                 self.arithmetic();
-                self.number_of(0, n, f);
-                if bit(word, 3) {
-                    self.sse(0, false, 0x0f57, 1, 1);
-                } else {
-                    self.number_of(1, m, f);
-                }
-                // COMISS and UCOMISS
-                let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
-                self.sse(f.vector(), false, opcode, 0, 1);
-                self.number(RAX, 2 << 28);
-                // Equal, less and unordered, which has the flags of both others too.
-                for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
-                    self.number(RCX, flags << 28);
-                    self.rr(false, 0x0f40 | condition, RAX, RCX); // CMOV
-                }
-                self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+                self.compare(word, f);
                 self.flags = Flags::Memory;
             }
+            Op::Fccmp => {
+                self.arithmetic();
+                let holds = self.condition(bits(word, 12, 4));
+                let start = self.code.len() + 2;
+                if holds != CC_ALWAYS {
+                    self.code.extend([0x70 | holds ^ 1, 0]);
+                }
+                self.compare(word & !8, f);
+                if holds != CC_ALWAYS {
+                    self.code.extend([0xeb, 0]);
+                    let end = self.code.len();
+                    self.code[start - 1] = (end - start) as u8;
+                    self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
+                    self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+                    self.code[end - 1] = (self.code.len() - end) as u8;
+                }
+                self.flags = Flags::Memory;
+            }
+            Op::Fabs | Op::Fneg => {
+                let size = if q { 16 } else { 8 };
+                let one = if f == Double { 1 << 63 } else { 0x8000_0000_8000_0000 };
+                self.number(RAX, if op == Op::Fabs { !one } else { one });
+                self.xmm_from(1, RAX);
+                self.sse(0x66, false, 0x0f6c, 1, 1); // PUNPCKLQDQ
+                self.load_vector(0, size, Self::v(n, 0));
+                self.sse(0x66, false, if op == Op::Fabs { 0x0fdb } else { 0x0fef }, 0, 1);
+                self.only(size, 0);
+                self.set_v(d, 0);
+            }
+            _ if integer::can(op, word) => self.integer_instruction(op, word),
             _ => self.numbers(op, word, f),
         }
+    }
+
+    /// Compares Vn with Vm, or with zero when bit 3 is set, and writes the flags to the context.
+    fn compare(&mut self, word: u32, f: Format) {
+        self.number_of(0, bits(word, 5, 5), f);
+        if bit(word, 3) {
+            self.sse(0, false, 0x0f57, 1, 1);
+        } else {
+            self.number_of(1, bits(word, 16, 5), f);
+        }
+        // COMISS and UCOMISS
+        let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
+        self.sse(f.vector(), false, opcode, 0, 1);
+        self.number(RAX, 2 << 28);
+        // Equal, less and unordered, which has the flags of both others too.
+        for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
+            self.number(RCX, flags << 28);
+            self.rr(false, 0x0f40 | condition, RAX, RCX); // CMOV
+        }
+        self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
     }
 
     /// INS, UMOV and DUP of one element: moves of 1 to 8 bytes.
@@ -487,6 +493,36 @@ impl Block {
                     self.sse(0x66, wide, 0x0f6e, 0, RAX);
                 }
             }
+            Op::FmaxScalar | Op::FminScalar | Op::FmaxnmScalar | Op::FminnmScalar => {
+                let max = matches!(op, Op::FmaxScalar | Op::FmaxnmScalar);
+                self.number_of(0, n, f);
+                self.number_of(1, m, f);
+                self.sse(vector, false, 0x0f2e, 0, 1);
+                // JNP and HLT for NaN, and JNE for all but two that are the same or both zero.
+                self.code.extend([0x7b, 1, 0xf4, 0x75, 5]);
+                self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 1);
+                self.code.extend([0xeb, 4]);
+                self.sse(scalar, false, if max { 0x0f5f } else { 0x0f5d }, 0, 1);
+            }
+            Op::FaddpScalar => {
+                let size = if wide { 8 } else { 4 };
+                self.number_of(0, n, f);
+                self.load_vector(1, size, Self::v(n, size));
+                self.sse(scalar, false, 0x0f58, 0, 1);
+                self.check_number(f);
+            }
+            Op::Fcvtzs => {
+                self.load_vector(0, if bit(word, 30) { 16 } else { 8 }, Self::v(n, 0));
+                self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
+                // What the host gives for all that does not fit.
+                self.number(RAX, 0x8000_0000_8000_0000);
+                self.xmm_from(1, RAX);
+                self.sse(0x66, false, 0x0f6c, 1, 1);
+                self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
+                self.sse(0, false, 0x0f50, RAX, 1);
+                self.rr(false, 0x85, RAX, RAX);
+                self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+            }
             Op::FsqrtScalar => {
                 self.number_of(0, n, f);
                 self.sse(scalar, false, 0x0f51, 0, 0);
@@ -576,9 +612,53 @@ impl Block {
                 self.load_vector(0, size, Self::v(n, 0));
                 self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS
             }
+            Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => {
+                self.compare_lanes(op, word, f);
+            }
+            Op::FcmgtZero | Op::FcmgeZero | Op::FcmeqZero | Op::FcmleZero | Op::FcmltZero => {
+                self.compare_lanes(op, word, f);
+            }
             _ => self.vectors(op, word, f, vector),
         }
         self.set_v(d, 0);
+    }
+
+    /// Ones in each lane where the comparison holds.
+    fn compare_lanes(&mut self, op: Op, word: u32, f: Format) {
+        let size = match (bit(word, 28), f, bit(word, 30)) {
+            (true, Single, _) => 4,
+            (false, _, true) => 16,
+            _ => 8,
+        };
+        self.load_vector(0, size, Self::v(bits(word, 5, 5), 0));
+        let zero = !matches!(op, Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt);
+        if zero {
+            self.sse(0, false, 0x0f57, 1, 1);
+        } else {
+            self.load_vector(1, size, Self::v(bits(word, 16, 5), 0));
+        }
+        if matches!(op, Op::Facge | Op::Facgt) {
+            self.number(RAX, if f == Double { u64::MAX >> 1 } else { 0x7fff_ffff_7fff_ffff });
+            self.xmm_from(2, RAX);
+            self.sse(0x66, false, 0x0f6c, 2, 2);
+            self.sse(0, false, 0x0f54, 0, 2);
+            self.sse(0, false, 0x0f54, 1, 2);
+        }
+        // CMPPS has equal, less, and less or equal.
+        let (kind, swapped) = match op {
+            Op::Fcmeq | Op::FcmeqZero => (0, false),
+            Op::Fcmgt | Op::Facgt | Op::FcmgtZero => (1, true),
+            Op::Fcmge | Op::Facge | Op::FcmgeZero => (2, true),
+            Op::FcmltZero => (1, false),
+            _ => (2, false),
+        };
+        let (to, from) = if swapped { (1, 0) } else { (0, 1) };
+        self.sse(f.vector(), false, 0x0fc2, to, from);
+        self.byte(kind);
+        if swapped {
+            self.sse(0, false, 0x0f28, 0, 1);
+        }
+        self.only(size, 0);
     }
 
     /// ROUNDSS and ROUNDSD. `mode` is 0 for even, 1 down, 2 up and 3 zero, and 8 more without the flag for an inexact result.
@@ -653,6 +733,32 @@ impl Block {
                 self.sse(0, false, 0x0f28, 2, 0);
                 self.load_vector(0, size, Self::v(d, 0));
                 self.fused(wide, if subtract { 0xbc } else { 0xb8 }, 0, 2, 1);
+            }
+            Op::Fdiv | Op::Fsqrt => {
+                if size == 8 {
+                    // No division of zeros above.
+                    self.sse(0x66, false, 0x0f6c, 0, 0);
+                    self.sse(0x66, false, 0x0f6c, 1, 1);
+                }
+                let from = u8::from(op == Op::Fdiv);
+                self.sse(vector, false, if op == Op::Fdiv { 0x0f5e } else { 0x0f51 }, 0, from);
+                self.only(size, 0);
+            }
+            Op::Fmax | Op::Fmaxnm | Op::Fmin | Op::Fminnm => {
+                let max = matches!(op, Op::Fmax | Op::Fmaxnm);
+                self.sse(0, false, 0x0f28, 2, 0);
+                self.sse(vector, false, 0x0fc2, 2, 1); // CMPUNORDPS
+                self.byte(3);
+                self.sse(0, false, 0x0f50, RAX, 2);
+                self.rr(false, 0x85, RAX, RAX);
+                self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+                // The host takes the second of two zeros, so it is asked for both.
+                let opcode = if max { 0x0f5f } else { 0x0f5d };
+                self.sse(0, false, 0x0f28, 2, 1);
+                self.sse(vector, false, opcode, 2, 0);
+                self.sse(vector, false, opcode, 0, 1);
+                self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 2);
+                return;
             }
             Op::Fadd => self.sse(vector, false, 0x0f58, 0, 1),
             Op::Fsub => self.sse(vector, false, 0x0f5c, 0, 1),
