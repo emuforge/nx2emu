@@ -45,6 +45,19 @@ fetch. A processor that is set up to ignore that byte does the access. How the c
   graphics card has cannot be read, so generated code faults and does the access the slow way. Nothing uses it yet.
 - This needs Linux on x86-64. Everywhere else a slow version with safe code runs, and the tests compare the two.
 
+### Exclusive accesses
+STXR has to fail after another thread has written there, also when the value is the same as before. A list without locks
+relies on it: others can take its head and put it back meanwhile, with another element behind it.
+
+- Each 64 bytes of main memory have a version (`crates/nx2-mem/src/monitor.rs`). LDXR notes it. Each exchange that writes
+  (STXR, CAS, SWP, LDADD and its relatives, and those of the kernel) changes it, and STXR fails when it has changed. The
+  check and the write of STXR are one step for all other exchanges.
+- 65,536 versions are shared by all of memory, so an STXR can fail without a reason, which Arm allows too.
+- **A known difference: a plain store of the same value is not noticed.** On an Apple M2, STXR failed after it in each of
+  2,000,000 rounds. A store of another value is noticed. To catch it, each store would have to look at the version: in the
+  interpreter that is 0.3% more instructions in a game's start, and in generated code 17% more code and roughly 7% more
+  time in its most frequent blocks. Dynarmic has the same difference.
+
 ## Where the facts are from
 
 Bit patterns, the system registers and their values, and the choices for tags and PACGA are from dynarmic as it is in
@@ -58,15 +71,16 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 - Tests have instructions with results worked out by hand, published values for CRC, AES and SHA, and comparisons with
   the host's arithmetic.
 - `cargo run --release -p nx2-cpu --example speed` measures the interpreter with a small loop.
-- **Order between threads:** 26 small programs (`crates/nx2-jit/tests/litmus`) run on two to four threads. Which results
-  are allowed is read from Arm's own model, `aarch64.cat` in herdtools7. In 25 of them the interpreter shows none that
+- **Order between threads:** 32 small programs (`crates/nx2-jit/tests/litmus`) run on two to four threads. Which results
+  are allowed is read from Arm's own model, `aarch64.cat` in herdtools7. In 31 of them the interpreter shows none that
   is not allowed (20,000 rounds each). A load never overtakes a store in it, which is stricter than Arm.
-  **The 26th is a known difference:** STXR works after another thread has stored the same value that was there, and on
-  an Arm processor it fails.
-- **The same programs on an Apple M2**, up to 2,000,000 rounds each, showed no result that the table forbids, and STXR
-  failed every time in the 26th. Of the surprising results that are allowed, it showed those of store buffering (2% to
-  10% of the rounds), and never those of plain message passing, load buffering or IRIW. So nothing shows yet that the
-  test would see these.
+  The 32nd is the known difference of exclusive stores, above.
+- **26 of the same programs on an Apple M2**, up to 2,000,000 rounds each, showed no result that the table forbids. Of
+  the surprising results that are allowed, it showed those of store buffering (2% to 10% of the rounds), and never those
+  of plain message passing, load buffering or IRIW. So the test has shown that it can see store buffering, and not that
+  it can see a wrong message passing, load buffering or IRIW.
+- **A list without locks** under four threads, 100,000 rounds each, never has one element in two threads. A version that
+  compared only the value broke it in 10 of 10 runs.
 - **Blocks for a recompiler:** `cargo run --release -p nx2-jit --example probe` runs 2,000 made blocks in the interpreter
   and in a first translator with Cranelift, and compares registers, flags, memory and exits. The `blocks` example counts
   what a game's start runs and records its most frequent blocks as further input. Such a file has the game's code, and
