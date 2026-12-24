@@ -11,6 +11,7 @@
 mod astc;
 mod buffers;
 mod clear;
+mod copies;
 mod draw;
 mod fixed;
 mod format;
@@ -48,6 +49,7 @@ pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
 use clear::{Area, Pipelines};
+use copies::Copies;
 use draw::{Bound, Draws, Key};
 use fixed::Fixed;
 use format::Colour;
@@ -143,6 +145,7 @@ struct Inner {
     buffers: Buffers,
     targets: Targets,
     pipelines: Pipelines,
+    copies: Copies,
     programs: Programs,
     draws: Draws,
     shown: Option<Shown>,
@@ -211,6 +214,7 @@ impl VulkanRenderer {
             buffers: Buffers::new(guest.clone()),
             targets: Targets::default(),
             pipelines: Pipelines::default(),
+            copies: Copies::default(),
             programs: Programs::default(),
             draws: Draws::default(),
             shown: None,
@@ -451,6 +455,7 @@ impl Inner {
         );
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
+            self.copies.close(&self.gpu);
             self.draws.close(&self.gpu);
             for (_, sampler) in self.samplers.drain() {
                 // SAFETY: the card is done with it, and it is in the list once.
@@ -1625,8 +1630,22 @@ impl Renderer for VulkanRenderer {
         inner.step(|| "a launch".to_owned());
     }
 
-    fn copy(&mut self, _state: &mut dyn EngineState, _copy: Copy2d) -> bool {
-        false
+    fn copy(&mut self, state: &mut dyn EngineState, copy: Copy2d) -> bool {
+        let mut done = false;
+        let mut inner = lock(&self.inner);
+        match copy {
+            Copy2d::Blit => {
+                inner.run("a blit", |inner| {
+                    inner.again(|inner| {
+                        done = inner.blit(state)?;
+                        Ok(())
+                    })
+                });
+                inner.step(|| "a blit".to_owned());
+            }
+            Copy2d::Copy => {}
+        }
+        done
     }
 
     fn inline_write(&mut self, at: PAddr, data: &[u8]) {

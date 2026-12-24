@@ -196,6 +196,22 @@ impl Shape {
         self.at.0..self.at.0 + self.step() * more + self.layer()
     }
 
+    /// The level and layer that start at a byte of this image and have the pixels of `other` in the same order.
+    fn part(&self, other: &Self, at: u64) -> Option<(u32, u32)> {
+        let (layer, mut rest) = (at / self.step(), at % self.step());
+        let tiles = |tiles: Tiles| Tiles { layer: 0, ..tiles };
+        for level in 0..self.levels {
+            if rest == 0 {
+                let ((row, rows, blocks), wanted) = (self.rows(level), other.rows(0));
+                let is_it = self.level(level) == other.level(0)
+                    && (row, rows, tiles(blocks)) == (wanted.0, wanted.1, tiles(wanted.2));
+                return is_it.then_some((level, layer as u32));
+            }
+            rest = rest.checked_sub(self.level_bytes(level))?;
+        }
+        None
+    }
+
     /// The format that the image has on the card. ASTC is decoded, and becomes BC3 where the pixels would take much: Lichii
     /// does that with all ASTC of this console on cards with less than 20 GiB.
     pub fn on_card(&self) -> vk::Format {
@@ -383,6 +399,32 @@ impl Targets {
         self.list.iter().filter(has_name).any(|target| target.shape.has(shape))
     }
 
+    /// The level and the layer or slice of an image whose bytes are those of `shape`, which has one of each. One that is up to
+    /// date goes first.
+    pub fn part(&self, shape: &Shape, place: &Place) -> Option<(Index, u32, u32)> {
+        let start = place.start().filter(|_| shape.layers == 1 && shape.levels == 1)?;
+        let mut best = (false, 0);
+        let mut found = None;
+        for &index in self.blocks.get(&(start / BLOCK)).into_iter().flatten() {
+            let target = &self.list[index];
+            let rank = (!target.is_stale(), target.drawn);
+            if target.shape.format != shape.format
+                || target.shape.volume
+                || found.is_some() && best >= rank
+            {
+                continue;
+            }
+            for at in target.place.within(&(start..start + 1)) {
+                if let Some((level, layer)) = target.shape.part(shape, at.start)
+                    && target.place.has_at(at.start, place)
+                {
+                    (best, found) = (rank, Some((Index(index), level, layer)));
+                }
+            }
+        }
+        found
+    }
+
     /// Whether an image did not get all of the memory that it needs.
     pub fn lacks(&self) -> bool {
         self.list.iter().any(|target| target.sparse.as_ref().is_some_and(|sparse| sparse.lacks))
@@ -523,6 +565,12 @@ impl Targets {
     ) -> Result<Vec<u8>, Error> {
         let target = self.list.iter_mut().find(|target| target.shape.at == at);
         target.expect("there is a target").read(recorder, layer, aspect)
+    }
+
+    /// How many images there are, for the tests.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.list.len()
     }
 
     /// Drops all images, for the tests.

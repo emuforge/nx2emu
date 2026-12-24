@@ -114,6 +114,13 @@ impl Place {
             })
     }
 
+    /// Whether the bytes from `start` on are at the same places as all of the other's.
+    pub fn has_at(&self, start: u64, other: &Self) -> bool {
+        let ours = self.pieces(start..start + other.size());
+        ours.map(|piece| (piece.at, piece.size))
+            .eq(other.pieces.iter().map(|piece| (piece.at, piece.size)))
+    }
+
     /// The bytes of the image that a range of memory has.
     pub fn within(&self, range: &Range<u64>) -> Vec<Range<u64>> {
         let end = self.sorted.partition_point(|piece| piece[0] < range.end);
