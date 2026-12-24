@@ -44,6 +44,7 @@ use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
 use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
+pub use record::Given;
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
@@ -94,6 +95,8 @@ pub struct Report {
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
     pub made: [(u64, Duration); 2],
+    /// What the card was given.
+    pub given: Given,
 }
 
 /// Counts something that began at `start`.
@@ -268,7 +271,8 @@ impl VulkanRenderer {
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
         let made = [inner.programs.made, inner.draws.made];
-        Report { programs: inner.programs.counts(), made, ..inner.report.clone() }
+        let given = inner.recorder.given;
+        Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
     }
 
     /// Calls `each` after each draw, clear and launch from now on, or no longer. For finding out what goes wrong in one: it

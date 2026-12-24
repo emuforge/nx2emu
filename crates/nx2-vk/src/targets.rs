@@ -588,6 +588,7 @@ pub fn change_layout(
     let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
     // SAFETY: the image lives until the commands are done, and `from` is the layout it has at this point of them.
     unsafe { recorder.gpu.device.cmd_pipeline_barrier2(commands, &info) };
+    recorder.given.barriers += 1;
     Ok(())
 }
 

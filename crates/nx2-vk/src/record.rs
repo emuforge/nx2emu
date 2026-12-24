@@ -94,6 +94,25 @@ pub struct Attachments {
     pub layers: u32,
 }
 
+/// What the card was given, for reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Given {
+    /// Renderings that were begun by draws.
+    pub renderings: u64,
+    /// Barriers.
+    pub barriers: u64,
+    /// Descriptor sets.
+    pub sets: u64,
+    /// Uploads.
+    pub uploads: u64,
+    /// The bytes of these.
+    pub uploaded: u64,
+    /// Submissions.
+    pub submissions: u64,
+    /// How often the processor waited for a submission.
+    pub waits: u64,
+}
+
 /// Descriptor sets in a pool.
 const SETS: u32 = 512;
 
@@ -131,6 +150,7 @@ pub struct Recorder {
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
     pub astc: crate::astc::Decoder,
+    pub given: Given,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -215,6 +235,7 @@ impl Recorder {
             calls: Vec::new(),
             waiter: Some((sender, thread)),
             astc: crate::astc::Decoder::default(),
+            given: Given::default(),
         })
     }
 
@@ -313,6 +334,7 @@ impl Recorder {
         }
         // SAFETY: the views live until the commands are done, and the caller has checked the area and the layers.
         unsafe { self.gpu.device.cmd_begin_rendering(commands, &info) };
+        self.given.renderings += 1;
         self.open = Some(wanted.clone());
         Ok((commands, true))
     }
@@ -350,7 +372,10 @@ impl Recorder {
                 self.pool_of_sets = Some((pool, 0));
                 self.set(layout)
             }
-            sets => Ok(sets.named("vkAllocateDescriptorSets")?[0]),
+            sets => {
+                self.given.sets += 1;
+                Ok(sets.named("vkAllocateDescriptorSets")?[0])
+            }
         }
     }
 
@@ -437,6 +462,7 @@ impl Recorder {
             unsafe { self.gpu.device.queue_submit2(self.gpu.queue, &submit, vk::Fence::null()) }
                 .named("vkQueueSubmit2")
                 .inspect_err(|error| self.gpu.check(error))?;
+            self.given.submissions += 1;
             self.bound.1 = false;
             self.flying.push_back((self.next, commands));
             self.next += 1;
@@ -494,6 +520,7 @@ impl Recorder {
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
+        self.given.waits += 1;
         wait(&self.gpu, self.timeline, self.next - 1)?;
         self.writes.apply(self.next - 1);
         Ok(())
@@ -569,6 +596,8 @@ impl Recorder {
         // What a copy to an image, a uniform buffer and the largest pixel need.
         let step = self.gpu.limits.min_uniform_buffer_offset_alignment.max(16);
         let taken = size.next_multiple_of(step);
+        self.given.uploads += 1;
+        self.given.uploaded += size;
         if self.chunk.as_ref().is_none_or(|chunk| chunk.filled + taken > chunk.buffer.size) {
             if let Some(chunk) = self.chunk.take() {
                 self.full.push_back((self.next, chunk));
@@ -654,6 +683,7 @@ impl Recorder {
         let info = vk::DependencyInfo::default().memory_barriers(&barriers);
         // SAFETY: the commands are being recorded, outside of any rendering.
         unsafe { self.gpu.device.cmd_pipeline_barrier2(commands, &info) };
+        self.given.barriers += 1;
         Ok(())
     }
 

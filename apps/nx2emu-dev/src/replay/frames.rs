@@ -134,6 +134,7 @@ pub fn print(report: &Report) {
     println!("images dropped to have room: {}", report.dropped);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
+    println!("{:?}", report.given);
     let mut again = report.loaded.clone();
     again.retain(|_, count| *count > 1);
     for (title, counts) in [
