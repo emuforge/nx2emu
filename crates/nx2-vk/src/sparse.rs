@@ -21,6 +21,7 @@ use crate::ranges::Ranges;
 use crate::record::{Garbage, Recorder};
 use crate::targets::{Piece, Shape};
 use crate::tiles::{Rect, Tiles};
+use crate::tiling::{self, Slice};
 
 /// Where the bytes of an image are.
 #[derive(Debug, Default)]
@@ -249,6 +250,8 @@ pub struct Sparse {
     pub lacks: bool,
     /// Blocks that lost all of the guest's memory. They are full of zeros.
     empty: BTreeSet<Block>,
+    /// Blocks that have their memory, and get what the card has in its buffers of the guest's.
+    moves: Vec<Block>,
     /// The card may write to it, so that all blocks with the guest's memory have some of the card's.
     is_written: bool,
     /// The block of zeros that all others share.
@@ -536,6 +539,7 @@ impl Sparse {
             dirty,
             lacks: false,
             empty: BTreeSet::new(),
+            moves: Vec::new(),
             is_written: false,
             zeros: None,
         })
@@ -710,7 +714,16 @@ impl Sparse {
             self.blocks_of(shape, &bytes, &mut blocks);
         }
         let mut fresh = Fresh::default();
-        let loaded = loop {
+        let refused =
+            self.find_moves((recorder, buffers), shape, place, room, &mut blocks, &mut fresh);
+        let refused = match refused {
+            Ok(refused) => refused,
+            Err(error) => {
+                fresh.parts.into_values().for_each(|part| recorder.memory.free(part));
+                return Err(error);
+            }
+        };
+        let mut loaded = loop {
             let number = recorder.number();
             let loaded =
                 self.load_blocks((recorder, buffers), shape, place, room, &blocks, &mut fresh);
@@ -751,9 +764,173 @@ impl Sparse {
                 }
             }
         };
+        loaded.refused += refused;
         self.is_current();
         self.lacks |= loaded.refused != 0;
         Ok(loaded)
+    }
+
+    /// Takes those blocks out of `blocks` that the card has something of in its buffers of guest memory, for
+    /// [`Sparse::load_on_card`]. What it cannot copy itself is brought to guest memory with one wait. Gives how many blocks got
+    /// none of the card's memory.
+    fn find_moves(
+        &mut self,
+        (recorder, buffers): (&mut Recorder, &mut Buffers),
+        shape: &Shape,
+        place: &Place,
+        room: Room,
+        blocks: &mut BTreeSet<Block>,
+        fresh: &mut Fresh,
+    ) -> Result<u64, Error> {
+        self.moves.clear();
+        let mut found: Vec<(Block, Vec<Range<u64>>)> = Vec::new();
+        for &block in &*blocks {
+            let mut ranges = Vec::new();
+            for (layer, level, rect) in self.grid.content(shape, block) {
+                let (runs, Level { start, .. }) = Self::runs(shape, layer, level, &rect);
+                let pieces = runs
+                    .into_iter()
+                    .flat_map(|run| place.pieces(start + run.start..start + run.end));
+                let ranges_of = pieces.filter_map(|piece| Some(piece.at?..piece.at? + piece.size));
+                ranges.extend(ranges_of.filter(|range| buffers.is_on_card(range)));
+            }
+            if !ranges.is_empty() {
+                found.push((block, ranges));
+            }
+        }
+        if !Self::can_tile(shape, place) {
+            let ranges: Vec<_> = found.into_iter().flat_map(|(_, ranges)| ranges).collect();
+            return buffers.download_all(recorder, &ranges).map(|()| 0);
+        }
+        let mut refused = 0;
+        for (block, _) in found {
+            blocks.remove(&block);
+            if self.claim(recorder, room, block, fresh)? {
+                self.empty.remove(&block);
+                self.moves.push(block);
+            } else {
+                refused += 1;
+            }
+        }
+        Ok(refused)
+    }
+
+    /// Takes some of the card's memory for a block that has none. Gives `false` when there is no room.
+    fn claim(
+        &self,
+        recorder: &mut Recorder,
+        room: Room,
+        block: Block,
+        fresh: &mut Fresh,
+    ) -> Result<bool, Error> {
+        if self.parts.contains_key(&block) || fresh.parts.contains_key(&block) {
+            return Ok(true);
+        }
+        let bytes = self.grid.bytes(block);
+        if room.taken + fresh.bytes + bytes > room.most {
+            return Ok(false);
+        }
+        match recorder.memory.take(self.grid.needs(block), Purpose::Card, true) {
+            Ok(part) => {
+                fresh.bytes += bytes;
+                fresh.parts.insert(block, part);
+                Ok(true)
+            }
+            Err(error @ Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Whether [`Sparse::load_on_card`] has something to do.
+    pub fn has_moves(&self) -> bool {
+        !self.moves.is_empty()
+    }
+
+    /// Copies what the last [`Sparse::load`] left to the card. The image is ready to be copied to.
+    pub fn load_on_card(
+        &mut self,
+        on: (&mut Recorder, &mut Buffers),
+        image: vk::Image,
+        shape: &Shape,
+        place: &Place,
+    ) -> Result<(), Error> {
+        let moves = std::mem::take(&mut self.moves);
+        self.tile(on, image, (shape, place), &moves, false)
+    }
+
+    /// Whether the card can put the pixels in blocks itself.
+    fn can_tile(shape: &Shape, place: &Place) -> bool {
+        let is_even = |at: u64| at.is_multiple_of(tiling::PIECE);
+        !format::is_decoded(shape.format)
+            && format::pixel_bytes(shape.format, COLOUR).is_power_of_two()
+            && place.sorted.iter().all(|&[at, _, start]| is_even(at) && is_even(start))
+    }
+
+    /// Lets the card copy blocks between the image and its buffers of guest memory, without waiting for it.
+    fn tile(
+        &self,
+        (recorder, buffers): (&mut Recorder, &mut Buffers),
+        image: vk::Image,
+        (shape, place): (&Shape, &Place),
+        mut blocks: &[Block],
+        to_blocks: bool,
+    ) -> Result<(), Error> {
+        /// About as many bytes are copied at once.
+        const MOST: u64 = 64 << 20;
+        let [wide, _] = format::block(shape.format);
+        let bytes = format::pixel_bytes(shape.format, COLOUR);
+        while !blocks.is_empty() {
+            let (mut count, mut size, mut rows_size) = (0, 0, 0);
+            let (mut runs, mut slices, mut copies) = (Vec::new(), Vec::new(), Vec::new());
+            // Two of the card's blocks can be in one of the guest's. Then both work on the same bytes.
+            let mut known: QuickMap<u64, u64> = QuickMap::default();
+            for &block in blocks {
+                if size >= MOST {
+                    break;
+                }
+                count += 1;
+                for (layer, level, rect) in self.grid.content(shape, block) {
+                    let (row, rows, tiles) = shape.rows(level);
+                    let (_, Level { start, .. }) = Self::runs(shape, layer, level, &rect);
+                    let place_of = |run: Range<u64>| {
+                        *known.entry(start + run.start).or_insert_with(|| {
+                            let at = size;
+                            size += run.end - run.start;
+                            runs.push(start + run.start..start + run.end);
+                            at
+                        })
+                    };
+                    slices.extend(Slice::of_rect(tiles, [row, rows], &rect, place_of, rows_size));
+                    let pitch = (rect.x.len() as u32).next_multiple_of(64);
+                    let copy = copy(shape, layer, level, &rect, rows_size);
+                    copies.push(copy.buffer_row_length(pitch / bytes * wide));
+                    rows_size += u64::from(pitch) * rect.y.len() as u64;
+                }
+            }
+            blocks = &blocks[count..];
+            let Some(all) = tiling::Blocks::new(recorder, buffers, place, &runs, to_blocks)? else {
+                unreachable!(
+                    "`can_tile` looked at the pieces, and a card can bind more than `MOST`"
+                )
+            };
+            all.run(recorder, buffers, &slices, rows_size, |recorder, rows| {
+                let commands = recorder.commands()?;
+                let device = &recorder.gpu.device;
+                // SAFETY: both live until the commands are done, the image is in the layout for it, and the buffer has a place
+                // for all rows of each rectangle.
+                unsafe {
+                    if to_blocks {
+                        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                        device.cmd_copy_image_to_buffer(commands, image, layout, rows, &copies);
+                    } else {
+                        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                        device.cmd_copy_buffer_to_image(commands, rows, image, layout, &copies);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Fills buffers with what the blocks have in memory. Gives the copies, and in `fresh` memory for blocks without any.
@@ -792,23 +969,9 @@ impl Sparse {
                 if !has_memory || !self.is_written && memory.iter().all(|byte| *byte == 0) {
                     continue;
                 }
-                let bytes = self.grid.bytes(block);
-                if room.taken + fresh.bytes + bytes > room.most {
+                if !self.claim(recorder, room, block, fresh)? {
                     loaded.refused += 1;
                     continue;
-                }
-                match recorder.memory.take(self.grid.needs(block), Purpose::Card, true) {
-                    Ok(part) => {
-                        fresh.bytes += bytes;
-                        fresh.parts.insert(block, part);
-                    }
-                    Err(error @ Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) => {
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        loaded.refused += 1;
-                        continue;
-                    }
                 }
             }
             if has_memory {
@@ -879,7 +1042,7 @@ impl Sparse {
         result.map(|()| bytes)
     }
 
-    /// Writes the image to guest memory, and waits for the card. The image is ready to be copied from.
+    /// Writes the image to memory. The image is ready to be copied from.
     pub fn store(
         &self,
         (recorder, buffers): (&mut Recorder, &mut Buffers),
@@ -887,10 +1050,13 @@ impl Sparse {
         shape: &Shape,
         place: &Place,
     ) -> Result<(), Error> {
-        let mut parts = Vec::new();
-        let mut size = 0;
         let mut blocks: Vec<_> = self.parts.keys().copied().collect();
         blocks.sort_unstable();
+        if Self::can_tile(shape, place) {
+            return self.tile((recorder, buffers), image, (shape, place), &blocks, true);
+        }
+        let mut parts = Vec::new();
+        let mut size = 0;
         for block in blocks {
             for (layer, level, rect) in self.grid.content(shape, block) {
                 let start = size;

@@ -599,7 +599,20 @@ impl Buffers {
     /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
     #[track_caller]
     pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
-        let parts = self.on_card.within(range.clone());
+        self.download_all(recorder, &[range])
+    }
+
+    /// The same for several ranges, with one wait.
+    #[track_caller]
+    pub fn download_all(
+        &mut self,
+        recorder: &mut Recorder,
+        ranges: &[Range<u64>],
+    ) -> Result<(), Error> {
+        let mut parts: Vec<_> =
+            ranges.iter().flat_map(|range| self.on_card.within(range.clone())).collect();
+        parts.sort_unstable_by_key(|part| part.start);
+        parts.dedup();
         if parts.is_empty() {
             return Ok(());
         }
@@ -630,8 +643,24 @@ impl Buffers {
             let from = copy.dst_offset as usize;
             self.guest.copy_in(PAddr(at), &bytes[from..from + copy.size as usize]);
         }
-        self.on_card.remove(range);
+        parts.into_iter().for_each(|part| self.on_card.remove(part));
         Ok(())
+    }
+
+    /// Brings a page back that the guest reads, and what the card wrote right before and behind it, as that is mostly read
+    /// next.
+    pub fn download_around(&mut self, recorder: &mut Recorder, page: PAddr) -> Result<(), Error> {
+        const AROUND: u64 = 256 << 10;
+        let page = page.0..page.0 + PAGE_SIZE;
+        let near = page.start.saturating_sub(AROUND)..page.end + AROUND;
+        let near = self.on_card.within(near);
+        // In a page there can be gaps between what the card wrote.
+        let first = near.partition_point(|part| part.end <= page.start);
+        let last = near.partition_point(|part| part.start < page.end);
+        if first == last {
+            return Ok(());
+        }
+        self.download_all(recorder, &near[first..last])
     }
 
     /// Guest memory of the range has everything, payloads included, when it returns.

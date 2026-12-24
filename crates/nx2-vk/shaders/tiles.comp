@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Rows of a slice from blocks, or the other way round, in pieces of 16 bytes. Each group does a GOB. `tiles.rs` has the same
+// Rows of a rectangle of a slice from blocks, or the other way round, in pieces of 16 bytes. Each group does a GOB. `tiles.rs` has the same
 // for the processor, and says where the order in a GOB is from.
 
 #version 450
@@ -11,7 +11,7 @@ layout(push_constant) uniform Values {
     // Where the slice starts in the blocks, and where its rows start, in pieces.
     uint blocks_at;
     uint rows_at;
-    // Bytes of a row that count, and pieces from one row to the next.
+    // Bytes of a row of the rectangle that count, and pieces from one row to the next.
     uint row;
     uint pitch;
     uint height;
@@ -23,6 +23,9 @@ layout(push_constant) uniform Values {
     // The order of the first Switch.
     uint is_old;
     uint to_blocks;
+    // Where the rectangle starts in the slice: pieces, whole GOBs, and rows, a multiple of 8.
+    uint left_at;
+    uint top_at;
 };
 
 layout(binding = 0, std430) buffer Blocks { uvec4 blocks[]; };
@@ -38,6 +41,9 @@ void main() {
     if (at.x * 16u >= row || at.y >= height) {
         return;
     }
+    uint line = rows_at + at.y * pitch + at.x;
+    int left = int(row - at.x * 16u);
+    at += uvec2(left_at, top_at);
     // Bits of the piece's number in its GOB: x1 y2 y1 x0 y0 on the first Switch. This one swaps x0 and y1.
     uint x0 = at.x & 1u, x1 = at.x >> 1 & 1u;
     uint y0 = at.y & 1u, y1 = at.y >> 1 & 1u, y2 = at.y >> 2 & 1u;
@@ -46,12 +52,10 @@ void main() {
     uint piece = y0 | low << 1 | high << 2 | y2 << 3 | x1 << 4;
     uint gob = at.y >> 3 & ((1u << tall) - 1u);
     uint place = blocks_at + (at.y >> (3u + tall)) * across + ((at.x >> 2) << (5u + all)) + (gob << 5) + piece;
-    uint line = rows_at + at.y * pitch + at.x;
     if (to_blocks == 0u) {
         rows[line] = blocks[place];
         return;
     }
-    int left = int(row - at.x * 16u);
     if (left >= 16) {
         blocks[place] = rows[line];
     } else {

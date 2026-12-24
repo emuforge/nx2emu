@@ -982,7 +982,15 @@ impl Target {
             self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         });
         self.sparse = Some(sparse);
-        self.loaded(recorder, loaded)
+        let loaded = self.loaded(recorder, loaded)?;
+        // What only the card has comes last, as it is copied by commands that are in order with those that wrote it.
+        if self.sparse.as_ref().is_some_and(Sparse::has_moves) {
+            self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
+            if let Some(sparse) = &mut self.sparse {
+                sparse.load_on_card((recorder, buffers), self.image, &self.shape, &self.place)?;
+            }
+        }
+        Ok(loaded)
     }
 
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
@@ -1041,8 +1049,13 @@ impl Target {
         }
         let bytes = self.shape.bytes();
         let place = self.place.clone();
-        let Some(blocks) =
-            tiling::Blocks::new(recorder, buffers, &place, bytes.end - bytes.start, to_blocks)?
+        let Some(blocks) = tiling::Blocks::new(
+            recorder,
+            buffers,
+            &place,
+            std::slice::from_ref(&(0..bytes.end - bytes.start)),
+            to_blocks,
+        )?
         else {
             return Ok(false);
         };
