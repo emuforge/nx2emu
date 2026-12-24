@@ -1,31 +1,170 @@
-//! A first translator with an x86-64 emitter of our own, for the same operations as the one with Cranelift.
+//! Makes x86-64 code out of a block of the guest's.
 //!
 //! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
 //! the guest's flags stay in the host's for as long as nothing overwrites them. It needs BMI1, BMI2 and LZCNT.
-//!
-//! **A fault is not handled**, as in the other one.
 
 use nx2_cpu::{Op, decode};
 
-use crate::cranelift::{bit, bit_mask, bits, sign_extend};
-use crate::{
-    EXIT_LINK, REG_BUDGET, REG_NZCV, REG_PC, REG_SP, REG_STACK, REG_TPIDR, SLOTS, Translated,
-    Unsupported, system_register,
-};
+/// The registers as generated code sees them, eight bytes each: X0 to X30, and these.
+pub type Registers = [u64; 38];
+pub const REG_SP: usize = 31;
+pub const REG_PC: usize = 32;
+pub const REG_NZCV: usize = 33;
+/// TPIDR, and TPIDRRO behind it.
+pub const REG_TPIDR: usize = 34;
+/// Instructions that may still be done.
+pub const REG_BUDGET: usize = 36;
+/// The host's stack pointer where the call of the first block returns.
+pub const REG_STACK: usize = 37;
+
+/// Why generated code came back: the low byte of what it returns, with a number above it. This one is to go on at PC.
+pub const EXIT_GO_ON: u64 = 0;
+/// `SVC`, with its number.
+pub const EXIT_SVC: u64 = 1;
+/// `BRK`, with its number.
+pub const EXIT_BRK: u64 = 2;
+/// To go on at PC, and the link with this number can go there from now on.
+pub const EXIT_LINK: u64 = 3;
+/// Only the signal handler makes it.
+pub const EXIT_FAULT: u64 = 4;
+/// The block at PC has more instructions than may still be done.
+pub const EXIT_LATE: u64 = 5;
+
+/// The longest block, in instructions.
+pub const LONGEST: usize = 64;
+/// The bits of an address space.
+pub const ADDRESS_BITS: u32 = 39;
+
+/// The generated code of a block.
+pub struct Translated {
+    pub code: Vec<u8>,
+    /// Where each link goes at first.
+    pub stubs: Vec<u32>,
+    pub places: Vec<Place>,
+}
+
+/// Code that can fault, up to the next place, and how to get the guest's registers back from there.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub at: u32,
+    /// The instruction's number in the block.
+    pub index: u8,
+    /// The guest register whose newest value is in each register of [`POOL`], or [`NOTHING`].
+    held: [u8; POOL.len()],
+    flags: Flags,
+}
+
+const NOTHING: u8 = 0xff;
+
+impl Place {
+    /// Brings `registers` up to date. `pool` and `flags` are the host's.
+    pub fn restore(&self, registers: &mut Registers, pool: &[u64; POOL.len()], flags: u64) {
+        for (&guest, &value) in self.held.iter().zip(pool) {
+            if guest != NOTHING {
+                registers[guest as usize] = value;
+            }
+        }
+        if let Flags::Host { inverted } = self.flags {
+            let bit = |n: u32| flags >> n & 1;
+            let carry = bit(0) ^ u64::from(inverted);
+            registers[REG_NZCV] = bit(7) << 31 | bit(6) << 30 | carry << 29 | bit(11) << 28;
+        }
+    }
+}
+
+pub const fn bits(word: u32, low: u32, count: u32) -> u32 {
+    word >> low & ((1 << count) - 1)
+}
+
+pub const fn bit(word: u32, n: u32) -> bool {
+    word >> n & 1 == 1
+}
+
+pub const fn sign_extend(value: u32, size: u32) -> i64 {
+    ((value as u64) << (64 - size)) as i64 >> (64 - size)
+}
+
+/// The number of a logical operation with an immediate.
+fn bit_mask(word: u32) -> u64 {
+    let (n, rotate, ones) = (bits(word, 22, 1), bits(word, 16, 6), bits(word, 10, 6));
+    let length = 31 - (n << 6 | (!ones & 0x3f)).leading_zeros();
+    let size = 1 << length;
+    let (ones, rotate) = (ones & (size - 1), rotate & (size - 1));
+    let mut mask = u64::MAX >> (63 - ones);
+    let mut filled = size;
+    while filled < 64 {
+        mask |= mask << filled;
+        filled *= 2;
+    }
+    mask.rotate_right(rotate)
+}
+
+/// TPIDR_EL0 is 0, TPIDRRO_EL0 is 1.
+fn system_register(word: u32) -> Option<usize> {
+    [0xd53b_d040, 0xd53b_d060].iter().position(|&known| known == word & !31)
+}
+
+pub fn ends_a_block(op: Op) -> bool {
+    matches!(op, Op::B | Op::BCond | Op::BranchReg | Op::Brk | Op::Cbz | Op::Svc | Op::Tbz)
+}
+
+fn accesses_memory(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LdStIndexed
+            | Op::LdStReg
+            | Op::LdStUnscaled
+            | Op::LdStUnsigned
+            | Op::Ldar
+            | Op::Pair
+            | Op::Stlr
+    )
+}
+
+/// The operation, if it is one that is translated. What an Arm processor leaves open is for the interpreter.
+pub fn supported(word: u32) -> Option<Op> {
+    use Op::{
+        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Bitfield, BranchReg, Brk, Cbz, Clz,
+        CondCmp, CondSel, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled, LdStUnsigned, Ldar,
+        LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair, Prfm, Rbit, ShiftReg,
+        Stlr, Svc, Tbz,
+    };
+    let (d, n, second) = (word & 31, word >> 5 & 31, word >> 10 & 31);
+    decode(word).filter(|op| match op {
+        LdStIndexed => n != d || n == 31,
+        Pair => {
+            let (load, write_back) = (word >> 22 & 1 == 1, word >> 23 & 1 == 1);
+            !(load && d == second || write_back && n != 31 && (n == d || n == second))
+        }
+        Mrs => system_register(word).is_some(),
+        AddSubExt | AddSubImm | AddSubShift | Adr | B | BCond | Bitfield | BranchReg | Brk
+        | Cbz | Clz | CondCmp | CondSel | Div | Extr | Hint | Ldar | LdStReg | LdStUnscaled
+        | LdStUnsigned | LogicImm | LogicShift | Madd | MaddLong | MovWide | MulHigh | Prfm
+        | Rbit | ShiftReg | Stlr | Svc | Tbz => true,
+        _ => false,
+    })
+}
+
+/// Whether this processor has the instructions that generated code uses.
+pub fn host_can() -> bool {
+    is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+}
 
 /// A host register by its number.
 type Reg = u8;
 const RAX: Reg = 0;
 const RCX: Reg = 1;
 const RDX: Reg = 2;
-/// Guest memory.
+/// Guest memory, and [`ADDRESS_BITS`] more: the view starts at a page, so the low six bits are a count for SHRX.
 const RSI: Reg = 6;
 /// The guest's registers.
 const RDI: Reg = 7;
-/// The tables of lookup and links.
+/// The table of lookup.
 const TABLES: Reg = 15;
 /// Those that hold guest registers. No code around a block keeps anything in them.
-const POOL: [Reg; 9] = [8, 9, 10, 11, 3, 5, 12, 13, 14];
+pub const POOL: [Reg; 9] = [8, 9, 10, 11, 3, 5, 12, 13, 14];
 
 /// Conditions as x86 numbers them.
 const CC_ALWAYS: u8 = 16;
@@ -52,8 +191,6 @@ struct Address {
     offset: i32,
 }
 
-pub struct Translator;
-
 struct Block {
     code: Vec<u8>,
     held: [Option<Held>; 16],
@@ -64,101 +201,84 @@ struct Block {
     /// Whether the flags from before this instruction are still wanted, and those after it.
     wanted: (bool, bool),
     pc: u64,
-    /// The number of the first link, and where each goes.
-    first_link: u32,
+    /// The slot of the first link, seen from the start of the code, and where each link goes.
+    slots: i64,
     links: Vec<u64>,
-    /// The instructions that access memory: where their code starts, and their addresses.
-    places: Vec<(u32, u64)>,
+    places: Vec<Place>,
+    /// Guest registers with an address that cannot reach past the space around the view, one bit each.
+    checked: u64,
 }
 
-impl Translator {
-    pub fn new() -> Self {
-        let known = is_x86_feature_detected!("bmi1")
-            && is_x86_feature_detected!("bmi2")
-            && is_x86_feature_detected!("lzcnt");
-        assert!(known, "a processor with BMI1, BMI2 and LZCNT");
-        Self
-    }
-
-    /// The code of one block. X86-64 comes to it with a jump, with RDI, RSI and R15 as they are named above.
-    pub fn translate(
-        &mut self,
-        pc: u64,
-        words: &[u32],
-        first_link: u32,
-    ) -> Result<Translated, Unsupported> {
-        // Which flags are wanted, from the end.
-        let mut wanted = vec![true; words.len() + 1];
-        for (n, &word) in words.iter().enumerate().rev() {
-            let op = decode(word).ok_or(Unsupported(None))?;
-            let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel);
-            let writes = match op {
-                Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
-                Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
-                _ => op == Op::CondCmp,
-            };
-            wanted[n] = reads || wanted[n + 1] && !writes;
-        }
-        let mut block = Block {
-            code: Vec::with_capacity(words.len() * 16 + 64),
-            held: [None; 16],
-            pinned: 0,
-            now: 0,
-            flags: Flags::Memory,
-            wanted: (true, true),
-            pc,
-            first_link,
-            links: Vec::new(),
-            places: Vec::new(),
+/// The code of one block, whose words are all [`supported`]. X86-64 comes to it with a jump, with RDI, RSI and R15 as
+/// they are named above. `first_link` is the number of its first link, whose slot is `slots` bytes from the code's start.
+pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Translated {
+    // Which flags are wanted, from the end.
+    let mut wanted = vec![true; words.len() + 1];
+    for (n, &word) in words.iter().enumerate().rev() {
+        let op = decode(word).expect("it is supported");
+        // A fault needs all of them.
+        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel) || accesses_memory(op);
+        let writes = match op {
+            Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
+            Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
+            _ => op == Op::CondCmp,
         };
-        // Time that is up: go back before anything is done.
-        block.rm(0, true, 0x8b, RAX, Block::slot(REG_BUDGET), false);
-        block.ri(true, 5, RAX, words.len() as i32);
-        block.code.extend([0x0f, 0x8c, 0, 0, 0, 0]);
-        let late = block.code.len();
-        block.rm(0, true, 0x89, RAX, Block::slot(REG_BUDGET), false);
-        let mut ended = false;
-        for (n, &word) in words.iter().enumerate() {
-            let op = decode(word).expect("it was decoded above");
-            (block.pinned, block.now, block.wanted) = (0, n, (wanted[n], wanted[n + 1]));
-            block.places.push((block.code.len() as u32, block.pc));
-            ended = block.instruction(op, word)?;
-            block.pc += 4;
-        }
-        if !ended {
-            block.flush();
-            block.go_on(block.pc);
-        }
-        let distance = (block.code.len() - late) as i32;
-        block.code[late - 4..late].copy_from_slice(&distance.to_le_bytes());
-        block.leave(pc, 0);
-        let stubs = (0..block.links.len())
-            .map(|n| {
-                let start = block.code.len() as u32;
-                block.leave(block.links[n], EXIT_LINK | u64::from(first_link + n as u32) << 8);
-                start
-            })
-            .collect();
-        Ok(Translated {
-            code: block.code,
-            stubs,
-            links: block.links.len() as u32,
-            places: block.places,
+        wanted[n] = reads || wanted[n + 1] && !writes;
+    }
+    let mut block = Block {
+        code: Vec::with_capacity(words.len() * 16 + 64),
+        held: [None; 16],
+        pinned: 0,
+        now: 0,
+        flags: Flags::Memory,
+        wanted: (true, true),
+        pc,
+        slots,
+        links: Vec::new(),
+        places: Vec::new(),
+        checked: 0,
+    };
+    // Time that is up: go back before anything is done.
+    block.rm(0, true, 0x8b, RAX, Block::slot(REG_BUDGET), false);
+    block.ri(true, 5, RAX, words.len() as i32);
+    block.code.extend([0x0f, 0x8c, 0, 0, 0, 0]);
+    let late = block.code.len();
+    block.rm(0, true, 0x89, RAX, Block::slot(REG_BUDGET), false);
+    let mut ended = false;
+    for (n, &word) in words.iter().enumerate() {
+        let op = decode(word).expect("it is supported");
+        (block.pinned, block.now, block.wanted) = (0, n, (wanted[n], wanted[n + 1]));
+        ended = block.instruction(op, word);
+        block.pc += 4;
+    }
+    if !ended {
+        block.flush();
+        block.go_on(block.pc);
+    }
+    let distance = (block.code.len() - late) as i32;
+    block.code[late - 4..late].copy_from_slice(&distance.to_le_bytes());
+    block.leave(pc, EXIT_LATE);
+    let stubs = (0..block.links.len())
+        .map(|n| {
+            let start = block.code.len() as u32;
+            block.leave(block.links[n], EXIT_LINK | u64::from(first_link + n as u32) << 8);
+            start
         })
-    }
+        .collect();
+    Translated { code: block.code, stubs, places: block.places }
+}
 
-    /// `extern "C" fn(registers, view, tables, code) -> exit`, which calls a block, and where the call ends.
-    pub fn entry() -> (Vec<u8>, usize) {
-        let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
-        code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
-        code.extend([0x48, 0x89, 0xa7]); // MOV [RDI + offset], RSP
-        code.extend((8 * REG_STACK as u32).to_le_bytes());
-        code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
-        let back = code.len();
-        code.extend([0x48, 0x83, 0xc4, 8]);
-        code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
-        (code, back)
-    }
+/// `extern "C" fn(registers, view, table, code) -> exit`, which calls a block, and where the call ends.
+pub fn entry() -> (Vec<u8>, usize) {
+    let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+    code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
+    code.extend([0x48, 0x89, 0xa7]); // MOV [RDI + offset], RSP
+    code.extend((8 * REG_STACK as u32).to_le_bytes());
+    code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
+    let back = code.len();
+    code.extend([0x48, 0x83, 0xc4, 8]);
+    code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
+    (code, back)
 }
 
 impl Block {
@@ -318,6 +438,9 @@ impl Block {
             reg
         });
         self.pinned |= 1 << reg;
+        if changed {
+            self.checked &= !(1 << guest);
+        }
         let held = self.held[reg as usize].as_mut().expect("it was just set");
         held.used = now;
         held.changed |= changed;
@@ -328,6 +451,56 @@ impl Block {
         if let Some(Held { guest, changed: true, .. }) = self.held[reg as usize] {
             self.rm(0, true, 0x89, reg, Self::slot(guest as usize), false);
         }
+    }
+
+    /// What follows can fault. Until then the registers are as they are now.
+    fn place(&mut self) {
+        let held = POOL.map(|reg| match self.held[reg as usize] {
+            Some(Held { guest, changed: true, .. }) => guest as u8,
+            _ => NOTHING,
+        });
+        let at = self.code.len() as u32;
+        self.places.push(Place { at, index: self.now as u8, held, flags: self.flags });
+    }
+
+    /// Faults when the address is not in the address space. Changes RCX, and no flags.
+    fn check(&mut self, address: Reg) {
+        self.place();
+        self.shift_by(true, 3, RCX, address, RSI);
+        self.code.extend([0xe3, 1, 0xf4]); // JRCXZ, and HLT, which no program may do
+    }
+
+    /// Xn or SP as an address, to which an instruction's own offset can be added.
+    fn base(&mut self, n: u32) -> Reg {
+        let reg = self.x_or_sp(n);
+        if self.checked >> n & 1 == 0 {
+            self.check(reg);
+            self.checked |= 1 << n;
+        }
+        reg
+    }
+
+    /// Guest memory at a checked address.
+    fn guest(address: Reg, offset: i32) -> Address {
+        Address { base: RSI, index: Some((address, 0)), offset: offset - ADDRESS_BITS as i32 }
+    }
+
+    /// Faults when the address is not a multiple of the access's size.
+    fn aligned(&mut self, base: Reg, size: u32) {
+        if size != 0 {
+            self.clobber();
+            self.place();
+            self.opcode(0, false, 0xf6, 0, 0, base, base >= 4); // TEST
+            self.byte(0xc0 | base & 7);
+            self.code.extend([(1 << size) - 1, 0x74, 1, 0xf4]); // JE, and HLT
+        }
+    }
+
+    /// Changes a base by an instruction's own offset. The space around the view is enough for a whole block of these.
+    fn move_base(&mut self, n: u32, base: Reg, change: i32) {
+        let to = self.result_or_sp(n);
+        self.add_number(true, to, base, change);
+        self.checked |= 1 << n;
     }
 
     /// Xn, or a zero in `scratch`.
@@ -490,6 +663,7 @@ impl Block {
             self.store(size, register, address);
             return;
         }
+        self.place();
         let to = self.result(register);
         let (wide, opcode) = match (size, kind) {
             (0, 1) => (false, 0x0fb6),
@@ -505,6 +679,7 @@ impl Block {
 
     fn store(&mut self, size: u32, register: u32, address: Address) {
         if register == 31 {
+            self.place();
             let (prefix, opcode) =
                 (if size == 1 { 0x66 } else { 0 }, if size == 0 { 0xc6 } else { 0xc7 });
             self.rm(prefix, size == 3, opcode, 0, address, false);
@@ -512,6 +687,7 @@ impl Block {
             return;
         }
         let from = self.hold(register, true, false);
+        self.place();
         match size {
             0 => self.rm(0, false, 0x88, from, address, from >= 4),
             1 => self.rm(0x66, false, 0x89, from, address, false),
@@ -520,7 +696,7 @@ impl Block {
     }
 
     /// Does one instruction, and says whether it was the end of the block.
-    fn instruction(&mut self, op: Op, word: u32) -> Result<bool, Unsupported> {
+    fn instruction(&mut self, op: Op, word: u32) -> bool {
         let wide = bit(word, 31);
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let pc = self.pc;
@@ -759,95 +935,66 @@ impl Block {
             }
             Op::LdStUnsigned => {
                 let offset = (bits(word, 10, 12) << bits(word, 30, 2)) as i32;
-                let base = self.x_or_sp(n);
-                self.transfer(word, Address { base: RSI, index: Some((base, 0)), offset });
+                let base = self.base(n);
+                self.transfer(word, Self::guest(base, offset));
             }
             Op::LdStUnscaled | Op::LdStIndexed => {
-                if op == Op::LdStIndexed && n == d && n != 31 {
-                    return Err(Unsupported(Some(op)));
-                }
                 let change = sign_extend(bits(word, 12, 9), 9) as i32;
-                let base = self.x_or_sp(n);
+                let base = self.base(n);
                 let before = op == Op::LdStUnscaled || bit(word, 11);
-                let offset = if before { change } else { 0 };
-                self.transfer(word, Address { base: RSI, index: Some((base, 0)), offset });
+                self.transfer(word, Self::guest(base, if before { change } else { 0 }));
                 if op == Op::LdStIndexed {
-                    let to = self.result_or_sp(n);
-                    self.add_number(true, to, base, change);
+                    self.move_base(n, base, change);
                 }
             }
             Op::LdStReg => {
                 let by = if bit(word, 12) { bits(word, 30, 2) } else { 0 };
-                let option = bits(word, 13, 3);
                 let base = self.x_or_sp(n);
-                let address = if option & 3 == 3 && m != 31 {
-                    let index = self.x(m, RCX);
-                    self.lea(true, RCX, Address { base: RSI, index: Some((base, 0)), offset: 0 });
-                    Address { base: RCX, index: Some((index, by as u8)), offset: 0 }
-                } else {
-                    let index = self.extended(m, option, 0, RCX);
-                    self.lea(
-                        true,
-                        RCX,
-                        Address { base, index: Some((index, by as u8)), offset: 0 },
-                    );
-                    Address { base: RSI, index: Some((RCX, 0)), offset: 0 }
-                };
-                self.transfer(word, address);
+                let index = self.extended(m, bits(word, 13, 3), 0, RCX);
+                self.lea(true, RDX, Address { base, index: Some((index, by as u8)), offset: 0 });
+                self.check(RDX);
+                self.transfer(word, Self::guest(RDX, 0));
             }
             Op::Pair => {
                 let kind = bits(word, 30, 2);
                 let size = if kind == 2 { 3 } else { 2 };
-                let (first, second) = (d, bits(word, 10, 5));
+                let second = bits(word, 10, 5);
                 let (load, mode) = (bit(word, 22), bits(word, 23, 2));
-                let write_back = mode & 1 == 1;
-                if load && first == second || write_back && n != 31 && (n == first || n == second) {
-                    return Err(Unsupported(Some(op)));
-                }
                 let change = (sign_extend(bits(word, 15, 7), 7) << size) as i32;
-                let mut base = self.x_or_sp(n);
+                let base = self.base(n);
                 let offset = if mode == 1 { 0 } else { change };
-                if load && first == n && n != 31 {
-                    // The first load would change the address of the second.
-                    self.mov(true, RCX, base);
-                    base = RCX;
+                let [low, high] = [0, 1 << size].map(|more| Self::guest(base, offset + more));
+                if load {
+                    let (wide, opcode) = [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
+                    // The first register changes only when both loads are done.
+                    self.place();
+                    self.rm(0, wide, opcode, RDX, low, false);
+                    let to = self.result(second);
+                    self.rm(0, wide, opcode, to, high, false);
+                    let to = self.result(d);
+                    self.mov(true, to, RDX);
+                } else {
+                    self.store(size, d, low);
+                    self.store(size, second, high);
                 }
-                for (register, more) in [(first, 0), (second, 1 << size)] {
-                    let address =
-                        Address { base: RSI, index: Some((base, 0)), offset: offset + more };
-                    if load {
-                        let to = self.result(register);
-                        let (wide, opcode) =
-                            [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
-                        self.rm(0, wide, opcode, to, address, false);
-                    } else {
-                        self.store(size, register, address);
-                    }
-                }
-                if write_back {
-                    let to = self.result_or_sp(n);
-                    self.add_number(true, to, base, change);
+                if mode & 1 == 1 {
+                    self.move_base(n, base, change);
                 }
             }
             Op::Ldar => {
                 // The host never does a load before an earlier one, nor a store.
-                let base = self.x_or_sp(n);
-                self.transfer(
-                    word & !(3 << 22) | 1 << 22,
-                    Address { base: RSI, index: Some((base, 0)), offset: 0 },
-                );
+                let base = self.base(n);
+                self.aligned(base, bits(word, 30, 2));
+                self.transfer(word & !(3 << 22) | 1 << 22, Self::guest(base, 0));
             }
             Op::Stlr => {
-                let base = self.x_or_sp(n);
-                self.store(
-                    bits(word, 30, 2),
-                    d,
-                    Address { base: RSI, index: Some((base, 0)), offset: 0 },
-                );
+                let base = self.base(n);
+                self.aligned(base, bits(word, 30, 2));
+                self.store(bits(word, 30, 2), d, Self::guest(base, 0));
                 self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
             }
             Op::Mrs => {
-                let register = system_register(word).ok_or(Unsupported(Some(op)))?;
+                let register = system_register(word).expect("it is supported");
                 let to = self.result(d);
                 self.rm(0, true, 0x8b, to, Self::slot(REG_TPIDR + register), false);
             }
@@ -858,7 +1005,7 @@ impl Block {
                 }
                 self.flush();
                 self.go_on(jump(bits(word, 0, 26), 26));
-                return Ok(true);
+                return true;
             }
             Op::BCond => {
                 let holds = self.condition(bits(word, 0, 4));
@@ -872,7 +1019,7 @@ impl Block {
                     self.code.extend([0x84, 0xd2]);
                     self.either(0x5, target, next);
                 }
-                return Ok(true);
+                return true;
             }
             Op::Cbz | Op::Tbz => {
                 let mut value = if d == 31 { RDX } else { self.x(d, RDX) };
@@ -890,7 +1037,7 @@ impl Block {
                     self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
                     self.either(0x3 ^ u8::from(bit(word, 24)), jump(bits(word, 5, 14), 14), next);
                 }
-                return Ok(true);
+                return true;
             }
             Op::BranchReg => {
                 let kind = bits(word, 21, 2);
@@ -902,17 +1049,17 @@ impl Block {
                 }
                 self.flush();
                 self.look_up();
-                return Ok(true);
+                return true;
             }
             Op::Svc | Op::Brk => {
                 self.flush();
-                let (after, kind) = if op == Op::Svc { (next, 1) } else { (pc, 2) };
+                let (after, kind) = if op == Op::Svc { (next, EXIT_SVC) } else { (pc, EXIT_BRK) };
                 self.leave(after, kind | u64::from(bits(word, 5, 16)) << 8);
-                return Ok(true);
+                return true;
             }
-            _ => return Err(Unsupported(Some(op))),
+            _ => unreachable!("{op:?} is not supported"),
         }
-        Ok(false)
+        false
     }
 
     fn add_or_subtract(&mut self, op: Op, word: u32) {
@@ -1103,15 +1250,16 @@ impl Block {
 
     /// Goes to the block at `target`: through its link, which goes to a stub here until that block is known.
     fn go_on(&mut self, target: u64) {
-        let link = self.first_link + self.links.len() as u32;
+        let slot = self.slots + 8 * self.links.len() as i64;
         self.links.push(target);
-        self.code.extend([0x41, 0xff, 0xa7]); // JMP [R15 + offset]
-        self.code.extend((SLOTS as u32 + 8 * link).to_le_bytes());
+        self.code.extend([0xff, 0x25]); // JMP [RIP + offset]
+        let distance = slot - (self.code.len() as i64 + 4);
+        self.code.extend((distance as i32).to_le_bytes());
     }
 
     /// Goes to `target` if the host's condition holds, and to `next` if not.
     fn either(&mut self, holds: u8, target: u64, next: u64) {
-        self.code.extend([0x70 | holds, 7]);
+        self.code.extend([0x70 | holds, 6]);
         self.go_on(next);
         self.go_on(target);
     }
@@ -1126,7 +1274,7 @@ impl Block {
         self.rm(0, true, 0x3b, RDX, Address { base: RAX, index: None, offset: 0 }, false);
         self.code.extend([0x75, 3, 0xff, 0x60, 8]); // JNE, and JMP [RAX + 8]
         self.store_pc(RDX);
-        self.number(RAX, 0);
+        self.number(RAX, EXIT_GO_ON);
         self.byte(0xc3);
     }
 }
