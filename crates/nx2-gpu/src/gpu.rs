@@ -15,10 +15,8 @@ use crate::mme::{self, CODE_WORDS, DATA_WORDS};
 use crate::port::{SYNCPOINTS, Syncpoints};
 use crate::pushbuffer::{Entry, Method, Parser, Step};
 use crate::qmd::{self, Launches, Release, reduce};
-use crate::renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, IndexFormat, Query, QueryKind,
-    Renderer,
-};
+use crate::queued::Queue;
+use crate::renderer::{Clear, Copy2d, Dirty, Draw, DrawKind, IndexFormat, Query, QueryKind};
 use crate::space::{Memory, SYNCPOINT_PAGE, Space};
 use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State, groups};
 use crate::trace::{Submit, words};
@@ -366,7 +364,7 @@ pub struct Shared {
     /// The syncpoints.
     pub syncpoints: Arc<dyn Syncpoints>,
     /// What draws.
-    pub renderer: Box<dyn Renderer>,
+    pub renderer: Queue,
     /// Compute launches.
     pub launches: Launches,
     /// How much was done.
@@ -569,11 +567,7 @@ pub struct Gpu {
 impl Gpu {
     /// One without channels.
     #[must_use]
-    pub fn new(
-        memory: Memory,
-        syncpoints: Arc<dyn Syncpoints>,
-        renderer: Box<dyn Renderer>,
-    ) -> Self {
+    pub fn new(memory: Memory, syncpoints: Arc<dyn Syncpoints>, renderer: Queue) -> Self {
         let shared = Shared {
             memory,
             spaces: BTreeMap::new(),
@@ -921,7 +915,7 @@ impl Context<'_> {
         &mut self,
         class: Class,
         qmd: Option<&qmd::Words>,
-        f: impl FnOnce(&mut dyn Renderer, &mut dyn EngineState) -> R,
+        f: impl FnOnce(&mut Queue, &mut State<'_>) -> R,
     ) -> R {
         let Self { shared, channel } = self;
         (shared.busy, shared.sent) = (true, false);
@@ -939,7 +933,7 @@ impl Context<'_> {
             space: shared.spaces.get(&channel.space),
             memory: &shared.memory,
         };
-        f(shared.renderer.as_mut(), &mut state)
+        f(&mut shared.renderer, &mut state)
     }
 
     /// Hands on the draw that was kept for further instances.
@@ -1112,7 +1106,7 @@ impl Context<'_> {
             }
             Class::Twod if method == 0x237 => {
                 self.shared.counts.blits += 1;
-                let blit = |renderer: &mut dyn Renderer, state: &mut dyn EngineState| {
+                let blit = |renderer: &mut Queue, state: &mut State<'_>| {
                     renderer.copy(state, Copy2d::Blit)
                 };
                 if !self.render(class, None, blit) {
@@ -1584,9 +1578,8 @@ impl Context<'_> {
         if value & 3 != 0 {
             self.shared.counts.copies += 1;
             let linear = value >> 7 & 3 == 3 && value >> 10 & 1 == 0;
-            let copy = |renderer: &mut dyn Renderer, state: &mut dyn EngineState| {
-                renderer.copy(state, Copy2d::Copy)
-            };
+            let copy =
+                |renderer: &mut Queue, state: &mut State<'_>| renderer.copy(state, Copy2d::Copy);
             let done = self.render(class, None, copy);
             let lines = if value >> 9 & 1 == 1 { self.register(class, 0x107) } else { 1 };
             let from = self.address(class, 0x100, 0x101);
@@ -1707,7 +1700,7 @@ impl qmd::Host for Compute<'_, '_> {
         }
         self.context.shared.counts.dispatches += 1;
         self.context.render(Class::Compute, Some(words), |renderer, state| {
-            renderer.dispatch(state, &Dispatch { qmd: words });
+            renderer.dispatch(state, words);
         });
     }
     fn release(&mut self, it: Release) {
@@ -1734,6 +1727,8 @@ mod tests {
     use nx2_mem::PhysicalMemory;
     use nx2_types::PAddr;
 
+    use crate::renderer::{Dispatch, EngineState, Renderer};
+
     use super::*;
     use crate::mme::tests::{IDLE, Make};
     use crate::null::{Call, NullRenderer};
@@ -1748,7 +1743,8 @@ mod tests {
         let null =
             NullRenderer::new(physical.clone(), move |call| record.lock().unwrap().push(call));
         let memory = Memory { physical, device: None };
-        let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), Box::new(null));
+        let mut gpu =
+            Gpu::new(memory, Arc::new(Counters::default()), Queue::direct(Box::new(null)));
         let mut space = Space::default();
         space.map(GpuVa(AT.into()), 0, 0x10_0000, 0);
         gpu.shared.spaces.insert(1, space);
@@ -2137,7 +2133,7 @@ mod tests {
     fn a_renderer_finds_constants_and_memory() {
         let mut gpu = gpu();
         let found = Arc::new(Mutex::new(Vec::new()));
-        gpu.shared.renderer = Box::new(Looks(found.clone()));
+        gpu.shared.renderer = Queue::direct(Box::new(Looks(found.clone())));
         gpu.shared.spaces.get_mut(&1).unwrap().set_kind(GpuVa(AT.into()), 0x1000, 6);
         let mut qmd = vec![0; 64];
         (qmd[12], qmd[13], qmd[14], qmd[18], qmd[20]) = (4, 1, 1, 0x30, 1 << 3);
@@ -2176,7 +2172,7 @@ mod tests {
     fn a_program_has_its_stages_constants_before_any_are_chosen() {
         let mut gpu = gpu();
         let found = Arc::new(Mutex::new(Vec::new()));
-        gpu.shared.renderer = Box::new(Looks(found.clone()));
+        gpu.shared.renderer = Queue::direct(Box::new(Looks(found.clone())));
         list(
             &mut gpu,
             1,
