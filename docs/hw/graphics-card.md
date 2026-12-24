@@ -181,7 +181,8 @@ The references are Lichii's replays without the two filters that it puts over pi
 
 Each of these has a line in the log when it is first needed.
 
-- Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
+- Mesh programs with textures on Intel's cards with Mesa before 25.1, or with points whose pixel program reads the place inside of them, on Intel's cards with any Mesa.
+- Tessellation, geometry programs, and queries other than payloads and the time.
 - Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
   Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
 - A draw that writes a target which it also uses as an image without a sampler, or one with holes.
