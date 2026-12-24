@@ -114,15 +114,25 @@ impl Block {
                 self.rm(0, true, 0x8b, RAX, marked(offset_of!(Exclusive, value)), false);
                 let new = self.or_zero(t_reg);
                 self.exchanges(scale, 0x0fb0, new, memory);
-                self.code.extend([0x0f, 0x95, 0xc0]); // SETNE AL
+                self.code.extend([0x0f, 0x95, 0xc0]); // SETNE AL, which changes no flags
                 self.size(0);
                 (s, RAX)
             }
         };
-        if op != Op::Ldxr {
-            // The version changes, and nobody has it any more.
-            self.rm(0, true, 0x83, 0, VERSION, false);
-            self.byte(1);
+        match op {
+            Op::Ldxr => {}
+            Op::AtomicOp => {
+                self.rm(0, true, 0x83, 0, VERSION, false); // ADD
+                self.byte(1);
+            }
+            _ => {
+                // When nothing was written, the version is what it was. Otherwise cores that try in vain could keep an
+                // exclusive store of another one from ever working. The host's zero flag says that it was written.
+                self.code.extend([0x0f, 0x94, 0xc2, 0x0f, 0xb6, 0xd2]); // SETE DL, and MOVZX EDX, DL
+                let change = Address { base: RDX, index: Some((RDX, 0)), offset: -1 };
+                self.lea(true, RDX, change);
+                self.rm(0, true, 0x01, RDX, VERSION, false); // ADD
+            }
         }
         self.flags = Flags::Memory;
         if result != 31 {

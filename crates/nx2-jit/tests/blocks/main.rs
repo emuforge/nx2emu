@@ -93,6 +93,8 @@ fn atomic_accesses_are_as_in_the_interpreter() {
         // An exchange in between, which writes the same value, another address, and another size.
         programs.push(vec![load, 0x38ff_1005 | size << 30, store]);
         programs.push(vec![load, 0x9100_2000, store]);
+        // CAS w5, w1, [x0], which finds another value.
+        programs.push(vec![load, 0x08a5_7c01 | size << 30, store]);
         programs.push(vec![load, exclusive((size + 1) % 4)[1]]);
     }
     let run = |core: &dyn Fn(&AddressSpace) -> Box<dyn Cpu>,
