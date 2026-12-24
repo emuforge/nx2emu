@@ -7,6 +7,7 @@ use ash::vk;
 
 use nx2_types::QuickMap;
 
+use crate::encode::On;
 use crate::format::{Colour, Numbers};
 use crate::gpu::{Error, Gpu, Named};
 use crate::record::Recorder;
@@ -53,22 +54,40 @@ fn value(bits: [u32; 4]) -> vk::ClearValue {
     vk::ClearValue { color: vk::ClearColorValue { uint32: bits } }
 }
 
+/// What a rendering of its own draws to. The views live until the commands are done, their images are in the layouts that are
+/// named here, and the area is inside of them.
+#[derive(Clone, Copy)]
+pub struct To {
+    pub area: vk::Rect2D,
+    pub layers: u32,
+    pub colour: Option<vk::RenderingAttachmentInfo<'static>>,
+    pub depth: Option<vk::RenderingAttachmentInfo<'static>>,
+    pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
+}
+
 /// Opens a rendering, lets `draw` record, and closes it.
-fn render(
+pub fn render(
     recorder: &mut Recorder,
-    info: &vk::RenderingInfo<'_>,
-    draw: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    to: To,
+    draw: impl FnOnce(&mut On) + Send + 'static,
 ) -> Result<(), Error> {
-    let commands = recorder.commands()?;
-    let device = &recorder.gpu.device;
-    // SAFETY: the views live until the commands are done, their images are in the layout that `info` names, and the area
-    // is inside of them. `draw` records only draws, so that the rendering is closed as it was opened.
-    unsafe {
-        device.cmd_begin_rendering(commands, info);
-        draw(device, commands);
-        device.cmd_end_rendering(commands);
-    }
-    Ok(())
+    recorder.push(move |on| {
+        let mut info = vk::RenderingInfo::default().render_area(to.area).layer_count(to.layers);
+        let colour = to.colour.as_slice();
+        info = info.color_attachments(colour);
+        if let Some(depth) = &to.depth {
+            info = info.depth_attachment(depth);
+        }
+        if let Some(stencil) = &to.stencil {
+            info = info.stencil_attachment(stencil);
+        }
+        // SAFETY: what `To` promises. `draw` records only draws, so that the rendering is closed as it was opened.
+        unsafe {
+            on.gpu.device.cmd_begin_rendering(on.commands, &info);
+            draw(on);
+            on.gpu.device.cmd_end_rendering(on.commands);
+        }
+    })
 }
 
 /// Clears a colour target. `channels` has a bit for each of red, green, blue and alpha.
@@ -87,39 +106,41 @@ pub fn colour(
         .image_layout(layout)
         .store_op(vk::AttachmentStoreOp::STORE);
     if channels == 0xf {
-        let attachments = [attachment
+        let colour = attachment
             .image_view(target.view(recorder, format.view, area.first, area.layers)?)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .clear_value(value(bits))];
-        let info = vk::RenderingInfo::default()
-            .render_area(area.vulkan())
-            .layer_count(area.layers)
-            .color_attachments(&attachments);
-        return render(recorder, &info, |_, _| {});
+            .clear_value(value(bits));
+        let to = To {
+            area: area.vulkan(),
+            layers: area.layers,
+            colour: Some(colour),
+            depth: None,
+            stencil: None,
+        };
+        return render(recorder, to, |_| {});
     }
     let pipeline = pipelines.get(&recorder.gpu, Kind::Colour(format, channels))?;
     let bytes: Vec<u8> = bits.iter().flat_map(|word| word.to_ne_bytes()).collect();
     let pipeline_layout = pipelines.layout;
     for layer in area.first..area.first + area.layers {
-        let attachments = [attachment
+        let colour = attachment
             .image_view(target.view(recorder, format.view, layer, 1)?)
-            .load_op(vk::AttachmentLoadOp::LOAD)];
-        let info = vk::RenderingInfo::default()
-            .render_area(area.vulkan())
-            .layer_count(1)
-            .color_attachments(&attachments);
-        render(recorder, &info, |device, commands| {
+            .load_op(vk::AttachmentLoadOp::LOAD);
+        let rect = area.vulkan();
+        let to = To { area: rect, layers: 1, colour: Some(colour), depth: None, stencil: None };
+        let bytes = bytes.clone();
+        render(recorder, to, move |on| {
             // SAFETY: the pipeline is for this format, and its layout has these 16 bytes for the pixel shader.
             unsafe {
-                draw(device, commands, pipeline, &area);
-                device.cmd_push_constants(
-                    commands,
+                draw(on, pipeline, rect);
+                on.gpu.device.cmd_push_constants(
+                    on.commands,
                     pipeline_layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
                     &bytes,
                 );
-                device.cmd_draw(commands, 3, 1, 0, 0);
+                on.gpu.device.cmd_draw(on.commands, 3, 1, 0, 0);
             }
         })?;
     }
@@ -129,14 +150,9 @@ pub fn colour(
 /// Binds a pipeline with the area as its viewport.
 ///
 /// # Safety
-/// A rendering is open in `commands` that fits the pipeline.
-unsafe fn draw(
-    device: &ash::Device,
-    commands: vk::CommandBuffer,
-    pipeline: vk::Pipeline,
-    area: &Area,
-) {
-    let rect = area.vulkan();
+/// A rendering is open in the commands that fits the pipeline.
+unsafe fn draw(on: &On, pipeline: vk::Pipeline, rect: vk::Rect2D) {
+    let (device, commands) = (&on.gpu.device, on.commands);
     let viewport = vk::Viewport {
         x: rect.offset.x as f32,
         y: rect.offset.y as f32,
@@ -190,15 +206,14 @@ pub fn depth(
         let view = target.view(recorder, format, area.first, area.layers)?;
         let of_depth = attachment(view, depth.is_some());
         let of_stencil = attachment(view, whole_stencil.is_some());
-        let mut info =
-            vk::RenderingInfo::default().render_area(area.vulkan()).layer_count(area.layers);
-        if with(vk::ImageAspectFlags::DEPTH) {
-            info = info.depth_attachment(&of_depth);
-        }
-        if with(vk::ImageAspectFlags::STENCIL) {
-            info = info.stencil_attachment(&of_stencil);
-        }
-        render(recorder, &info, |_, _| {})?;
+        let to = To {
+            area: area.vulkan(),
+            layers: area.layers,
+            colour: None,
+            depth: with(vk::ImageAspectFlags::DEPTH).then_some(of_depth),
+            stencil: with(vk::ImageAspectFlags::STENCIL).then_some(of_stencil),
+        };
+        render(recorder, to, |_| {})?;
     }
     let Some((value, mask)) = stencil.filter(|&(_, mask)| mask != 0xff) else {
         return Ok(());
@@ -209,18 +224,20 @@ pub fn depth(
     for layer in area.first..area.first + area.layers {
         let view = target.view(recorder, format, layer, 1)?;
         let both = attachment(view, false);
-        let mut info = vk::RenderingInfo::default()
-            .render_area(area.vulkan())
-            .layer_count(1)
-            .stencil_attachment(&both);
-        if with(vk::ImageAspectFlags::DEPTH) {
-            info = info.depth_attachment(&both);
-        }
-        render(recorder, &info, |device, commands| {
+        let rect = area.vulkan();
+        let to = To {
+            area: rect,
+            layers: 1,
+            colour: None,
+            depth: with(vk::ImageAspectFlags::DEPTH).then_some(both),
+            stencil: Some(both),
+        };
+        render(recorder, to, move |on| {
             let faces = vk::StencilFaceFlags::FRONT_AND_BACK;
             // SAFETY: the pipeline is for this format, and has the reference and the write mask as dynamic state.
             unsafe {
-                draw(device, commands, pipeline, &area);
+                draw(on, pipeline, rect);
+                let (device, commands) = (&on.gpu.device, on.commands);
                 device.cmd_set_stencil_reference(commands, faces, value);
                 device.cmd_set_stencil_write_mask(commands, faces, mask);
                 device.cmd_draw(commands, 3, 1, 0, 0);

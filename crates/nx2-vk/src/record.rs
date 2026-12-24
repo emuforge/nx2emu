@@ -17,8 +17,10 @@ use ash::vk;
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, PAddr};
 
+use crate::encode::{self, Bind, Encoder, On, Order};
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Memory, Part, Purpose};
+use crate::times::Sums;
 
 const CHUNK: u64 = 8 << 20;
 
@@ -85,8 +87,27 @@ pub struct Buffer {
     pub size: u64,
 }
 
+/// Stages, and what they do.
+pub type Access = (vk::PipelineStageFlags2, vk::AccessFlags2);
+
+fn barrier(on: &mut On, from: Access, to: Access) {
+    let barriers = [vk::MemoryBarrier2::default()
+        .src_stage_mask(from.0)
+        .src_access_mask(from.1)
+        .dst_stage_mask(to.0)
+        .dst_access_mask(to.1)];
+    let info = vk::DependencyInfo::default().memory_barriers(&barriers);
+    // SAFETY: the commands are being recorded, outside of any rendering.
+    unsafe { on.gpu.device.cmd_pipeline_barrier2(on.commands, &info) };
+}
+
+fn full_barrier(on: &mut On) {
+    let (all, written) = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE);
+    barrier(on, (all, written), (all, written | vk::AccessFlags2::MEMORY_READ));
+}
+
 /// The most bytes that wait in [`Recorder::scratch`].
-const MOST_SPARE: u64 = 256 << 20;
+const MOST_SPARE: u64 = 512 << 20;
 
 /// Something that the card may still use.
 pub enum Garbage {
@@ -176,25 +197,24 @@ type Batch = (u64, Vec<Call>);
 pub struct Recorder {
     pub gpu: Arc<Gpu>,
     pub memory: Memory,
-    pool: vk::CommandPool,
+    encoder: Encoder,
     timeline: vk::Semaphore,
     /// The count that what is recorded now will reach.
     next: u64,
     /// Counts how often images got memory, and whether the last time is newer than the last submission.
     binds: vk::Semaphore,
     bound: (u64, bool),
-    /// See [`Recorder::early`].
-    early: Option<vk::CommandBuffer>,
-    /// Whether [`Recorder::commands`] gives the early ones.
+    /// Whether there is something for the next submission, and for the commands before it ([`Recorder::push`]).
+    has_work: bool,
+    has_early: bool,
+    /// Whether [`Recorder::push`] adds to those before all that is recorded since the last submission, for copies to what
+    /// that does not use yet. An open rendering stays open. They see all work that was handed in, and all the rest sees them.
     pub is_early: bool,
-    current: Option<vk::CommandBuffer>,
     /// The rendering that is open in the commands.
     open: Option<Attachments>,
     /// The pool that sets come from now, and how many it has left.
     pool_of_sets: Option<(vk::DescriptorPool, u32)>,
     idle_pools: Vec<vk::DescriptorPool>,
-    idle: Vec<vk::CommandBuffer>,
-    flying: VecDeque<(u64, vk::CommandBuffer)>,
     garbage: VecDeque<(u64, Garbage)>,
     /// Buffers from [`Recorder::scratch`] that nothing uses, with those that were used last at the end.
     spare: Vec<Buffer>,
@@ -214,31 +234,48 @@ pub struct Recorder {
     pub tiler: crate::astc::Program,
     /// How many draws and launches there were since the last submission.
     steps: u32,
+    /// The kind of the work from now on, when somebody times the card.
+    kind: Option<String>,
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waited_by: BTreeMap<&'static Location<'static>, (u64, Duration)>,
 }
 
+/// Waits for a count. What it stands for may not even be handed in yet, and never is after a failure.
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
+    wait_until(gpu, timeline, value, || gpu.failure().cloned())
+}
+
+fn wait_until(
+    gpu: &Gpu,
+    timeline: vk::Semaphore,
+    value: u64,
+    ends: impl Fn() -> Option<Error>,
+) -> Result<(), Error> {
+    /// How long until it looks again whether there was a failure.
+    const SLICE: Duration = Duration::from_millis(200);
+    let start = std::time::Instant::now();
     let (semaphores, values) = ([timeline], [value]);
     let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-    // SAFETY: the semaphore lives until the recorder is dropped, which ends the waiting thread first.
-    let result = unsafe { gpu.device.wait_semaphores(&info, gpu.patience.as_nanos() as u64) };
-    let result = match result {
-        Err(vk::Result::TIMEOUT) => Err(Error::NoAnswer("waiting for its work", gpu.patience)),
-        other => other.named("vkWaitSemaphores"),
+    let result = loop {
+        let left = gpu.patience.saturating_sub(start.elapsed()).min(SLICE);
+        // SAFETY: the semaphore lives until the recorder is dropped, which ends the waiting thread first.
+        match unsafe { gpu.device.wait_semaphores(&info, left.as_nanos() as u64) } {
+            Err(vk::Result::TIMEOUT) => {}
+            other => break other.named("vkWaitSemaphores"),
+        }
+        if let Some(why) = ends() {
+            return Err(why);
+        }
+        if start.elapsed() >= gpu.patience {
+            break Err(Error::NoAnswer("waiting for its work", gpu.patience));
+        }
     };
     result.inspect_err(|error| gpu.check(error))
 }
 
 impl Recorder {
     pub fn new(gpu: Arc<Gpu>, guest: PhysicalMemory, clock: Arc<dyn Clock>) -> Result<Self, Error> {
-        let info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(gpu.family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: the family is the device's.
-        let pool =
-            unsafe { gpu.device.create_command_pool(&info, None) }.named("vkCreateCommandPool")?;
         let mut kind = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
@@ -250,16 +287,14 @@ impl Recorder {
             match unsafe { gpu.device.create_semaphore(&info, None) } {
                 Ok(new) => *semaphore = new,
                 Err(why) => {
-                    // SAFETY: nothing was made from the pool, and nothing uses the first semaphore, which can be null.
-                    unsafe {
-                        gpu.device.destroy_command_pool(pool, None);
-                        gpu.device.destroy_semaphore(made[0], None);
-                    }
+                    // SAFETY: nothing uses the first semaphore, which can be null.
+                    unsafe { gpu.device.destroy_semaphore(made[0], None) };
                     return Err(Error::Call("vkCreateSemaphore", why));
                 }
             }
         }
         let [timeline, binds] = made;
+        let encoder = Encoder::new(gpu.clone(), timeline)?;
         let writes = Arc::new(Writes { guest, clock, list: Mutex::default() });
         let (sender, batches) = channel::<Batch>();
         let thread = {
@@ -283,19 +318,17 @@ impl Recorder {
         Ok(Self {
             memory: Memory::new(gpu.clone()),
             gpu,
-            pool,
+            encoder,
             timeline,
             next: 1,
             binds,
             bound: (0, false),
-            early: None,
+            has_work: false,
+            has_early: false,
             is_early: false,
-            current: None,
             open: None,
             pool_of_sets: None,
             idle_pools: Vec::new(),
-            idle: Vec::new(),
-            flying: VecDeque::new(),
             garbage: VecDeque::new(),
             spare: Vec::new(),
             chunk: None,
@@ -309,6 +342,7 @@ impl Recorder {
             mover: crate::astc::Program::default(),
             tiler: crate::astc::Program::default(),
             steps: 0,
+            kind: None,
             given: Given::default(),
             waited_by: BTreeMap::new(),
         })
@@ -319,9 +353,6 @@ impl Recorder {
         // SAFETY: the semaphore is alive.
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
             .named("vkGetSemaphoreCounterValue")?;
-        while self.flying.front().is_some_and(|&(value, _)| value <= done) {
-            self.idle.extend(self.flying.pop_front().map(|(_, commands)| commands));
-        }
         while self.garbage.front().is_some_and(|&(value, _)| value <= done) {
             if let Some((_, garbage)) = self.garbage.pop_front() {
                 self.destroy(garbage);
@@ -374,54 +405,115 @@ impl Recorder {
         self.garbage.push_back((self.next, garbage));
     }
 
-    /// The commands that are being recorded, outside of any rendering.
-    pub fn commands(&mut self) -> Result<vk::CommandBuffer, Error> {
+    /// Adds commands, outside of any rendering. They are recorded on another thread, so `work` owns all that it names, and
+    /// what that is on the card lives until they are done.
+    pub fn push(&mut self, work: impl FnOnce(&mut On) + Send + 'static) -> Result<(), Error> {
+        self.begin()?;
         if self.is_early {
-            return self.early();
+            if !std::mem::replace(&mut self.has_early, true) {
+                self.encoder.add(Order::RecordEarly(Box::new(full_barrier)));
+            }
+            self.encoder.add(Order::RecordEarly(Box::new(work)));
+            return Ok(());
         }
-        let commands = self.begun()?;
         if self.open.take().is_some() {
             // SAFETY: a rendering is open in these commands.
-            unsafe { self.gpu.device.cmd_end_rendering(commands) };
+            let end = |on: &mut On| unsafe { on.gpu.device.cmd_end_rendering(on.commands) };
+            self.encoder.add(Order::Record(Box::new(end)));
         }
-        Ok(commands)
+        if let Some(kind) = &self.kind {
+            let kind = kind.clone();
+            let mark = |on: &mut On| on.times.mark(&on.gpu.device, on.commands, kind);
+            self.encoder.add(Order::Record(Box::new(mark)));
+        }
+        self.encoder.add(Order::Record(Box::new(work)));
+        Ok(())
     }
 
-    /// The commands, inside of a rendering to `wanted` that keeps what is there. Whether it was opened just now, so that
-    /// state from before cannot be relied on. The images are in the layouts for it.
-    pub fn drawing(&mut self, wanted: &Attachments) -> Result<(vk::CommandBuffer, bool), Error> {
+    /// The same inside of the rendering that [`Recorder::drawing`] opened.
+    pub fn push_draw(&mut self, work: impl FnOnce(&mut On) + Send + 'static) {
+        debug_assert!(self.open.is_some(), "a rendering is open");
+        self.encoder.add(Order::Record(Box::new(work)));
+    }
+
+    /// There is a next submission from now on, for what [`Recorder::retire`] gets or for a fence.
+    pub fn begin(&mut self) -> Result<(), Error> {
+        if !std::mem::replace(&mut self.has_work, true) {
+            self.clean()?;
+        }
+        Ok(())
+    }
+
+    /// The kind of the work from now on, when somebody times the card. Gives the one before.
+    pub fn set_kind(&mut self, kind: impl FnOnce() -> String) -> Option<String> {
+        self.kind.is_some().then(|| self.kind.replace(kind())).flatten()
+    }
+
+    /// Goes back to what [`Recorder::set_kind`] gave.
+    pub fn restore_kind(&mut self, kind: Option<String>) {
+        if self.kind.is_some() && kind.is_some() {
+            self.kind = kind;
+        }
+    }
+
+    pub fn is_timed(&self) -> bool {
+        self.kind.is_some()
+    }
+
+    /// Times the card's work from now on, or no longer.
+    pub fn time_card(&mut self, is_on: bool) -> Result<(), Error> {
+        self.finish()?;
+        let clock = is_on.then_some((self.gpu.limits.timestamp_period, self.gpu.clock_bits));
+        self.kind = is_on.then(String::new);
+        self.encoder.add(Order::Record(Box::new(move |on| on.times.turn_on(clock))));
+        self.has_work = true;
+        self.finish()?;
+        self.encoder.settle();
+        Ok(())
+    }
+
+    /// How long the card took for what.
+    pub fn card_times(&self) -> Sums {
+        encode::sums(&self.encoder.sums)
+    }
+
+    /// Opens a rendering to `wanted` that keeps what is there. Whether it was opened just now, so that state from before
+    /// cannot be relied on. The images are in the layouts for it.
+    pub fn drawing(&mut self, wanted: &Attachments) -> Result<bool, Error> {
         if self.is_drawing(wanted) {
-            return Ok((self.begun()?, false));
+            return Ok(false);
         }
-        let commands = self.commands()?;
-        let attachment = |view| {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
-        };
-        let colour = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let colours: Vec<_> =
-            wanted.colours.iter().map(|&view| attachment(view).image_layout(colour)).collect();
-        let mut info = vk::RenderingInfo::default()
-            .render_area(wanted.area)
-            .layer_count(wanted.layers)
-            .color_attachments(&colours);
-        let depth;
-        if let Some((view, aspects, layout)) = wanted.depth {
-            depth = attachment(view).image_layout(layout);
-            if aspects.contains(vk::ImageAspectFlags::DEPTH) {
-                info = info.depth_attachment(&depth);
+        let to = wanted.clone();
+        self.push(move |on| {
+            let attachment = |view| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(view)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+            };
+            let colour = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            let colours: Vec<_> =
+                to.colours.iter().map(|&view| attachment(view).image_layout(colour)).collect();
+            let mut info = vk::RenderingInfo::default()
+                .render_area(to.area)
+                .layer_count(to.layers)
+                .color_attachments(&colours);
+            let depth;
+            if let Some((view, aspects, layout)) = to.depth {
+                depth = attachment(view).image_layout(layout);
+                if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+                    info = info.depth_attachment(&depth);
+                }
+                if aspects.contains(vk::ImageAspectFlags::STENCIL) {
+                    info = info.stencil_attachment(&depth);
+                }
             }
-            if aspects.contains(vk::ImageAspectFlags::STENCIL) {
-                info = info.stencil_attachment(&depth);
-            }
-        }
-        // SAFETY: the views live until the commands are done, and the caller has checked the area and the layers.
-        unsafe { self.gpu.device.cmd_begin_rendering(commands, &info) };
+            // SAFETY: the views live until the commands are done, and the caller has checked the area and the layers.
+            unsafe { on.gpu.device.cmd_begin_rendering(on.commands, &info) };
+        })?;
         self.given.renderings += 1;
         self.open = Some(wanted.clone());
-        Ok((commands, true))
+        Ok(true)
     }
 
     /// Whether a rendering to `wanted` is open.
@@ -482,58 +574,15 @@ impl Recorder {
             .named("vkCreateDescriptorPool")
     }
 
-    /// The commands, with the rendering that is open in them.
-    fn begun(&mut self) -> Result<vk::CommandBuffer, Error> {
-        if let Some(commands) = self.current {
-            return Ok(commands);
-        }
-        self.clean()?;
-        let commands = self.new_commands()?;
-        self.current = Some(commands);
-        Ok(commands)
-    }
-
-    /// Commands that run before all that is recorded since the last submission, for copies to what those do not use yet. They
-    /// leave an open rendering alone. All work that was handed in is seen by them, and all of them by the others.
-    pub fn early(&mut self) -> Result<vk::CommandBuffer, Error> {
-        if let Some(commands) = self.early {
-            return Ok(commands);
-        }
-        // They are handed in with the others.
-        self.begun()?;
-        let commands = self.new_commands()?;
-        self.early = Some(commands);
-        self.full_barrier_in(commands);
-        Ok(commands)
-    }
-
-    fn new_commands(&mut self) -> Result<vk::CommandBuffer, Error> {
-        let commands = match self.idle.pop() {
-            Some(commands) => commands,
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pool)
-                    .command_buffer_count(1);
-                // SAFETY: the pool is alive, and used behind the renderer's lock only.
-                unsafe { self.gpu.device.allocate_command_buffers(&info) }
-                    .named("vkAllocateCommandBuffers")?[0]
-            }
-        };
-        let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the card is done with these commands, and beginning them again resets them.
-        unsafe { self.gpu.device.begin_command_buffer(commands, &info) }
-            .named("vkBeginCommandBuffer")?;
-        Ok(commands)
-    }
-
     /// Hands in what is recorded when it is much and the card has nothing to do, so that both work at the same time. Call it
     /// for each draw and launch, where nothing that was given out before is used any more.
     pub fn keep_busy(&mut self) -> Result<(), Error> {
         /// From how many on. It is a guess: a submission takes time itself, and commands after it set their state anew.
         const MUCH: u32 = 128;
+        /// The question costs some time, too.
+        const EACH: u32 = 16;
         self.steps += 1;
-        if self.steps < MUCH || self.current.is_none() {
+        if self.steps < MUCH || !self.steps.is_multiple_of(EACH) || !self.has_work {
             return Ok(());
         }
         // SAFETY: the semaphore is alive.
@@ -547,7 +596,8 @@ impl Recorder {
         self.submit_with(None, None)
     }
 
-    /// The same, for copies that wait for `before` and that `after` is signalled behind.
+    /// The same, for copies that wait for `before` and that `after` is signalled behind. Both are for another device, which
+    /// may wait for `after` once this returns.
     pub fn submit_with(
         &mut self,
         before: Option<vk::Semaphore>,
@@ -556,48 +606,30 @@ impl Recorder {
         if let Some(failure) = self.gpu.failure() {
             return Err(failure.clone());
         }
-        if self.current.is_some() {
-            let is_early = std::mem::take(&mut self.is_early);
-            self.commands()?;
-            self.is_early = is_early;
-        }
-        if let Some(commands) = self.current.take() {
+        if std::mem::take(&mut self.has_work) {
             self.steps = 0;
-            let early = self.early.take();
-            if let Some(early) = early {
-                self.full_barrier_in(early);
+            if self.open.take().is_some() {
+                // SAFETY: a rendering is open in these commands.
+                let end = |on: &mut On| unsafe { on.gpu.device.cmd_end_rendering(on.commands) };
+                self.encoder.add(Order::Record(Box::new(end)));
             }
-            let all_commands: Vec<_> = early.into_iter().chain([commands]).collect();
-            for &commands in &all_commands {
-                // SAFETY: the commands are being recorded, and no rendering is open.
-                unsafe { self.gpu.device.end_command_buffer(commands) }
-                    .named("vkEndCommandBuffer")?;
+            if std::mem::take(&mut self.has_early) {
+                self.encoder.add(Order::RecordEarly(Box::new(full_barrier)));
             }
-            let commands_info: Vec<_> = all_commands
-                .iter()
-                .map(|&commands| vk::CommandBufferSubmitInfo::default().command_buffer(commands))
-                .collect();
-            let at = |semaphore, stages| {
-                vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stages)
-            };
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
-            let mut signals = vec![at(self.timeline, all).value(self.next)];
-            signals.extend(after.map(|after| at(after, all)));
-            let (count, is_new) = self.bound;
-            let binds = is_new.then(|| at(self.binds, all).value(count));
-            let before = before.map(|before| at(before, vk::PipelineStageFlags2::COPY));
-            let waits: Vec<_> = before.into_iter().chain(binds).collect();
-            let submit = [vk::SubmitInfo2::default()
-                .wait_semaphore_infos(&waits)
-                .command_buffer_infos(&commands_info)
-                .signal_semaphore_infos(&signals)];
-            // SAFETY: the queue is used behind the renderer's lock only. What the commands use is kept until `next`.
-            unsafe { self.gpu.device.queue_submit2(self.gpu.queue, &submit, vk::Fence::null()) }
-                .named("vkQueueSubmit2")
-                .inspect_err(|error| self.gpu.check(error))?;
+            let mut signals = vec![(self.timeline, self.next, all)];
+            signals.extend(after.map(|after| (after, 0, all)));
+            let mut waits = Vec::new();
+            waits.extend(before.map(|before| (before, 0, vk::PipelineStageFlags2::COPY)));
+            if std::mem::take(&mut self.bound.1) {
+                waits.push((self.binds, self.bound.0, all));
+            }
+            self.encoder.add(Order::Submit { waits, signals });
+            self.encoder.send();
+            if after.is_some() {
+                self.encoder.settle();
+            }
             self.given.submissions += 1;
-            self.bound.1 = false;
-            self.flying.extend(all_commands.into_iter().map(|commands| (self.next, commands)));
             self.next += 1;
         }
         if (!self.calls.is_empty() || !self.writes.lock().is_empty())
@@ -614,38 +646,18 @@ impl Recorder {
     pub fn bind(
         &mut self,
         image: vk::Image,
-        blocks: &[vk::SparseImageMemoryBind],
-        tails: &[vk::SparseMemoryBind],
+        blocks: Vec<vk::SparseImageMemoryBind>,
+        tails: Vec<vk::SparseMemoryBind>,
         after: bool,
     ) -> Result<(), Error> {
         if after {
             self.submit()?;
         }
-        let blocks = [vk::SparseImageMemoryBindInfo::default().image(image).binds(blocks)];
-        let tails = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(tails)];
         // Those before this one come first as well.
-        let waits = [self.binds, self.timeline];
-        let wait_values = [self.bound.0, self.next - 1];
-        let count = 1 + usize::from(after);
-        let (signals, signal_values) = ([self.binds], [self.bound.0 + 1]);
-        let mut values = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&wait_values[..count])
-            .signal_semaphore_values(&signal_values);
-        let mut info = vk::BindSparseInfo::default()
-            .wait_semaphores(&waits[..count])
-            .signal_semaphores(&signals)
-            .push_next(&mut values);
-        if blocks[0].bind_count != 0 {
-            info = info.image_binds(&blocks);
-        }
-        if tails[0].bind_count != 0 {
-            info = info.image_opaque_binds(&tails);
-        }
-        // SAFETY: the queue can bind and is used behind the renderer's lock only. The callers give memory of the right type
-        // and size, and keep it until what uses the image is done.
-        unsafe { self.gpu.device.queue_bind_sparse(self.gpu.queue, &[info], vk::Fence::null()) }
-            .named("vkQueueBindSparse")
-            .inspect_err(|error| self.gpu.check(error))?;
+        let mut waits = vec![(self.binds, self.bound.0)];
+        waits.extend(after.then_some((self.timeline, self.next - 1)));
+        let signal = (self.binds, self.bound.0 + 1);
+        self.encoder.add(Order::Bind(Bind { image, blocks, tails, waits, signal }));
         self.bound = (self.bound.0 + 1, true);
         Ok(())
     }
@@ -691,7 +703,7 @@ impl Recorder {
     /// Waits for the card and gives back the memory of all that was retired.
     pub fn release(&mut self) -> Result<(), Error> {
         // Garbage waits for the submission after it, so there has to be one.
-        self.begun()?;
+        self.begin()?;
         self.finish()?;
         self.clean()
     }
@@ -711,7 +723,7 @@ impl Recorder {
         time: Option<usize>,
     ) -> Result<(), Error> {
         // With a recording there is a submission that reaches the count.
-        self.begun()?;
+        self.begin()?;
         self.writes.lock().push_back(Write { count: self.next, at, data, time });
         Ok(())
     }
@@ -874,12 +886,11 @@ impl Recorder {
     pub fn read_back(
         &mut self,
         size: u64,
-        copy: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Buffer),
+        copy: impl FnOnce(&mut Self, vk::Buffer) -> Result<(), Error>,
     ) -> Result<Vec<u8>, Error> {
         let mut buffer =
             self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Purpose::ReadBack)?;
-        let recorded = self.commands().and_then(|commands| {
-            copy(&self.gpu.device, commands, buffer.handle);
+        let recorded = copy(self, buffer.handle).and_then(|()| {
             self.barrier(
                 (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
                 (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
@@ -896,47 +907,70 @@ impl Recorder {
         read
     }
 
-    /// Everything of `from` before this is done and seen before anything of `to` after it.
-    pub fn barrier(
+    /// Copies ranges of a buffer that are inside of both. As with the next ones, the caller keeps both sides until the work
+    /// that is recorded now is done.
+    pub fn copy_buffer(
         &mut self,
-        from: (vk::PipelineStageFlags2, vk::AccessFlags2),
-        to: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        [from, to]: [vk::Buffer; 2],
+        copies: Vec<vk::BufferCopy>,
     ) -> Result<(), Error> {
-        let commands = self.commands()?;
-        self.barrier_in(commands, from, to);
-        Ok(())
+        // SAFETY: the caller's promise.
+        self.push(move |on| unsafe {
+            on.gpu.device.cmd_copy_buffer(on.commands, from, to, &copies);
+        })
     }
 
-    /// The same in commands that have no open rendering.
-    fn barrier_in(
+    /// Fills a part of a buffer.
+    pub fn fill_buffer(
         &mut self,
-        commands: vk::CommandBuffer,
-        from: (vk::PipelineStageFlags2, vk::AccessFlags2),
-        to: (vk::PipelineStageFlags2, vk::AccessFlags2),
-    ) {
-        let barriers = [vk::MemoryBarrier2::default()
-            .src_stage_mask(from.0)
-            .src_access_mask(from.1)
-            .dst_stage_mask(to.0)
-            .dst_access_mask(to.1)];
-        let info = vk::DependencyInfo::default().memory_barriers(&barriers);
-        // SAFETY: the commands are being recorded, outside of any rendering.
-        unsafe { self.gpu.device.cmd_pipeline_barrier2(commands, &info) };
+        buffer: vk::Buffer,
+        [offset, size]: [u64; 2],
+        word: u32,
+    ) -> Result<(), Error> {
+        // SAFETY: the caller's promise.
+        self.push(move |on| unsafe {
+            on.gpu.device.cmd_fill_buffer(on.commands, buffer, offset, size, word);
+        })
+    }
+
+    /// Copies parts of an image, which is in the layout for it, to a buffer that has room for them.
+    pub fn copy_from_image(
+        &mut self,
+        image: vk::Image,
+        to: vk::Buffer,
+        copies: Vec<vk::BufferImageCopy>,
+    ) -> Result<(), Error> {
+        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        // SAFETY: the caller's promise.
+        self.push(move |on| unsafe {
+            on.gpu.device.cmd_copy_image_to_buffer(on.commands, image, layout, to, &copies);
+        })
+    }
+
+    /// Copies parts of an image, which is in the layout for it, from a buffer that has all of them.
+    pub fn copy_to_image(
+        &mut self,
+        from: vk::Buffer,
+        image: vk::Image,
+        copies: Vec<vk::BufferImageCopy>,
+    ) -> Result<(), Error> {
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        // SAFETY: the caller's promise.
+        self.push(move |on| unsafe {
+            on.gpu.device.cmd_copy_buffer_to_image(on.commands, from, image, layout, &copies);
+        })
+    }
+
+    /// Everything of `from` before this is done and seen before anything of `to` after it.
+    pub fn barrier(&mut self, from: Access, to: Access) -> Result<(), Error> {
         self.given.barriers += 1;
+        self.push(move |on| barrier(on, from, to))
     }
 
     /// All work before it is done, and seen, before any after it.
     pub fn full_barrier(&mut self) -> Result<(), Error> {
-        let commands = self.commands()?;
-        self.full_barrier_in(commands);
-        Ok(())
-    }
-
-    fn full_barrier_in(&mut self, commands: vk::CommandBuffer) {
-        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
-        let written = vk::AccessFlags2::MEMORY_WRITE;
-        let to = (all, written | vk::AccessFlags2::MEMORY_READ);
-        self.barrier_in(commands, (all, written), to);
+        self.given.barriers += 1;
+        self.push(full_barrier)
     }
 
     /// Hands in the rest, waits for it, and ends the thread, so that all fences are called. Whether the card is done, and
@@ -948,6 +982,18 @@ impl Recorder {
             // A fence that panicked has said so already.
             let _ = thread.join();
         }
+        self.encoder.settle();
+        if finished.is_err() {
+            // What the card did get before a failure is done first, or the card is lost.
+            for (semaphore, count) in
+                [self.timeline, self.binds].into_iter().zip(self.encoder.handed())
+            {
+                if let Err(why) = wait_until(&self.gpu, semaphore, count, || None) {
+                    self.gpu.fail(&why);
+                }
+            }
+        }
+        self.encoder.close();
         !matches!(finished, Err(Error::NoAnswer(..)))
             && !matches!(self.gpu.failure(), Some(Error::NoAnswer(..)))
     }
@@ -984,7 +1030,6 @@ impl Recorder {
         self.memory.close();
         // SAFETY: the card is done with all commands, and the thread that waits on the semaphore has ended.
         unsafe {
-            self.gpu.device.destroy_command_pool(self.pool, None);
             self.gpu.device.destroy_semaphore(self.timeline, None);
             self.gpu.device.destroy_semaphore(self.binds, None);
         }

@@ -17,6 +17,7 @@ use nx2_gpu::EngineState;
 use nx2_types::{GpuVa, PAGE_SIZE, QuickMap};
 
 use crate::Inner;
+use crate::clear::{To, render};
 use crate::format::{self, Colour, Numbers};
 use crate::gpu::{Error, Gpu, Named};
 use crate::moves::{self, Part, Rows};
@@ -395,15 +396,12 @@ impl Inner {
             .dst_offset(to.1)
             .extent(vk::Extent3D { width, height, depth: 1 })];
         let images = [source, target].map(|side| self.targets.target(side.index).image);
-        let commands = self.recorder.commands()?;
         // SAFETY: both images live until the commands are done, have the same format and are in these layouts. Both areas are
         // inside of their images.
-        unsafe {
-            self.gpu
-                .device
-                .cmd_copy_image(commands, images[0], layouts[0], images[1], layouts[1], &copy);
-        }
-        Ok(())
+        self.recorder.push(move |on| unsafe {
+            let [from, to] = images;
+            on.gpu.device.cmd_copy_image(on.commands, from, layouts[0], to, layouts[1], &copy);
+        })
     }
 
     /// Draws the source into the destination.
@@ -443,32 +441,26 @@ impl Inner {
             min_depth: 0.0,
             max_depth: 1.0,
         };
-        let attachments = [vk::RenderingAttachmentInfo::default()
+        let colour = vk::RenderingAttachmentInfo::default()
             .image_view(written)
             .image_layout(layouts[1])
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
-        let info = vk::RenderingInfo::default()
-            .render_area(area)
-            .layer_count(1)
-            .color_attachments(&attachments);
-        let commands = self.recorder.commands()?;
-        let (device, layout) = (&self.gpu.device, self.copies.layout);
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let to = To { area, layers: 1, colour: Some(colour), depth: None, stencil: None };
+        let (layout, constants) = (self.copies.layout, blit.constants());
         // SAFETY: both images, their views and the set live until the commands are done, and are in these layouts. The area
         // is inside of the target, the pipeline is for its format, and its layout has the set and the constants.
-        unsafe {
-            device.cmd_begin_rendering(commands, &info);
+        render(&mut self.recorder, to, move |on| unsafe {
+            let (device, commands) = (&on.gpu.device, on.commands);
             device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
             device.cmd_set_viewport(commands, 0, &[viewport]);
             device.cmd_set_scissor(commands, 0, &[area]);
             let point = vk::PipelineBindPoint::GRAPHICS;
             device.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]);
             let stage = vk::ShaderStageFlags::FRAGMENT;
-            device.cmd_push_constants(commands, layout, stage, 0, &blit.constants());
+            device.cmd_push_constants(commands, layout, stage, 0, &constants);
             device.cmd_draw(commands, 3, 1, 0, 0);
-            device.cmd_end_rendering(commands);
-        }
-        Ok(())
+        })
     }
 }
 

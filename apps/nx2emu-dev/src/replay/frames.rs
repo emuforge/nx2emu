@@ -36,6 +36,7 @@ struct Pictures {
     steps: Option<(usize, usize)>,
     /// Only the times are wanted, and no picture is read back.
     is_timed: bool,
+    card_times: Option<CardTimes>,
 }
 
 impl Pictures {
@@ -84,6 +85,9 @@ impl Watcher for Pictures {
         let given = renderer.report().given;
         println!("  {:?}", given - std::mem::replace(&mut self.given, given));
         print_memory(&renderer.memory_use());
+        if let Some(times) = self.card_times {
+            times.shown(renderer, number);
+        }
         self.count += 1;
         self.next(renderer, self.count);
     }
@@ -104,6 +108,7 @@ pub fn frames(
     options: Options,
     steps: Option<(usize, usize)>,
     is_timed: bool,
+    card_times: Option<CardTimes>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     let mut trace = super::open(file)?;
@@ -132,6 +137,7 @@ pub fn frames(
                 steps,
                 given: Given::default(),
                 is_timed,
+                card_times,
             };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
@@ -172,6 +178,43 @@ pub fn print_images(images: &Images) {
     }
 }
 
+/// The pictures while which the card's work is timed.
+#[derive(Clone, Copy)]
+pub struct CardTimes {
+    pub from: usize,
+    pub to: usize,
+}
+
+impl CardTimes {
+    /// `FROM-TO`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (from, to) = text.split_once('-')?;
+        Some(Self { from: from.parse().ok()?, to: to.parse().ok()? })
+    }
+
+    /// After a picture was shown.
+    pub fn shown(self, renderer: &VulkanRenderer, number: usize) {
+        if number == self.from {
+            renderer.time_card(true);
+        } else if number == self.to {
+            renderer.time_card(false);
+            println!("pictures {} to {}:", self.from, self.to);
+            print_card(&renderer.report());
+        }
+    }
+}
+
+/// What the card took the most time for.
+fn print_card(report: &Report) {
+    let mut all: Vec<_> = report.card.iter().collect();
+    all.sort_by_key(|(_, (_, time))| std::cmp::Reverse(*time));
+    let sum: std::time::Duration = all.iter().map(|(_, (_, time))| *time).sum();
+    if !all.is_empty() {
+        println!("what the card did, how often, and for how long, {sum:?} in all:");
+        all.iter().take(60).for_each(|(kind, count)| println!("  {kind}: {count:?}"));
+    }
+}
+
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     let [soon, later] = report.again;
@@ -189,6 +232,7 @@ pub fn print(report: &Report) {
     println!("translations and pipelines, and their time: {:?}", report.made);
     println!("the picture that waited longest for them: {:?}", report.longest);
     println!("{:?}", report.given);
+    print_card(report);
     println!("waits, by who asked, and their time:");
     report.waits.iter().for_each(|(who, count)| println!("  {who}: {count:?}"));
     let mut again = report.loaded.clone();

@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::replay::CardTimes;
 use nx2_core::Watcher;
 use nx2_gpu::{Frame, Renderer};
 use nx2_vk::{Report, Step, VulkanRenderer};
@@ -17,6 +18,7 @@ pub struct Pictures {
     folder: PathBuf,
     every: u32,
     steps: Option<u32>,
+    card_times: Option<CardTimes>,
     report: Receiver<End>,
     ended: Sender<End>,
 }
@@ -33,20 +35,35 @@ struct Watch {
     folder: PathBuf,
     every: u32,
     steps: Option<u32>,
+    card_times: Option<CardTimes>,
     start: Instant,
     shown: Vec<Duration>,
     ended: Sender<End>,
 }
 
 impl Pictures {
-    pub fn new(folder: &Path, every: u32, steps: Option<u32>) -> Result<Self, String> {
+    pub fn new(
+        folder: &Path,
+        every: u32,
+        steps: Option<u32>,
+        card_times: Option<CardTimes>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
         let (files, to_write) = channel::<(PathBuf, Frame)>();
         let writer = std::thread::spawn(move || {
             to_write.iter().try_for_each(|(path, frame)| crate::replay::save(&path, &frame))
         });
         let (ended, report) = channel();
-        Ok(Self { files, writer, folder: folder.to_owned(), every, steps, report, ended })
+        Ok(Self {
+            files,
+            writer,
+            folder: folder.to_owned(),
+            every,
+            steps,
+            card_times,
+            report,
+            ended,
+        })
     }
 
     pub fn watcher(&self) -> Box<dyn Watcher> {
@@ -55,6 +72,7 @@ impl Pictures {
             folder: self.folder.clone(),
             every: self.every,
             steps: self.steps,
+            card_times: self.card_times,
             start: Instant::now(),
             shown: Vec::new(),
             ended: self.ended.clone(),
@@ -118,6 +136,9 @@ impl Watcher for Watch {
             && let Err(why) = tell(renderer, &self.folder.join("steps.txt"))
         {
             eprintln!("steps.txt: {why}");
+        }
+        if let Some(times) = self.card_times {
+            times.shown(renderer, number as usize);
         }
         if number % self.every != 0 {
             return;

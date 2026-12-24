@@ -503,12 +503,8 @@ pub fn decode(
         let regions: Vec<_> =
             copies.iter().zip(&offsets).map(|(copy, at)| copy.1.buffer_offset(*at)).collect();
         copies = &copies[offsets.len()..];
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        let commands = recorder.commands()?;
-        // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
-        unsafe {
-            recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &regions);
-        }
+        // Both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
+        recorder.copy_to_image(pixels, image, regions)?;
     }
     Ok(())
 }
@@ -562,23 +558,22 @@ impl Sparse {
             binds.add((grid, shape), block, (zeros.memory, zeros.offset), true);
         }
         self.zeros = Some(zeros);
-        recorder.bind(image, &binds.blocks, &binds.tails, false)?;
+        recorder.bind(image, binds.blocks, binds.tails, false)?;
         // Any block will do. One of a tail can have less than all of its bytes in pixels, so all of the tail is written.
         let (from, to) = (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         crate::targets::change_layout(recorder, image, COLOUR, from, to)?;
         let Some(&block) = all.first() else { return Ok(()) };
-        let commands = recorder.commands()?;
         let range = [vk::ImageSubresourceRange::default()
             .aspect_mask(COLOUR)
             .base_mip_level(block.level)
             .level_count(if block.level < grid.tail { 1 } else { vk::REMAINING_MIP_LEVELS })
             .layer_count(1)];
         if format::block(shape.on_card()) == [1, 1] {
-            let zero = vk::ClearColorValue::default();
             // SAFETY: the image lives until the commands are done, was made to be copied to, and is in this layout.
-            unsafe {
-                recorder.gpu.device.cmd_clear_color_image(commands, image, to, &zero, &range);
-            }
+            recorder.push(move |on| unsafe {
+                let zero = vk::ClearColorValue::default();
+                on.gpu.device.cmd_clear_color_image(on.commands, image, to, &zero, &range);
+            })?;
         } else if shape.is_encoded() {
             // Blocks of zeros are errors in ASTC, which become zeros.
             for (layer, level, rect) in grid.content(shape, block) {
@@ -604,18 +599,9 @@ impl Sparse {
     ) -> Result<(), Error> {
         for (index, (layer, level, rect)) in content.iter().enumerate() {
             let (buffer, offset) = recorder.upload(area(rect) as u64, |out| fill(index, out))?;
-            let copy = [copy(shape, *layer, *level, rect, offset)];
-            let commands = recorder.commands()?;
-            // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all rows.
-            unsafe {
-                recorder.gpu.device.cmd_copy_buffer_to_image(
-                    commands,
-                    buffer,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copy,
-                );
-            }
+            // Both live until the commands are done, the image is ready to be copied to, and the buffer has all rows.
+            let copy = copy(shape, *layer, *level, rect, offset);
+            recorder.copy_to_image(buffer, image, vec![copy])?;
         }
         Ok(())
     }
@@ -740,20 +726,11 @@ impl Sparse {
                         decode(recorder, image, shape, &copies)?;
                         break loaded;
                     }
-                    let commands = recorder.commands()?;
                     for copies in copies.chunk_by(|a, b| a.0 == b.0) {
-                        let regions: Vec<_> = copies.iter().map(|copy| copy.1).collect();
-                        // SAFETY: both live until the commands are done, the image is ready to be copied to, and the
-                        // buffer has all rows of each rectangle.
-                        unsafe {
-                            recorder.gpu.device.cmd_copy_buffer_to_image(
-                                commands,
-                                copies[0].0,
-                                image,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                &regions,
-                            );
-                        }
+                        // Both live until the commands are done, the image is ready to be copied to, and the buffer has all
+                        // rows of each rectangle.
+                        let regions = copies.iter().map(|copy| copy.1).collect();
+                        recorder.copy_to_image(copies[0].0, image, regions)?;
                     }
                     break loaded;
                 }
@@ -913,21 +890,14 @@ impl Sparse {
                     "`can_tile` looked at the pieces, and a card can bind more than `MOST`"
                 )
             };
+            // Both live until the commands are done, the image is in the layout for it, and the buffer has a place for all rows
+            // of each rectangle.
             all.run(recorder, buffers, &slices, rows_size, |recorder, rows| {
-                let commands = recorder.commands()?;
-                let device = &recorder.gpu.device;
-                // SAFETY: both live until the commands are done, the image is in the layout for it, and the buffer has a place
-                // for all rows of each rectangle.
-                unsafe {
-                    if to_blocks {
-                        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-                        device.cmd_copy_image_to_buffer(commands, image, layout, rows, &copies);
-                    } else {
-                        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-                        device.cmd_copy_buffer_to_image(commands, rows, image, layout, &copies);
-                    }
+                if to_blocks {
+                    recorder.copy_from_image(image, rows, copies)
+                } else {
+                    recorder.copy_to_image(rows, image, copies)
                 }
-                Ok(())
             })?;
         }
         Ok(())
@@ -1011,7 +981,7 @@ impl Sparse {
         // They count as the image's first, so that they are kept whatever comes of it.
         self.bytes += std::mem::take(&mut fresh.bytes);
         self.parts.extend(std::mem::take(&mut fresh.parts));
-        recorder.bind(image, &binds.blocks, &binds.tails, false)
+        recorder.bind(image, binds.blocks, binds.tails, false)
     }
 
     /// Takes the memory from blocks that lost the guest's. Gives how many bytes that are.
@@ -1037,7 +1007,7 @@ impl Sparse {
             }
         }
         self.bytes -= bytes;
-        let result = recorder.bind(image, &binds.blocks, &binds.tails, true);
+        let result = recorder.bind(image, binds.blocks, binds.tails, true);
         old.into_iter().for_each(|part| recorder.retire(Garbage::Part(part)));
         result.map(|()| bytes)
     }
@@ -1067,14 +1037,11 @@ impl Sparse {
         if parts.is_empty() {
             return Ok(());
         }
-        let pixels = recorder.read_back(size, |device, commands, to| {
-            let copies: Vec<_> = parts
-                .iter()
-                .map(|(l, level, rect, at)| copy(shape, *l, *level, rect, *at))
-                .collect();
-            let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-            // SAFETY: the image lives until the commands are done and is in this layout, and `to` has room.
-            unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copies) };
+        let pixels = recorder.read_back(size, |recorder, to| {
+            let copies =
+                parts.iter().map(|(l, level, rect, at)| copy(shape, *l, *level, rect, *at));
+            // The image lives until the commands are done and is in the layout for it, and `to` has room.
+            recorder.copy_from_image(image, to, copies.collect())
         })?;
         let mut memory = Vec::new();
         for (layer, level, rect, at) in &parts {

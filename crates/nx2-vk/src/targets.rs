@@ -939,7 +939,6 @@ pub fn change_layout(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) -> Result<(), Error> {
-    let commands = recorder.commands()?;
     let all = vk::PipelineStageFlags2::ALL_COMMANDS;
     let written = vk::AccessFlags2::MEMORY_WRITE;
     let barriers = [vk::ImageMemoryBarrier2::default()
@@ -953,11 +952,26 @@ pub fn change_layout(
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .subresource_range(whole(aspects))];
-    let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-    // SAFETY: the image lives until the commands are done, and `from` is the layout it has at this point of them.
-    unsafe { recorder.gpu.device.cmd_pipeline_barrier2(commands, &info) };
     recorder.given.barriers += 1;
-    Ok(())
+    // SAFETY: the image lives until the commands are done, and `from` is the layout it has at this point of them.
+    recorder.push(move |on| unsafe {
+        let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+        on.gpu.device.cmd_pipeline_barrier2(on.commands, &info);
+    })
+}
+
+/// Copies parts that both images have. They live until the commands are done, and are in the layouts for it.
+fn copy_images(
+    recorder: &mut Recorder,
+    [from, to]: [vk::Image; 2],
+    parts: Vec<vk::ImageCopy>,
+) -> Result<(), Error> {
+    use vk::ImageLayout as L;
+    // SAFETY: the caller's promise.
+    recorder.push(move |on| unsafe {
+        let layouts = [L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL];
+        on.gpu.device.cmd_copy_image(on.commands, from, layouts[0], to, layouts[1], &parts);
+    })
 }
 
 fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
@@ -1289,14 +1303,10 @@ impl Target {
                     let count = self.shape.level(level)[..2].iter().product::<u32>();
                     recorder.upload(u64::from(count * one), |to| self.split(&pixels, to, aspect))?
                 };
-                let copy = [self.copy(level, layer, aspect).buffer_offset(offset)];
-                let commands = recorder.commands()?;
-                let device = &recorder.gpu.device;
-                // SAFETY: the buffer and the image live until the commands are done, the image is in `layout`, and the
-                // buffer has all rows of this part from `offset` on.
-                unsafe {
-                    device.cmd_copy_buffer_to_image(commands, buffer, self.image, layout, &copy);
-                }
+                // The buffer and the image live until the commands are done, the image is in `layout`, and the buffer has all
+                // rows of this part from `offset` on.
+                let copy = self.copy(level, layer, aspect).buffer_offset(offset);
+                recorder.copy_to_image(buffer, self.image, vec![copy])?;
             }
         }
         sparse::decode(recorder, self.image, &self.shape, &coded)
@@ -1353,11 +1363,10 @@ impl Target {
             for &(aspect, one) in &planes {
                 let count = self.shape.level(level)[..2].iter().product::<u32>();
                 let size = if one == 0 { pixels.len() as u64 } else { u64::from(count * one) };
-                let copy = [self.copy(level, layer, aspect)];
-                let (image, layout) = (self.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                let plane = recorder.read_back(size, |device, commands, to| {
-                    // SAFETY: the image lives until the commands are done and is in this layout, and `to` has room.
-                    unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
+                let copy = self.copy(level, layer, aspect);
+                // The image lives until the commands are done and is in the layout for it, and `to` has room.
+                let plane = recorder.read_back(size, |recorder, to| {
+                    recorder.copy_from_image(self.image, to, vec![copy])
                 })?;
                 if one == 0 { pixels = plane } else { self.join(&plane, &mut pixels, aspect) }
             }
@@ -1412,18 +1421,13 @@ impl Target {
         let image = self.image;
         blocks.run(recorder, buffers, &parts, size, |recorder, rows| {
             self.set_layout(recorder, layout)?;
-            let commands = recorder.commands()?;
-            let device = &recorder.gpu.device;
-            // SAFETY: both live until the commands are done, the image is in this layout, and the buffer has a place for all
-            // rows of each part.
-            unsafe {
-                if to_blocks {
-                    device.cmd_copy_image_to_buffer(commands, image, layout, rows, &copies);
-                } else {
-                    device.cmd_copy_buffer_to_image(commands, rows, image, layout, &copies);
-                }
+            // Both live until the commands are done, the image is in this layout, and the buffer has a place for all rows of
+            // each part.
+            if to_blocks {
+                recorder.copy_from_image(image, rows, copies)
+            } else {
+                recorder.copy_to_image(rows, image, copies)
             }
-            Ok(())
         })?;
         Ok(true)
     }
@@ -1508,21 +1512,19 @@ impl Target {
     fn blacken(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
-        let commands = recorder.commands()?;
         let aspects = format::aspects(self.shape.format);
-        let range = [whole(aspects)];
-        let device = &recorder.gpu.device;
+        let (image, range) = (self.image, [whole(aspects)]);
         // SAFETY: the image lives until the commands are done, was made to be copied to, and is in `layout`.
-        unsafe {
+        recorder.push(move |on| unsafe {
+            let (device, commands) = (&on.gpu.device, on.commands);
             if aspects == vk::ImageAspectFlags::COLOR {
                 let zero = vk::ClearColorValue::default();
-                device.cmd_clear_color_image(commands, self.image, layout, &zero, &range);
+                device.cmd_clear_color_image(commands, image, layout, &zero, &range);
             } else {
                 let zero = vk::ClearDepthStencilValue::default();
-                device.cmd_clear_depth_stencil_image(commands, self.image, layout, &zero, &range);
+                device.cmd_clear_depth_stencil_image(commands, image, layout, &zero, &range);
             }
-        }
-        Ok(())
+        })
     }
 
     pub fn layout(&self) -> vk::ImageLayout {
@@ -1566,13 +1568,8 @@ impl Target {
                     .extent(extent)
             })
             .collect();
-        let commands = recorder.commands()?;
-        let (from, into) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
-        // SAFETY: both images live until the commands are done, have the same shape, and are in these layouts.
-        unsafe {
-            let device = &recorder.gpu.device;
-            device.cmd_copy_image(commands, self.image, from, to.image, into, &parts);
-        }
+        // Both have the same shape.
+        copy_images(recorder, [self.image, to.image], parts)?;
         to.set_layout(recorder, L::SHADER_READ_ONLY_OPTIMAL)
     }
 
@@ -1609,14 +1606,9 @@ impl Target {
                     .extent(vk::Extent3D { width, height, depth: 1 })
             })
             .collect();
-        let commands = recorder.commands()?;
-        // SAFETY: both images live until the commands are done and are in these layouts. By `Shape::shared` both have these
-        // levels and layers in at least this size, and formats whose pixels have the same number of bytes.
-        unsafe {
-            let device = &recorder.gpu.device;
-            device.cmd_copy_image(commands, self.image, from, to.image, into, &parts);
-        }
-        Ok(())
+        // By `Shape::shared` both have these levels and layers in at least this size, and formats whose pixels have the same
+        // number of bytes.
+        copy_images(recorder, [self.image, to.image], parts)
     }
 
     /// Makes it ready for a use, after all work so far.
@@ -1717,11 +1709,9 @@ impl Target {
             let [width, height, _] = self.shape.level(level);
             let blocks = u64::from(width.div_ceil(wide)) * u64::from(height.div_ceil(tall));
             let size = blocks * u64::from(format::pixel_bytes(format, vk::ImageAspectFlags::COLOR));
-            let copy = [self.copy(level, layer, vk::ImageAspectFlags::COLOR)];
-            let image = self.image;
-            all.extend(recorder.read_back(size, |device, commands, to| {
-                // SAFETY: as in `read_image`.
-                unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
+            let copy = self.copy(level, layer, vk::ImageAspectFlags::COLOR);
+            all.extend(recorder.read_back(size, |recorder, to| {
+                recorder.copy_from_image(self.image, to, vec![copy])
             })?);
         }
         Ok(all)
@@ -1756,15 +1746,12 @@ pub fn read_image(
         .aspect_mask(aspect)
         .base_array_layer(layer)
         .layer_count(1);
-    let copy = [vk::BufferImageCopy::default()
+    let copy = vk::BufferImageCopy::default()
         .image_subresource(part)
         .image_offset(vk::Offset3D { x: 0, y: 0, z: slice })
-        .image_extent(vk::Extent3D { width, height, depth: 1 })];
+        .image_extent(vk::Extent3D { width, height, depth: 1 });
     let size = u64::from(width) * u64::from(height);
     let size = size * u64::from(format::pixel_bytes(format, aspect));
-    let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-    recorder.read_back(size, |device, commands, to| {
-        // SAFETY: the image lives until the commands are done and is in this layout, and `to` has room for the layer.
-        unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
-    })
+    // The image lives until the commands are done and is in the layout for it, and `to` has room for the layer.
+    recorder.read_back(size, |recorder, to| recorder.copy_from_image(image, to, vec![copy]))
 }

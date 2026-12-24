@@ -14,6 +14,7 @@ mod clear;
 mod copies;
 mod dma;
 mod draw;
+mod encode;
 mod fixed;
 mod format;
 mod gpu;
@@ -35,6 +36,7 @@ mod tests;
 mod textures;
 mod tiles;
 mod tiling;
+mod times;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -120,6 +122,8 @@ pub struct Report {
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waits: BTreeMap<String, (u64, Duration)>,
+    /// What the card did while [`VulkanRenderer::time_card`] was on: how often it began, and how long all of it took.
+    pub card: BTreeMap<String, (u64, Duration)>,
 }
 
 /// Bytes of the card's memory that images have.
@@ -366,8 +370,14 @@ impl VulkanRenderer {
             waits,
             read_back,
             again: inner.targets.again,
+            card: inner.recorder.card_times(),
             ..inner.report.clone()
         }
+    }
+
+    /// Notes from now on how long the card takes for what, or no longer. The sums so far stay in [`Report::card`].
+    pub fn time_card(&self, is_on: bool) {
+        lock(&self.inner).run("timing", |inner| inner.recorder.time_card(is_on));
     }
 
     /// The card's memory that images have now.
@@ -396,9 +406,8 @@ impl VulkanRenderer {
             }
             let (buffer, offset) = inner.buffers.sync_for_write(&mut inner.recorder, at, size)?;
             inner.recorder.full_barrier()?;
-            let commands = inner.recorder.commands()?;
-            // SAFETY: the buffer lives until the commands are done, and the range is inside of it.
-            unsafe { inner.gpu.device.cmd_fill_buffer(commands, buffer, offset, size, value) };
+            // The buffer lives until the commands are done, and the range is inside of it.
+            inner.recorder.fill_buffer(buffer, [offset, size], value)?;
             inner.recorder.full_barrier()?;
             inner.buffers.written(at, size);
             Ok(())
@@ -428,6 +437,7 @@ impl Inner {
         if self.gpu.failure().is_some() {
             return;
         }
+        self.recorder.set_kind(|| what.to_owned());
         if let Err(error) = work(self) {
             self.gpu.check(&error);
             *self.report.left_out.entry(format!("{what}: {error}")).or_default() += 1;
@@ -541,7 +551,9 @@ impl Inner {
         let target = self.targets.target(index);
         let mut drawn = Vec::new();
         self.buffers.swap_drawn(&mut drawn);
+        let kind = self.recorder.set_kind(|| format!("storing {}", shape.name()));
         let stored = target.store(&mut self.recorder, &mut self.buffers);
+        self.recorder.restore_kind(kind);
         self.buffers.swap_drawn(&mut drawn);
         let is_stored = match stored {
             Ok(is_stored) => is_stored,
@@ -821,7 +833,9 @@ impl Inner {
         // What only images have still is copied from them after this.
         let mut drawn = Vec::new();
         self.buffers.swap_drawn(&mut drawn);
+        let kind = self.recorder.set_kind(|| format!("loading {}", target.shape.name()));
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers);
+        self.recorder.restore_kind(kind);
         self.buffers.swap_drawn(&mut drawn);
         let is_loaded = is_loaded?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
@@ -842,7 +856,10 @@ impl Inner {
 
     /// Copies what other images have of the same pixels that is newer, from image to image.
     fn catch_up(&mut self, index: targets::Index, every: bool) -> Result<(), Error> {
-        self.report.shared += self.targets.catch_up(&mut self.recorder, index, every)?;
+        let kind = self.recorder.set_kind(|| "copies from image to image".to_owned());
+        let count = self.targets.catch_up(&mut self.recorder, index, every);
+        self.recorder.restore_kind(kind);
+        self.report.shared += count?;
         Ok(())
     }
 
@@ -852,7 +869,9 @@ impl Inner {
         self.targets.set_only_here(index, false);
         self.note_owners();
         let target = self.targets.target(index);
+        let kind = self.recorder.set_kind(|| format!("loading parts of {}", target.shape.name()));
         let loaded = target.load_parts(&mut self.recorder, &mut self.buffers, room);
+        self.recorder.restore_kind(kind);
         self.targets.set_only_here(index, was_drawn);
         self.note_owners();
         if loaded?.refused != 0 {
@@ -1020,19 +1039,11 @@ impl Inner {
             .src_offsets([corner(left, first, 0), corner(right, last, 1)])
             .dst_subresource(layers)
             .dst_offsets([corner(0, 0, 0), corner(size[0], size[1], 1)])];
-        let commands = recorder.commands()?;
+        let (source, near) = (target.image, vk::Filter::NEAREST);
         // SAFETY: both images live until the commands are done and are in these layouts, and the areas are inside.
-        unsafe {
-            recorder.gpu.device.cmd_blit_image(
-                commands,
-                target.image,
-                from,
-                image,
-                to,
-                &blit,
-                vk::Filter::NEAREST,
-            );
-        }
+        recorder.push(move |on| unsafe {
+            on.gpu.device.cmd_blit_image(on.commands, source, from, image, to, &blit, near);
+        })?;
         targets::change_layout(recorder, image, colour, to, from)?;
         Ok(Some(shown))
     }
@@ -1396,6 +1407,11 @@ impl Inner {
         }
         let pipeline =
             self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
+        if self.recorder.is_timed() {
+            let shown = colours.iter().flatten().map(|it| it.0).chain(depth.map(|it| it.0)).next();
+            let name = shown.map_or_else(String::new, |it| self.targets.target(it).shape.name());
+            self.recorder.set_kind(|| format!("draws to {name}"));
+        }
         self.draws.record(
             &mut self.recorder,
             pipeline,

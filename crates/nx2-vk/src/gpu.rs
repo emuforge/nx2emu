@@ -320,6 +320,8 @@ pub struct Gpu {
     pub name: String,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
+    /// The bits of a time stamp that count. 0 when there are none.
+    pub clock_bits: u32,
     /// How long anything waits for the card.
     pub patience: Duration,
     /// The largest buffer.
@@ -439,6 +441,8 @@ struct Card {
     driver: String,
     family: Option<u32>,
     limits: vk::PhysicalDeviceLimits,
+    /// The bits of a time stamp that count. 0 when there are none.
+    clock_bits: u32,
     max_buffer: u64,
     host: HostProfile,
     has_budget: bool,
@@ -629,6 +633,7 @@ impl Card {
             driver: format!("{} {}", text(&driver.driver_name), text(&driver.driver_info)),
             family: family.map(|family| family as u32),
             limits,
+            clock_bits: family.map_or(0, |index| families[index].timestamp_valid_bits),
             max_buffer: maintenance.max_buffer_size,
             host,
             has_budget: has(ext::memory_budget::NAME),
@@ -745,6 +750,7 @@ impl Gpu {
                     name: format!("{} ({})", card.name, card.driver.trim()),
                     memory,
                     limits: card.limits,
+                    clock_bits: card.clock_bits,
                     patience: if card.kind == vk::PhysicalDeviceType::CPU {
                         SOFTWARE_LIMIT
                     } else {
@@ -945,6 +951,12 @@ impl Gpu {
         if matches!(error, Error::NoAnswer(..) | Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) {
             let _ = self.failure.set(error.clone());
         }
+    }
+
+    /// The card cannot be used any more, whatever the reason.
+    pub fn fail(&self, error: &Error) {
+        // The first reason stays.
+        let _ = self.failure.set(error.clone());
     }
 
     /// Why the card is not used any more.

@@ -346,7 +346,7 @@ impl Inner {
             )
             .image_extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })];
         debug_assert_eq!(SHOWN, vk::Format::R8G8B8A8_UNORM);
-        let barrier = |from, to, before, after| {
+        let barrier = move |from, to, before, after| {
             [vk::BufferMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(before)
@@ -359,13 +359,13 @@ impl Inner {
         };
         let (ours, outside) = (self.gpu.family, vk::QUEUE_FAMILY_EXTERNAL);
         let (none, written) = (vk::AccessFlags2::NONE, vk::AccessFlags2::TRANSFER_WRITE);
-        let commands = self.recorder.commands()?;
-        let device = &self.gpu.device;
+        let is_back = slot.turn == Turn::Released;
         // SAFETY: the image was made for copies from it and is in that layout since its blit, whose barrier was for all
         // commands after it. The buffer has room for all rows, and the window does not use it: the submission waits
         // for that below. Both live until the work is done.
-        unsafe {
-            if slot.turn == Turn::Released {
+        self.recorder.push(move |on| unsafe {
+            let (device, commands) = (&on.gpu.device, on.commands);
+            if is_back {
                 let take = barrier(outside, ours, none, written);
                 let info = vk::DependencyInfo::default().buffer_memory_barriers(&take);
                 device.cmd_pipeline_barrier2(commands, &info);
@@ -375,7 +375,7 @@ impl Inner {
             let give = barrier(ours, outside, written, none);
             let info = vk::DependencyInfo::default().buffer_memory_barriers(&give);
             device.cmd_pipeline_barrier2(commands, &info);
-        }
+        })?;
         let released = (slot.turn == Turn::Released).then_some(slot.released);
         self.recorder.submit_with(released, Some(slot.ready))?;
         shares.hand_out(index);
