@@ -26,7 +26,7 @@ pub enum Purpose {
 pub struct Part {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
-    size: u64,
+    pub size: u64,
     block: u32,
     /// Where the processor sees it.
     mapped: Option<*mut u8>,
@@ -107,11 +107,23 @@ pub struct Memory {
     gpu: Arc<Gpu>,
     blocks: BTreeMap<u32, Block>,
     next: u32,
+    /// Bytes that images and buffers of the card have.
+    pub taken: u64,
+    /// The most of them that there is, for the tests.
+    #[cfg(test)]
+    pub most: u64,
 }
 
 impl Memory {
     pub fn new(gpu: Arc<Gpu>) -> Self {
-        Self { gpu, blocks: BTreeMap::new(), next: 0 }
+        Self {
+            gpu,
+            blocks: BTreeMap::new(),
+            next: 0,
+            taken: 0,
+            #[cfg(test)]
+            most: u64::MAX,
+        }
     }
 
     fn find_type(&self, bits: u32, purpose: Purpose) -> Result<u32, Error> {
@@ -139,6 +151,10 @@ impl Memory {
     ) -> Result<Part, Error> {
         let kind = self.find_type(needs.memory_type_bits, purpose)?;
         let mapped = purpose != Purpose::Card;
+        #[cfg(test)]
+        if !mapped && self.taken + needs.size > self.most {
+            return Err(Error::Call("a test", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        }
         let part = |id: u32, block: &Block, offset| Part {
             memory: block.memory,
             offset,
@@ -154,6 +170,7 @@ impl Memory {
                 && block.mapped.is_some() == mapped
                 && let Some(offset) = block.take(needs.size, needs.alignment)
             {
+                self.taken += if mapped { 0 } else { needs.size };
                 return Ok(part(id, block, offset));
             }
         }
@@ -190,12 +207,14 @@ impl Memory {
         self.next += 1;
         let part = part(id, &block, offset);
         self.blocks.insert(id, block);
+        self.taken += if part.mapped.is_some() { 0 } else { part.size };
         Ok(part)
     }
 
     /// Gives a part back. The card is done with it, and what was bound to it is destroyed.
     #[expect(clippy::needless_pass_by_value, reason = "nobody may use the part any more")]
     pub fn free(&mut self, part: Part) {
+        self.taken -= if part.mapped.is_some() { 0 } else { part.size };
         let block = self.blocks.get_mut(&part.block).expect("a part of one of the blocks");
         block.give(part.offset, part.size);
         let (kind, image, mapped) = (block.kind, block.image, block.mapped.is_some());
