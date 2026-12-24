@@ -8,6 +8,7 @@ use nx2_shader::{TexelKind, TextureKind};
 use nx2_types::GpuVa;
 
 use crate::buffers::Buffers;
+use crate::format;
 use crate::gpu::{Error, Gpu, Named};
 use crate::record::Recorder;
 use crate::regs::Regs;
@@ -129,9 +130,13 @@ fn colour(number: u32, component: u32, srgb: bool) -> Option<(vk::Format, vk::Fo
         0x26 => of([none, F::BC3_UNORM_BLOCK, none, none, none]),
         0x27 => of([F::BC4_SNORM_BLOCK, F::BC4_UNORM_BLOCK, none, none, none]),
         0x28 => of([F::BC5_SNORM_BLOCK, F::BC5_UNORM_BLOCK, none, none, none]),
-        _ => none,
+        _ => {
+            let astc = format::ASTC.iter().find(|(known, ..)| *known == number);
+            of([none, astc.map_or(none, |(_, format, _)| *format), none, none, none])
+        }
     };
-    let view = if srgb { crate::format::srgb(format).unwrap_or(format) } else { format };
+    let view = format::on_card(format);
+    let view = if srgb { format::srgb(view).unwrap_or(view) } else { view };
     (format != none).then_some((format, view))
 }
 

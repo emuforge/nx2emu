@@ -8,6 +8,7 @@
 //!
 //! What works and what does not is in `docs/hw/graphics-card.md`.
 
+mod astc;
 mod buffers;
 mod clear;
 mod draw;
@@ -529,6 +530,9 @@ impl Inner {
         self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
+        if std::mem::take(&mut target.bad_blocks) > 0 {
+            self.empty("a texture with ASTC blocks that have no colours of 8 bits");
+        }
         if !is_loaded {
             ranges.iter().for_each(|range| self.buffers.watch(range));
             self.say(
@@ -1138,7 +1142,7 @@ impl Inner {
         };
         let (image, view, number) = match texture.format {
             // An image has no sRGB.
-            Format::Colour(image, _) if is_image => (image, image, 0),
+            Format::Colour(image, _) if is_image => (image, format::on_card(image), 0),
             Format::Colour(image, view) => (image, view, 0),
             Format::Depth(number, _) => match self.gpu.depth_format(number) {
                 Some(format) => (format, format, number),

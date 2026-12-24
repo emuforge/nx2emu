@@ -10,11 +10,11 @@ use ash::vk;
 use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
-use crate::format;
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::tiles::Tiles;
+use crate::{astc, format};
 
 /// From how many bytes without memory on an image gets none on the card for them.
 const SPARSE: u64 = 16 << 20;
@@ -163,6 +163,8 @@ pub struct Target {
     stale: bool,
     /// The image has pixels that memory does not have.
     pub only_here: bool,
+    /// ASTC blocks without colours when it was last loaded.
+    pub bad_blocks: u32,
 }
 
 /// All targets.
@@ -193,8 +195,8 @@ impl Shape {
         };
         let [width, height, slices] = self.level(level);
         let block = format::block(self.format);
-        let rows = height.div_ceil(block);
-        let row = width.div_ceil(block) * bytes;
+        let rows = height.div_ceil(block[1]);
+        let row = width.div_ceil(block[0]) * bytes;
         let mut tiles = self.tiles;
         // A level that is not larger than one block has no wider rows.
         if row <= 64 << tiles.wide || rows <= 8 << tiles.height || slices < 1 << tiles.depth {
@@ -273,8 +275,8 @@ impl Shape {
                 let [width, height, _] = self.level(level);
                 let (row, _, tiles) = self.rows(level);
                 let [x, y] = tiles.gob(row, inside - starts[level as usize]);
-                let left = x / bytes * block / unit[0] * unit[0];
-                let top = y * block / unit[1] * unit[1];
+                let left = x / bytes * block[0] / unit[0] * unit[0];
+                let top = y * block[1] / unit[1] * unit[1];
                 // Blocks go on behind the edges.
                 if left < width && top < height {
                     let (width, height) = (unit[0].min(width - left), unit[1].min(height - top));
@@ -366,7 +368,7 @@ impl Targets {
             |target: &Target| format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR;
         (0..self.list.len())
             .filter(|&i| self.list[i].pieces[0].at == Some(at.0) && colour(&self.list[i]))
-            .filter(|&i| format::block(self.list[i].shape.format) == 1)
+            .filter(|&i| format::block(self.list[i].shape.format) == [1, 1])
             .max_by_key(|&i| self.list[i].drawn)
             .map(Index)
     }
@@ -546,6 +548,7 @@ impl Target {
     fn new(recorder: &mut Recorder, shape: Shape, pieces: Vec<Piece>) -> Result<Self, Error> {
         use vk::FormatFeatureFlags as F;
         use vk::ImageUsageFlags as U;
+        let format = format::on_card(shape.format);
         let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
         for (feature, more) in [
             (F::SAMPLED_IMAGE, U::SAMPLED),
@@ -553,12 +556,12 @@ impl Target {
             (F::COLOR_ATTACHMENT, U::COLOR_ATTACHMENT),
             (F::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT),
         ] {
-            if recorder.gpu.supports(shape.format, feature) {
+            if recorder.gpu.supports(format, feature) {
                 usage |= more;
             }
         }
-        let srgb = format::srgb(shape.format);
-        let formats = [shape.format, srgb.unwrap_or(shape.format)];
+        let srgb = format::srgb(format);
+        let formats = [format, srgb.unwrap_or(format)];
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
         let mut flags = vk::ImageCreateFlags::empty();
         if shape.volume {
@@ -573,7 +576,7 @@ impl Target {
         };
         let mut info = vk::ImageCreateInfo::default()
             .image_type(kind)
-            .format(shape.format)
+            .format(format)
             .extent(vk::Extent3D { width: shape.width, height: shape.height, depth })
             .mip_levels(shape.levels)
             .array_layers(layers)
@@ -587,8 +590,10 @@ impl Target {
         let info = info.flags(flags);
         let missing: u64 = pieces.iter().filter(|p| p.at.is_none()).map(|p| p.size).sum();
         let colour = format::aspects(shape.format) == vk::ImageAspectFlags::COLOR;
+        // The parts with memory have whole blocks only when a block goes into them evenly.
+        let even = format::block(shape.format).iter().all(|size| size.is_power_of_two());
         let mut sparse = None;
-        if missing >= SPARSE && colour && !shape.volume && shape.tiles.pitch == 0 {
+        if missing >= SPARSE && even && colour && !shape.volume && shape.tiles.pitch == 0 {
             sparse = sparse_image(recorder, &info, &shape, &pieces)?;
         }
         let (image, part, areas) = match sparse {
@@ -611,6 +616,7 @@ impl Target {
             drawn: 0,
             stale: true,
             only_here: false,
+            bad_blocks: 0,
         })
     }
 
@@ -706,12 +712,12 @@ impl Target {
     fn place(&self, area: Area) -> (Range<u32>, Range<u32>, [u32; 3], Tiles) {
         let (row, rows, tiles) = self.shape.rows(area.level);
         let block = format::block(self.shape.format);
-        let across = self.shape.level(area.level)[0].div_ceil(block);
+        let across = self.shape.level(area.level)[0].div_ceil(block[0]);
         let bytes = row / across;
-        let (left, top) = (area.left / block, area.top / block);
+        let (left, top) = (area.left / block[0], area.top / block[1]);
         let slice = if self.shape.volume { area.layer } else { 0 };
-        let right = left + area.width.div_ceil(block);
-        let bottom = top + area.height.div_ceil(block);
+        let right = left + area.width.div_ceil(block[0]);
+        let bottom = top + area.height.div_ceil(block[1]);
         (left * bytes..right * bytes, top..bottom, [row, rows, slice], tiles)
     }
 
@@ -729,6 +735,7 @@ impl Target {
         self.stale = false;
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
+        let mut bad = 0;
         for (area, start) in self.parts() {
             let (across, down, size, tiles) = self.place(area);
             let bytes = across.len() * down.len();
@@ -741,7 +748,13 @@ impl Target {
                 });
             };
             for &(aspect, one) in &planes {
-                let (buffer, offset) = if one == 0 {
+                let (buffer, offset) = if let Some(block) = format::astc(self.shape.format) {
+                    let mut blocks = vec![0; bytes];
+                    read(&mut blocks);
+                    let size = [area.width, area.height];
+                    let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+                    recorder.upload(bytes, |to| bad += astc::decode(&blocks, block, size, to))?
+                } else if one == 0 {
                     recorder.upload(bytes as u64, read)?
                 } else {
                     let mut pixels = vec![0; bytes];
@@ -759,11 +772,15 @@ impl Target {
                 }
             }
         }
+        self.bad_blocks = bad;
         Ok(true)
     }
 
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
     pub fn store(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
+        if format::astc(self.shape.format).is_some() {
+            return Ok(false);
+        }
         let Some(planes) = self.planes() else { return Ok(false) };
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
@@ -935,7 +952,7 @@ impl Target {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             ),
         ] {
-            let both = [self.shape.format, wanted.format];
+            let both = [format::on_card(self.shape.format), wanted.format];
             if both.into_iter().all(|format| recorder.gpu.supports(format, feature)) {
                 usage |= more;
             }

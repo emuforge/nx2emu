@@ -118,13 +118,41 @@ pub fn srgb(format: vk::Format) -> Option<vk::Format> {
     })
 }
 
-/// Pixels in a block of a compressed format to each side. 1 for others.
-pub fn block(format: vk::Format) -> u32 {
+/// The width and height of a block of a compressed format in pixels. 1 for others.
+pub fn block(format: vk::Format) -> [u32; 2] {
     if (vk::Format::BC1_RGB_UNORM_BLOCK..=vk::Format::BC7_SRGB_BLOCK).contains(&format) {
-        4
+        [4, 4]
     } else {
-        1
+        astc(format).unwrap_or([1, 1])
     }
+}
+
+/// The size of the blocks of an ASTC format.
+pub fn astc(format: vk::Format) -> Option<[u32; 2]> {
+    ASTC.iter().find(|(_, known, _)| *known == format).map(|(.., size)| *size)
+}
+
+/// The numbers that textures have for ASTC formats.
+pub const ASTC: [(u32, vk::Format, [u32; 2]); 14] = [
+    (0x40, vk::Format::ASTC_4X4_UNORM_BLOCK, [4, 4]),
+    (0x41, vk::Format::ASTC_5X5_UNORM_BLOCK, [5, 5]),
+    (0x42, vk::Format::ASTC_6X6_UNORM_BLOCK, [6, 6]),
+    (0x44, vk::Format::ASTC_8X8_UNORM_BLOCK, [8, 8]),
+    (0x45, vk::Format::ASTC_10X10_UNORM_BLOCK, [10, 10]),
+    (0x46, vk::Format::ASTC_12X12_UNORM_BLOCK, [12, 12]),
+    (0x50, vk::Format::ASTC_5X4_UNORM_BLOCK, [5, 4]),
+    (0x51, vk::Format::ASTC_6X5_UNORM_BLOCK, [6, 5]),
+    (0x52, vk::Format::ASTC_8X6_UNORM_BLOCK, [8, 6]),
+    (0x53, vk::Format::ASTC_10X8_UNORM_BLOCK, [10, 8]),
+    (0x54, vk::Format::ASTC_12X10_UNORM_BLOCK, [12, 10]),
+    (0x55, vk::Format::ASTC_8X5_UNORM_BLOCK, [8, 5]),
+    (0x56, vk::Format::ASTC_10X5_UNORM_BLOCK, [10, 5]),
+    (0x57, vk::Format::ASTC_10X6_UNORM_BLOCK, [10, 6]),
+];
+
+/// The format on the card for what is in memory in another one. ASTC is decoded, as desktop cards cannot read it.
+pub fn on_card(format: vk::Format) -> vk::Format {
+    if astc(format).is_some() { vk::Format::R8G8B8A8_UNORM } else { format }
 }
 
 /// The aspects of a format.
@@ -145,6 +173,9 @@ pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
     use vk::Format as F;
     if aspect == vk::ImageAspectFlags::STENCIL {
         return 1;
+    }
+    if astc(format).is_some() {
+        return 16;
     }
     match format {
         F::BC1_RGBA_UNORM_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
