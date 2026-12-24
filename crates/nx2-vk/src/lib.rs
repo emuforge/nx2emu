@@ -20,6 +20,7 @@ mod ranges;
 mod record;
 mod regs;
 mod share;
+mod sparse;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,7 @@ use memory::Part;
 use programs::{Programs, Scene, Shader};
 use record::{Attachments, Garbage, Recorder};
 use regs::{ClearFlags, Rect, Regs, Surface};
+use sparse::{Place, Room};
 use targets::{Piece, Shape, Targets, View};
 use textures::{Format, SamplerKey, Table, Texture};
 use tiles::Tiles;
@@ -127,6 +129,10 @@ struct Inner {
     pictures: u64,
     shares: share::Shares,
     samplers: HashMap<SamplerKey, vk::Sampler>,
+    /// Where images are, by address space, address and size, with the count of changes that it was found at.
+    places: HashMap<(u32, u64, u64), (u64, Arc<Place>)>,
+    /// How many bytes images that have memory only in parts may have together.
+    room: u64,
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
     report: Report,
@@ -168,6 +174,8 @@ impl VulkanRenderer {
         log: Log,
     ) -> Result<Self, Error> {
         let gpu = Arc::new(Gpu::open(options)?);
+        // Half of the card, as all else has to fit too.
+        let room = gpu.memory_use().size / 2;
         let inner = Inner {
             recorder: Recorder::new(gpu.clone(), guest.clone(), clock)?,
             gpu,
@@ -180,6 +188,8 @@ impl VulkanRenderer {
             pictures: 0,
             shares: share::Shares::default(),
             samplers: HashMap::new(),
+            places: HashMap::new(),
+            room,
             stores_wait: false,
             report: Report::default(),
             log,
@@ -325,7 +335,9 @@ impl Inner {
     fn close(&mut self) {
         let mut rest = self.buffers.close();
         rest.extend(self.targets.close());
-        rest.extend(self.shown.take().map(|shown| Garbage::Image(shown.image, vec![], shown.part)));
+        rest.extend(
+            self.shown.take().map(|shown| Garbage::Image(shown.image, vec![], vec![shown.part])),
+        );
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
             self.draws.close(&self.gpu);
@@ -401,23 +413,39 @@ impl Inner {
             is_exact: true,
         }
         .kept_by(&self.gpu, surface.format);
-        let Some(pieces) = self.pieces(state, surface.at, &shape) else { return Ok(None) };
+        let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
         let all = all(&shape);
-        Ok(Some(self.shaped(shape, pieces, all)?))
+        let name = (state.mappings().space, surface.at);
+        let found = self.shaped(shape, place, Some(name), [all, true])?;
+        if found.is_none() {
+            self.say(
+                "graphics card: a target that is mostly without memory is left out".to_owned(),
+            );
+        }
+        Ok(found)
     }
 
     /// Where the bytes of an image from a graphics address on are. `None`, with a line in the log, when some are outside of
     /// main memory.
-    fn pieces(&mut self, state: &dyn EngineState, at: GpuVa, shape: &Shape) -> Option<Vec<Piece>> {
+    fn place(&mut self, state: &dyn EngineState, at: GpuVa, shape: &Shape) -> Option<Arc<Place>> {
         let bytes = shape.bytes();
         let size = bytes.end - bytes.start;
+        let mappings = state.mappings();
+        let name = (mappings.space, at.0, size);
+        let known = self.places.get(&name);
+        if let Some((changes, place)) = known
+            && *changes == mappings.changes
+        {
+            return Some(place.clone());
+        }
+        let known = known.map(|(_, place)| place.clone());
         let mut pieces: Vec<Piece> = Vec::new();
         let mut start = 0;
         while start < size {
-            let here = at.0 + start;
-            let (place, left) = match state.translate(GpuVa(here)) {
+            let here = GpuVa(at.0 + start);
+            let (place, left) = match state.translate(here) {
                 Some((place, left)) => (Some(place.0), left),
-                None => (None, PAGE_SIZE - here % PAGE_SIZE),
+                None => (None, state.gap(here).max(PAGE_SIZE - here.page_offset())),
             };
             let left = left.min(size - start);
             if let Some(place) = place
@@ -431,37 +459,54 @@ impl Inner {
             }
             start += left;
         }
-        Some(pieces)
+        let place = Arc::new(Place::new(pieces));
+        // Most changes are elsewhere, and the same place is found faster as the same `Arc`.
+        let place = known.filter(|known| *known == place).unwrap_or(place);
+        if self.places.len() >= 0x4000 {
+            self.places.clear();
+        }
+        self.places.insert(name, (mappings.changes, place.clone()));
+        Some(place)
     }
 
-    /// The target with a shape, up to date unless the next commands write `all` of it.
+    /// The target with a shape, up to date unless the next commands write `all` of it. `name` is its address space and
+    /// address there. The card writes to it when `is_written`. `None` when most of it has no memory, and the card cannot
+    /// have such an image.
     fn shaped(
         &mut self,
         shape: Shape,
-        pieces: Vec<Piece>,
-        all: bool,
-    ) -> Result<targets::Index, Error> {
-        let index = self.targets.get(&mut self.recorder, shape, pieces)?;
+        place: Arc<Place>,
+        name: Option<(u32, GpuVa)>,
+        [all, is_written]: [bool; 2],
+    ) -> Result<Option<targets::Index>, Error> {
+        let mut index = None;
+        if let Some(name) = name
+            && (place.missing() >= sparse::LEAST || self.targets.is_sparse(&shape, name))
+        {
+            index = self.targets.sparse(&mut self.recorder, shape, name, place.clone())?;
+            if index.is_none() && place.missing() > self.room / 8 {
+                return Ok(None);
+            }
+        }
+        let index = match index {
+            Some(index) => index,
+            None => self.targets.get(&mut self.recorder, shape, place)?,
+        };
+        if is_written {
+            self.targets.target(index).write();
+        }
         self.refresh(index, all)?;
-        Ok(index)
+        Ok(Some(index))
     }
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
-        let ranges = self.targets.target(index).ranges();
-        ranges.iter().for_each(|range| self.buffers.look(range));
+        let place = self.targets.target(index).place.clone();
+        place.memory().iter().for_each(|range| self.buffers.look(range));
         self.spread();
-        let mut others: Vec<_> =
-            ranges.iter().flat_map(|range| self.targets.newer(range)).collect();
-        others.retain(|other| *other != index);
-        others.sort_unstable();
-        others.dedup();
-        for other in others {
+        for other in self.targets.newer_than(index) {
             let target = self.targets.target(other);
-            let is_in = |there: Range<u64>| {
-                ranges.iter().any(|range| range.start <= there.start && there.end <= range.end)
-            };
-            if all && target.ranges().into_iter().all(is_in) {
+            if all && target.place.is_in(&place) {
                 // Nobody can see it any more.
                 target.drop_content();
             } else {
@@ -474,9 +519,12 @@ impl Inner {
             return Ok(());
         }
         let was_drawn = target.only_here;
+        if target.sparse.is_some() {
+            return self.refresh_parts(index, was_drawn);
+        }
         if all {
             target.forget();
-            ranges.iter().for_each(|range| self.buffers.watch(range));
+            place.memory().iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
         target.only_here = false;
@@ -484,7 +532,7 @@ impl Inner {
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
         if !is_loaded {
-            ranges.iter().for_each(|range| self.buffers.watch(range));
+            place.memory().iter().for_each(|range| self.buffers.watch(range));
             self.say(
                 "graphics card: a depth of 24 bits that the card keeps in 32 does not get guest memory yet"
                     .to_owned(),
@@ -492,6 +540,30 @@ impl Inner {
         } else if was_drawn {
             self.say(
                 "graphics card: memory was written where a target was drawn, and the drawing is lost"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Loads what may be newer of a target that has memory only in parts.
+    fn refresh_parts(&mut self, index: targets::Index, was_drawn: bool) -> Result<(), Error> {
+        let room = Room { most: self.room, taken: self.targets.sparse_bytes() };
+        self.targets.target(index).only_here = false;
+        self.buffers.drawn = self.targets.only_here();
+        let target = self.targets.target(index);
+        let loaded = target.load_parts(&mut self.recorder, &mut self.buffers, room);
+        target.only_here = was_drawn;
+        self.buffers.drawn = self.targets.only_here();
+        if loaded?.refused != 0 {
+            self.say(format!(
+                "graphics card: textures that have memory only in parts have {} MiB, and more of them are zeros",
+                room.most >> 20
+            ));
+        }
+        if was_drawn {
+            self.say(
+                "graphics card: blocks of a target were written or mapped anew, and a drawing in them is lost"
                     .to_owned(),
             );
         }
@@ -572,7 +644,7 @@ impl Inner {
     ) -> Result<(), Error> {
         // A picture that cannot be shown is none, and not the one before it.
         if let Some(old) = self.shown.take() {
-            self.recorder.retire(Garbage::Image(old.image, Vec::new(), old.part));
+            self.recorder.retire(Garbage::Image(old.image, Vec::new(), vec![old.part]));
         }
         if layers.len() > 1 {
             self.say("graphics card: only the first layer of a picture is shown yet".to_owned());
@@ -694,7 +766,7 @@ impl Inner {
             return Ok(None);
         }
         let pieces = vec![Piece { start: 0, at: Some(at.0), size: bytes.end - bytes.start }];
-        Ok(Some(self.shaped(shape, pieces, false)?))
+        self.shaped(shape, Arc::new(Place::new(pieces)), None, [false; 2])
     }
 
     fn draw(&mut self, state: &dyn EngineState, draw: &Draw<'_>) -> Result<(), Error> {
@@ -720,7 +792,7 @@ impl Inner {
             return Ok(());
         }
         self.spread();
-        let merges = self.buffers.merges;
+        let given = (self.buffers.merges, self.recorder.number());
         let linked = regs.get(0x1234) & 1 != 0;
 
         let count = (regs.get(0x121c) & 0xf).min(8);
@@ -842,8 +914,8 @@ impl Inner {
                     .refuse("it reads a texture that it draws to, which is not supported yet");
             }
         }
-        // What was given out before buffers became one is out of date.
-        if self.buffers.merges != merges {
+        // What was given out before buffers became one, or before work was handed in, is out of date.
+        if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
         }
         let area = area.vulkan();
@@ -1045,7 +1117,7 @@ impl Inner {
         state: &dyn EngineState,
         index: u32,
         kind: TextureKind,
-        is_image: bool,
+        [is_image, is_written]: [bool; 2],
     ) -> Result<Result<Option<Seen>, String>, Error> {
         let table = Table::Textures;
         let entry = textures::entry(state, &mut self.recorder, &mut self.buffers, table, index)?;
@@ -1107,14 +1179,14 @@ impl Inner {
                     .to_owned(),
             );
         }
-        let Some(pieces) = self.pieces(state, texture.at, &shape) else {
+        let Some(place) = self.place(state, texture.at, &shape) else {
             return Ok(Err("a texture outside of main memory".to_owned()));
         };
-        let Some(at) = pieces.iter().find_map(|piece| piece.at) else {
+        let Some(at) = place.first() else {
             self.empty("a texture without memory");
             return Ok(Ok(None));
         };
-        shape.at = PAddr(at);
+        shape.at = at;
         let aspects = match texture.format {
             Format::Colour(..) => vk::ImageAspectFlags::COLOR,
             Format::Depth(_, true) => vk::ImageAspectFlags::STENCIL,
@@ -1123,7 +1195,11 @@ impl Inner {
         if !format::aspects(image).contains(aspects) {
             return Ok(Err(format!("a texture without {aspects:?}")));
         }
-        let index = self.shaped(shape, pieces, false)?;
+        let name = (state.mappings().space, texture.at);
+        let Some(index) = self.shaped(shape, place, Some(name), [false, is_written])? else {
+            self.empty("a texture that is mostly without memory");
+            return Ok(Ok(None));
+        };
         let (kind, layers) = match kind {
             TextureKind::D3 => (vk::ImageViewType::TYPE_3D, 1),
             TextureKind::Cube => (vk::ImageViewType::CUBE, 6),
@@ -1161,7 +1237,7 @@ impl Inner {
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
         let [texture, sampler] = textures::indices(handle, linked);
-        let seen = match self.seen(state, texture, kind, false)? {
+        let seen = match self.seen(state, texture, kind, [false; 2])? {
             Ok(seen) => seen,
             Err(why) => return Ok(Err(why)),
         };
@@ -1209,7 +1285,7 @@ impl Inner {
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
         let [index, _] = textures::indices(handle, linked);
-        Ok(match self.seen(state, index, kind, true)? {
+        Ok(match self.seen(state, index, kind, [true, is_written])? {
             Ok(Some((index, view, _))) => {
                 let view = self.targets.target(index).look(&self.recorder, view)?;
                 uses.images.push(ImageUse { index, view, is_image: true, is_written });
@@ -1263,7 +1339,7 @@ impl Inner {
     fn dispatch(&mut self, state: &dyn EngineState, qmd: &[u32]) -> Result<(), Error> {
         let word = |at: usize| qmd.get(at).copied().unwrap_or(0);
         self.spread();
-        let merges = self.buffers.merges;
+        let given = (self.buffers.merges, self.recorder.number());
         let sizes = ComputeSizes {
             workgroup: [word(18) >> 16, word(19) & 0xffff, word(19) >> 16],
             shared: word(17) & 0x3_ffff,
@@ -1298,7 +1374,7 @@ impl Inner {
             Ok(bound) => bound,
             Err(why) => return self.refuse(&why),
         };
-        if self.buffers.merges != merges {
+        if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
         }
         self.arrange(&uses, bound.iter_mut())?;
@@ -1446,7 +1522,8 @@ impl Renderer for VulkanRenderer {
         translate: &dyn Fn(&Layer) -> Option<PAddr>,
     ) {
         lock(&self.inner).run("showing a picture", |inner| {
-            inner.again(|inner| inner.present(layers, translate))
+            inner.again(|inner| inner.present(layers, translate))?;
+            inner.targets.trim(&mut inner.recorder)
         });
     }
 

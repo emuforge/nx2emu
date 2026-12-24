@@ -72,6 +72,11 @@ impl Ranges {
         out
     }
 
+    /// Whether it has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether any byte of `range` is in the set.
     pub fn any(&self, range: Range<u64>) -> bool {
         !self.within(range).is_empty()

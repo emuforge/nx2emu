@@ -7,12 +7,12 @@ use super::*;
 use crate::tiles;
 
 const SIZE: [u32; 2] = [64, 48];
-const COLOURS: u64 = 0;
+pub const COLOURS: u64 = 0;
 const DEPTHS: u64 = 0x10_0000;
-const PROGRAMS: [u64; 2] = [0x20_0000, 0x20_1000];
-const VERTICES: u64 = 0x21_0000;
+pub const PROGRAMS: [u64; 2] = [0x20_0000, 0x20_1000];
+pub const VERTICES: u64 = 0x21_0000;
 const INDICES: u64 = 0x22_0000;
-const CONSTANTS: u64 = 0x23_0000;
+pub const CONSTANTS: u64 = 0x23_0000;
 
 /// The place goes through, and the colour is in bank 3.
 const VERTEX: &str = "
@@ -27,7 +27,7 @@ const PIXEL: &str = "
     EXIT PT";
 
 /// Puts a program with its header into memory.
-fn put_program(guest: &PhysicalMemory, at: u64, text: &str, header: [u32; 32]) {
+pub fn put_program(guest: &PhysicalMemory, at: u64, text: &str, header: [u32; 32]) {
     let mut bytes: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let bits = assemble(line).unwrap_or_else(|error| panic!("{error}")).bits();
@@ -37,7 +37,7 @@ fn put_program(guest: &PhysicalMemory, at: u64, text: &str, header: [u32; 32]) {
 }
 
 /// The state that a program for the console sets once.
-fn drawing(guest: &PhysicalMemory) -> State {
+pub fn drawing(guest: &PhysicalMemory) -> State {
     put_program(guest, PROGRAMS[0], VERTEX, [0; 32]);
     let mut header = [0; 32];
     header[18] = 0xf;
@@ -70,14 +70,14 @@ fn drawing(guest: &PhysicalMemory) -> State {
 }
 
 /// The corners of a rectangle of pixels at a depth, as a fan around it.
-fn corners([left, top, right, bottom]: [u32; 4], depth: f32) -> [[f32; 4]; 4] {
+pub fn corners([left, top, right, bottom]: [u32; 4], depth: f32) -> [[f32; 4]; 4] {
     let x = |x: u32| x as f32 / SIZE[0] as f32 * 2.0 - 1.0;
     let y = |y: u32| y as f32 / SIZE[1] as f32 * 2.0 - 1.0;
     [[left, top], [right, top], [right, bottom], [left, bottom]]
         .map(|[a, b]| [x(a), y(b), depth, 1.0])
 }
 
-fn bytes_of(values: &[f32]) -> Vec<u8> {
+pub fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
@@ -362,7 +362,7 @@ fn level(
 }
 
 /// Takes one texel, whose place and level are in bank 3.
-const TEXEL: &str = "
+pub const TEXEL: &str = "
     FADD R20, RZ, c[0x3][0x10]
     FADD R21, RZ, c[0x3][0x14]
     FADD R28, RZ, c[0x3][0x18]
@@ -523,7 +523,7 @@ fn launches_see_what_was_written_before_them_and_the_guest_sees_what_they_wrote(
 }
 
 /// Copies a texel of one image to two others: with `SULD`, and as a texture. The places and handles are in bank 3.
-const COPY: &str = "
+pub const COPY: &str = "
     S2R R0, 0x21
     IADD3 R1, PT, PT, RZ, c[0x3][0x10], RZ, !PT, !PT
     IADD3 R2, PT, PT, RZ, R0, RZ, !PT, !PT
