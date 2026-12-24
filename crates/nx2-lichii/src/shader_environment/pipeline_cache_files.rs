@@ -27,7 +27,8 @@ impl FileLock {
     /// first.
     #[must_use]
     pub fn new(path: &Path, wait: Duration, stop: Option<&AtomicBool>) -> Self {
-        let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(path) else {
+        let Ok(file) = OpenOptions::new().create(true).truncate(false).write(true).open(path)
+        else {
             return Self { file: None, busy: false };
         };
         let begin = Instant::now();
@@ -262,9 +263,8 @@ pub fn clear_pipeline_cache(
     }
     // A running game appending to it or rewriting it finishes first, so it can't bring back what
     // is removed here.
-    let _lock = (*magic == PIPELINE_CACHE_MAGIC).then(|| {
-        FileLock::new(&pipeline_cache_lock_path(&file), PIPELINE_CACHE_LOCK_WAIT, None)
-    });
+    let _lock = (*magic == PIPELINE_CACHE_MAGIC)
+        .then(|| FileLock::new(&pipeline_cache_lock_path(&file), PIPELINE_CACHE_LOCK_WAIT, None));
     if exists && fs::remove_file(&file).is_err() {
         return PipelineCacheClear::Failed;
     }

@@ -52,9 +52,7 @@ macro_rules! pipeline_key {
             const SIZE: usize = size_of::<Self>();
             fn as_bytes(&self) -> &[u8] {
                 // SAFETY: the structure is `repr(C)`, and no byte of it is padding.
-                unsafe {
-                    std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), Self::SIZE)
-                }
+                unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), Self::SIZE) }
             }
             fn from_bytes(bytes: &[u8]) -> Self {
                 assert!(bytes.len() >= Self::SIZE);
@@ -259,10 +257,7 @@ pub fn restore_cached_compute_layouts(
         return load;
     };
     let first_layout = record_lookup_key(key, &first.env);
-    if candidates
-        .iter()
-        .all(|candidate| record_lookup_key(key, &candidate.env) == first_layout)
-    {
+    if candidates.iter().all(|candidate| record_lookup_key(key, &candidate.env) == first_layout) {
         try_layout(&mut load, &mut candidates, CachedComputeScope::EitherLayout);
         return load;
     }

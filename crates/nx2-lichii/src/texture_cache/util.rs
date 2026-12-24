@@ -545,8 +545,7 @@ fn block_linear_aligned_size(info: &ImageInfo, level: u32) -> Extent3D {
     let num_tiles = adjust_tile_size(size, default_block_size(info.format));
     let bpp_log2 = format_bytes_per_block_log2(info.format);
     let alignment = stride_alignment(num_tiles, info.block, bpp_log2, info.tile_width_spacing);
-    let mip_block =
-        adjust_mip_block_size(num_tiles, info.block, 0, info.resources.levels as u32);
+    let mip_block = adjust_mip_block_size(num_tiles, info.block, 0, info.resources.levels as u32);
     extent_3d(
         align_up_log2(num_tiles.width, alignment as usize),
         align_up_log2(num_tiles.height, (GOB_SIZE_Y_SHIFT + mip_block.height) as usize),
@@ -742,9 +741,7 @@ pub fn calculate_converted_size_bytes(info: &ImageInfo) -> u32 {
             let mip_size = adjust_mip_size(info.size, level);
             let plane_dim = align_up(mip_size.width, 4).wrapping_mul(align_up(mip_size.height, 4));
             output_size = output_size.wrapping_add(
-                plane_dim
-                    .wrapping_mul(info.size.depth)
-                    .wrapping_mul(info.resources.layers as u32)
+                plane_dim.wrapping_mul(info.size.depth).wrapping_mul(info.resources.layers as u32)
                     / bpp_div,
             );
         }
@@ -841,8 +838,7 @@ pub fn calculate_level_stride_alignment(info: &ImageInfo, level: u32) -> u32 {
     let tile_size = default_block_size(info.format);
     let level_size = adjust_mip_size(info.size, level);
     let num_tiles = adjust_tile_size(level_size, tile_size);
-    let block =
-        adjust_mip_block_size(num_tiles, info.block, level, info.resources.levels as u32);
+    let block = adjust_mip_block_size(num_tiles, info.block, level, info.resources.levels as u32);
     let bpp_log2 = format_bytes_per_block_log2(info.format);
     stride_alignment(num_tiles, block, bpp_log2, info.tile_width_spacing)
 }
@@ -999,7 +995,11 @@ fn is_span_all_zero(
 /// Checks in parallel whether every byte in [gpu_addr, gpu_addr + size) is zero. Samples a few
 /// offsets first so non-zero images return false in microseconds; returns true only when every
 /// byte of every mapped span is verified zero (and any unmapped gap is unbacked zero).
-pub fn is_guest_image_all_zero(gpu_memory: &MemoryManager, gpu_addr: GPUVAddr, size: usize) -> bool {
+pub fn is_guest_image_all_zero(
+    gpu_memory: &MemoryManager,
+    gpu_addr: GPUVAddr,
+    size: usize,
+) -> bool {
     if size == 0 {
         return true;
     }
@@ -1044,22 +1044,19 @@ pub fn is_guest_image_all_zero(gpu_memory: &MemoryManager, gpu_addr: GPUVAddr, s
     }
     let next_chunk = AtomicUsize::new(0);
     let found_nonzero = AtomicBool::new(false);
-    run_with_helpers(
-        |queued| queued + 1 < chunks.len(),
-        &|| loop {
-            if found_nonzero.load(Ordering::Relaxed) {
-                return;
-            }
-            let Some(&(address, length)) = chunks.get(next_chunk.fetch_add(1, Ordering::Relaxed))
-            else {
-                return;
-            };
-            if !is_span_all_zero(gpu_memory, address, length, &found_nonzero) {
-                found_nonzero.store(true, Ordering::Relaxed);
-                return;
-            }
-        },
-    );
+    run_with_helpers(|queued| queued + 1 < chunks.len(), &|| loop {
+        if found_nonzero.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(&(address, length)) = chunks.get(next_chunk.fetch_add(1, Ordering::Relaxed))
+        else {
+            return;
+        };
+        if !is_span_all_zero(gpu_memory, address, length, &found_nonzero) {
+            found_nonzero.store(true, Ordering::Relaxed);
+            return;
+        }
+    });
     !found_nonzero.load(Ordering::Relaxed)
 }
 
@@ -1075,20 +1072,17 @@ pub fn read_block_parallel(gpu_memory: &MemoryManager, gpu_addr: GPUVAddr, dst: 
     }
     let out = SharedOutput::new(dst);
     let next_chunk = AtomicUsize::new(0);
-    run_with_helpers(
-        |queued| queued + 1 < num_chunks,
-        &|| loop {
-            let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-            if chunk >= num_chunks {
-                return;
-            }
-            let offset = chunk * CHUNK_BYTES;
-            let len = CHUNK_BYTES.min(size - offset);
-            // SAFETY: each chunk is taken once, and `dst` is borrowed until all are done.
-            let part = unsafe { out.slice(offset, len) };
-            gpu_memory.read_block_unsafe(gpu_addr + offset as u64, part);
-        },
-    );
+    run_with_helpers(|queued| queued + 1 < num_chunks, &|| loop {
+        let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+        if chunk >= num_chunks {
+            return;
+        }
+        let offset = chunk * CHUNK_BYTES;
+        let len = CHUNK_BYTES.min(size - offset);
+        // SAFETY: each chunk is taken once, and `dst` is borrowed until all are done.
+        let part = unsafe { out.slice(offset, len) };
+        gpu_memory.read_block_unsafe(gpu_addr + offset as u64, part);
+    });
 }
 
 /// Compacts and reads only the active z=0 GOB columns of a single-slice 3D image with
@@ -1141,22 +1135,19 @@ pub fn try_read_single_slice_3d(
         let cols_per_task = (num_cols / 16).max(1);
         let num_tasks = num_cols.div_ceil(cols_per_task);
         let next_task = AtomicUsize::new(0);
-        run_with_helpers(
-            |queued| queued + 1 < num_tasks,
-            &|| loop {
-                let task = next_task.fetch_add(1, Ordering::Relaxed);
-                if task >= num_tasks {
-                    return;
-                }
-                let c0 = task * cols_per_task;
-                let c1 = (c0 + cols_per_task).min(num_cols);
-                for c in c0..c1 {
-                    // SAFETY: each column is taken once, and the buffer is borrowed until all are done.
-                    let part = unsafe { dst.slice(c * gob_col_bytes, gob_col_bytes) };
-                    gpu_memory.read_block_unsafe(gpu_addr + (c * gob_col_stride) as u64, part);
-                }
-            },
-        );
+        run_with_helpers(|queued| queued + 1 < num_tasks, &|| loop {
+            let task = next_task.fetch_add(1, Ordering::Relaxed);
+            if task >= num_tasks {
+                return;
+            }
+            let c0 = task * cols_per_task;
+            let c1 = (c0 + cols_per_task).min(num_cols);
+            for c in c0..c1 {
+                // SAFETY: each column is taken once, and the buffer is borrowed until all are done.
+                let part = unsafe { dst.slice(c * gob_col_bytes, gob_col_bytes) };
+                gpu_memory.read_block_unsafe(gpu_addr + (c * gob_col_stride) as u64, part);
+            }
+        });
     } else {
         for (c, part) in compact_swizzle.chunks_exact_mut(gob_col_bytes).enumerate() {
             gpu_memory.read_block_unsafe(gpu_addr + (c * gob_col_stride) as u64, part);
@@ -1193,36 +1184,32 @@ fn parallel_unswizzle_texture(
             let num_tasks = div_ceil(num_bands, bands_per_task);
             let next_task = AtomicU32::new(0);
             let output = SharedOutput::new(output);
-            run_with_helpers(
-                |queued| queued + 1 < num_tasks as usize,
-                &|| loop {
-                    let task = next_task.fetch_add(1, Ordering::Relaxed);
-                    if task >= num_tasks {
-                        return;
-                    }
-                    let b0 = task * bands_per_task;
-                    let b1 = (b0 + bands_per_task).min(num_bands);
-                    let first_row = b0 * band_rows;
-                    let rows = (height - first_row).min((b1 - b0) * band_rows);
-                    // SAFETY: each task has rows of its own, and the output is borrowed until all are done.
-                    let dst =
-                        unsafe { output.slice(first_row as usize * pitch, rows as usize * pitch) };
-                    let src =
-                        &input[b0 as usize * block_size..][..(b1 - b0) as usize * block_size];
-                    unswizzle_texture(
-                        dst,
-                        src,
-                        bytes_per_pixel,
-                        width,
-                        rows,
-                        1,
-                        block_height,
-                        0,
-                        stride_alignment,
-                        native_tiling,
-                    );
-                },
-            );
+            run_with_helpers(|queued| queued + 1 < num_tasks as usize, &|| loop {
+                let task = next_task.fetch_add(1, Ordering::Relaxed);
+                if task >= num_tasks {
+                    return;
+                }
+                let b0 = task * bands_per_task;
+                let b1 = (b0 + bands_per_task).min(num_bands);
+                let first_row = b0 * band_rows;
+                let rows = (height - first_row).min((b1 - b0) * band_rows);
+                // SAFETY: each task has rows of its own, and the output is borrowed until all are done.
+                let dst =
+                    unsafe { output.slice(first_row as usize * pitch, rows as usize * pitch) };
+                let src = &input[b0 as usize * block_size..][..(b1 - b0) as usize * block_size];
+                unswizzle_texture(
+                    dst,
+                    src,
+                    bytes_per_pixel,
+                    width,
+                    rows,
+                    1,
+                    block_height,
+                    0,
+                    stride_alignment,
+                    native_tiling,
+                );
+            });
             return;
         }
     } else if depth > 1 && total_host_bytes >= (4 << 20) {
@@ -1234,37 +1221,34 @@ fn parallel_unswizzle_texture(
         if num_groups >= 2 && input.len() >= total_guest_bytes && output.len() >= total_host_bytes {
             let next_group = AtomicU32::new(0);
             let output = SharedOutput::new(output);
-            run_with_helpers(
-                |queued| queued + 1 < num_groups as usize,
-                &|| loop {
-                    let group = next_group.fetch_add(1, Ordering::Relaxed);
-                    if group >= num_groups {
-                        return;
-                    }
-                    let first_slice = group * group_slices;
-                    let slices = (depth - first_slice).min(group_slices);
-                    // SAFETY: each group has slices of its own, and the output is borrowed until all are done.
-                    let dst = unsafe {
-                        output.slice(
-                            first_slice as usize * slice_host_bytes,
-                            slices as usize * slice_host_bytes,
-                        )
-                    };
-                    let src = &input[group as usize * slice_guest_bytes..][..slice_guest_bytes];
-                    unswizzle_texture(
-                        dst,
-                        src,
-                        bytes_per_pixel,
-                        width,
-                        height,
-                        slices,
-                        block_height,
-                        block_depth,
-                        stride_alignment,
-                        native_tiling,
-                    );
-                },
-            );
+            run_with_helpers(|queued| queued + 1 < num_groups as usize, &|| loop {
+                let group = next_group.fetch_add(1, Ordering::Relaxed);
+                if group >= num_groups {
+                    return;
+                }
+                let first_slice = group * group_slices;
+                let slices = (depth - first_slice).min(group_slices);
+                // SAFETY: each group has slices of its own, and the output is borrowed until all are done.
+                let dst = unsafe {
+                    output.slice(
+                        first_slice as usize * slice_host_bytes,
+                        slices as usize * slice_host_bytes,
+                    )
+                };
+                let src = &input[group as usize * slice_guest_bytes..][..slice_guest_bytes];
+                unswizzle_texture(
+                    dst,
+                    src,
+                    bytes_per_pixel,
+                    width,
+                    height,
+                    slices,
+                    block_height,
+                    block_depth,
+                    stride_alignment,
+                    native_tiling,
+                );
+            });
             return;
         }
     }
@@ -1356,49 +1340,43 @@ pub fn unswizzle_image(
         let total_level_host_bytes = host_bytes_per_layer as usize * num_layers as usize;
         let can_parallel_layers = num_layers >= 4
             && total_level_host_bytes >= (2 << 20)
-            && guest_offset + (num_layers as usize - 1) * layer_stride + level_bytes
-                <= input.len()
+            && guest_offset + (num_layers as usize - 1) * layer_stride + level_bytes <= input.len()
             && host_offset as usize + total_level_host_bytes <= output.len();
         if can_parallel_layers {
             let layers_per_task = (num_layers / 16).max(1);
             let num_tasks = div_ceil(num_layers, layers_per_task);
             let next_task = AtomicU32::new(0);
             let shared = SharedOutput::new(output);
-            run_with_helpers(
-                |queued| queued + 1 < num_tasks as usize,
-                &|| loop {
-                    let task = next_task.fetch_add(1, Ordering::Relaxed);
-                    if task >= num_tasks {
-                        return;
-                    }
-                    let l0 = task * layers_per_task;
-                    let l1 = (l0 + layers_per_task).min(num_layers);
-                    for layer in l0..l1 {
-                        // SAFETY: each layer is taken once, and the output is borrowed until all are done.
-                        let dst = unsafe {
-                            shared.slice(
-                                host_offset as usize
-                                    + layer as usize * host_bytes_per_layer as usize,
-                                host_bytes_per_layer as usize,
-                            )
-                        };
-                        let src =
-                            &input[guest_offset + layer as usize * layer_stride..][..level_bytes];
-                        unswizzle_texture(
-                            dst,
-                            src,
-                            1 << bpp_log2,
-                            num_tiles.width,
-                            num_tiles.height,
-                            num_tiles.depth,
-                            block.height,
-                            block.depth,
-                            stride_alignment,
-                            info.native_tiling,
-                        );
-                    }
-                },
-            );
+            run_with_helpers(|queued| queued + 1 < num_tasks as usize, &|| loop {
+                let task = next_task.fetch_add(1, Ordering::Relaxed);
+                if task >= num_tasks {
+                    return;
+                }
+                let l0 = task * layers_per_task;
+                let l1 = (l0 + layers_per_task).min(num_layers);
+                for layer in l0..l1 {
+                    // SAFETY: each layer is taken once, and the output is borrowed until all are done.
+                    let dst = unsafe {
+                        shared.slice(
+                            host_offset as usize + layer as usize * host_bytes_per_layer as usize,
+                            host_bytes_per_layer as usize,
+                        )
+                    };
+                    let src = &input[guest_offset + layer as usize * layer_stride..][..level_bytes];
+                    unswizzle_texture(
+                        dst,
+                        src,
+                        1 << bpp_log2,
+                        num_tiles.width,
+                        num_tiles.height,
+                        num_tiles.depth,
+                        block.height,
+                        block.depth,
+                        stride_alignment,
+                        info.native_tiling,
+                    );
+                }
+            });
             host_offset += total_level_host_bytes as u32;
             guest_offset += level_bytes;
             continue;
@@ -1538,8 +1516,7 @@ pub fn sparse_tile_rects(
     for (index, level) in levels.iter().enumerate() {
         let level_end = levels.get(index + 1).map_or(image_end, |next| u64::from(next.offset));
         let level_offset = u64::from(level.offset);
-        let overlaps =
-            |range: &(u64, u64)| range.0 < level_end && range.0 + range.1 > level_offset;
+        let overlaps = |range: &(u64, u64)| range.0 < level_end && range.0 + range.1 > level_offset;
         if index as i32 >= tail_level {
             if ranges.iter().any(overlaps) {
                 rects.push(LevelRect {
@@ -1776,8 +1753,8 @@ pub fn plan_unswizzle_image_rows(
             for band in 0..num_bands {
                 let first_row = band * rows_per_band;
                 let tile_rows = rows_per_band.min(num_tiles.height - first_row);
-                let blocks =
-                    &dirty_blocks[band as usize * blocks_per_band as usize..][..blocks_per_band as usize];
+                let blocks = &dirty_blocks[band as usize * blocks_per_band as usize..]
+                    [..blocks_per_band as usize];
                 let mut first = 0;
                 while first < blocks_per_band {
                     if !blocks[first as usize] {
@@ -1851,32 +1828,29 @@ pub fn execute_unswizzle_plan(gpu_memory: &MemoryManager, plan: &UnswizzlePlan, 
         }
         let next_idx = AtomicUsize::new(0);
         let output = SharedOutput::new(output);
-        run_with_helpers(
-            |queued| queued + 1 < plan.runs.len(),
-            &|| {
-                LOCAL_SCRATCH.with_borrow_mut(|scratch| {
-                    while let Some(run) = plan.runs.get(next_idx.fetch_add(1, Ordering::Relaxed)) {
-                        scratch.resize_destructive(run.guest_bytes);
-                        gpu_memory.read_block_unsafe(run.src_addr, scratch);
-                        // SAFETY: the runs' parts lie one after another, each run is taken once, and the output is
-                        // borrowed until all are done.
-                        let dst = unsafe { output.slice(run.host_offset, run.host_bytes) };
-                        unswizzle_texture(
-                            dst,
-                            scratch,
-                            bpp,
-                            run.run_tiles,
-                            run.tile_rows,
-                            1,
-                            run.block.height,
-                            run.block.depth,
-                            run.run_alignment,
-                            plan.native_tiling,
-                        );
-                    }
-                });
-            },
-        );
+        run_with_helpers(|queued| queued + 1 < plan.runs.len(), &|| {
+            LOCAL_SCRATCH.with_borrow_mut(|scratch| {
+                while let Some(run) = plan.runs.get(next_idx.fetch_add(1, Ordering::Relaxed)) {
+                    scratch.resize_destructive(run.guest_bytes);
+                    gpu_memory.read_block_unsafe(run.src_addr, scratch);
+                    // SAFETY: the runs' parts lie one after another, each run is taken once, and the output is
+                    // borrowed until all are done.
+                    let dst = unsafe { output.slice(run.host_offset, run.host_bytes) };
+                    unswizzle_texture(
+                        dst,
+                        scratch,
+                        bpp,
+                        run.run_tiles,
+                        run.tile_rows,
+                        1,
+                        run.block.height,
+                        run.block.depth,
+                        run.run_alignment,
+                        plan.native_tiling,
+                    );
+                }
+            });
+        });
         return;
     }
 
@@ -1907,8 +1881,7 @@ pub fn converted_layout(info: &ImageInfo, copies: &mut [BufferImageCopy]) {
     let mut output_offset = 0u64;
     for copy in copies {
         let mip_size = adjust_mip_size(info.size, copy.image_subresource.base_level as u32);
-        let layers =
-            copy.image_subresource.num_layers as u64 * u64::from(copy.image_extent.depth);
+        let layers = copy.image_subresource.num_layers as u64 * u64::from(copy.image_extent.depth);
         let texels = u64::from(copy.image_extent.width) * u64::from(copy.image_extent.height);
         let size = if astc && recompression == AstcRecompression::Uncompressed {
             texels * layers * u64::from(bytes_per_block(PixelFormat::A8B8G8R8_UNORM))
@@ -1946,9 +1919,7 @@ pub fn convert_image(
         debug_assert!(copy.image_offset == Offset3D::default());
         debug_assert!(copy.image_subresource.base_layer == 0);
         debug_assert!(copy.image_extent == mip_size);
-        debug_assert!(
-            copy.buffer_row_length == align_up(mip_size.width, tile_size.width as usize)
-        );
+        debug_assert!(copy.buffer_row_length == align_up(mip_size.width, tile_size.width as usize));
         debug_assert!(
             copy.buffer_image_height == align_up(mip_size.height, tile_size.height as usize)
         );
@@ -2010,8 +1981,7 @@ pub fn convert_image(
             output_offset += copy.buffer_size as u32;
         } else {
             decompress_bcn(input_offset, &mut output[output_offset as usize..], copy, info.format);
-            output_offset +=
-                width * height * num_layers * converted_bytes_per_block(info.format);
+            output_offset += width * height * num_layers * converted_bytes_per_block(info.format);
         }
 
         copy.buffer_row_length = mip_size.width;
@@ -2164,8 +2134,7 @@ pub fn mark_subresources_written_whole(
             continue;
         }
         let first = copy.dst_subresource.base_layer.max(0);
-        let last =
-            (copy.dst_subresource.base_layer + copy.dst_subresource.num_layers).min(layers);
+        let last = (copy.dst_subresource.base_layer + copy.dst_subresource.num_layers).min(layers);
         for layer in first..last {
             written[(level * layers + layer) as usize] = 1;
         }
@@ -2201,12 +2170,8 @@ pub fn full_upload_swizzles(info: &ImageInfo) -> Vec<SwizzleParameters> {
     for level in 0..info.resources.levels {
         let level_size = adjust_mip_size(size, level as u32);
         let num_tiles = adjust_tile_size(level_size, tile_size);
-        let block = adjust_mip_block_size(
-            num_tiles,
-            level_info.block,
-            level as u32,
-            level_info.num_levels,
-        );
+        let block =
+            adjust_mip_block_size(num_tiles, level_info.block, level as u32, level_info.num_levels);
         params.push(SwizzleParameters {
             num_tiles,
             block,
@@ -2551,9 +2516,10 @@ pub fn map_size_bytes(image: &ImageBase) -> u32 {
     if (image.flags & ImageFlagBits::AcceleratedUpload).any() && image.host_level_offset != 0 {
         // Each layer's mip chain from host_level_offset on (see UploadImageContents).
         let uploads = full_upload_swizzles(&image.info);
-        let tail = image.info.layer_stride.wrapping_sub(
-            uploads[image.host_level_offset as usize].buffer_offset as u32,
-        );
+        let tail = image
+            .info
+            .layer_stride
+            .wrapping_sub(uploads[image.host_level_offset as usize].buffer_offset as u32);
         return tail.wrapping_mul(image.info.resources.layers as u32);
     }
     if (image.flags & ImageFlagBits::AcceleratedUpload).any() {
@@ -2638,8 +2604,7 @@ pub fn is_dma_image_copy_valid(
         {
             return false;
         }
-        if image_operand.remap == RemapKind::RotateLeft1
-            && format != PixelFormat::S8_UINT_D24_UNORM
+        if image_operand.remap == RemapKind::RotateLeft1 && format != PixelFormat::S8_UINT_D24_UNORM
         {
             return false;
         }
@@ -2737,8 +2702,7 @@ const _: () = {
     ];
     let mut level = 0;
     while level < OFFSETS.len() {
-        let offset =
-            test_level_offset(PixelFormat::A8B8G8R8_UNORM, 1024, 1024, 4, level as u32);
+        let offset = test_level_offset(PixelFormat::A8B8G8R8_UNORM, 1024, 1024, 4, level as u32);
         assert!(offset == OFFSETS[level]);
         level += 1;
     }

@@ -194,7 +194,9 @@ impl BinaryDispatch {
                 release_captured_pipeline_data: std::mem::transmute::<
                     unsafe extern "system" fn(),
                     khr::ReleaseCapturedPipelineData,
-                >(load(c"vkReleaseCapturedPipelineDataKHR")?),
+                >(load(
+                    c"vkReleaseCapturedPipelineDataKHR",
+                )?),
             })
         }
     }
@@ -391,9 +393,8 @@ unsafe fn create_from_binaries(
         from_binaries.set_next((&raw const binary_info).cast());
         // A pipeline built from binaries takes no pipeline cache.
         // SAFETY: the caller promises a valid info, and the chained one is alive.
-        let result = unsafe {
-            from_binaries.create_raw(dld, vk::PipelineCache::null(), &mut pipeline)
-        };
+        let result =
+            unsafe { from_binaries.create_raw(dld, vk::PipelineCache::null(), &mut pipeline) };
         if result != vk::Result::SUCCESS {
             pipeline = vk::Pipeline::null();
         }
@@ -476,8 +477,7 @@ fn capture(
         None
     };
     binary_dld.destroy_binaries(&binaries);
-    captured
-        .map(|binaries| driver_blobs::PipelineBinaries { binaries, ..Default::default() })
+    captured.map(|binaries| driver_blobs::PipelineBinaries { binaries, ..Default::default() })
 }
 
 /// Shader cache v2's driver layer on VK_KHR_pipeline_binary, which only v2 enables, and only on
@@ -607,11 +607,7 @@ impl PipelineBinaries {
         let mut pipeline_key = khr::PipelineBinaryKey::default();
         // SAFETY: the infos are alive.
         let result = unsafe {
-            (self.dld.get_pipeline_key)(
-                self.dld.device,
-                &raw const key_info,
-                &raw mut pipeline_key,
-            )
+            (self.dld.get_pipeline_key)(self.dld.device, &raw const key_info, &raw mut pipeline_key)
         };
         let driver_key =
             if result == vk::Result::SUCCESS { key_bytes(&pipeline_key) } else { None };
@@ -636,10 +632,11 @@ impl PipelineBinaries {
             return ci.create_normally(logical, cache);
         }
 
-        let mut capture_flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
-            .flags(vk::PipelineCreateFlags2KHR::from_raw(
+        let mut capture_flags = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(
+            vk::PipelineCreateFlags2KHR::from_raw(
                 u64::from(ci.flags().as_raw()) | khr::PIPELINE_CREATE_2_CAPTURE_DATA,
-            ));
+            ),
+        );
         capture_flags.p_next = ci.next();
         let mut capture_ci = *ci;
         capture_ci.set_next((&raw const capture_flags).cast());

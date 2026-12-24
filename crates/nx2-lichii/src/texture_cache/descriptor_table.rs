@@ -171,7 +171,8 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             let mut expected = &expected[..];
             let mut addr = self.current_gpu_addr + first as u64 * DESCRIPTOR_SIZE as u64;
             while !expected.is_empty() {
-                let bytes = expected.len().min((DEVICE_PAGESIZE - (addr & DEVICE_PAGEMASK)) as usize);
+                let bytes =
+                    expected.len().min((DEVICE_PAGESIZE - (addr & DEVICE_PAGEMASK)) as usize);
                 let Some(host) = self.get_page_pointer(gpu_memory, addr) else {
                     return false;
                 };
@@ -239,7 +240,11 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
     }
 
     /// The new descriptor, or `None` when it is as it was read before.
-    pub fn read_if_changed_prepared(&mut self, gpu_memory: &MemoryManager, index: u32) -> Option<T> {
+    pub fn read_if_changed_prepared(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        index: u32,
+    ) -> Option<T> {
         debug_assert!(self.contains_index(index));
         let gpu_addr = self.current_gpu_addr + u64::from(index) * DESCRIPTOR_SIZE as u64;
         let page_offset = gpu_addr & DEVICE_PAGEMASK;

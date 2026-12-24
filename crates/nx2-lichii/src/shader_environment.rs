@@ -449,7 +449,10 @@ fn convert_texture_pixel_format(entry: &TICEntry) -> TexturePixelFormat {
     TexturePixelFormat(format as u32)
 }
 
-fn read_words<const N: usize>(gpu_memory: *mut MemoryManager<'static>, address: GPUVAddr) -> [u8; N] {
+fn read_words<const N: usize>(
+    gpu_memory: *mut MemoryManager<'static>,
+    address: GPUVAddr,
+) -> [u8; N] {
     let mut bytes = [0; N];
     // SAFETY: see GenericEnvironment::memory.
     unsafe { (*gpu_memory).read_block(address, &mut bytes) };
@@ -757,7 +760,8 @@ impl GenericEnvironment {
             (NULL_TEXTURE_2D_KEY, 1),
             (LOCAL_MEMORY_HIGH_SIZE_KEY, self.local_memory_high_size),
         ];
-        for (key, value) in self.cbuf_values.iter().map(|(key, value)| (*key, *value)).chain(markers)
+        for (key, value) in
+            self.cbuf_values.iter().map(|(key, value)| (*key, *value)).chain(markers)
         {
             out.extend(key.to_le_bytes());
             out.extend(value.to_le_bytes());
@@ -770,7 +774,8 @@ impl GenericEnvironment {
             out.extend(key.to_le_bytes());
             out.extend((*value as u32).to_le_bytes());
         }
-        let mut words = |words: &[u32]| words.iter().for_each(|word| out.extend(word.to_le_bytes()));
+        let mut words =
+            |words: &[u32]| words.iter().for_each(|word| out.extend(word.to_le_bytes()));
         if self.base.stage == Stage::Compute {
             words(&self.workgroup_size);
             words(&[self.shared_memory_size]);
@@ -1194,8 +1199,9 @@ impl GraphicsEnvironment {
         // slot (without a task, the mesh program is in the vertex slot).
         let mesh_slot = regs.is_mesh_enabled()
             && matches!(program, ShaderType::VertexB | ShaderType::Tessellation);
-        let tessellation = matches!(program, ShaderType::TessellationInit | ShaderType::Tessellation)
-            && sph.shader_type() == program.0;
+        let tessellation =
+            matches!(program, ShaderType::TessellationInit | ShaderType::Tessellation)
+                && sph.shader_type() == program.0;
         if !matches!(program, ShaderType::VertexB | ShaderType::Pixel)
             && !geometry
             && !mesh_slot
@@ -1217,11 +1223,8 @@ impl GraphicsEnvironment {
         env.stage_index = stage_index;
         if mesh_slot {
             let has_task = regs.is_shader_config_enabled_type(ShaderType::Tessellation);
-            let stage = if program == ShaderType::VertexB && has_task {
-                Stage::Task
-            } else {
-                Stage::Mesh
-            };
+            let stage =
+                if program == ShaderType::VertexB && has_task { Stage::Task } else { Stage::Mesh };
             env.generic.base.stage = stage;
             let reg_array = regs.reg_array();
             env.generic.base.mesh_registers = [
@@ -1568,9 +1571,15 @@ impl ComputeEnvironment {
         // QMD v3 word 50 is the high local allocation, not the Maxwell call/return stack.
         generic.local_memory_high_size = qmd.local_crs_alloc();
         generic.base.is_proprietary_driver = true;
-        generic.initialize_native_code(lowered_native, 0, false, cache_v2, &mut |bank, offset| {
-            read_native_guard_constant(kepler_compute, gpu_memory, bank, offset)
-        })?;
+        generic.initialize_native_code(
+            lowered_native,
+            0,
+            false,
+            cache_v2,
+            &mut |bank, offset| {
+                read_native_guard_constant(kepler_compute, gpu_memory, bank, offset)
+            },
+        )?;
         // The code has no header before it, where Lichii's lowering puts one.
         generic.base.start_address = 0;
         Ok(Self { generic, kepler_compute })
@@ -1935,9 +1944,7 @@ impl Environment for FileEnvironment {
         self.storage_pointer(
             make_cbuf_key(index, offset),
             index,
-            format!(
-                "Uncached storage pointer classification of cbuf {index} offset {offset:#x}"
-            ),
+            format!("Uncached storage pointer classification of cbuf {index} offset {offset:#x}"),
         )
     }
 
@@ -1973,8 +1980,10 @@ impl Environment for FileEnvironment {
             (None, Some(guess)) if cbuf_index == 0 => Ok(guess.cbuf_bank0),
             (None, Some(guess)) => Ok(guess.cbuf_other),
             // Not "constant buffer": ShaderCache tells errors that say it apart.
-            (None, None) => Err(self
-                .missing(format!("Uncached read cbuf {cbuf_index} offset {cbuf_offset:#x}"))),
+            (None, None) => {
+                Err(self
+                    .missing(format!("Uncached read cbuf {cbuf_index} offset {cbuf_offset:#x}")))
+            }
         }
     }
 
@@ -1995,8 +2004,10 @@ impl Environment for FileEnvironment {
         match (self.texture_pixel_formats.get(&handle), &self.guess) {
             (Some(format), _) => Ok(*format),
             (None, Some(guess)) => Ok(guess.pixel_format),
-            (None, None) => Err(self
-                .missing(format!("Uncached read texture pixel format of handle {handle:#x}"))),
+            (None, None) => {
+                Err(self
+                    .missing(format!("Uncached read texture pixel format of handle {handle:#x}")))
+            }
         }
     }
 
@@ -2612,10 +2623,9 @@ pub fn remove_pipelines(
     }
     let _ = fs::remove_file(&temporary);
     if !stop.stop_requested() {
-        let error = result.err().map_or_else(
-            || "the new file can't be written".to_owned(),
-            |error| error.to_string(),
-        );
+        let error = result
+            .err()
+            .map_or_else(|| "the new file can't be written".to_owned(), |error| error.to_string());
         log_error!("Failed to rewrite {name}: {error}");
         // Not again at every boot: once the file has changed.
         let _ = fs::write(&failed, size.to_le_bytes());

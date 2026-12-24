@@ -31,8 +31,7 @@ pub fn clear_writes_first_layer(regs: &Regs, layer_count: u32) -> bool {
 pub fn clear_writes_target(regs: &Regs, format: PixelFormat, gpu_addr: u64, slot: u32) -> bool {
     let surface = regs.clear_surface;
     let depth_slot = slot == CLEAR_DEPTH_SLOT || slot == CLEAR_ANY_SLOT;
-    let is_depth_target =
-        depth_slot && regs.zeta_enable != 0 && regs.zeta.address() == gpu_addr;
+    let is_depth_target = depth_slot && regs.zeta_enable != 0 && regs.zeta.address() == gpu_addr;
     let stencil_mask = regs.stencil_front_mask;
     let full_stencil = surface.s() != 0 && (stencil_mask & 0xFF) == 0xFF;
     match get_format_type(format) {

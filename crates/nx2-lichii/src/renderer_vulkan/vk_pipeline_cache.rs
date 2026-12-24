@@ -291,10 +291,7 @@ pub fn find_compute_pipeline(
 
 /// Whether a pipeline stored under `stored` serves a dispatch looking up `lookup`.
 #[must_use]
-pub fn serves_lookup(
-    stored: &ComputePipelineLookupKey,
-    lookup: &ComputePipelineLookupKey,
-) -> bool {
+pub fn serves_lookup(stored: &ComputePipelineLookupKey, lookup: &ComputePipelineLookupKey) -> bool {
     stored == lookup || *stored == any_layout_key(&lookup.key)
 }
 
@@ -499,7 +496,8 @@ fn set_xfb_varyings(info: &mut RuntimeInfo, key: &GraphicsPipelineCacheKey, devi
         return;
     }
     if device.is_ext_transform_feedback_supported() {
-        (info.xfb_varyings, info.xfb_count) = make_transform_feedback_varyings(&key.state.xfb_state);
+        (info.xfb_varyings, info.xfb_count) =
+            make_transform_feedback_varyings(&key.state.xfb_state);
     } else {
         log_warning!(
             "XFB requested in pipeline key but device lacks VK_EXT_transform_feedback; ignoring \
@@ -563,16 +561,16 @@ fn make_runtime_info(
         }
         Stage::TessellationEval => {
             info.tess_clockwise = key.state.tessellation_clockwise() != 0;
-            info.tess_primitive =
-                match tessellation::DomainType(key.state.tessellation_primitive()) {
-                    tessellation::DomainType::Isolines => TessPrimitive::Isolines,
-                    tessellation::DomainType::Triangles => TessPrimitive::Triangles,
-                    tessellation::DomainType::Quads => TessPrimitive::Quads,
-                    other => {
-                        log_critical!("Invalid tessellation domain {other:?}");
-                        TessPrimitive::Triangles
-                    }
-                };
+            info.tess_primitive = match tessellation::DomainType(key.state.tessellation_primitive())
+            {
+                tessellation::DomainType::Isolines => TessPrimitive::Isolines,
+                tessellation::DomainType::Triangles => TessPrimitive::Triangles,
+                tessellation::DomainType::Quads => TessPrimitive::Quads,
+                other => {
+                    log_critical!("Invalid tessellation domain {other:?}");
+                    TessPrimitive::Triangles
+                }
+            };
             info.tess_spacing = match tessellation::Spacing(key.state.tessellation_spacing()) {
                 tessellation::Spacing::Integer => TessSpacing::Equal,
                 tessellation::Spacing::FractionalOdd => TessSpacing::FractionalOdd,
@@ -673,10 +671,7 @@ fn make_runtime_info(
             || (stage == Stage::Geometry && has_geometry);
         if stage == Stage::Fragment {
             info.scaled_noperspective_inputs = previous_program.is_some_and(|previous| {
-                matches!(
-                    previous.stage,
-                    Stage::VertexB | Stage::TessellationEval | Stage::Geometry
-                )
+                matches!(previous.stage, Stage::VertexB | Stage::TessellationEval | Stage::Geometry)
             });
         }
         if last_pre_raster {
@@ -725,8 +720,7 @@ const fn fits_storage_buffer_set_limit(
     auxiliary_buffers: usize,
     set_limit: usize,
 ) -> bool {
-    set_limit == 0
-        || (guest_buffers <= set_limit && auxiliary_buffers <= set_limit - guest_buffers)
+    set_limit == 0 || (guest_buffers <= set_limit && auxiliary_buffers <= set_limit - guest_buffers)
 }
 
 fn spirv_bytes(code: &[u32]) -> Vec<u8> {
@@ -1553,8 +1547,10 @@ impl Drop for PipelineCache {
         if self.use_vulkan_pipeline_cache
             && !self.vulkan_pipeline_cache_filename.as_os_str().is_empty()
         {
-            self.shared
-                .serialize_vulkan_pipeline_cache(&self.vulkan_pipeline_cache_filename, CACHE_VERSION);
+            self.shared.serialize_vulkan_pipeline_cache(
+                &self.vulkan_pipeline_cache_filename,
+                CACHE_VERSION,
+            );
         }
         log_runtime_pipeline_totals();
         // After the records the serialization thread queued: its writer drains on destruction
@@ -2021,7 +2017,8 @@ impl PipelineCache {
         }
 
         let load_begin = Instant::now();
-        let base_dir = SHADER_DIR.get().map(|shader_dir| shader_dir.join(format!("{title_id:016x}")));
+        let base_dir =
+            SHADER_DIR.get().map(|shader_dir| shader_dir.join(format!("{title_id:016x}")));
         let Some(base_dir) = base_dir.filter(|dir| std::fs::create_dir_all(dir).is_ok()) else {
             log_error!("Failed to create pipeline cache directories");
             return;
@@ -2095,8 +2092,7 @@ impl PipelineCache {
             stats.torn_tail_bytes
         );
         let mut expired_sessions = Vec::new();
-        self.used_pipelines =
-            used_pipelines_from_log(&parsed.live, max_age, &mut expired_sessions);
+        self.used_pipelines = used_pipelines_from_log(&parsed.live, max_age, &mut expired_sessions);
         self.used_compute_pipelines = used_compute_pipelines_from_log(&parsed.live, max_age);
         for session in expired_sessions {
             cache_v2.writer().append(
@@ -2125,10 +2121,13 @@ impl PipelineCache {
             )
             .failed
             {
-                log_warning!("Couldn't copy the older driver pipeline cache; this one starts empty");
+                log_warning!(
+                    "Couldn't copy the older driver pipeline cache; this one starts empty"
+                );
             }
             let filename = self.vulkan_pipeline_cache_filename.clone();
-            let pipeline_cache = Arc::new(self.load_vulkan_pipeline_cache(&filename, CACHE_VERSION));
+            let pipeline_cache =
+                Arc::new(self.load_vulkan_pipeline_cache(&filename, CACHE_VERSION));
             lock(&self.shared.driver_caches).vulkan_pipeline_cache = pipeline_cache;
         }
         if boot_lock.held() && File::create(&boot_marker).is_err() {
@@ -2426,12 +2425,10 @@ fn boot_compute_job(
                     Err(error) => unreadable(&cache_v2, record, &error),
                 }
             }
-            let (load, batch) = shared.restore_compute_layouts(
-                &key,
-                candidates,
-                statistics.as_ref(),
-                &|| context.stop_requested(),
-            );
+            let (load, batch) =
+                shared.restore_compute_layouts(&key, candidates, statistics.as_ref(), &|| {
+                    context.stop_requested()
+                });
             let mut inner = state.inner();
             inner.compute_layouts += load.layouts.max(1);
             inner.incomplete.extend(load.incomplete);
@@ -2698,12 +2695,8 @@ impl PipelineCache {
         }
         let mut relinked_appends = Vec::new();
         if build_at_boot && !stale_programs.is_empty() && !stopped() {
-            relinked_appends = self.relower_stale_programs(
-                cache_v2,
-                &parsed.live,
-                &stale_programs,
-                stop_loading,
-            );
+            relinked_appends =
+                self.relower_stale_programs(cache_v2, &parsed.live, &stale_programs, stop_loading);
         }
         let replaced_records: HashSet<u64> =
             relinked_appends.iter().map(|append| append.key).collect();
@@ -2938,11 +2931,7 @@ impl PipelineCache {
             while !stopped() {
                 older_built = older_jobs.iter().filter(|job| job.ready()).count();
                 let built = state.inner().built;
-                callback(
-                    LoadCallbackStage::Build,
-                    built + older_built,
-                    total + older_jobs.len(),
-                );
+                callback(LoadCallbackStage::Build, built + older_built, total + older_jobs.len());
                 if older_built == older_jobs.len()
                     || load_begin.elapsed() >= OLDER_USED_PIPELINES_WAIT
                 {
@@ -3202,7 +3191,8 @@ fn report_new_pipeline_key(key: &GraphicsPipelineCacheKey) {
         return;
     };
     let (now, before) = (&key.state, &before.state);
-    let hex = |formats: &[u8]| formats.iter().map(|format| format!("{format:02x}")).collect::<String>();
+    let hex =
+        |formats: &[u8]| formats.iter().map(|format| format!("{format:02x}")).collect::<String>();
     let mut diffs = String::new();
     if now.raw1 != before.raw1 {
         diffs += &format!(" raw1^{:#x}", now.raw1 ^ before.raw1);
@@ -3265,8 +3255,10 @@ fn report_unsupported_mesh_pipeline(key: &GraphicsPipelineCacheKey, programs: &[
         total: u32,
     }
     static SURVEY: LazyLock<Mutex<Survey>> = LazyLock::new(Mutex::default);
-    let shaders =
-        key.unique_hashes.iter().fold(0u64, |shaders, hash| shaders.wrapping_mul(31).wrapping_add(*hash));
+    let shaders = key
+        .unique_hashes
+        .iter()
+        .fold(0u64, |shaders, hash| shaders.wrapping_mul(31).wrapping_add(*hash));
     let mut survey = lock(&SURVEY);
     if !survey.seen.insert(shaders) {
         return;
@@ -3749,8 +3741,8 @@ impl PipelineCache {
         // waiting for it (experimental; the draw may be missing for a frame or more).
         // Reads it once and logs when it is on.
         static DISCARD_NATIVE: LazyLock<bool> = LazyLock::new(|| {
-            let enabled = std::env::var("EDEN_NX2_ASYNC_DISCARD")
-                .is_ok_and(|value| value.starts_with('1'));
+            let enabled =
+                std::env::var("EDEN_NX2_ASYNC_DISCARD").is_ok_and(|value| value.starts_with('1'));
             if enabled {
                 log_info!("EDEN_NX2_ASYNC_DISCARD: native draws skip unbuilt pipelines");
             }
@@ -4091,7 +4083,8 @@ impl Shared {
         // `stage_envs`, as places in `envs`
         let mut stage_envs = [usize::MAX; MAX_SHADER_PROGRAM];
         let mut signatures: [Vec<u8>; MAX_SHADER_PROGRAM] = Default::default();
-        let mut found: [Option<Arc<StageTranslationEntry>>; MAX_SHADER_PROGRAM] = Default::default();
+        let mut found: [Option<Arc<StageTranslationEntry>>; MAX_SHADER_PROGRAM] =
+            Default::default();
         let mut all_found = !uses_vertex_a;
         let mut stage_env = 0;
         for index in 0..MAX_SHADER_PROGRAM {
@@ -4174,8 +4167,8 @@ impl Shared {
             })
         };
 
-        let mut translated: [Option<ShaderResult<(Program, Option<Vec<Read>>)>>; MAX_SHADER_PROGRAM] =
-            Default::default();
+        let mut translated: [Option<ShaderResult<(Program, Option<Vec<Read>>)>>;
+            MAX_SHADER_PROGRAM] = Default::default();
         if let Some(parallel) = parallel
             && !from_cache
         {
@@ -4202,8 +4195,10 @@ impl Shared {
             }
             if sources.len() >= 2 {
                 let begin = Instant::now();
-                let mut translations: Vec<_> =
-                    sources.iter_mut().map(|(_, source)| StageTranslation::new(source.env())).collect();
+                let mut translations: Vec<_> = sources
+                    .iter_mut()
+                    .map(|(_, source)| StageTranslation::new(source.env()))
+                    .collect();
                 translate_stages(&self.shader_jobs, &mut translations, host_info);
                 parallel.wait += begin.elapsed();
                 parallel.stages += translations.iter().map(|stage| stage.time).sum::<Duration>();
@@ -4229,8 +4224,7 @@ impl Shared {
                 if index == GEOMETRY_PROGRAM
                     && let Some(source) = layer_source_program
                 {
-                    let topology =
-                        maxwell_to_output_topology(key.state.topology());
+                    let topology = maxwell_to_output_topology(key.state.topology());
                     programs[index] =
                         generate_geometry_passthrough(host_info, &programs[source], topology)?;
                 }
@@ -4304,14 +4298,15 @@ impl Shared {
         if !from_cache {
             // Fit the set before mesh fallback chooses its auxiliary buffer bindings: cutting arrays
             // can merge descriptors, so both their element counts and their binding counts can change.
-            let stages = |programs: &[Program; MAX_SHADER_PROGRAM],
-                          limit: &dyn Fn(&[&Program]) -> ShaderResult<bool>| {
-                let stages: Vec<&Program> = (first_program..MAX_SHADER_PROGRAM)
-                    .filter(|index| is_stage(*index))
-                    .map(|index| &programs[index])
-                    .collect();
-                limit(&stages)
-            };
+            let stages =
+                |programs: &[Program; MAX_SHADER_PROGRAM],
+                 limit: &dyn Fn(&[&Program]) -> ShaderResult<bool>| {
+                    let stages: Vec<&Program> = (first_program..MAX_SHADER_PROGRAM)
+                        .filter(|index| is_stage(*index))
+                        .map(|index| &programs[index])
+                        .collect();
+                    limit(&stages)
+                };
             let textures_fit =
                 stages(&programs, &|stages| Ok(pipeline_textures_fit(stages, host_info)))?;
             if !textures_fit || layer_source_program.is_some() || mesh_unsupported {
@@ -4376,7 +4371,8 @@ impl Shared {
         }
         let defer_emission = ir_reservation.is_some();
         let mut stage_spirv: [Vec<u32>; MAX_SHADER_STAGE] = Default::default();
-        let mut deferred_runtime_infos: [Option<RuntimeInfo>; MAX_SHADER_STAGE] = Default::default();
+        let mut deferred_runtime_infos: [Option<RuntimeInfo>; MAX_SHADER_STAGE] =
+            Default::default();
         let mut deferred_translations: [Option<Arc<StageTranslationEntry>>; MAX_SHADER_STAGE] =
             Default::default();
         let mut partial_reused_stages = 0;
@@ -4504,9 +4500,8 @@ impl Shared {
         }
         // Shared with the job that emits them, which C++ gives the programs
         let programs = Arc::new(programs);
-        let infos: [Option<&Info>; MAX_SHADER_STAGE] = std::array::from_fn(|stage| {
-            is_stage(stage + 1).then(|| &programs[stage + 1].info)
-        });
+        let infos: [Option<&Info>; MAX_SHADER_STAGE] =
+            std::array::from_fn(|stage| is_stage(stage + 1).then(|| &programs[stage + 1].info));
         let emit_stages = ir_reservation.map(|reservation| {
             let (shared, programs) = (Arc::clone(self), Arc::clone(&programs));
             let emit: EmitStages = Box::new(move || {
@@ -4532,7 +4527,8 @@ impl Shared {
             emit
         });
         let mapped_pointers: evicted_pointer_slots::Slots = std::array::from_fn(|index| {
-            envs.get(stage_envs[index]).map_or_else(Vec::new, |env| env.mapped_storage_pointer_keys())
+            envs.get(stage_envs[index])
+                .map_or_else(Vec::new, |env| env.mapped_storage_pointer_keys())
         });
         let caches = self.driver_caches();
         let mut pipeline = GraphicsPipeline::new(
@@ -4542,7 +4538,8 @@ impl Shared {
             Some(&self.shader_notify),
             &self.layouts,
             self.descriptor_buffer_ring,
-            &self.build_queue(build_in_parallel, if defer_emission { deferred_ir_bytes } else { 0 }),
+            &self
+                .build_queue(build_in_parallel, if defer_emission { deferred_ir_bytes } else { 0 }),
             self.fragment_library_workers.as_ref(),
             self.fragment_library_workers.is_some().then_some(&self.graphics_libraries),
             statistics,
@@ -4644,10 +4641,8 @@ impl Shared {
         if vertex_generics & primitive_generics != 0 {
             primitive_reason = Some("a generic written both per vertex and per primitive");
         }
-        let pixel =
-            (key.unique_hashes[PIXEL_PROGRAM] != 0).then(|| &programs[PIXEL_PROGRAM].info);
-        let reads_primitive_id =
-            pixel.filter(|pixel| pixel.loads.get(Attribute::PrimitiveId));
+        let pixel = (key.unique_hashes[PIXEL_PROGRAM] != 0).then(|| &programs[PIXEL_PROGRAM].info);
+        let reads_primitive_id = pixel.filter(|pixel| pixel.loads.get(Attribute::PrimitiveId));
         let mut primitive_id_location = !0;
         if writes_primitive_id && let Some(pixel) = reads_primitive_id {
             let used = vertex_generics | primitive_generics;
@@ -4692,8 +4687,7 @@ impl Shared {
             if is_emulated(index) {
                 let storage_buffers = num_descriptors(&info.storage_buffers_descriptors);
                 let textures = num_descriptors(&info.texture_descriptors);
-                let sampled_images =
-                    num_descriptors(&info.texture_buffer_descriptors) + textures;
+                let sampled_images = num_descriptors(&info.texture_buffer_descriptors) + textures;
                 compute_storage_buffers += storage_buffers;
                 compute_sampled_images += sampled_images;
                 compute_samplers += textures;
@@ -4864,7 +4858,8 @@ fn ms(duration: Duration) -> f64 {
 
 fn format_runtime_builds(counts: &RuntimeBuildCounts) -> String {
     let classes = RUNTIME_BUILD_NAMES.iter().zip(counts.count.iter().zip(&counts.time));
-    let classes = classes.map(|(name, (count, time))| format!("{count} {name} ({:.1} ms)", ms(*time)));
+    let classes =
+        classes.map(|(name, (count, time))| format!("{count} {name} ({:.1} ms)", ms(*time)));
     classes.collect::<Vec<_>>().join(", ")
 }
 
@@ -4895,8 +4890,7 @@ fn report_runtime_pipeline(
     builds.stage_translation += stage_translation;
     // Slow builds are always logged with their shaders, to find the programs that are slow to
     // translate.
-    if !shaders.is_empty()
-        && (slow || (elapsed > Duration::from_millis(2) && builds.logged < 400))
+    if !shaders.is_empty() && (slow || (elapsed > Duration::from_millis(2) && builds.logged < 400))
     {
         builds.logged += 1;
         log_info!(
@@ -4911,8 +4905,9 @@ fn report_runtime_pipeline(
     }
     let count: u32 = builds.window.count[..TRANSLATED_BUILDS].iter().sum();
     let total: Duration = builds.window.time[..TRANSLATED_BUILDS].iter().sum();
-    let take =
-        |counter: usize| ms(Duration::from_nanos(RUNTIME_SPIRV_NS[counter].swap(0, Ordering::Relaxed)));
+    let take = |counter: usize| {
+        ms(Duration::from_nanos(RUNTIME_SPIRV_NS[counter].swap(0, Ordering::Relaxed)))
+    };
     // Shader cache v2: the GPU thread's wait for graphics stages translated at once on
     // workers, the translation time they took together, and compute SPIR-V on workers
     log_info!(
@@ -5463,9 +5458,8 @@ impl PipelineCache {
         let mut entry = match env {
             // The SPIR-V is emitted by the pipeline's job instead of here
             Ok(mut env) => {
-                let entry = self
-                    .shared
-                    .create_compute_pipeline(&lookup, &mut env, None, true, true, false);
+                let entry =
+                    self.shared.create_compute_pipeline(&lookup, &mut env, None, true, true, false);
                 if entry.pipeline.is_some()
                     && !self.pipeline_cache_filename.as_os_str().is_empty()
                     && let Some(cache_v2) = self.base.shader_cache_v2.clone()
@@ -5682,13 +5676,8 @@ impl Shared {
             )?
         } else {
             let mut kept_spirv = Vec::new();
-            let module = emit_compute_module(
-                device,
-                &self.profile,
-                &program,
-                shader_hash,
-                &mut kept_spirv,
-            )?;
+            let module =
+                emit_compute_module(device, &self.profile, &program, shader_hash, &mut kept_spirv)?;
             // The driver may compile on this thread, and the program goes before that.
             let Program { info, body, .. } = program;
             drop(body);

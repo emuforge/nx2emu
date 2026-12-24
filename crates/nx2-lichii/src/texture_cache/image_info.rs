@@ -397,8 +397,7 @@ impl ImageInfo {
             // 3D blits with more than once slice are not implemented for now
             // Render to individual slices
             info.size = Extent3D { width: config.width, height: config.height, depth: 1 };
-            info.rescaleable =
-                info.block.depth == 0 && info.size.height > RESCALE_HEIGHT_THRESHOLD;
+            info.rescaleable = info.block.depth == 0 && info.size.height > RESCALE_HEIGHT_THRESHOLD;
             info.downscaleable = info.size.height > DOWNSCALE_HEIGHT_THRESHOLD;
         }
         info
@@ -409,8 +408,7 @@ impl ImageInfo {
         let mut info = Self::default();
         let params = &config.params;
         info.format = byte_size_to_format(config.bytes_per_pixel);
-        info.r#type =
-            if params.block_size.depth() > 0 { ImageType::E3D } else { ImageType::E2D };
+        info.r#type = if params.block_size.depth() > 0 { ImageType::E3D } else { ImageType::E2D };
         info.num_samples = 1;
         info.block = Extent3D {
             width: params.block_size.width(),

@@ -254,7 +254,8 @@ impl StageCache {
         slot: usize,
     ) -> ShaderResult<Vec<u8>> {
         let mut bytes = unique_hash.to_le_bytes().to_vec();
-        let mut put = |words: &[u32]| words.iter().for_each(|word| bytes.extend(word.to_le_bytes()));
+        let mut put =
+            |words: &[u32]| words.iter().for_each(|word| bytes.extend(word.to_le_bytes()));
         put(&[
             slot as u32,
             env.shader_stage() as u32,

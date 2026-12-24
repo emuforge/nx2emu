@@ -114,7 +114,8 @@ pub fn encode_binaries(binaries: &PipelineBinaries) -> Vec<u8> {
 pub fn decode_binaries(payload: &[u8]) -> Option<PipelineBinaries> {
     let mut input = PayloadReader::new(payload);
     let pipeline_key = get_key(&mut input)?;
-    let count = input.get::<u32>().filter(|count| *count != 0 && *count <= MAX_PIPELINE_BINARIES)?;
+    let count =
+        input.get::<u32>().filter(|count| *count != 0 && *count <= MAX_PIPELINE_BINARIES)?;
     let mut binaries = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let key = get_key(&mut input)?;
@@ -308,7 +309,8 @@ impl DriverBlobStore {
                 } else {
                     DriverBlobDiscard::NoIdentity
                 };
-                let lock = FileLock::new(&pipeline_cache_lock_path(&store.file), Duration::ZERO, None);
+                let lock =
+                    FileLock::new(&pipeline_cache_lock_path(&store.file), Duration::ZERO, None);
                 let removed = if lock.busy() {
                     Err("another emulator holds it".to_owned())
                 } else {

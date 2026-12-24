@@ -95,9 +95,7 @@ pub fn retain_pending_image_downloads<Image>(
     let mut retained: Option<RetiredImage<Image>> = None;
     for downloads in std::iter::once(pending).chain(submitted.iter_mut()) {
         for download in downloads {
-            if !download.is_swizzle
-                || download.object_id != id
-                || download.retired_image.is_some()
+            if !download.is_swizzle || download.object_id != id || download.retired_image.is_some()
             {
                 continue;
             }
