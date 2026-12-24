@@ -168,7 +168,11 @@ impl fmt::Display for Counts {
         )?;
         let all = self.instructions();
         let part = sum as f64 * 100.0 / all.max(1) as f64;
-        write!(f, "{sum} of {all} instructions ({part:.3}%) were for the interpreter:")?;
+        if all == 0 {
+            write!(f, "{sum} instructions were for the interpreter:")?;
+        } else {
+            write!(f, "{sum} of {all} instructions ({part:.3}%) were for the interpreter:")?;
+        }
         interpreted.iter().take(80).try_for_each(|(op, count)| write!(f, " {op:?} {count}"))
     }
 }

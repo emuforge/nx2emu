@@ -72,8 +72,9 @@ are the safety against it: an operation goes in only together with them.
 - **A block follows the program:** over a jump to where it goes, into a function and back out of it, and on behind a
   conditional jump forward. It ends at a conditional jump back, or at the eighth conditional jump. The way out in the
   middle writes back only what has changed until there.
-- **A loop** whose last jump goes to its start, and that uses at most nine registers, keeps them in the host's for all of
-  its rounds.
+- **Registers** stay in the host's from one instruction to the next: up to nine of X and SP, and up to twelve of V. They
+  are written back where a block ends and before the interpreter's function needs them.
+- **A loop** whose last jump goes to its start, and that uses no more registers than that, keeps them for all of its rounds.
 - **Flags** are worked out only when somebody can see them. That is looked for up to eight instructions behind each way
   out, and an access to memory there counts, as it can fault.
 - **What is not translated** is done by the interpreter's function. For arithmetic and vectors, the block calls it and goes
@@ -97,8 +98,8 @@ are the safety against it: an operation goes in only together with them.
 
 - The budget ends at the same instruction. A request to halt is only seen between runs of generated code, so up to the
   whole budget later (100,000 instructions). The interpreter looks at each instruction.
-- When a store of two registers crosses into a page that does not allow it, the first part can be written already. The fault
-  and the registers are the same.
+- When a store of several registers crosses into a page that does not allow it, the first ones can be written already. The
+  fault and the registers are the same.
 - When FPCR wants small numbers to be zero, four flags of FPSR can differ: a result that became zero is also inexact, a
   small operand next to NaN or an infinite one is not told, and one that is small can bring the flags for an invalid
   operation or a division by zero. All results are the same. `nx2_jit::unsure_flags` says when.

@@ -94,8 +94,15 @@ handle is in a constant buffer. The same is true of some fields of instructions 
 - **Atomics.** 32-bit integers, and float additions through a loop of compare and exchange. Increment, decrement and float addition have no
   counterpart that every host has.
 - **Half floats and directed rounding.** Integer and 32-bit float instructions do both, so no host needs 16-bit floats. A half result is rounded once.
-- **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
-  has no such mode, integer instructions do it.
+- **Denormals.** The console's instructions each say whether they flush denormals, and a host has one mode for a module. The mode flushes when all
+  float instructions do, or when nobody can see that the others do it too (`denormals.rs`): their sources are never denormals, and
+  their results are none either or only go to what flushes them. Elsewhere, or where the host has no such mode, integer instructions flush, which takes about four for each result and each source that can be a denormal.
+- **`MUFU` and denormals.** Nothing here shows what the console does with a denormal in `MUFU`. It flushes them where the program's other instructions do,
+  which is a guess. An input that the host interpolates counts as no denormal, as the interpolation is not exact.
+- **Sines and cosines.** Programs round towards zero when they turn an angle into turns for `MUFU.SIN` and `MUFU.COS`. A product or sum that only
+  those read is rounded to the nearest: the host turns it into its own unit first, which costs more than the last bit.
+- **Exact floats or fast ones.** All of this holds with `HostProfile::exact_floats`, which the tests use. The renderer does
+  without: directed rounding is rounding to the nearest, and in a program where one instruction flushes, all do.
 - **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
   program adds the rest.
 
@@ -109,6 +116,11 @@ The console runs 32 lanes together, and programs can see that: `VOTE`, `SHFL`, t
 - **Vertex and pixel shaders** cannot have a required size: the A750 only takes one for compute. So `VOTE`, the lane's number and its masks are errors
   there, which name the instruction. In a pixel shader, `SHFL` inside of its quad and `FSWZADD` are right for any size, and are translated.
 - `BRA.DIV` and `BRA.CONV` are errors in all stages.
+- **Barriers that some lanes miss.** `BAR` waits for the lanes that still run. A host's barrier waits for all of a workgroup, and Vulkan wants all to
+  come to the same instruction. On the A750 it is not enough that lanes that have ended wait in a loop of their own: that hung, probably because its EUs run in pairs that share
+  one instruction pointer. So a program with a barrier in a loop, or one that a lane can end without, is split at its barriers (`meeting.rs`). A loop runs each lane's next part, and
+  all lanes meet behind it until none has a part left. This takes one word of shared memory more than the program asks for. The test
+  is `lanes_that_end_early`.
 
 ### Vertex and pixel shaders
 
@@ -126,7 +138,7 @@ sample mask and the depth.
 
 - **Each component is a variable of its own,** with a location and a component. `Translation::inputs` and `outputs` have a bit for each. The host's
   state has to say what vertex attributes and colours hold (`Environment::attribute` and `target`), as Vulkan wants the same kind on both sides.
-- **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. Hosts do both, so the translation multiplies by the 1/w that the host has for the position, and the program takes it out again.
+- **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. Hosts do both, so the translation multiplies by the 1/w that the host has for the position. Where the program takes that out again, the host's input stands for the whole.
 - **Instances** count from 0 in each draw, and vertices from the draw's first one, as in Lichii. The host needs `shaderDrawParameters`.
 - **One way for each location.** An input whose components are interpolated in several ways is an error. llvmpipe takes one way for a whole location.
 - **`KILL`** makes the pixel a helper: it is not drawn, and its neighbours still get values from it.
@@ -199,7 +211,7 @@ them.
 asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
 have to match the formats of the pipeline.
 
-**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
+**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `exact_floats`, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
 
 **Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
 

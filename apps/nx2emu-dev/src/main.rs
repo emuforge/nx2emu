@@ -31,7 +31,7 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                and all programs to the folder programs
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
-     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE]
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:STEP]]
                           [--no-validation] [--strict]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
                                For times, take --no-validation";
@@ -85,7 +85,9 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 rest
             }
             ["--steps", number, rest @ ..] => {
-                steps = Some(number.parse().map_err(|_| USAGE.to_owned())?);
+                let (picture, first) = number.split_once(':').unwrap_or((number, "0"));
+                let number = |text: &str| text.parse().map_err(|_| USAGE.to_owned());
+                steps = Some((number(picture)?, number(first)?));
                 rest
             }
             ["--no-validation", rest @ ..] => {

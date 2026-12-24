@@ -47,6 +47,7 @@ use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
 use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
+pub use record::Given;
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
@@ -100,6 +101,8 @@ pub struct Report {
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
     pub made: [(u64, Duration); 2],
+    /// What the card was given.
+    pub given: Given,
 }
 
 /// Counts something that began at `start`.
@@ -119,6 +122,8 @@ pub struct Step {
 }
 
 struct Telling {
+    /// How many steps are not told before the first one.
+    skip: usize,
     uses: Vec<String>,
     each: Box<dyn FnMut(Step) + Send>,
 }
@@ -276,13 +281,15 @@ impl VulkanRenderer {
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
         let made = [inner.programs.made, inner.draws.made];
-        Report { programs: inner.programs.counts(), made, ..inner.report.clone() }
+        let (draws, launches) = (inner.report.draws, inner.report.launches);
+        let given = Given { draws, launches, ..inner.recorder.given };
+        Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
     }
 
-    /// Calls `each` after each draw, clear and launch from now on, or no longer. For finding out what goes wrong in one: it
-    /// waits for the card each time.
-    pub fn tell(&self, each: Option<Box<dyn FnMut(Step) + Send>>) {
-        lock(&self.inner).telling = each.map(|each| Telling { uses: Vec::new(), each });
+    /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
+    /// finding out what goes wrong in one: it waits for the card each time.
+    pub fn tell(&self, skip: usize, each: Option<Box<dyn FnMut(Step) + Send>>) {
+        lock(&self.inner).telling = each.map(|each| Telling { skip, uses: Vec::new(), each });
     }
 
     /// Writes each program that is translated from now on to a folder: `N.bin` as the console has it, from its header on, and
@@ -340,6 +347,13 @@ impl Inner {
 
     /// Tells about a step that was done, when somebody asks.
     fn step(&mut self, what: impl FnOnce() -> String) {
+        if let Some(telling) = &mut self.telling
+            && telling.skip != 0
+        {
+            telling.skip -= 1;
+            telling.uses.clear();
+            return;
+        }
         let Some(mut telling) = self.telling.take() else { return };
         let mut target = None;
         self.run("reading a target", |inner| {
@@ -1089,6 +1103,22 @@ impl Inner {
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
             told.push(format!("  {fixed:?}"));
+            for location in (0..32).filter(|location| vertex.inputs >> (location * 4) & 0xf != 0) {
+                let register = regs.get(0x1160 + location * 4);
+                let stream = register as usize & 0x1f;
+                let at = regs.address(0x1c04 + stream * 16);
+                let mut first = [0; 16];
+                let place = state.translate(GpuVa(at.0 + u64::from(register >> 7 & 0x3fff)));
+                if let Some((place, left)) = place.filter(|place| place.1 >= 16)
+                    && self.buffers.has(place, left.min(16))
+                {
+                    self.buffers.peek(place, &mut first);
+                }
+                told.push(format!(
+                    "  attribute {location}: {register:#010x}, stream {:#x?} at {at:x?}, {first:x?}",
+                    regs.get(0x1c00 + stream * 16)
+                ));
+            }
         }
         let mut key = Key {
             programs: [Some(vertex.id), pixel.as_ref().map(|pixel| pixel.id)],

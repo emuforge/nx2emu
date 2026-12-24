@@ -4,10 +4,12 @@
 //! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
 #![forbid(unsafe_code)]
 
+mod denormals;
 pub mod eval;
 pub mod ir;
 pub mod isa;
 pub mod lift;
+mod meeting;
 mod pointers;
 mod spirv;
 mod structure;
@@ -142,6 +144,11 @@ pub struct HostProfile {
     /// 32-bit floats keep the sign of zero, infinities and what is not a number
     /// (`shaderSignedZeroInfNanPreserveFloat32`).
     pub special_floats_kept: bool,
+    /// Small numbers, and roundings other than to the nearest, are those of the console in every bit. That takes many
+    /// operations for each of the console's. Without it, a sum or a product is one operation of the host, roundings are to
+    /// the nearest (as in Lichii), and small numbers are zero in the whole program when any instruction says so (Lichii
+    /// leaves that case to the host).
+    pub exact_floats: bool,
     /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
     pub storage_alignment: u32,
     /// Task and mesh programs read their buffers by address, for drivers that lose the descriptor sets of these stages. See
@@ -269,7 +276,7 @@ pub fn translate(
     {
         return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
     }
-    let program = lift::lift(stage, environment)?;
+    let program = lift::lift(stage, environment, host.exact_floats)?;
     let pointers = pointers::find(&program, environment)?;
     let kinds = spirv::Kinds::of(stage, &program, environment);
     let layout = spirv::Layout::of(stage, environment)?;

@@ -544,6 +544,10 @@ pub struct MemoryUse {
     pub held: u64,
     /// What of it is in use.
     pub used: u64,
+    /// What of that is in use by buffers. The rest is images.
+    pub buffers: u64,
+    /// Memory that the processor sees, for uploads and for reading back.
+    pub staging: u64,
     /// What this program uses, as the driver counts it. `None` when the driver does not say.
     pub driver: Option<u64>,
     /// What this program can use before things get slow, as the driver estimates it.

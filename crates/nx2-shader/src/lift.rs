@@ -4,6 +4,7 @@ use crate::ir::{
     Atomic, Block, End, Function, Input, Op, Program, Reduction, Rounding, Space, Value, Vote,
 };
 use crate::isa::{self, Field, Instruction, Op as Code};
+use crate::meeting::meet;
 use crate::{Environment, Error, Stage};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -288,8 +289,12 @@ fn walk(
     Ok(Some(reached))
 }
 
-/// Reads a program from its entry.
-pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
+/// Reads a program from its entry. `exact` is [`crate::HostProfile::exact_floats`].
+pub fn lift(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    exact: bool,
+) -> Result<Program, Error> {
     let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
     for &site @ (calls, offset) in reached.code.keys() {
@@ -379,6 +384,9 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
         guard: Value(0),
         stage,
         header: *environment.header(),
+        exact,
+        unsaid: Vec::new(),
+        directed: Vec::new(),
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -489,6 +497,11 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
         }
     }
     lift.program.clean();
+    lift.round_simply();
+    lift.settle_denormals();
+    if stage == Stage::Compute {
+        meet(&mut lift.program);
+    }
     Ok(lift.program)
 }
 
@@ -522,9 +535,23 @@ struct Lift {
     guard: Value,
     stage: Stage,
     header: [u32; 32],
+    exact: bool,
+    /// Operations on floats for which nothing says whether they flush denormals.
+    unsaid: Vec<Value>,
+    /// Results with a directed rounding, and instructions outside of the program that round them to the nearest.
+    directed: Vec<(Value, Value)>,
 }
 
 impl Lift {
+    /// An operation on floats that flushes denormals when the program's other instructions do.
+    fn follow(&mut self, op: Op, arguments: &[Value]) -> Value {
+        let value = self.emit(op, arguments);
+        if value.index() + 1 == self.program.instructions.len() {
+            self.unsaid.push(value);
+        }
+        value
+    }
+
     fn emit(&mut self, op: Op, arguments: &[Value]) -> Value {
         self.program.emit(self.block, op, arguments)
     }
@@ -1033,6 +1060,10 @@ impl Lift {
                 let flush = flush || zero_wins;
                 let mut a = self.float(instruction, Field::A)?;
                 let b = self.float(instruction, Field::B)?;
+                if let (false, false, Some(input)) = (fused, scaled, self.over_w(a, b)) {
+                    let value = self.saturate(instruction, input);
+                    return self.write(instruction, &[value]);
+                }
                 if scaled {
                     let scale = match instruction.named(Field::Scale) {
                         Some("D2") => 0.5_f32,
@@ -1105,8 +1136,9 @@ impl Lift {
                     _ => return Err(unsupported()),
                 };
                 let x = self.float(instruction, Field::B)?;
+                // A guess: nothing here shows what the console does with a denormal.
                 let op = Op::FloatFunction { function, flush: false };
-                let value = self.emit(op, &[x]);
+                let value = self.follow(op, &[x]);
                 self.write(instruction, &[value])?;
             }
             Code::Frnd => {

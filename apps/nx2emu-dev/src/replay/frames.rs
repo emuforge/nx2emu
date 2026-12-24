@@ -9,7 +9,7 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Messages, Options, Report, Step, VulkanRenderer};
+use nx2_vk::{Given, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -28,30 +28,35 @@ struct Pictures {
     files: Sender<(PathBuf, Frame)>,
     count: usize,
     start: Instant,
+    /// What the card had been given at the last picture.
+    given: Given,
     report: Arc<Mutex<Report>>,
     folder: PathBuf,
     /// The picture whose steps are told, and the folder for them.
-    steps: Option<usize>,
+    steps: Option<(usize, usize)>,
 }
 
 impl Pictures {
     /// Tells the steps of the next picture when it is the wanted one.
     fn next(&self, renderer: &VulkanRenderer, number: usize) {
-        let Some(wanted) = self.steps else { return };
+        let Some((wanted, first)) = self.steps else { return };
         if number != wanted {
-            return renderer.tell(None);
+            return renderer.tell(0, None);
         }
-        let (folder, mut count) = (self.folder.clone(), 0);
-        renderer.tell(Some(Box::new(move |step: Step| {
-            println!("step {count}: {}", step.what);
-            step.uses.iter().for_each(|line| println!("{line}"));
-            if let Some(target) = step.target
-                && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
-            {
-                println!("{why}");
-            }
-            count += 1;
-        })));
+        let (folder, mut count) = (self.folder.clone(), first);
+        renderer.tell(
+            first,
+            Some(Box::new(move |step: Step| {
+                println!("step {count}: {}", step.what);
+                step.uses.iter().for_each(|line| println!("{line}"));
+                if let Some(target) = step.target
+                    && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
+                {
+                    println!("{why}");
+                }
+                count += 1;
+            })),
+        );
     }
 }
 
@@ -73,6 +78,16 @@ impl Watcher for Pictures {
             }
             None => println!("picture {number}: after {at:.3} s, nothing is shown"),
         }
+        let given = renderer.report().given;
+        println!("  {:?}", given - std::mem::replace(&mut self.given, given));
+        let memory = renderer.memory_use();
+        let parts = [memory.held, memory.used, memory.buffers, memory.staging];
+        let [held, used, buffers, staging] = parts.map(|bytes| bytes >> 20);
+        let driver = memory.driver.unwrap_or(0) >> 20;
+        println!(
+            "  MiB on the card: {held} held, {used} used, {buffers} of it buffers; {staging} staging; \
+             {driver} for the driver"
+        );
         self.count += 1;
         self.next(renderer, self.count);
     }
@@ -83,14 +98,14 @@ impl Watcher for Pictures {
 
 /// Runs the recording, with the validation layer where there is one and it is wanted. The renderer's log and the layer's
 /// messages are printed.
-/// With `steps`, each draw, clear and launch before the picture with that number is printed, too, and has a picture of its
-/// target.
+/// With `steps`, a picture's number and a step's, each draw, clear and launch from that step on before that picture is
+/// printed, too, and has a picture of its target.
 pub fn frames(
     file: &Path,
     strict: bool,
     folder: &Path,
     card: Option<&str>,
-    steps: Option<usize>,
+    steps: Option<(usize, usize)>,
     validation: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
@@ -112,8 +127,15 @@ pub fn frames(
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
             let (files, folder, report) = (files.clone(), folder.clone(), counts.clone());
-            let pictures =
-                Pictures { files, count: 0, start: Instant::now(), report, folder, steps };
+            let pictures = Pictures {
+                files,
+                count: 0,
+                start: Instant::now(),
+                report,
+                folder,
+                steps,
+                given: Given::default(),
+            };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
     );
@@ -134,6 +156,7 @@ pub fn print(report: &Report) {
     println!("images dropped to have room: {}", report.dropped);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
+    println!("{:?}", report.given);
     let mut again = report.loaded.clone();
     again.retain(|_, count| *count > 1);
     for (title, counts) in [
