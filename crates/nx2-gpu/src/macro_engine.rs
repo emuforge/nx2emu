@@ -331,3 +331,36 @@ impl mme::Host for Host<'_, '_> {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The two tests of turing_macro_ram.cpp of Lichii.
+
+    #[test]
+    fn uploads_reach_entry_points_past_instruction_0x1000_and_nothing_behind_the_code() {
+        let mut macros = Macros::default();
+        let loaded = |macros: &mut Macros, start| {
+            macros.clear_code(start);
+            (macros.next, macros.set(macros.next, 0xabc0))
+        };
+        assert_eq!(loaded(&mut macros, 0x1010), (0x3030, true));
+        assert_eq!(loaded(&mut macros, 0x1018), (0x3048, true));
+        // Three times the last one is more than 32 bits have.
+        assert_eq!(loaded(&mut macros, 0x2aab), (CODE_WORDS, false));
+        assert_eq!(loaded(&mut macros, 0x5555_5556), (CODE_WORDS, false));
+    }
+
+    #[test]
+    fn reductions_have_32_or_64_bits() {
+        let narrow =
+            |way, is_signed, current, operand| reduce(way, is_signed, current, operand, false);
+        assert_eq!([0, 1, 2].map(|way| narrow(way, false, 10, 25)), [35, 10, 25]);
+        assert_eq!([1, 2].map(|way| narrow(way, true, 0xffff_ffff, 1)), [0xffff_ffff, 1]);
+        assert_eq!([4, 5].map(|current| narrow(3, false, current, 5)), [5, 0]);
+        assert_eq!([0, 4].map(|current| narrow(4, false, current, 5)), [5, 3]);
+        assert_eq!([5, 6, 7].map(|way| narrow(way, false, 0xf0, 0x3c)), [0x30, 0xfc, 0xcc]);
+        assert_eq!(reduce(0, false, 0x1_0000_0000, 7, true), 0x1_0000_0007);
+    }
+}
