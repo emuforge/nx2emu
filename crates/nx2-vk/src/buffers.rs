@@ -107,6 +107,12 @@ impl Buffers {
         self.drawn.get(first).is_some_and(|drawn| drawn.start < range.end)
     }
 
+    /// Lets nothing count as drawn, or what did before. An image is written back this way when another one has something newer
+    /// in the same blocks: it writes only its pixels, and leaves the bytes between them as they are.
+    pub fn swap_drawn(&mut self, drawn: &mut Vec<Range<u64>>) {
+        std::mem::swap(&mut self.drawn, drawn);
+    }
+
     /// What images have that memory does not, from now on.
     pub fn set_drawn(&mut self, mut all: Vec<Range<u64>>) {
         all.sort_unstable_by_key(|range| range.start);

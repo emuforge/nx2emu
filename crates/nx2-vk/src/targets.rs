@@ -520,7 +520,7 @@ impl Targets {
     }
 
     /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
-    /// something that memory does not have.
+    /// something that memory does not have, but for those that the same commands wrote.
     pub fn draw_to(&mut self, index: Index) {
         self.set_only_here(index, true);
         let target = &self.list[index.0];
@@ -530,7 +530,8 @@ impl Targets {
         let (place, near) = (target.place.clone(), target.near.clone());
         for other in near {
             let target = &mut self.list[other];
-            if target.sparse.is_some() || !target.stale {
+            let is_newer = self.owners.contains(&other);
+            if !is_newer && (target.sparse.is_some() || !target.stale) {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
@@ -554,10 +555,19 @@ impl Targets {
 
     /// Memory of the range was written, and not by drawing.
     pub fn written(&mut self, range: &Range<u64>) {
+        self.written_from(range, None);
+    }
+
+    /// The same for what an image wrote when it was stored. Another one that has something newer stays as it is: the blocks of
+    /// both have some of the same bytes, but only bytes that are not in the pixels of the first.
+    pub fn written_from(&mut self, range: &Range<u64>, from: Option<Index>) {
         for block in range.start / BLOCK..range.end.div_ceil(BLOCK) {
             let start = range.start.max(block * BLOCK);
             let part = start..range.end.min((block + 1) * BLOCK);
             for &index in self.blocks.get(&block).into_iter().flatten() {
+                if from.is_some_and(|from| from.0 != index) && self.owners.contains(&index) {
+                    continue;
+                }
                 self.list[index].written(&part);
             }
         }

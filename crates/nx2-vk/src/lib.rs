@@ -450,7 +450,11 @@ impl Inner {
         self.targets.set_only_here(index, false);
         self.note_owners();
         let target = self.targets.target(index);
-        let is_stored = match target.store(&mut self.recorder, &mut self.buffers) {
+        let mut drawn = Vec::new();
+        self.buffers.swap_drawn(&mut drawn);
+        let stored = target.store(&mut self.recorder, &mut self.buffers);
+        self.buffers.swap_drawn(&mut drawn);
+        let is_stored = match stored {
             Ok(is_stored) => is_stored,
             Err(why) => {
                 // Only the image has them still.
@@ -462,7 +466,11 @@ impl Inner {
         let name = shape.name();
         if is_stored {
             *self.report.stored.entry(name).or_default() += 1;
-            self.spread();
+            for range in self.buffers.changes() {
+                // The guest can have written elsewhere in the meantime.
+                let is_ours = self.targets.target(index).place.touches(&range);
+                self.targets.written_from(&range, is_ours.then_some(index));
+            }
             self.targets.target(index).is_current();
         } else {
             self.say(format!("graphics card: {name} is not written to guest memory yet"));
