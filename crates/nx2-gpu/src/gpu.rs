@@ -164,6 +164,8 @@ impl fmt::Display for Hold {
 /// Programs of the macro engine, and where they start.
 struct Macros {
     code: Vec<u32>,
+    /// The word of the code that is loaded next.
+    next: usize,
     starts: Vec<u32>,
     /// The compute class uses the 3D class's programs, or starts, until it loads its own.
     own_code: bool,
@@ -173,7 +175,7 @@ struct Macros {
 impl Default for Macros {
     fn default() -> Self {
         let (code, starts) = (vec![0; CODE_WORDS], vec![0; STARTS]);
-        Self { code, starts, own_code: false, own_starts: false }
+        Self { code, next: 0, starts, own_code: false, own_starts: false }
     }
 }
 
@@ -1072,16 +1074,22 @@ impl Context<'_> {
         let ram = self.register(class, 0x156) as usize;
         let at = self.address(class, 0x154, 0x155);
         match method {
+            // An instruction has three words, and the pointer counts instructions.
+            0x45 => {
+                let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
+                macros.next = (value as usize).saturating_mul(3);
+            }
             0x46 | 0x48 => {
-                let pointer = &mut self.channel.registers[class as usize][usize::from(method) - 1];
-                let place = *pointer as usize;
-                *pointer = pointer.wrapping_add(1);
                 let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
                 let to = if method == 0x46 {
                     macros.own_code = true;
-                    macros.code.get_mut(place)
+                    macros.next += 1;
+                    macros.code.get_mut(macros.next - 1)
                 } else {
                     macros.own_starts = true;
+                    let pointer = &mut self.channel.registers[class as usize][0x47];
+                    let place = *pointer as usize;
+                    *pointer = pointer.wrapping_add(1);
                     macros.starts.get_mut(place)
                 };
                 match to {
@@ -1756,7 +1764,7 @@ mod tests {
             out: [(5, 3), (0, 4)],
             ..IDLE
         };
-        let mut code = vec![6];
+        let mut code = vec![2];
         code.extend(start.words().into_iter().chain(IDLE.words()));
         let load = 5 << 29 | (code.len() as u32) << 16 | 0x45;
         list(
