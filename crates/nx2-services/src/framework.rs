@@ -283,7 +283,7 @@ impl<T: Interface> Session for Open<T> {
         let pointers =
             request.buffers.iter().filter(|b| b.pointer && b.direction == Direction::Out);
         let written = vec![0; pointers.count()];
-        let mut call = Call { request, kernel, journal: &self.journal, written };
+        let mut call = Call { request, kernel, journal: &self.journal, written, later: None };
         match handler(&mut self.object, &mut call) {
             Ok(mut reply) => {
                 debug_assert_eq!(
@@ -296,7 +296,13 @@ impl<T: Interface> Session for Open<T> {
                 // Zeros up to a whole word, so that no byte of the request is left in the message.
                 reply.data.resize(reply.data.len().next_multiple_of(4), 0);
                 reply.pointer_sizes = call.written;
-                Outcome::Reply(reply)
+                match call.later {
+                    None => Outcome::Reply(reply),
+                    Some(work) => Outcome::Later(Box::new(move || match work() {
+                        Ok(()) => reply,
+                        Err(code) => Reply::error(code),
+                    })),
+                }
             }
             Err(Halt::Error(code)) => Outcome::Reply(Reply::error(code)),
             Err(Halt::Wait(event)) => Outcome::Pending(event),
@@ -309,6 +315,23 @@ impl<T: Interface> Session for Open<T> {
     }
 }
 
+/// Writes `size` bytes from `address` on in parts, each as `give` makes it for its place.
+fn fill(
+    memory: &AddressSpace,
+    address: VAddr,
+    size: u64,
+    mut give: impl FnMut(u64, &mut [u8]) -> Result<(), ResultCode>,
+) -> Result<(), ResultCode> {
+    let mut part = vec![0; size.min(PART) as usize];
+    for at in (0..size).step_by(PART as usize) {
+        let part = &mut part[..(size - at).min(PART) as usize];
+        give(at, part)?;
+        let to = VAddr(address.0.wrapping_add(at));
+        memory.copy_in(to, part).map_err(|_| results::BAD_MEMORY)?;
+    }
+    Ok(())
+}
+
 /// A request while it is answered.
 pub struct Call<'a> {
     /// The message.
@@ -318,6 +341,7 @@ pub struct Call<'a> {
     /// The log.
     pub journal: &'a Journal,
     written: Vec<u64>,
+    later: Option<Box<dyn FnOnce() -> Result<(), ResultCode> + Send>>,
 }
 
 impl<'a> Call<'a> {
@@ -429,24 +453,42 @@ impl<'a> Call<'a> {
         size: u64,
         mut give: impl FnMut(&Self, u64, &mut [u8]) -> Result<(), ResultCode>,
     ) -> Result<(), ResultCode> {
+        let Some(address) = self.filled(index, size)? else { return Ok(()) };
+        fill(self.memory(), address, size, |at, part| give(self, at, part))
+    }
+
+    /// The same, for what can take long: `give` runs after the command, on another thread, when it is much. The answer that
+    /// the command gives waits for it, and an error of `give` takes its place.
+    pub fn fill_later(
+        &mut self,
+        index: usize,
+        size: u64,
+        give: impl FnMut(u64, &mut [u8]) -> Result<(), ResultCode> + Send + 'static,
+    ) -> Result<(), ResultCode> {
+        /// Less than this is read faster than another thread wakes up.
+        const MUCH: u64 = 16 << 10;
+        let Some(address) = self.filled(index, size)? else { return Ok(()) };
+        if size < MUCH {
+            return fill(self.memory(), address, size, give);
+        }
+        let memory = self.memory().clone();
+        self.later = Some(Box::new(move || fill(&memory, address, size, give)));
+        Ok(())
+    }
+
+    /// Where a buffer is that gets `size` bytes. Notes that in the answer.
+    fn filled(&mut self, index: usize, size: u64) -> Result<Option<VAddr>, ResultCode> {
         let picked = self.pick(true, index);
         if picked.map_or(0, |(_, b)| b.size) < size {
             return Err(results::TOO_SHORT);
         }
-        let Some((place, buffer)) = picked else { return Ok(()) };
-        let mut part = vec![0; size.min(PART) as usize];
-        for at in (0..size).step_by(PART as usize) {
-            let part = &mut part[..(size - at).min(PART) as usize];
-            give(self, at, part)?;
-            let to = VAddr(buffer.address.0.wrapping_add(at));
-            self.memory().copy_in(to, part).map_err(|_| results::BAD_MEMORY)?;
-        }
+        let Some((place, buffer)) = picked else { return Ok(None) };
         if buffer.pointer
             && let Some(written) = self.written.get_mut(place)
         {
             *written = size;
         }
-        Ok(())
+        Ok(Some(buffer.address))
     }
 
     /// Writes a buffer from its start. It has to be large enough.
