@@ -15,6 +15,7 @@
 
 pub mod capture;
 pub mod cityhash;
+pub mod gpu_memory;
 pub mod log;
 pub mod pipeline_cache_files;
 pub mod shader_info;
@@ -34,7 +35,6 @@ use nx2_gpu::engines::maxwell_3d::regs::{self as maxwell, SamplerBinding, Shader
 use nx2_gpu::engines::maxwell_3d::{
     EngineHint, HLEReplacementAttributeType, Maxwell3D, RootTables,
 };
-use nx2_gpu::memory_manager::MemoryManager;
 
 use self::capture::{
     CaptureResult, Instruction, LoweredNativeCode, NativeLoweringInputs, ProgramCaptureState,
@@ -42,6 +42,7 @@ use self::capture::{
     verify_trap_guards,
 };
 use self::cityhash::city_hash64;
+use self::gpu_memory::MemoryManager;
 use self::log::{log_debug, log_error, log_info, log_warning};
 use self::pipeline_cache_files::{
     FileLock, PIPELINE_CACHE_LOCK_WAIT, PIPELINE_CACHE_MAGIC, pipeline_cache_lock_path, with_suffix,
@@ -51,6 +52,9 @@ use self::shader_info::{
 };
 use crate::cache_types::GPUVAddr;
 use crate::shader_cache::shader_cache_v2;
+use crate::shader_cache::shader_stage_translation::{
+    can_flush_texture_pool, texture_pool_bytes, texture_pool_last_address,
+};
 use crate::surface::{PixelFormat, is_pixel_format_integer};
 use crate::texture_cache::format_lookup_table::pixel_format_from_texture_info;
 use crate::textures::texture::{
@@ -445,7 +449,7 @@ fn convert_texture_pixel_format(entry: &TICEntry) -> TexturePixelFormat {
     TexturePixelFormat(format.0)
 }
 
-fn read_words<const N: usize>(gpu_memory: *mut MemoryManager, address: GPUVAddr) -> [u8; N] {
+fn read_words<const N: usize>(gpu_memory: *mut MemoryManager<'static>, address: GPUVAddr) -> [u8; N] {
     let mut bytes = [0; N];
     // SAFETY: see GenericEnvironment::memory.
     unsafe { (*gpu_memory).read_block(address, &mut bytes) };
@@ -457,7 +461,7 @@ fn read_words<const N: usize>(gpu_memory: *mut MemoryManager, address: GPUVAddr)
 /// of once per instruction. An instruction that is not inside a fully mapped page is left to the
 /// caller.
 struct NativeInstructionReader<'a> {
-    gpu_memory: &'a mut MemoryManager,
+    gpu_memory: &'a mut MemoryManager<'static>,
     page: Vec<u8>,
     page_begin: GPUVAddr,
     page_end: GPUVAddr,
@@ -466,7 +470,7 @@ struct NativeInstructionReader<'a> {
 impl<'a> NativeInstructionReader<'a> {
     const PAGE_SIZE: GPUVAddr = 0x1000;
 
-    fn new(gpu_memory: &'a mut MemoryManager) -> Self {
+    fn new(gpu_memory: &'a mut MemoryManager<'static>) -> Self {
         let page = vec![0; Self::PAGE_SIZE as usize];
         Self { gpu_memory, page, page_begin: 0, page_end: 0 }
     }
@@ -505,6 +509,12 @@ impl<'a> NativeInstructionReader<'a> {
     }
 }
 
+/// An environment keeps a pointer where C++ keeps one. It is followed only while the lookup or the build that made it runs,
+/// or until `detach_from_live_state`.
+fn erase(gpu_memory: &mut MemoryManager<'_>) -> *mut MemoryManager<'static> {
+    std::ptr::from_mut(gpu_memory).cast()
+}
+
 /// `ReadTrapGuardConstant`: only a compute launch has an answer.
 type TrapGuardReader<'a> = &'a mut dyn FnMut(u32, u32) -> Option<u32>;
 
@@ -516,7 +526,8 @@ pub struct GenericEnvironment {
     lowered_native: Option<Arc<LoweredNativeCode>>,
     program_record: Option<Arc<shader_cache_v2::ProgramRecord>>,
 
-    gpu_memory: *mut MemoryManager,
+    /// Its lifetime is that of the lookup or build that made the environment, see `erase`.
+    gpu_memory: *mut MemoryManager<'static>,
     program_base: GPUVAddr,
 
     code: Vec<u64>,
@@ -560,7 +571,11 @@ impl Default for GenericEnvironment {
 }
 
 impl GenericEnvironment {
-    fn new(gpu_memory: *mut MemoryManager, program_base: GPUVAddr, start_address: u32) -> Self {
+    fn new(
+        gpu_memory: *mut MemoryManager<'static>,
+        program_base: GPUVAddr,
+        start_address: u32,
+    ) -> Self {
         Self {
             base: EnvironmentBase { start_address, ..EnvironmentBase::default() },
             native_source_size: 0,
@@ -593,7 +608,7 @@ impl GenericEnvironment {
         }
     }
 
-    fn memory(&self) -> &mut MemoryManager {
+    fn memory(&self) -> &mut MemoryManager<'static> {
         // SAFETY: the memory of a channel outlives the environments of its draws, and the thread of the graphics processor
         // makes no other use of it while one of them reads.
         unsafe { &mut *self.gpu_memory }
@@ -1156,7 +1171,7 @@ fn read_root_table(tables: &RootTables, cbuf_offset: u32) -> ShaderResult<u32> {
 impl GraphicsEnvironment {
     pub fn new(
         maxwell3d: &mut Maxwell3D,
-        gpu_memory: &mut MemoryManager,
+        gpu_memory: &mut MemoryManager<'_>,
         program: ShaderType,
         program_base: GPUVAddr,
         start_address: u32,
@@ -1164,12 +1179,13 @@ impl GraphicsEnvironment {
         cache_v2: Option<&shader_cache_v2::Cache>,
     ) -> ShaderResult<Self> {
         let mut env = Self {
-            generic: GenericEnvironment::new(gpu_memory, program_base, start_address),
+            generic: GenericEnvironment::new(erase(gpu_memory), program_base, start_address),
             maxwell3d,
             ..Self::default()
         };
         let regs = &maxwell3d.regs;
-        let header = |address| ProgramHeader::from_bytes(&read_words(gpu_memory, address));
+        let live_memory = env.generic.gpu_memory;
+        let header = |address| ProgramHeader::from_bytes(&read_words(live_memory, address));
         let sph = header(program_base + u64::from(start_address));
         env.generic.base.sph = sph;
         env.generic.texture_bound = regs.bindless_texture_const_buffer_slot;
@@ -1277,9 +1293,9 @@ impl GraphicsEnvironment {
         let tex_pool_snapshot = match tex_pool_snapshot {
             Some(snapshot) => snapshot,
             None => {
-                let pool_bytes = translate::texture_pool_bytes(header_limit);
-                let pool_last = translate::texture_pool_last_address(header_address, header_limit);
-                if !translate::can_flush_texture_pool(header_limit)
+                let pool_bytes = texture_pool_bytes(header_limit);
+                let pool_last = texture_pool_last_address(header_address, header_limit);
+                if !can_flush_texture_pool(header_limit)
                     || !pool_last.is_some_and(|last| gpu_memory.is_within_gpu_address_range(last))
                 {
                     return false;
@@ -1536,13 +1552,13 @@ impl Default for ComputeEnvironment {
 impl ComputeEnvironment {
     pub fn new(
         kepler_compute: &mut KeplerCompute,
-        gpu_memory: &mut MemoryManager,
+        gpu_memory: &mut MemoryManager<'_>,
         program_base: GPUVAddr,
         start_address: u32,
         lowered_native: Option<Arc<LoweredNativeCode>>,
         cache_v2: Option<&shader_cache_v2::Cache>,
     ) -> ShaderResult<Self> {
-        let mut generic = GenericEnvironment::new(gpu_memory, program_base, start_address);
+        let mut generic = GenericEnvironment::new(erase(gpu_memory), program_base, start_address);
         let qmd = &kepler_compute.launch_description;
         generic.base.stage = Stage::Compute;
         generic.local_memory_size = qmd.local_pos_alloc() + qmd.local_crs_alloc();
@@ -1574,7 +1590,7 @@ impl ComputeEnvironment {
 
 pub fn read_native_guard_constant(
     compute: &KeplerCompute,
-    memory: &mut MemoryManager,
+    memory: &mut MemoryManager<'_>,
     bank: u32,
     offset: u32,
 ) -> Option<u32> {
