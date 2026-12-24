@@ -231,7 +231,7 @@ impl Block {
     /// The low eight bytes of XMM0 become the lower half of Vd, or the upper one without a change of the other.
     fn set_half(&mut self, d: u32, upper: bool) {
         if upper {
-            self.load_vector(1, 8, Self::v(d, 0));
+            self.get(1, d, 0, 8);
             self.packed(0x6c, 1, 0);
             self.set_v(d, 1);
         } else {
@@ -277,7 +277,7 @@ impl Block {
         let (u, scalar) = (bit(word, 29), bit(word, 28));
         let scale = bits(word, 22, 2);
         let size = if bit(word, 30) && !scalar { 16 } else { 8 };
-        self.load_vector(0, size, Self::v(n, 0));
+        self.get(0, n, 0, size);
         let second = matches!(
             op,
             Op::AddSub
@@ -296,7 +296,7 @@ impl Block {
                 | Op::Qadd
         );
         if second {
-            self.load_vector(1, size, Self::v(m, 0));
+            self.get(1, m, 0, size);
         }
         match op {
             Op::Qadd => {
@@ -395,7 +395,7 @@ impl Block {
                 self.extreme(false, u, scale, 2, 1);
                 self.subtract_lanes(scale, 0, 2);
                 if op == Op::Aba {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     self.add_lanes(scale, 0, 1);
                 }
             }
@@ -408,7 +408,7 @@ impl Block {
                     } else {
                         (m, 4 * (high << 1 | low >> 1))
                     };
-                    self.load_vector(1, 4, Self::v(m, at & !3));
+                    self.get(1, m, at & !3, 4);
                     if at & 2 != 0 {
                         self.shift_lanes(2, RIGHT, 1, 16);
                     }
@@ -416,7 +416,7 @@ impl Block {
                 }
                 self.multiply(scale, 0, 1);
                 if matches!(op, Op::MlaMls | Op::MlaMlsElement) {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     if if element { bit(word, 14) } else { u } {
                         self.subtract_lanes(scale, 1, 0);
                     } else {
@@ -453,13 +453,13 @@ impl Block {
                 self.shuffled(0, shuffle(|n| Some(n ^ (group - (1 << scale)))));
             }
             Op::Xtn => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shuffled(0, Self::narrow_mask(scale, false));
                 return self.set_half(d, bit(word, 30));
             }
             Op::Qxtn | Op::Qxtun => {
                 self.clobber();
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.copy(2, 0);
                 let unsigned = bit(word, 29);
                 if op == Op::Qxtn && unsigned {
@@ -483,7 +483,7 @@ impl Block {
                 return self.set_half(d, bit(word, 30));
             }
             Op::AddpScalar => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shuffle_words(1, 0, 0x4e);
                 self.packed(0xd4, 0, 1);
             }
@@ -621,7 +621,7 @@ impl Block {
             };
             return self.packed(opcode, 0, 1);
         }
-        self.load_vector(2, size, Self::v(d, 0));
+        self.get(2, d, 0, size);
         if kind == 1 {
             // Vd says where Vn is taken, and where Vm.
             self.packed(0xef, 0, 1);
@@ -645,7 +645,7 @@ impl Block {
         let lane = 8 << scale;
         match op {
             Op::Shrn => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shift_lanes(scale + 1, RIGHT, 0, 2 * lane - number);
                 self.shuffled(0, Self::narrow_mask(scale, false));
                 return self.set_half(d, bit(word, 30));
@@ -654,7 +654,7 @@ impl Block {
                 let by = number - lane;
                 self.shift_lanes(scale, LEFT, 0, by);
                 if bit(word, 29) && by != 0 {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     let low = u64::MAX >> (64 - by);
                     let mask = (0..64 / lane).fold(0, |all, n| all | low << (n * lane));
                     self.constant(2, (mask, mask));
@@ -680,7 +680,7 @@ impl Block {
                     self.add_lanes(scale, 0, 1);
                 }
                 if matches!(op, Op::SraImm | Op::RsraImm) {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     self.add_lanes(scale, 0, 1);
                 }
             }
@@ -698,9 +698,9 @@ impl Block {
             scale = bits(word, 16, 7).ilog2() - 3;
         }
         if op == Op::AddSubWide {
-            self.load_vector(0, 16, Self::v(n, 0));
+            self.get(0, n, 0, 16);
         } else {
-            self.load_vector(0, 8, Self::v(n, half));
+            self.get(0, n, half, 8);
             self.widen(scale, u, 0);
         }
         if matches!(op, Op::Shll2 | Op::Shll) {
@@ -711,7 +711,7 @@ impl Block {
             }
             return self.set_v(d, 0);
         }
-        self.load_vector(1, 8, Self::v(m, half));
+        self.get(1, m, half, 8);
         self.widen(scale, u, 1);
         let subtract = bit(word, 13);
         match op {
@@ -724,7 +724,7 @@ impl Block {
                     _ => self.multiply(scale + 1, 0, 1),
                 }
                 if op == Op::MlalMlsl {
-                    self.load_vector(1, 16, Self::v(d, 0));
+                    self.get(1, d, 0, 16);
                     if subtract {
                         self.subtract_lanes(scale + 1, 1, 0);
                     } else {
@@ -750,18 +750,20 @@ impl Block {
                     self.xmm_from(0, from);
                 } else {
                     let at = (m >> (scale + 1)) << scale;
-                    let opcode = [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)];
-                    let (wide, opcode) = opcode[scale as usize];
-                    self.rm(0, wide, opcode, RAX, Self::v(n, at), false);
-                    self.xmm_from(0, RAX);
+                    if scale < 2 {
+                        self.take_lane(RAX, n, at, scale);
+                        self.xmm_from(0, RAX);
+                    } else {
+                        self.get(0, n, at, 1 << scale);
+                    }
                 }
                 self.broadcast(scale, 0);
                 self.only(size, 0);
                 return self.set_v(d, 0);
             }
             Op::Table => {
-                self.load_vector(0, 16, Self::v(n, 0));
-                self.load_vector(1, size, Self::v(m, 0));
+                self.get(0, n, 0, 16);
+                self.get(1, m, 0, size);
                 // PSHUFB gives zero for a number from 128 on, and this should be so from 16 on.
                 self.constant(2, (0x7070_7070_7070_7070, 0x7070_7070_7070_7070));
                 self.packed(0xdc, 1, 2);
@@ -771,8 +773,8 @@ impl Block {
             }
             _ => {}
         }
-        self.load_vector(0, size, Self::v(n, 0));
-        self.load_vector(1, size, Self::v(m, 0));
+        self.get(0, n, 0, size);
+        self.get(1, m, 0, size);
         match op {
             Op::Ext => {
                 let from = bits(word, 11, 4) as u8;
@@ -830,25 +832,22 @@ impl Block {
         let base = self.base(n);
         // Before anything is in RAX.
         let change = (bit(word, 23) && m != 31).then(|| self.x(m, RAX));
-        self.place();
+        let register = |s: u32| (first + s) % 32;
         if op == Op::Structures {
             let size = if q { 16 } else { 8 };
             let count = total / size;
-            // All loads come before a register changes.
-            for s in 0..count {
-                let (v, at) = (Self::v((first + s) % 32, 0), Self::guest(base, (s * size) as i32));
-                self.load_vector(s as Reg, size, if load { at } else { v });
-            }
-            for s in 0..count {
-                if load {
-                    self.set_v((first + s) % 32, s as Reg);
-                } else {
-                    let at = Self::guest(base, (s * size) as i32);
-                    if q {
-                        self.rm(0, false, 0x0f11, s as Reg, at, false);
-                    } else {
-                        self.rm(0x66, false, 0x0fd6, s as Reg, at, false);
-                    }
+            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            if load {
+                // All loads come before a register changes.
+                self.place();
+                (0..count).for_each(|s| self.load_vector(s as Reg, size, at(s)));
+                (0..count).for_each(|s| self.set_v(register(s), s as Reg));
+            } else {
+                (0..count).for_each(|s| self.get(s as Reg, register(s), 0, size));
+                self.place();
+                for s in 0..count {
+                    let (prefix, opcode) = if q { (0, 0x0f11) } else { (0x66, 0x0fd6) };
+                    self.rm(prefix, false, opcode, s as Reg, at(s), false);
                 }
             }
         } else {
@@ -860,25 +859,26 @@ impl Block {
             let (wide, opcode) =
                 [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)][scale as usize];
             let (prefix, store) = [(0, 0x88), (0x66, 0x89), (0, 0x89), (0, 0x89)][scale as usize];
-            let registers = [RAX, RDX];
-            for s in 0..count {
-                let reg = registers[s as usize];
-                let v = Self::v((first + s) % 32, if replicate { 0 } else { place });
-                let at = Self::guest(base, (s * size) as i32);
-                self.rm(0, wide, opcode, reg, if load { at } else { v }, false);
+            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
+                if load {
+                    self.place();
+                    self.rm(0, wide, opcode, reg, at(s), false);
+                } else {
+                    self.take_lane(reg, register(s), place, scale);
+                }
             }
-            for s in 0..count {
-                let reg = registers[s as usize];
-                let v = (first + s) % 32;
-                if replicate {
+            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
+                if !load {
+                    self.place();
+                    self.rm(prefix, wide, store, reg, at(s), false);
+                } else if replicate {
                     self.xmm_from(0, reg);
                     self.broadcast(scale, 0);
                     self.only(if q { 16 } else { 8 }, 0);
-                    self.set_v(v, 0);
+                    self.set_v(register(s), 0);
                 } else {
-                    let at =
-                        if load { Self::v(v, place) } else { Self::guest(base, (s * size) as i32) };
-                    self.rm(prefix, wide, store, reg, at, false);
+                    self.put_lane(register(s), place, scale, reg);
                 }
             }
         }

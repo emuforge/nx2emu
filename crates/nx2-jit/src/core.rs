@@ -159,7 +159,7 @@ impl Core {
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
                 let (place, pc, length) = self.cache.place(stopped.code);
-                place.restore(t, &stopped.pool, stopped.flags);
+                place.restore(t, &stopped);
                 t.pc = pc;
                 // The block has counted all of its instructions at its start.
                 *budget += length as u64 - u64::from(place.index);
