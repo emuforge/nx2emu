@@ -8,7 +8,7 @@ use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr, Table};
 
 use crate::counters::Counters;
-use crate::gpu::{Counts, Gpu};
+use crate::gpu::{Channel, Counts, Gpu, Hold};
 use crate::memory_manager::Mapping;
 use crate::null::NullRenderer;
 use crate::nx2_fast_draw::{self, Reason};
@@ -270,7 +270,12 @@ impl Replay {
             self.gpu.run();
             // What a channel waits for can be in the renderer's work.
             let is_held = self.gpu.channels.values().any(|channel| channel.hold.is_some());
-            if !self.gpu.shared.finish() || !is_held || self.gpu.shared.stopped.is_some() {
+            // One that waits for a list goes on for sure, also when another channel's wait has already finished the work. The
+            // next record can write to the list's memory.
+            let hold = |channel: &Channel| matches!(channel.hold, Some(Hold::List { .. }));
+            let is_list_held = self.gpu.channels.values().any(hold);
+            let has_finished = self.gpu.shared.finish();
+            if self.gpu.shared.stopped.is_some() || !is_held || !(has_finished || is_list_held) {
                 break;
             }
         }
