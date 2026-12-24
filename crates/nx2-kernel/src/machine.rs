@@ -140,12 +140,9 @@ fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
     machine.lock().expect("no panic under the kernel's lock")
 }
 
-/// Gives the lock back, says whether all threads that are ready have a core, and wakes the cores that have something to do.
-fn unlock(mut m: MutexGuard<'_, Machine>, wake: &[Bell; CORES], nobody_waits: &AtomicBool) {
+/// Gives the lock back, and says whether all threads that are ready have a core.
+fn unlock(m: MutexGuard<'_, Machine>, nobody_waits: &AtomicBool) {
     nobody_waits.store(m.threads.nobody_waits(), Relaxed);
-    let rings = m.threads.take_rings();
-    drop(m);
-    rings.iter().zip(wake).filter(|(rings, _)| **rings).for_each(|(_, bell)| bell.ring());
 }
 
 /// Runs a core until the machine stops.
@@ -164,7 +161,7 @@ pub fn run_core(
         let now = m.config.clock.ticks();
         let Some(id) = m.threads.schedule(core, now) else {
             let time = m.threads.begin_wait(core, now);
-            unlock(m, wake, nobody_waits);
+            unlock(m, nobody_waits);
             wake[core].wait(time);
             m = lock(machine);
             let ticks = m.config.clock.ticks().saturating_sub(now);
@@ -180,7 +177,7 @@ pub fn run_core(
         }
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
         let traced = m.config.trace.is_some();
-        unlock(m, wake, nobody_waits);
+        unlock(m, nobody_waits);
         let mut yields = 0;
         let exit = loop {
             let exit = cpu.run(&mut context, BUDGET);
@@ -199,5 +196,4 @@ pub fn run_core(
     }
     let now = m.config.clock.ticks();
     m.threads.pause(core, now);
-    unlock(m, wake, nobody_waits);
 }
