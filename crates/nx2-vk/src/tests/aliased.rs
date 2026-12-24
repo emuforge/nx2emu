@@ -174,6 +174,45 @@ fn places_with_the_same_memory_show_the_same_pixels() {
             }
         }
         assert!(crossed > 10, "{crossed}");
+        // One rendering writes all of the memory in stripes over the edges, neighbours of which are in the same block but at
+        // other places of the image, and nothing waits between them. The A750 loses up to 3 pixels beside a border between
+        // two places that is not at a multiple of 4: it writes 4 x 4 pixels at once, and each place has its own copy of them
+        // until a barrier.
+        for step in 0..40 {
+            let at = random.next(2) as usize;
+            let mut rects = Vec::new();
+            // The image that repeats sideways has stripes across, from any column on, and the other one downwards.
+            let from = random.next(SIDE / 4) * 4;
+            let mut start = 0;
+            while start < SIDE {
+                let width = (4 + 4 * random.next(3)).min(SIDE - start);
+                let colour = std::array::from_fn(|_| (random.next(255) as i32 - 127) as i8);
+                rects.push(match at {
+                    0 => ([from + start, 0, width, SIZE], colour),
+                    _ => ([0, from + start, SIZE, width], colour),
+                });
+                start += width;
+            }
+            // Any order.
+            (1..rects.len()).rev().for_each(|i| rects.swap(i, random.next(i as u32 + 1) as usize));
+            for &([x, y, width, height], colour) in &rects {
+                for (y, x) in (y..y + height).flat_map(|y| (x..x + width).map(move |x| (y, x))) {
+                    let (part, pixel) = place(at, x, y);
+                    model[part][pixel] = colour;
+                }
+            }
+            recorder.full_barrier().unwrap();
+            draw(recorder, images[at].1, rects);
+            for (at, (image, _)) in images.iter().enumerate() {
+                recorder.full_barrier().unwrap();
+                let seen = pixels(recorder, *image);
+                let wrong = (0..SIZE * SIZE).filter(|pixel| {
+                    let (part, there) = place(at, pixel % SIZE, pixel / SIZE);
+                    seen[*pixel as usize] != model[part][there]
+                });
+                assert_eq!(wrong.count(), 0, "stripes {step}, image {at}: pixels that are wrong");
+            }
+        }
         for (image, view) in images {
             recorder.retire(Garbage::Image(image, vec![view], Vec::new()));
         }
