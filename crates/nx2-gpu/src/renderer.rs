@@ -686,11 +686,6 @@ pub trait Renderer: Send {
         let (start_address, end_address) = (addr & !0xfff, (addr + size).next_multiple_of(0x1000));
         RasterizerDownloadArea { start_address, end_address, preemtive: true }
     }
-    /// `GpuWrittenImageRanges`.
-    fn gpu_written_image_ranges(&mut self, ranges: &[(DAddr, u64)]) -> Vec<(DAddr, u64)> {
-        let _ = ranges;
-        Vec::new()
-    }
     /// `HasPendingQueries`.
     fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
         let _ = (addr, size);

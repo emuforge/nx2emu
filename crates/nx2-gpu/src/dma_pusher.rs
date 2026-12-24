@@ -257,7 +257,8 @@ impl Context<'_> {
         }
     }
 
-    /// Whether the front list's syncpoints are reached. The channel is held until they are.
+    /// Whether the front list's syncpoints are reached. The channel is held until they are. Lichii does not wait here: this
+    /// is what [`crate::GpuPort::submit`] promises for its `wait`.
     fn has_reached_syncpoints(&mut self) -> bool {
         let Self { shared, channel } = self;
         let pusher = &mut channel.dma_pusher;

@@ -488,6 +488,8 @@ pub struct FakeGpu {
     names: Mutex<Table<SpaceKind>>,
     spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
     channels: Mutex<Vec<FakeChannel>>,
+    /// Where memory with a mirror of its semaphores starts.
+    pub semaphore_regions: Mutex<Vec<u64>>,
     /// Pictures that were handed in and that nobody took yet.
     pub presents: Mutex<Vec<Present>>,
 }
@@ -650,6 +652,13 @@ impl GpuPort for FakeGpu {
             self.give(id, Work::Call(f));
         } else {
             f();
+        }
+    }
+    fn semaphore_region(&self, start: GpuVa, is_there: bool) {
+        let mut regions = self.semaphore_regions.lock().expect("no test failed in it");
+        match is_there {
+            true => regions.push(start.0),
+            false => regions.retain(|region| *region != start.0),
         }
     }
     fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>) {

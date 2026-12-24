@@ -360,12 +360,12 @@ impl Worker {
             };
             match job {
                 Ok(job) => self.take(job),
-                Err(RecvTimeoutError::Timeout) => {
-                    if self.gpu.shared.renderer.is_rasterizer() {
-                        self.gpu.shared.renderer.release_fences(false);
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // With each job, too: while they come one after another there is no timeout.
+            if self.gpu.shared.renderer.has_pending_fences() {
+                self.gpu.shared.renderer.release_fences(false);
             }
             if self.gpu.run() {
                 self.moved = Instant::now();
