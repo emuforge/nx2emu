@@ -709,10 +709,7 @@ impl QuadIndexBuffer {
     }
 
     fn update_buffer(&mut self, runtime: &mut Runtime<'_>, num_indices: u32) {
-        while self
-            .retired_buffers
-            .first()
-            .is_some_and(|(tick, _)| runtime.scheduler.is_free(*tick))
+        while self.retired_buffers.first().is_some_and(|(tick, _)| runtime.scheduler.is_free(*tick))
         {
             self.retired_buffers.remove(0);
         }
@@ -723,8 +720,7 @@ impl QuadIndexBuffer {
         // Commands recorded so far may still use the old buffer: it stays until the GPU is past
         // them.
         if self.buffer.is_some() {
-            self.retired_buffers
-                .push((runtime.current_tick(), std::mem::take(&mut self.buffer)));
+            self.retired_buffers.push((runtime.current_tick(), std::mem::take(&mut self.buffer)));
         }
 
         // Grown by at least half, so that a draw count creeping up doesn't redo this every time.
@@ -784,8 +780,7 @@ impl QuadIndexBuffer {
     }
 
     fn bind_buffer(&self, runtime: &mut Runtime<'_>, first: u32) {
-        let sub_first_offset =
-            (first % 4) as usize * self.get_quads_num(self.num_indices) as usize;
+        let sub_first_offset = (first % 4) as usize * self.get_quads_num(self.num_indices) as usize;
         let offset = (sub_first_offset + self.get_quads_num(first) as usize)
             * 6
             * bytes_per_index(self.index_type);
@@ -1034,7 +1029,11 @@ impl BufferCacheRuntime {
     }
 
     #[must_use]
-    pub fn has_quad_index_capacity(&self, topology: PrimitiveTopology, required_indices: u32) -> bool {
+    pub fn has_quad_index_capacity(
+        &self,
+        topology: PrimitiveTopology,
+        required_indices: u32,
+    ) -> bool {
         match topology {
             PrimitiveTopology::Quads => self.quad_array_index_buffer.has_capacity(required_indices),
             PrimitiveTopology::QuadStrip => {
@@ -1314,8 +1313,7 @@ impl Runtime<'_> {
         }
         let sample = self.scheduler.get_master_semaphore().begin_wait_sample(tick);
         self.wait(tick);
-        let source =
-            if T_READING.get() { WaitSource::GuestRead } else { WaitSource::GpuSideWrite };
+        let source = if T_READING.get() { WaitSource::GuestRead } else { WaitSource::GpuSideWrite };
         self.scheduler.get_master_semaphore().end_wait_sample(sample, tick, source);
     }
 
@@ -1513,8 +1511,11 @@ impl Runtime<'_> {
             self.pre_copy_barrier();
             let mut dst_offset = 0;
             for source in self.this.multi_range_sources.clone() {
-                let copy =
-                    BufferCopy { src_offset: source.offset, dst_offset, size: source.size as usize };
+                let copy = BufferCopy {
+                    src_offset: source.offset,
+                    dst_offset,
+                    size: source.size as usize,
+                };
                 self.copy_buffer(reference.handle, source.handle, &[copy], false, false);
                 dst_offset += source.size;
             }
@@ -1689,15 +1690,7 @@ impl Runtime<'_> {
             buffer = *self.null_buffer;
             offset = 0;
         }
-        self.this.arena.bind_vertex(
-            self.scheduler,
-            index,
-            buffer,
-            u64::from(offset),
-            0,
-            0,
-            false,
-        );
+        self.this.arena.bind_vertex(self.scheduler, index, buffer, u64::from(offset), 0, 0, false);
     }
 
     pub fn bind_vertex_buffers(
@@ -1933,7 +1926,13 @@ impl Runtime<'_> {
         self.bind_buffer(buffer, offset, size);
     }
 
-    pub fn bind_storage_buffer(&mut self, buffer: &Buffer, offset: u32, size: u32, _is_written: bool) {
+    pub fn bind_storage_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: u32,
+        size: u32,
+        _is_written: bool,
+    ) {
         self.bind_buffer(buffer, offset, size);
     }
 
@@ -1984,9 +1983,12 @@ impl Runtime<'_> {
         let features = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER
             | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
         let (block_size, texels_per_block) = format_texel_block(host_format);
-        let alignment = device.get_texel_buffer_offset_alignment(u64::from(
-            if block_size % 3 == 0 { block_size / 3 } else { block_size },
-        ));
+        let alignment =
+            device.get_texel_buffer_offset_alignment(u64::from(if block_size % 3 == 0 {
+                block_size / 3
+            } else {
+                block_size
+            }));
         let buffer_size =
             if is_null { self.null_buffer_size() } else { buffer.size_bytes() as u64 };
         let view_offset = if is_null { 0 } else { u64::from(offset) };

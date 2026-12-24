@@ -524,8 +524,7 @@ impl Nx2ListSlots {
             let slot = placeholder_slot(word.value);
             let index = placeholder_word(word.value);
             let at = (slot * SLOT_WORD_BYTES + index * 4) as usize;
-            let bytes: [u8; 4] =
-                self.landing.mapped()[at..at + 4].try_into().expect("four bytes");
+            let bytes: [u8; 4] = self.landing.mapped()[at..at + 4].try_into().expect("four bytes");
             landed.push((word.address, word.value, u32::from_ne_bytes(bytes)));
             // The word is read, so the slot may go before it is written to guest memory.
             self.release(slot);

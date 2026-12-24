@@ -379,7 +379,8 @@ impl MultiRangeBufferCache {
         if owner == vk::Buffer::null() {
             return false;
         }
-        let owns = |sources: &[MultiRangeSource]| sources.iter().any(|source| source.handle == owner);
+        let owns =
+            |sources: &[MultiRangeSource]| sources.iter().any(|source| source.handle == owner);
         let mut has_sparse_alias = false;
         let owned: Vec<u64> = self
             .entries

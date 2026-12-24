@@ -125,12 +125,8 @@ const fn is_cpu(type_: Type) -> bool {
 impl WordManager {
     #[must_use]
     pub fn new(cpu_addr: VAddr, tracker: Arc<dyn DeviceTracker>) -> Self {
-        let mut this = Self {
-            heap: [0; Type::Max as usize * NUM_WORDS],
-            clean_words: 0,
-            tracker,
-            cpu_addr,
-        };
+        let mut this =
+            Self { heap: [0; Type::Max as usize * NUM_WORDS], clean_words: 0, tracker, cpu_addr };
         this.heap[at(Type::CPU, 0)..at(Type::CPU, NUM_WORDS)].fill(!0);
         this.heap[at(Type::Untracked, 0)..at(Type::Untracked, NUM_WORDS)].fill(!0);
         // Clean up tailing bits
@@ -198,7 +194,8 @@ impl WordManager {
 
             let continuous_bits = mask.trailing_ones() as usize;
             func(offset, continuous_bits);
-            mask = if continuous_bits < PAGES_PER_WORD as usize { mask >> continuous_bits } else { 0 };
+            mask =
+                if continuous_bits < PAGES_PER_WORD as usize { mask >> continuous_bits } else { 0 };
             offset += continuous_bits;
         }
     }
@@ -380,7 +377,8 @@ impl WordManager {
         let changed_bits = (if add_to_tracker { current_bits } else { !current_bits }) & new_bits;
         let addr = self.cpu_addr + word_index * BYTES_PER_WORD;
         Self::iterate_pages(changed_bits, |offset, size| {
-            out_ranges.push((addr + offset as u64 * BYTES_PER_PAGE, size * BYTES_PER_PAGE as usize));
+            out_ranges
+                .push((addr + offset as u64 * BYTES_PER_PAGE, size * BYTES_PER_PAGE as usize));
         });
     }
 

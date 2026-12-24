@@ -11,7 +11,8 @@ const NUM_WORDS: usize = (1 << (36 - NX2_WRITTEN_PAGE_BITS)) / 64;
 
 /// Device pages the GPU has written through the buffer cache (shader stores, copies), ever.
 /// One bit per 4 KiB of the 36-bit device address space.
-pub static G_NX2_GPU_WRITTEN_PAGES: [AtomicU64; NUM_WORDS] = [const { AtomicU64::new(0) }; NUM_WORDS];
+pub static G_NX2_GPU_WRITTEN_PAGES: [AtomicU64; NUM_WORDS] =
+    [const { AtomicU64::new(0) }; NUM_WORDS];
 pub static G_NX2_GPU_WRITTEN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// GPU-written device pages command lists were read from (same layout as above).
@@ -28,7 +29,8 @@ pub fn nx2_mark_gpu_written(device_address: u64, size: u64) {
     if size == 0 {
         return;
     }
-    let last = ((device_address + size - 1) >> NX2_WRITTEN_PAGE_BITS).min(NUM_WORDS as u64 * 64 - 1);
+    let last =
+        ((device_address + size - 1) >> NX2_WRITTEN_PAGE_BITS).min(NUM_WORDS as u64 * 64 - 1);
     let mut added = false;
     let mut page = device_address >> NX2_WRITTEN_PAGE_BITS;
     while page <= last {
@@ -124,7 +126,8 @@ pub fn nx2_for_each_command_list_page(
     size: u64,
     mut func: impl FnMut(u64) -> bool,
 ) {
-    let last = ((device_address + size - 1) >> NX2_WRITTEN_PAGE_BITS).min(NUM_WORDS as u64 * 64 - 1);
+    let last =
+        ((device_address + size - 1) >> NX2_WRITTEN_PAGE_BITS).min(NUM_WORDS as u64 * 64 - 1);
     let mut page = device_address >> NX2_WRITTEN_PAGE_BITS;
     while page <= last {
         let word =

@@ -257,8 +257,7 @@ impl DeviceSpans {
         self.linear = submapped.len() == 1 && submapped[0].1 as u64 == size;
         self.linear_base = if self.linear { submapped[0].0 } else { 0 };
         self.spans.clear();
-        self.spans
-            .extend(submapped.iter().map(|&(device, bytes)| (device, device + bytes as u64)));
+        self.spans.extend(submapped.iter().map(|&(device, bytes)| (device, device + bytes as u64)));
         self.spans.sort_unstable();
         self.spans.dedup_by(|span, last| {
             let touches = span.0 <= last.1;
@@ -340,12 +339,7 @@ impl Delta {
     /// `reaches` for only the bytes [base + first, base + second) of each of `words`, all inside
     /// the range `spans` was updated with.
     #[must_use]
-    pub fn reaches_words(
-        &self,
-        base: GPUVAddr,
-        words: &[(u32, u32)],
-        spans: &DeviceSpans,
-    ) -> bool {
+    pub fn reaches_words(&self, base: GPUVAddr, words: &[(u32, u32)], spans: &DeviceSpans) -> bool {
         for (write_begin, write_end) in self.writes() {
             for &(first, second) in words {
                 if write_begin < base + u64::from(second) && base + u64::from(first) < write_end {

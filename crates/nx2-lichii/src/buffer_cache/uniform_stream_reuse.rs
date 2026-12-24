@@ -16,8 +16,9 @@ use crate::renderer_vulkan::vk_buffer_cache::{Runtime, StreamUniformRef};
 #[must_use]
 pub fn uniform_stream_reuse_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| !std::env::var("EDEN_NX2_UBOREUSE").is_ok_and(|value| value.starts_with('0')))
+    *ENABLED.get_or_init(|| {
+        !std::env::var("EDEN_NX2_UBOREUSE").is_ok_and(|value| value.starts_with('0'))
+    })
 }
 
 /// `BufferCache`'s DEFAULT_SKIP_CACHE_SIZE

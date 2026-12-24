@@ -73,10 +73,7 @@ struct ReadCopy {
 
 impl BufferCache {
     #[must_use]
-    pub fn new(
-        device_memory: Arc<MaxwellDeviceMemoryManager>,
-        runtime: &mut Runtime<'_>,
-    ) -> Self {
+    pub fn new(device_memory: Arc<MaxwellDeviceMemoryManager>, runtime: &mut Runtime<'_>) -> Self {
         let mut cache = new_buffer_cache(device_memory);
         // Ensure the first slot is used for the null buffer
         let null_buffer = Buffer::new_null(runtime, NullBufferParams);
@@ -133,8 +130,7 @@ impl BufferCache {
                 // means downloading it first.
                 let buffer = &slot_buffers[buffer_id];
                 if !aggressive_gc
-                    && gpu_modified_ranges
-                        .intersects(buffer.cpu_addr(), buffer.size_bytes() as u64)
+                    && gpu_modified_ranges.intersects(buffer.cpu_addr(), buffer.size_bytes() as u64)
                 {
                     return false;
                 }
@@ -462,7 +458,12 @@ impl BufferCache {
     }
 
     /// The part of a range that a buffer holds.
-    fn part_in_buffer(&self, buffer_id: BufferId, addr: DAddr, size: u64) -> Option<(DAddr, DAddr)> {
+    fn part_in_buffer(
+        &self,
+        buffer_id: BufferId,
+        addr: DAddr,
+        size: u64,
+    ) -> Option<(DAddr, DAddr)> {
         let buffer = &self.slot_buffers[buffer_id];
         let begin = addr.max(buffer.cpu_addr());
         let end = (addr + size).min(buffer.cpu_addr() + buffer.size_bytes() as u64);
@@ -640,7 +641,9 @@ impl BufferCache {
                 && !memory_tracker.is_region_cpu_modified(page, DEVICE_PAGESIZE)
                 && !memory_tracker.is_region_preflushable(page, DEVICE_PAGESIZE)
                 && !pending.intersects(page, DEVICE_PAGESIZE)
-                && read_run_page_allowed.as_ref().is_some_and(|allowed| allowed(page, DEVICE_PAGESIZE))
+                && read_run_page_allowed
+                    .as_ref()
+                    .is_some_and(|allowed| allowed(page, DEVICE_PAGESIZE))
         };
         let mut run_begin = begin;
         let mut run_end = end;
@@ -1382,14 +1385,7 @@ impl BufferCache {
 
         // synchronize op
         if sync_info == ObtainBufferSynchronize::FullSynchronize {
-            self.synchronize_buffer(
-                runtime,
-                buffer_id,
-                device_addr,
-                size,
-                OwedReader::Bind,
-                false,
-            );
+            self.synchronize_buffer(runtime, buffer_id, device_addr, size, OwedReader::Bind, false);
         }
 
         let offset = self.slot_buffers[buffer_id].offset(device_addr);
@@ -1684,8 +1680,8 @@ impl BufferCache {
                 let end = begin + u64::from(size);
                 // The device memory inline constant data landed on (writes to unmapped addresses
                 // land nowhere).
-                let written = (0..writes)
-                    .any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
+                let written =
+                    (0..writes).any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
                 if written {
                     clean &= !(1 << index);
                 }
@@ -1760,9 +1756,7 @@ impl BufferCache {
         is_bindless_cbuf: bool,
     ) -> bool {
         if stage >= STAGES || ssbo_index >= NUM_STORAGE_BUFFERS as usize {
-            eprintln!(
-                "Invalid graphics storage buffer binding: stage {stage}, index {ssbo_index}"
-            );
+            eprintln!("Invalid graphics storage buffer binding: stage {stage}, index {ssbo_index}");
             return false;
         }
         let channel_state = &mut channel!(self);
@@ -1826,11 +1820,8 @@ impl BufferCache {
             *slot = next;
             return next.buffer_id != NULL_BUFFER_ID;
         }
-        let (root_addr, root_size) = if root_table {
-            (root_word(cbuf_offset), root_word(cbuf_offset + 8))
-        } else {
-            (0, 0)
-        };
+        let (root_addr, root_size) =
+            if root_table { (root_word(cbuf_offset), root_word(cbuf_offset + 8)) } else { (0, 0) };
         let mut ssbo_addr =
             if root_table { root_addr } else { cbuf.address + u64::from(cbuf_offset) };
         let indirect = indirect_offset != !0;
@@ -1969,8 +1960,8 @@ impl BufferCache {
             return;
         }
 
-        let mut ssbo_addr = launch_desc.const_buffer_config[cbuf_index as usize].address
-            + u64::from(cbuf_offset);
+        let mut ssbo_addr =
+            launch_desc.const_buffer_config[cbuf_index as usize].address + u64::from(cbuf_offset);
         if is_bindless_cbuf {
             let raw_desc = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
             let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
@@ -2004,10 +1995,9 @@ impl BufferCache {
             ssbo_addr = holder.wrapping_add(u64::from(indirect_offset));
         }
         let native_pointer = NATIVE;
-        channel_state.native_compute_storage_buffers = (channel_state
-            .native_compute_storage_buffers
-            & !bit)
-            | u64::from(native_pointer) << ssbo_index;
+        channel_state.native_compute_storage_buffers =
+            (channel_state.native_compute_storage_buffers & !bit)
+                | u64::from(native_pointer) << ssbo_index;
         let mut binding = if table_pointer && holder == 0 {
             NULL_BINDING
         } else {
@@ -2289,12 +2279,7 @@ impl BufferCache {
     /// Writes downloaded bytes to guest memory, except over `cpu_written`. Callers take
     /// `cpu_written` inside a `DownloadLanding` over the bytes and write in it: the CPU writes
     /// collected after it store their bytes once the landing has ended.
-    pub fn write_downloaded_memory(
-        &self,
-        cpu_written: &RangeSet,
-        device_addr: DAddr,
-        data: &[u8],
-    ) {
+    pub fn write_downloaded_memory(&self, cpu_written: &RangeSet, device_addr: DAddr, data: &[u8]) {
         let size = data.len() as u64;
         if !cpu_written.intersects(device_addr, size) {
             self.device_memory.write_block_unsafe(device_addr, data);
@@ -2456,9 +2441,8 @@ fn hash_bytes(data: &[u8]) -> u64 {
             *lane = (*lane ^ word(bytes)).wrapping_add(*lane << 1);
         }
     }
-    let acc = |lane: usize| {
-        v[0][lane].wrapping_add(v[1][lane]) ^ v[2][lane].wrapping_add(v[3][lane])
-    };
+    let acc =
+        |lane: usize| v[0][lane].wrapping_add(v[1][lane]) ^ v[2][lane].wrapping_add(v[3][lane]);
     let (mut h0, mut h1) = (acc(0), acc(1));
     let mut words = blocks.remainder().chunks_exact(8);
     for bytes in &mut words {
@@ -2933,13 +2917,8 @@ impl BufferCache {
             && (device_addr < self.last_native_indirect_begin
                 || device_addr + bytes > self.last_native_indirect_end)
         {
-            native_uploaded_full = self.upload_native_bank(
-                runtime,
-                buffer_id,
-                device_addr,
-                size,
-                may_be_gpu_modified,
-            );
+            native_uploaded_full =
+                self.upload_native_bank(runtime, buffer_id, device_addr, size, may_be_gpu_modified);
         }
         if verify_kept {
             if self.uniform_keep.mismatches < 16 {
@@ -3124,7 +3103,8 @@ impl BufferCache {
         for &(sub_begin, sub_end) in &uncovered {
             let target_end = align_up(sub_end, DEVICE_PAGESIZE).min(buf_end);
             let mut mapped_end = sub_begin;
-            while mapped_end < target_end && !self.device_memory.is_range_unbacked_zero(mapped_end, 1)
+            while mapped_end < target_end
+                && !self.device_memory.is_range_unbacked_zero(mapped_end, 1)
             {
                 mapped_end += DEVICE_PAGESIZE - (mapped_end & DEVICE_PAGEMASK);
             }
@@ -3243,8 +3223,7 @@ impl BufferCache {
         // storage binding of every draw.
         let map_serial = gpu_memory::map_serial(gpu_memory);
         let memory = Some(gpu_memory::get_id(gpu_memory));
-        let sr_idx =
-            ((binding.gpu_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+        let sr_idx = ((binding.gpu_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
         let memo = &mut self.single_ranges[sr_idx];
         if memo.memory == memory
             && memo.map_serial == map_serial
@@ -3467,14 +3446,7 @@ impl BufferCache {
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes)));
             if use_fast_buffer {
                 self.shader_read_pages.mark(device_addr, bytes);
-                self.stream_uniform(
-                    runtime,
-                    0,
-                    0,
-                    device_addr,
-                    size,
-                    OwedReader::ComputeUniform,
-                );
+                self.stream_uniform(runtime, 0, 0, device_addr, size, OwedReader::ComputeUniform);
                 continue;
             }
 
@@ -3728,11 +3700,8 @@ impl BufferCache {
         };
         // TODO: Analyze stride and number of vertices
         let mut size = gpu_addr_end.wrapping_sub(gpu_addr_begin) as u32;
-        let device_addr = if size == 0 {
-            None
-        } else {
-            self.lookup_device_addr(gpu_memory, gpu_addr_begin)
-        };
+        let device_addr =
+            if size == 0 { None } else { self.lookup_device_addr(gpu_memory, gpu_addr_begin) };
         let Some(device_addr) = device_addr else {
             channel!(self).vertex_buffers[slot] = NULL_BINDING;
             self.update_vertex_buffer_slot(index, NULL_BINDING);
@@ -3741,8 +3710,8 @@ impl BufferCache {
         // IsWithinGPUAddressRange
         const ADDRESS_SPACE_SIZE: u64 = 1 << 40;
         if gpu_addr_end >= ADDRESS_SPACE_SIZE || size >= 64 << 20 {
-            size = gpu_memory::max_continuous_range(gpu_memory, gpu_addr_begin, size as usize)
-                as u32;
+            size =
+                gpu_memory::max_continuous_range(gpu_memory, gpu_addr_begin, size as usize) as u32;
         }
         let current_vb = &mut channel!(self).vertex_buffers[slot];
         if self.slot_buffers.holds(current_vb, device_addr, size) {
@@ -3761,8 +3730,7 @@ impl BufferCache {
     fn update_draw_indirect(&mut self, runtime: &mut Runtime<'_>, gpu_memory: &dyn EngineState) {
         let Some(params) = self.current_draw_indirect else { return };
         if params.include_count {
-            let binding =
-                self.indirect_binding(runtime, gpu_memory, params.count_start_address, 4);
+            let binding = self.indirect_binding(runtime, gpu_memory, params.count_start_address, 4);
             channel!(self).count_buffer_binding = binding;
         }
         let binding = self.indirect_binding(
@@ -3821,8 +3789,7 @@ impl BufferCache {
                 let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
                 channel!(self).storage_buffers[stage][slot].buffer_id = buffer_id;
             }
-            let is_written =
-                (channel!(self).written_storage_buffers[stage] >> index) & 1 != 0;
+            let is_written = (channel!(self).written_storage_buffers[stage] >> index) & 1 != 0;
             let (first, count) =
                 self.resolve_multi_range_storage(runtime, gpu_memory, binding, is_written, false);
             let binding = &mut channel!(self).storage_buffers[stage][slot];
@@ -4048,9 +4015,8 @@ impl BufferCache {
                 .filter(|state| state.copy_tick == runtime.current_tick())
                 .and_then(|state| state.copy.clone());
             let reuses = open_copy.is_some();
-            let staging = open_copy.unwrap_or_else(|| {
-                runtime.download_staging_buffer(LIST_PAGE_SIZE as usize, true)
-            });
+            let staging = open_copy
+                .unwrap_or_else(|| runtime.download_staging_buffer(LIST_PAGE_SIZE as usize, true));
             let buffer = &mut self.slot_buffers[buffer_id];
             let copy = BufferCopy {
                 src_offset: u64::from(buffer.offset(begin)),
@@ -4178,8 +4144,7 @@ impl BufferCache {
             return;
         }
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
-            if let Some(entry) =
-                self.nx2_list_pages.get_mut(&(page << nx2::NX2_WRITTEN_PAGE_BITS))
+            if let Some(entry) = self.nx2_list_pages.get_mut(&(page << nx2::NX2_WRITTEN_PAGE_BITS))
             {
                 let synced = entry.synced_writes == entry.writes;
                 entry.writes += 1;
@@ -4376,8 +4341,7 @@ impl BufferCache {
             self.delete_buffer(runtime, cut_id, false);
         }
         let size = (overlap.end - overlap.begin) as u32;
-        let new_buffer =
-            Buffer::new(runtime, overlap.begin, u64::from(size), sparse_compatible);
+        let new_buffer = Buffer::new(runtime, overlap.begin, u64::from(size), sparse_compatible);
         let new_buffer_id = self.slot_buffers.insert(new_buffer);
         self.frame_created_buffers.push(new_buffer_id);
         self.next_buffer_creation_id += 1;
@@ -4421,8 +4385,11 @@ impl BufferCache {
         let device_addr_begin = buffer.cpu_addr();
         let page_begin = (device_addr_begin / CACHING_PAGESIZE) as usize;
         let page_end = (device_addr_begin + size).div_ceil(CACHING_PAGESIZE) as usize;
-        self.page_table[page_begin..page_end]
-            .fill(if insert { buffer_id } else { BufferId::default() });
+        self.page_table[page_begin..page_end].fill(if insert {
+            buffer_id
+        } else {
+            BufferId::default()
+        });
     }
 
     fn touch_buffer(&mut self, buffer_id: BufferId) {
@@ -4759,8 +4726,7 @@ impl BufferCache {
         );
 
         let mut upload_staging = runtime.upload_staging_buffer(copy_size);
-        upload_staging.mapped_span_mut()[..copy_size]
-            .copy_from_slice(&inlined_buffer[..copy_size]);
+        upload_staging.mapped_span_mut()[..copy_size].copy_from_slice(&inlined_buffer[..copy_size]);
         self.copy_inline_memory(runtime, buffer_id, dest_address, copy_size, &upload_staging);
     }
 
@@ -4855,12 +4821,7 @@ impl BufferCache {
         self.land_downloads(Some(&download_staging), &downloads, &[]);
     }
 
-    fn delete_buffer(
-        &mut self,
-        runtime: &mut Runtime<'_>,
-        buffer_id: BufferId,
-        do_not_mark: bool,
-    ) {
+    fn delete_buffer(&mut self, runtime: &mut Runtime<'_>, buffer_id: BufferId, do_not_mark: bool) {
         self.buffer_deletions += 1;
         self.last_graphics_ssbo_pipeline = None;
         let buffer = &self.slot_buffers[buffer_id];
@@ -4924,7 +4885,7 @@ impl BufferCache {
         channel.unresolved_uniform_buffers = [!0; STAGES];
         channel.storage_buffers.as_flattened_mut().iter_mut().for_each(scalar_replace);
         for binding in channel.texture_buffers.as_flattened_mut() {
-            scalar_replace(binding);
+            scalar_replace(&mut binding.binding);
         }
         channel.transform_feedback_buffers.iter_mut().for_each(scalar_replace);
         scalar_replace(&mut channel.count_buffer_binding);
@@ -4932,7 +4893,7 @@ impl BufferCache {
         channel.compute_uniform_buffers.iter_mut().for_each(scalar_replace);
         channel.compute_storage_buffers.iter_mut().for_each(scalar_replace);
         for binding in &mut channel.compute_texture_buffers {
-            scalar_replace(binding);
+            scalar_replace(&mut binding.binding);
         }
         channel.has_deleted_buffers = true;
         if is_current {
@@ -5001,9 +4962,8 @@ impl BufferCache {
         let reads_size_word =
             !(table_pointer && !is_written) && (!native_pointer || sized || compute);
         // The caller may already have read the pointer (and size) word from a root table.
-        let gpu_addr = resolved_addr.unwrap_or_else(|| {
-            gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr)
-        });
+        let gpu_addr = resolved_addr
+            .unwrap_or_else(|| gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr));
         if gpu_addr == 0 {
             return NULL_BINDING;
         }

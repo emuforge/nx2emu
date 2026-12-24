@@ -1506,7 +1506,8 @@ impl BufferCache {
     /// and rely on these downloads, e.g. collision meshes skinned by compute shaders.
     #[must_use]
     pub(super) fn downloads_at_fence(&mut self, device_addr: DAddr, size: u64) -> bool {
-        self.async_buffer_downloads() || self.memory_tracker.is_region_preflushable(device_addr, size)
+        self.async_buffer_downloads()
+            || self.memory_tracker.is_region_preflushable(device_addr, size)
     }
 
     /// Whether the range holds GPU-written data that no fence downloads (not Preflushable).

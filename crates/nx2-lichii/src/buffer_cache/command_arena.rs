@@ -113,7 +113,9 @@ impl<'a> Record<'a> {
     pub fn body<T: Copy + 'static>(self) -> T {
         assert!(size_of::<Header>() + size_of::<T>() <= size_of_val(self.0));
         // SAFETY: it is in the record, where `push_array` wrote a `T`.
-        unsafe { self.0.as_ptr().cast::<u8>().add(size_of::<Header>()).cast::<T>().read_unaligned() }
+        unsafe {
+            self.0.as_ptr().cast::<u8>().add(size_of::<Header>()).cast::<T>().read_unaligned()
+        }
     }
 
     /// `T` and `E` are the types that the record was pushed with.
