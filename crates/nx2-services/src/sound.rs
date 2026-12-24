@@ -20,7 +20,7 @@ const BAD_UPDATE: ResultCode = ResultCode::new(153, 41);
 const NOT_SUPPORTED: ResultCode = ResultCode::new(153, 513);
 const BAD_HANDLE: ResultCode = ResultCode::new(153, 1536);
 const BAD_REVISION: ResultCode = ResultCode::new(153, 1537);
-/// The renderer and the decoder keep their data themselves, so this is the least that a game can hand over.
+/// The renderer keeps its data itself, so this is the least that a game can hand over.
 const WORK_MEMORY: u32 = 0x1000;
 
 fn word(data: &[u8], at: usize) -> u32 {
@@ -640,40 +640,6 @@ impl Interface for AudioDevice {
     }
 }
 
-/// `hwopus`: only how much memory a decoder needs.
-pub struct OpusDecoders;
-
-impl OpusDecoders {
-    fn work_memory(&mut self, call: &mut Call<'_>) -> Answer {
-        let mut params = call.params();
-        let (rate, channels) = (params.u32()?, params.u32()?);
-        if !matches!(channels, 1 | 2) {
-            return Err(ResultCode::new(111, 1002).into());
-        }
-        if !matches!(rate, 8000 | 12000 | 16000 | 24000 | 48000) {
-            return Err(ResultCode::new(111, 1001).into());
-        }
-        Out::new().u32(WORK_MEMORY).reply()
-    }
-}
-
-impl Interface for OpusDecoders {
-    const NAME: &'static str = "hwopus";
-    const CMIF: &'static [Command<Self>] = &[
-        named(0, "OpenHardwareOpusDecoder"),
-        real(1, "GetWorkBufferSize", 8, 4, Self::work_memory),
-        named(2, "OpenOpusDecoderForMultiStream"),
-        named(3, "GetWorkBufferSizeForMultiStream"),
-        named(4, "OpenHardwareOpusDecoderEx"),
-        real(5, "GetWorkBufferSizeEx", 0x10, 4, Self::work_memory),
-        named(6, "OpenHardwareOpusDecoderForMultiStreamEx"),
-        named(7, "GetWorkBufferSizeForMultiStreamEx"),
-        real(8, "GetWorkBufferSizeExEx", 0x10, 4, Self::work_memory),
-        named(9, "GetWorkBufferSizeForMultiStreamExEx"),
-        named(100, "GetClientSession"),
-    ];
-}
-
 #[cfg(test)]
 mod tests {
     use nx2_kernel::ipc::Direction::{In, Out as Write};
@@ -1095,16 +1061,5 @@ mod tests {
         }
         device.gives(kernel, 20, &[], &[0; 4]);
         device.all_tried(kernel);
-
-        let mut opus = Probe::new(OpusDecoders);
-        let ask = |rate: u32, channels: u32| {
-            [rate.to_le_bytes(), channels.to_le_bytes(), [0; 4], [0; 4]].concat()
-        };
-        for command in [1, 5, 8] {
-            opus.gives(kernel, command, &ask(48000, 2), &WORK_MEMORY.to_le_bytes());
-        }
-        opus.fails(kernel, 8, &ask(48000, 3), ResultCode::new(111, 1002));
-        opus.fails(kernel, 8, &ask(44100, 2), ResultCode::new(111, 1001));
-        opus.all_tried(kernel);
     }
 }

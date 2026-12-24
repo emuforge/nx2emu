@@ -16,6 +16,8 @@ nx2-gpu = { path = "../nx2-gpu" }
 nx2-audio = { path = "../nx2-audio" }
 nx2-formats = { path = "../nx2-formats" }
 nx2-video = { path = "../nx2-video" }
+# MIT OR Apache-2.0 over BSD-3-Clause libopus (opusic-sys, which builds it with CMake), as forge-stream has it: `hwopus`.
+opus = "0.4"
 
 [lints]
 workspace = true

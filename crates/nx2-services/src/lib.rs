@@ -34,6 +34,7 @@ mod language;
 mod lm;
 mod nifm;
 mod nvdrv;
+mod opus;
 #[cfg(test)]
 mod page;
 mod pctl;
@@ -186,7 +187,7 @@ impl Console {
         ports
             .register("audren:u", move |_| sound::RendererManager(sound.clone()))
             .expect("each name is registered once");
-        ports.register("hwopus", |_| sound::OpusDecoders).expect("each name is registered once");
+        ports.register("hwopus", |_| opus::OpusDecoders).expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
             ports,

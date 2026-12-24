@@ -6,7 +6,7 @@ use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
     acc, am, aoc, apm, applets, display, ectx, friends, fsp, gpu_session, graphics, hid, lm, nifm,
-    nvdrv, pctl, ports, prepo, set, sm, sound, time, video,
+    nvdrv, opus, pctl, ports, prepo, set, sm, sound, time, video,
 };
 
 const INTRO: &str = "\
@@ -134,7 +134,8 @@ fn write() -> String {
     section::<sound::RendererManager>(p);
     section::<sound::Renderer>(p);
     section::<sound::AudioDevice>(p);
-    section::<sound::OpusDecoders>(p);
+    section::<opus::OpusDecoders>(p);
+    section::<opus::OpusDecoder>(p);
     section::<graphics::GraphicsServer>(p);
     section::<nvdrv::DriverSession>(p);
     section::<gpu_session::GpuSession>(p);
@@ -217,7 +218,8 @@ fn every_table_is_in_order() {
     sorted::<hid::Controllers>();
     sorted::<sound::Renderer>();
     sorted::<sound::AudioDevice>();
-    sorted::<sound::OpusDecoders>();
+    sorted::<opus::OpusDecoders>();
+    sorted::<opus::OpusDecoder>();
     sorted::<graphics::GraphicsServer>();
     sorted::<nvdrv::DriverSession>();
     sorted::<gpu_session::GpuSession>();

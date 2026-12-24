@@ -912,11 +912,33 @@ None: 21 IsActiveOutputDeviceEstimatedLowLatency.
 
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
+| 0 | OpenHardwareOpusDecoder | 12 | 0 | works |
 | 1 | GetWorkBufferSize | 8 | 4 | works |
+| 2 | OpenHardwareOpusDecoderForMultiStream | 4 | 0 | works |
+| 3 | GetWorkBufferSizeForMultiStream | 0 | 4 | works |
+| 4 | OpenHardwareOpusDecoderEx | 20 | 0 | works |
 | 5 | GetWorkBufferSizeEx | 16 | 4 | works |
+| 6 | OpenHardwareOpusDecoderForMultiStreamEx | 4 | 0 | works |
+| 7 | GetWorkBufferSizeForMultiStreamEx | 0 | 4 | works |
 | 8 | GetWorkBufferSizeExEx | 16 | 4 | works |
+| 9 | GetWorkBufferSizeForMultiStreamExEx | 0 | 4 | works |
 
-None: 0 OpenHardwareOpusDecoder, 2 OpenOpusDecoderForMultiStream, 3 GetWorkBufferSizeForMultiStream, 4 OpenHardwareOpusDecoderEx, 6 OpenHardwareOpusDecoderForMultiStreamEx, 7 GetWorkBufferSizeForMultiStreamEx, 9 GetWorkBufferSizeForMultiStreamExEx, 100 GetClientSession.
+None: 100 GetClientSession.
+
+## IHardwareOpusDecoder
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | DecodeInterleavedOld | 0 | 8 | works |
+| 1 | SetContext | 0 | 0 | fixed |
+| 2 | DecodeInterleavedForMultiStreamOld | 0 | 8 | works |
+| 3 | SetContextForMultiStream | 0 | 0 | fixed |
+| 4 | DecodeInterleavedWithPerfOld | 0 | 16 | works |
+| 5 | DecodeInterleavedForMultiStreamWithPerfOld | 0 | 16 | works |
+| 6 | DecodeInterleavedWithPerfAndResetOld | 1 | 16 | works |
+| 7 | DecodeInterleavedForMultiStreamWithPerfAndResetOld | 1 | 16 | works |
+| 8 | DecodeInterleaved | 1 | 16 | works |
+| 9 | DecodeInterleavedForMultiStream | 1 | 16 | works |
 
 ## graphics server
 
