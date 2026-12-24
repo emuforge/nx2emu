@@ -379,9 +379,13 @@ mod tests {
         // The first page is another one's now. What is behind it is where it was.
         spaces.map(number, (0x1000_0000, 0x1000_0fff), handle, (0x7000, 0)).expect("it fits");
         display.gives(kernel, 229, &present(1, 0, Some((5, 7))), &answer(1, 1));
-        display.gives(kernel, 229, &present(2, 0xf_001f, None), &answer(1, 2));
+        // Upside down, and for two refreshes.
+        let mut second = present(2, 0xf_001f, None);
+        second[24..28].copy_from_slice(&(1_u32 << 18).to_le_bytes());
+        second[40..44].copy_from_slice(&(2_u32 << 16).to_le_bytes());
+        display.gives(kernel, 229, &second, &answer(1, 2));
         let presents = std::mem::take(&mut *lock(&gpu.presents));
-        let layer = |at, crop| Layer {
+        let layer = |at, crop, flip_y| Layer {
             address: GpuVa(at),
             space,
             width: 64,
@@ -390,14 +394,15 @@ mod tests {
             format: 1,
             block_height_log2: 3,
             crop,
-            flip_y: false,
+            flip_y,
         };
         let shown: Vec<_> = presents.iter().map(|p| (p.layers.clone(), p.fences.clone())).collect();
         let expected = [
-            (vec![layer(0x1000_2000, [0, 0, 64, 32])], vec![Fence { id: 5, value: 7 }]),
-            (vec![layer(0x1000_4800, [0, 0, 32, 16])], vec![]),
+            (vec![layer(0x1000_2000, [0, 0, 64, 32], false)], vec![Fence { id: 5, value: 7 }]),
+            (vec![layer(0x1000_4800, [0, 0, 32, 16], true)], vec![]),
         ];
         assert_eq!(shown, expected);
+        assert_eq!(presents.iter().map(|p| p.refreshes).collect::<Vec<_>>(), [0, 2]);
 
         // Queried and mapped: the second image.
         let mut words = [0; 37];
