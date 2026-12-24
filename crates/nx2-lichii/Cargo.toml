@@ -1,0 +1,20 @@
+[package]
+name = "nx2-lichii"
+description = "Lichii's Vulkan renderer, translated"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-types = { path = "../nx2-types" }
+nx2-mem = { path = "../nx2-mem" }
+nx2-gpu = { path = "../nx2-gpu" }
+nx2-shader = { path = "../nx2-shader" }
+ash = "0.38.0"
+sha2 = "0.11.3"
+
+[lints]
+workspace = true

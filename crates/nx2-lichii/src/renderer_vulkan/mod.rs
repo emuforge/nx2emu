@@ -1,0 +1,33 @@
+//! `video_core/renderer_vulkan` of Lichii.
+
+pub mod blit_image;
+pub mod fast_graphics_pipeline;
+pub mod fixed_pipeline_state;
+pub mod maxwell_to_vk;
+pub mod nx2_list_slots;
+pub mod pipeline_helper;
+pub mod renderer_vulkan_;
+pub mod upload_batch;
+pub mod vk_buffer_arena;
+pub mod vk_buffer_cache;
+pub mod vk_command_pool;
+pub mod vk_compute_pass;
+pub mod vk_compute_pipeline;
+pub mod vk_descriptor_pool;
+pub mod vk_fence_manager;
+pub mod vk_graphics_pipeline;
+pub mod vk_master_semaphore;
+pub mod vk_multi_range_buffer;
+pub mod vk_pipeline_binaries;
+pub mod vk_pipeline_cache;
+pub mod vk_present_manager;
+pub mod vk_query_cache;
+pub mod vk_rasterizer;
+pub mod vk_render_pass_cache;
+pub mod vk_resource_pool;
+pub mod vk_scheduler;
+pub mod vk_shader_cache_v2;
+pub mod vk_staging_buffer_pool;
+pub mod vk_state_tracker;
+pub mod vk_texture_cache;
+pub mod vk_update_descriptor;

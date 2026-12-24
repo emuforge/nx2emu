@@ -1493,6 +1493,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nx2-lichii"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "nx2-gpu",
+ "nx2-mem",
+ "nx2-shader",
+ "nx2-types",
+ "sha2",
+]
+
+[[package]]
 name = "nx2-mem"
 version = "0.1.0"
 dependencies = [
