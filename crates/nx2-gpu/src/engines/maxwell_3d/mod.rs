@@ -436,7 +436,7 @@ impl Context<'_> {
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         if maxwell_3d.executing_macro == 0 {
             // A macro call must begin by writing the macro method's register, not its argument.
-            if method % 2 != 0 {
+            if !method.is_multiple_of(2) {
                 self.shared.unknown("a 3D macro starts with its argument".into());
             }
             self.channel.engines.maxwell_3d.executing_macro = method;
@@ -578,7 +578,7 @@ impl Context<'_> {
         }
         let regs = &self.channel.engines.maxwell_3d.regs;
         let (render_enable, enable_override) = (regs.render_enable, regs.render_enable_override);
-        let mut read = |context: &mut Self| {
+        let read = |context: &mut Self| {
             context.shared.counts.conditional += 1;
             let mut words = [0; 24];
             if !context.read_block(render_enable.address(), &mut words, CacheType::ALL) {

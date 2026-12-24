@@ -67,7 +67,9 @@ pub(crate) fn apart(program: &Program) -> Vec<Vec<usize>> {
 /// Whether lanes can get different results from the same arguments. What is in memory can change between two reads.
 fn is_own(op: Op) -> bool {
     match op {
-        Op::Input(Input::Group(_)) | Op::LoadConstant { .. } | Op::Meet => false,
+        Op::Input(Input::Group(_) | Input::YDirection) | Op::LoadConstant { .. } | Op::Meet => {
+            false
+        }
         Op::Input(_) | Op::Load { .. } | Op::Atomic { .. } => true,
         op => op.counts_lanes() || op.is_drawing(),
     }

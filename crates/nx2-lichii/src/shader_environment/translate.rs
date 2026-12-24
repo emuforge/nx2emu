@@ -25,7 +25,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nx2_shader::isa::{self, Field, Value};
-use nx2_shader::{ComputeSizes, HostProfile, Resource, TexelKind, TextureKind, Translation};
+use nx2_shader::{
+    AlphaTest, Comparison, ComputeSizes, HostProfile, Resource, TexelKind, TextureKind, Translation,
+};
 
 use super::log::log_warning;
 use super::shader_info::{
@@ -366,6 +368,41 @@ impl nx2_shader::Environment for Replaying<'_> {
         }
         let types = &self.runtime_info.generic_input_types;
         types.get(location as usize).map_or(TexelKind::Float, |kind| texel_kind(*kind))
+    }
+    fn has_attribute(&mut self, location: u32) -> bool {
+        let types = &self.runtime_info.generic_input_types;
+        types.get(location as usize).is_none_or(|kind| *kind != AttributeType::Disabled)
+    }
+    fn tests_early(&self) -> bool {
+        self.runtime_info.force_early_z
+    }
+    fn times_w(&self) -> u32 {
+        self.runtime_info.noperspective_outputs
+    }
+    fn undoes_w(&self) -> bool {
+        self.runtime_info.scaled_noperspective_inputs
+    }
+    fn alpha_test(&self) -> Option<AlphaTest> {
+        let how = match self.runtime_info.alpha_test_func? {
+            CompareFunction::Never => Comparison::Never,
+            CompareFunction::Less => Comparison::Less,
+            CompareFunction::Equal => Comparison::Equal,
+            CompareFunction::LessThanEqual => Comparison::LessEqual,
+            CompareFunction::Greater => Comparison::Greater,
+            CompareFunction::NotEqual => Comparison::NotEqual,
+            CompareFunction::GreaterThanEqual => Comparison::GreaterEqual,
+            CompareFunction::Always => return None,
+        };
+        Some(AlphaTest { how, with: self.runtime_info.alpha_test_reference.to_bits() })
+    }
+    fn has_two_sources(&self) -> bool {
+        self.runtime_info.dual_source_blend
+    }
+    fn point_size(&self) -> Option<u32> {
+        self.runtime_info.fixed_state_point_size.map(f32::to_bits)
+    }
+    fn is_y_negated(&self) -> bool {
+        self.runtime_info.y_negate
     }
     fn target(&mut self, index: u32) -> TexelKind {
         let types = &self.runtime_info.color_output_types;
@@ -960,6 +997,7 @@ pub fn convert_legacy_to_generic(program: &Program, _runtime_info: &RuntimeInfo)
 /// What a pipeline's runtime info asks of a program and nx2-shader can't do
 #[must_use]
 pub fn unsupported_runtime_info(
+    profile: &Profile,
     runtime_info: &RuntimeInfo,
     program: &Program,
 ) -> Vec<&'static str> {
@@ -968,33 +1006,23 @@ pub fn unsupported_runtime_info(
         matches!(kind, AttributeType::SignedScaled | AttributeType::UnsignedScaled)
     };
     [
-        (runtime_info.y_negate, "a negated y direction"),
         (
-            is_fragment
-                && runtime_info.alpha_test_func.is_some_and(|func| func != CompareFunction::Always),
-            "an alpha test",
+            runtime_info.convert_depth_mode && !profile.support_native_ndc,
+            "depth from -1 to 1 on a device without VK_EXT_depth_clip_control",
         ),
-        (runtime_info.convert_depth_mode, "depth from -1 to 1"),
-        (runtime_info.fixed_state_point_size.is_some_and(|size| size != 1.0), "a fixed point size"),
-        (is_fragment && runtime_info.force_early_z, "forced early fragment tests"),
-        (is_fragment && runtime_info.dual_source_blend, "dual source blending"),
         (is_fragment && runtime_info.quantize_frag_depth_d24, "depth rounded to 24 bits"),
         (runtime_info.xfb_count != 0, "transform feedback"),
         (runtime_info.mesh_as_compute, "mesh programs as compute"),
         (runtime_info.generic_input_types.iter().any(scaled), "scaled integer attributes"),
-        (
-            runtime_info.noperspective_outputs != 0,
-            "outputs scaled for interpolation without perspective",
-        ),
     ]
     .into_iter()
     .filter_map(|(needed, what)| needed.then_some(what))
     .collect()
 }
 
-fn warn_unsupported_runtime_info(runtime_info: &RuntimeInfo, program: &Program) {
+fn warn_unsupported_runtime_info(profile: &Profile, runtime_info: &RuntimeInfo, program: &Program) {
     static LOGGED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    for what in unsupported_runtime_info(runtime_info, program) {
+    for what in unsupported_runtime_info(profile, runtime_info, program) {
         let mut logged = LOGGED.lock().expect("a list of names");
         if !logged.contains(&what) {
             logged.push(what);
@@ -1012,7 +1040,7 @@ pub fn emit_spirv(
 ) -> ShaderResult<Vec<u32>> {
     let body = program.body.as_deref();
     let body = body.ok_or_else(|| ShaderError::Logic("Emitting a program's summary".to_owned()))?;
-    warn_unsupported_runtime_info(runtime_info, program);
+    warn_unsupported_runtime_info(profile, runtime_info, program);
     let mut replaying = Replaying { body, runtime_info, stage: program.stage, missing: None };
     let host = host_profile(profile, body.support_float16);
     let result = nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host);

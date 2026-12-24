@@ -119,7 +119,7 @@ impl Pace {
     }
 
     /// Whether to play a frame, and whether the output gets it. The output's clock is the one that counts, so the queue
-    /// is kept at what it plays at once and 10 ms. When it plays nothing, the game still goes on, by the console's clock.
+    /// is kept at what it plays at once and 20 ms: forge-app's device starts when it has that and 800 pairs. When it plays nothing, the game still goes on, by the console's clock.
     fn by_output(&mut self, now: u64, out: &dyn SoundOut) -> (bool, bool) {
         const PAIRS: usize = 240;
         let (queued, period) = (out.queued(), out.period());
@@ -127,7 +127,7 @@ impl Pace {
             self.played = now;
         }
         self.queued = queued;
-        if queued >= period + 2 * PAIRS {
+        if queued >= period + 4 * PAIRS {
             let patience = (4 * period as u64 * COUNTER_HZ / 48_000).max(COUNTER_HZ / 10);
             return (now.saturating_sub(self.played) > patience && self.by_clock(now), false);
         }
@@ -898,6 +898,9 @@ mod tests {
         given: Mutex<usize>,
     }
 
+    /// Pairs besides a period without which forge-app's device does not start (`READY / 2` in its `audio.rs`).
+    const TO_START: usize = 800;
+
     impl Device {
         fn plays(&self, pairs: usize) -> usize {
             let mut queue = lock(&self.queue);
@@ -940,11 +943,22 @@ mod tests {
                     played += 512;
                 }
                 owed = owed.min(512_000);
-                assert!(device.queued() < 512 + 3 * 240);
+                assert!(device.queued() < 512 + 5 * 240);
             }
             assert_eq!(*lock(&device.given), played + device.queued());
             assert!(played > 19 * rate / 1000 * 1000);
         }
+    }
+
+    /// A device that waits for its first sound gets as much as it waits for.
+    #[test]
+    fn a_device_gets_enough_to_start() {
+        let device = Arc::new(Device::default());
+        let s = setup_with(Some(device.clone()));
+        let playing = lock(&s.sound.last).upgrade().expect("it is open");
+        lock(&playing.state).active = true;
+        (0..20).for_each(|_| s.frames(1));
+        assert!(device.queued() >= 512 + TO_START, "{}", device.queued());
     }
 
     #[test]
@@ -963,7 +977,7 @@ mod tests {
         assert!((70..=106).contains(&before), "{before}");
         assert_eq!(pass(200), before + 200);
         // It gets no more than it would keep. When it plays again, it gets sound again.
-        assert!(device.queued() < 512 + 3 * 240);
+        assert!(device.queued() < 512 + 5 * 240);
         let given = *lock(&device.given);
         device.plays(512);
         pass(5);

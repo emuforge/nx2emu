@@ -6,9 +6,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // In Lichii all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
-// memory is that place in memory, and only sparse regions and the mappings of a recording
-// have ranges of their own, above it. The caches take a vertex or index buffer to go on in device addresses after its first page. A region keeps its range from
-// 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
+// memory is that place in memory. Ranges of their own, above it, have sparse regions, the mappings of a recording, and
+// memory of a game that is in several pieces: the caches take a buffer to go on in device addresses after its first page.
+// A region keeps its range from 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
 //
 // Left out: `KeepWrites`, `ReadKept` and `WriteKept` (device_memory_manager.inc:548-640), `HintCold` (265-337), the processes and
 // what is only there for logs (`mapping_asid_plus1`), and the runs of pages (`TrackContinuityImpl`, `CutContinuityAt`, 438-480)
@@ -331,6 +331,28 @@ impl DeviceRanges {
         let address = |page: &u32| self.first + u64::from(*page) * PAGE_SIZE + memory.0 % PAGE_SIZE;
         pages.into_iter().flatten().map(address).collect()
     }
+
+    /// The parts of the ranges that lead to `size` bytes of memory: addresses and sizes.
+    #[must_use]
+    pub fn device_ranges_of(&self, memory: PAddr, size: u64) -> Vec<(u64, u64)> {
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        if self.backed.load(Ordering::Acquire) == 0 {
+            return parts;
+        }
+        let mut done = 0;
+        while done < size {
+            let at = memory.0 + done;
+            let count = (PAGE_SIZE - at % PAGE_SIZE).min(size - done);
+            for address in self.device_addresses(PAddr(at)) {
+                match parts.iter_mut().find(|(start, size)| *start + *size == address) {
+                    Some((_, size)) => *size += count,
+                    None => parts.push((address, count)),
+                }
+            }
+            done += count;
+        }
+        parts
+    }
 }
 
 /// Memory by device addresses (`MaxwellDeviceMemoryManager`). A handle that is cheap to clone.
@@ -415,6 +437,10 @@ mod tests {
         assert_eq!(ranges.find(at + 0x1800, 0x8000), (Some(PAddr(0x3800)), 0x1800));
         assert_eq!(ranges.find(at + 0x800, 0x8000), (None, 0x800));
         assert_eq!(ranges.device_addresses(PAddr(0x4010)), [at + 0x2010]);
+        // Two pages that go on in the range, and one from another place in it.
+        assert_eq!(ranges.device_ranges_of(PAddr(0x3800), 0x1000), [(at + 0x1800, 0x1000)]);
+        assert_eq!(ranges.device_ranges_of(PAddr(0x9010), 0x20), [(at + 0x3010, 0x20)]);
+        assert_eq!(ranges.device_ranges_of(PAddr(0x5000), 0x1000), []);
         physical.copy_in(PAddr(0x4ffe), &[1, 2]);
         physical.copy_in(PAddr(0x9000), &[3, 4]);
         let mut read = [9; 6];

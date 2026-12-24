@@ -214,6 +214,7 @@ impl Machine {
             second: TexelKind::Float,
             mesh: [0; 3],
             of_primitives: None,
+            state: super::State::default(),
         }
     }
 }

@@ -1312,7 +1312,7 @@ impl Device {
 
     pub fn get_device_memory_usage(&self) -> u64 {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        self.info.physical.get_memory_properties_budget(&mut budget);
+        let _ = self.info.physical.get_memory_properties_budget(&mut budget);
         let heap_budgets = self.allocator.get_heap_budgets();
         self.info
             .valid_heap_memory
@@ -1349,7 +1349,7 @@ impl Device {
             return 0;
         }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        self.info.physical.get_memory_properties_budget(&mut budget);
+        let _ = self.info.physical.get_memory_properties_budget(&mut budget);
         let heap_budgets = self.allocator.get_heap_budgets();
         // Only the main heap's budget: summing every heap's counted VRAM twice on AMD (an 8 GB card reported 8.5 GB) and kept the
         // collector's thresholds above the heap the images fill. What the other heaps use is added the way GetDeviceMemoryUsage()
@@ -3290,7 +3290,7 @@ impl DeviceInfo {
             return true;
         }
         self.custom_border_color_samplers_used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 (used + count <= limit).then_some(used + count)
             })
             .is_ok()

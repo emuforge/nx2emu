@@ -27,7 +27,7 @@ use nx2_gpu::{
     GpuQuery, GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
-use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr};
+use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
@@ -51,9 +51,8 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
-    /// Textures that the card cannot read keep the exact colours of their pixels. It has no effect here: Lichii's setting for
-    /// this (`astc_recompression`) stays at its default.
-    pub exact_textures: bool,
+    /// What the player chose. The renderer keeps to it until it goes.
+    pub settings: Settings,
     /// A folder for what makes the next start faster: translated programs, and the driver's pipelines. It is made when it is
     /// not there, and can be deleted. One for each title is best.
     pub cache: Option<PathBuf>,
@@ -423,11 +422,6 @@ impl VulkanRenderer {
                 "graphics card: {} is not used: this program keeps its shaders in another folder",
                 cache.display()
             ));
-        }
-        if options.exact_textures {
-            log(
-                "graphics card: nx2-lichii recompresses textures as Lichii does, not to exact colours",
-            );
         }
         let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone(), device_ranges));
         let mut renderer = RendererVulkan::new(
@@ -838,8 +832,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.flush_all();
     }
 
+    /// For memory that is read by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn flush(&mut self, at: PAddr, size: u64) {
-        self.flush_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.flush_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.flush_region(address, size, CacheType::ALL);
+        }
     }
 
     fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
@@ -955,8 +954,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.may_hold_images_or_reports(addr, size)
     }
 
+    /// For memory that was written by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn invalidate(&mut self, at: PAddr, size: u64) {
-        self.invalidate_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.invalidate_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.invalidate_region(address, size, CacheType::ALL);
+        }
     }
 
     fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {

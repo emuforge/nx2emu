@@ -55,7 +55,8 @@ Besides forge-app's settings (full screen, aspect, integer scaling, VSync, FPS, 
 
 | Setting | Values | Applies |
 |---|---|---|
-| Console in its dock | On (default): the game draws for a TV. Off: for the console's own screen | At once, for this game |
+| Console in its dock | On (default): the game draws for a TV. Off: for the console's own screen, in fewer pixels | At once, for this game |
+| FPS limit | The most pictures a second: Off (default), 30, 40, 60 | At once, for this game |
 
 ## Data folder
 

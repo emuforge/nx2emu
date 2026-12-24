@@ -1,10 +1,12 @@
 //! What the graphics processor does for the rest of the console.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nx2_types::{Fence, GpuVa, Id, PAddr};
 
 use crate::device_ranges::DeviceRanges;
+use crate::present_pacer::Display;
 use crate::sparse_regions::SparseRegions;
 
 /// A graphics address space, in the front end's table.
@@ -87,9 +89,8 @@ pub struct Present {
     pub layers: Vec<Layer>,
     /// It is ready when all are reached.
     pub fences: Vec<Fence>,
-    /// For how many refreshes of the display it is there at least, before the next one takes its place. With 0 it is shown
-    /// as soon as it is ready.
-    pub refreshes: u32,
+    /// How long after the picture before it is shown, at least. With 0 that is as soon as it is ready.
+    pub interval: Duration,
     /// Called once the images can be written again, on any thread. It is always called, also for a picture that is never
     /// shown, and in the order of the presents.
     pub released: Box<dyn FnOnce() + Send>,
@@ -167,6 +168,8 @@ pub trait GpuPort: Send + Sync {
     fn time(&self) -> u64;
     /// Hands in a picture.
     fn present(&self, present: Present);
+    /// The display: how often it refreshes, and what the player set.
+    fn display(&self) -> Arc<Display>;
     /// Calls `f` at each refresh of the display, with the time in ticks of the console's clock.
     fn on_refresh(&self, f: Option<Arc<dyn Fn(u64) + Send + Sync>>);
 }

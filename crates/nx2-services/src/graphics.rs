@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nx2_gpu::{GpuPort, SYNCPOINTS, Syncpoints};
+use nx2_gpu::{Display, GpuPort, SYNCPOINTS, Syncpoints};
 use nx2_kernel::ipc::{EventId, Give, KernelCalls, MemoryId, Object, Reply, Signal};
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, PAddr, ResultCode};
 
+use crate::applet::Applet;
 use crate::display::DisplaySession;
 use crate::framework::{
     Answer, Call, Command, Halt, Interface, Out, done, event, fixed, guess, named, open, real,
@@ -37,6 +38,9 @@ pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
 #[derive(Clone)]
 pub(crate) struct Graphics {
     pub refresh: Arc<Refresh>,
+    pub display: Arc<Display>,
+    /// Whether the console is in its dock.
+    pub applet: Applet,
     pub spaces: Arc<Spaces>,
     syncpoints: Arc<dyn Syncpoints>,
     pages: Arc<Pages>,
@@ -44,7 +48,7 @@ pub(crate) struct Graphics {
 }
 
 impl Graphics {
-    pub fn new(gpu: Arc<dyn GpuPort>) -> Self {
+    pub fn new(gpu: Arc<dyn GpuPort>, applet: Applet) -> Self {
         let syncpoints = gpu.syncpoints();
         let pages = Arc::new(Pages::default());
         let watched = pages.clone();
@@ -53,7 +57,14 @@ impl Graphics {
         let events = refresh.clone();
         gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
         let decoders: Decoders = Arc::new(nx2_video::decoder);
-        Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages, decoders }
+        let display = gpu.display();
+        let spaces = Arc::new(Spaces::new(gpu));
+        Self { spaces, refresh, display, applet, syncpoints, pages, decoders }
+    }
+
+    #[cfg(test)]
+    pub fn in_dock(gpu: Arc<dyn GpuPort>) -> Self {
+        Self::new(gpu, Applet::new(true, Vec::new()))
     }
 }
 
@@ -676,7 +687,7 @@ mod tests {
 
     fn graphics() -> (Arc<Counters>, Graphics) {
         let gpu = Arc::new(FakeGpu::default());
-        (gpu.counters.clone(), Graphics::new(gpu))
+        (gpu.counters.clone(), Graphics::in_dock(gpu))
     }
 
     fn server(graphics: Graphics) -> Probe<GraphicsServer> {
@@ -769,7 +780,7 @@ mod tests {
     fn a_game_maps_memory_in_the_space_of_the_driver() {
         let kernel = &mut FakeKernel::new();
         let port = Arc::new(FakeGpu::default());
-        let mut server = server(Graphics::new(port.clone()));
+        let mut server = server(Graphics::in_dock(port.clone()));
         let mut driver: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
         let mut gpu: Probe<GpuSession> = server.hands(kernel, 497, &[0; 8]).tipc();
         let mut jobs: Probe<GpuSession> = gpu.hands(kernel, 22, &[]).tipc();
@@ -803,7 +814,7 @@ mod tests {
     fn whoever_waits_wakes_with_the_new_value_on_the_page() {
         let kernel = &mut FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
-        let (counters, graphics) = (gpu.counters.clone(), Graphics::new(gpu.clone()));
+        let (counters, graphics) = (gpu.counters.clone(), Graphics::in_dock(gpu.clone()));
         let mut server = server(graphics);
         let mut session: Probe<SyncpointSession> = server.hands(kernel, 202, &[]).tipc();
         let ([client, page], [asked, answered]) = attach(&mut server, kernel);
@@ -942,7 +953,7 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let slow = Arc::new(Slow::default());
         let gpu = FakeGpu::with(slow.clone());
-        let graphics = Graphics::new(Arc::new(gpu));
+        let graphics = Graphics::in_dock(Arc::new(gpu));
         let mut session: Probe<SyncpointSession> = server(graphics).hands(kernel, 202, &[]).tipc();
         let event = session.event(kernel, 22, &[0; 4]);
         session.gives(kernel, 201, &waits_for(0, 9, 1), &[]);

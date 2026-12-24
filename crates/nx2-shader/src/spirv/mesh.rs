@@ -153,12 +153,13 @@ impl Writer<'_> {
         let point_size = (is_point && !layout.vertex_lines.contains(&POINT_SIZE))
             .then(|| self.target(POINT_SIZE, false))
             .flatten();
+        let size = self.kinds.point_size.unwrap_or(1.0_f32.to_bits());
         self.each(layout.vertices, vertices, |writer, vertex| {
             if let Some((variable, float)) = point_size {
-                let one = writer.global(op::Constant, &[float, 1.0_f32.to_bits()]);
+                let size = writer.global(op::Constant, &[float, size]);
                 let pointer = writer.pointer(OUTPUT, float);
                 let at = writer.emit(op::AccessChain, pointer, &[variable, vertex]);
-                writer.plain(op::Store, &[at, one]);
+                writer.plain(op::Store, &[at, size]);
             }
             writer.lines(vertex, 0, &targets);
         });

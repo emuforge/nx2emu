@@ -22,6 +22,7 @@ use super::present::util::{create_wrapped_buffer, download_color_image};
 use super::vk_blit_screen::BlitScreen;
 use super::vk_present_manager::PresentManager;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
+use crate::common::settings;
 use crate::framebuffer_config::{FramebufferConfig, Rectangle};
 use crate::rasterizer_interface::Gpu;
 use crate::renderer::{Error, Messages, Named, Options};
@@ -161,8 +162,8 @@ pub fn create_device(instance: &Instance, card: Option<&str>) -> Result<Device, 
         .named("vkCreateDevice")
 }
 
-/// The window's `FramebufferLayout`. Without a window it is as large as what the first layer shows, so that no filter changes
-/// a pixel.
+/// The window's `FramebufferLayout`. Without a window it is as large as what the first layer shows, and larger at a
+/// resolution above the console's, so that no filter takes pixels away.
 fn get_framebuffer_layout(
     framebuffers: &[FramebufferConfig],
     current: Option<(u32, u32)>,
@@ -177,6 +178,12 @@ fn get_framebuffer_layout(
         ),
         // `Layout::MinimumSize::Undocked`
         None => current.unwrap_or((1280, 720)),
+    };
+    let resolution = &settings::values.resolution_info;
+    let (width, height) = if framebuffers.is_empty() || resolution.downscale {
+        (width, height)
+    } else {
+        (resolution.scale_up(width), resolution.scale_up(height))
     };
     FramebufferLayout {
         width,

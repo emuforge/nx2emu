@@ -307,7 +307,7 @@ impl Converter {
         if self.components.is_empty() {
             return;
         }
-        let pixels = output.chunks_exact_mut(COMPONENTS_PER_IR_REP);
+        let pixels = output.as_chunks_mut::<COMPONENTS_PER_IR_REP>().0;
         for (pixel, new_components) in input.chunks_exact(self.total_bytes_per_pixel).zip(pixels) {
             let mut words = [0; 4];
             bytemuck::bytes_of_mut(&mut words)[..pixel.len()].copy_from_slice(pixel);
@@ -326,7 +326,8 @@ impl Converter {
             return output.fill(0);
         }
         let pixels = output.chunks_exact_mut(self.total_bytes_per_pixel);
-        for (old_components, pixel) in input.chunks_exact(COMPONENTS_PER_IR_REP).zip(pixels) {
+        let old_pixels = input.as_chunks::<COMPONENTS_PER_IR_REP>().0;
+        for (old_components, pixel) in old_pixels.iter().zip(pixels) {
             let mut words = [0u32; 4];
             for component in &self.components {
                 if component.swizzle != None {

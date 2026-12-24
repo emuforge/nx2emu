@@ -1517,7 +1517,6 @@ dependencies = [
  "nx2-mem",
  "nx2-shader",
  "nx2-types",
- "sha2",
 ]
 
 [[package]]

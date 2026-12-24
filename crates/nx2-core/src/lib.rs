@@ -14,18 +14,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
-use nx2_gpu::{DeviceRanges, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
+use nx2_gpu::{DeviceRanges, Display, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_lichii::VulkanRenderer;
 use nx2_mem::PhysicalMemory;
-use nx2_services::{Console, Journal};
+use nx2_services::{Console, Journal, Profile};
 use nx2_types::{COUNTER_HZ, Clock};
 
 pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
+pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 pub use nx2_lichii::Options as Card;
 pub use nx2_services::{Applet, SoundOut, hid};
+pub use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
 pub use times::Times;
 pub use watched::{Watched, Watcher};
 
@@ -37,7 +39,7 @@ pub enum Drawing {
     End,
     /// They run, macros too, with nothing drawn or computed.
     Count,
-    /// They are drawn on a card. The last gets the renderer's log.
+    /// They are drawn on a card. The last gets the renderer's log. [`Options::settings`] go before those in here.
     Card(nx2_lichii::Options, Box<dyn Watcher>, nx2_lichii::Log),
 }
 
@@ -58,6 +60,8 @@ pub struct Options {
     pub trace: Option<Trace>,
     /// What becomes of the command lists.
     pub drawing: Drawing,
+    /// What the player chose.
+    pub settings: Settings,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
     /// Makes the processor's cores. Without it, they are the interpreter.
@@ -74,6 +78,7 @@ pub struct Machine {
     time: Arc<HostClock>,
     pads: hid::Pads,
     applet: Applet,
+    display: Arc<Display>,
     /// What the services did not answer.
     journal: Journal,
     /// The first call that needed a graphics processor.
@@ -114,11 +119,13 @@ impl Machine {
             Drawing::Count => {
                 Some(Box::new(NullRenderer::new(memory.clone(), drop).with_clock(clock.clone())))
             }
-            Drawing::Card(options, watcher, log) => {
+            Drawing::Card(mut card, watcher, log) => {
+                card.settings = options.settings;
+                log(&format!("{:?}", card.settings));
                 let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
                 let guest = memory.clone();
                 let renderer =
-                    VulkanRenderer::new(guest, &options, clock.clone(), log, regions, ranges)
+                    VulkanRenderer::new(guest, &card, clock.clone(), log, regions, ranges)
                         .map_err(|why| why.to_string())?;
                 Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
@@ -135,7 +142,7 @@ impl Machine {
                 (Arc::new(gpu), wanted)
             }
         };
-        let services = Console::new(nx2_services::Config {
+        let config = nx2_services::Config {
             gpu,
             program_id: title.program_id,
             romfs: title.romfs.clone(),
@@ -144,7 +151,12 @@ impl Machine {
             saves: saves.expect("one of the two"),
             sound: options.sound,
             strict: options.strict,
-        });
+        };
+        let mut profile = Profile::default();
+        profile.docked = options.settings.docked;
+        profile.display.fps_limit = options.settings.fps_limit;
+        let services = Console::with_profile(config, profile);
+        let display = services.display().clone();
         let pads = services.pads().clone();
         let applet = services.applet().clone();
         let journal = services.journal().clone();
@@ -159,7 +171,18 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, time, pads, applet, journal, wanted, front, times, _saves: temporary })
+        Ok(Self {
+            kernel,
+            time,
+            pads,
+            applet,
+            display,
+            journal,
+            wanted,
+            front,
+            times,
+            _saves: temporary,
+        })
     }
 
     /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
@@ -189,6 +212,12 @@ impl Machine {
     #[must_use]
     pub fn applet(&self) -> &Applet {
         &self.applet
+    }
+
+    /// How often the display refreshes, and the most pictures a second. A handle that works while the game runs.
+    #[must_use]
+    pub fn display(&self) -> &Arc<Display> {
+        &self.display
     }
 
     /// Runs until the game ends, or until `stop` is set: then it gives `None`, and can go on with another call.
