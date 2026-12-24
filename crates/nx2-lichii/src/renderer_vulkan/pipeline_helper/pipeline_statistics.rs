@@ -46,10 +46,13 @@ impl PipelineStatistics {
 
     pub fn collect(&self, device: &Device, pipeline: vk::Pipeline) {
         let logical = device.get_logical();
-        let properties = logical.get_pipeline_executable_properties_khr(pipeline);
+        let properties =
+            logical.get_pipeline_executable_properties_khr(pipeline).unwrap_or_default();
         for executable in 0..properties.len() as u32 {
             let statistics =
-                logical.get_pipeline_executable_statistics_khr(pipeline, executable);
+                logical
+                    .get_pipeline_executable_statistics_khr(pipeline, executable)
+                    .unwrap_or_default();
             if statistics.is_empty() {
                 continue;
             }

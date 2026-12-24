@@ -25,7 +25,7 @@ use crate::gpu::{Context, MACRO_REGISTERS_START};
 use crate::log;
 use crate::memory_manager::GPUVAddr;
 use crate::native_qmd::{Descriptor, Host, reduce_semaphore};
-use crate::nx2::Semaphores;
+use crate::nx2::{GuestWord, Semaphores};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::renderer::Dispatch;
 
@@ -495,12 +495,17 @@ impl Context<'_> {
         let Some(device) = self.gpu_memory().gpu_to_cpu_address(address) else {
             return self.shared.unmapped(address, WHO);
         };
-        let physical = self.shared.memory.physical.clone();
+        let word = GuestWord {
+            memory: self.shared.memory.device_memory(),
+            sparse_regions: self.shared.memory.sparse_regions.clone(),
+            device_address: device,
+            gpu_address: address,
+        };
         let semaphores = self.shared.semaphores.clone();
         let combine = move |current| reduce_semaphore(operation, is_signed, current, payload);
         self.shared.signal_fence(Box::new(move || match is_noted {
-            true => semaphores.combine(&physical, (device, address), combine),
-            false => Semaphores::reduce(&physical, device, combine),
+            true => semaphores.combine(&word, combine),
+            false => Semaphores::reduce(&word, combine),
         }));
     }
 

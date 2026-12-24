@@ -648,7 +648,7 @@ pub mod sub_tiling_perf {
 #[repr(C)]
 pub struct ZCullSubregionReport {
     pub to_report: z_cull_subregion_report::ToReport,
-    pub report_type: z_cull_subregion_report::ReportType,
+    pub report_type: z_cull_subregion_report::ReportTypeWord,
 }
 pub mod z_cull_subregion_report {
     use super::*;
@@ -676,10 +676,10 @@ pub mod z_cull_subregion_report {
     }
     #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
     #[repr(C)]
-    pub struct ReportType {
+    pub struct ReportTypeWord {
         pub raw: u32,
     }
-    impl ReportType {
+    impl ReportTypeWord {
         pub const fn enabled(&self) -> u32 {
             self.raw & 0x1
         }

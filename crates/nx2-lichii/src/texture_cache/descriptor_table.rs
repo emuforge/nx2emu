@@ -1,1 +1,323 @@
-//! `video_core/texture_cache/descriptor_table` (.h) of Lichii.
+//! `video_core/texture_cache/descriptor_table.h` of Lichii.
+//!
+//! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! SPDX-License-Identifier: GPL-2.0-or-later
+//!
+//! The pages it keeps are device addresses instead of host pointers (see `memory_manager`).
+
+use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
+use crate::common::slot_vector::SlotId;
+use crate::memory_manager::MemoryManager;
+use crate::textures::texture::{TICEntry, TSCEntry};
+
+const DESCRIPTOR_SIZE: usize = 32;
+
+/// `T` of the table: an entry of 32 bytes, as the guest stores it.
+pub trait Descriptor: Copy + Default + PartialEq {
+    fn from_raw(raw: [u64; 4]) -> Self;
+    fn raw(&self) -> [u64; 4];
+}
+
+impl Descriptor for TICEntry {
+    fn from_raw(raw: [u64; 4]) -> Self {
+        Self { raw }
+    }
+    fn raw(&self) -> [u64; 4] {
+        self.raw
+    }
+}
+
+impl Descriptor for TSCEntry {
+    fn from_raw(raw: [u64; 4]) -> Self {
+        Self { raw }
+    }
+    fn raw(&self) -> [u64; 4] {
+        self.raw
+    }
+}
+
+fn to_bytes<T: Descriptor>(value: &T) -> [u8; DESCRIPTOR_SIZE] {
+    let mut bytes = [0; DESCRIPTOR_SIZE];
+    for (chunk, word) in bytes.chunks_exact_mut(8).zip(value.raw()) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn from_bytes<T: Descriptor>(bytes: &[u8; DESCRIPTOR_SIZE]) -> T {
+    let mut raw = [0; 4];
+    for (word, chunk) in raw.iter_mut().zip(bytes.chunks_exact(8)) {
+        *word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+    }
+    T::from_raw(raw)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostPage {
+    Unresolved,
+    Null,
+    At(DAddr),
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot<T> {
+    pub runs: Vec<(u32, u32)>,
+    pub entries: Vec<T>,
+    pub valid: bool,
+}
+
+#[derive(Default)]
+pub struct DescriptorTable<T, Id = u32> {
+    pub read_descriptors: Vec<u64>,
+    pub descriptors: Vec<T>,
+    pub bound_ids: Vec<Id>,
+    pub current_gpu_addr: GPUVAddr,
+    pub current_limit: u32,
+    /// read_descriptors is to be cleared before the next read
+    pub invalidated: bool,
+    /// Bumped by every Invalidate and Refresh: the ids and descriptors read before are only good
+    /// while it stays the same.
+    pub changes: u64,
+
+    host_pages: Vec<HostPage>,
+    base_page: u64,
+    cached_memory: Option<usize>,
+    cached_host_serial: u64,
+}
+
+/// `Id{0}`: the null descriptor.
+pub trait DescriptorId: Copy + PartialEq {
+    const ZERO: Self;
+}
+impl DescriptorId for u32 {
+    const ZERO: Self = 0;
+}
+impl DescriptorId for SlotId {
+    const ZERO: Self = Self::new(0);
+}
+
+impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
+    pub fn capture_snapshot(&self, indices: &mut [u32], snapshot: &mut Snapshot<T>) {
+        if indices.len() > 1 && !indices.is_sorted() {
+            indices.sort_unstable();
+        }
+        snapshot.runs.clear();
+        snapshot.entries.clear();
+        snapshot.valid = !self.invalidated;
+        let mut previous = None;
+        for &index in indices.iter() {
+            if previous == Some(index) {
+                continue;
+            }
+            previous = Some(index);
+            if !self.contains_index(index) {
+                continue;
+            }
+            if !self.has_read(index) {
+                snapshot.valid = false;
+                return;
+            }
+            match snapshot.runs.last_mut() {
+                Some(run) if run.0 + run.1 == index => run.1 += 1,
+                _ => snapshot.runs.push((index, 1)),
+            }
+            snapshot.entries.push(self.descriptors[index as usize]);
+        }
+    }
+
+    pub fn get_page_pointer(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        gpu_addr: GPUVAddr,
+    ) -> Option<DAddr> {
+        let host_serial = gpu_memory.host_pointer_serial();
+        let mem_id = gpu_memory.get_id();
+        if host_serial != self.cached_host_serial || Some(mem_id) != self.cached_memory {
+            self.reset_host_page_cache(mem_id, host_serial);
+        }
+        self.resolve_page(gpu_memory, gpu_addr)
+    }
+
+    /// The part of `GetPagePointer` and `ReadIfChangedPrepared` that looks a page up in the cache.
+    fn resolve_page(&mut self, gpu_memory: &MemoryManager, gpu_addr: GPUVAddr) -> Option<DAddr> {
+        let page_offset = gpu_addr & DEVICE_PAGEMASK;
+        let page_idx = (gpu_addr >> DEVICE_PAGEBITS).wrapping_sub(self.base_page);
+        let Some(entry) =
+            usize::try_from(page_idx).ok().and_then(|index| self.host_pages.get_mut(index))
+        else {
+            return gpu_memory.get_pointer(gpu_addr);
+        };
+        if *entry == HostPage::Unresolved {
+            *entry = gpu_memory
+                .get_pointer(gpu_addr & !DEVICE_PAGEMASK)
+                .map_or(HostPage::Null, HostPage::At);
+        }
+        match *entry {
+            HostPage::At(page) => Some(page + page_offset),
+            _ => None,
+        }
+    }
+
+    pub fn matches_snapshot(&mut self, gpu_memory: &MemoryManager, snapshot: &Snapshot<T>) -> bool {
+        if !snapshot.valid {
+            return false;
+        }
+        let mut entries = snapshot.entries.iter();
+        let mut host_bytes = vec![0; DEVICE_PAGESIZE as usize];
+        for &(first, count) in &snapshot.runs {
+            let expected: Vec<u8> =
+                entries.by_ref().take(count as usize).flat_map(to_bytes).collect();
+            let mut expected = &expected[..];
+            let mut addr = self.current_gpu_addr + first as u64 * DESCRIPTOR_SIZE as u64;
+            while !expected.is_empty() {
+                let bytes = expected.len().min((DEVICE_PAGESIZE - (addr & DEVICE_PAGEMASK)) as usize);
+                let Some(host) = self.get_page_pointer(gpu_memory, addr) else {
+                    return false;
+                };
+                gpu_memory.memory().read_block_unsafe(host, &mut host_bytes[..bytes]);
+                if host_bytes[..bytes] != expected[..bytes] {
+                    return false;
+                }
+                addr += bytes as u64;
+                expected = &expected[bytes..];
+            }
+        }
+        true
+    }
+
+    pub fn synchronize(&mut self, gpu_addr: GPUVAddr, limit: u32) -> bool {
+        let ret = !(self.current_gpu_addr == gpu_addr && self.current_limit == limit);
+        if ret {
+            self.refresh(gpu_addr, limit);
+        }
+        ret
+    }
+
+    pub fn invalidate(&mut self) {
+        // Cleared on the next read: the texture cache invalidates every channel's tables for
+        // each image it deletes, dozens of times a frame while its collector runs.
+        self.invalidated = true;
+        self.changes += 1;
+    }
+
+    pub fn live_bound_ids(&mut self) -> &mut [Id] {
+        let count = self.bound_ids.len().min(self.current_limit as usize + 1);
+        &mut self.bound_ids[..count]
+    }
+
+    pub fn contains_index(&self, index: u32) -> bool {
+        index <= self.current_limit && (index as usize) < self.bound_ids.len()
+    }
+
+    pub fn retry(&mut self, index: u32) {
+        self.read_descriptors[index as usize / 64] &= !(1u64 << (index % 64));
+    }
+
+    pub fn evict_index(&mut self, index: u32, expected: Id) -> bool {
+        if index > self.current_limit
+            || index as usize >= self.bound_ids.len()
+            || self.bound_ids[index as usize] != expected
+        {
+            return false;
+        }
+        self.bound_ids[index as usize] = Id::ZERO;
+        self.read_descriptors[index as usize >> 6] &= !(1u64 << (index & 63));
+        true
+    }
+
+    pub fn prepare_read(&mut self, gpu_memory: &MemoryManager) {
+        if self.invalidated {
+            self.clear_read_descriptors();
+            self.invalidated = false;
+        }
+        let serial = gpu_memory.host_pointer_serial();
+        let mem_id = gpu_memory.get_id();
+        if serial != self.cached_host_serial || Some(mem_id) != self.cached_memory {
+            self.reset_host_page_cache(mem_id, serial);
+        }
+    }
+
+    /// The new descriptor, or `None` when it is as it was read before.
+    pub fn read_if_changed_prepared(&mut self, gpu_memory: &MemoryManager, index: u32) -> Option<T> {
+        debug_assert!(self.contains_index(index));
+        let gpu_addr = self.current_gpu_addr + u64::from(index) * DESCRIPTOR_SIZE as u64;
+        let page_offset = gpu_addr & DEVICE_PAGEMASK;
+        let one_page = page_offset + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE;
+        let host = if one_page { self.resolve_page(gpu_memory, gpu_addr) } else { None };
+        let mut bytes = [0; DESCRIPTOR_SIZE];
+        match host {
+            Some(host) => gpu_memory.memory().read_block_unsafe(host, &mut bytes),
+            None => gpu_memory.read_block_unsafe(gpu_addr, &mut bytes),
+        }
+        let value: T = from_bytes(&bytes);
+        let bit = 1u64 << (index & 63);
+        let word = &mut self.read_descriptors[index as usize >> 6];
+        if *word & bit != 0 {
+            if value == self.descriptors[index as usize] {
+                return None;
+            }
+        } else {
+            *word |= bit;
+        }
+        self.descriptors[index as usize] = value;
+        Some(value)
+    }
+
+    pub fn read_if_changed(&mut self, gpu_memory: &MemoryManager, index: u32) -> Option<T> {
+        self.prepare_read(gpu_memory);
+        self.read_if_changed_prepared(gpu_memory, index)
+    }
+
+    pub fn read(&mut self, gpu_memory: &MemoryManager, index: u32) -> (T, bool) {
+        if let Some(updated) = self.read_if_changed(gpu_memory, index) {
+            return (updated, true);
+        }
+        (self.descriptors[index as usize], false)
+    }
+
+    pub fn refresh(&mut self, gpu_addr: GPUVAddr, limit: u32) {
+        self.current_gpu_addr = gpu_addr;
+        self.current_limit = limit;
+        self.changes += 1;
+        // Mario Brothership reallocates a lot of times, so use aggressive pre-alloc sizes
+        // std::vector<T> by default uses quadratic growth, but that isn't even enough to satisfy brothership
+        let num_descriptors = (limit.wrapping_add(0x80000) & !0x7ffff) as usize + 1;
+        self.read_descriptors.resize(num_descriptors.div_ceil(64), 0);
+        self.clear_read_descriptors();
+        self.invalidated = false;
+        //
+        self.descriptors.resize(num_descriptors, T::default());
+        self.bound_ids.resize(num_descriptors, Id::ZERO);
+        self.base_page = gpu_addr >> DEVICE_PAGEBITS;
+        let byte_span = u64::from(limit) * DESCRIPTOR_SIZE as u64 + DESCRIPTOR_SIZE as u64 - 1;
+        self.host_pages.clear();
+        if gpu_addr <= u64::MAX - byte_span {
+            let last_page = (gpu_addr + byte_span) >> DEVICE_PAGEBITS;
+            let num_pages = last_page - self.base_page + 1;
+            if num_pages <= 65536 {
+                self.host_pages.resize(num_pages as usize, HostPage::Unresolved);
+            }
+        }
+        self.cached_memory = None;
+        self.cached_host_serial = 0;
+    }
+
+    pub fn has_read(&self, index: u32) -> bool {
+        self.read_descriptors[index as usize / 64] & (1u64 << (index % 64)) != 0
+    }
+
+    fn reset_host_page_cache(&mut self, mem_id: usize, serial: u64) {
+        self.host_pages.fill(HostPage::Unresolved);
+        self.cached_memory = Some(mem_id);
+        self.cached_host_serial = serial;
+    }
+
+    fn clear_read_descriptors(&mut self) {
+        // Reserved capacity is not addressable. A later limit increase clears its new range.
+        let words = self.read_descriptors.len().min(self.current_limit as usize / 64 + 1);
+        self.read_descriptors[..words].fill(0);
+        let ids = self.bound_ids.len().min(self.current_limit as usize + 1);
+        self.bound_ids[..ids].fill(Id::ZERO);
+    }
+}

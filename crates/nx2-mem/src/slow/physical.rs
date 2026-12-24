@@ -100,6 +100,32 @@ impl PhysicalMemory {
         self.copy_in(address, bytemuck::bytes_of(&value));
     }
 
+    /// Writes `new` if there is `expected`, as one operation against the guest's accesses, and returns what was there. The
+    /// address is a multiple of 4. This is the graphics processor's side: it is not tracked.
+    #[must_use]
+    pub fn compare_exchange(&self, address: PAddr, expected: u32, new: u32) -> u32 {
+        assert!(self.contains(address, 4), "{address:?} is outside of memory");
+        assert!(address.0.is_multiple_of(4), "an aligned address");
+        let mut held = self.0.monitor.hold(address);
+        let page = self.page_to_write(address);
+        let shift = 8 * (address.0 % 8);
+        let mask = u64::from(u32::MAX) << shift;
+        let result = page[(address.page_offset() / 8) as usize].try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |old| {
+                ((old >> shift) as u32 == expected)
+                    .then_some((old & !mask) | u64::from(new) << shift)
+            },
+        );
+        let (Ok(old) | Err(old)) = result;
+        let found = (old >> shift) as u32;
+        if found == expected {
+            held.written();
+        }
+        found
+    }
+
     /// Sets `size` bytes to `byte`.
     pub fn fill(&self, address: PAddr, size: u64, byte: u8) {
         let block = [byte; PAGE_SIZE as usize];

@@ -9,6 +9,7 @@ pub mod cache_types;
 pub mod classes;
 mod control;
 mod counters;
+pub mod device_ranges;
 pub mod dirty_flags;
 mod dma_pusher;
 pub mod engines;
@@ -30,11 +31,13 @@ mod queued;
 mod renderer;
 mod replay;
 pub mod space;
+pub mod sparse_regions;
 mod state;
 pub mod textures;
 pub mod trace;
 
 pub use counters::Counters;
+pub use device_ranges::{DeviceMemory, DeviceRanges};
 pub use front::{FrontEnd, Refresh};
 pub use null::{Call, NullRenderer};
 pub use port::{
@@ -48,4 +51,5 @@ pub use renderer::{
     RasterizerDownloadArea, Renderer, ShaderStage, Upcoming,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
+pub use sparse_regions::SparseRegions;
 pub use trace::{Record, TraceError, TraceReader};

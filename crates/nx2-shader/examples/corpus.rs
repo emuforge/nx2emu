@@ -450,9 +450,9 @@ fn main() -> Result<(), String> {
         false,
         Box::new(move |memory| {
             Box::new(Watch {
-                memory: memory.clone(),
+                memory: memory.physical.clone(),
                 corpus: shared.clone(),
-                rest: NullRenderer::new(memory.clone(), drop),
+                rest: NullRenderer::new(memory.physical.clone(), drop),
             })
         }),
     );

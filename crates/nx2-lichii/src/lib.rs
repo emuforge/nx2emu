@@ -4,11 +4,21 @@
 
 pub mod buffer_cache;
 pub mod cache_types;
+pub mod common;
+pub mod compatible_formats;
 pub mod delayed_destruction_ring;
 pub mod dirty_flags;
 pub mod fence_manager;
+pub mod fermi_2d;
 pub mod framebuffer_config;
+pub mod gpu;
+pub mod host_shaders;
 pub mod invalidation_accumulator;
+pub mod kepler_compute;
+pub mod maxwell_3d;
+pub mod maxwell_dma;
+pub mod memory_manager;
+pub mod nx2;
 pub mod page_filter;
 pub mod query_cache;
 pub mod rasterizer_interface;
@@ -19,6 +29,7 @@ pub mod shader_environment;
 pub mod share;
 pub mod surface;
 pub mod texture_cache;
+pub mod textures;
 pub mod vulkan_common;
 
 pub use renderer::{

@@ -120,7 +120,7 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     match folder {
         Some(folder) => {
             let card = card.map(str::to_owned);
-            let options = nx2_vk::Options { card, validation, exact_textures: is_exact, cache };
+            let options = nx2_lichii::Options { card, validation, exact_textures: is_exact, cache };
             replay::frames(file, strict, folder, options, steps, is_timed, card_times)
         }
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),
@@ -136,7 +136,7 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let mut card_times = None;
     let mut threads = false;
     let (mut folder, mut every, mut card, mut inputs) =
-        (None, 60, nx2_vk::Options::default(), None);
+        (None, 60, nx2_lichii::Options::default(), None);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {

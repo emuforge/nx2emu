@@ -12,7 +12,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use ash::prelude::VkResult;
+pub use ash::prelude::VkResult;
 use ash::vk::Handle as _;
 use ash::{ext, khr, vk};
 

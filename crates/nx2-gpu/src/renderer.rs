@@ -2,7 +2,8 @@
 //!
 //! The front end calls it in the order of the command lists, on one thread. Addresses are physical: the front end has
 //! done the translation, except where the state or a shader holds graphics addresses. Those the renderer looks up with
-//! [`EngineState::translate`].
+//! [`EngineState::translate`]. The methods of a rasterizer, with a [`DAddr`], get device addresses
+//! ([`crate::device_ranges`]), which are other ones only in sparse regions.
 
 use std::collections::BTreeMap;
 use std::ops::Range;

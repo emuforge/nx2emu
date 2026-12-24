@@ -70,6 +70,22 @@ pub struct Body {
     support_float16: bool,
 }
 
+impl Program {
+    /// `IrBytes` of the pipeline cache, of the recorded answers that stand for the IR here
+    #[must_use]
+    pub fn ir_bytes(&self) -> u64 {
+        let Some(body) = &self.body else {
+            return 0;
+        };
+        // A map keeps at least half of its room filled.
+        let bytes = body.instructions.len() * size_of::<(u32, Option<u128>)>()
+            + body.constants.len() * size_of::<((u32, u32), Option<u32>)>()
+            + body.textures.len() * size_of::<(u32, Option<(TextureKind, TexelKind)>)>()
+            + body.pointers.len() * size_of::<((u32, u32), bool)>();
+        (size_of::<Body>() + bytes * 2) as u64
+    }
+}
+
 fn nx2_stage(stage: Stage) -> nx2_shader::Stage {
     match stage {
         Stage::VertexA | Stage::VertexB => nx2_shader::Stage::Vertex,
@@ -210,7 +226,7 @@ impl Recording<'_> {
     fn read_texture(&mut self, handle: u32) -> ShaderResult<(TextureKind, TexelKind)> {
         let kind = texture_kind(self.env.read_texture_type(handle)?);
         let texels = if self.env.is_texture_pixel_format_integer(handle)? {
-            let format = PixelFormat(self.env.read_texture_pixel_format(handle)?.0);
+            let format = PixelFormat::from_number(self.env.read_texture_pixel_format(handle)?.0);
             if is_pixel_format_signed_integer(format) { TexelKind::Sint } else { TexelKind::Uint }
         } else {
             TexelKind::Float
@@ -819,9 +835,99 @@ pub fn limit_pipeline_sampled_texture_arrays(
     )))
 }
 
-/// `Optimization::LimitSharedStageSampledTextureArrays`: only for a mesh program that runs in the
-/// vertex stage or as compute, which nx2-shader has not.
-///
+/// `Optimization::LimitSharedStageSampledTextureArrays`: programs that share one shader stage, with
+/// `auxiliary_resources` beside theirs
+pub fn limit_shared_stage_sampled_texture_arrays(
+    programs: &[&Program],
+    host_info: &HostTranslateInfo,
+    auxiliary_resources: u32,
+) -> ShaderResult<()> {
+    let mut other_resources = auxiliary_resources;
+    for program in programs {
+        let info = &program.info;
+        other_resources += num_descriptors(&info.constant_buffer_descriptors)
+            + num_descriptors(&info.storage_buffers_descriptors)
+            + num_descriptors(&info.image_buffer_descriptors)
+            + num_descriptors(&info.image_descriptors);
+    }
+    // The pipeline limiter already counts every texture array and texel buffer across programs.
+    // Give it the budget of their shared host stage, after the non-sampled resources.
+    let mut shared = host_info.clone();
+    shared.max_descriptor_set_samplers =
+        host_info.max_descriptor_set_samplers.min(host_info.max_per_stage_descriptor_samplers);
+    shared.max_descriptor_set_sampled_images = host_info
+        .max_descriptor_set_sampled_images
+        .min(host_info.max_per_stage_descriptor_sampled_images)
+        .min(host_info.max_per_stage_resources.saturating_sub(other_resources));
+    limit_pipeline_sampled_texture_arrays(programs, &shared)
+}
+
+/// `Optimization::HasBrokenPattern`: a fragment program that shuffles its position between the
+/// invocations of a subgroup. nx2-shader does not say what a shuffle's operand is, so a program
+/// that may be one is named in the log and kept.
+#[must_use]
+pub fn has_broken_pattern(program: &Program) -> bool {
+    let shuffles = |bits: &u128| isa::decode(*bits).is_ok_and(|inst| inst.op() == isa::Op::Shfl);
+    if program.stage == Stage::Fragment
+        && let Some(body) = &program.body
+        && body.instructions.values().flatten().any(shuffles)
+    {
+        static WARNINGS: AtomicU32 = AtomicU32::new(0);
+        if WARNINGS.fetch_add(1, Ordering::Relaxed) < 8 {
+            log_warning!(
+                "A fragment program shuffles between invocations; whether it shuffles its position, \
+                 which some drivers build wrong, is not known"
+            );
+        }
+    }
+    false
+}
+
+/// `Maxwell::Flow::CFG::HasLocalMemoryAccesses`, over all instructions of the program instead of
+/// those that its control flow reaches
+#[must_use]
+pub fn has_local_memory_accesses(env: &dyn Environment) -> bool {
+    let header = if env.shader_stage() == Stage::Compute { 0 } else { NATIVE_HEADER_SIZE };
+    let start = (env.start_address() + header) as usize / size_of::<u64>();
+    let code = env.code().get(start..).unwrap_or_default();
+    code.chunks_exact(2).any(|words| {
+        let bits = u128::from(words[1]) << 64 | u128::from(words[0]);
+        isa::decode(bits).is_ok_and(|inst| matches!(inst.op(), isa::Op::Ldl | isa::Op::Stl))
+    })
+}
+
+/// `Maxwell::TrimGeometryPassthrough`: only for a geometry program that passes its inputs through,
+/// which nx2-shader refuses
+pub fn trim_geometry_passthrough(_program: &Program) -> ShaderResult<()> {
+    Err(ShaderError::NotImplemented("Emulated geometry passthrough".to_owned()))
+}
+
+/// `Optimization::SharedMemoryBoundsPass`
+pub fn shared_memory_bounds_pass(program: &Program, max_shared_memory: u32) -> ShaderResult<()> {
+    Err(ShaderError::NotImplemented(format!(
+        "nx2-shader can't bound {} bytes of shared memory to the device's {max_shared_memory}",
+        program.shared_memory_size
+    )))
+}
+
+/// `Backend::SPIRV::EmitMeshEmulationVertex`: the vertex shader that reads what a mesh program
+/// wrote as compute
+pub fn emit_mesh_emulation_vertex(_mesh: &MeshInfo) -> ShaderResult<Vec<u32>> {
+    Err(ShaderError::NotImplemented(
+        "nx2-shader makes no compute shader of a mesh program, and no vertex shader for its output"
+            .to_owned(),
+    ))
+}
+
+/// `Backend::SPIRV::EmitMeshEmulationDistribution`: the compute shader that gives a task program's
+/// workgroups their place in the output
+pub fn emit_mesh_emulation_distribution(_profile: &Profile) -> ShaderResult<Vec<u32>> {
+    Err(ShaderError::NotImplemented(
+        "nx2-shader makes no compute shader of a task program, and none that distributes its work"
+            .to_owned(),
+    ))
+}
+
 /// `MergeDualVertexPrograms`: a program in the VertexA slot is Switch 1's.
 pub fn merge_dual_vertex_programs(
     _vertex_a: &Program,

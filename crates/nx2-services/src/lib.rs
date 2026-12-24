@@ -45,6 +45,7 @@ mod set;
 mod sm;
 mod sound;
 mod spaces;
+mod sparse;
 #[cfg(test)]
 mod testing;
 mod time;

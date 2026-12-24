@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nx2_gpu::Frame;
-use nx2_vk::{Pictures, Shared, VulkanRenderer};
+use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
     Applet, Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid,
@@ -153,7 +153,7 @@ impl Live {
         self.shared.pictures.get()?.uuids()
     }
 
-    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`], and its pixels when asked for.
+    /// The newest picture in a buffer of the card, by the protocol of [`nx2_lichii::Shared`], and its pixels when asked for.
     pub fn shared(&self, pixels: bool) -> Result<Shared, String> {
         match self.shared.pictures.get() {
             Some(pictures) => pictures.shared(pixels).map_err(|why| why.to_string()),

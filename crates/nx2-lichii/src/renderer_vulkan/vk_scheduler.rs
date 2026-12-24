@@ -23,6 +23,7 @@ use self::fragment_barrier_state::FragmentBarrierState;
 use self::frame_pacer::FramePacer;
 use crate::query_cache::types::QueryType;
 use crate::renderer_vulkan::upload_batch::{Group, UploadBatch};
+use crate::renderer_vulkan::vk_buffer_arena::ArenaPlayer;
 use crate::renderer_vulkan::vk_command_pool::CommandPool;
 use crate::renderer_vulkan::vk_graphics_pipeline::GraphicsPipeline;
 use crate::renderer_vulkan::vk_master_semaphore::{MasterSemaphore, WaitSource, nx2_profile};
@@ -1466,6 +1467,17 @@ impl Default for DeferredClear {
 pub type HoistedCommand = Box<dyn FnOnce(CommandBuffer) + Send>;
 type HoistSlot = Arc<Mutex<Vec<HoistedCommand>>>;
 
+/// `GpuSplit::RenderThreadOn()` (gpu_split.cpp:162): the setting `render_thread` (settings.h:795), which is on by default, or
+/// EDEN_NX2_RENDER_FOLLOWER. Without the split no such thread starts, and what is left of it is the buffer arena.
+fn render_thread_on() -> bool {
+    render_switch("EDEN_NX2_RENDER_FOLLOWER")
+}
+
+/// `GpuSplit::RenderSwitch`: on unless the variable begins with 0
+fn render_switch(name: &str) -> bool {
+    std::env::var(name).map_or(true, |value| !value.starts_with('0'))
+}
+
 /// The scheduler abstracts command buffer and fence management with an interface that's able to do
 /// OpenGL-like operations on Vulkan command buffers.
 pub struct Scheduler {
@@ -1492,6 +1504,10 @@ pub struct Scheduler {
     device: Arc<Device>,
     render_recorders: bool,
     buffer_arena: bool,
+    /// What plays the commands of the buffer cache runtime's [`BufferArena`](super::vk_buffer_arena::BufferArena).
+    pub(super) arena_player: Option<Box<ArenaPlayer>>,
+    /// Whether it has queued commands (`BufferArena::pending`)
+    pub(super) arena_pending: bool,
 
     master_semaphore: Arc<MasterSemaphore>,
     fragment_barrier: FragmentBarrierState,
@@ -1538,6 +1554,7 @@ impl Scheduler {
         let master_semaphore = Arc::new(MasterSemaphore::new(device));
         let submit_mutex = Arc::new(Mutex::new(()));
         let worker = Arc::new(WorkerState::new(device, &master_semaphore, &submit_mutex));
+        let render_recorders = render_thread_on() && Self::device_supports_render_follower(device);
         let mut this = Self {
             submit_mutex,
             last_flush: None,
@@ -1551,10 +1568,10 @@ impl Scheduler {
             submitted_serial: 0,
             recording_chunk: 0,
             device: Arc::clone(device),
-            // `GpuSplit::RenderThreadOn()` is a second recording thread and part of the split, which is not ported yet: this is
-            // the way with EDEN_NX2_RENDER_FOLLOWER=0. The commands and their order are the same.
-            render_recorders: false,
-            buffer_arena: false,
+            render_recorders,
+            buffer_arena: render_recorders && render_switch("EDEN_NX2_BUFFER_ARENA"),
+            arena_player: None,
+            arena_pending: false,
             master_semaphore,
             fragment_barrier: FragmentBarrierState::default(),
             render_pass_has_stores: false,
@@ -1619,10 +1636,12 @@ impl Scheduler {
             && device.is_host_query_reset_supported()
     }
 
-    /// Every entry point of the scheduler does this in C++: it waits for the draw packet that the render thread records, then
-    /// plays the buffer commands this thread queued. `render_recorders` is false, so there is neither.
-    pub fn join_recorders(&self) {
-        assert!(!self.render_recorders, "the render thread belongs to the split");
+    /// Every entry point: plays the buffer commands this thread queued (`BufferArena`), so they keep their place before what
+    /// follows. C++ waits for the draw packet that the render thread records first, which without the split there is not.
+    pub fn join_recorders(&mut self) {
+        if self.arena_pending {
+            ArenaPlayer::play_pending(self);
+        }
     }
 
     #[must_use]
@@ -1660,6 +1679,7 @@ impl Scheduler {
         signal_semaphore: vk::Semaphore,
         wait_semaphore: vk::Semaphore,
     ) -> u64 {
+        self.join_recorders();
         let location = Location::caller();
         if self.state.renderpass != vk::RenderPass::null() {
             count_render_pass_end(location);
@@ -1698,11 +1718,13 @@ impl Scheduler {
     ///
     /// Without the split none is: `GpuSplit::Active()` is false in `vk_scheduler.cpp:261`.
     pub fn defer_flush(&mut self) -> bool {
+        self.join_recorders();
         false
     }
 
     /// Submits deferred work (the split's back, from its idle hook).
     pub fn flush_deferred(&mut self, state_tracker: &mut StateTracker) {
+        self.join_recorders();
         if self.flush_pending {
             self.flush(state_tracker);
         }
@@ -1767,6 +1789,7 @@ impl Scheduler {
         signal_semaphore: vk::Semaphore,
         wait_semaphore: vk::Semaphore,
     ) {
+        self.join_recorders();
         let location = Location::caller();
         if self.state.renderpass != vk::RenderPass::null() {
             count_render_pass_end(location);
@@ -1791,6 +1814,7 @@ impl Scheduler {
     /// Waits for the worker thread to finish executing everything. After this function returns it's
     /// safe to touch worker resources.
     pub fn wait_worker(&mut self) {
+        self.join_recorders();
         self.dispatch_work();
 
         // Ensure the queue is drained.
@@ -1811,14 +1835,16 @@ impl Scheduler {
 
     /// Keeps the worker from executing chunks while the lock is held. Take it before `submit_mutex`.
     #[must_use]
-    pub fn pause_worker(&self) -> MutexGuard<'_, ()> {
+    pub fn pause_worker(&mut self) -> MutexGuard<'_, ()> {
+        self.join_recorders();
         lock(&self.work.execution_mutex)
     }
 
     /// GPU thread, once per present: the frame-end mark this present gets. `EDEN_DKB_FRAME_TRACE`
     /// marks every present; otherwise only the two presents after `request_gpu_busy_sample`.
     #[must_use]
-    pub fn next_frame_mark(&self) -> FrameMark {
+    pub fn next_frame_mark(&mut self) -> FrameMark {
+        self.join_recorders();
         if dkb_frame_trace::enabled() {
             return FrameMark::Both;
         }
@@ -1835,6 +1861,7 @@ impl Scheduler {
     }
 
     pub fn mark_frame_end(&mut self, frame: u64, mark: FrameMark) {
+        self.join_recorders();
         let worker = self.worker_state();
         self.record(move |_cmdbuf| {
             let mut data = lock(&worker.data);
@@ -1858,6 +1885,7 @@ impl Scheduler {
     }
 
     pub fn trace_graphics_pipeline(&mut self, hashes: &[u64; 6]) {
+        self.join_recorders();
         if self.worker.trace_work_pool.is_null() {
             return;
         }
@@ -1866,6 +1894,7 @@ impl Scheduler {
     }
 
     pub fn trace_compute_pipeline(&mut self, hash: u64) {
+        self.join_recorders();
         if self.worker.trace_work_pool.is_null() {
             return;
         }
@@ -1877,6 +1906,7 @@ impl Scheduler {
     /// command buffer. While the pass that begins next stays the active one, `hoist` runs commands
     /// at the slot, before that pass, so they need not end it.
     pub fn open_hoist_slot(&mut self) {
+        self.join_recorders();
         self.hoist_slot = None;
         self.hoist_awaits_pass = false;
         if self.state.renderpass != vk::RenderPass::null() {
@@ -1897,6 +1927,7 @@ impl Scheduler {
 
     /// Drops the slot: what is recorded next may write what a hoisted command would read.
     pub fn close_hoist_slot(&mut self) {
+        self.join_recorders();
         self.hoist_slot = None;
     }
 
@@ -1922,7 +1953,8 @@ impl Scheduler {
     /// feedback, or the slot's commands went to the worker thread). The caller answers for the
     /// command not reading what that pass renders.
     #[must_use]
-    pub fn can_hoist(&self, framebuffer: &Framebuffer) -> bool {
+    pub fn can_hoist(&mut self, framebuffer: &Framebuffer) -> bool {
+        self.join_recorders();
         self.hoist_slot.is_some()
             && !self.hoist_awaits_pass
             && self.render_pass_serial == self.hoist_pass_serial
@@ -1938,12 +1970,14 @@ impl Scheduler {
 
     /// Whether a slot is open at all (cheap; `can_hoist` decides for a given draw).
     #[must_use]
-    pub fn has_hoist_slot(&self) -> bool {
+    pub fn has_hoist_slot(&mut self) -> bool {
+        self.join_recorders();
         self.hoist_slot.is_some()
     }
 
     /// Sends currently recorded work to the worker thread.
     pub fn dispatch_work(&mut self) {
+        self.join_recorders();
         // The worker runs the slot's commands from here on.
         self.hoist_slot = None;
         if self.uploads_pending {
@@ -1974,6 +2008,7 @@ impl Scheduler {
     /// Consecutive in-order staging uploads share barriers until their destinations overlap,
     /// a source depends on a pending copy, or the batch is full. Call outside a render pass.
     pub fn record_upload(&mut self, src: vk::Buffer, dst: vk::Buffer, copies: &[vk::BufferCopy]) {
+        self.join_recorders();
         // Check each region so even a single upload larger than the capacity stays bounded, and
         // overlapping regions within that upload cannot enter the same batch.
         for copy in copies {
@@ -2123,6 +2158,7 @@ impl Scheduler {
         rt_slot: u32,
         value: vk::ClearValue,
     ) -> bool {
+        self.join_recorders();
         if self.is_render_pass_active() {
             return false;
         }
@@ -2140,6 +2176,7 @@ impl Scheduler {
         framebuffer: &Framebuffer,
         value: vk::ClearValue,
     ) -> bool {
+        self.join_recorders();
         if self.is_render_pass_active() {
             return false;
         }
@@ -2152,6 +2189,7 @@ impl Scheduler {
 
     /// Realizes any pending deferred clear before its framebuffer can be moved or freed.
     pub fn flush_deferred_clear(&mut self) {
+        self.join_recorders();
         if self.deferred_clear.framebuffer.is_null() {
             return;
         }
@@ -2166,6 +2204,7 @@ impl Scheduler {
         state_tracker: &mut StateTracker,
         framebuffer: &Framebuffer,
     ) {
+        self.join_recorders();
         if std::ptr::eq(self.deferred_clear.framebuffer, framebuffer) {
             self.realize_deferred_clear();
             return;
@@ -2186,22 +2225,34 @@ impl Scheduler {
     /// of a renderpass.
     #[track_caller]
     pub fn request_outside_render_pass_operation_context(&mut self) {
+        self.request_outside_render_pass_operation_context_at(Location::caller());
+    }
+
+    /// The same with the place that asks
+    pub(super) fn request_outside_render_pass_operation_context_at(
+        &mut self,
+        location: &'static Location<'static>,
+    ) {
+        self.join_recorders();
         if self.state.renderpass != vk::RenderPass::null() {
-            count_render_pass_end(Location::caller());
+            count_render_pass_end(location);
         }
         self.end_render_pass();
     }
 
     pub fn defer_fragment_barrier(&mut self) {
+        self.join_recorders();
         self.fragment_barrier.defer(self.state.renderpass != vk::RenderPass::null());
     }
 
     #[must_use]
-    pub fn has_fragment_barrier(&self) -> bool {
+    pub fn has_fragment_barrier(&mut self) -> bool {
+        self.join_recorders();
         self.fragment_barrier.pending()
     }
 
     pub fn note_render_pass_stores(&mut self) {
+        self.join_recorders();
         self.render_pass_has_stores = true;
         // A draw that writes buffers or images: a command hoisted over it could read them too
         // early.
@@ -2209,46 +2260,53 @@ impl Scheduler {
     }
 
     #[must_use]
-    pub fn render_pass_has_stores(&self) -> bool {
+    pub fn render_pass_has_stores(&mut self) -> bool {
+        self.join_recorders();
         self.render_pass_has_stores
     }
 
     #[must_use]
-    pub fn render_pass_used_xfb(&self) -> bool {
+    pub fn render_pass_used_xfb(&mut self) -> bool {
+        self.join_recorders();
         self.render_pass_used_xfb
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
     pub fn note_compute_writes(&mut self) {
+        self.join_recorders();
         self.compute_writes_pending = true;
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
     #[must_use]
-    pub fn is_render_pass_active(&self) -> bool {
+    pub fn is_render_pass_active(&mut self) -> bool {
+        self.join_recorders();
         self.state.renderpass != vk::RenderPass::null()
     }
 
-    /// Lock-free/no-join hint for callers inside `BufferArena::SideScope`.
+    /// Without playing what is queued, for the buffer cache's side (`BufferArena::SideScope` in C++).
     #[must_use]
     pub fn has_active_render_pass_no_join(&self) -> bool {
         self.state.renderpass != vk::RenderPass::null()
     }
 
     #[must_use]
-    pub fn is_between_render_passes(&self) -> bool {
+    pub fn is_between_render_passes(&mut self) -> bool {
+        self.join_recorders();
         self.state.renderpass == vk::RenderPass::null() && self.deferred_clear.framebuffer.is_null()
     }
 
     /// Changes whenever a render pass begins or ends.
     #[must_use]
-    pub fn render_pass_serial(&self) -> u64 {
+    pub fn render_pass_serial(&mut self) -> u64 {
+        self.join_recorders();
         self.render_pass_serial
     }
 
     /// The graphics pipeline bound in the current command buffer, if the scheduler knows it.
     #[must_use]
-    pub fn bound_graphics_pipeline(&self) -> *const GraphicsPipeline {
+    pub fn bound_graphics_pipeline(&mut self) -> *const GraphicsPipeline {
+        self.join_recorders();
         self.state.graphics_pipeline
     }
 
@@ -2258,6 +2316,7 @@ impl Scheduler {
         state_tracker: &mut StateTracker,
         pipeline: *const GraphicsPipeline,
     ) -> bool {
+        self.join_recorders();
         // SAFETY: as in C++, the pipeline is null or one of the pipeline cache's, which it keeps.
         let extended = unsafe { pipeline.as_ref() }
             .map(|pipeline: &GraphicsPipeline| pipeline.uses_extended_dynamic_state());
@@ -2287,6 +2346,7 @@ impl Scheduler {
 
     /// Update the rescaling state. Returns true if the state has to be updated.
     pub fn update_rescaling(&mut self, is_rescaling: bool, mesh_layout: bool) -> bool {
+        self.join_recorders();
         if self.state.rescaling_defined
             && is_rescaling == self.state.is_rescaling
             && mesh_layout == self.state.mesh_layout
@@ -2306,6 +2366,7 @@ impl Scheduler {
         words: &[u32; 6],
         overwrites_offset_zero: bool,
     ) -> bool {
+        self.join_recorders();
         if overwrites_offset_zero {
             self.state.rescaling_words_valid = false;
             return true;
@@ -2324,6 +2385,7 @@ impl Scheduler {
 
     /// Returns true when the descriptor buffer chunk has to be bound into the command buffer.
     pub fn update_descriptor_buffer_chunk(&mut self, descriptor_chunk: u32) -> bool {
+        self.join_recorders();
         if self.state.descriptor_buffer_bound
             && descriptor_chunk == self.state.descriptor_buffer_chunk
         {
@@ -2408,6 +2470,7 @@ impl Scheduler {
 
     /// What every kind of `Record` does first.
     fn before_record(&mut self, location: &'static Location<'static>) {
+        self.join_recorders();
         if self.uploads_pending {
             // Pending uploads precede every other recorded command, including upload-buffer work.
             self.flush_uploads(location);
@@ -2530,7 +2593,8 @@ impl Scheduler {
     /// Whether anything was recorded since the last flush or finish, or waits to be: batched
     /// uploads and a deferred clear reach the command buffer only at the next record or submit.
     #[must_use]
-    pub fn recorded_since_submit(&self) -> bool {
+    pub fn recorded_since_submit(&mut self) -> bool {
+        self.join_recorders();
         self.record_serial != self.submitted_serial
             || self.uploads_pending
             || !self.deferred_clear.framebuffer.is_null()
@@ -2564,7 +2628,8 @@ impl Scheduler {
     /// Changes whenever recorded command buffer state may have been reset (`invalidate_state`, the
     /// end of a render pass), so a binding recorded at the same epoch is still bound.
     #[must_use]
-    pub fn recording_epoch(&self) -> u64 {
+    pub fn recording_epoch(&mut self) -> u64 {
+        self.join_recorders();
         self.recording_epoch
     }
 
@@ -2697,6 +2762,7 @@ impl Scheduler {
 
     /// Invalidates current command buffer state except for render passes
     pub fn invalidate_state(&mut self, state_tracker: &mut StateTracker) {
+        self.join_recorders();
         self.recording_epoch += 1;
         self.state.graphics_pipeline = std::ptr::null();
         self.state.rescaling_defined = false;
@@ -2824,6 +2890,8 @@ impl Scheduler {
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
+        // The buffer arena is gone before the scheduler in C++, and what it queued with it.
+        self.arena_pending = false;
         let traced = self.worker.trace_query_pool.is_some();
         if traced {
             self.wait_worker();

@@ -82,8 +82,9 @@ use crate::renderer_vulkan::vk_shader_util::{build_guest_shader, build_shader};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{
-    Framebuffer, ImageView, TextureCache, TextureCacheRuntime,
+    Framebuffer, ImageView, TextureCacheRuntime,
 };
+use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
@@ -3005,7 +3006,7 @@ impl GraphicsPipeline {
     /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
     pub fn check_vertex_reads(
         &self,
-        scheduler: &Scheduler,
+        scheduler: &mut Scheduler,
         buffer_cache: &BufferCache,
         buffer_cache_runtime: &mut BufferCacheRuntime,
         maxwell3d: &Maxwell3D,

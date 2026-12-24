@@ -295,7 +295,7 @@ pub trait Environment {
 
     fn is_texture_pixel_format_integer(&mut self, raw_handle: u32) -> ShaderResult<bool> {
         let format = self.read_texture_pixel_format(raw_handle)?;
-        Ok(is_pixel_format_integer(PixelFormat(format.0)))
+        Ok(is_pixel_format_integer(PixelFormat::from_number(format.0)))
     }
 
     fn read_viewport_transform_state(&mut self) -> u32;
@@ -446,7 +446,7 @@ fn convert_texture_pixel_format(entry: &TICEntry) -> TexturePixelFormat {
         entry.a_type(),
         entry.srgb_conversion() != 0,
     );
-    TexturePixelFormat(format.0)
+    TexturePixelFormat(format as u32)
 }
 
 fn read_words<const N: usize>(gpu_memory: *mut MemoryManager<'static>, address: GPUVAddr) -> [u8; N] {
@@ -1583,7 +1583,7 @@ impl ComputeEnvironment {
 
     fn read_texture_entry(&mut self, handle: u32) -> ShaderResult<TICEntry> {
         let tic = &self.kepler_compute().regs.tic;
-        let linked_tsc = self.kepler_compute().launch_description.linked_tsc() != 0;
+        let linked_tsc = self.kepler_compute().launch_description.linked_tsc();
         self.generic.read_texture_info(tic.address(), tic.limit, linked_tsc, handle)
     }
 }

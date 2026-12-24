@@ -579,7 +579,7 @@ impl SamplesStreamer {
         let accumulation_buffer = context.memory_allocator.create_buffer(
             &buffer_ci(8, vk::BufferUsageFlags::STORAGE_BUFFER),
             MemoryUsage::DeviceLocal,
-        );
+        ).expect("vmaCreateBuffer");
         let mut base = SimpleStreamer::new(id);
         base.state.tracks_counter_state = true;
         Self {
@@ -778,7 +778,7 @@ impl SamplesStreamer {
         if table[log_2] != 0 {
             return table[log_2] - 1;
         }
-        self.buffers.push(memory_allocator.create_buffer(
+        let buffer = memory_allocator.create_buffer(
             &buffer_ci(
                 SamplesQueryBank::QUERY_SIZE as u64 * (1 << log_2),
                 vk::BufferUsageFlags::TRANSFER_DST
@@ -786,7 +786,8 @@ impl SamplesStreamer {
                     | vk::BufferUsageFlags::STORAGE_BUFFER,
             ),
             MemoryUsage::DeviceLocal,
-        ));
+        );
+        self.buffers.push(buffer.expect("vmaCreateBuffer"));
         table[log_2] = self.buffers.len();
         self.buffers.len() - 1
     }
@@ -1182,7 +1183,7 @@ impl TFBQueryBank {
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
             ),
             MemoryUsage::DeviceLocal,
-        );
+        ).expect("vmaCreateBuffer");
         Self { base: BankBase::new(Self::BANK_SIZE), index, buffer, last_used_tick: 0 }
     }
 
@@ -1267,7 +1268,7 @@ impl TFBCounterStreamer {
         let counters_buffer = context.memory_allocator.create_buffer(
             &buffer_ci((TFBQueryBank::QUERY_SIZE * NUM_STREAMS) as u64, counter_buffer_usage),
             MemoryUsage::DeviceLocal,
-        );
+        ).expect("vmaCreateBuffer");
         {
             let mut segments = segments.lock();
             segments.tfb.counter_buffers.fill(*counters_buffer);
@@ -1908,7 +1909,8 @@ impl QueryCacheRuntime {
         }
         let hcr_resolve_buffer = context
             .memory_allocator
-            .create_buffer(&buffer_ci(4, hcr_buffer_usage), MemoryUsage::DeviceLocal);
+            .create_buffer(&buffer_ci(4, hcr_buffer_usage), MemoryUsage::DeviceLocal)
+            .expect("vmaCreateBuffer");
         Self {
             guest_streamer: GuestStreamer::new(QueryType::Payload.0 as usize),
             sample_streamer,
@@ -2035,7 +2037,7 @@ impl QueryCacheRuntime {
                 context.compute_pass_descriptor_queue,
                 resolve_buffer,
                 to_resolve,
-                to_resolve_offset,
+                to_resolve_offset as u32,
                 compare_to_zero,
             );
         let setup = HcrSetup {
@@ -2392,7 +2394,7 @@ impl ValueSync {
             copies.clear();
         }
         let src_buffer = if SyncValuesType::GENERATES_BASE_BUFFER {
-            let reference = context.staging_pool.request(
+            let mut reference = context.staging_pool.request(
                 context.memory_allocator,
                 context.scheduler,
                 total_size as usize,

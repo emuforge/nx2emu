@@ -218,7 +218,7 @@ fn initialize_register_defaults(regs: &mut Regs) {
     }
     for format in &mut regs.vertex_attrib_format {
         // `constant`.
-        format.raw = 1 << 6;
+        format.hex = 1 << 6;
     }
 
     // NVN games expect these values to be enabled at boot

@@ -691,7 +691,7 @@ impl ShaderCache {
             self.rejected_lowest = self.rejected_lowest.min(page);
             self.rejected_highest = self.rejected_highest.max(page + DEVICE_PAGESIZE);
         }
-        let has_memory = page < self.device_memory.physical().size();
+        let has_memory = self.device_memory.get_pointer(page).is_some();
         if !watched.cpu_watched && has_memory {
             self.device_memory.update_pages_cached_count(page, DEVICE_PAGESIZE as usize, 1);
             watched.cpu_watched = true;

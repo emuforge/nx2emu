@@ -15,7 +15,7 @@ use nx2_gpu::{
     Later, Layer, Query, QueryKind, RasterizerDownloadArea, Renderer, Upcoming,
 };
 use nx2_types::{Fence, PAddr};
-use nx2_vk::VulkanRenderer;
+use nx2_lichii::VulkanRenderer;
 
 use crate::Times;
 

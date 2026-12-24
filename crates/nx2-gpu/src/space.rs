@@ -2,10 +2,14 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{GpuVa, PAddr};
+
+use crate::device_ranges::{DeviceMemory, DeviceRanges};
+use crate::sparse_regions::SparseRegions;
 
 /// The size of the page of syncpoint values.
 pub const SYNCPOINT_PAGE: u64 = 0x1000;
@@ -289,36 +293,76 @@ impl Space {
 }
 
 /// Memory as the graphics processor's address spaces lead to it.
+///
+/// Spaces lead to addresses of the device. One below the end of memory is that place in memory, and the others are those of
+/// sparse regions, which [`Memory::ranges`] has memory for.
 pub struct Memory {
     /// The console's memory.
     pub physical: PhysicalMemory,
-    /// In a recording, spaces lead to addresses of the device, and this says where those are in memory. In a console
-    /// that runs there is none: spaces lead to memory.
+    /// In a recording, spaces lead to other addresses of the device, and this says where those are in memory. In a console
+    /// that runs there is none.
     pub device: Option<Space>,
+    /// The memory behind the device addresses of sparse regions.
+    pub ranges: Arc<DeviceRanges>,
+    /// What is told of a write before it is done, so that a block of a sparse region has memory for it.
+    pub sparse_regions: Arc<SparseRegions>,
 }
 
 impl Memory {
-    /// Goes up with each change of what a space leads to.
+    /// Without sparse regions.
+    #[must_use]
+    pub fn new(physical: PhysicalMemory) -> Self {
+        let ranges = Arc::new(DeviceRanges::new(physical.size()));
+        Self { physical, device: None, ranges, sparse_regions: Arc::default() }
+    }
+
+    /// Memory by the device addresses of [`Memory::find_device`].
+    #[must_use]
+    pub fn device_memory(&self) -> DeviceMemory {
+        DeviceMemory { physical: self.physical.clone(), ranges: self.ranges.clone() }
+    }
+
+    /// Goes up with each change of the memory that a space leads to.
     #[must_use]
     pub fn changes(&self, space: &Space) -> u64 {
+        self.mapping_changes(space) + self.ranges.generation()
+    }
+
+    /// Goes up with each change of the device addresses that a space leads to. Other memory behind a sparse region is none.
+    #[must_use]
+    pub fn mapping_changes(&self, space: &Space) -> u64 {
         space.changes + self.device.as_ref().map_or(0, |device| device.changes)
     }
 
-    /// Where `at` is in memory, how many bytes go on from there, and the page kind. The place is `None` for a sparse
-    /// range.
+    /// The device address of `at`, how many bytes go on from there, and the page kind. The address is `None` for a sparse
+    /// range. That of a sparse region is there whether it has memory or not.
     #[must_use]
-    pub fn find(&self, space: &Space, at: GpuVa) -> Option<(Option<PAddr>, u64, u8)> {
+    pub fn find_device(&self, space: &Space, at: GpuVa) -> Option<(Option<u64>, u64, u8)> {
         let found = space.find(at)?;
         let Some(target) = found.target else { return Some((None, found.left, found.kind)) };
-        let (physical, left) = match &self.device {
+        let (address, left) = match &self.device {
             None => (target, found.left),
             Some(device) => {
                 let device = device.find(GpuVa(target))?;
                 (device.target?, device.left.min(found.left))
             }
         };
-        let left = left.min(self.physical.size().checked_sub(physical)?);
-        (left > 0).then_some((Some(PAddr(physical)), left, found.kind))
+        Some((Some(address), left.min(self.ranges.left(address)?), found.kind))
+    }
+
+    /// Where `at` is in memory, how many bytes go on from there, and the page kind. The place is `None` for a sparse
+    /// range, and where a sparse region has no memory.
+    #[must_use]
+    pub fn find(&self, space: &Space, at: GpuVa) -> Option<(Option<PAddr>, u64, u8)> {
+        self.find_part(space, at, u64::MAX)
+    }
+
+    /// The same for the first `size` bytes, for which there is less to look at.
+    fn find_part(&self, space: &Space, at: GpuVa, size: u64) -> Option<(Option<PAddr>, u64, u8)> {
+        let (address, left, kind) = self.find_device(space, at)?;
+        let Some(address) = address else { return Some((None, left, kind)) };
+        let (place, left) = self.ranges.find(address, left.min(size));
+        Some((place, left, kind))
     }
 
     /// How many bytes from `at` on have no memory. 0 when there is some at `at`.
@@ -335,7 +379,12 @@ impl Memory {
                     gap => gap.min(left),
                 }
             }
-            (Some(Found { target: Some(_), left, .. }), None) => left,
+            (Some(Found { target: Some(target), left, .. }), None) => {
+                match self.ranges.left(target) {
+                    Some(inside) => self.ranges.find(target, left.min(inside)).1,
+                    None => left,
+                }
+            }
             _ => space.gap(at),
         }
     }
@@ -345,7 +394,8 @@ impl Memory {
         let (mut done, mut all) = (0, true);
         while done < out.len() {
             let rest = &mut out[done..];
-            let (place, left) = match self.find(space, at.add(done as u64)) {
+            let size = rest.len() as u64;
+            let (place, left) = match self.find_part(space, at.add(done as u64), size) {
                 Some((place, left, _)) => (place, left),
                 None => {
                     all = false;
@@ -373,7 +423,8 @@ impl Memory {
     ) -> bool {
         let mut done = 0;
         while done < size {
-            let Some((place, left, _)) = self.find(space, at.add(done as u64)) else {
+            let rest = (size - done) as u64;
+            let Some((place, left, _)) = self.find_part(space, at.add(done as u64), rest) else {
                 return false;
             };
             let count = usize::try_from(left).map_or(size - done, |left| left.min(size - done));
@@ -400,7 +451,7 @@ mod tests {
     #[test]
     fn each_change_of_a_mapping_is_counted() {
         let physical = PhysicalMemory::new(0x1_0000);
-        let mut memory = Memory { physical, device: Some(Space::default()) };
+        let mut memory = Memory { device: Some(Space::default()), ..Memory::new(physical) };
         let mut space = Space::default();
         let mut last = memory.changes(&space);
         let mut changed = |memory: &Memory, space: &Space| {
@@ -427,7 +478,7 @@ mod tests {
     fn one_memory_is_at_two_addresses_with_other_page_kinds() {
         let physical = PhysicalMemory::new(0x1000);
         physical.write(PAddr(0x10), 7u32);
-        let memory = Memory { physical, device: None };
+        let memory = Memory::new(physical);
         let mut space = Space::default();
         space.map(GpuVa(0x1_0000), 0, 0x1000, 6);
         space.map(GpuVa(0x5_0000), 0, 0x1000, 8);
@@ -497,7 +548,7 @@ mod tests {
         space.map(GpuVa(0x1000), 0x70_0000, 0x1000, 0);
         space.map_sparse(GpuVa(0x2000), 0x1000);
         space.map(GpuVa(0x3000), 0x71_0000, 0x1000, 0);
-        let memory = Memory { physical, device: Some(device) };
+        let memory = Memory { device: Some(device), ..Memory::new(physical) };
         let mut out = vec![0xff; 0x1008];
         assert!(memory.read(&space, GpuVa(0x1ffc), &mut out));
         assert_eq!((&out[..4], &out[0x1004..]), (&[1, 2, 3, 4][..], &[5, 6, 7, 8][..]));
@@ -516,7 +567,7 @@ mod tests {
         // The first page of it has no device memory, nor have the third and the fourth, and the last one is behind the end
         // of memory.
         space.map(GpuVa(0x40_0000), 0x6f_f000, 0x6000, 0);
-        let mut memory = Memory { physical, device: Some(device) };
+        let mut memory = Memory { device: Some(device), ..Memory::new(physical) };
         for at in (0..0x40_8000).step_by(0x800) {
             let at = GpuVa(at);
             let gap = memory.gap(&space, at);
@@ -530,5 +581,27 @@ mod tests {
         assert_eq!(memory.gap(&space, GpuVa(0x40_6000)), u64::MAX - 0x40_6000);
         memory.device = None;
         assert_eq!(memory.gap(&space, GpuVa(0x40_1000)), 0x5000);
+    }
+    #[test]
+    fn a_region_has_one_device_address_with_memory_or_without() {
+        let physical = PhysicalMemory::new(0x4_0000);
+        physical.write(PAddr(0x7000), 5u32);
+        let memory = Memory::new(physical);
+        let mut space = Space::default();
+        let region = memory.ranges.allocate(0x4000).expect("there is room");
+        space.map(GpuVa(0x10_0000), region, 0x4000, 0);
+        let at = GpuVa(0x10_1000);
+        let seen = |memory: &Memory| {
+            (memory.find_device(&space, at), memory.word(&space, at), memory.gap(&space, at))
+        };
+        let device = Some((Some(region + 0x1000), 0x3000, 0));
+        assert_eq!(seen(&memory), (device, Some(0), 0x3000));
+        assert_eq!(memory.find(&space, at), Some((None, 0x3000, 0)));
+        let before = (memory.mapping_changes(&space), memory.changes(&space));
+        memory.ranges.map(region + 0x1000, PAddr(0x7000), 0x1000);
+        assert_eq!(seen(&memory), (device, Some(5), 0));
+        assert_eq!(memory.find(&space, at), Some((Some(PAddr(0x7000)), 0x1000, 0)));
+        assert_eq!(memory.mapping_changes(&space), before.0);
+        assert!(memory.changes(&space) > before.1);
     }
 }

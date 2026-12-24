@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460 core
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+#define LOCAL_RESULTS 8
+#include "queries_prefix_scan_common.glsl"
+
+uvec2 SubgroupInclusiveAdd(uvec2 value) {
+    for (uint i = 1; i < gl_SubgroupSize; i *= 2) {
+        const uvec2 previous = subgroupShuffleUp(value, i);
+        if (i <= gl_SubgroupInvocationID) {
+            value = AddUint64(value, previous);
+        }
+    }
+    return value;
+}
+
+uvec2 SubgroupPrefixBase(uvec2 lane_total) {
+    const uvec2 subgroup_prefix = SubgroupInclusiveAdd(lane_total);
+    const uvec2 previous_lane = subgroupShuffleUp(subgroup_prefix, 1);
+    uvec2 base = gl_SubgroupInvocationID == 0 ? uvec2(0) : previous_lane;
+    if (accumulation_limit >= gl_SubgroupSize * LOCAL_RESULTS) {
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
+            StoreLaneTotal(gl_SubgroupID, subgroup_prefix);
+        }
+        barrier();
+
+        uvec2 previous_subgroups = uvec2(0);
+        if (gl_SubgroupInvocationID == 0) {
+            for (uint i = 0; i < gl_SubgroupID; ++i) {
+                previous_subgroups = AddUint64(previous_subgroups, LoadLaneTotal(i));
+            }
+        }
+        base = AddUint64(base, subgroupShuffle(previous_subgroups, 0));
+    }
+    return base;
+}
+
+void main() {
+    const bool full_subgroups = gl_NumSubgroups * gl_SubgroupSize == gl_WorkGroupSize.x;
+    const uint lane = full_subgroups ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID
+                                    : gl_LocalInvocationID.x;
+    const uint first_slot = lane * LOCAL_RESULTS;
+    uvec2 results[LOCAL_RESULTS];
+    LoadLanePrefixes(first_slot, results);
+    const uvec2 lane_total = results[LOCAL_RESULTS - 1];
+    const uvec2 base = full_subgroups ? SubgroupPrefixBase(lane_total)
+                                     : WorkgroupPrefixBase(lane, lane_total);
+    WritePrefixes(first_slot, results, base);
+}
