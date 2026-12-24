@@ -385,12 +385,7 @@ impl FrameDump {
         scheduler.request_outside_render_pass_operation_context();
         scheduler.record(move |cmdbuf| {
             around_copy(cmdbuf, || {
-                cmdbuf.copy_image_to_buffer(
-                    image,
-                    vk::ImageLayout::GENERAL,
-                    destination,
-                    &[copy],
-                );
+                cmdbuf.copy_image_to_buffer(image, vk::ImageLayout::GENERAL, destination, &[copy]);
             });
         });
         self.readbacks.push(Readback { buffer, target, name });

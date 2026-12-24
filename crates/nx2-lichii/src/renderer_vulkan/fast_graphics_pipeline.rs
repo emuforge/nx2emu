@@ -132,11 +132,9 @@ unsafe fn make_pre_raster_library_key(
             writer.add(viewport.scissor_count);
             for_each_next(viewport.p_next, |next| {
                 writer.add(next.s_type.as_raw());
-                if next.s_type
-                    == vk::StructureType::PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV
+                if next.s_type == vk::StructureType::PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV
                 {
-                    let swizzles =
-                        cast::<vk::PipelineViewportSwizzleStateCreateInfoNV<'_>>(next);
+                    let swizzles = cast::<vk::PipelineViewportSwizzleStateCreateInfoNV<'_>>(next);
                     writer.add(swizzles.viewport_count);
                     for index in 0..swizzles.viewport_count as usize {
                         let swizzle = &*swizzles.p_viewport_swizzles.add(index);
@@ -334,10 +332,8 @@ pub unsafe fn build_fast_linked_graphics_pipeline(
     }
 
     let build_library = |subset: vk::GraphicsPipelineLibraryFlagsEXT| {
-        let vertex_input =
-            subset == vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE;
-        let pre_raster =
-            subset == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS;
+        let vertex_input = subset == vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE;
+        let pre_raster = subset == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS;
         let fragment = subset == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER;
         let output = subset == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE;
         let library_ci = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
@@ -346,9 +342,12 @@ pub unsafe fn build_fast_linked_graphics_pipeline(
         ci.p_next = (&raw const library_ci).cast();
         if pre_raster || fragment {
             ci.stage_count = 1;
-            // SAFETY: the pipeline has both stages.
-            ci.p_stages =
-                if pre_raster { whole.p_stages } else { unsafe { whole.p_stages.add(1) } };
+            ci.p_stages = if pre_raster {
+                whole.p_stages
+            } else {
+                // SAFETY: the pipeline has both stages.
+                unsafe { whole.p_stages.add(1) }
+            };
             ci.layout = whole.layout;
         }
         if vertex_input {

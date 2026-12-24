@@ -576,10 +576,13 @@ impl SamplesStreamer {
             context.descriptor_pool,
             context.compute_pass_descriptor_queue,
         );
-        let accumulation_buffer = context.memory_allocator.create_buffer(
-            &buffer_ci(8, vk::BufferUsageFlags::STORAGE_BUFFER),
-            MemoryUsage::DeviceLocal,
-        ).expect("vmaCreateBuffer");
+        let accumulation_buffer = context
+            .memory_allocator
+            .create_buffer(
+                &buffer_ci(8, vk::BufferUsageFlags::STORAGE_BUFFER),
+                MemoryUsage::DeviceLocal,
+            )
+            .expect("vmaCreateBuffer");
         let mut base = SimpleStreamer::new(id);
         base.state.tracks_counter_state = true;
         Self {
@@ -1177,13 +1180,15 @@ impl TFBQueryBank {
     const QUERY_SIZE: usize = 4;
 
     fn new(memory_allocator: &MemoryAllocator, index: usize) -> Self {
-        let buffer = memory_allocator.create_buffer(
-            &buffer_ci(
-                (Self::QUERY_SIZE * Self::BANK_SIZE) as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-            ),
-            MemoryUsage::DeviceLocal,
-        ).expect("vmaCreateBuffer");
+        let buffer = memory_allocator
+            .create_buffer(
+                &buffer_ci(
+                    (Self::QUERY_SIZE * Self::BANK_SIZE) as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                ),
+                MemoryUsage::DeviceLocal,
+            )
+            .expect("vmaCreateBuffer");
         Self { base: BankBase::new(Self::BANK_SIZE), index, buffer, last_used_tick: 0 }
     }
 
@@ -1265,10 +1270,13 @@ impl TFBCounterStreamer {
         if context.device.is_ext_transform_feedback_supported() {
             counter_buffer_usage |= vk::BufferUsageFlags::TRANSFORM_FEEDBACK_COUNTER_BUFFER_EXT;
         }
-        let counters_buffer = context.memory_allocator.create_buffer(
-            &buffer_ci((TFBQueryBank::QUERY_SIZE * NUM_STREAMS) as u64, counter_buffer_usage),
-            MemoryUsage::DeviceLocal,
-        ).expect("vmaCreateBuffer");
+        let counters_buffer = context
+            .memory_allocator
+            .create_buffer(
+                &buffer_ci((TFBQueryBank::QUERY_SIZE * NUM_STREAMS) as u64, counter_buffer_usage),
+                MemoryUsage::DeviceLocal,
+            )
+            .expect("vmaCreateBuffer");
         {
             let mut segments = segments.lock();
             segments.tfb.counter_buffers.fill(*counters_buffer);

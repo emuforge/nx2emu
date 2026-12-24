@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use nx2_formats::{File, FileTree};
-use nx2_gpu::GpuPort;
+use nx2_gpu::{Display, DisplaySettings, GpuPort};
 use nx2_kernel::ipc::{KernelCalls, Services, Session};
 use nx2_types::ResultCode;
 
@@ -108,8 +108,10 @@ pub struct Profile {
     pub user_name: String,
     /// The player's number. It must not be 0, and saves belong to it.
     pub user: [u8; 16],
-    /// Whether it starts in its dock.
+    /// Whether it starts in its dock. [`Applet::set_docked`] changes it while a game runs.
     pub docked: bool,
+    /// How often the display refreshes, and how many pictures a second there are at most.
+    pub display: DisplaySettings,
 }
 
 impl Default for Profile {
@@ -121,6 +123,7 @@ impl Default for Profile {
             user_name: "Player".to_owned(),
             user: *b"nx2emu, player 1",
             docked: true,
+            display: DisplaySettings::default(),
         }
     }
 }
@@ -146,6 +149,7 @@ pub struct Console {
     journal: Journal,
     applet: Applet,
     pads: hid::Pads,
+    display: Arc<Display>,
     #[cfg(test)]
     shared: am::Shared,
 }
@@ -170,7 +174,9 @@ impl Console {
             image: config.romfs_image,
             systems: fsp::Systems::default(),
         };
-        let graphics = graphics::Graphics::new(config.gpu);
+        let graphics = graphics::Graphics::new(config.gpu, applet.clone());
+        let display = graphics.display.clone();
+        display.set(profile.display);
         let pads = hid::Pads::new(true);
         let controllers = pads.clone();
         let sound = sound::Sound::new(true, config.sound);
@@ -194,6 +200,7 @@ impl Console {
             ports,
             applet,
             pads,
+            display,
             #[cfg(test)]
             shared,
         }
@@ -209,6 +216,12 @@ impl Console {
     #[must_use]
     pub fn pads(&self) -> &hid::Pads {
         &self.pads
+    }
+
+    /// How often the display refreshes, for the front end. [`Display::set`] works while a game runs.
+    #[must_use]
+    pub fn display(&self) -> &Arc<Display> {
+        &self.display
     }
 
     /// The game's place on the screen, for the front end.

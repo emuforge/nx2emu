@@ -24,9 +24,6 @@ use crate::nx2::{ACQUIRE_EQUAL, ACQUIRE_GEQUAL, ACQUIRE_MASK, MAX_WAITERS, WRITE
 use crate::nx2_fast_draw::{self, Reason};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 
-/// `Puller::Regs::NUM_REGS`.
-pub const NUM_REGS: usize = 0x40;
-
 /// `Gf100BindClassMask`.
 const GF100_BIND_CLASS_MASK: u32 = 0xffff;
 /// `Gf100BindValidMask`: the class, and the engine in bits 16 to 20.

@@ -158,11 +158,8 @@ fn lower_root_table(bits: u128) -> ShaderResult<u128> {
     };
     let base = u32::from(bank - TABLES) * 256;
     let indexed = field == Field::Constant && instruction.has(Field::A);
-    let in_range = if indexed {
-        i32::from(offset as i16) + base as i32 <= 0x7fff
-    } else {
-        offset < 256
-    };
+    let in_range =
+        if indexed { i32::from(offset as i16) + base as i32 <= 0x7fff } else { offset < 256 };
     if !in_range {
         return Err(ShaderError::NotImplemented(format!(
             "Root table {} is read past its end at {offset:#x}",
@@ -222,8 +219,7 @@ impl Recording<'_> {
         for field in [Field::A, Field::B, Field::C, Field::Constant] {
             if let Some(isa::Source { value: Value::Constant { bank, offset }, .. }) =
                 instruction.source(field)
-                && let Some(value) =
-                    self.env.get_replace_const_buffer(bank.into(), offset.into())
+                && let Some(value) = self.env.get_replace_const_buffer(bank.into(), offset.into())
             {
                 static WARNINGS: AtomicU32 = AtomicU32::new(0);
                 if WARNINGS.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -325,7 +321,11 @@ struct Replaying<'a> {
 }
 
 impl Replaying<'_> {
-    fn recorded<T: Copy>(&mut self, answer: Option<&T>, what: impl FnOnce() -> String) -> Option<T> {
+    fn recorded<T: Copy>(
+        &mut self,
+        answer: Option<&T>,
+        what: impl FnOnce() -> String,
+    ) -> Option<T> {
         if answer.is_none() {
             self.missing.get_or_insert_with(what);
         }
@@ -392,6 +392,13 @@ impl nx2_shader::Environment for Replaying<'_> {
         }
         let types = &self.runtime_info.generic_input_types;
         types.get(location as usize).map_or(TexelKind::Float, |kind| texel_kind(*kind))
+    }
+    fn has_attribute(&mut self, location: u32) -> bool {
+        let types = &self.runtime_info.generic_input_types;
+        types.get(location as usize).is_none_or(|kind| *kind != AttributeType::Disabled)
+    }
+    fn tests_early(&self) -> bool {
+        self.runtime_info.force_early_z
     }
     fn target(&mut self, index: u32) -> TexelKind {
         let types = &self.runtime_info.color_output_types;
@@ -657,11 +664,8 @@ pub fn translate_program(
 ) -> ShaderResult<Program> {
     let stage = env.shader_stage();
     let sph = *env.sph();
-    let mut program = Program {
-        stage,
-        local_memory_size: env.local_memory_size(),
-        ..Program::default()
-    };
+    let mut program =
+        Program { stage, local_memory_size: env.local_memory_size(), ..Program::default() };
     match stage {
         Stage::TessellationControl => {
             program.invocations = sph.threads_per_input_primitive();
@@ -700,8 +704,7 @@ pub fn translate_program(
             program.mesh.topology = shader_a & 0xf;
             program.mesh.max_vertices = shader_a >> 4 & 0x1ff;
             program.mesh.max_primitives = shader_a >> 13 & 0x3ff;
-            let threads =
-                if stage == Stage::Task { init & 0x3f } else { shader_b >> 20 & 0x3f };
+            let threads = if stage == Stage::Task { init & 0x3f } else { shader_b >> 20 & 0x3f };
             program.workgroup_size = [threads.max(1), 1, 1];
             if stage == Stage::Mesh {
                 if !matches!(program.mesh.topology, 0 | 1 | 4) {
@@ -1003,7 +1006,11 @@ pub fn convert_legacy_to_generic(program: &Program, _runtime_info: &RuntimeInfo)
 
 /// What a pipeline's runtime info asks of a program and nx2-shader can't do
 #[must_use]
-pub fn unsupported_runtime_info(runtime_info: &RuntimeInfo, program: &Program) -> Vec<&'static str> {
+pub fn unsupported_runtime_info(
+    profile: &Profile,
+    runtime_info: &RuntimeInfo,
+    program: &Program,
+) -> Vec<&'static str> {
     let is_fragment = program.stage == Stage::Fragment;
     let scaled = |kind: &AttributeType| {
         matches!(kind, AttributeType::SignedScaled | AttributeType::UnsignedScaled)
@@ -1015,12 +1022,11 @@ pub fn unsupported_runtime_info(runtime_info: &RuntimeInfo, program: &Program) -
                 && runtime_info.alpha_test_func.is_some_and(|func| func != CompareFunction::Always),
             "an alpha test",
         ),
-        (runtime_info.convert_depth_mode, "depth from -1 to 1"),
         (
-            runtime_info.fixed_state_point_size.is_some_and(|size| size != 1.0),
-            "a fixed point size",
+            runtime_info.convert_depth_mode && !profile.support_native_ndc,
+            "depth from -1 to 1 on a device without VK_EXT_depth_clip_control",
         ),
-        (is_fragment && runtime_info.force_early_z, "forced early fragment tests"),
+        (runtime_info.fixed_state_point_size.is_some_and(|size| size != 1.0), "a fixed point size"),
         (is_fragment && runtime_info.dual_source_blend, "dual source blending"),
         (is_fragment && runtime_info.quantize_frag_depth_d24, "depth rounded to 24 bits"),
         (runtime_info.xfb_count != 0, "transform feedback"),
@@ -1036,9 +1042,9 @@ pub fn unsupported_runtime_info(runtime_info: &RuntimeInfo, program: &Program) -
     .collect()
 }
 
-fn warn_unsupported_runtime_info(runtime_info: &RuntimeInfo, program: &Program) {
+fn warn_unsupported_runtime_info(profile: &Profile, runtime_info: &RuntimeInfo, program: &Program) {
     static LOGGED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    for what in unsupported_runtime_info(runtime_info, program) {
+    for what in unsupported_runtime_info(profile, runtime_info, program) {
         let mut logged = LOGGED.lock().expect("a list of names");
         if !logged.contains(&what) {
             logged.push(what);
@@ -1056,7 +1062,7 @@ pub fn emit_spirv(
 ) -> ShaderResult<Vec<u32>> {
     let body = program.body.as_deref();
     let body = body.ok_or_else(|| ShaderError::Logic("Emitting a program's summary".to_owned()))?;
-    warn_unsupported_runtime_info(runtime_info, program);
+    warn_unsupported_runtime_info(profile, runtime_info, program);
     let mut replaying = Replaying { body, runtime_info, stage: program.stage, missing: None };
     let host = host_profile(profile, body.support_float16, bindings);
     let result = nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host);
@@ -1096,11 +1102,8 @@ fn number_bindings(
     for desc in &info.texture_descriptors {
         let separate =
             profile.separate_texture_arrays && graphics_stage && is_separate_texture_array(desc);
-        let (set, counter) = if separate {
-            (1, &mut bindings.separate_texture)
-        } else {
-            (0, &mut bindings.unified)
-        };
+        let (set, counter) =
+            if separate { (1, &mut bindings.separate_texture) } else { (0, &mut bindings.unified) };
         textures.push((set, *counter));
         *counter += 1;
         bindings.texture_scaling_index += 1;

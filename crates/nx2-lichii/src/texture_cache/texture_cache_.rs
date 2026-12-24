@@ -49,7 +49,9 @@ use crate::texture_cache::clear_targets::{
 };
 use crate::texture_cache::conversion::{get_alias_conversion_format, make_image_copy_layers};
 use crate::texture_cache::descriptor_table::DescriptorTable;
-use crate::texture_cache::dirty_layers::{TakenDirtyLayers, dirty_layer_list, upload_compact_layers};
+use crate::texture_cache::dirty_layers::{
+    TakenDirtyLayers, dirty_layer_list, upload_compact_layers,
+};
 use crate::texture_cache::eviction_age::{eviction_age, retention_budget};
 use crate::texture_cache::host_memory_limit::host_critical_memory;
 use crate::texture_cache::host_mip_limits::host_mip_level_count;
@@ -66,7 +68,7 @@ use crate::texture_cache::pending_download::{
 };
 use crate::texture_cache::render_targets::RenderTargets;
 use crate::texture_cache::sampled_views::prepares_image;
-use crate::texture_cache::samples_helper::{num_samples, samples_log2};
+use crate::texture_cache::samples_helper::samples_log2;
 use crate::texture_cache::texture_cache_base::*;
 use crate::texture_cache::types::*;
 use crate::texture_cache::util::*;
@@ -345,7 +347,12 @@ impl GarbageCollector {
     }
 
     /// Whether the image may go, and whether it is to be downloaded first.
-    fn can_evict(&self, cache: &TextureCache, runtime: &Runtime<'_>, image_id: ImageId) -> Option<bool> {
+    fn can_evict(
+        &self,
+        cache: &TextureCache,
+        runtime: &Runtime<'_>,
+        image_id: ImageId,
+    ) -> Option<bool> {
         let image = &cache.slot_images[image_id];
         if (image.flags & ImageFlagBits::IsDecoding).any()
             || (self.evict_bad_overlaps && (image.flags & ImageFlagBits::BadOverlap).none())
@@ -404,11 +411,7 @@ impl GarbageCollector {
         cache.delete_image(runtime, image_id, immediate_delete);
     }
 
-    fn flush_write_backs(
-        &mut self,
-        cache: &mut TextureCache,
-        runtime: &mut Runtime<'_>,
-    ) {
+    fn flush_write_backs(&mut self, cache: &mut TextureCache, runtime: &mut Runtime<'_>) {
         if self.pending_write_backs.is_empty() {
             return;
         }
@@ -435,7 +438,8 @@ impl GarbageCollector {
             let kept;
             {
                 let (landing_begin, landing_end) = image.landing();
-                let _landing = DownloadLanding::new(landing_begin, landing_end, Source::TextureCache);
+                let _landing =
+                    DownloadLanding::new(landing_begin, landing_end, Source::TextureCache);
                 kept = is_written_by_cpu(cache, landing_begin, landing_end);
                 if !kept {
                     // Newer data that landed over it stays; write-backs this pass queued land
@@ -451,8 +455,12 @@ impl GarbageCollector {
                         .collect();
                     let mut newer = KeepRanges::new();
                     cache.keep_newer_landed(&image, image.modification_tick, &mut newer, &queued);
-                    written =
-                        cache.write_back_image(&image, &entry.copies, entry.map.mapped_span(), &newer);
+                    written = cache.write_back_image(
+                        &image,
+                        &entry.copies,
+                        entry.map.mapped_span(),
+                        &newer,
+                    );
                 }
             }
             runtime.free_deferred_staging_buffer(&mut entry.map);
@@ -497,11 +505,9 @@ impl GarbageCollector {
         let map = runtime.download_staging_buffer(unswizzled_size_bytes, true);
         runtime.download_image(image, &map, &copies);
         self.pending_write_back_bytes += unswizzled_size_bytes;
-        self.pending_freed_bytes += if image.has_scaled() {
-            TextureCache::get_scaled_image_size_bytes(image)
-        } else {
-            0
-        } + TextureCache::image_memory_bytes(image);
+        self.pending_freed_bytes +=
+            if image.has_scaled() { TextureCache::get_scaled_image_size_bytes(image) } else { 0 }
+                + TextureCache::image_memory_bytes(image);
         self.pending_write_backs.push(PendingWriteBack { image_id, copies, map });
     }
 
@@ -553,8 +559,8 @@ impl GarbageCollector {
                 // Deferred also when waiting: a later image's synchronous download in this pass
                 // finishes the GPU work, after which the pool would hand this buffer out again.
                 let slot_image = &mut cache.slot_images[image_id];
-                let map =
-                    runtime.download_staging_buffer(slot_image.unswizzled_size_bytes as usize, true);
+                let map = runtime
+                    .download_staging_buffer(slot_image.unswizzled_size_bytes as usize, true);
                 let copies = full_download_copies(&image.info);
                 runtime.download_image(slot_image, &map, &copies);
                 self.overlap_downloads.push(OverlapDownload {
@@ -609,12 +615,7 @@ impl GarbageCollector {
     /// used). Among the oldest candidates (8 per image this pass may delete), those in the
     /// emptiest blocks go first, so blocks drain and go back to the driver; placement already
     /// prefers the fullest blocks (best fit). Images with memory of their own sit in the middle.
-    fn collect(
-        &mut self,
-        cache: &mut TextureCache,
-        runtime: &mut Runtime<'_>,
-        age_override: u64,
-    ) {
+    fn collect(&mut self, cache: &mut TextureCache, runtime: &mut Runtime<'_>, age_override: u64) {
         let required_age = if age_override != 0 { age_override } else { self.ticks_to_destroy };
         if self.num_iterations == 0 || cache.frame_tick < required_age {
             return;
@@ -674,10 +675,7 @@ impl GarbageCollector {
 }
 
 impl TextureCache {
-    pub fn new(
-        runtime: &mut Runtime<'_>,
-        device_memory: Arc<MaxwellDeviceMemoryManager>,
-    ) -> Self {
+    pub fn new(runtime: &mut Runtime<'_>, device_memory: Arc<MaxwellDeviceMemoryManager>) -> Self {
         // Configure null sampler
         let mut sampler_descriptor = TSCEntry::default();
         sampler_descriptor.assign_min_filter(TextureFilter::Linear);
@@ -1334,7 +1332,8 @@ impl TextureCache {
         // text in it).
         for id in self.images_in_region(cpu_addr, size as usize) {
             let image = &mut self.slot_images[id];
-            if (image.flags & ImageFlagBits::GpuModified).none() && image.modification_tick <= tick {
+            if (image.flags & ImageFlagBits::GpuModified).none() && image.modification_tick <= tick
+            {
                 image.flags |= ImageFlagBits::CpuModified;
                 note_sampling_change();
                 if (image.flags
@@ -1387,7 +1386,10 @@ impl TextureCache {
         let mut lost = Vec::new();
         for download in &mut self.async_overlap_downloads {
             let download_end = download.cpu_addr + download.size;
-            if download.cancelled || download_end <= cpu_addr || cpu_addr + size <= download.cpu_addr {
+            if download.cancelled
+                || download_end <= cpu_addr
+                || cpu_addr + size <= download.cpu_addr
+            {
                 continue;
             }
             let begin = cpu_addr.max(download.cpu_addr);
@@ -1500,7 +1502,8 @@ impl TextureCache {
                     continue;
                 }
                 let image = &mut self.slot_images[id];
-                let map = runtime.download_staging_buffer(image.unswizzled_size_bytes as usize, true);
+                let map =
+                    runtime.download_staging_buffer(image.unswizzled_size_bytes as usize, true);
                 let copies = full_download_copies(&overlap.info);
                 runtime.download_image(image, &map, &copies);
                 self.device_memory.update_pages_cached_count(
@@ -1574,9 +1577,9 @@ impl TextureCache {
         let image_end = image.cpu_addr + image.guest_size_bytes;
         let first_page = image.cpu_addr >> OVERLAP_PAGE_BITS;
         let last_page = (image_end - 1) >> OVERLAP_PAGE_BITS;
-        if (first_page..=last_page).any(|page| {
-            self.overlap_writeback_ticks.get(&page) != Some(&image.modification_tick)
-        }) {
+        if (first_page..=last_page)
+            .any(|page| self.overlap_writeback_ticks.get(&page) != Some(&image.modification_tick))
+        {
             return false;
         }
         // ...and that write-back landed (it was not cancelled).
@@ -1803,8 +1806,7 @@ impl TextureCache {
         let Some(memory) = self.write_back_memory(image) else { return false };
         self.swizzle_keeping(&memory, image.gpu_addr, &image.info, copies, data, keep);
         let clear_native_order = !image.info.native_tiling;
-        if self.stale_pages.count() == 0
-            && (!clear_native_order || self.native_order_pages.empty())
+        if self.stale_pages.count() == 0 && (!clear_native_order || self.native_order_pages.empty())
         {
             return true;
         }
@@ -1829,8 +1831,7 @@ impl TextureCache {
         size: u64,
         clear_native_order: bool,
     ) {
-        if self.stale_pages.count() == 0
-            && (!clear_native_order || self.native_order_pages.empty())
+        if self.stale_pages.count() == 0 && (!clear_native_order || self.native_order_pages.empty())
         {
             return;
         }
@@ -1873,9 +1874,8 @@ impl TextureCache {
         let hard_pressure = runtime.failed_images() != self.seen_failed_images
             || runtime.memory_pressure_events() != self.seen_pressure_events
             || self.spill_margin != 0;
-        let live_usage = runtime
-            .get_device_memory_usage()
-            .saturating_sub(pending_sentenced_bytes + pool_bytes);
+        let live_usage =
+            runtime.get_device_memory_usage().saturating_sub(pending_sentenced_bytes + pool_bytes);
         let limit =
             if self.retention_limit != 0 { self.retention_limit } else { self.critical_memory };
         let pressure_headroom = limit.saturating_sub(live_usage);
@@ -1910,10 +1910,7 @@ impl TextureCache {
             }
             runtime.destroy_image(sentenced.image);
         }
-        while self
-            .retained_image_keepers
-            .front()
-            .is_some_and(|keeper| runtime.is_free(keeper.tick))
+        while self.retained_image_keepers.front().is_some_and(|keeper| runtime.is_free(keeper.tick))
         {
             let keeper = self.retained_image_keepers.pop_front().expect("not empty");
             Self::release_retired_image(runtime, keeper.image);
@@ -1993,10 +1990,8 @@ impl TextureCache {
         {
             self.native_thresholds_applied = true;
             let device_local = runtime.get_device_local_memory();
-            self.critical_memory =
-                self.critical_memory.max(device_local.wrapping_sub(256 * MIB));
-            self.expected_memory =
-                self.expected_memory.max(device_local.wrapping_sub(1280 * MIB));
+            self.critical_memory = self.critical_memory.max(device_local.wrapping_sub(256 * MIB));
+            self.expected_memory = self.expected_memory.max(device_local.wrapping_sub(1280 * MIB));
             self.apply_threshold_overrides(runtime);
             self.native_critical_memory = self.critical_memory;
             self.native_expected_memory = self.expected_memory;
@@ -2485,8 +2480,8 @@ impl TextureCache {
                 // many elements, say) is the same view: visiting it again only prepares it again.
                 // Not once this pass has deleted image views (scaling an image down below does):
                 // that view may have gone with them.
-                if let Some(previous) =
-                    previous.filter(|previous| previous.index == view.index && !self.has_deleted_images)
+                if let Some(previous) = previous
+                    .filter(|previous| previous.index == view.index && !self.has_deleted_images)
                 {
                     view.id = previous.id;
                 } else if let Some(table) = table.as_mut().filter(|_| !self.has_deleted_images) {
@@ -2815,9 +2810,8 @@ impl TextureCache {
         views.iter().filter(|view| view.id.is_valid()).any(|view| {
             let image_id = self.slot_image_views[view.id].image_id;
             (depth_active && image_id == self.rt_depth_image_id)
-                || (0..NUM_RT).any(|i| {
-                    self.rt_active_mask & (1 << i) != 0 && image_id == self.rt_image_id[i]
-                })
+                || (0..NUM_RT)
+                    .any(|i| self.rt_active_mask & (1 << i) != 0 && image_id == self.rt_image_id[i])
         })
     }
 
@@ -2876,9 +2870,8 @@ impl TextureCache {
             let tic_limit = regs.tex_header.limit;
             let tsc_limit = if linked_tsc { tic_limit } else { regs.tex_sampler.limit };
             let channel = self.channel_state_mut();
-            let mut bindings_changed = channel
-                .graphics_sampler_table
-                .synchronize(regs.tex_sampler.address(), tsc_limit);
+            let mut bindings_changed =
+                channel.graphics_sampler_table.synchronize(regs.tex_sampler.address(), tsc_limit);
             bindings_changed |=
                 channel.graphics_image_table.synchronize(regs.tex_header.address(), tic_limit);
             if bindings_changed {
@@ -2918,11 +2911,12 @@ impl TextureCache {
                 let image = &cache.slot_images[image_id];
                 self.any_rescaled |= (image.flags & ImageFlagBits::Rescaled).any()
                     || get_format_type(image.info.format) != SurfaceType::ColorTexture;
-                self.scale_rating = self.scale_rating.max(if image.scale_tick <= cache.frame_tick {
-                    image.scale_rating + 1
-                } else {
-                    image.scale_rating
-                });
+                self.scale_rating =
+                    self.scale_rating.max(if image.scale_tick <= cache.frame_tick {
+                        image.scale_rating + 1
+                    } else {
+                        image.scale_rating
+                    });
                 image_id
             }
 
@@ -3132,8 +3126,11 @@ impl TextureCache {
                 while mask != 0 {
                     let index = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let image_id =
-                        if index < NUM_RT { self.rt_image_id[index] } else { self.rt_depth_image_id };
+                    let image_id = if index < NUM_RT {
+                        self.rt_image_id[index]
+                    } else {
+                        self.rt_depth_image_id
+                    };
                     if !image_id.is_valid() || image_id == NULL_IMAGE_ID {
                         continue;
                     }
@@ -3436,10 +3433,8 @@ impl TextureCache {
         let color_buffers = key
             .color_buffer_ids
             .map(|id| if id.is_valid() { Some(&self.slot_image_views[id]) } else { None });
-        let depth_buffer = key
-            .depth_buffer_id
-            .is_valid()
-            .then(|| &self.slot_image_views[key.depth_buffer_id]);
+        let depth_buffer =
+            key.depth_buffer_id.is_valid().then(|| &self.slot_image_views[key.depth_buffer_id]);
         let framebuffer = runtime.new_framebuffer(&color_buffers, depth_buffer, key);
         let framebuffer_id = self.slot_framebuffers.insert(framebuffer);
         self.framebuffers.insert(*key, framebuffer_id);
@@ -3647,9 +3642,11 @@ impl TextureCache {
                 && image.newest_alias_tick > image.modification_tick
                 && image.aliased_images.iter().any(|alias| {
                     let other = &self.slot_images[alias.id];
-                    other.modification_tick > image.modification_tick && (other.flags & stale).none()
+                    other.modification_tick > image.modification_tick
+                        && (other.flags & stale).none()
                 });
-            if (image.flags & ImageFlagBits::GuestReplacedContents).any() && !has_newer_clean_alias {
+            if (image.flags & ImageFlagBits::GuestReplacedContents).any() && !has_newer_clean_alias
+            {
                 continue;
             }
             if (image.flags & ImageFlagBits::CpuModified).any() {
@@ -3667,8 +3664,11 @@ impl TextureCache {
             if has_newer_clean_alias {
                 let mut alias_refresh_failed = false;
                 let modification_tick = self.slot_images[image_id].modification_tick;
-                let aliases: Vec<ImageId> =
-                    self.slot_images[image_id].aliased_images.iter().map(|alias| alias.id).collect();
+                let aliases: Vec<ImageId> = self.slot_images[image_id]
+                    .aliased_images
+                    .iter()
+                    .map(|alias| alias.id)
+                    .collect();
                 for alias_id in aliases {
                     let other = &self.slot_images[alias_id];
                     if other.modification_tick > modification_tick
@@ -4353,8 +4353,8 @@ impl TextureCache {
         for download_info in download_ids.iter().rev() {
             let download_buffer = &mut download_map[download_info.async_buffer_id];
             if download_info.is_swizzle {
-                let (image, unswizzled_size_bytes) =
-                    download_info.with_image(&mut self.slot_images, |image| {
+                let (image, unswizzled_size_bytes) = download_info
+                    .with_image(&mut self.slot_images, |image| {
                         (WrittenImage::new(image), u64::from(image.unswizzled_size_bytes))
                     });
                 if let Some(retired_image) = &download_info.retired_image {
@@ -4407,8 +4407,10 @@ impl TextureCache {
                         );
                     }
                 } else {
-                    gpu_memory
-                        .write_block_unsafe(buffer_info.address, &download_span[..buffer_info.size]);
+                    gpu_memory.write_block_unsafe(
+                        buffer_info.address,
+                        &download_span[..buffer_info.size],
+                    );
                     self.clear_stale_gpu(
                         &gpu_memory,
                         buffer_info.address,
@@ -4754,8 +4756,8 @@ impl TextureCache {
         }
         let gpu_memory = self.gpu_memory.clone().expect("a channel is bound");
         if runtime.can_clear_zero_image(image) {
-            let is_unbacked_zero = gpu_memory
-                .is_range_unbacked_zero(image.gpu_addr, image.guest_size_bytes as usize);
+            let is_unbacked_zero =
+                gpu_memory.is_range_unbacked_zero(image.gpu_addr, image.guest_size_bytes as usize);
             let mut is_all_zero = is_unbacked_zero;
             if !is_all_zero && map_size_bytes(image) >= 16 << 20 {
                 is_all_zero = is_guest_image_all_zero(
@@ -4960,12 +4962,11 @@ impl TextureCache {
         let image = &self.slot_images[image_id];
         let discovered_ranges;
         let ranges = if image.dirty_ranges.is_empty() {
-            discovered_ranges =
-                crate::nx2::nx2_sparse_data_ranges(
-                    &runtime.sparse_regions,
-                    image.gpu_addr,
-                    image.guest_size_bytes,
-                );
+            discovered_ranges = crate::nx2::nx2_sparse_data_ranges(
+                &runtime.sparse_regions,
+                image.gpu_addr,
+                image.guest_size_bytes,
+            );
             &discovered_ranges
         } else {
             &image.dirty_ranges
@@ -5422,8 +5423,7 @@ impl TextureCache {
         retry: Option<&mut bool>,
     ) -> ImageId {
         let mut deferred = false;
-        let image_id =
-            self.find_image_retry(runtime, info, gpu_addr, options, Some(&mut deferred));
+        let image_id = self.find_image_retry(runtime, info, gpu_addr, options, Some(&mut deferred));
         if image_id.is_valid() {
             return image_id;
         }
@@ -5482,31 +5482,27 @@ impl TextureCache {
                 continue;
             }
             let existing = &existing_image.info;
-            let matches =
-                if info.r#type == ImageType::Linear || existing.r#type == ImageType::Linear {
-                    let strict_size = (options & RelaxedOptions::Size).none()
-                        && (existing_image.flags & ImageFlagBits::Strong).any();
-                    existing_image.gpu_addr == gpu_addr
-                        && existing.r#type == info.r#type
-                        && existing.pitch() == info.pitch()
-                        && is_pitch_linear_same_size(existing, info, strict_size)
-                        && is_view_compatible(
-                            existing.format,
-                            info.format,
-                            broken_views,
-                            native_bgr,
-                        )
-                } else {
-                    existing.native_tiling == native_tiling
-                        && is_subresource(
-                            info,
-                            existing_image,
-                            gpu_addr,
-                            options,
-                            broken_views,
-                            native_bgr,
-                        )
-                };
+            let matches = if info.r#type == ImageType::Linear
+                || existing.r#type == ImageType::Linear
+            {
+                let strict_size = (options & RelaxedOptions::Size).none()
+                    && (existing_image.flags & ImageFlagBits::Strong).any();
+                existing_image.gpu_addr == gpu_addr
+                    && existing.r#type == info.r#type
+                    && existing.pitch() == info.pitch()
+                    && is_pitch_linear_same_size(existing, info, strict_size)
+                    && is_view_compatible(existing.format, info.format, broken_views, native_bgr)
+            } else {
+                existing.native_tiling == native_tiling
+                    && is_subresource(
+                        info,
+                        existing_image,
+                        gpu_addr,
+                        options,
+                        broken_views,
+                        native_bgr,
+                    )
+            };
             if matches {
                 image_ids.push(existing_image_id);
                 if !flexible_formats && existing.format == info.format {
@@ -5670,8 +5666,7 @@ impl TextureCache {
         if (image.flags & ImageFlagBits::CompactLayers).any() {
             return image.memory_block().size;
         }
-        let mut tentative_size =
-            image.guest_size_bytes.max(u64::from(image.unswizzled_size_bytes));
+        let mut tentative_size = image.guest_size_bytes.max(u64::from(image.unswizzled_size_bytes));
         if (is_pixel_format_astc(image.info.format)
             && (image.flags & ImageFlagBits::AcceleratedUpload).any())
             || (image.flags & ImageFlagBits::Converted).any()
@@ -6393,13 +6388,8 @@ impl TextureCache {
                 let base = new_image.try_find_base(overlap.gpu_addr).expect("the overlap's base");
                 let up_scale = if can_rescale { resolution.up_scale } else { 1 };
                 let down_shift = if can_rescale { resolution.down_shift } else { 0 };
-                let copies = make_shrink_image_copies(
-                    &new_info,
-                    &overlap.info,
-                    base,
-                    up_scale,
-                    down_shift,
-                );
+                let copies =
+                    make_shrink_image_copies(&new_info, &overlap.info, base, up_scale, down_shift);
                 if overlap.info.num_samples != new_image.info.num_samples {
                     runtime.copy_image_msaa(new_image, overlap, &copies);
                 } else {
@@ -6491,8 +6481,7 @@ impl TextureCache {
             );
             if !copy.must_accelerate {
                 let gpu_modified = |id: ImageId| {
-                    id.is_valid()
-                        && (self.slot_images[id].flags & ImageFlagBits::GpuModified).any()
+                    id.is_valid() && (self.slot_images[id].flags & ImageFlagBits::GpuModified).any()
                 };
                 if !gpu_modified(src_id) && !gpu_modified(dst_id) {
                     return None;
@@ -7204,7 +7193,11 @@ impl TextureCache {
                 if !std::mem::replace(reported_missing_page, true) {
                     self.report_missing_image_page(image_id, page);
                 }
-                debug_assert!(false, "Unregistering unregistered page={:#x}", page << LICHII_PAGEBITS);
+                debug_assert!(
+                    false,
+                    "Unregistering unregistered page={:#x}",
+                    page << LICHII_PAGEBITS
+                );
                 continue;
             };
             let Some(index) = image_ids.iter().position(|&id| id == image_id) else {
@@ -7416,10 +7409,7 @@ impl TextureCache {
             debug_assert!(false, "Trying to delete an image that does not exist");
             return;
         };
-        debug_assert!(
-            (image.flags & ImageFlagBits::Tracked).none(),
-            "Image was not untracked"
-        );
+        debug_assert!((image.flags & ImageFlagBits::Tracked).none(), "Image was not untracked");
         debug_assert!(
             (image.flags & ImageFlagBits::Registered).none(),
             "Image was not unregistered"
@@ -7957,8 +7947,7 @@ impl TextureCache {
         let is_rescaled = (src.flags & ImageFlagBits::Rescaled).any();
         if is_rescaled {
             debug_assert!((dst.flags & ImageFlagBits::Rescaled).any());
-            let both_2d =
-                src.info.r#type == ImageType::E2D && dst.info.r#type == ImageType::E2D;
+            let both_2d = src.info.r#type == ImageType::E2D && dst.info.r#type == ImageType::E2D;
             for copy in &mut copies {
                 copy.src_offset.x = resolution.scale_up_s32(copy.src_offset.x);
                 copy.dst_offset.x = resolution.scale_up_s32(copy.dst_offset.x);
@@ -8093,10 +8082,7 @@ impl TextureCache {
         let (samples_x, samples_y) = samples_log2(image.info.num_samples as i32);
         let mut key = RenderTargets {
             depth_buffer_id: depth_view_id,
-            size: Extent2D {
-                width: extent.width >> samples_x,
-                height: extent.height >> samples_y,
-            },
+            size: Extent2D { width: extent.width >> samples_x, height: extent.height >> samples_y },
             is_rescaled,
             ..Default::default()
         };

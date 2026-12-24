@@ -348,8 +348,11 @@ const LARGE_STACK_SIZE: usize = 32 << 20;
 impl ShaderJobScheduler {
     #[must_use]
     pub fn new(config: &ShaderJobConfig) -> Self {
-        let budget =
-            if config.memory_budget != 0 { config.memory_budget } else { default_shader_job_budget() };
+        let budget = if config.memory_budget != 0 {
+            config.memory_budget
+        } else {
+            default_shader_job_budget()
+        };
         let inner = Arc::new(Inner {
             budget,
             background_aging: config.background_aging,
@@ -800,13 +803,7 @@ impl Inner {
         drop(state);
     }
 
-    fn finish(
-        &self,
-        state: &mut State,
-        job: &JobPtr,
-        status: ShaderJobStatus,
-        dead: &mut Dead,
-    ) {
+    fn finish(&self, state: &mut State, job: &JobPtr, status: ShaderJobStatus, dead: &mut Dead) {
         let counters = &mut state.stats.priorities[job.priority() as usize];
         if job.status().is_queued() {
             counters.queued -= 1;

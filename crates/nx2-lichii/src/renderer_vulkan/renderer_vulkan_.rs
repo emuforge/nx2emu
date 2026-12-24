@@ -162,8 +162,8 @@ pub fn create_device(instance: &Instance, card: Option<&str>) -> Result<Device, 
         .named("vkCreateDevice")
 }
 
-/// The window's `FramebufferLayout`. Without a window it is as large as what the first layer shows, so that no filter changes
-/// a pixel, and with resolution scaling above 1X as large as that scaled. Below 1X it keeps the game's size.
+/// The window's `FramebufferLayout`. Without a window it is as large as what the first layer shows, and larger at a
+/// resolution above the console's, so that no filter takes pixels away.
 fn get_framebuffer_layout(
     framebuffers: &[FramebufferConfig],
     current: Option<(u32, u32)>,

@@ -71,8 +71,8 @@ use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
 use crate::renderer_vulkan::vk_descriptor_pool::{
     DescriptorAllocator, DescriptorBankInfo, DescriptorPool, PipelineLayoutCache,
 };
-use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
 use crate::renderer_vulkan::vk_frame_dump::recording_sampled_textures;
+use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
 use crate::renderer_vulkan::vk_pipeline_cache::evicted_pointer_slots;
 use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_prebuild::Prebuilt;
 use crate::renderer_vulkan::vk_pipeline_cache::vk_pipeline_cache_records::pipeline_key;
@@ -83,18 +83,13 @@ use crate::renderer_vulkan::vk_shader_cache_v2::graphics_record_key;
 use crate::renderer_vulkan::vk_shader_util::{build_guest_shader, build_shader};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
-use crate::renderer_vulkan::vk_texture_cache::{
-    Framebuffer, ImageView, TextureCacheRuntime,
-};
-use crate::texture_cache::texture_cache_base::TextureCache;
+use crate::renderer_vulkan::vk_texture_cache::{Framebuffer, ImageView, TextureCacheRuntime};
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
 use crate::shader_cache::shader_notify::ShaderNotify;
 use crate::shader_environment::cityhash::{city_hash64, city_hash128};
-use crate::shader_environment::log::{
-    log_critical, log_debug, log_error, log_info, log_warning,
-};
+use crate::shader_environment::log::{log_critical, log_debug, log_error, log_info, log_warning};
 use crate::shader_environment::shader_info::spirv::{
     MESH_EMULATION_BASE_OFFSET, MESH_EMULATION_DRAW_ARGS_OFFSET, MESH_EMULATION_RENDER_AREA_OFFSET,
     MeshEmulationDistributionConstants, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS,
@@ -112,6 +107,7 @@ use crate::surface::{
     pixel_format_from_depth_format, pixel_format_from_render_target_format,
     try_pixel_format_from_render_target_format,
 };
+use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::texture_cache::texture_cache_base::{
     DepthFeedback, ImageViewInOut, SampledTextureMemo, SamplerSnapshot, TextureHandleRead,
 };
@@ -135,7 +131,8 @@ pub struct GraphicsPipelineCacheKey {
     pub state: FixedPipelineState,
 }
 const _: () = assert!(
-    size_of::<GraphicsPipelineCacheKey>() == size_of::<[u64; 6]>() + size_of::<FixedPipelineState>()
+    size_of::<GraphicsPipelineCacheKey>()
+        == size_of::<[u64; 6]>() + size_of::<FixedPipelineState>()
 );
 pipeline_key!(GraphicsPipelineCacheKey);
 
@@ -428,8 +425,12 @@ impl SeparateSetCache {
             self.scratch[index].image_view = view;
         }
         Self::write(device, handle, bindings, &self.scratch);
-        let set =
-            Arc::new(SeparateArraySet { handle, pool, tick: AtomicU64::new(0), images: Vec::new() });
+        let set = Arc::new(SeparateArraySet {
+            handle,
+            pool,
+            tick: AtomicU64::new(0),
+            images: Vec::new(),
+        });
         self.retired.push(Arc::clone(&set));
         self.writes_made += 1;
         Some(set)
@@ -532,7 +533,10 @@ impl SeparateSetCache {
 }
 
 /// `GetSeparateSetCache`: calls `f` with the pool's cache
-fn with_separate_set_cache<R>(pool: &DescriptorPool, f: impl FnOnce(&mut SeparateSetCache) -> R) -> R {
+fn with_separate_set_cache<R>(
+    pool: &DescriptorPool,
+    f: impl FnOnce(&mut SeparateSetCache) -> R,
+) -> R {
     let mut storage = pool.separate_sets();
     let cache = storage.get_or_insert_with(|| Box::new(SeparateSetCache::default()));
     f(cache.downcast_mut().expect("the graphics pipelines' cache of set 1"))
@@ -555,7 +559,11 @@ const fn stage_flag(info: &Info, slot_stage: vk::ShaderStageFlags) -> vk::Shader
 }
 
 /// The stage flags `make_builder` gives the program in slot `index`.
-fn make_builder_stage_flag(info: &Info, index: usize, mesh_emulation: bool) -> vk::ShaderStageFlags {
+fn make_builder_stage_flag(
+    info: &Info,
+    index: usize,
+    mesh_emulation: bool,
+) -> vk::ShaderStageFlags {
     const STAGES: [vk::ShaderStageFlags; NUM_STAGES] = [
         vk::ShaderStageFlags::VERTEX,
         vk::ShaderStageFlags::TESSELLATION_CONTROL,
@@ -685,8 +693,7 @@ const SIMPLE_VERTEX_SPEC: Spec = Spec {
 };
 const SIMPLE_VERTEX_FRAGMENT_SPEC: Spec =
     Spec { enabled_stages: [true, false, false, false, true], ..SIMPLE_VERTEX_SPEC };
-const SIMPLE_STORAGE_SPEC: Spec =
-    Spec { has_storage_buffers: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
+const SIMPLE_STORAGE_SPEC: Spec = Spec { has_storage_buffers: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
 const SIMPLE_IMAGE_SPEC: Spec = Spec { has_images: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
 const DEFAULT_SPEC: Spec = Spec {
     enabled_stages: [true; NUM_STAGES],
@@ -1046,7 +1053,8 @@ impl Shared {
                     build_guest_shader(&self.device, spirv, self.key.unique_hashes[stage + 1]);
             }
         }
-        let render_pass = render_pass_cache.get(&make_render_pass_key(&self.key.state, &self.device));
+        let render_pass =
+            render_pass_cache.get(&make_render_pass_key(&self.key.state, &self.device));
         self.validate();
         self.make_pipeline(render_pass, fragment_workers)?;
         Ok(())
@@ -1208,8 +1216,9 @@ impl Shared {
                     vk::DynamicState::ALPHA_TO_ONE_ENABLE_EXT,
                 ),
             ];
-            dynamic_states
-                .extend(enables.into_iter().filter_map(|(supported, state)| supported.then_some(state)));
+            dynamic_states.extend(
+                enables.into_iter().filter_map(|(supported, state)| supported.then_some(state)),
+            );
         }
 
         if self.is_mesh_pipeline() {
@@ -1255,7 +1264,9 @@ impl Shared {
                     .src_color_blend_factor(maxwell_to_vk::blend_factor(blend.source_rgb_factor()))
                     .dst_color_blend_factor(maxwell_to_vk::blend_factor(blend.dest_rgb_factor()))
                     .color_blend_op(maxwell_to_vk::blend_equation(blend.equation_rgb()))
-                    .src_alpha_blend_factor(maxwell_to_vk::blend_factor(blend.source_alpha_factor()))
+                    .src_alpha_blend_factor(maxwell_to_vk::blend_factor(
+                        blend.source_alpha_factor(),
+                    ))
                     .dst_alpha_blend_factor(maxwell_to_vk::blend_factor(blend.dest_alpha_factor()))
                     .alpha_blend_op(maxwell_to_vk::blend_equation(blend.equation_alpha()))
                     .color_write_mask(write_mask)
@@ -1273,7 +1284,9 @@ impl Shared {
         let (key, device) = (&self.key, &self.device);
         let state = &key.state;
         let mesh_emulation = self.mesh_emulation.as_ref();
-        if self.is_mesh_pipeline() && !device.is_ext_mesh_shader_supported() && mesh_emulation.is_none()
+        if self.is_mesh_pipeline()
+            && !device.is_ext_mesh_shader_supported()
+            && mesh_emulation.is_none()
         {
             return Ok(());
         }
@@ -1343,7 +1356,11 @@ impl Shared {
                 vertex_attributes.push(vk::VertexInputAttributeDescription {
                     location: index as u32,
                     binding: attribute.buffer(),
-                    format: maxwell_to_vk::vertex_format(device, attribute.type_(), attribute.size()),
+                    format: maxwell_to_vk::vertex_format(
+                        device,
+                        attribute.type_(),
+                        attribute.size(),
+                    ),
                     offset: attribute.offset(),
                 });
             }
@@ -1382,9 +1399,11 @@ impl Shared {
         let input_assembly_ci = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(input_assembly_topology)
             .primitive_restart_enable(primitive_restart);
-        let tessellation_ci = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(
-            (state.patch_control_points_minus_one() + 1).min(device.get_max_tessellation_patch_size()),
-        );
+        let tessellation_ci = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(
+                (state.patch_control_points_minus_one() + 1)
+                    .min(device.get_max_tessellation_patch_size()),
+            );
         let swizzles = state.viewport_swizzles.map(unpack_viewport_swizzle);
         let mut swizzle_ci =
             vk::PipelineViewportSwizzleStateCreateInfoNV::default().viewport_swizzles(&swizzles);
@@ -1470,7 +1489,9 @@ impl Shared {
                 supports_alpha_output && state.alpha_to_coverage_enabled() != 0,
             )
             .alpha_to_one_enable(
-                supports_alpha_output && alpha_to_one_supported && state.alpha_to_one_enabled() != 0,
+                supports_alpha_output
+                    && alpha_to_one_supported
+                    && state.alpha_to_one_enabled() != 0,
             );
         let depth_stencil_ci = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(dynamic.depth_test_enable() != 0)
@@ -1580,8 +1601,9 @@ impl Shared {
                 .vertex_input_state(&emulation_vertex_input)
                 .input_assembly_state(&emulation_input_assembly);
         } else if !is_mesh {
-            pipeline_ci =
-                pipeline_ci.vertex_input_state(&vertex_input_ci).input_assembly_state(&input_assembly_ci);
+            pipeline_ci = pipeline_ci
+                .vertex_input_state(&vertex_input_ci)
+                .input_assembly_state(&input_assembly_ci);
         }
         if !is_mesh {
             pipeline_ci = pipeline_ci.tessellation_state(&tessellation_ci);
@@ -1632,9 +1654,11 @@ impl Shared {
         }
         if built.pipeline.is_null() {
             built.pipeline = match &self.binaries {
-                Some(binaries) => {
-                    binaries.create_graphics_pipeline(&pipeline_ci, cache, graphics_record_key(key))?
-                }
+                Some(binaries) => binaries.create_graphics_pipeline(
+                    &pipeline_ci,
+                    cache,
+                    graphics_record_key(key),
+                )?,
                 None => logical.create_graphics_pipeline(&pipeline_ci, cache)?,
             };
         }
@@ -1974,7 +1998,8 @@ impl GraphicsPipeline {
         let picks_viewport = is_mesh_pipeline
             || mesh_emulation.is_some()
             || stage_infos.iter().any(|info| {
-                info.stores.get(Attribute::ViewportIndex) || info.stores.get(Attribute::ViewportMask)
+                info.stores.get(Attribute::ViewportIndex)
+                    || info.stores.get(Attribute::ViewportMask)
             });
         let bounding_scissors =
             if picks_viewport { device.get_max_viewports().min(NUM_VIEWPORTS as u32) } else { 1 };
@@ -2030,8 +2055,9 @@ impl GraphicsPipeline {
         for (base, info) in stage_texture_ptr_base.iter_mut().zip(&stage_infos) {
             *base = texture_is_storage_ptr.len();
             for desc in &info.texture_descriptors {
-                texture_is_storage_ptr
-                    .extend((0..desc.count).map(|index| handle_is_storage_pointer(info, desc, index)));
+                texture_is_storage_ptr.extend(
+                    (0..desc.count).map(|index| handle_is_storage_pointer(info, desc, index)),
+                );
             }
         }
         let any_texture_is_storage_ptr = texture_is_storage_ptr.contains(&true);
@@ -2380,14 +2406,16 @@ impl GraphicsPipeline {
     }
 
     /// `Next`
-    pub fn next(&mut self, current_key: &GraphicsPipelineCacheKey) -> Option<*mut GraphicsPipeline> {
+    pub fn next(
+        &mut self,
+        current_key: &GraphicsPipelineCacheKey,
+    ) -> Option<*mut GraphicsPipeline> {
         if self.shared.key == *current_key {
             return Some(self);
         }
         let h = Self::quick_key_hash(current_key);
-        let i = (0..self.transition_hashes.len()).find(|&i| {
-            self.transition_hashes[i] == h && self.transition_keys[i] == *current_key
-        })?;
+        let i = (0..self.transition_hashes.len())
+            .find(|&i| self.transition_hashes[i] == h && self.transition_keys[i] == *current_key)?;
         self.transition_hashes.swap(0, i);
         self.transition_keys.swap(0, i);
         self.transitions.swap(0, i);
@@ -2827,7 +2855,11 @@ unsafe fn same_payload(
     last.len() == count
         && (count == 0
             || unsafe {
-                memcmp(last.as_ptr().cast(), entries.cast(), count * size_of::<DescriptorUpdateEntry>())
+                memcmp(
+                    last.as_ptr().cast(),
+                    entries.cast(),
+                    count * size_of::<DescriptorUpdateEntry>(),
+                )
             } == 0)
 }
 
@@ -2942,8 +2974,7 @@ impl GraphicsPipeline {
         _channel: &mut ChannelInfo<'_>,
     ) {
         // The cell of the dispatch configure_draw recorded for this draw, if dispatches are hoisted.
-        let draws =
-            self.pending_mesh_draws.take().unwrap_or_else(|| Arc::clone(&self.mesh_draws));
+        let draws = self.pending_mesh_draws.take().unwrap_or_else(|| Arc::clone(&self.mesh_draws));
         let shared = Arc::clone(&self.shared);
         let worker = scheduler.worker_state();
         scheduler.record(move |cmdbuf| {
@@ -3138,9 +3169,7 @@ impl GraphicsPipeline {
                 let cbuf = &cbufs[desc.cbuf_index as usize];
                 debug_assert!(cbuf.enabled);
                 handle_addresses.extend((0..desc.count).map(|index| {
-                    cbuf.address
-                        + u64::from(desc.cbuf_offset)
-                        + u64::from(index << desc.size_shift)
+                    cbuf.address + u64::from(desc.cbuf_offset) + u64::from(index << desc.size_shift)
                 }));
             }
         }
@@ -3512,8 +3541,7 @@ impl GraphicsPipeline {
                 )
             );
             if verify_memo {
-                memo_prepared =
-                    context.texture_cache.log_prepares(None, false).unwrap_or_default();
+                memo_prepared = context.texture_cache.log_prepares(None, false).unwrap_or_default();
             }
             if memo_hit && verify_memo {
                 memo_views.clone_from(&images.views);
@@ -3585,8 +3613,7 @@ impl GraphicsPipeline {
                 self.fill_with_kept_arrays(context, &mut images);
             }
             if memo_hit && verify_memo {
-                full_prepared =
-                    context.texture_cache.log_prepares(None, false).unwrap_or_default();
+                full_prepared = context.texture_cache.log_prepares(None, false).unwrap_or_default();
                 // The dry memo pass skipped PrepareImage, and guest memory can change while the
                 // full resolve runs: drop the memo hit when preparing deleted images or the inputs
                 // moved since resolve_memoized_textures.
@@ -3649,7 +3676,8 @@ impl GraphicsPipeline {
         for stage in self.spec.stages() {
             let info = &self.shared.stage_infos[stage];
             view_index += (num_descriptors(&info.texture_buffer_descriptors)
-                + num_descriptors(&info.image_buffer_descriptors)) as usize;
+                + num_descriptors(&info.image_buffer_descriptors))
+                as usize;
             let textures = num_descriptors(&info.texture_descriptors) as usize;
             for (view, sampler) in
                 images.views[view_index..view_index + textures].iter().zip(&mut samplers)
@@ -3666,7 +3694,11 @@ impl GraphicsPipeline {
     }
 
     /// `bind_stage_info` for each stage
-    fn bind_texture_buffers(&self, context: &mut ConfigureContext<'_, '_>, views: &[ImageViewInOut]) {
+    fn bind_texture_buffers(
+        &self,
+        context: &mut ConfigureContext<'_, '_>,
+        views: &[ImageViewInOut],
+    ) {
         let gpu_memory = context.gpu_memory();
         let mut views = views.iter();
         for stage in self.spec.stages() {
@@ -3734,7 +3766,11 @@ impl GraphicsPipeline {
     }
 
     /// The render area of a stage that uses it
-    fn set_render_area(info: &Info, maxwell3d: &Maxwell3D, render_area: &mut RenderAreaPushConstant) {
+    fn set_render_area(
+        info: &Info,
+        maxwell3d: &Maxwell3D,
+        render_area: &mut RenderAreaPushConstant,
+    ) {
         if !info.uses_render_area {
             return;
         }
@@ -3754,8 +3790,8 @@ impl GraphicsPipeline {
         let spec = self.spec;
         let shared = Arc::clone(&self.shared);
         let gpu_memory = context.gpu_memory();
-        let captured_delta = std::mem::take(&mut self.capture_delta)
-            && self.delta_blocker == DeltaBlocker::None;
+        let captured_delta =
+            std::mem::take(&mut self.capture_delta) && self.delta_blocker == DeltaBlocker::None;
 
         context.texture_cache.synchronize_descriptors(
             context.channel.maxwell3d,
@@ -3763,9 +3799,10 @@ impl GraphicsPipeline {
             false,
         );
 
-        context
-            .buffer_cache
-            .set_uniform_buffers_state(&self.enabled_uniform_buffer_masks, &self.uniform_buffer_sizes);
+        context.buffer_cache.set_uniform_buffers_state(
+            &self.enabled_uniform_buffer_masks,
+            &self.uniform_buffer_sizes,
+        );
 
         let images = self.resolve_images(context, captured_delta);
         let bound_view_serial = context.texture_cache.image_view_removal_serial();
@@ -3991,9 +4028,10 @@ impl GraphicsPipeline {
         let configured_stages = self.configured_stages;
         let stages = || (0..NUM_STAGES).filter(|&stage| configured_stages[stage]);
         let bound_view_serial = context.texture_cache.image_view_removal_serial();
-        context
-            .buffer_cache
-            .set_uniform_buffers_state(&self.enabled_uniform_buffer_masks, &self.uniform_buffer_sizes);
+        context.buffer_cache.set_uniform_buffers_state(
+            &self.enabled_uniform_buffer_masks,
+            &self.uniform_buffer_sizes,
+        );
         for stage in stages() {
             self.bind_storage_buffers(context, stage, true);
         }
@@ -4008,8 +4046,8 @@ impl GraphicsPipeline {
         let mut fragment_entry = 0;
         // Push the entries kept for delta_views instead of resolving every view and sampler again;
         // with EDEN_NX2_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
-        let kept_usable = self.kept_images_valid
-            && self.kept_scale_epoch == context.texture_cache.scale_epoch();
+        let kept_usable =
+            self.kept_images_valid && self.kept_scale_epoch == context.texture_cache.scale_epoch();
         self.current_separate_set = self.delta_separate_set.upgrade();
         let replay_images = kept_usable
             && !delta_descriptors_verify()
@@ -4150,7 +4188,10 @@ impl GraphicsPipeline {
         if count != 0 {
             // SAFETY: the queue's batch has end_entry entries.
             let entries = unsafe {
-                std::slice::from_raw_parts(guest_descriptor_queue.update_data().add(first_entry), count)
+                std::slice::from_raw_parts(
+                    guest_descriptor_queue.update_data().add(first_entry),
+                    count,
+                )
             };
             self.kept_image_entries.extend_from_slice(entries);
         }
@@ -4293,8 +4334,7 @@ impl GraphicsPipeline {
             view_index += desc.count as usize;
             for (view, entry) in elements.iter().zip(first_entry..) {
                 let id = view.id;
-                if !id.is_valid()
-                    || (views_retired && !texture_cache.slot_image_views.contains(id))
+                if !id.is_valid() || (views_retired && !texture_cache.slot_image_views.contains(id))
                 {
                     continue;
                 }
@@ -4399,8 +4439,7 @@ impl GraphicsPipeline {
             view_index += desc.count as usize;
             for (view, entry) in elements.iter().zip(first_entry..) {
                 let id = view.id;
-                if !id.is_valid()
-                    || (views_retired && !texture_cache.slot_image_views.contains(id))
+                if !id.is_valid() || (views_retired && !texture_cache.slot_image_views.contains(id))
                 {
                     continue;
                 }
@@ -4745,13 +4784,18 @@ impl GraphicsPipeline {
             || !self.is_built()
             || self.failed();
         let scheduler = &mut *context.scheduler;
-        let update_rescaling_words =
-            scheduler.update_rescaling_words(push_stages, &binding.rescaling, overwrites_offset_zero);
+        let update_rescaling_words = scheduler.update_rescaling_words(
+            push_stages,
+            &binding.rescaling,
+            overwrites_offset_zero,
+        );
         if let Some(separate_set) = &binding.separate_set {
             separate_set.use_at(scheduler.current_tick());
         }
         let binding_info = bind_descriptor_buffer.then(|| {
-            BindingInfo(context.descriptor_buffer_ring.binding_info(binding.descriptor_buffer_chunk))
+            BindingInfo(
+                context.descriptor_buffer_ring.binding_info(binding.descriptor_buffer_chunk),
+            )
         });
         let worker = scheduler.worker_state();
         let build = Arc::clone(&self.build);
@@ -4910,7 +4954,13 @@ impl Shared {
         let layout = self.pipeline_layout;
         let bind_program_state = |descriptor_set: vk::DescriptorSet, first_group: u32| {
             let push_stages = vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE;
-            push_constants_at(cmdbuf, layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET, rescaling);
+            push_constants_at(
+                cmdbuf,
+                layout,
+                push_stages,
+                RESCALING_LAYOUT_WORDS_OFFSET,
+                rescaling,
+            );
             let config_down_factor = common_settings::values.resolution_info.down_factor;
             let down_factor: f32 = if is_rescaling { config_down_factor } else { 1.0 };
             push_constants_at(
@@ -4929,7 +4979,13 @@ impl Shared {
                     &render_area.words,
                 );
             }
-            push_constants_at(cmdbuf, layout, push_stages, MESH_EMULATION_BASE_OFFSET, &first_group);
+            push_constants_at(
+                cmdbuf,
+                layout,
+                push_stages,
+                MESH_EMULATION_BASE_OFFSET,
+                &first_group,
+            );
             cmdbuf.bind_descriptor_sets(COMPUTE, layout, 0, &[descriptor_set], &[]);
         };
         let memory_barrier = |src_access, dst_access, src_stages, dst_stages| {

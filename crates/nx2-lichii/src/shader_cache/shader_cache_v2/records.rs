@@ -419,5 +419,13 @@ pub fn decode_migrated(payload: &[u8]) -> Option<MigratedRecord> {
         return None;
     }
     let source = String::from_utf8_lossy(&name).into_owned();
-    Some(MigratedRecord { source, source_size, source_mtime, source_version, graphics, compute, used })
+    Some(MigratedRecord {
+        source,
+        source_size,
+        source_mtime,
+        source_version,
+        graphics,
+        compute,
+        used,
+    })
 }

@@ -72,7 +72,10 @@ pub fn make_transform_feedback_varyings(
             offset += 1;
         }
         if highest != layout.stride {
-            log_warning!("Transform feedback buffer {buffer} has gaps: {highest} of {}", layout.stride);
+            log_warning!(
+                "Transform feedback buffer {buffer} has gaps: {highest} of {}",
+                layout.stride
+            );
         }
     }
     (xfb, count + 1)

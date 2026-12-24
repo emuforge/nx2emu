@@ -38,7 +38,8 @@ use crate::renderer_vulkan::pipeline_helper::vk_descriptor_buffer::{
 use crate::renderer_vulkan::pipeline_helper::{
     ConfigureContext, DescriptorBufferLayout, DescriptorData, DescriptorLayoutBuilder,
     RescalingPushConstant, buffer_runtime, buffers, num_descriptor_entries,
-    pixel_format_from_image_format, push_constants_at, push_image_descriptors, textures, write_descriptor_buffer,
+    pixel_format_from_image_format, push_constants_at, push_image_descriptors, textures,
+    write_descriptor_buffer,
 };
 use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
 use crate::renderer_vulkan::vk_descriptor_pool::{
@@ -54,7 +55,6 @@ use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{
     ByteAddressedRange, ByteAddressedShadow, TextureCacheRuntime,
 };
-use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, GuestDescriptorQueue,
 };
@@ -72,6 +72,7 @@ use crate::shader_environment::shader_info::{
 use crate::shader_environment::{ShaderError, ShaderResult, runtime_error};
 use crate::surface::PixelFormat;
 use crate::texture_cache::texture_cache_base::ImageViewInOut;
+use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::texture_cache::types::{ImageViewId, SamplerId};
 use crate::textures::texture::texture_pair;
 use crate::vulkan_common::vulkan_device::{Device, GUEST_WARP_SIZE, settings};
@@ -99,9 +100,7 @@ fn byte_addressed_mapped_ranges(
     // `IsWithinGPUAddressRange`
     const ADDRESS_SPACE_SIZE: u64 = 1 << 40;
     if size == 0 || address > u64::MAX - size || address + size > ADDRESS_SPACE_SIZE {
-        return Err(runtime_error!(
-            "Unknown packed surface access range {address:#x}+{size:#x}"
-        ));
+        return Err(runtime_error!("Unknown packed surface access range {address:#x}+{size:#x}"));
     }
     let mut ranges: Vec<ByteAddressedRange> = Vec::new();
     while size != 0 {
@@ -265,9 +264,7 @@ impl Shared {
         trace_pipeline_build("BEGIN", "compute", self.shader_hash, &traced, false, None);
         let cache = **self.pipeline_cache;
         let built = match &self.binaries {
-            Some(binaries) => {
-                binaries.create_compute_pipeline(&compute_ci, cache, self.binary_key)
-            }
+            Some(binaries) => binaries.create_compute_pipeline(&compute_ci, cache, self.binary_key),
             None => device.get_logical().create_compute_pipeline(&compute_ci, cache),
         };
         match built {
@@ -289,10 +286,7 @@ impl Shared {
                 state.spv_module.reset();
             }
             Err(result) => {
-                log_critical!(
-                    "Driver rejected compute shader {:016X}: {result}",
-                    self.shader_hash
-                );
+                log_critical!("Driver rejected compute shader {:016X}: {result}", self.shader_hash);
                 report_pipeline_build_failure(result);
             }
         }
@@ -724,9 +718,10 @@ impl ComputePipeline {
             shared.uses_descriptor_buffer,
         );
 
-        context
-            .buffer_cache
-            .set_compute_uniform_buffer_state(info.constant_buffer_mask, &self.uniform_buffer_sizes);
+        context.buffer_cache.set_compute_uniform_buffer_state(
+            info.constant_buffer_mask,
+            &self.uniform_buffer_sizes,
+        );
         context.buffer_cache.unbind_compute_storage_buffers(&buffer_runtime!(context));
         for (ssbo_index, desc) in info.storage_buffers_descriptors.iter().enumerate() {
             debug_assert!(desc.count == 1);
@@ -769,7 +764,8 @@ impl ComputePipeline {
                 textures!(context, get_sampler_id($index, true))
             };
         }
-        let image = |index, blacklist| ImageViewInOut { index, blacklist, id: ImageViewId::default() };
+        let image =
+            |index, blacklist| ImageViewInOut { index, blacklist, id: ImageViewId::default() };
         {
             let reader = reader!();
             for desc in &info.texture_buffer_descriptors {
@@ -828,7 +824,11 @@ impl ComputePipeline {
             self.sampled_images.clear();
             self.sampled_images.extend(
                 views[num_buffers..num_buffers + num_textures].iter().zip(&samplers).map(
-                    |(view, sampler)| SampledImage { tic: view.index, id: view.id, sampler: *sampler },
+                    |(view, sampler)| SampledImage {
+                        tic: view.index,
+                        id: view.id,
+                        sampler: *sampler,
+                    },
                 ),
             );
         }
@@ -867,8 +867,7 @@ impl ComputePipeline {
             }
         }
         if let Some(shadow_index) = shadow_index {
-            *shadow =
-                Some(self.make_shadow(context, info, &views, first_image, shadow_index)?);
+            *shadow = Some(self.make_shadow(context, info, &views, first_image, shadow_index)?);
         }
 
         context.buffer_cache.unbind_compute_texture_buffers();
@@ -1186,7 +1185,7 @@ impl ComputePipeline {
             !info.texture_descriptors.is_empty() || !info.image_descriptors.is_empty();
         let shared = Arc::clone(shared);
         let rescaling_data = *rescaling.data();
-        let mut bind = move |cmdbuf: CommandBuffer| {
+        let bind = move |cmdbuf: CommandBuffer| {
             // The whole wrapper, which may go to another thread
             let descriptor_data = descriptor_data;
             if let Some(binding_info) = &binding_info {

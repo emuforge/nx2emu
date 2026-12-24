@@ -27,12 +27,12 @@ use nx2_gpu::{
     GpuQuery, GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
-use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr};
+use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
 use crate::cache_types::{DAddr, GPUVAddr};
-use crate::common::settings::{self, Graphics};
+use crate::common::settings;
 use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
@@ -52,8 +52,8 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
-    /// The graphics settings. They hold for all renderers of the process, as in C++, so the last start's count.
-    pub graphics: Graphics,
+    /// What the player chose. The renderer keeps to it until it goes.
+    pub settings: Settings,
     /// A folder for what makes the next start faster: translated programs, and the driver's pipelines. It is made when it is
     /// not there, and can be deleted. One for each title is best.
     pub cache: Option<PathBuf>,
@@ -424,7 +424,7 @@ impl VulkanRenderer {
                 cache.display()
             ));
         }
-        settings::set_values(&options.graphics);
+        settings::set_values(&options.settings);
         let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone(), device_ranges));
         let mut renderer = RendererVulkan::new(
             options,
@@ -560,7 +560,13 @@ impl VulkanRenderer {
         let (draws, dispatches) = rasterizer.frame_dump.counts();
         rasterizer.frame_dump.stop();
         let what = format!("the end, after {draws} draws and {dispatches} launches");
-        (telling.each)(Step { number: telling.number, what, uses: Vec::new(), buffers: Vec::new(), pictures });
+        (telling.each)(Step {
+            number: telling.number,
+            what,
+            uses: Vec::new(),
+            buffers: Vec::new(),
+            pictures,
+        });
     }
 
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.
@@ -825,8 +831,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.flush_all();
     }
 
+    /// For memory that is read by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn flush(&mut self, at: PAddr, size: u64) {
-        self.flush_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.flush_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.flush_region(address, size, CacheType::ALL);
+        }
     }
 
     fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
@@ -942,8 +953,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.may_hold_images_or_reports(addr, size)
     }
 
+    /// For memory that was written by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn invalidate(&mut self, at: PAddr, size: u64) {
-        self.invalidate_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.invalidate_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.invalidate_region(address, size, CacheType::ALL);
+        }
     }
 
     fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {

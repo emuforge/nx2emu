@@ -38,6 +38,10 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 | `--seconds N` | ends after this time |
 | `--no-drawing` | goes on after the first command list, with nothing drawn |
 | `--threads` | writes at the end what each of the game's threads does or waits for, and its callers |
+| `--handheld` | the console starts out of its dock |
+| `--dock-at SECONDS` | puts the console into its dock, or takes it out, after this time |
+| `--fps-limit N` | the most pictures a second that the game shows |
+| `--vsync HZ` | how often the display refreshes, 60 by default. A game that counts refreshes runs at another speed with another number |
 
 Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, the graphics
 processor's front end runs the lists and their macros with a renderer that draws and computes nothing

@@ -1,6 +1,7 @@
 //! The renderer of Lichii, translated file by file from its C++ (GPL-3.0-or-later). Modules, types and functions have the
 //! names that they have there.
-#![allow(missing_docs, clippy::all, dead_code, unused_variables)]
+// The shape and the names are those of the C++, with what nothing calls yet.
+#![allow(missing_docs, clippy::all, dead_code, unused_variables, non_camel_case_types)]
 
 pub mod buffer_cache;
 pub mod cache_types;
@@ -32,7 +33,6 @@ pub mod texture_cache;
 pub mod textures;
 pub mod vulkan_common;
 
-pub use common::settings;
 pub use renderer::{
     Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
 };

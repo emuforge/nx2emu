@@ -14,9 +14,7 @@ const VIEW_CLASS_128_BITS: &[PixelFormat] = &[
     PixelFormat::R32G32B32A32_SINT,
 ];
 
-const VIEW_CLASS_96_BITS: &[PixelFormat] = &[
-    PixelFormat::R32G32B32_FLOAT,
-];
+const VIEW_CLASS_96_BITS: &[PixelFormat] = &[PixelFormat::R32G32B32_FLOAT];
 
 const VIEW_CLASS_64_BITS: &[PixelFormat] = &[
     PixelFormat::R32G32_FLOAT,
@@ -85,97 +83,55 @@ const VIEW_CLASS_16_BITS: &[PixelFormat] = &[
     PixelFormat::R8G8_SINT,
 ];
 
-const VIEW_CLASS_8_BITS: &[PixelFormat] = &[
-    PixelFormat::R8_UINT,
-    PixelFormat::R8_UNORM,
-    PixelFormat::R8_SINT,
-    PixelFormat::R8_SNORM,
-];
+const VIEW_CLASS_8_BITS: &[PixelFormat] =
+    &[PixelFormat::R8_UINT, PixelFormat::R8_UNORM, PixelFormat::R8_SINT, PixelFormat::R8_SNORM];
 
-const VIEW_CLASS_RGTC1_RED: &[PixelFormat] = &[
-    PixelFormat::BC4_UNORM,
-    PixelFormat::BC4_SNORM,
-];
+const VIEW_CLASS_RGTC1_RED: &[PixelFormat] = &[PixelFormat::BC4_UNORM, PixelFormat::BC4_SNORM];
 
-const VIEW_CLASS_RGTC2_RG: &[PixelFormat] = &[
-    PixelFormat::BC5_UNORM,
-    PixelFormat::BC5_SNORM,
-];
+const VIEW_CLASS_RGTC2_RG: &[PixelFormat] = &[PixelFormat::BC5_UNORM, PixelFormat::BC5_SNORM];
 
-const VIEW_CLASS_BPTC_UNORM: &[PixelFormat] = &[
-    PixelFormat::BC7_UNORM,
-    PixelFormat::BC7_SRGB,
-];
+const VIEW_CLASS_BPTC_UNORM: &[PixelFormat] = &[PixelFormat::BC7_UNORM, PixelFormat::BC7_SRGB];
 
-const VIEW_CLASS_BPTC_FLOAT: &[PixelFormat] = &[
-    PixelFormat::BC6H_SFLOAT,
-    PixelFormat::BC6H_UFLOAT,
-];
+const VIEW_CLASS_BPTC_FLOAT: &[PixelFormat] = &[PixelFormat::BC6H_SFLOAT, PixelFormat::BC6H_UFLOAT];
 
-const VIEW_CLASS_ASTC_4X4_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_4X4_UNORM,
-    PixelFormat::ASTC_2D_4X4_SRGB,
-];
+const VIEW_CLASS_ASTC_4X4_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_4X4_UNORM, PixelFormat::ASTC_2D_4X4_SRGB];
 
-const VIEW_CLASS_ASTC_5X4_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_5X4_UNORM,
-    PixelFormat::ASTC_2D_5X4_SRGB,
-];
+const VIEW_CLASS_ASTC_5X4_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_5X4_UNORM, PixelFormat::ASTC_2D_5X4_SRGB];
 
-const VIEW_CLASS_ASTC_5X5_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_5X5_UNORM,
-    PixelFormat::ASTC_2D_5X5_SRGB,
-];
+const VIEW_CLASS_ASTC_5X5_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_5X5_UNORM, PixelFormat::ASTC_2D_5X5_SRGB];
 
-const VIEW_CLASS_ASTC_6X5_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_6X5_UNORM,
-    PixelFormat::ASTC_2D_6X5_SRGB,
-];
+const VIEW_CLASS_ASTC_6X5_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_6X5_UNORM, PixelFormat::ASTC_2D_6X5_SRGB];
 
-const VIEW_CLASS_ASTC_6X6_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_6X6_UNORM,
-    PixelFormat::ASTC_2D_6X6_SRGB,
-];
+const VIEW_CLASS_ASTC_6X6_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_6X6_UNORM, PixelFormat::ASTC_2D_6X6_SRGB];
 
-const VIEW_CLASS_ASTC_8X5_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_8X5_UNORM,
-    PixelFormat::ASTC_2D_8X5_SRGB,
-];
+const VIEW_CLASS_ASTC_8X5_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_8X5_UNORM, PixelFormat::ASTC_2D_8X5_SRGB];
 
-const VIEW_CLASS_ASTC_8X8_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_8X8_UNORM,
-    PixelFormat::ASTC_2D_8X8_SRGB,
-];
+const VIEW_CLASS_ASTC_8X8_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_8X8_UNORM, PixelFormat::ASTC_2D_8X8_SRGB];
 
-const VIEW_CLASS_ASTC_10X5_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_10X5_UNORM,
-    PixelFormat::ASTC_2D_10X5_SRGB,
-];
+const VIEW_CLASS_ASTC_10X5_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_10X5_UNORM, PixelFormat::ASTC_2D_10X5_SRGB];
 
-const VIEW_CLASS_ASTC_10X6_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_10X6_UNORM,
-    PixelFormat::ASTC_2D_10X6_SRGB,
-];
+const VIEW_CLASS_ASTC_10X6_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_10X6_UNORM, PixelFormat::ASTC_2D_10X6_SRGB];
 
-const VIEW_CLASS_ASTC_10X8_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_10X8_UNORM,
-    PixelFormat::ASTC_2D_10X8_SRGB,
-];
+const VIEW_CLASS_ASTC_10X8_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_10X8_UNORM, PixelFormat::ASTC_2D_10X8_SRGB];
 
-const VIEW_CLASS_ASTC_10X10_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_10X10_UNORM,
-    PixelFormat::ASTC_2D_10X10_SRGB,
-];
+const VIEW_CLASS_ASTC_10X10_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_10X10_UNORM, PixelFormat::ASTC_2D_10X10_SRGB];
 
-const VIEW_CLASS_ASTC_12X10_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_12X10_UNORM,
-    PixelFormat::ASTC_2D_12X10_SRGB,
-];
+const VIEW_CLASS_ASTC_12X10_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_12X10_UNORM, PixelFormat::ASTC_2D_12X10_SRGB];
 
-const VIEW_CLASS_ASTC_12X12_RGBA: &[PixelFormat] = &[
-    PixelFormat::ASTC_2D_12X12_UNORM,
-    PixelFormat::ASTC_2D_12X12_SRGB,
-];
+const VIEW_CLASS_ASTC_12X12_RGBA: &[PixelFormat] =
+    &[PixelFormat::ASTC_2D_12X12_UNORM, PixelFormat::ASTC_2D_12X12_SRGB];
 
 // Compatibility table taken from Table 4.X.1 in:
 // https://www.khronos.org/registry/OpenGL/extensions/ARB/ARB_copy_image.txt

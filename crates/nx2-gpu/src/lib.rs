@@ -26,6 +26,7 @@ mod null;
 pub mod nx2;
 pub mod nx2_fast_draw;
 mod port;
+pub mod present_pacer;
 pub mod pushbuffer;
 pub mod query_cache;
 mod queued;
@@ -45,6 +46,7 @@ pub use port::{
     GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SpaceKind, SubmitError, Syncpoints,
     Watcher,
 };
+pub use present_pacer::{Display, DisplaySettings};
 pub use queued::Queue;
 pub use renderer::{
     ChannelEngines, Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, FenceFunction,
