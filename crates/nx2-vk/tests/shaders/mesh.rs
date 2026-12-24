@@ -273,3 +273,61 @@ fn tasks_and_meshes() {
         seed(7000)
     );
 }
+
+/// A mesh program without a task program draws one point, 4 pixels wide. The pixel program gives the place inside of it.
+#[test]
+fn a_point() {
+    let mesh = "
+        S2R R0, 0x0
+        ISETP.U32.AND.NE P0, PT, R0, RZ, PT, PT
+        @P0 EXIT PT
+        MOV R1, 0x40800000, lanes=0xf
+        ISBEWR.B32.ATTR.SKEW.O RZ, 0x0, R1
+        ISBEWR.B32.ATTR.SKEW.O RZ, 0x80, RZ
+        ISBEWR.B32.ATTR.SKEW.O RZ, 0x100, RZ
+        MOV R1, 0x3f000000, lanes=0xf
+        ISBEWR.B32.ATTR.SKEW.O RZ, 0x180, R1
+        MOV R1, 0x3f800000, lanes=0xf
+        ISBEWR.B32.ATTR.SKEW.O RZ, 0x200, R1
+        ISBEWR.U8.MAP.O RZ, 0x4, RZ
+        MOV R1, 0x1, lanes=0xf
+        ISBEWR.B32.MAP.O RZ, 0x3, R1
+        EXIT PT";
+    let pixel = "
+        IPA.PASS R0, PT, 0xb8, RZ
+        IPA.PASS R1, PT, 0xb9, RZ
+        MOV R2, RZ, lanes=0xf
+        MOV R3, RZ, lanes=0xf
+        EXIT PT";
+    let gpu = Gpu::new();
+    let mut pixel_header = [0; 32];
+    pixel_header[18] = 0xf;
+    let programs = [(Stage::Mesh, mesh, header(0xf8, 0)), (Stage::Fragment, pixel, pixel_header)];
+    let translations = programs.map(|(stage, text, header)| {
+        let mut drawn = Drawn {
+            code: program(text),
+            header,
+            bank: Vec::new(),
+            second: TexelKind::Float,
+            // Points, one of them, from 32 lanes.
+            mesh: [1 << 4 | 1 << 13, 32 << 20, 0],
+            of_primitives: None,
+        };
+        let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+        let made = translate(stage, set(stage), &mut drawn, &host).expect("a translation");
+        validate(&made.spirv);
+        (stage, made)
+    });
+    // It needs no descriptor, so it runs on every device with mesh programs.
+    let Some(gpu) = gpu.as_ref().filter(|gpu| gpu.meshes.is_some()) else { return };
+    let shaders = translations.each_ref().map(|(stage, made)| (*stage, made));
+    let [color, ..] = gpu.draw(&shaders, &[], &What::Meshes(1), TexelKind::Float, "A point");
+    for (at, pixel) in color.as_chunks::<4>().0.iter().enumerate() {
+        let place = [at % SIDE, at / SIDE];
+        let inside = place.iter().all(|place| (2..6).contains(place));
+        let [x, y] = place.map(|place| (place as f32 - 1.5) / 4.0);
+        let expected = if inside { [x, y, 0.0, 0.0] } else { [CLEAR; 4] };
+        assert_eq!(pixel.map(f32::from_bits), expected, "{}: pixel {place:?}", gpu.name);
+    }
+    eprintln!("{}: a point", gpu.name);
+}

@@ -398,6 +398,12 @@ pub enum Op {
     ImageStore {
         image: u16,
     },
+    /// Changes a texel with one component of 32 bits, and gives what was there. Arguments: as for [`Op::ImageLoad`], with the
+    /// word before the last.
+    ImageAtomic {
+        image: u16,
+        atomic: Atomic,
+    },
     /// Arguments: the value, and whether it happens.
     Export(Output),
     /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
@@ -458,6 +464,7 @@ impl Op {
                 | Self::TextureLevel { .. }
                 | Self::ImageLoad { .. }
                 | Self::ImageStore { .. }
+                | Self::ImageAtomic { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -470,6 +477,7 @@ impl Op {
             self,
             Self::Store { .. }
                 | Self::ImageStore { .. }
+                | Self::ImageAtomic { .. }
                 | Self::Atomic { .. }
                 | Self::Barrier
                 | Self::Fence { .. }
@@ -670,6 +678,7 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::TextureLevel { .. }
         | Op::ImageLoad { .. }
         | Op::ImageStore { .. }
+        | Op::ImageAtomic { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }
@@ -721,6 +730,8 @@ impl Program {
             Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(1, 0) => Some(arguments[0]),
             Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(0, 0) => Some(arguments[1]),
             Op::Sub | Op::ShiftLeft | Op::ShiftRight { .. } if is(1, 0) => Some(arguments[0]),
+            Op::Mul if is(1, 1) => Some(arguments[0]),
+            Op::Mul if is(0, 1) => Some(arguments[1]),
             Op::And if is(1, !0) => Some(arguments[0]),
             Op::And if is(0, !0) => Some(arguments[1]),
             Op::Both if is(1, 1) => Some(arguments[0]),

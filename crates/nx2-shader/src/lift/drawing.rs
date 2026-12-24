@@ -14,6 +14,8 @@ const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
 const INSTANCE: u8 = 190;
 const VERTEX: u8 = 191;
 const FRONT: u8 = 255;
+/// Where a pixel is inside of a point, from 0 to 1.
+const POINT: std::ops::RangeInclusive<u8> = 184..=185;
 
 impl Lift {
     /// Whether the host can be told to run 32 lanes together, as the console does. The stages that draw cannot.
@@ -157,7 +159,7 @@ impl Lift {
             let constant = instruction.named(Field::Mode) == Some("CONSTANT");
             let between = if GENERIC.contains(&place) {
                 self.between(place - GENERIC.start, constant)?
-            } else if POSITION.contains(&place) || place == FRONT {
+            } else if POSITION.contains(&place) || POINT.contains(&place) || place == FRONT {
                 Between::Flat
             } else {
                 return Err(error);

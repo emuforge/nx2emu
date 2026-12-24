@@ -1,7 +1,7 @@
 //! Reading textures.
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
-use crate::ir::{Op, Sampling, Texture, Value};
+use crate::ir::{Atomic, Op, Rounding, Sampling, Texture, Value};
 use crate::isa::Instruction;
 use crate::{Environment, Stage, TexelKind, TextureKind};
 
@@ -31,7 +31,7 @@ impl Lift {
     ) -> Result<(), Error> {
         let offset = self.offset;
         let error = || unsupported(offset, instruction);
-        let others = [Field::Half, Field::Clamp, Field::Samples];
+        let others = [Field::Clamp, Field::Samples];
         if others.iter().any(|&field| instruction.flag(field))
             || Self::writes(instruction, Field::PredicateOut)
         {
@@ -222,7 +222,7 @@ impl Lift {
         self.write_components(instruction, values)
     }
 
-    /// `SULD.P` and `SUST.P`: whole numbers for the place, the layer behind them, and components in the image's format. The
+    /// `SULD.P`, `SUST.P`, `SUATOM` and `SURED`: whole numbers for the place, the layer behind them, and components in the image's format. The
     /// fields and the order of the operands are NAK's.
     pub(super) fn image(
         &mut self,
@@ -261,8 +261,24 @@ impl Lift {
             self.program.images.push(image);
             self.program.images.len() - 1
         }) as u16;
-        let components = self.components(instruction);
         let guard = self.guard;
+        if matches!(instruction.op(), Code::Suatom | Code::Sured) {
+            let texel = self.program.images[usize::from(image)].texel;
+            let atomic = Self::atomic(instruction).ok_or_else(error)?;
+            let others = [Atomic::Increment, Atomic::Decrement, Atomic::FloatAdd];
+            if instruction.flag(Field::ByteAddressed)
+                || texel == TexelKind::Float
+                || others.contains(&atomic)
+            {
+                return Err(error());
+            }
+            arguments.push(self.plain(instruction, Field::Data, 0)?);
+            arguments.push(guard);
+            let old = self.emit(Op::ImageAtomic { image, atomic }, &arguments);
+            let gives = instruction.op() == Code::Suatom;
+            return if gives { self.write(instruction, &[old]) } else { Ok(()) };
+        }
+        let components = self.components(instruction);
         if instruction.op() == Code::SuldFormatted {
             arguments.push(guard);
             let load = |lift: &mut Self, component| {
@@ -341,7 +357,8 @@ impl Lift {
         (0..4).filter(|component| mask >> component & 1 != 0).collect()
     }
 
-    /// The first two components go to one place, and the others to another.
+    /// The first two components go to one place, and the others to another. With `F16`, each place is one register with the
+    /// first of its two in the lower half, as in Lichii.
     fn write_components(
         &mut self,
         instruction: &Instruction,
@@ -355,7 +372,21 @@ impl Lift {
         if values.is_empty() || (values.len() > 2) != second.is_some() {
             return Err(unsupported(self.offset, instruction));
         }
-        let more = values.split_off(values.len().min(2));
+        let mut more = values.split_off(values.len().min(2));
+        if instruction.flag(Field::Half) {
+            for part in [&mut values, &mut more] {
+                let halves: Vec<Value> =
+                    part.iter().map(|&value| self.pack(value, Rounding::Even)).collect();
+                if let [low, rest @ ..] = &halves[..] {
+                    let mut word = *low;
+                    if let [high] = rest {
+                        let high = self.with(Op::ShiftLeft, *high, 16);
+                        word = self.emit(Op::Or, &[word, high]);
+                    }
+                    *part = vec![word];
+                }
+            }
+        }
         self.write(instruction, &values)?;
         if let Some(second) = second {
             if second + more.len() > 255 {

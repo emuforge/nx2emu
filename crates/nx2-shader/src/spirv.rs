@@ -106,6 +106,7 @@ mod op {
     pub const BitCount: u16 = 205;
     pub const ControlBarrier: u16 = 224;
     pub const MemoryBarrier: u16 = 225;
+    pub const ImageTexelPointer: u16 = 60;
     pub const AtomicLoad: u16 = 227;
     pub const AtomicExchange: u16 = 229;
     pub const AtomicCompareExchange: u16 = 230;
@@ -271,6 +272,22 @@ impl Kinds {
             }
         }
         kinds
+    }
+}
+
+/// The instruction for an atomic operation that SPIR-V has as one, and 0 for the others.
+fn simple_atomic(atomic: Atomic) -> u16 {
+    match atomic {
+        Atomic::Add => op::AtomicIAdd,
+        Atomic::Min { signed: false } => op::AtomicUMin,
+        Atomic::Min { signed: true } => op::AtomicSMin,
+        Atomic::Max { signed: false } => op::AtomicUMax,
+        Atomic::Max { signed: true } => op::AtomicSMax,
+        Atomic::And => op::AtomicAnd,
+        Atomic::Or => op::AtomicOr,
+        Atomic::Xor => op::AtomicXor,
+        Atomic::Exchange => op::AtomicExchange,
+        Atomic::CompareExchange | Atomic::Increment | Atomic::Decrement | Atomic::FloatAdd => 0,
     }
 }
 
@@ -1212,6 +1229,11 @@ impl Writer<'_> {
                 let guard = *x.last().expect("a guard");
                 self.when(value, guard, int, zero, |writer| writer.image_load(image, component, &x))
             }
+            Op::ImageAtomic { image, atomic } => {
+                let (int, zero) = (self.int(), self.number(0));
+                let guard = *x.last().expect("a guard");
+                self.when(value, guard, int, zero, |writer| writer.image_atomic(image, atomic, &x))
+            }
             Op::ImageStore { image } => {
                 let (int, zero) = (self.int(), self.number(0));
                 let guard = *x.last().expect("a guard");
@@ -1469,13 +1491,28 @@ impl Writer<'_> {
             TextureKind::D2 | TextureKind::D2Array => 1,
             _ => 2,
         };
-        let image = self.global(op::TypeImage, &[of, dimension, 0, is_array.into(), 0, 2, 0]);
+        let blocks = &self.program.blocks;
+        let uses = |wanted: fn(Op) -> Option<u16>| {
+            let mut all = blocks.iter().flat_map(|block| &block.instructions);
+            all.any(|&value| wanted(self.program.op(value)) == Some(number))
+        };
+        let has_atomics = uses(|op| match op {
+            Op::ImageAtomic { image, .. } => Some(image),
+            _ => None,
+        });
+        // Vulkan wants the format where there are atomics: R32ui, or R32i.
+        let format = match texel {
+            _ if !has_atomics => 0,
+            TexelKind::Sint => 24,
+            _ => 33,
+        };
+        let written = has_atomics
+            || uses(|op| match op {
+                Op::ImageStore { image } => Some(image),
+                _ => None,
+            });
+        let image = self.global(op::TypeImage, &[of, dimension, 0, is_array.into(), 0, 2, format]);
         let variable = self.images.get(&number).copied().unwrap_or_else(|| {
-            let blocks = &self.program.blocks;
-            let written = blocks
-                .iter()
-                .flat_map(|block| &block.instructions)
-                .any(|&value| self.program.op(value) == Op::ImageStore { image: number });
             let (bank, offset) = (bank.into(), offset.into());
             let resource = Resource::Image { bank, offset, count: 1, kind, written };
             let variable = self.bind(0, image, resource);
@@ -1499,6 +1536,18 @@ impl Writer<'_> {
         let texel = self.emit(op::ImageRead, four, &[image, place]);
         let value = self.emit(op::CompositeExtract, of, &[texel, component.into()]);
         if of == self.int() { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    fn image_atomic(&mut self, number: u16, atomic: Atomic, x: &[Id]) -> Id {
+        let (_, of, place) = self.image(number, x);
+        let variable = self.images[&number];
+        let zero = self.number(0);
+        let scope = self.number(1);
+        let pointer = self.pointer(11, of);
+        let at = self.emit(op::ImageTexelPointer, pointer, &[variable, place, zero]);
+        let by = self.emit(op::Bitcast, of, &[x[x.len() - 2]]);
+        let old = self.emit(simple_atomic(atomic), of, &[at, scope, zero, by]);
+        if of == self.int() { old } else { self.on_ints(op::Bitcast, &[old]) }
     }
 
     fn image_store(&mut self, number: u16, x: &[Id]) {
@@ -1575,7 +1624,8 @@ impl Writer<'_> {
         const BUILT_IN: u32 = 11;
         let (int, float) = (self.int(), self.float());
         let is_position = (28..=31).contains(&place);
-        let key = if is_position { 28 } else { place };
+        let is_point = matches!(place, 184 | 185);
+        let key = if is_position { 28 } else { place & !u8::from(is_point) };
         let known = self.attributes.get(&key).copied();
         let (variable, kind) = known.unwrap_or_else(|| {
             let mut decorations = Vec::new();
@@ -1592,6 +1642,10 @@ impl Writer<'_> {
                 28..=31 => {
                     decorations.push((BUILT_IN, 15));
                     self.global(op::TypeVector, &[float, 4])
+                }
+                184 | 185 => {
+                    decorations.push((BUILT_IN, 16));
+                    self.global(op::TypeVector, &[float, 2])
                 }
                 FIRST_INSTANCE | INSTANCE | 191 => {
                     let which = match place {
@@ -1629,8 +1683,8 @@ impl Writer<'_> {
             (variable, kind)
         });
         let loaded = self.emit(op::Load, kind, &[variable]);
-        if is_position {
-            let number = self.emit(op::CompositeExtract, float, &[loaded, u32::from(place - 28)]);
+        if is_position || is_point {
+            let number = self.emit(op::CompositeExtract, float, &[loaded, u32::from(place - key)]);
             return self.on_ints(op::Bitcast, &[number]);
         }
         if place == 255 {
@@ -1927,18 +1981,7 @@ impl Writer<'_> {
         self.start(then);
         let (at, _) = self.word(value, space, x[0], true);
         let scope = self.scope(space);
-        let code = match atomic {
-            Atomic::Add => op::AtomicIAdd,
-            Atomic::Min { signed: false } => op::AtomicUMin,
-            Atomic::Min { signed: true } => op::AtomicSMin,
-            Atomic::Max { signed: false } => op::AtomicUMax,
-            Atomic::Max { signed: true } => op::AtomicSMax,
-            Atomic::And => op::AtomicAnd,
-            Atomic::Or => op::AtomicOr,
-            Atomic::Xor => op::AtomicXor,
-            Atomic::Exchange => op::AtomicExchange,
-            Atomic::CompareExchange | Atomic::Increment | Atomic::Decrement | Atomic::FloatAdd => 0,
-        };
+        let code = simple_atomic(atomic);
         let old = if code != 0 {
             self.on_ints(code, &[at, scope, zero, x[3]])
         } else if atomic == Atomic::CompareExchange {

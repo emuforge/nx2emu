@@ -418,6 +418,7 @@ impl Gpu {
         let wanted = vk::PhysicalDeviceFeatures {
             fragment_stores_and_atomics: given.fragment_stores_and_atomics,
             image_cube_array: given.image_cube_array,
+            large_points: given.large_points,
             shader_storage_image_read_without_format: given
                 .shader_storage_image_read_without_format,
             shader_storage_image_write_without_format: given
@@ -1328,7 +1329,15 @@ fn carries_and_predicates() {
             let sign = random.pick(&["U32", "S32"]);
             let (mask, byte) = (random.below(16), random.below(4));
             let byte = if byte == 0 { String::new() } else { format!(", byte={byte:#x}") };
-            text += &match random.below(6) {
+            text += &match random.below(7) {
+                6 => {
+                    let (to_test, other) = (random.below(4), random.next());
+                    let word = 0x20 + 4 * random.below(32);
+                    format!(
+                        "ULDC.B32 UR8, c[0x0][{word:#x}]\nUISETP.{sign}.AND.LT UP{to_test}, UPT, UR8, {other:#x}, UPT, UPT\n\
+                         UP2UR UR9, URZ, {mask:#x}\nMOV R{to}, UR9, lanes=0xf\n"
+                    )
+                }
                 0 => format!(
                     "IMAD.{sign}.X R{to}, PT, {a}, {b}, {minus}{c}, {}\n",
                     condition(random)
@@ -1591,6 +1600,8 @@ const KINDS: [TextureKind; 7] = [
 
 /// Texels on each side of a texture's first level. The second and last one has half of that.
 const TEXELS: usize = 4;
+/// Where the bank has the handle of an image of whole numbers.
+const COUNTS: u32 = 0x5c;
 
 /// What is in a texture. `z` is the place in depth, or the layer, where the six sides of a cube are layers.
 fn texel(level: usize, x: usize, y: usize, z: usize, component: usize) -> f32 {
@@ -1629,10 +1640,27 @@ struct Sampled {
 }
 
 impl Gpu {
-    /// Makes a texture with two levels, and what is needed to fill it.
     fn texture(&self, kind: TextureKind, is_depth: bool, is_image: bool) -> Sampled {
+        self.texture_of(kind, is_depth, is_image, false)
+    }
+
+    /// An image of whole numbers, which start as 0.
+    fn counts(&self) -> Sampled {
+        self.texture_of(TextureKind::D2, false, true, true)
+    }
+
+    /// Makes a texture with two levels, and what is needed to fill it.
+    fn texture_of(
+        &self,
+        kind: TextureKind,
+        is_depth: bool,
+        is_image: bool,
+        counts: bool,
+    ) -> Sampled {
         let device = &self.device;
-        let (format, aspect) = if is_depth {
+        let (format, aspect) = if counts {
+            (vk::Format::R32_UINT, vk::ImageAspectFlags::COLOR)
+        } else if is_depth {
             (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
         } else {
             (vk::Format::R32G32B32A32_SFLOAT, vk::ImageAspectFlags::COLOR)
@@ -1668,7 +1696,9 @@ impl Gpu {
             for z in 0..(depth * layers) as usize {
                 for y in 0..height as usize {
                     for x in 0..width as usize {
-                        if is_depth {
+                        if counts {
+                            words.push(0);
+                        } else if is_depth {
                             words.push(depth_texel(level, x, y, z).to_bits());
                         } else {
                             let all = [0, 1, 2, 3].map(|part| texel(level, x, y, z, part));
@@ -1774,8 +1804,11 @@ impl Environment for Drawn {
         self.bank.get(offset as usize / 4).copied()
     }
     fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
-        let kind = *KINDS.get(handle.checked_sub(HANDLES)? as usize)?;
-        Some((kind, TexelKind::Float))
+        let number = handle.checked_sub(HANDLES)? as usize;
+        if number == KINDS.len() {
+            return Some((TextureKind::D2, TexelKind::Uint));
+        }
+        Some((*KINDS.get(number)?, TexelKind::Float))
     }
     fn is_pointer(&mut self, _: u32, _: u32) -> bool {
         false
@@ -1881,6 +1914,7 @@ impl Gpu {
                         Resource::Texture { kind, depth, .. } => {
                             Some(self.texture(kind, depth, false))
                         }
+                        Resource::Image { offset: COUNTS, .. } => Some(self.counts()),
                         Resource::Image { kind, .. } => Some(self.texture(kind, false, true)),
                         _ => None,
                     };
@@ -2621,6 +2655,44 @@ fn textures() {
             },
         ),
         (
+            // Four pixels go to one texel, in any order.
+            "atomics on an image",
+            "IADD3 R4, PT, PT, R24, 0x64, RZ, !PT, !PT
+            SURED.2D.U32.STRONG_GPU.MAX R24, R4, c[0x0][0x5c]
+            SURED.2D.U32.STRONG_GPU.OR R24, R25, c[0x0][0x5c]
+            SUATOM.2D.U32.STRONG_GPU.ADD R0, PT, R24, RZ, c[0x0][0x5c]
+            I2F.U.TO_F32.FROM_32 R0, R0
+            SULD.P.2D R1, PT, R24, c[0x0][0x5c], mask=0x1
+            I2F.U.TO_F32.FROM_32 R1, R1
+            MOV R2, RZ, lanes=0xf
+            MOV R3, RZ, lanes=0xf
+            MOV R4, RZ, lanes=0xf",
+            |x, y| {
+                let value = ((x / 2 + 100) | (y / 2)) as f32;
+                [value, value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            },
+        ),
+        (
+            "results of 16 bits",
+            "TEX.2D.LZ.F16 R8, R9, PT, R20, RZ, c[0x0][0x48], mask=0xf
+            TEX.2D.LZ.F16 R10, RZ, PT, R20, RZ, c[0x0][0x48], mask=0x5
+            F2F.TO_F32.FROM_F16 R0, R8
+            SHF.R.U32.HI R8, RZ, 0x10, R8
+            F2F.TO_F32.FROM_F16 R1, R8
+            F2F.TO_F32.FROM_F16 R2, R9
+            SHF.R.U32.HI R9, RZ, 0x10, R9
+            F2F.TO_F32.FROM_F16 R3, R9
+            F2F.TO_F32.FROM_F16 R4, R10
+            SHF.R.U32.HI R10, RZ, 0x10, R10
+            F2F.TO_F32.FROM_F16 R5, R10
+            MOV R6, RZ, lanes=0xf
+            MOV R7, RZ, lanes=0xf",
+            |x, y| {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|part| texel(0, x / 2, y / 2, 0, part));
+                [a, b, c, d, a, c, 0.0, 0.0]
+            },
+        ),
+        (
             "the level that a sample would take: half a texel for each pixel, and then two",
             "TMML.2D R0, RZ, R20, RZ, c[0x0][0x48], mask=0x3
             FMUL.M4 R20, R20, 0x3f800000
@@ -2650,7 +2722,7 @@ fn textures() {
     let mut header = [0; 32];
     header[18] = 0xff;
     let mut bank = vec![0; 16];
-    bank.extend((0..KINDS.len() as u32).map(|at| HANDLES + at));
+    bank.extend((0..=KINDS.len() as u32).map(|at| HANDLES + at));
     let gpu = Gpu::new();
     let translated = |stage, text: &str, header| {
         let mut drawn = Drawn {
