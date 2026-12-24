@@ -38,8 +38,12 @@ and Lichii compares without going around.
   go to the renderer first. What it leaves of images is counted, and so are uploads to images.
 - Macros run in `mme.rs`, with their reads and writes of memory. The compute class uses the programs of the 3D class
   until it loads its own (from Lichii). The pointer into their memory counts instructions, and one has three words.
+- A predicate of a macro marks each part of an instruction with T, F or U: T is left out when the predicate is not zero,
+  F when it is (from Lichii).
 - Compute launches wait for what they depend on and write their releases (`qmd.rs`). What the actions do to the
   counter, the third release, and that a release with bit 19 never makes a value smaller are Lichii's findings.
+- The driver keeps launches in rings of 16. A macro of its own uploads a whole ring at once, and word 15 of each leads to
+  the next. Word 16 says what a launch does to that one when it is done.
 - Reports of counters, such as how many samples passed, come from the renderer. The null renderer writes 1, so that what
   depends on them is drawn. `CLEAR_REPORT_VALUE` numbers the counters in another way than reports do.
 - Falcon method `0x2310` puts 1 into scratch register `0x3400`, which macros wait for (from Lichii).
@@ -64,8 +68,7 @@ it into the QMD before the launch.
 - Before the front end reads memory it asks the renderer for what the card wrote there. A channel that waits has the
   renderer finish its work first, and looks again.
 - A syncpoint goes up when the work before it is done.
-- Draws and clears that a condition switches off are not handed on. A list can do that for single clears. Lichii's
-  replay does such clears all the same. Ours goes by the header, and why the two differ is not known.
+- Draws and clears that a condition switches off are not handed on.
 
 ## In a console that runs
 
