@@ -319,10 +319,10 @@ mod tests {
             assert_eq!(setting.values.names().map(|n| n.len()), Some(count), "{}", setting.name);
         }
         let [mut small, mut large] = [[0; 7], [0; 7]];
-        (small[setting::RESOLUTION], large[setting::RESOLUTION]) = (0, 4);
+        (small[setting::RESOLUTION], large[setting::RESOLUTION]) = (0, 3);
         (small[setting::FPS_LIMIT], large[setting::FPS_LIMIT]) = (1, 3);
         assert_eq!(settings(&small).resolution, Resolution::Half);
-        assert_eq!(settings(&large).resolution, Resolution::Double);
+        assert_eq!(settings(&large).resolution, Resolution::OneAndAHalf);
         assert_eq!((settings(&small).fps_limit, settings(&large).fps_limit), (30, 60));
     }
 

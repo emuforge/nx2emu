@@ -76,7 +76,7 @@ const fn game(name: &'static str, label: &'static str, values: Values, default: 
 /// By the places in [`setting`]. The choices are in the order of `nx2_core`'s lists.
 static SETTINGS: [Setting; 7] = [
     // forge-app shows a setting of this name first.
-    card("render_scale", "Resolution", Values::Choice(&["1/2", "3/4", "Native", "1.5x", "2x"]), 2),
+    card("render_scale", "Resolution", Values::Choice(&["1/2", "3/4", "Native", "1.5x"]), 2),
     game("docked", "Console in its dock", Values::Toggle, 1),
     game("fps_limit", "FPS limit", Values::Choice(&["Off", "30", "40", "60"]), 0),
     card(

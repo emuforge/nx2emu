@@ -67,9 +67,9 @@ pub enum Resolution {
 }
 
 impl Resolution {
-    /// Those that the app offers, from small to large. `nx2emu-dev` takes all.
-    pub const ALL: [Self; 5] =
-        [Self::Half, Self::ThreeQuarters, Self::Native, Self::OneAndAHalf, Self::Double];
+    /// Those that the app offers, from small to large. `nx2emu-dev` takes all. From twice on, a card of 8 GB can run out of
+    /// memory, and its driver does not come back from that.
+    pub const ALL: [Self; 4] = [Self::Half, Self::ThreeQuarters, Self::Native, Self::OneAndAHalf];
 
     /// `up_scale` and `down_shift`: a length is multiplied by the first, then shifted right by the second.
     #[must_use]
