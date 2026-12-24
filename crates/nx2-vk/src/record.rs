@@ -155,6 +155,8 @@ pub struct Recorder {
     /// Counts how often images got memory, and whether the last time is newer than the last submission.
     binds: vk::Semaphore,
     bound: (u64, bool),
+    /// See [`Recorder::early`].
+    early: Option<vk::CommandBuffer>,
     current: Option<vk::CommandBuffer>,
     /// The rendering that is open in the commands.
     open: Option<Attachments>,
@@ -243,6 +245,7 @@ impl Recorder {
             next: 1,
             binds,
             bound: (0, false),
+            early: None,
             current: None,
             open: None,
             pool_of_sets: None,
@@ -424,6 +427,26 @@ impl Recorder {
             return Ok(commands);
         }
         self.clean()?;
+        let commands = self.new_commands()?;
+        self.current = Some(commands);
+        Ok(commands)
+    }
+
+    /// Commands that run before all that is recorded since the last submission, for copies to what those do not use yet. They
+    /// leave an open rendering alone. All work that was handed in is seen by them, and all of them by the others.
+    pub fn early(&mut self) -> Result<vk::CommandBuffer, Error> {
+        if let Some(commands) = self.early {
+            return Ok(commands);
+        }
+        // They are handed in with the others.
+        self.begun()?;
+        let commands = self.new_commands()?;
+        self.early = Some(commands);
+        self.full_barrier_in(commands);
+        Ok(commands)
+    }
+
+    fn new_commands(&mut self) -> Result<vk::CommandBuffer, Error> {
         let commands = match self.idle.pop() {
             Some(commands) => commands,
             None => {
@@ -440,7 +463,6 @@ impl Recorder {
         // SAFETY: the card is done with these commands, and beginning them again resets them.
         unsafe { self.gpu.device.begin_command_buffer(commands, &info) }
             .named("vkBeginCommandBuffer")?;
-        self.current = Some(commands);
         Ok(commands)
     }
 
@@ -462,9 +484,20 @@ impl Recorder {
             self.commands()?;
         }
         if let Some(commands) = self.current.take() {
-            // SAFETY: the commands are being recorded, and no rendering is open.
-            unsafe { self.gpu.device.end_command_buffer(commands) }.named("vkEndCommandBuffer")?;
-            let commands_info = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let early = self.early.take();
+            if let Some(early) = early {
+                self.full_barrier_in(early);
+            }
+            let all_commands: Vec<_> = early.into_iter().chain([commands]).collect();
+            for &commands in &all_commands {
+                // SAFETY: the commands are being recorded, and no rendering is open.
+                unsafe { self.gpu.device.end_command_buffer(commands) }
+                    .named("vkEndCommandBuffer")?;
+            }
+            let commands_info: Vec<_> = all_commands
+                .iter()
+                .map(|&commands| vk::CommandBufferSubmitInfo::default().command_buffer(commands))
+                .collect();
             let at = |semaphore, stages| {
                 vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stages)
             };
@@ -485,7 +518,7 @@ impl Recorder {
                 .inspect_err(|error| self.gpu.check(error))?;
             self.given.submissions += 1;
             self.bound.1 = false;
-            self.flying.push_back((self.next, commands));
+            self.flying.extend(all_commands.into_iter().map(|commands| (self.next, commands)));
             self.next += 1;
         }
         if (!self.calls.is_empty() || !self.writes.lock().is_empty())
@@ -698,6 +731,17 @@ impl Recorder {
         to: (vk::PipelineStageFlags2, vk::AccessFlags2),
     ) -> Result<(), Error> {
         let commands = self.commands()?;
+        self.barrier_in(commands, from, to);
+        Ok(())
+    }
+
+    /// The same in commands that have no open rendering.
+    fn barrier_in(
+        &mut self,
+        commands: vk::CommandBuffer,
+        from: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        to: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    ) {
         let barriers = [vk::MemoryBarrier2::default()
             .src_stage_mask(from.0)
             .src_access_mask(from.1)
@@ -707,14 +751,20 @@ impl Recorder {
         // SAFETY: the commands are being recorded, outside of any rendering.
         unsafe { self.gpu.device.cmd_pipeline_barrier2(commands, &info) };
         self.given.barriers += 1;
-        Ok(())
     }
 
     /// All work before it is done, and seen, before any after it.
     pub fn full_barrier(&mut self) -> Result<(), Error> {
+        let commands = self.commands()?;
+        self.full_barrier_in(commands);
+        Ok(())
+    }
+
+    fn full_barrier_in(&mut self, commands: vk::CommandBuffer) {
         let all = vk::PipelineStageFlags2::ALL_COMMANDS;
         let written = vk::AccessFlags2::MEMORY_WRITE;
-        self.barrier((all, written), (all, written | vk::AccessFlags2::MEMORY_READ))
+        let to = (all, written | vk::AccessFlags2::MEMORY_READ);
+        self.barrier_in(commands, (all, written), to);
     }
 
     /// Hands in the rest, waits for it, and ends the thread, so that all fences are called. Whether the card is done, and
