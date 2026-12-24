@@ -9,6 +9,8 @@ mod context;
 mod decoder;
 mod float;
 mod interpreter;
+#[cfg(feature = "observe")]
+mod observe;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +20,9 @@ use nx2_types::VAddr;
 
 pub use context::{Exclusive, ThreadContext};
 pub use decoder::{Op, decode, patterns};
-pub use interpreter::{Interpreter, Observer, observe};
+pub use interpreter::Interpreter;
+#[cfg(feature = "observe")]
+pub use observe::{Observer, observe};
 
 /// Why [`Cpu::run`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

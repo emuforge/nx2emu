@@ -16,6 +16,7 @@ nx2-cpu = { path = "../nx2-cpu" }
 # What follows up to the next heading is not for the vectors example, and pack.sh leaves it out.
 [dev-dependencies]
 nx2-core = { path = "../nx2-core" }
+nx2-cpu = { path = "../nx2-cpu", features = ["observe"] }
 cranelift-codegen = "0.128.4"
 cranelift-frontend = "0.128.4"
 cranelift-native = "0.128.4"
