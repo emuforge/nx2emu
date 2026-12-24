@@ -108,6 +108,13 @@ impl FakeKernel {
 }
 
 impl FakeKernel {
+    /// Memory that the game made.
+    pub fn game_memory(&mut self, size: u64) -> MemoryId {
+        let memory = self.create_shared_memory(size, true).expect("there is room");
+        self.release_memory(memory);
+        memory
+    }
+
     /// Pages that somebody holds.
     pub fn held(&self) -> Vec<Vec<(PAddr, u64)>> {
         self.held.lock().expect("no test failed in it").clone()
@@ -155,6 +162,8 @@ impl KernelCalls for FakeKernel {
         let memory = self.memories.insert(MemoryKind);
         self.pieces.insert(memory, vec![(PAddr(self.next), size)]);
         self.next += size;
+        // It is there until the service lets go of it.
+        self.kept.push(memory);
         Ok(memory)
     }
     fn memory_pieces(&self, memory: MemoryId) -> Vec<(PAddr, u64)> {

@@ -10,6 +10,7 @@ use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
 use super::PhysicalMemory;
 use super::host::{Table, View};
+use crate::monitor::{Held, Mark, Monitor};
 use crate::types::{Atomic, Fault, FaultKind, MapError, Permission, Region};
 
 // An entry of the table is the address of the page in main memory, with these in its low bits. 0 is not mapped.
@@ -231,19 +232,58 @@ impl AddressSpace {
     }
 
     /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
-    /// It worked when that is `expected`.
+    /// It worked when that is `expected`, and then all marks there have ended.
     pub fn compare_exchange<T: Atomic>(&self, at: VAddr, expected: T, new: T) -> Result<T, Fault> {
+        self.exchange(at, expected, new, |monitor, physical| Some(monitor.hold(physical)))
+            .map(|found| found.expect("it does not depend on a mark"))
+    }
+
+    /// Reads a value, and marks it for [`AddressSpace::store_exclusive`].
+    pub fn load_exclusive<T: Atomic>(&self, at: VAddr) -> Result<(T, Mark), Fault> {
+        if !at.is_aligned(size_of::<T>() as u64) {
+            return Err(Fault { address: at, kind: FaultKind::Unaligned });
+        }
+        let mark = self.0.memory.monitor().mark(self.find(at, FaultKind::Read)?);
+        Ok((self.read(at)?, mark))
+    }
+
+    /// Writes `new` when nothing else was written there since the mark, and says whether it did. `loaded` is what
+    /// [`AddressSpace::load_exclusive`] read: a plain store of another thread is only seen by it.
+    pub fn store_exclusive<T: Atomic>(
+        &self,
+        at: VAddr,
+        mark: Mark,
+        loaded: T,
+        new: T,
+    ) -> Result<bool, Fault> {
+        let found = self.exchange(at, loaded, new, |monitor, at| monitor.hold_marked(at, mark))?;
+        Ok(found == Some(loaded))
+    }
+
+    /// `hold` takes the entry of the monitor. Without one, nothing is done.
+    #[inline]
+    fn exchange<T: Atomic>(
+        &self,
+        at: VAddr,
+        expected: T,
+        new: T,
+        hold: impl for<'a> FnOnce(&'a Monitor, PAddr) -> Option<Held<'a>>,
+    ) -> Result<Option<T>, Fault> {
         if !at.is_aligned(size_of::<T>() as u64) {
             return Err(Fault { address: at, kind: FaultKind::Unaligned });
         }
         let physical = self.find(at, FaultKind::Write)?;
         let memory = &self.0.memory;
+        // This can wait for the renderer, so nothing is held yet.
         memory.tracker().before_guest_access(physical);
+        let Some(mut held) = hold(memory.monitor(), physical) else { return Ok(None) };
         let found = memory.shared().compare_exchange(physical.0, expected, new);
         if found == expected {
+            held.written();
+            drop(held);
             memory.tracker().after_guest_write(physical);
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Where address 0 of the guest is in the host, for generated code that accesses guest memory directly.

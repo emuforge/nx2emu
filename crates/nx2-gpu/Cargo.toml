@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -62,21 +62,39 @@ impl Interpreter {
 
     fn exchange(&self, address: u64, size: usize, old: u128, new: u128) -> Result<u128, Exit> {
         let at = VAddr(address);
-        fn narrow<T: Atomic + Into<u128>>(
-            cpu: &Interpreter,
-            at: VAddr,
-            old: T,
-            new: T,
-        ) -> Result<u128, Exit> {
-            Ok(cpu.space.compare_exchange(at, old, new)?.into())
+        Ok(match size {
+            1 => self.space.compare_exchange(at, old as u8, new as u8)?.into(),
+            2 => self.space.compare_exchange(at, old as u16, new as u16)?.into(),
+            4 => self.space.compare_exchange(at, old as u32, new as u32)?.into(),
+            8 => self.space.compare_exchange(at, old as u64, new as u64)?.into(),
+            _ => self.space.compare_exchange(at, old, new)?,
+        })
+    }
+
+    fn mark(&self, address: u64, size: usize) -> Result<Exclusive, Exit> {
+        fn load<T: Atomic + Into<u128>>(cpu: &Interpreter, at: u64) -> Result<Exclusive, Exit> {
+            let (value, mark) = cpu.space.load_exclusive::<T>(VAddr(at))?;
+            Ok(Exclusive { address: at, size: size_of::<T>() as u8, value: value.into(), mark })
         }
         match size {
-            1 => narrow(self, at, old as u8, new as u8),
-            2 => narrow(self, at, old as u16, new as u16),
-            4 => narrow(self, at, old as u32, new as u32),
-            8 => narrow(self, at, old as u64, new as u64),
-            _ => narrow(self, at, old, new),
+            1 => load::<u8>(self, address),
+            2 => load::<u16>(self, address),
+            4 => load::<u32>(self, address),
+            8 => load::<u64>(self, address),
+            _ => load::<u128>(self, address),
         }
+    }
+
+    fn store_marked(&self, marked: Exclusive, new: u128) -> Result<bool, Exit> {
+        let Exclusive { address, size, value: old, mark } = marked;
+        let at = VAddr(address);
+        Ok(match size {
+            1 => self.space.store_exclusive(at, mark, old as u8, new as u8)?,
+            2 => self.space.store_exclusive(at, mark, old as u16, new as u16)?,
+            4 => self.space.store_exclusive(at, mark, old as u32, new as u32)?,
+            8 => self.space.store_exclusive(at, mark, old as u64, new as u64)?,
+            _ => self.space.store_exclusive(at, mark, old, new)?,
+        })
     }
 
     /// The access of a load or store of one X or W register.
@@ -164,8 +182,9 @@ impl Interpreter {
                 return Err(Exit::Undefined(word));
             }
             aligned(address, size)?;
-            let value = ordered(order, || self.load(address, size))?;
-            t.exclusive = Some(Exclusive { address, size: size as u8, value });
+            let marked = ordered(order, || self.mark(address, size))?;
+            t.exclusive = Some(marked);
+            let value = marked.value;
             let mask = u64::MAX >> (64 - half);
             t.set_x(first, value as u64 & mask);
             if pair {
@@ -184,7 +203,7 @@ impl Interpreter {
         }
         let marked = t.exclusive.filter(|e| e.address == address && usize::from(e.size) == size);
         let done = match marked {
-            Some(e) => ordered(order, || self.exchange(address, size, e.value, value))? == e.value,
+            Some(marked) => ordered(order, || self.store_marked(marked, value))?,
             None => false,
         };
         t.exclusive = None;
