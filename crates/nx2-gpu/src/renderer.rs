@@ -614,7 +614,8 @@ pub trait Renderer: Send {
         self.expects_no_rasterizer("Nx2MayBeGpuWritten");
         true
     }
-    /// `ReadGpuWrittenCommandList`. Only the split graphics thread asks, which there is not.
+    /// `ReadGpuWrittenCommandList`: a part of a command list, at most to the end of its page, when the card may have written
+    /// there. From the first time on the renderer copies the page behind each work that writes it.
     fn read_gpu_written_command_list(
         &mut self,
         addr: DAddr,

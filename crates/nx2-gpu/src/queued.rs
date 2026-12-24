@@ -30,8 +30,8 @@ use crate::nx2::Semaphores;
 use crate::port::Layer;
 use crate::query_cache::types::QueryType;
 use crate::renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, GpuQuery, Later, Query,
-    QueryKind, Renderer, Upcoming,
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, GpuQuery, GpuWrittenList,
+    Later, Query, QueryKind, Renderer, Upcoming,
 };
 use crate::space::{Change, Memory, Space};
 use crate::state::{Bound, Constants, GpuMemory, RootTables, SLOTS, Source, State};
@@ -793,6 +793,38 @@ impl Queue {
     pub(crate) fn finish_read(&mut self, addr: DAddr, size: u64) {
         if let Some(renderer) = self.here() {
             renderer.finish_read(addr, size);
+        }
+    }
+
+    pub(crate) fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
+        self.here().is_some_and(|renderer| renderer.may_hold_images_or_reports(addr, size))
+    }
+
+    pub(crate) fn read_gpu_written_command_list(
+        &mut self,
+        addr: DAddr,
+        out: &mut [u8],
+        past_sync: bool,
+        pending_tick: Option<&mut u64>,
+    ) -> GpuWrittenList {
+        self.here().map_or(GpuWrittenList::Unknown, |renderer| {
+            renderer.read_gpu_written_command_list(addr, out, past_sync, pending_tick)
+        })
+    }
+
+    pub(crate) fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
+        self.here().is_none_or(|renderer| renderer.is_gpu_tick_done(tick))
+    }
+
+    pub(crate) fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
+        if let Some(renderer) = self.here() {
+            renderer.note_gpu_written_command_list_synced(page);
+        }
+    }
+
+    pub(crate) fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
+        if let Some(renderer) = self.here() {
+            renderer.flush_gpu_written_command_list_pages(pages);
         }
     }
 
