@@ -400,7 +400,11 @@ impl FenceManager {
             if wait {
                 front.wait(scheduler, state_tracker);
             } else if !front.is_signaled(scheduler) {
-                return false;
+                // Only the wait asks the host GPU in C++. Nobody else does while this thread has no work.
+                scheduler.get_master_semaphore().refresh();
+                if !front.is_signaled(scheduler) {
+                    return false;
+                }
             }
         }
         let mut batch = Vec::new();
