@@ -336,3 +336,188 @@ fn a_draw_reads_vertices_where_a_target_was_drawn() {
         assert!(bench.target(COLOURS, 0, COLOUR).iter().all(|&byte| byte == 255));
     });
 }
+
+/// The bytes of a level as rows, from an image in memory. It follows the console's rules for levels by itself.
+fn level(
+    memory: &[u8],
+    [width, height]: [u32; 2],
+    bytes: usize,
+    blocks: u32,
+    level: u32,
+) -> Vec<u8> {
+    let mut start = 0;
+    for at in 0..=level {
+        let (row, rows) = (((width >> at).max(1) as usize) * bytes, (height >> at).max(1) as usize);
+        // The smallest blocks that hold the level, up to those of the first level.
+        let tall = (0..blocks).find(|tall| 8 << tall >= rows).unwrap_or(blocks);
+        let tiles = Tiles { height: tall, ..Tiles::default() };
+        if at == level {
+            return (0..row * rows)
+                .map(|i| memory[start + tiles::tests::place(i % row, i / row, 0, row, rows, tiles)])
+                .collect();
+        }
+        start += row.div_ceil(64) * rows.div_ceil(8 << tall) * (512 << tall);
+    }
+    unreachable!("the loop ends at the level")
+}
+
+/// Takes one texel, whose place and level are in bank 3.
+const TEXEL: &str = "
+    FADD R20, RZ, c[0x3][0x10]
+    FADD R21, RZ, c[0x3][0x14]
+    FADD R28, RZ, c[0x3][0x18]
+    TEX.2D.LL R0, R2, PT, R20, R28, c[0x3][0x1c], mask=0xf
+    EXIT PT";
+
+#[test]
+fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
+    const TABLES: u64 = 0x24_0000;
+    const IMAGE: u64 = 0x26_0000;
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        let mut header = [0; 32];
+        header[18] = 0xf;
+        put_program(&bench.guest, PROGRAMS[1], TEXEL, header);
+        let high = (VA >> 32) as u32;
+        state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
+        state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
+        let (size, levels, blocks) = ([40u32, 72u32], 4u32, 2u32);
+        let mut random = Random(31);
+        let mut memory: Vec<u8> = (0..0x8000).map(|_| random.next(256) as u8).collect();
+        bench.guest.copy_in(PAddr(IMAGE), &memory);
+        // A8B8G8R8 with parts of 1, as it is, in blocks; and a sampler that takes the nearest texel of the nearest level.
+        let texture = [
+            0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+            (VA + IMAGE) as u32,
+            high | 3 << 21,
+            blocks << 3 | (levels - 1) << 28,
+            size[0] - 1 | 1 << 23,
+            size[1] - 1 | 1 << 31,
+            0,
+            (levels - 1) << 4,
+        ];
+        let sampler = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0xfff << 12, 0, 0, 0, 0, 0];
+        for (at, words) in [(5 * 32, texture), (0x1000 + 3 * 32, sampler)] {
+            let bytes: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+            bench.guest.copy_in(PAddr(TABLES + at), &bytes);
+        }
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.0).concat()));
+        let draw = Draw {
+            kind: DrawKind::Array { first: 0, count: 4 },
+            topology: 7,
+            first_instance: 0,
+            instances: 1,
+            inline_indices: &[],
+        };
+        for step in 0..60 {
+            if step % 6 == 5 {
+                // Another colour in a part of the first level, by a clear of a target there.
+                let mut other = State::new();
+                other.colour(0, IMAGE, 0xd5, [size[0], size[1], 1], false);
+                let part = random.next(256) as u8;
+                let rows = [random.next(size[1]), size[1]];
+                other.set(0x814, blocks << 4).set(0x10f8, 1 << 4).set(0xd6c, size[0] << 16);
+                other.set(0xd70, rows[0] | rows[1] << 16);
+                other.values([(f32::from(part) / 255.0).to_bits(); 4]);
+                bench.renderer.clear(&mut other, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+                let (row, tiles) =
+                    (size[0] as usize * 4, Tiles { height: blocks, ..Tiles::default() });
+                for y in rows[0] as usize..rows[1] as usize {
+                    for x in 0..row {
+                        memory[tiles::tests::place(x, y, 0, row, size[1] as usize, tiles)] = part;
+                    }
+                }
+            }
+            let at = random.next(levels);
+            let (width, height) = (size[0] >> at, size[1] >> at);
+            let (x, y) = (random.next(width), random.next(height));
+            let mut data = bytes_of(&[
+                (x as f32 + 0.5) / width as f32,
+                (y as f32 + 0.5) / height as f32,
+                at as f32,
+            ]);
+            data.extend((5u32 | 3 << 20).to_le_bytes());
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+            bench.renderer.draw(&mut state, &draw);
+            let texels = level(&memory, size, 4, blocks, at);
+            let texel = &texels[((y * width + x) * 4) as usize..][..4];
+            let seen = bench.target(COLOURS, 0, COLOUR);
+            assert!(
+                seen.as_chunks::<4>().0.iter().all(|pixel| pixel == texel),
+                "step {step}: {texel:?} {:?}",
+                &seen[..4]
+            );
+        }
+        assert_eq!(bench.renderer.report().draws, 60);
+    });
+}
+
+/// Adds the invocation's number and a constant to its word of a buffer.
+const ADD: &str = "
+    S2R R0, 0x21
+    SHF.L.U32 R1, R0, 0x2, RZ
+    IADD3 R2, P0, PT, R1, c[0x3][0x10], RZ, !PT, !PT
+    IADD3.X R3, PT, PT, RZ, c[0x3][0x14], RZ, P0, !PT
+    LDG.A64.UR64.B32 R4, PT, R2, URZ, 0x0, PT
+    IADD3 R4, PT, PT, R4, c[0x3][0x1c], R0, !PT, !PT
+    STG.A64.UR64.B32 R2, URZ, 0x0, R4
+    EXIT PT";
+
+#[test]
+fn launches_see_what_was_written_before_them_and_the_guest_sees_what_they_wrote() {
+    const WORDS: usize = 32;
+    each_card(&[], |bench| {
+        let bytes: Vec<u8> = ADD
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .flat_map(|line| {
+                assemble(line).unwrap_or_else(|why| panic!("{why}")).bits().to_le_bytes()
+            })
+            .collect();
+        bench.guest.copy_in(PAddr(PROGRAMS[0]), &bytes);
+        let mut state = State::new();
+        let high = (VA >> 32) as u32;
+        state.set(0x2380, 0x20).set(0x2384, high).set(0x2388, (VA + CONSTANTS) as u32);
+        let mut qmd = [0u32; 64];
+        (qmd[12], qmd[13], qmd[14]) = (1, 1, 1);
+        (qmd[18], qmd[19]) = ((WORDS as u32) << 16, 1 | 1 << 16);
+        (qmd[48], qmd[49]) = ((VA + PROGRAMS[0]) as u32, high);
+        let mut random = Random(4);
+        // Two buffers, the second not at the start of a page, and both seen through several launches.
+        let places = [0x30_0000u64, 0x31_0040];
+        let mut model = [[0u32; WORDS]; 2];
+        for step in 0..80 {
+            let which = random.next(2) as usize;
+            let (at, words) = (places[which], &mut model[which]);
+            match random.next(5) {
+                0 => {
+                    let (index, value) = (random.next(WORDS as u32) as usize, random.next(1 << 30));
+                    let place = PAddr(at + index as u64 * 4);
+                    bench.renderer.inline_write(place, &value.to_le_bytes());
+                    words[index] = value;
+                }
+                1 => {
+                    bench.renderer.flush(PAddr(at), WORDS as u64 * 4);
+                    let mut there = [0; WORDS * 4];
+                    bench.guest.copy_out(PAddr(at), &mut there);
+                    let expected: Vec<u8> =
+                        words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    assert_eq!(there[..], expected, "step {step}");
+                }
+                _ => {
+                    let more = random.next(1000);
+                    let pointer = [(VA + at) as u32, high, WORDS as u32 * 4, more];
+                    let data: Vec<u8> =
+                        pointer.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+                    bench.renderer.dispatch(&mut state, &Dispatch { qmd: &qmd });
+                    for (index, word) in words.iter_mut().enumerate() {
+                        *word = word.wrapping_add(index as u32 + more);
+                    }
+                }
+            }
+        }
+        assert!(bench.renderer.report().launches > 30);
+    });
+}
