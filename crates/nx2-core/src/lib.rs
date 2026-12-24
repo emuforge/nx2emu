@@ -40,7 +40,6 @@ pub enum Drawing {
 }
 
 /// The fastest processor for this host: the recompiler, or the interpreter where that does not run.
-#[must_use]
 pub fn fastest_cpu() -> CpuFactory {
     match nx2_jit::Jit::new(nx2_jit::Options::default()) {
         Some(jit) => Box::new(move |space, clock| jit.core(space, clock)),
