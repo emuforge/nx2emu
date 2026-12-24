@@ -2420,3 +2420,1567 @@ impl BufferCache {
         self.memory_tracker.is_region_cpu_modified(addr, size as u64)
     }
 }
+
+/// `maxwell3d->dirty.flags[index]`
+fn dirty_flag<'a>(maxwell3d: &'a mut Maxwell3D<'_>, index: u32) -> &'a mut bool {
+    &mut maxwell3d.dirty[index as usize]
+}
+
+const VERTEX_BUFFER0: u32 = dirty_flags::VertexBuffer0 as u32;
+const VERTEX_BUFFERS: u32 = dirty_flags::VertexBuffers as u32;
+const INDEX_BUFFER: u32 = dirty_flags::IndexBuffer as u32;
+
+/// The dirty flags of the vertex buffers, as a mask.
+fn dirty_vertex_buffers(maxwell3d: &Maxwell3D<'_>) -> u32 {
+    let first = VERTEX_BUFFER0 as usize;
+    maxwell3d.dirty[first..first + NUM_VERTEX_BUFFERS as usize]
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, dirty)| mask | u32::from(*dirty) << index)
+}
+
+/// The hash `bind_host_graphics_uniform_buffer` knows an uploaded bank by. It is only compared
+/// within a run. Each `v` is the two halves of a 128 bit register.
+fn hash_bytes(data: &[u8]) -> u64 {
+    const A: u64 = 0x9E37_79B9_7F4A_7C15;
+    const B: u64 = 0xBF58_476D_1CE4_E5B9;
+    const C: u64 = 0x94D0_49BB_1331_11EB;
+    const D: u64 = 0xD6E8_FEB8_6659_FD93;
+    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+    let mut v = [[A ^ data.len() as u64; 2], [B; 2], [C; 2], [D; 2]];
+    let mut blocks = data.chunks_exact(64);
+    for block in &mut blocks {
+        for (i, bytes) in block.chunks_exact(8).enumerate() {
+            let lane = &mut v[i / 2][i % 2];
+            *lane = (*lane ^ word(bytes)).wrapping_add(*lane << 1);
+        }
+    }
+    let acc = |lane: usize| {
+        v[0][lane].wrapping_add(v[1][lane]) ^ v[2][lane].wrapping_add(v[3][lane])
+    };
+    let (mut h0, mut h1) = (acc(0), acc(1));
+    let mut words = blocks.remainder().chunks_exact(8);
+    for bytes in &mut words {
+        h0 = (h0 ^ word(bytes)).wrapping_mul(A);
+    }
+    for byte in words.remainder() {
+        h1 = (h1 ^ u64::from(*byte)).wrapping_mul(B);
+    }
+    let mut h = h0 ^ h1.wrapping_mul(B);
+    h ^= h >> 30;
+    h = h.wrapping_mul(B);
+    h ^= h >> 27;
+    h = h.wrapping_mul(C);
+    h ^ (h >> 31)
+}
+
+/// The geometry buffers of a draw, bound.
+impl BufferCache {
+    fn bind_host_index_buffer(&mut self, runtime: &mut Runtime<'_>, maxwell3d: &Maxwell3D<'_>) {
+        let Binding { buffer_id, device_addr, size, .. } = channel!(self).index_buffer;
+        let mut touch = self.index_touch;
+        self.touch_buffer_once_in(&mut touch, buffer_id);
+        self.index_touch = touch;
+        let offset = self.slot_buffers[buffer_id].offset(device_addr);
+        let draw_state = &maxwell3d.draw_manager.draw_state;
+        let index_buffer = &draw_state.index_buffer;
+        let inline_indexes = &draw_state.inline_index_draw_indexes;
+        if index_buffer.format == IndexFormat::UnsignedByte
+            && draw_state.topology != PrimitiveTopology::Quads
+            && draw_state.topology != PrimitiveTopology::QuadStrip
+            && runtime.widens_uint8_indices_on_host()
+        {
+            let guest_size = ((index_buffer.end_address() - index_buffer.start_address()) as u32)
+                .min(index_buffer.first.wrapping_add(index_buffer.count));
+            let mut indices: &[u8] = &[];
+            if !inline_indexes.is_empty() {
+                indices = &inline_indexes[..size as usize];
+            } else if guest_size != 0
+                && !self.is_region_gpu_modified(device_addr, guest_size as usize)
+            {
+                self.guest_uint8_indices.resize(guest_size as usize, 0);
+                self.device_memory.read_block_unsafe(device_addr, &mut self.guest_uint8_indices);
+                indices = &self.guest_uint8_indices;
+            }
+            if !indices.is_empty() {
+                runtime.bind_host_uint8_index_buffer(indices);
+                return;
+            }
+        }
+        if inline_indexes.is_empty() {
+            self.synchronize_geometry_buffer(
+                runtime,
+                NUM_VERTEX_BUFFERS,
+                buffer_id,
+                device_addr,
+                size,
+            );
+        } else {
+            let mut upload_staging = runtime.upload_staging_buffer(size as usize);
+            let copies = [BufferCopy {
+                src_offset: upload_staging.offset,
+                dst_offset: 0,
+                size: size as usize,
+            }];
+            upload_staging.mapped_span_mut()[..size as usize]
+                .copy_from_slice(&inline_indexes[..size as usize]);
+            runtime.copy_buffer(
+                self.slot_buffers[buffer_id].handle(),
+                upload_staging.buffer,
+                &copies,
+                true,
+                false,
+            );
+        }
+        let tick = runtime.current_tick();
+        let memo = &self.index_usage_memo;
+        if memo.buffer_id != buffer_id
+            || memo.offset != offset
+            || memo.size != size
+            || memo.deletions != self.buffer_deletions
+            || memo.tick != tick
+        {
+            self.slot_buffers[buffer_id].mark_usage(runtime, u64::from(offset), u64::from(size));
+            self.index_usage_memo = IndexUsageMemo {
+                buffer_id,
+                offset,
+                size,
+                deletions: self.buffer_deletions,
+                tick: runtime.current_tick(),
+            };
+        }
+        runtime.bind_index_buffer(
+            draw_state.topology,
+            index_buffer.format,
+            index_buffer.first,
+            index_buffer.count,
+            self.slot_buffers[buffer_id].handle(),
+            offset,
+            size,
+        );
+    }
+
+    fn update_vertex_buffer_slot(&mut self, index: u32, binding: Binding) {
+        let slot = &mut self.v_buffer[index as usize];
+        if slot.device_addr != binding.device_addr || slot.size != binding.size {
+            self.vertex_buffers_serial += 1;
+        }
+        *slot = binding;
+        if binding.buffer_id != NULL_BUFFER_ID && binding.size != 0 {
+            self.enabled_vertex_buffers_mask |= 1 << index;
+        } else {
+            self.enabled_vertex_buffers_mask &= !(1 << index);
+        }
+    }
+
+    /// Vertex buffers repacked for the host read guest memory again once it changed.
+    pub fn mark_vertex_buffers_stale(&mut self, device_addr: DAddr, size: u64) {
+        for index in enabled_bits(self.enabled_vertex_buffers_mask) {
+            let binding = &self.v_buffer[index as usize];
+            if device_addr < binding.device_addr + u64::from(binding.size)
+                && binding.device_addr < device_addr + size
+            {
+                self.stale_vertex_buffers_mask |= 1 << index;
+            }
+        }
+    }
+
+    fn refresh_repacked_vertex_buffers(
+        &mut self,
+        runtime: &Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+    ) {
+        let mask =
+            std::mem::take(&mut self.stale_vertex_buffers_mask) & self.enabled_vertex_buffers_mask;
+        for index in enabled_bits(mask) {
+            if runtime.is_vertex_repacked(index) {
+                *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = true;
+            }
+        }
+    }
+
+    fn bind_host_vertex_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+    ) {
+        self.refresh_repacked_vertex_buffers(runtime, maxwell3d);
+
+        let enabled_mask = self.enabled_vertex_buffers_mask;
+        let dirty_vb_mask = dirty_vertex_buffers(maxwell3d);
+        let ext_cpu_serial = self.memory_tracker.external_cpu_dirty_serial();
+        let tracked_write_serial = self.memory_tracker.tracked_write_serial();
+        let gpu_serial = self.memory_tracker.gpu_dirty_serial();
+        let cur_tick = runtime.current_tick();
+        let check = &self.vertex_bind_fast_check;
+        if dirty_vb_mask & enabled_mask == 0
+            && !runtime.nx2_slots().has_owed()
+            && check.valid
+            && check.channel_id == self.current_channel_id
+            && check.enabled_mask == enabled_mask
+            && check.vertex_serial == self.vertex_buffers_serial
+            && check.deletions == self.buffer_deletions
+            && check.ext_cpu_serial == ext_cpu_serial
+            && check.gpu_serial == gpu_serial
+            && check.frame_tick == self.frame_tick
+            && check.tick == cur_tick
+        {
+            if check.tracked_write_serial == tracked_write_serial {
+                return;
+            }
+            let all_clean = enabled_bits(enabled_mask).all(|index| {
+                let binding = &self.v_buffer[index as usize];
+                self.memory_tracker.clean_since(
+                    ext_cpu_serial,
+                    check.tracked_write_serial,
+                    binding.device_addr,
+                    u64::from(binding.size),
+                )
+            });
+            if all_clean {
+                self.vertex_bind_fast_check.tracked_write_serial = tracked_write_serial;
+                return;
+            }
+        }
+        let mut bindings = HostBindings::default();
+        let mut last_index = u32::MAX;
+        for index in enabled_bits(enabled_mask) {
+            let Binding { buffer_id, device_addr, size, .. } = self.v_buffer[index as usize];
+            let mut touch = self.vertex_touches[index as usize];
+            self.touch_buffer_once_in(&mut touch, buffer_id);
+            self.vertex_touches[index as usize] = touch;
+            self.synchronize_geometry_buffer(runtime, index, buffer_id, device_addr, size);
+            if !*dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) {
+                self.flush_vertex_bindings(runtime, &mut bindings);
+                last_index = u32::MAX;
+                continue;
+            }
+            *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = false;
+            let stride = maxwell3d.regs.vertex_streams[index as usize].stride();
+            let buffer = &mut self.slot_buffers[buffer_id];
+            let offset = u64::from(buffer.offset(device_addr));
+            buffer.mark_usage(runtime, offset, u64::from(size));
+            if !bindings.buffers.is_empty() && index != last_index.wrapping_add(1) {
+                self.flush_vertex_bindings(runtime, &mut bindings);
+            }
+            if bindings.buffers.is_empty() {
+                bindings.min_index = index;
+            }
+            bindings.buffers.push(buffer_id);
+            bindings.offsets.push(offset);
+            bindings.sizes.push(u64::from(size));
+            bindings.strides.push(u64::from(stride));
+            last_index = index;
+        }
+        self.flush_vertex_bindings(runtime, &mut bindings);
+        self.vertex_bind_fast_check = VertexBindFastCheck {
+            channel_id: self.current_channel_id,
+            enabled_mask: self.enabled_vertex_buffers_mask,
+            vertex_serial: self.vertex_buffers_serial,
+            deletions: self.buffer_deletions,
+            ext_cpu_serial: self.memory_tracker.external_cpu_dirty_serial(),
+            tracked_write_serial: self.memory_tracker.tracked_write_serial(),
+            gpu_serial: self.memory_tracker.gpu_dirty_serial(),
+            frame_tick: self.frame_tick,
+            tick: cur_tick,
+            valid: true,
+        };
+    }
+
+    fn flush_vertex_bindings(&self, runtime: &mut Runtime<'_>, bindings: &mut HostBindings) {
+        if bindings.buffers.is_empty() {
+            return;
+        }
+        bindings.max_index = bindings.min_index + bindings.buffers.len() as u32;
+        runtime.bind_vertex_buffers(&self.slot_buffers, bindings);
+        *bindings = HostBindings::default();
+    }
+
+    fn bind_host_draw_indirect_buffers(&mut self, runtime: &mut Runtime<'_>) {
+        let channel_state = &channel!(self);
+        let count = channel_state.count_buffer_binding;
+        let indirect = channel_state.indirect_buffer_binding;
+        if self.current_draw_indirect.is_some_and(|params| params.include_count) {
+            self.touch_buffer(count.buffer_id);
+            self.synchronize_binding(runtime, &count);
+        }
+        self.touch_buffer(indirect.buffer_id);
+        self.synchronize_binding(runtime, &indirect);
+    }
+
+    /// `SynchronizeBuffer(buffer, binding.device_addr, binding.size)`
+    fn synchronize_binding(&mut self, runtime: &mut Runtime<'_>, binding: &Binding) -> bool {
+        self.synchronize_buffer(
+            runtime,
+            binding.buffer_id,
+            binding.device_addr,
+            binding.size,
+            OwedReader::Bind,
+            true,
+        )
+    }
+
+    fn bind_host_transform_feedback_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+    ) {
+        if maxwell3d.regs.transform_feedback_enabled == 0 {
+            return;
+        }
+        let mut host_bindings = HostBindings::default();
+        for index in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS as usize {
+            let binding = channel!(self).transform_feedback_buffers[index];
+            let control = &maxwell3d.regs.transform_feedback.controls[index];
+            let has_layout = control.varying_count != 0 || control.stride != 0;
+
+            let mut host_buffer = NULL_BUFFER_ID;
+            let mut offset = 0;
+            let mut size = 0;
+
+            if has_layout && binding.buffer_id != NULL_BUFFER_ID && binding.size != 0 {
+                let Binding { buffer_id, device_addr, .. } = binding;
+                self.touch_buffer(buffer_id);
+                size = u64::from(binding.size);
+                self.synchronize_binding(runtime, &binding);
+                self.mark_written_buffer(runtime, buffer_id, device_addr, binding.size, false);
+                let buffer = &mut self.slot_buffers[buffer_id];
+                offset = u64::from(buffer.offset(device_addr));
+                buffer.mark_usage(runtime, offset, size);
+                host_buffer = buffer_id;
+            }
+
+            host_bindings.buffers.push(host_buffer);
+            host_bindings.offsets.push(offset);
+            host_bindings.sizes.push(size);
+        }
+        runtime.bind_transform_feedback_buffers(&self.slot_buffers, &mut host_bindings);
+    }
+}
+
+/// The uniform, storage and texture buffers of a draw or a dispatch, bound.
+impl BufferCache {
+    fn bind_host_graphics_uniform_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        stage: usize,
+    ) {
+        for index in enabled_bits(channel!(self).enabled_uniform_buffer_masks[stage]) {
+            self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
+        }
+    }
+
+    /// Marks a uniform buffer binding as one of the stream buffer.
+    fn note_fast_bound_uniform(&mut self, stage: usize, binding_index: u32, size: u32) {
+        let channel_state = &mut channel!(self);
+        channel_state.fast_bound_uniform_buffers[stage] |= 1 << binding_index;
+        channel_state.uniform_buffer_binding_sizes[stage][binding_index as usize] = size;
+    }
+
+    fn bind_host_graphics_uniform_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        stage: usize,
+        index: u32,
+        binding_index: u32,
+        mut needs_bind: bool,
+    ) {
+        let slot = index as usize;
+        channel!(self).uniform_cache_shots[0] += 1;
+        let binding = channel!(self).uniform_buffers[stage][slot];
+        let sizes = channel!(self).uniform_buffer_sizes.as_ref().expect("the pipeline set them");
+        let shader_size = sizes[stage][slot];
+        // Banks 24-31 (the root tables; NVN2 keeps push constants in table 0) are read from bank
+        // 17, which such games do not bind: stream the tables' current words, one after another, as
+        // that buffer.
+        if index == 17 && maxwell3d.root_tables.loaded && binding.size == 0 {
+            let words = maxwell3d.root_tables.tables.as_flattened();
+            let size = shader_size;
+            let serial = maxwell3d.root_tables.serial;
+            let cache = &self.root_tables_stream_cache;
+            if cache.engine == Some(self.current_channel_id)
+                && cache.size >= size
+                && cache.serial == serial
+                && stream_uniform_slot_alive(runtime, &cache.reference, cache.tick)
+            {
+                runtime.rebind_stream_uniform(&cache.reference, size);
+            } else {
+                let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, size);
+                span.fill(0);
+                for (out, word) in span.chunks_mut(4).zip(words) {
+                    out.copy_from_slice(&word.to_le_bytes()[..out.len()]);
+                }
+                self.root_tables_stream_cache = RootTablesStreamCache {
+                    reference: runtime.last_stream_uniform_ref(),
+                    engine: Some(self.current_channel_id),
+                    serial,
+                    tick: runtime.current_tick(),
+                    size,
+                };
+            }
+            self.note_fast_bound_uniform(stage, binding_index, size);
+            return;
+        }
+        let Binding { device_addr, buffer_id, .. } = binding;
+        let size = binding.size.min(shader_size);
+        let bytes = u64::from(size);
+        let has_host_buffer = buffer_id != NULL_BUFFER_ID;
+        // Native programs keep tables next to their code in a 64 KiB bank read with indirect
+        // offsets. Writes to that memory can go unnoticed by the memory tracker, leaving stale host
+        // contents, so upload such a bank again once per frame.
+        let native_bank = shader_size == 0x10000 && has_host_buffer && size != 0;
+        let mut verify_kept = false;
+        // Nothing below changes what is owed before the last use of this.
+        let range_owes = runtime.nx2_owes(device_addr, bytes);
+        // Unnoticed writes would reach a kept bank too: those stream as before.
+        // A range with GPU-written list words owed in it streams: they go over the stream
+        // (Nx2ListIndirect).
+        if self.uniform_range_kept(stage, index, device_addr, size) && !native_bank && !range_owes {
+            let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
+            if self.ubo_keep_verify {
+                // Only the ranges rebind_kept_uniform would bind again: the others are streamed.
+                if kept_uniform_matches(reuse, runtime, stage, index, device_addr, size) {
+                    self.uniform_keep.verified += 1;
+                    verify_kept = true;
+                    if !kept_uniform_holds(
+                        reuse,
+                        &self.device_memory,
+                        stage,
+                        index,
+                        device_addr,
+                        size,
+                    ) {
+                        if self.uniform_keep.mismatches < 16 {
+                            eprintln!(
+                                "Uniform keep verify: stage {stage} slot {index} at \
+                                 {device_addr:#x}+{size:#x} changed since the previous draw"
+                            );
+                        }
+                        self.uniform_keep.mismatches += 1;
+                    }
+                }
+            } else if rebind_kept_uniform(reuse, runtime, stage, index, device_addr, size) {
+                self.note_fast_bound_uniform(stage, binding_index, size);
+                self.uniform_keep.kept += 1;
+                return;
+            }
+        }
+        self.uniform_keep.clean[stage] &= !(1 << index);
+        // A kept range binds a stream allocation, not the buffer: the buffer is touched once it is
+        // read.
+        let mut touch = self.uniform_touches[stage][slot];
+        self.touch_buffer_once(&mut touch, buffer_id);
+        self.uniform_touches[stage][slot] = touch;
+        let may_be_gpu_modified = nx2::nx2_may_be_gpu_written(device_addr, bytes);
+        let mut use_fast_buffer = has_host_buffer
+            && size <= channel!(self).uniform_buffer_skip_cache_size
+            && (!may_be_gpu_modified
+                || !self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
+                || !self.gpu_modified_ranges.intersects(device_addr, bytes));
+        let mut offset = 0;
+        if !use_fast_buffer && has_host_buffer {
+            offset = self.slot_buffers[buffer_id].offset(device_addr);
+            let alignment = runtime.get_uniform_buffer_alignment();
+            use_fast_buffer = alignment > 1 && offset % alignment != 0;
+        }
+        if use_fast_buffer {
+            self.note_fast_bound_uniform(stage, binding_index, size);
+            // Stream buffer path to avoid stalling on non-Nvidia drivers or Vulkan
+            let mut streamed = false;
+            // The same bytes as this slot's previous bind, in the same command buffer: bind that
+            // stream allocation again instead of allocating and copying (uniform_stream_reuse).
+            // EDEN_NX2_UBOREUSE=0 turns it off.
+            if uniform_stream_reuse_enabled() && !range_owes {
+                let mut kept_size = size;
+                let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
+                streamed = bind_small_uniform_reusing(
+                    reuse,
+                    runtime,
+                    &self.device_memory,
+                    stage,
+                    index,
+                    binding_index,
+                    device_addr,
+                    size,
+                    self.ubo_keep_verify,
+                    Some(&mut kept_size),
+                );
+                if streamed {
+                    self.uniform_keep.clean[stage] |= 1 << index;
+                    self.uniform_keep.ranges[stage][slot] = (device_addr, kept_size);
+                    self.uniform_keep.streamed_binds += 1;
+                }
+            }
+            if !streamed {
+                self.stream_uniform(
+                    runtime,
+                    stage,
+                    binding_index,
+                    device_addr,
+                    size,
+                    OwedReader::GraphicsUniform,
+                );
+            }
+            return;
+        }
+        // Classic cached path
+        let mut native_uploaded_full = false;
+        if native_bank
+            && (device_addr < self.last_native_indirect_begin
+                || device_addr + bytes > self.last_native_indirect_end)
+        {
+            native_uploaded_full = self.upload_native_bank(
+                runtime,
+                buffer_id,
+                device_addr,
+                size,
+                may_be_gpu_modified,
+            );
+        }
+        if verify_kept {
+            if self.uniform_keep.mismatches < 16 {
+                eprintln!(
+                    "Uniform keep verify: stage {stage} slot {index} at \
+                     {device_addr:#x}+{size:#x} is no longer streamed"
+                );
+            }
+            self.uniform_keep.mismatches += 1;
+        }
+        let mut bind_memo = self.uniform_bind_memo[stage][slot];
+        let bind_memo_hit = !native_uploaded_full
+            && has_host_buffer
+            && !range_owes
+            && self.bind_memo_sync_hit(&mut bind_memo, buffer_id, device_addr, size);
+        if bind_memo_hit {
+            if native_bank && self.device_memory.is_range_cached(device_addr, size as usize) {
+                bind_memo.native_checked = true;
+            }
+            channel!(self).uniform_cache_hits[0] += 1;
+        } else {
+            let ext_cpu_before = self.memory_tracker.external_cpu_dirty_serial();
+            let tracked_before = self.memory_tracker.tracked_write_serial();
+            let native_checked;
+            if native_uploaded_full {
+                self.shader_read_pages.mark(device_addr, bytes);
+                self.patch_owed(
+                    runtime,
+                    buffer_id,
+                    device_addr,
+                    size,
+                    offset,
+                    OwedReader::GraphicsUniform,
+                );
+                native_checked = true;
+            } else {
+                if self.synchronize_buffer(
+                    runtime,
+                    buffer_id,
+                    device_addr,
+                    size,
+                    OwedReader::GraphicsUniform,
+                    true,
+                ) {
+                    channel!(self).uniform_cache_hits[0] += 1;
+                }
+                native_checked =
+                    native_bank && self.device_memory.is_range_cached(device_addr, size as usize);
+            }
+            if has_host_buffer {
+                self.bind_memo_note(
+                    runtime,
+                    &mut bind_memo,
+                    buffer_id,
+                    device_addr,
+                    size,
+                    ext_cpu_before,
+                    tracked_before,
+                    false,
+                    range_owes,
+                    native_checked,
+                );
+            }
+        }
+        // Skip binding if it's not needed and if the bound buffer is not the fast version
+        // This exists to avoid instances where the fast buffer is bound and a GPU write happens
+        needs_bind |= self.has_fast_uniform_buffer_bound(stage, binding_index);
+        if !needs_bind {
+            self.uniform_bind_memo[stage][slot] = bind_memo;
+            return;
+        }
+        let cur_tick = runtime.current_tick();
+        let buffer = &mut self.slot_buffers[buffer_id];
+        if !bind_memo_hit || !bind_memo.usage_marked || bind_memo.tick != cur_tick {
+            buffer.mark_usage(runtime, u64::from(offset), bytes);
+            if has_host_buffer && bind_memo.valid {
+                bind_memo.tick = cur_tick;
+                bind_memo.usage_marked = true;
+            }
+        }
+        self.uniform_bind_memo[stage][slot] = bind_memo;
+        runtime.bind_uniform_buffer(buffer, offset, size);
+        channel!(self).fast_bound_uniform_buffers[stage] &= !(1 << binding_index);
+    }
+
+    /// Binds a uniform buffer by copying guest memory to the stream buffer. GPU-written list words
+    /// owed there go over their placeholders (Nx2ListIndirect).
+    fn stream_uniform(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        stage: usize,
+        binding_index: u32,
+        device_addr: DAddr,
+        size: u32,
+        reader: OwedReader,
+    ) {
+        let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, size);
+        self.device_memory.read_block_unsafe(device_addr, &mut span[..size as usize]);
+        let stream = runtime.last_stream_uniform_ref();
+        runtime.nx2_patch_owed(
+            &self.device_memory,
+            device_addr,
+            size,
+            stream.buffer,
+            u64::from(stream.offset),
+            reader,
+        );
+    }
+
+    /// `Nx2PatchOwed` for a range of a buffer. Whether it copied any.
+    fn patch_owed(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        buffer_id: BufferId,
+        device_addr: DAddr,
+        size: u32,
+        offset: u32,
+        reader: OwedReader,
+    ) -> bool {
+        let buffer = &mut self.slot_buffers[buffer_id];
+        let offset = u64::from(offset);
+        let patched = runtime.nx2_patch_owed(
+            &self.device_memory,
+            device_addr,
+            size,
+            buffer.handle(),
+            offset,
+            reader,
+        );
+        if patched {
+            buffer.mark_usage(runtime, offset, u64::from(size));
+        }
+        patched
+    }
+
+    /// The block of `bind_host_graphics_uniform_buffer` that uploads what this frame has not
+    /// uploaded yet of a bank read with indirect offsets. Whether all of it was uploaded whole
+    /// (`native_uploaded_full`).
+    fn upload_native_bank(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        buffer_id: BufferId,
+        device_addr: DAddr,
+        size: u32,
+        may_be_gpu_modified: bool,
+    ) -> bool {
+        let req_end = device_addr + u64::from(size);
+        let mut cursor = device_addr;
+        let mut uncovered = Vec::new();
+        self.native_indirect_uniforms_this_frame.for_each_in_range(
+            device_addr,
+            u64::from(size),
+            |lower, upper| {
+                if cursor < lower {
+                    uncovered.push((cursor, lower));
+                }
+                cursor = cursor.max(upper);
+            },
+        );
+        if cursor < req_end {
+            uncovered.push((cursor, req_end));
+        }
+        if uncovered.is_empty() {
+            self.last_native_indirect_begin = device_addr;
+            self.last_native_indirect_end = req_end;
+            return false;
+        }
+        if may_be_gpu_modified
+            && self.memory_tracker.is_region_gpu_modified(device_addr, u64::from(size))
+        {
+            return false;
+        }
+        let buffer = &self.slot_buffers[buffer_id];
+        let buf_end = buffer.cpu_addr() + buffer.size_bytes() as u64;
+        let creation_id = buffer.get_creation_id();
+        let mut total_uploaded = 0;
+        let mut covered_bytes = 0;
+        let mut largest = 0;
+        let mut upload_copies = std::mem::take(&mut self.upload_copies);
+        upload_copies.clear();
+        let mut uploaded_chunks = Vec::new();
+        for &(sub_begin, sub_end) in &uncovered {
+            let target_end = align_up(sub_end, DEVICE_PAGESIZE).min(buf_end);
+            let mut mapped_end = sub_begin;
+            while mapped_end < target_end && !self.device_memory.is_range_unbacked_zero(mapped_end, 1)
+            {
+                mapped_end += DEVICE_PAGESIZE - (mapped_end & DEVICE_PAGEMASK);
+            }
+            mapped_end = mapped_end.min(target_end);
+            if mapped_end <= sub_begin {
+                self.native_indirect_uniforms_this_frame.add(sub_begin, sub_end - sub_begin);
+                continue;
+            }
+            let chunk = mapped_end - sub_begin;
+            if may_be_gpu_modified && self.memory_tracker.is_region_gpu_modified(sub_begin, chunk) {
+                continue;
+            }
+            let mut hash_unchanged = false;
+            let mut chunk_hash = None;
+            if !may_be_gpu_modified {
+                let cpu_mod = self.memory_tracker.is_region_cpu_modified(sub_begin, chunk);
+                let mut bytes = vec![0; chunk as usize];
+                self.device_memory.read_block_unsafe(sub_begin, &mut bytes);
+                let hash = hash_bytes(&bytes);
+                chunk_hash = Some(hash);
+                hash_unchanged = !cpu_mod
+                    && self.native_indirect_hashes.get(&sub_begin).is_some_and(|entry| {
+                        entry.size == chunk
+                            && entry.creation_id == creation_id
+                            && entry.hash == hash
+                    });
+            }
+            if !hash_unchanged {
+                upload_copies.push(BufferCopy {
+                    src_offset: total_uploaded,
+                    dst_offset: u64::from(self.slot_buffers[buffer_id].offset(sub_begin)),
+                    size: chunk as usize,
+                });
+                uploaded_chunks.push((sub_begin, chunk));
+                total_uploaded += chunk;
+                largest = chunk.max(largest);
+                if let Some(hash) = chunk_hash {
+                    if self.native_indirect_hashes.len() >= 2048 {
+                        self.native_indirect_hashes.clear();
+                    }
+                    self.native_indirect_hashes
+                        .insert(sub_begin, NativeBankHash { size: chunk, hash, creation_id });
+                }
+            }
+            covered_bytes += chunk;
+            self.native_indirect_uniforms_this_frame.add(sub_begin, chunk);
+            if mapped_end < sub_end {
+                self.native_indirect_uniforms_this_frame.add(mapped_end, sub_end - mapped_end);
+            }
+        }
+        if total_uploaded != 0 {
+            self.upload_memory(runtime, buffer_id, total_uploaded, largest, &mut upload_copies);
+            if !may_be_gpu_modified {
+                for (chunk_begin, chunk_size) in uploaded_chunks {
+                    let clear_begin = align_up(chunk_begin, DEVICE_PAGESIZE);
+                    let clear_end = align_down(chunk_begin + chunk_size, DEVICE_PAGESIZE);
+                    if clear_end > clear_begin {
+                        let clear_size = clear_end - clear_begin;
+                        let _ = self.memory_tracker.for_each_dirty_upload_range(
+                            clear_begin,
+                            clear_size,
+                            |_, _| {},
+                        );
+                    }
+                }
+            }
+        }
+        self.upload_copies = upload_copies;
+        self.last_native_indirect_begin = device_addr;
+        self.last_native_indirect_end = req_end;
+        !may_be_gpu_modified
+            && total_uploaded != 0
+            && uncovered.len() == 1
+            && uncovered[0].0 == device_addr
+            && covered_bytes >= u64::from(size)
+            && device_addr & DEVICE_PAGEMASK == 0
+            && covered_bytes & DEVICE_PAGEMASK == 0
+            && self.device_memory.is_range_cached(device_addr, size as usize)
+    }
+
+    fn segments_mut(&mut self, compute: bool) -> &mut Vec<MultiRangeSegment> {
+        if compute { &mut self.compute_segments } else { &mut self.graphics_segments }
+    }
+
+    fn refresh_multi_range_segments(&mut self, runtime: &mut Runtime<'_>, compute: bool) {
+        let prefer_sparse = runtime.prefers_sparse_sources();
+        let _ = refresh_multi_range_segments(
+            self,
+            |cache| cache.segments_mut(compute),
+            |cache, id| cache.slot_buffers.contains(id),
+            |cache, address, size| cache.find_buffer(runtime, address, size, prefer_sparse),
+        );
+    }
+
+    /// The first segment and the number of segments of a binding (none: one buffer holds it), which
+    /// the caller stores in it: finding their buffers may change the channel's bindings.
+    fn resolve_multi_range_storage(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        binding: Binding,
+        is_written: bool,
+        compute: bool,
+    ) -> (u32, u16) {
+        if binding.known_single_range || binding.gpu_addr == 0 || binding.size == 0 {
+            return (0, 0);
+        }
+        // A range contained within a single 4 KiB GPU page can never span multiple segments.
+        if u64::from(binding.size) <= DEVICE_PAGESIZE - (binding.gpu_addr & DEVICE_PAGEMASK) {
+            return (0, 0);
+        }
+        if is_written && !runtime.prefers_sparse_sources() {
+            return (0, 0);
+        }
+        // Ranges found in one segment, until a map changes: the query is a hash lookup, for every
+        // storage binding of every draw.
+        let map_serial = gpu_memory::map_serial(gpu_memory);
+        let memory = Some(gpu_memory::get_id(gpu_memory));
+        let sr_idx =
+            ((binding.gpu_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+        let memo = &mut self.single_ranges[sr_idx];
+        if memo.memory == memory
+            && memo.map_serial == map_serial
+            && memo.gpu_addr == binding.gpu_addr
+            && binding.size <= memo.size
+        {
+            return (0, 0);
+        }
+        let found = self.virtual_ranges.query(gpu_memory, binding.gpu_addr, binding.size);
+        if found.len() < 2 {
+            // No segments also means a gap: a shorter range at the address may still be split.
+            if found.len() == 1 {
+                *memo = SingleRangeMemo {
+                    memory,
+                    map_serial,
+                    gpu_addr: binding.gpu_addr,
+                    size: binding.size,
+                };
+            }
+            return (0, 0);
+        }
+        let segments = found.clone();
+        let first = self.segments_mut(compute).len();
+        let prefer_sparse = runtime.prefers_sparse_sources();
+        for segment in &segments {
+            let buffer_id =
+                self.find_buffer(runtime, segment.device_addr, segment.size, prefer_sparse);
+            if !buffer_id.is_valid() {
+                self.segments_mut(compute).truncate(first);
+                return (0, 0);
+            }
+            self.segments_mut(compute).push(MultiRangeSegment {
+                buffer_id,
+                device_addr: segment.device_addr,
+                size: segment.size,
+            });
+        }
+        let Ok(count) = u16::try_from(segments.len()) else {
+            self.segments_mut(compute).truncate(first);
+            return (0, 0);
+        };
+        (first as u32, count)
+    }
+
+    fn bind_multi_range_storage(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        binding: &Binding,
+        is_written: bool,
+        compute: bool,
+        mut write_mark_limit: u64,
+    ) -> bool {
+        let pool = if compute { &self.compute_segments } else { &self.graphics_segments };
+        let Some(segments) = self.live_segments(binding, pool).map(<[_]>::to_vec) else {
+            return false;
+        };
+        let key = ((gpu_memory::get_id(gpu_memory) as u64) << 48) ^ binding.gpu_addr;
+        runtime.reset_multi_range();
+        for segment in segments {
+            let MultiRangeSegment { buffer_id, device_addr, size } = segment;
+            self.touch_buffer(buffer_id);
+            self.synchronize_buffer(runtime, buffer_id, device_addr, size, OwedReader::Bind, true);
+            let buffer = &mut self.slot_buffers[buffer_id];
+            let offset = buffer.offset(device_addr);
+            buffer.mark_usage(runtime, u64::from(offset), u64::from(size));
+            if is_written && write_mark_limit != 0 {
+                // write_mark_limit: the native write mark (bind_compute_storage_buffer), spread
+                // over the segments in order.
+                let mark = u64::from(size).min(write_mark_limit) as u32;
+                self.mark_written_buffer(runtime, buffer_id, device_addr, mark, false);
+                if write_mark_limit != !0 {
+                    write_mark_limit -= u64::from(mark);
+                }
+            }
+            runtime.push_multi_range_source(&self.slot_buffers[buffer_id], offset, size);
+        }
+        bind_fresh_multi_range_storage(runtime, key, is_written)
+    }
+
+    fn bind_host_graphics_storage_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+    ) {
+        for index in enabled_bits(channel!(self).enabled_storage_buffers[stage]) {
+            let slot = index as usize;
+            let channel_state = &channel!(self);
+            let binding = channel_state.storage_buffers[stage][slot];
+            let is_written = (channel_state.written_storage_buffers[stage] >> index) & 1 != 0;
+            if self.bind_multi_range_storage(runtime, gpu_memory, &binding, is_written, false, !0) {
+                continue;
+            }
+            let mut memo = self.storage_bind_memo[stage][slot];
+            let mark = if is_written { binding.size } else { 0 };
+            self.bind_host_storage_buffer(
+                runtime,
+                &binding,
+                &mut memo,
+                OwedReader::Bind,
+                is_written,
+                mark,
+                false,
+            );
+            self.storage_bind_memo[stage][slot] = memo;
+            let offset = self.slot_buffers[binding.buffer_id].offset(binding.device_addr);
+            let buffer = &self.slot_buffers[binding.buffer_id];
+            runtime.bind_storage_buffer(buffer, offset, binding.size, is_written);
+        }
+    }
+
+    /// What binding a storage buffer and a compute uniform buffer do alike in the C++ before the
+    /// runtime binds it: the memo, or the synchronization, the usage and the write mark.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_host_storage_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        binding: &Binding,
+        memo: &mut BindMemo,
+        reader: OwedReader,
+        is_written: bool,
+        mark: u32,
+        needs_sync: bool,
+    ) {
+        let &Binding { buffer_id, device_addr, size, .. } = binding;
+        let bytes = u64::from(size);
+        let offset = u64::from(self.slot_buffers[buffer_id].offset(device_addr));
+        let has_memo = !is_written && buffer_id != NULL_BUFFER_ID;
+        if has_memo
+            && !runtime.nx2_owes(device_addr, bytes)
+            && self.bind_memo_sync_hit(memo, buffer_id, device_addr, size)
+        {
+            let cur_tick = runtime.current_tick();
+            if !memo.usage_marked || memo.tick != cur_tick {
+                self.slot_buffers[buffer_id].mark_usage(runtime, offset, bytes);
+                memo.tick = cur_tick;
+                memo.usage_marked = true;
+            }
+            return;
+        }
+        let ext_cpu_before = self.memory_tracker.external_cpu_dirty_serial();
+        let tracked_before = self.memory_tracker.tracked_write_serial();
+        self.touch_buffer(buffer_id);
+        self.synchronize_buffer(runtime, buffer_id, device_addr, size, reader, true);
+        self.slot_buffers[buffer_id].mark_usage(runtime, offset, bytes);
+        if mark != 0 {
+            self.mark_written_buffer(runtime, buffer_id, device_addr, mark, needs_sync);
+        } else if has_memo {
+            let owes = runtime.nx2_owes(device_addr, bytes);
+            self.bind_memo_note(
+                runtime,
+                memo,
+                buffer_id,
+                device_addr,
+                size,
+                ext_cpu_before,
+                tracked_before,
+                true,
+                owes,
+                false,
+            );
+        }
+    }
+
+    fn bind_host_graphics_texture_buffers(&mut self, runtime: &mut Runtime<'_>, stage: usize) {
+        for index in enabled_bits(channel!(self).enabled_texture_buffers[stage]) {
+            let channel_state = &channel!(self);
+            let binding = channel_state.texture_buffers[stage][index as usize];
+            let is_written = (channel_state.written_texture_buffers[stage] >> index) & 1 != 0;
+            self.bind_host_texture_buffer(runtime, &binding, is_written);
+        }
+    }
+
+    fn bind_host_texture_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        binding: &TextureBufferBinding,
+        is_written: bool,
+    ) {
+        let Binding { buffer_id, device_addr, size, .. } = binding.binding;
+        self.synchronize_binding(runtime, binding);
+        if is_written {
+            self.mark_written_buffer(runtime, buffer_id, device_addr, size, false);
+        }
+        let buffer = &mut self.slot_buffers[buffer_id];
+        let offset = buffer.offset(device_addr);
+        buffer.mark_usage(runtime, u64::from(offset), u64::from(size));
+        runtime.bind_texture_buffer(buffer, offset, size, binding.format);
+    }
+
+    fn bind_host_compute_uniform_buffers(&mut self, runtime: &mut Runtime<'_>) {
+        for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
+            let slot = index as usize;
+            let channel_state = &channel!(self);
+            let mut binding = channel_state.compute_uniform_buffers[slot];
+            let sizes = channel_state.compute_uniform_buffer_sizes.as_ref();
+            binding.size = binding.size.min(sizes.expect("the pipeline set them")[slot]);
+            let skip_cache_size = channel_state.uniform_buffer_skip_cache_size;
+            let Binding { buffer_id, device_addr, size, .. } = binding;
+            let bytes = u64::from(size);
+            let has_host_buffer = buffer_id != NULL_BUFFER_ID;
+            let offset =
+                if has_host_buffer { self.slot_buffers[buffer_id].offset(device_addr) } else { 0 };
+            let alignment = runtime.get_uniform_buffer_alignment();
+            let needs_alignment_stream =
+                has_host_buffer && alignment > 1 && offset % alignment != 0;
+            // Small buffers the GPU has not written are streamed, as graphics ones are:
+            // synchronizing them made every dispatch re-protect pages an inline upload had just
+            // unprotected.
+            const MAX_COMPUTE_STREAM: u32 = 16384;
+            let gpu_mod = nx2::nx2_may_be_gpu_written(device_addr, bytes)
+                && self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
+                && self.gpu_modified_ranges.intersects(device_addr, bytes);
+            let use_fast_buffer = needs_alignment_stream
+                || (has_host_buffer
+                    && size <= MAX_COMPUTE_STREAM
+                    && !gpu_mod
+                    && (size <= skip_cache_size
+                        || self.memory_tracker.is_region_cpu_modified(device_addr, bytes)));
+            if use_fast_buffer {
+                self.shader_read_pages.mark(device_addr, bytes);
+                self.stream_uniform(
+                    runtime,
+                    0,
+                    0,
+                    device_addr,
+                    size,
+                    OwedReader::ComputeUniform,
+                );
+                continue;
+            }
+
+            let mut memo = self.compute_uniform_bind_memo[slot];
+            self.bind_host_storage_buffer(
+                runtime,
+                &binding,
+                &mut memo,
+                OwedReader::ComputeUniform,
+                false,
+                0,
+                false,
+            );
+            self.compute_uniform_bind_memo[slot] = memo;
+            runtime.bind_uniform_buffer(&self.slot_buffers[buffer_id], offset, size);
+        }
+    }
+
+    fn bind_host_compute_storage_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        for index in enabled_bits(channel!(self).enabled_compute_storage_buffers) {
+            let slot = index as usize;
+            let channel_state = &channel!(self);
+            let binding = channel_state.compute_storage_buffers[slot];
+            let is_written = (channel_state.written_compute_storage_buffers >> index) & 1 != 0;
+            // A native program's binding is min(layout, 8 MiB) because its pointer has no size, and
+            // marking all of it GPU-written defers the CPU's later writes to those pages. Mark only
+            // what bind_compute_storage_buffer worked out the dispatch can write; the binding keeps
+            // its size so the shader can still read all of it.
+            let native = (channel_state.native_compute_storage_buffers >> index) & 1 != 0;
+            let write_mark_limit = if native {
+                u64::from(channel_state.compute_storage_write_marks[slot])
+            } else {
+                !0
+            };
+            if self.bind_multi_range_storage(
+                runtime,
+                gpu_memory,
+                &binding,
+                is_written,
+                true,
+                write_mark_limit,
+            ) {
+                continue;
+            }
+            let mark =
+                if is_written { u64::from(binding.size).min(write_mark_limit) as u32 } else { 0 };
+            let mut memo = self.compute_storage_bind_memo[slot];
+            self.bind_host_storage_buffer(
+                runtime,
+                &binding,
+                &mut memo,
+                OwedReader::Bind,
+                is_written,
+                mark,
+                true,
+            );
+            self.compute_storage_bind_memo[slot] = memo;
+            let buffer = &self.slot_buffers[binding.buffer_id];
+            let offset = buffer.offset(binding.device_addr);
+            runtime.bind_storage_buffer(buffer, offset, binding.size, is_written);
+        }
+    }
+
+    fn bind_host_compute_texture_buffers(&mut self, runtime: &mut Runtime<'_>) {
+        for index in enabled_bits(channel!(self).enabled_compute_texture_buffers) {
+            let channel_state = &channel!(self);
+            let binding = channel_state.compute_texture_buffers[index as usize];
+            let is_written = (channel_state.written_compute_texture_buffers >> index) & 1 != 0;
+            self.bind_host_texture_buffer(runtime, &binding, is_written);
+        }
+    }
+}
+
+/// The buffers of the bindings, found.
+impl BufferCache {
+    fn do_update_graphics_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        is_indexed: bool,
+        skip_storage_update: bool,
+    ) {
+        if !skip_storage_update {
+            self.graphics_segments.clear();
+        }
+        self.buffer_operations(runtime, |cache, runtime| {
+            if is_indexed {
+                cache.update_index_buffer(runtime, maxwell3d, gpu_memory);
+            }
+            cache.update_vertex_buffers(runtime, maxwell3d, gpu_memory);
+            cache.update_transform_feedback_buffers(runtime, maxwell3d, gpu_memory);
+            for stage in 0..STAGES {
+                cache.update_uniform_buffers(runtime, stage);
+            }
+            if !skip_storage_update {
+                for stage in 0..STAGES {
+                    cache.update_storage_buffers(runtime, gpu_memory, stage);
+                }
+            }
+            if cache.has_any_graphics_texture_buffers() {
+                for stage in 0..STAGES {
+                    cache.update_texture_buffers(runtime, stage);
+                }
+            }
+            if cache.current_draw_indirect.is_some() {
+                cache.update_draw_indirect(runtime, gpu_memory);
+            }
+            if !skip_storage_update {
+                cache.refresh_multi_range_segments(runtime, false);
+            }
+        });
+    }
+
+    fn do_update_compute_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        self.compute_segments.clear();
+        self.buffer_operations(runtime, |cache, runtime| {
+            cache.update_compute_uniform_buffers(runtime, gpu_memory);
+            cache.update_compute_storage_buffers(runtime, gpu_memory);
+            cache.update_compute_texture_buffers(runtime);
+            cache.refresh_multi_range_segments(runtime, true);
+        });
+    }
+
+    /// The device address of a graphics address, through the channel's page memos.
+    fn lookup_device_addr(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        gpu_addr: GPUVAddr,
+    ) -> Option<DAddr> {
+        let page = self.lookup_gpu_page_device(gpu_memory, gpu_addr & !0xfff)?;
+        Some((page & !0xfff) + (gpu_addr & 0xfff))
+    }
+
+    fn update_index_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        // We have to check for the dirty flags and index count
+        // The index count is currently changed without updating the dirty flags
+        if !*dirty_flag(maxwell3d, INDEX_BUFFER) {
+            return;
+        }
+        *dirty_flag(maxwell3d, INDEX_BUFFER) = false;
+        let draw_state = &maxwell3d.draw_manager.draw_state;
+        let index_buffer_ref = &draw_state.index_buffer;
+        if !draw_state.inline_index_draw_indexes.is_empty() {
+            let inline_index_size = draw_state.inline_index_draw_indexes.len() as u32;
+            let buffer_size = align_up(u64::from(inline_index_size), CACHING_PAGESIZE) as u32;
+            if self.inline_buffer_id == NULL_BUFFER_ID {
+                self.inline_buffer_id = self.create_buffer(runtime, 0, buffer_size, false);
+            }
+            if self.slot_buffers[self.inline_buffer_id].size_bytes() < buffer_size as usize {
+                self.delete_buffer(runtime, self.inline_buffer_id, false);
+                self.inline_buffer_id = self.create_buffer(runtime, 0, buffer_size, false);
+            }
+            channel!(self).index_buffer = Binding {
+                device_addr: 0,
+                size: inline_index_size,
+                buffer_id: self.inline_buffer_id,
+                ..Binding::default()
+            };
+            return;
+        }
+
+        let gpu_addr_begin = index_buffer_ref.start_address();
+        let gpu_addr_end = index_buffer_ref.end_address();
+        let address_size = gpu_addr_end.wrapping_sub(gpu_addr_begin) as u32;
+        let draw_size = index_buffer_ref
+            .count
+            .wrapping_add(index_buffer_ref.first)
+            .wrapping_mul(index_buffer_ref.format_size_in_bytes() as u32);
+        let size = address_size.min(draw_size);
+        if size == 0 {
+            channel!(self).index_buffer = NULL_BINDING;
+            return;
+        }
+        let Some(device_addr) = self.lookup_device_addr(gpu_memory, gpu_addr_begin) else {
+            channel!(self).index_buffer = NULL_BINDING;
+            return;
+        };
+        let current_index = &mut channel!(self).index_buffer;
+        if self.slot_buffers.holds(current_index, device_addr, size) {
+            current_index.device_addr = device_addr;
+            current_index.size = size;
+            return;
+        }
+        let buffer_id = self.find_buffer(runtime, device_addr, size, false);
+        channel!(self).index_buffer =
+            Binding { device_addr, size, buffer_id, ..Binding::default() };
+    }
+
+    fn update_vertex_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        if !*dirty_flag(maxwell3d, VERTEX_BUFFERS) {
+            return;
+        }
+        *dirty_flag(maxwell3d, VERTEX_BUFFERS) = false;
+
+        for index in enabled_bits(dirty_vertex_buffers(maxwell3d)) {
+            self.update_vertex_buffer(runtime, maxwell3d, gpu_memory, index);
+        }
+    }
+
+    fn update_vertex_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        index: u32,
+    ) {
+        let slot = index as usize;
+        if !*dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) {
+            return;
+        }
+        let array = maxwell3d.regs.vertex_streams[slot];
+        if array.enable() == 0 {
+            // Nothing binds a disabled stream (bind_host_vertex_buffers takes the enabled ones), so
+            // its flag stayed set and every later change of another stream resolved it again.
+            *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = false;
+            channel!(self).vertex_buffers[slot] = NULL_BINDING;
+            self.update_vertex_buffer_slot(index, NULL_BINDING);
+            return;
+        }
+        let gpu_addr_begin = array.address();
+        let native_size = maxwell3d.regs.native_vertex_stream_size(slot);
+        assert!(
+            !NATIVE || native_size <= u64::from(u32::MAX),
+            "Native vertex stream exceeds supported 32-bit buffer size"
+        );
+        let gpu_addr_end = if NATIVE {
+            gpu_addr_begin + native_size
+        } else {
+            maxwell3d.regs.vertex_stream_limits[slot].address() + 1
+        };
+        // TODO: Analyze stride and number of vertices
+        let mut size = gpu_addr_end.wrapping_sub(gpu_addr_begin) as u32;
+        let device_addr = if size == 0 {
+            None
+        } else {
+            self.lookup_device_addr(gpu_memory, gpu_addr_begin)
+        };
+        let Some(device_addr) = device_addr else {
+            channel!(self).vertex_buffers[slot] = NULL_BINDING;
+            self.update_vertex_buffer_slot(index, NULL_BINDING);
+            return;
+        };
+        // IsWithinGPUAddressRange
+        const ADDRESS_SPACE_SIZE: u64 = 1 << 40;
+        if gpu_addr_end >= ADDRESS_SPACE_SIZE || size >= 64 << 20 {
+            size = gpu_memory::max_continuous_range(gpu_memory, gpu_addr_begin, size as usize)
+                as u32;
+        }
+        let current_vb = &mut channel!(self).vertex_buffers[slot];
+        if self.slot_buffers.holds(current_vb, device_addr, size) {
+            current_vb.device_addr = device_addr;
+            current_vb.size = size;
+            let binding = *current_vb;
+            self.update_vertex_buffer_slot(index, binding);
+            return;
+        }
+        let buffer_id = self.find_buffer(runtime, device_addr, size, false);
+        let binding = Binding { device_addr, size, buffer_id, ..Binding::default() };
+        channel!(self).vertex_buffers[slot] = binding;
+        self.update_vertex_buffer_slot(index, binding);
+    }
+
+    fn update_draw_indirect(&mut self, runtime: &mut Runtime<'_>, gpu_memory: &dyn EngineState) {
+        let Some(params) = self.current_draw_indirect else { return };
+        if params.include_count {
+            let binding =
+                self.indirect_binding(runtime, gpu_memory, params.count_start_address, 4);
+            channel!(self).count_buffer_binding = binding;
+        }
+        let binding = self.indirect_binding(
+            runtime,
+            gpu_memory,
+            params.indirect_start_address,
+            params.buffer_size as u32,
+        );
+        channel!(self).indirect_buffer_binding = binding;
+    }
+
+    fn indirect_binding(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        gpu_addr: GPUVAddr,
+        size: u32,
+    ) -> Binding {
+        let Some(device_addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) else {
+            return NULL_BINDING;
+        };
+        let buffer_id = self.find_buffer(runtime, device_addr, size, false);
+        Binding { device_addr, size, buffer_id, ..Binding::default() }
+    }
+
+    fn update_uniform_buffers(&mut self, runtime: &mut Runtime<'_>, stage: usize) {
+        let channel_state = &channel!(self);
+        let unresolved = channel_state.enabled_uniform_buffer_masks[stage]
+            & channel_state.unresolved_uniform_buffers[stage];
+        for index in enabled_bits(unresolved) {
+            let channel_state = &mut channel!(self);
+            channel_state.unresolved_uniform_buffers[stage] &= !(1 << index);
+            let binding = channel_state.uniform_buffers[stage][index as usize];
+            if binding.buffer_id.is_valid() {
+                // Already updated
+                continue;
+            }
+            // Resolve buffer
+            let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
+            channel!(self).uniform_buffers[stage][index as usize].buffer_id = buffer_id;
+        }
+    }
+
+    fn update_storage_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+    ) {
+        let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
+        for index in enabled_bits(channel!(self).enabled_storage_buffers[stage]) {
+            let slot = index as usize;
+            // Resolve buffer
+            let binding = channel!(self).storage_buffers[stage][slot];
+            if !binding.buffer_id.is_valid() || should_sync {
+                let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
+                channel!(self).storage_buffers[stage][slot].buffer_id = buffer_id;
+            }
+            let is_written =
+                (channel!(self).written_storage_buffers[stage] >> index) & 1 != 0;
+            let (first, count) =
+                self.resolve_multi_range_storage(runtime, gpu_memory, binding, is_written, false);
+            let binding = &mut channel!(self).storage_buffers[stage][slot];
+            binding.segment_first = first;
+            binding.segment_count = count;
+        }
+    }
+
+    fn update_texture_buffers(&mut self, runtime: &mut Runtime<'_>, stage: usize) {
+        for index in enabled_bits(channel!(self).enabled_texture_buffers[stage]) {
+            let binding = channel!(self).texture_buffers[stage][index as usize];
+            let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
+            channel!(self).texture_buffers[stage][index as usize].buffer_id = buffer_id;
+        }
+    }
+
+    fn update_transform_feedback_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        if maxwell3d.regs.transform_feedback_enabled == 0 {
+            return;
+        }
+        for index in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
+            self.update_transform_feedback_buffer(runtime, maxwell3d, gpu_memory, index);
+        }
+    }
+
+    fn update_transform_feedback_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        index: u32,
+    ) {
+        let binding = &maxwell3d.regs.transform_feedback.buffers[index as usize];
+        let gpu_addr = binding.address().wrapping_add_signed(i64::from(binding.start_offset));
+        let size = binding.size as u32;
+        let new_binding = if binding.enable == 0 || size == 0 {
+            NULL_BINDING
+        } else {
+            self.indirect_binding(runtime, gpu_memory, gpu_addr, size)
+        };
+        channel!(self).transform_feedback_buffers[index as usize] = new_binding;
+    }
+
+    fn update_compute_uniform_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        let launch_desc = self.compute_launch;
+        let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
+        for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
+            let slot = index as usize;
+            let mut device_addr = 0;
+            let mut size = 0;
+            if (launch_desc.const_buffer_enable_mask >> index) & 1 != 0 {
+                let cbuf = &launch_desc.const_buffer_config[slot];
+                if let Some(addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, cbuf.address) {
+                    device_addr = addr;
+                    size = cbuf.size;
+                }
+            }
+            let binding = &mut channel!(self).compute_uniform_buffers[slot];
+            if binding.buffer_id.is_valid()
+                && !should_sync
+                && binding.device_addr == device_addr
+                && binding.size == size
+            {
+                continue;
+            }
+            *binding = Binding { device_addr, size, ..NULL_BINDING };
+            let buffer_id = self.find_buffer(runtime, device_addr, size, false);
+            channel!(self).compute_uniform_buffers[slot].buffer_id = buffer_id;
+        }
+    }
+
+    fn update_compute_storage_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
+        for index in enabled_bits(channel!(self).enabled_compute_storage_buffers) {
+            let slot = index as usize;
+            // Resolve buffer
+            let binding = channel!(self).compute_storage_buffers[slot];
+            if !binding.buffer_id.is_valid() || should_sync {
+                let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
+                channel!(self).compute_storage_buffers[slot].buffer_id = buffer_id;
+            }
+            let is_written = (channel!(self).written_compute_storage_buffers >> index) & 1 != 0;
+            let (first, count) =
+                self.resolve_multi_range_storage(runtime, gpu_memory, binding, is_written, true);
+            let binding = &mut channel!(self).compute_storage_buffers[slot];
+            binding.segment_first = first;
+            binding.segment_count = count;
+        }
+    }
+
+    fn update_compute_texture_buffers(&mut self, runtime: &mut Runtime<'_>) {
+        for index in enabled_bits(channel!(self).enabled_compute_texture_buffers) {
+            let binding = channel!(self).compute_texture_buffers[index as usize];
+            let buffer_id = self.find_buffer(runtime, binding.device_addr, binding.size, false);
+            channel!(self).compute_texture_buffers[index as usize].buffer_id = buffer_id;
+        }
+    }
+
+    /// `needs_sync`: a dispatch's write, which `can_reorder_upload` and the gathered copies of
+    /// several ranges ask the tick of.
+    fn mark_written_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        buffer_id: BufferId,
+        device_addr: DAddr,
+        size: u32,
+        needs_sync: bool,
+    ) {
+        if needs_sync {
+            self.slot_buffers[buffer_id].set_write_tick(runtime.current_tick());
+        }
+        let (device_addr, size) = self.nx2_widen_over_owed(runtime, buffer_id, device_addr, size);
+        let bytes = u64::from(size);
+        runtime.nx2_forget_owed(device_addr, bytes);
+        // The downloads already taken over this range hold older bytes: when their fences pop they
+        // must not write them over this write's result in guest memory, nor drop the range from
+        // gpu_modified_ranges (the next fence downloads it instead).
+        for ranges in &mut self.pending_download_ranges {
+            ranges.subtract(device_addr, bytes);
+        }
+        self.outdate_read_downloads(device_addr, bytes);
+        self.note_read_back_write(device_addr, bytes);
+        self.memory_tracker.mark_region_as_gpu_modified(device_addr, bytes);
+        // is_region_gpu_modified tracks at device-page granularity: invalidate any kept uniforms on
+        // the affected pages so UniformKeep stays consistent with the stream-vs-cached path choice.
+        let gpu_page_begin = align_down(device_addr, DEVICE_PAGESIZE);
+        let gpu_page_end = align_up(device_addr + bytes, DEVICE_PAGESIZE);
+        self.note_uniform_write(gpu_page_begin, gpu_page_end - gpu_page_begin);
+        self.mark_vertex_buffers_stale(device_addr, bytes);
+        self.gpu_modified_ranges.add(device_addr, bytes);
+        // Before queue_fence_download arms read traps: guest reads skip the buffer cache on pages
+        // without the mark, and the arm is what ends a core's read area.
+        nx2::nx2_mark_gpu_written(device_addr, bytes);
+        self.queue_fence_download(device_addr, bytes);
+        self.nx2_note_list_write(buffer_id, device_addr, bytes);
+    }
+}
+
+/// `IsInBounds` for a binding that already has a buffer.
+trait Holds {
+    fn holds(&self, binding: &Binding, device_addr: DAddr, size: u32) -> bool;
+}
+
+impl Holds for crate::common::slot_vector::SlotVector<Buffer> {
+    fn holds(&self, binding: &Binding, device_addr: DAddr, size: u32) -> bool {
+        binding.buffer_id.is_valid()
+            && binding.buffer_id != NULL_BUFFER_ID
+            && ((binding.device_addr == device_addr && binding.size == size)
+                || (GPU_FENCE_BEHAVIOR != GpuFenceBehavior::Accurate
+                    && self[binding.buffer_id].is_in_bounds(device_addr, u64::from(size))))
+    }
+}
