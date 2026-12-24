@@ -7,8 +7,8 @@ How `crates/nx2-vk` uses the host's card. What the 3D engine's registers mean is
 
 It needs Vulkan 1.3 with timeline semaphores, synchronization2 and dynamic rendering, one queue for graphics and compute,
 images of 16384 x 16384 and 2048 layers, and 8 colour targets. A card that lacks something is refused, and the message
-names what is missing. Six extensions are needed, too: `VK_EXT_depth_clip_control`, `VK_EXT_extended_dynamic_state3`,
-`VK_EXT_primitive_topology_list_restart`, `VK_EXT_provoking_vertex`, `VK_EXT_vertex_attribute_divisor` and
+names what is missing. Images without a format in shaders and cube arrays are among the features. Seven extensions are needed, too: `VK_EXT_depth_clip_control`, `VK_EXT_extended_dynamic_state3`,
+`VK_EXT_primitive_topology_list_restart`, `VK_EXT_provoking_vertex`, `VK_EXT_robustness2`, `VK_EXT_vertex_attribute_divisor` and
 `VK_EXT_vertex_input_dynamic_state`. `Options::card` takes a part of a name. Without it, a card of its own comes before one inside of the
 processor, and software comes last.
 
@@ -54,7 +54,35 @@ that touches several makes them one.
 - The time in a report is taken when the card is done with the work before it, in nanoseconds. The unit is Lichii's reading.
 
 **Blocks.** Pixels lie in GOBs of 512 bytes, 8 rows of 64 bytes, and these in blocks (`tiles.rs`). From the top, the 9 bits
-of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round.
+of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round. Textures of BC7 and arrays of
+cubes whose header has the hint bit have that older order, as Lichii found.
+
+## One memory as many images
+
+An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
+memory it reads as zeros.
+
+- For each byte, at most one image has something that memory does not have. That image is written to guest memory when something else reads
+  the bytes: another image, a buffer, the front end's copies, or a flush. Then the reader loads them. This waits for the card, and
+  `VulkanRenderer::report` counts it for each image.
+- Drawing to an image makes all others over its bytes out of date.
+- A clear of all of an image drops what others inside of its bytes had.
+- A guest thread that reads memory does not see what only an image has.
+- Depth of 24 bits that the card keeps in 32 is neither loaded nor written back.
+
+## Textures, images and storage buffers
+
+- A texture and its sampler come from the two tables, by the handle in a constant buffer. The program says which kind of view it wants.
+- An entry that is not in the table, one without memory, or one of another kind than the program's reads as zeros, as in Lichii. The report
+  counts these under "seen as empty".
+- An image that a program writes counts as drawn to. It has no sRGB.
+- A storage buffer is as long as the word behind its pointer says, which is how NVN has it. Where that cannot be a size, up to 1 MiB is
+  taken. This is a guess.
+
+## Compute
+
+A launch is read from its QMD (version 3.0): grid, workgroup, shared and local memory, and the program's address. Before and after each
+launch there is a barrier for everything.
 
 ## Draws
 
@@ -93,12 +121,11 @@ same as the formula they were made with.
 
 Each of these has a line in the log when it is first needed.
 
-- Textures and storage buffers in programs, compute work, mesh shaders, tessellation, geometry programs, copies on the card, and queries
-  other than payloads and the time.
+- Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
+- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ASTC, ETC2 and A1B5G5R5 among them).
+  Arrays of textures in one binding, borders of other colours than black and white, and samplers that take the least or the most.
+- A draw that samples a target it draws to.
 - The alpha test, the depth bounds test, logic operations, stipples and alpha to coverage.
-- Loading a target with a stencil or with 24 bits of depth, and one in several pieces of memory.
-- Writing a target back, and carrying content over when memory is used in another shape. A target notices when another one was
-  drawn over its bytes, and a draw when it reads memory where a target was drawn.
 - Targets with several samples in a pixel, and volumes of depths.
 - More than one layer in a picture.
 - The size of points, and the limit of the index buffer.

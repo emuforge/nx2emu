@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{Ordering, fence};
 
-use nx2_mem::{Atomic, Fault, FaultKind};
+use nx2_mem::{AddressSpace, Atomic, Fault, FaultKind};
 use nx2_types::{PAGE_SIZE, VAddr};
 
 use super::integer::{extend, untagged};
@@ -41,11 +41,196 @@ fn ordered<T>(ordered: bool, access: impl FnOnce() -> T) -> T {
     result
 }
 
+fn load(space: &AddressSpace, address: u64, size: usize) -> Result<u128, Exit> {
+    let mut bytes = [0; 16];
+    space.copy_out(VAddr(address), &mut bytes[..size])?;
+    Ok(u128::from_le_bytes(bytes))
+}
+
+fn exchange(
+    space: &AddressSpace,
+    address: u64,
+    size: usize,
+    old: u128,
+    new: u128,
+) -> Result<u128, Exit> {
+    let at = VAddr(address);
+    Ok(match size {
+        1 => space.compare_exchange(at, old as u8, new as u8)?.into(),
+        2 => space.compare_exchange(at, old as u16, new as u16)?.into(),
+        4 => space.compare_exchange(at, old as u32, new as u32)?.into(),
+        8 => space.compare_exchange(at, old as u64, new as u64)?.into(),
+        _ => space.compare_exchange(at, old, new)?,
+    })
+}
+
+fn mark(space: &AddressSpace, address: u64, size: usize) -> Result<Exclusive, Exit> {
+    fn load<T: Atomic + Into<u128>>(space: &AddressSpace, at: u64) -> Result<Exclusive, Exit> {
+        let (value, mark) = space.load_exclusive::<T>(VAddr(at))?;
+        Ok(Exclusive { address: at, size: size_of::<T>() as u8, value: value.into(), mark })
+    }
+    match size {
+        1 => load::<u8>(space, address),
+        2 => load::<u16>(space, address),
+        4 => load::<u32>(space, address),
+        8 => load::<u64>(space, address),
+        _ => load::<u128>(space, address),
+    }
+}
+
+fn store_marked(space: &AddressSpace, marked: Exclusive, new: u128) -> Result<bool, Exit> {
+    let Exclusive { address, size, value: old, mark } = marked;
+    let at = VAddr(address);
+    Ok(match size {
+        1 => space.store_exclusive(at, mark, old as u8, new as u8)?,
+        2 => space.store_exclusive(at, mark, old as u16, new as u16)?,
+        4 => space.store_exclusive(at, mark, old as u32, new as u32)?,
+        8 => space.store_exclusive(at, mark, old as u64, new as u64)?,
+        _ => space.store_exclusive(at, mark, old, new)?,
+    })
+}
+
+/// LDXR, STXR and their pairs. `size` is of all that is marked.
+fn exclusive(space: &AddressSpace, t: &mut ThreadContext, op: Op, word: u32) -> Result<(), Exit> {
+    let pair = matches!(op, Op::Ldxp | Op::Stxp);
+    let one = 1 << bits(word, 30, 2);
+    let size = if pair { 2 * one } else { one };
+    let (first, second) = (bits(word, 0, 5), bits(word, 10, 5));
+    let (n, status) = (bits(word, 5, 5), bits(word, 16, 5));
+    let address = t.x_or_sp(n);
+    let order = bit(word, 15);
+    let half = 8 * one as u32;
+    if matches!(op, Op::Ldxr | Op::Ldxp) {
+        if pair && first == second {
+            return Err(Exit::Undefined(word));
+        }
+        aligned(address, size)?;
+        let marked = ordered(order, || mark(space, address, size))?;
+        t.exclusive = Some(marked);
+        let value = marked.value;
+        let mask = u64::MAX >> (64 - half);
+        t.set_x(first, value as u64 & mask);
+        if pair {
+            t.set_x(second, (value >> half) as u64 & mask);
+        }
+        return Ok(());
+    }
+    if status == first || pair && status == second || n != 31 && status == n {
+        return Err(Exit::Undefined(word));
+    }
+    aligned(address, size)?;
+    let mask = u128::MAX >> (128 - half);
+    let mut value = u128::from(t.x(first)) & mask;
+    if pair {
+        value |= (u128::from(t.x(second)) & mask) << half;
+    }
+    let marked = t.exclusive.filter(|e| e.address == address && usize::from(e.size) == size);
+    let done = match marked {
+        Some(marked) => ordered(order, || store_marked(space, marked, value))?,
+        None => false,
+    };
+    t.exclusive = None;
+    t.set_x(status, u64::from(!done));
+    Ok(())
+}
+
+fn compare_and_swap(
+    space: &AddressSpace,
+    t: &mut ThreadContext,
+    op: Op,
+    word: u32,
+) -> Result<(), Exit> {
+    let (s, n, register) = (bits(word, 16, 5), bits(word, 5, 5), bits(word, 0, 5));
+    let order = bit(word, 22) || bit(word, 15);
+    let address = t.x_or_sp(n);
+    if op == Op::Cas {
+        let size = 1 << bits(word, 30, 2);
+        let mask = u64::MAX >> (64 - 8 * size as u32);
+        let (old, new) = (t.x(s) & mask, t.x(register) & mask);
+        let found = ordered(order, || exchange(space, address, size, old.into(), new.into()))?;
+        t.set_x(s, found as u64);
+        return Ok(());
+    }
+    let half: u32 = if bit(word, 30) { 64 } else { 32 };
+    let mask = u128::MAX >> (128 - half);
+    let both =
+        |t: &ThreadContext, r| u128::from(t.x(r)) & mask | (u128::from(t.x(r + 1)) & mask) << half;
+    let (old, new) = (both(t, s), both(t, register));
+    let found = ordered(order, || exchange(space, address, half as usize / 4, old, new))?;
+    t.set_x(s, (found & mask) as u64);
+    t.set_x(s + 1, (found >> half) as u64);
+    Ok(())
+}
+
+fn atomic(space: &AddressSpace, t: &mut ThreadContext, word: u32) -> Result<(), Exit> {
+    let size = 1 << bits(word, 30, 2);
+    let width = 8 * size as u32;
+    let mask = u64::MAX >> (64 - width);
+    let operand = t.x(bits(word, 16, 5)) & mask;
+    let address = t.x_or_sp(bits(word, 5, 5));
+    let signed = |value| sign_extend(value, width) as i64;
+    let new = |old: u64| match bits(word, 12, 4) {
+        0 => old.wrapping_add(operand) & mask,
+        1 => old & !operand,
+        2 => old ^ operand,
+        3 => old | operand,
+        4 => {
+            if signed(old) > signed(operand) {
+                old
+            } else {
+                operand
+            }
+        }
+        5 => {
+            if signed(old) < signed(operand) {
+                old
+            } else {
+                operand
+            }
+        }
+        6 => old.max(operand),
+        7 => old.min(operand),
+        _ => operand,
+    };
+    aligned(address, size)?;
+    let mut old = load(space, address, size)? as u64;
+    loop {
+        let found = ordered(bits(word, 22, 2) != 0, || {
+            exchange(space, address, size, old.into(), new(old).into())
+        })? as u64;
+        if found == old {
+            break;
+        }
+        old = found;
+    }
+    t.set_x(bits(word, 0, 5), old);
+    Ok(())
+}
+
+/// Does an exclusive access, or one that reads and writes in one step.
+///
+/// # Errors
+/// What the instruction ends with when it cannot be done. Then nothing has changed.
+///
+/// # Panics
+/// `op` is another operation.
+pub fn atomic_access(
+    space: &AddressSpace,
+    t: &mut ThreadContext,
+    op: Op,
+    word: u32,
+) -> Result<(), Exit> {
+    match op {
+        Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp => exclusive(space, t, op, word),
+        Op::Cas | Op::Casp => compare_and_swap(space, t, op, word),
+        Op::AtomicOp => atomic(space, t, word),
+        _ => panic!("{op:?} is no such access"),
+    }
+}
+
 impl Interpreter {
     fn load(&self, address: u64, size: usize) -> Result<u128, Exit> {
-        let mut bytes = [0; 16];
-        self.space.copy_out(VAddr(address), &mut bytes[..size])?;
-        Ok(u128::from_le_bytes(bytes))
+        load(&self.space, address, size)
     }
 
     fn store(&self, address: u64, size: usize, value: u128) -> Result<(), Exit> {
@@ -58,43 +243,6 @@ impl Interpreter {
             self.space.check(VAddr(address), bytes.len(), FaultKind::Write)?;
         }
         Ok(self.space.copy_in(VAddr(address), bytes)?)
-    }
-
-    fn exchange(&self, address: u64, size: usize, old: u128, new: u128) -> Result<u128, Exit> {
-        let at = VAddr(address);
-        Ok(match size {
-            1 => self.space.compare_exchange(at, old as u8, new as u8)?.into(),
-            2 => self.space.compare_exchange(at, old as u16, new as u16)?.into(),
-            4 => self.space.compare_exchange(at, old as u32, new as u32)?.into(),
-            8 => self.space.compare_exchange(at, old as u64, new as u64)?.into(),
-            _ => self.space.compare_exchange(at, old, new)?,
-        })
-    }
-
-    fn mark(&self, address: u64, size: usize) -> Result<Exclusive, Exit> {
-        fn load<T: Atomic + Into<u128>>(cpu: &Interpreter, at: u64) -> Result<Exclusive, Exit> {
-            let (value, mark) = cpu.space.load_exclusive::<T>(VAddr(at))?;
-            Ok(Exclusive { address: at, size: size_of::<T>() as u8, value: value.into(), mark })
-        }
-        match size {
-            1 => load::<u8>(self, address),
-            2 => load::<u16>(self, address),
-            4 => load::<u32>(self, address),
-            8 => load::<u64>(self, address),
-            _ => load::<u128>(self, address),
-        }
-    }
-
-    fn store_marked(&self, marked: Exclusive, new: u128) -> Result<bool, Exit> {
-        let Exclusive { address, size, value: old, mark } = marked;
-        let at = VAddr(address);
-        Ok(match size {
-            1 => self.space.store_exclusive(at, mark, old as u8, new as u8)?,
-            2 => self.space.store_exclusive(at, mark, old as u16, new as u16)?,
-            4 => self.space.store_exclusive(at, mark, old as u32, new as u32)?,
-            8 => self.space.store_exclusive(at, mark, old as u64, new as u64)?,
-            _ => self.space.store_exclusive(at, mark, old, new)?,
-        })
     }
 
     /// The access of a load or store of one X or W register.
@@ -164,119 +312,6 @@ impl Interpreter {
         if write_back {
             t.set_x_or_sp(n, after);
         }
-        Ok(())
-    }
-
-    /// LDXR, STXR and their pairs. `size` is of all that is marked.
-    fn exclusive(&self, t: &mut ThreadContext, op: Op, word: u32) -> Result<(), Exit> {
-        let pair = matches!(op, Op::Ldxp | Op::Stxp);
-        let one = 1 << bits(word, 30, 2);
-        let size = if pair { 2 * one } else { one };
-        let (first, second) = (bits(word, 0, 5), bits(word, 10, 5));
-        let (n, status) = (bits(word, 5, 5), bits(word, 16, 5));
-        let address = t.x_or_sp(n);
-        let order = bit(word, 15);
-        let half = 8 * one as u32;
-        if matches!(op, Op::Ldxr | Op::Ldxp) {
-            if pair && first == second {
-                return Err(Exit::Undefined(word));
-            }
-            aligned(address, size)?;
-            let marked = ordered(order, || self.mark(address, size))?;
-            t.exclusive = Some(marked);
-            let value = marked.value;
-            let mask = u64::MAX >> (64 - half);
-            t.set_x(first, value as u64 & mask);
-            if pair {
-                t.set_x(second, (value >> half) as u64 & mask);
-            }
-            return Ok(());
-        }
-        if status == first || pair && status == second || n != 31 && status == n {
-            return Err(Exit::Undefined(word));
-        }
-        aligned(address, size)?;
-        let mask = u128::MAX >> (128 - half);
-        let mut value = u128::from(t.x(first)) & mask;
-        if pair {
-            value |= (u128::from(t.x(second)) & mask) << half;
-        }
-        let marked = t.exclusive.filter(|e| e.address == address && usize::from(e.size) == size);
-        let done = match marked {
-            Some(marked) => ordered(order, || self.store_marked(marked, value))?,
-            None => false,
-        };
-        t.exclusive = None;
-        t.set_x(status, u64::from(!done));
-        Ok(())
-    }
-
-    fn compare_and_swap(&self, t: &mut ThreadContext, op: Op, word: u32) -> Result<(), Exit> {
-        let (s, n, register) = (bits(word, 16, 5), bits(word, 5, 5), bits(word, 0, 5));
-        let order = bit(word, 22) || bit(word, 15);
-        let address = t.x_or_sp(n);
-        if op == Op::Cas {
-            let size = 1 << bits(word, 30, 2);
-            let mask = u64::MAX >> (64 - 8 * size as u32);
-            let (old, new) = (t.x(s) & mask, t.x(register) & mask);
-            let found = ordered(order, || self.exchange(address, size, old.into(), new.into()))?;
-            t.set_x(s, found as u64);
-            return Ok(());
-        }
-        let half: u32 = if bit(word, 30) { 64 } else { 32 };
-        let mask = u128::MAX >> (128 - half);
-        let both = |t: &ThreadContext, r| {
-            u128::from(t.x(r)) & mask | (u128::from(t.x(r + 1)) & mask) << half
-        };
-        let (old, new) = (both(t, s), both(t, register));
-        let found = ordered(order, || self.exchange(address, half as usize / 4, old, new))?;
-        t.set_x(s, (found & mask) as u64);
-        t.set_x(s + 1, (found >> half) as u64);
-        Ok(())
-    }
-
-    fn atomic(&self, t: &mut ThreadContext, word: u32) -> Result<(), Exit> {
-        let size = 1 << bits(word, 30, 2);
-        let width = 8 * size as u32;
-        let mask = u64::MAX >> (64 - width);
-        let operand = t.x(bits(word, 16, 5)) & mask;
-        let address = t.x_or_sp(bits(word, 5, 5));
-        let signed = |value| sign_extend(value, width) as i64;
-        let new = |old: u64| match bits(word, 12, 4) {
-            0 => old.wrapping_add(operand) & mask,
-            1 => old & !operand,
-            2 => old ^ operand,
-            3 => old | operand,
-            4 => {
-                if signed(old) > signed(operand) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            5 => {
-                if signed(old) < signed(operand) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            6 => old.max(operand),
-            7 => old.min(operand),
-            _ => operand,
-        };
-        aligned(address, size)?;
-        let mut old = self.load(address, size)? as u64;
-        loop {
-            let found = ordered(bits(word, 22, 2) != 0, || {
-                self.exchange(address, size, old.into(), new(old).into())
-            })? as u64;
-            if found == old {
-                break;
-            }
-            old = found;
-        }
-        t.set_x(bits(word, 0, 5), old);
         Ok(())
     }
 
@@ -386,9 +421,9 @@ impl Interpreter {
         let imm9 = sign_extend(bits(word, 12, 9).into(), 9);
         let literal = t.pc.wrapping_add(sign_extend(bits(word, 5, 19).into(), 19) << 2);
         match op {
-            Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp => self.exclusive(t, op, word)?,
-            Op::Cas | Op::Casp => self.compare_and_swap(t, op, word)?,
-            Op::AtomicOp => self.atomic(t, word)?,
+            Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp | Op::Cas | Op::Casp | Op::AtomicOp => {
+                atomic_access(&self.space, t, op, word)?;
+            }
             Op::Ldar => {
                 let (address, size) = (t.x_or_sp(n), 1 << bits(word, 30, 2));
                 aligned(address, size)?;

@@ -176,7 +176,7 @@ impl Machine {
                 self.stop(Stopped::Exited);
                 None
             }
-            0x08 => one(self.create_thread(x).map(u64::from)),
+            0x08 => one(self.create_thread(x, id).map(u64::from)),
             0x09 => done(self.start_thread(word(0), id)),
             0x0a => {
                 if let Some(id) = self.threads.exit(core, now) {
@@ -306,7 +306,7 @@ impl Machine {
         check(good, INVALID_PRIORITY)
     }
 
-    fn create_thread(&mut self, x: &[u64; 31]) -> Result<u32> {
+    fn create_thread(&mut self, x: &[u64; 31], current: ThreadId) -> Result<u32> {
         let core = match x[5] as i32 {
             PROCESS_CORE => self.process.core as i32,
             core => core,
@@ -315,7 +315,7 @@ impl Machine {
         let core = core.ok_or(INVALID_CORE)?;
         self.check_priority(x[4] as i32)?;
         let (entry, register, stack) = (x[1], x[2], x[3]);
-        let (_, handle) = self.process.create_thread(
+        let (id, handle) = self.process.create_thread(
             &mut self.threads,
             entry,
             register,
@@ -323,6 +323,11 @@ impl Machine {
             x[4] as i32,
             core,
         )?;
+        // It takes over how numbers are rounded, and the flags (Lichii, `KThread::CloneFpuStatus`).
+        let parent = self.threads.get(current).context.as_ref().expect("it is off its core");
+        let (fpcr, fpsr) = (parent.fpcr, parent.fpsr);
+        let context = self.threads.get_mut(id).context.as_mut().expect("it does not run");
+        (context.fpcr, context.fpsr) = (fpcr, fpsr);
         Ok(handle)
     }
 

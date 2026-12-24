@@ -22,6 +22,9 @@ const DISABLE_COUNT: u64 = 0x100;
 /// Where the kernel says that it held an interruption back.
 const INTERRUPT_FLAG: u64 = 0x102;
 
+/// Where the kernel says what a thread adds to the system counter to get the time that it ran.
+const CPU_TIME: u64 = 0x108;
+
 /// The process with its threads, under the kernel's lock.
 pub struct Machine {
     pub config: Config,
@@ -98,6 +101,13 @@ impl Machine {
         }
     }
 
+    /// Tells a thread that just got the core how long it ran before (Lichii, `KThread::UpdateTlsThreadCpuTime`).
+    fn tell_cpu_time(&self, id: ThreadId, now: u64) {
+        let thread = self.threads.get(id);
+        let value = thread.ticks.wrapping_sub(now);
+        let _ = self.process.memory.space.write(thread.storage.add(CPU_TIME), value);
+    }
+
     /// Does what a core came back for.
     fn handle(&mut self, core: usize, id: ThreadId, exit: Exit) {
         let context = self.threads.get(id).context.as_ref().expect("it is off its core");
@@ -150,6 +160,9 @@ pub fn run_core(
         };
         if std::mem::take(&mut waited) {
             m.threads.hand_over_watch();
+        }
+        if m.threads.turn(core, now) == 0 {
+            m.tell_cpu_time(id, now);
         }
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
         drop(m);

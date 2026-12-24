@@ -1,10 +1,7 @@
-//! Images that are drawn to, by the address of their first byte.
+//! Images: targets and textures, by the address of their first byte.
 //!
-//! A target is loaded from guest memory when it is new, and again when something else than a draw or a clear has written its
-//! bytes.
-//!
-//! Not done yet: a target is not written back to guest memory, and memory that is used as two different targets does not
-//! carry its content over. The renderer logs each.
+//! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
+//! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
 use std::ops::Range;
 
@@ -13,7 +10,7 @@ use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
 use crate::format;
-use crate::gpu::{Error, Named};
+use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::tiles::Tiles;
@@ -33,21 +30,62 @@ pub struct Shape {
     pub layers: u32,
     /// It is a volume.
     pub volume: bool,
+    /// Levels, each half as large as the one before it.
+    pub levels: u32,
     /// How its pixels lie in memory.
     pub tiles: Tiles,
+    /// Of a depth of 24 bits with a stencil: the stencil is in the low byte.
+    pub low_stencil: bool,
+    /// The image keeps every bit that memory has. A depth of 24 bits in one of 32 does not.
+    pub is_exact: bool,
 }
 
-/// The part of an image that a view shows.
+/// A part of an image that is in one piece of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct View {
-    format: vk::Format,
-    first: u32,
-    layers: u32,
+pub struct Piece {
+    /// How many bytes of the image are in front of it.
+    pub start: u64,
+    /// Where it is. `None` where there is no memory: that reads as zeros, and what is written there is lost.
+    pub at: Option<u64>,
+    pub size: u64,
+}
+
+impl Piece {
+    fn bytes(&self) -> Option<Range<u64>> {
+        self.at.map(|at| at..at + self.size)
+    }
+    fn place(&self) -> Range<usize> {
+        self.start as usize..(self.start + self.size) as usize
+    }
+}
+
+/// Whether an image with the pieces `all` has those of one that starts at the same place.
+fn starts_with(all: &[Piece], some: &[Piece]) -> bool {
+    all.len() >= some.len()
+        && all.iter().zip(some).enumerate().all(|(index, (a, b))| {
+            let is_last = index + 1 == some.len();
+            a.at == b.at && (a.size == b.size || is_last && a.size >= b.size)
+        })
+}
+
+/// The part of an image that a view shows, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    pub format: vk::Format,
+    pub kind: vk::ImageViewType,
+    pub aspects: vk::ImageAspectFlags,
+    pub first_layer: u32,
+    pub layers: u32,
+    pub first_level: u32,
+    pub levels: u32,
+    pub swizzle: [vk::ComponentSwizzle; 4],
 }
 
 /// A target.
 pub struct Target {
     pub shape: Shape,
+    /// Where its bytes are.
+    pieces: Vec<Piece>,
     pub image: vk::Image,
     part: Part,
     views: Vec<(View, vk::ImageView)>,
@@ -68,40 +106,71 @@ pub struct Targets {
 }
 
 /// A number for a target in the list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Index(usize);
 
-/// What happened when a target was looked up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Found {
-    /// Nothing else was drawn over its bytes since it was last used.
-    Alone,
-    /// Another target was drawn to over some of its bytes since it was last used, or before it was made. Its own pixels
-    /// are not what the console has there.
-    Alias,
-}
-
 impl Shape {
-    /// The bytes of a row, without what is between rows.
-    fn row(&self) -> u32 {
+    /// The width, height and slices of a level.
+    fn level(&self, level: u32) -> [u32; 3] {
+        let slices = if self.volume { self.layers } else { 1 };
+        [self.width, self.height, slices].map(|size| (size >> level).max(1))
+    }
+
+    /// The bytes of a row of a level without what is between rows, how many rows there are, and the blocks.
+    fn rows(&self, level: u32) -> (u32, u32, Tiles) {
         // In memory a depth of 24 bits with its stencil has 4 bytes, and one of 32 bits 8.
         let bytes = match self.format {
             vk::Format::D32_SFLOAT_S8_UINT => 8,
             vk::Format::S8_UINT => 1,
             format => format::pixel_bytes(format, vk::ImageAspectFlags::COLOR),
         };
-        self.width * bytes
+        let [width, height, slices] = self.level(level);
+        let block = format::block(self.format);
+        let rows = height.div_ceil(block);
+        let row = width.div_ceil(block) * bytes;
+        let mut tiles = self.tiles;
+        // A level that is not larger than one block has no wider rows.
+        if row <= 64 << tiles.wide || rows <= 8 << tiles.height || slices < 1 << tiles.depth {
+            tiles.wide = 0;
+        }
+        if self.levels > 1 {
+            tiles = tiles.level(rows, slices);
+        }
+        (row, rows, tiles)
+    }
+
+    /// Bytes of a level of one layer, or of the volume.
+    fn level_bytes(&self, level: u32) -> u64 {
+        let (row, rows, tiles) = self.rows(level);
+        tiles.size(row, rows, self.level(level)[2])
     }
 
     /// Bytes of one layer, or of the volume.
     fn layer(&self) -> u64 {
-        let slices = if self.volume { self.layers } else { 1 };
-        self.tiles.size(self.row(), self.height, slices)
+        (0..self.levels).map(|level| self.level_bytes(level)).sum()
     }
 
-    /// Bytes from one layer to the next.
-    fn step(&self) -> u64 {
-        if self.tiles.layer == 0 { self.layer() } else { self.tiles.layer }
+    /// Bytes from one layer to the next. Without a word on it, a layer starts with a block.
+    pub fn step(&self) -> u64 {
+        if self.tiles.layer != 0 {
+            return self.tiles.layer;
+        }
+        if self.tiles.wide != 0 {
+            let Tiles { height, depth, wide, .. } = self.tiles;
+            return self.layer().next_multiple_of(512 << (height + depth + wide));
+        }
+        let (_, rows, _) = self.rows(0);
+        let tiles = self.tiles.level(rows, self.level(0)[2]);
+        self.layer().next_multiple_of(512 << (tiles.height + tiles.depth))
+    }
+
+    /// The same, with a word on whether the card keeps the depths of a format number bit by bit.
+    pub fn kept_by(self, gpu: &Gpu, number: u32) -> Self {
+        let is_exact = match number {
+            0x14..=0x16 => gpu.depth_format(number) == format::depth(number).first().copied(),
+            _ => true,
+        };
+        Self { is_exact, ..self }
     }
 
     /// The bytes it takes in memory.
@@ -110,30 +179,74 @@ impl Shape {
         self.at.0..self.at.0 + self.step() * more + self.layer()
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        let (a, b) = (self.bytes(), other.bytes());
-        a.start < b.end && b.start < a.end
+    /// Whether an image of this shape can stand for one of `other`.
+    fn has(&self, other: &Self) -> bool {
+        let tiles = |shape: &Self| Tiles { layer: 0, ..shape.tiles };
+        let layers = if self.volume {
+            self.layers == other.layers
+        } else {
+            self.layers >= other.layers && (other.layers == 1 || self.step() == other.step())
+        };
+        let levels = self.levels == other.levels
+            || self.levels > other.levels && {
+                // With several levels, the first one can have smaller blocks.
+                self.rows(0) == other.rows(0)
+            };
+        (self.format, self.width, self.height, self.volume, self.low_stencil)
+            == (other.format, other.width, other.height, other.volume, other.low_stencil)
+            && tiles(self) == tiles(other)
+            && layers
+            && levels
     }
 }
 
 impl Targets {
-    /// The target of this shape. It counts as drawn to. A new one has nothing yet.
-    pub fn get(&mut self, recorder: &mut Recorder, shape: Shape) -> Result<(Index, Found), Error> {
+    /// The image of this shape. It counts as used. A new one has nothing yet.
+    pub fn get(
+        &mut self,
+        recorder: &mut Recorder,
+        shape: Shape,
+        pieces: Vec<Piece>,
+    ) -> Result<Index, Error> {
         self.count += 1;
-        if let Some(index) = self.list.iter().position(|target| target.shape == shape) {
-            let last = std::mem::replace(&mut self.list[index].drawn, self.count);
-            let newer = |target: &Target| {
-                target.shape != shape && target.drawn > last && target.shape.overlaps(&shape)
-            };
-            let found = if self.list.iter().any(newer) { Found::Alias } else { Found::Alone };
-            return Ok((Index(index), found));
+        let is_it =
+            |target: &Target| target.shape.has(&shape) && starts_with(&target.pieces, &pieces);
+        let known = self.list.iter().position(is_it);
+        let index = match known {
+            Some(index) => index,
+            None => {
+                self.list.push(Target::new(recorder, shape, pieces)?);
+                self.list.len() - 1
+            }
+        };
+        self.list[index].drawn = self.count;
+        Ok(Index(index))
+    }
+
+    /// The images that have something in this range that memory does not have.
+    pub fn newer(&self, range: &Range<u64>) -> Vec<Index> {
+        (0..self.list.len())
+            .filter(|&i| self.list[i].only_here && self.list[i].touches(range))
+            .map(Index)
+            .collect()
+    }
+
+    /// The bytes that memory does not have.
+    pub fn only_here(&self) -> Vec<Range<u64>> {
+        self.list.iter().filter(|t| t.only_here).flat_map(Target::ranges).collect()
+    }
+
+    /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
+    /// something that memory does not have.
+    pub fn draw_to(&mut self, index: Index) {
+        let ranges = self.list[index.0].ranges();
+        for (at, target) in self.list.iter_mut().enumerate() {
+            if at == index.0 {
+                target.only_here = true;
+            } else if ranges.iter().any(|range| target.touches(range)) {
+                target.stale = true;
+            }
         }
-        let alias = self.list.iter().any(|target| target.shape.overlaps(&shape));
-        let mut target = Target::new(recorder, shape)?;
-        target.drawn = self.count;
-        self.list.push(target);
-        let found = if alias { Found::Alias } else { Found::Alone };
-        Ok((Index(self.list.len() - 1), found))
     }
 
     /// The target.
@@ -146,15 +259,10 @@ impl Targets {
         let colour =
             |target: &Target| format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR;
         (0..self.list.len())
-            .filter(|&i| self.list[i].shape.at == at && colour(&self.list[i]))
+            .filter(|&i| self.list[i].pieces[0].at == Some(at.0) && colour(&self.list[i]))
+            .filter(|&i| format::block(self.list[i].shape.format) == 1)
             .max_by_key(|&i| self.list[i].drawn)
             .map(Index)
-    }
-
-    /// Whether the range has bytes that are newer in a target than in memory.
-    pub fn has_newer(&self, at: PAddr, size: u64) -> bool {
-        let range = at.0..at.0 + size;
-        self.list.iter().any(|target| target.only_here && target.touches(&range))
     }
 
     /// Memory of the range was written, and not by drawing.
@@ -245,20 +353,28 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
 }
 
 impl Target {
-    fn new(recorder: &mut Recorder, shape: Shape) -> Result<Self, Error> {
+    fn new(recorder: &mut Recorder, shape: Shape, pieces: Vec<Piece>) -> Result<Self, Error> {
+        use vk::FormatFeatureFlags as F;
         use vk::ImageUsageFlags as U;
-        let colour = format::aspects(shape.format) == vk::ImageAspectFlags::COLOR;
-        let attachment = if colour { U::COLOR_ATTACHMENT } else { U::DEPTH_STENCIL_ATTACHMENT };
-        let srgb = match shape.format {
-            vk::Format::R8G8B8A8_UNORM => Some(vk::Format::R8G8B8A8_SRGB),
-            vk::Format::B8G8R8A8_UNORM => Some(vk::Format::B8G8R8A8_SRGB),
-            _ => None,
-        };
+        let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
+        for (feature, more) in [
+            (F::SAMPLED_IMAGE, U::SAMPLED),
+            (F::STORAGE_IMAGE, U::STORAGE),
+            (F::COLOR_ATTACHMENT, U::COLOR_ATTACHMENT),
+            (F::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT),
+        ] {
+            if recorder.gpu.supports(shape.format, feature) {
+                usage |= more;
+            }
+        }
+        let srgb = format::srgb(shape.format);
         let formats = [shape.format, srgb.unwrap_or(shape.format)];
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
         let mut flags = vk::ImageCreateFlags::empty();
         if shape.volume {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        } else if shape.width == shape.height && shape.layers >= 6 {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         let (kind, depth, layers) = if shape.volume {
             (vk::ImageType::TYPE_3D, shape.layers, 1)
@@ -269,11 +385,11 @@ impl Target {
             .image_type(kind)
             .format(shape.format)
             .extent(vk::Extent3D { width: shape.width, height: shape.height, depth })
-            .mip_levels(1)
+            .mip_levels(shape.levels)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(attachment | U::TRANSFER_SRC | U::TRANSFER_DST);
+            .usage(usage);
         if srgb.is_some() {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             info = info.push_next(&mut list);
@@ -281,17 +397,58 @@ impl Target {
         let (image, part) = image(recorder, &info.flags(flags))?;
         let layout = vk::ImageLayout::UNDEFINED;
         let views = Vec::new();
-        Ok(Self { shape, image, part, views, layout, drawn: 0, stale: true, only_here: false })
+        Ok(Self {
+            shape,
+            pieces,
+            image,
+            part,
+            views,
+            layout,
+            drawn: 0,
+            stale: true,
+            only_here: false,
+        })
     }
 
     fn touches(&self, range: &Range<u64>) -> bool {
+        let is_in = |bytes: Range<u64>| bytes.start < range.end && range.start < bytes.end;
+        self.pieces.iter().filter_map(Piece::bytes).any(is_in)
+    }
+
+    /// The memory that it is in.
+    pub fn ranges(&self) -> Vec<Range<u64>> {
+        self.pieces.iter().filter_map(Piece::bytes).collect()
+    }
+
+    /// Its bytes from memory.
+    fn read_memory(
+        &self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+    ) -> Result<Vec<u8>, Error> {
         let bytes = self.shape.bytes();
-        bytes.start < range.end && range.start < bytes.end
+        let mut memory = vec![0; (bytes.end - bytes.start) as usize];
+        for piece in &self.pieces {
+            if let Some(at) = piece.at {
+                buffers.read(recorder, PAddr(at), &mut memory[piece.place()])?;
+            }
+        }
+        Ok(memory)
     }
 
     /// Whether memory has newer bytes than the image.
     pub fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    /// Memory has just got what is in it.
+    pub fn is_current(&mut self) {
+        self.stale = false;
+    }
+
+    /// Something else is about to write all of its bytes.
+    pub fn drop_content(&mut self) {
+        (self.only_here, self.stale) = (false, true);
     }
 
     /// All of it is about to be written, so that nothing has to be loaded.
@@ -300,49 +457,160 @@ impl Target {
         self.layout = vk::ImageLayout::UNDEFINED;
     }
 
+    /// The aspects as copies have them, each with the bytes of a pixel. `None` when memory cannot be read or written yet.
+    fn planes(&self) -> Option<Vec<(vk::ImageAspectFlags, u32)>> {
+        use vk::ImageAspectFlags as A;
+        let aspects = format::aspects(self.shape.format);
+        // A depth of 24 bits that the card keeps in 32 has other bytes.
+        self.shape.is_exact.then(|| match self.shape.format {
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
+                vec![(A::DEPTH, 4), (A::STENCIL, 1)]
+            }
+            _ => vec![(aspects, 0)],
+        })
+    }
+
+    /// Each level of each layer or slice: level, layer, and where the layer starts in memory.
+    fn parts(&self) -> Vec<(u32, u32, u64)> {
+        let shape = &self.shape;
+        let mut start = 0;
+        let mut parts = Vec::new();
+        for level in 0..shape.levels {
+            let layers = if shape.volume { shape.level(level)[2] } else { shape.layers };
+            parts.extend((0..layers).map(|layer| {
+                let more = if shape.volume { 0 } else { shape.step() * u64::from(layer) };
+                (level, layer, start + more)
+            }));
+            start += shape.level_bytes(level);
+        }
+        parts
+    }
+
     /// Loads it from memory. It gives `false`, and the image is black when it was new, for a format whose bytes the card
     /// has in another order.
     pub fn load(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
-        let Shape { format, width, height, layers, volume, tiles, .. } = self.shape;
-        let aspects = format::aspects(format);
-        self.stale = false;
-        let is_plain = aspects == vk::ImageAspectFlags::COLOR
-            || matches!(format, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT);
-        if !is_plain {
+        let Some(planes) = self.planes() else {
+            self.stale = false;
             if self.layout == vk::ImageLayout::UNDEFINED {
                 self.blacken(recorder)?;
             }
             return Ok(false);
-        }
-        self.only_here = false;
-        let (row, bytes) = (self.shape.row(), self.shape.bytes());
-        let mut memory = vec![0; (bytes.end - bytes.start) as usize];
-        buffers.read(recorder, self.shape.at, &mut memory)?;
+        };
+        let memory = self.read_memory(recorder, buffers)?;
+        self.stale = false;
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
-        for layer in 0..layers {
-            let start = if volume { 0 } else { (self.shape.step() * u64::from(layer)) as usize };
-            let from = &memory[start..start + self.shape.layer() as usize];
-            let slice = if volume { layer } else { 0 };
-            let size = u64::from(row) * u64::from(height);
-            let (buffer, offset) =
-                recorder.upload(size, |to| tiles.rows(from, to, row, height, slice))?;
-            let part = vk::ImageSubresourceLayers::default()
-                .aspect_mask(aspects)
-                .base_array_layer(if volume { 0 } else { layer })
-                .layer_count(1);
-            let copy = [vk::BufferImageCopy::default()
-                .buffer_offset(offset)
-                .image_subresource(part)
-                .image_offset(vk::Offset3D { x: 0, y: 0, z: slice as i32 })
-                .image_extent(vk::Extent3D { width, height, depth: 1 })];
-            let commands = recorder.commands()?;
-            let device = &recorder.gpu.device;
-            // SAFETY: the buffer and the image live until the commands are done, the image is in `layout`, and the buffer
-            // has all rows of this layer from `offset` on.
-            unsafe { device.cmd_copy_buffer_to_image(commands, buffer, self.image, layout, &copy) };
+        for (level, layer, start) in self.parts() {
+            let (row, rows, tiles) = self.shape.rows(level);
+            let size = u64::from(row) * u64::from(rows);
+            let from = &memory[start as usize..];
+            let slice = if self.shape.volume { layer } else { 0 };
+            for &(aspect, one) in &planes {
+                let (buffer, offset) = if one == 0 {
+                    recorder.upload(size, |to| tiles.rows(from, to, row, rows, slice))?
+                } else {
+                    let mut pixels = vec![0; size as usize];
+                    tiles.rows(from, &mut pixels, row, rows, slice);
+                    let count = self.shape.level(level)[..2].iter().product::<u32>();
+                    recorder.upload(u64::from(count * one), |to| self.split(&pixels, to, aspect))?
+                };
+                let copy = [self.copy(level, layer, aspect).buffer_offset(offset)];
+                let commands = recorder.commands()?;
+                let device = &recorder.gpu.device;
+                // SAFETY: the buffer and the image live until the commands are done, the image is in `layout`, and the
+                // buffer has all rows of this part from `offset` on.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(commands, buffer, self.image, layout, &copy);
+                }
+            }
         }
         Ok(true)
+    }
+
+    /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
+    pub fn store(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
+        let Some(planes) = self.planes() else { return Ok(false) };
+        let mut memory = self.read_memory(recorder, buffers)?;
+        self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
+        for (level, layer, start) in self.parts() {
+            let (row, rows, tiles) = self.shape.rows(level);
+            let slice = if self.shape.volume { layer } else { 0 };
+            let mut pixels = vec![0; row as usize * rows as usize];
+            for &(aspect, one) in &planes {
+                let count = self.shape.level(level)[..2].iter().product::<u32>();
+                let size = if one == 0 { pixels.len() as u64 } else { u64::from(count * one) };
+                let copy = [self.copy(level, layer, aspect)];
+                let (image, layout) = (self.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                let plane = recorder.read_back(size, |device, commands, to| {
+                    // SAFETY: the image lives until the commands are done and is in this layout, and `to` has room.
+                    unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
+                })?;
+                if one == 0 { pixels = plane } else { self.join(&plane, &mut pixels, aspect) }
+            }
+            tiles.put_rows(&pixels, &mut memory[start as usize..], row, rows, slice);
+        }
+        for piece in &self.pieces {
+            if let Some(at) = piece.at {
+                buffers.write(recorder, PAddr(at), &memory[piece.place()])?;
+            }
+        }
+        self.only_here = false;
+        Ok(true)
+    }
+
+    /// The place of a level of a layer in a copy.
+    fn copy(&self, level: u32, layer: u32, aspect: vk::ImageAspectFlags) -> vk::BufferImageCopy {
+        let [width, height, _] = self.shape.level(level);
+        let (slice, layer) = if self.shape.volume { (layer as i32, 0) } else { (0, layer) };
+        vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(level)
+                    .base_array_layer(layer)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: slice })
+            .image_extent(vk::Extent3D { width, height, depth: 1 })
+    }
+
+    /// The bytes of a pixel in memory, and which of them are the depth's and the stencil's.
+    fn places(&self) -> (usize, Range<usize>, usize) {
+        match (self.shape.format, self.shape.low_stencil) {
+            (vk::Format::D32_SFLOAT_S8_UINT, _) => (8, 0..4, 4),
+            (_, true) => (4, 1..4, 0),
+            _ => (4, 0..3, 3),
+        }
+    }
+
+    /// The depths or stencils of pixels as they are in memory.
+    fn split(&self, pixels: &[u8], to: &mut [u8], aspect: vk::ImageAspectFlags) {
+        let (size, depth, stencil) = self.places();
+        if aspect == vk::ImageAspectFlags::STENCIL {
+            for (to, pixel) in to.iter_mut().zip(pixels.chunks_exact(size)) {
+                *to = pixel[stencil];
+            }
+        } else {
+            for (to, pixel) in to.as_chunks_mut::<4>().0.iter_mut().zip(pixels.chunks_exact(size)) {
+                *to = [0; 4];
+                to[..depth.len()].copy_from_slice(&pixel[depth.clone()]);
+            }
+        }
+    }
+
+    /// The other way round.
+    fn join(&self, plane: &[u8], pixels: &mut [u8], aspect: vk::ImageAspectFlags) {
+        let (size, depth, stencil) = self.places();
+        if aspect == vk::ImageAspectFlags::STENCIL {
+            for (from, pixel) in plane.iter().zip(pixels.chunks_exact_mut(size)) {
+                pixel[stencil] = *from;
+            }
+        } else {
+            for (from, pixel) in plane.as_chunks::<4>().0.iter().zip(pixels.chunks_exact_mut(size))
+            {
+                pixel[depth.clone()].copy_from_slice(&from[..depth.len()]);
+            }
+        }
     }
 
     fn into_garbage(self) -> Garbage {
@@ -377,6 +645,10 @@ impl Target {
         recorder: &mut Recorder,
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
+        // Reads after reads need nothing.
+        if layout == self.layout && layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            return Ok(());
+        }
         let aspects = format::aspects(self.shape.format);
         change_layout(recorder, self.image, aspects, self.layout, layout)?;
         self.layout = layout;
@@ -388,24 +660,59 @@ impl Target {
         &mut self,
         recorder: &Recorder,
         format: vk::Format,
-        first: u32,
+        first_layer: u32,
         layers: u32,
     ) -> Result<vk::ImageView, Error> {
-        let wanted = View { format, first, layers };
+        let wanted = View {
+            format,
+            kind: vk::ImageViewType::TYPE_2D_ARRAY,
+            aspects: format::aspects(self.shape.format),
+            first_layer,
+            layers,
+            first_level: 0,
+            levels: 1,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+        };
+        self.look(recorder, wanted)
+    }
+
+    /// A view. The caller has checked that the image has its layers and levels.
+    pub fn look(&mut self, recorder: &Recorder, wanted: View) -> Result<vk::ImageView, Error> {
         if let Some((_, view)) = self.views.iter().find(|(view, _)| *view == wanted) {
             return Ok(*view);
         }
         let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(format::aspects(self.shape.format))
-            .level_count(1)
-            .base_array_layer(first)
-            .layer_count(layers);
+            .aspect_mask(wanted.aspects)
+            .base_mip_level(wanted.first_level)
+            .level_count(wanted.levels)
+            .base_array_layer(wanted.first_layer)
+            .layer_count(wanted.layers);
+        let [r, g, b, a] = wanted.swizzle;
+        // The image can be drawn to in more formats than this one.
+        let mut usage = vk::ImageUsageFlags::empty();
+        for (feature, more) in [
+            (vk::FormatFeatureFlags::SAMPLED_IMAGE, vk::ImageUsageFlags::SAMPLED),
+            (vk::FormatFeatureFlags::STORAGE_IMAGE, vk::ImageUsageFlags::STORAGE),
+            (vk::FormatFeatureFlags::COLOR_ATTACHMENT, vk::ImageUsageFlags::COLOR_ATTACHMENT),
+            (
+                vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            ),
+        ] {
+            let both = [self.shape.format, wanted.format];
+            if both.into_iter().all(|format| recorder.gpu.supports(format, feature)) {
+                usage |= more;
+            }
+        }
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .image(self.image)
-            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
-            .format(format)
-            .subresource_range(range);
-        // SAFETY: the image has these layers, which the caller has checked, and `format` is its own or in its list.
+            .view_type(wanted.kind)
+            .format(wanted.format)
+            .components(vk::ComponentMapping { r, g, b, a })
+            .subresource_range(range)
+            .push_next(&mut usage);
+        // SAFETY: the image has these layers and levels by the caller's word, and the format is its own or in its list.
         let view = unsafe { recorder.gpu.device.create_image_view(&info, None) }
             .named("vkCreateImageView")?;
         self.views.push((wanted, view));

@@ -60,7 +60,7 @@ relies on it: others can take its head and put it back meanwhile, with another e
 ## The recompiler
 
 `nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It needs Linux and a
-processor with BMI1, BMI2 and LZCNT. `nx2emu-dev boot FILE --jit` uses it.
+processor with BMI1, BMI2, LZCNT, SSE4.1 and FMA. `nx2emu-dev boot FILE --jit` uses it.
 
 **Why our own emitter.** Ours and one with Cranelift ran the same blocks in the same small recompiler, on a busy
 computer, three rounds each. In a game's start, ours took 108 to 132 ns to translate an instruction, and Cranelift 7,000 to
@@ -70,7 +70,10 @@ two translators, and not of what Cranelift can do at best. The risk of our own i
 are the safety against it: an operation goes in only together with them.
 
 - **What is not translated** runs in the interpreter for that one instruction, and is counted by its name. `boot --jit`
-  shows the counts at the end. Now that is all vectors and floating point, exclusives, exchanges and barriers.
+  shows the counts at the end.
+- **Floating point** uses the host's instructions while FPCR is 0, and the host's flags become those of FPSR. A result
+  that is NaN or the smallest normal number is done again by the interpreter: which NaN comes out, and whether the other
+  was an underflow, is not the same on both processors.
 - **One code cache for all cores of an address space.** Blocks go to the next one through a slot each, and a jump to a
   register looks into a table that each core has.
 - **Memory** is accessed through `AddressSpace::host_view`. An address is checked before its first use in a block, as the

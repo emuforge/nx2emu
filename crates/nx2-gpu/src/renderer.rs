@@ -88,6 +88,12 @@ pub trait EngineState {
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)>;
     /// The kind of the page that `at` is in.
     fn page_kind(&self, at: GpuVa) -> u8;
+    /// The words of root table `table` (0 to 7), or `None` when a list never loaded one. Which stages and groups of constant
+    /// buffers see a table is in the registers `SET_ROOT_TABLE_VISIBILITY`.
+    fn root_table(&self, table: usize) -> Option<&[u32; 64]> {
+        let _ = table;
+        None
+    }
     /// Which mappings hold now. While this is the same, what [`EngineState::translate`] gave is still true.
     fn mappings(&self) -> Mappings;
 }
@@ -233,6 +239,11 @@ pub trait Renderer: Send {
     fn inline_write(&mut self, at: PAddr, data: &[u8]);
     /// Writes a value to memory once all work before it is done.
     fn query(&mut self, query: &Query);
+    /// A counter starts at zero again, in order with the draws: a later [`Renderer::query`] of this kind counts from here. A
+    /// renderer without counters can leave it out.
+    fn reset_counter(&mut self, counter: QueryKind) {
+        let _ = counter;
+    }
     /// Calls `done` on any thread once all work before it is done and its queries are in memory.
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>);
     /// All work before it is done before any after it starts, and what it wrote is seen.

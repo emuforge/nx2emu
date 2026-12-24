@@ -8,8 +8,8 @@ use std::sync::{Arc, PoisonError};
 use nx2_cpu::{Cpu, Exit, Op, ThreadContext, decode};
 use nx2_types::VAddr;
 
-use crate::core::{Back, Core, registers_of};
-use crate::translate::{REG_BUDGET, REG_NZCV, REG_PC, REG_SP, Registers, bit, bits, sign_extend};
+use crate::core::{Back, Core};
+use crate::translate::{bit, bits, is_arithmetic, sign_extend};
 
 /// The kernel and the graphics processor can write to memory between the two runs. Then the next try is the same in both.
 const TRIES: usize = 5;
@@ -51,11 +51,9 @@ fn block(core: &mut Core, t: &mut ThreadContext, words: &[u32]) -> (Exit, u64) {
     let mut wrong = Vec::new();
     for _ in 0..TRIES {
         let expected = interpret(core, t, words);
-        let mut registers = registers_of(t);
-        registers[REG_BUDGET] = words.len() as u64;
-        let back = core.run_code(&mut registers, None);
-        core.leave();
-        wrong = differences(core, &expected, &back, &registers, words.len() as u64);
+        let (mut now, mut budget) = (t.clone(), words.len() as u64);
+        let exit = generated(core, &mut now, &mut budget);
+        wrong = differences(core, &expected, exit, &now, words.len() as u64 - budget);
         if wrong.is_empty() {
             core.counts.checked.fetch_add(1, Relaxed);
             *t = expected.context;
@@ -65,6 +63,32 @@ fn block(core: &mut Core, t: &mut ThreadContext, words: &[u32]) -> (Exit, u64) {
     }
     let names: Vec<_> = words.iter().filter_map(|&word| decode(word)).collect();
     panic!("the block at {:#x} differs in {}: {names:?}", t.pc, wrong.join(", "));
+}
+
+/// Runs generated code for `budget` instructions, as [`Core`] does it. Without an exit, it handed over an access that the
+/// interpreter can do.
+fn generated(core: &mut Core, t: &mut ThreadContext, budget: &mut u64) -> Option<Exit> {
+    while *budget > 0 {
+        let count = match core.run_code(t, budget, None) {
+            Back::GoOn(_) => 0,
+            Back::Exit(exit) => return Some(exit),
+            Back::Late => *budget,
+            Back::Fault => 1,
+        };
+        core.leave();
+        for _ in 0..count {
+            let arithmetic = core.words(t.pc).first().is_some_and(|&word| is_arithmetic(word));
+            *budget -= 1;
+            let exit = core.interpreter.run(t, 1);
+            if exit != Exit::Preempted {
+                return Some(exit);
+            }
+            if count == 1 && !arithmetic {
+                return None;
+            }
+        }
+    }
+    Some(Exit::Preempted)
 }
 
 fn interpret(core: &mut Core, t: &ThreadContext, words: &[u32]) -> Expected {
@@ -101,17 +125,10 @@ fn take_back(core: &Core, stores: &[Store]) {
 fn differences(
     core: &Core,
     expected: &Expected,
-    back: &Back,
-    registers: &Registers,
-    count: u64,
+    exit: Option<Exit>,
+    now: &ThreadContext,
+    done: u64,
 ) -> Vec<&'static str> {
-    let same_exit = match (back, expected.exit) {
-        (Back::GoOn(_) | Back::Late, Exit::Preempted) | (Back::Fault, Exit::MemoryFault(_)) => true,
-        (Back::Exit(exit), other) => *exit == other,
-        _ => false,
-    };
-    // An instruction that faults is not done yet.
-    let left = count - expected.done + u64::from(matches!(back, Back::Fault));
     let stores = || {
         expected.stores.iter().all(|store| {
             let mut now = vec![0; store.after.len()];
@@ -120,12 +137,14 @@ fn differences(
     };
     let t = &expected.context;
     [
-        ("the exit", same_exit),
-        ("the count", registers[REG_BUDGET] == left),
-        ("PC", registers[REG_PC] == t.pc),
-        ("X", registers[..31] == t.x),
-        ("SP", registers[REG_SP] == t.sp),
-        ("NZCV", registers[REG_NZCV] == u64::from(t.nzcv)),
+        ("the exit", exit == Some(expected.exit)),
+        ("the count", done == expected.done),
+        ("PC", now.pc == t.pc),
+        ("X", now.x == t.x),
+        ("SP", now.sp == t.sp),
+        ("NZCV", now.nzcv == t.nzcv),
+        ("V", now.v == t.v),
+        ("FPSR", now.fpsr == t.fpsr),
         ("memory", stores()),
     ]
     .into_iter()
@@ -137,30 +156,46 @@ fn differences(
 fn stored(t: &ThreadContext, word: u32) -> Option<(u64, usize)> {
     let x = |n: u32| t.x.get(n as usize).copied();
     let base = x(bits(word, 5, 5)).unwrap_or(t.sp);
-    let single = 1 << bits(word, 30, 2);
-    let load = bits(word, 22, 2) != 0;
-    let (offset, size) = match decode(word)? {
-        Op::LdStUnsigned if !load => (u64::from(bits(word, 10, 12)) * single, single),
-        Op::LdStUnscaled if !load => (sign_extend(bits(word, 12, 9), 9) as u64, single),
-        Op::LdStIndexed if !load => {
+    let op = decode(word)?;
+    let vector = matches!(
+        op,
+        Op::LdStSimdIndexed | Op::LdStSimdReg | Op::LdStSimdUnscaled | Op::LdStSimdUnsigned
+    );
+    let scale = bits(word, 30, 2) | if vector { bits(word, 23, 1) << 2 } else { 0 };
+    let single = 1 << scale;
+    let load = bit(word, 22) || !vector && bit(word, 23);
+    let (offset, size) = match op {
+        Op::LdStUnsigned | Op::LdStSimdUnsigned if !load => {
+            (u64::from(bits(word, 10, 12)) * single, single)
+        }
+        Op::LdStUnscaled | Op::LdStSimdUnscaled if !load => {
+            (sign_extend(bits(word, 12, 9), 9) as u64, single)
+        }
+        Op::LdStIndexed | Op::LdStSimdIndexed if !load => {
             let change = sign_extend(bits(word, 12, 9), 9) as u64;
             (if bit(word, 11) { change } else { 0 }, single)
         }
-        Op::LdStReg if !load => {
+        Op::LdStReg | Op::LdStSimdReg if !load => {
             let index = x(bits(word, 16, 5)).unwrap_or(0);
             let index = match bits(word, 13, 3) {
                 2 => index & 0xffff_ffff,
                 6 => index as i32 as u64,
                 _ => index,
             };
-            (index << if bit(word, 12) { bits(word, 30, 2) } else { 0 }, single)
+            (index << if bit(word, 12) { scale } else { 0 }, single)
         }
         Op::Pair if !bit(word, 22) => {
             let size = if bits(word, 30, 2) == 2 { 8 } else { 4 };
             let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
             (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
         }
-        Op::Stlr => (0, single),
+        Op::PairSimd if !bit(word, 22) => {
+            let size = 4 << bits(word, 30, 2);
+            let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
+            (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
+        }
+        Op::Stlr | Op::Cas | Op::AtomicOp => (0, single),
+        Op::Casp => (0, if bit(word, 30) { 16 } else { 8 }),
         _ => return None,
     };
     Some((base.wrapping_add(offset), size as usize))

@@ -1,21 +1,35 @@
 //! Makes x86-64 code out of a block of the guest's.
 //!
 //! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
-//! the guest's flags stay in the host's for as long as nothing overwrites them. It needs BMI1, BMI2 and LZCNT.
+//! the guest's flags stay in the host's for as long as nothing overwrites them. See [`host_can`] for what it needs.
 
-use nx2_cpu::{Op, decode};
+mod vector;
 
-/// The registers as generated code sees them, eight bytes each: X0 to X30, and these.
-pub type Registers = [u64; 38];
-pub const REG_SP: usize = 31;
-pub const REG_PC: usize = 32;
-pub const REG_NZCV: usize = 33;
+use std::mem::offset_of;
+
+use nx2_cpu::{Op, ThreadContext, decode};
+use nx2_mem::AddressSpace;
+
+// The guest's registers by number: X0 to X30, and these.
+const REG_SP: usize = 31;
+const REG_PC: usize = 32;
+const REG_NZCV: usize = 33;
 /// TPIDR, and TPIDRRO behind it.
-pub const REG_TPIDR: usize = 34;
+const REG_TPIDR: usize = 34;
+
+/// The entries of a core's table, an address and its code each. Behind them is what follows, eight bytes each.
+pub const ENTRIES: usize = 0x1_0000;
 /// Instructions that may still be done.
-pub const REG_BUDGET: usize = 36;
+pub const WORD_BUDGET: usize = 2 * ENTRIES;
 /// The host's stack pointer where the call of the first block returns.
-pub const REG_STACK: usize = 37;
+pub const WORD_STACK: usize = WORD_BUDGET + 1;
+/// What an atomic access is done with: the address space, and a function, which is an [`Atomic`].
+pub const WORD_SPACE: usize = WORD_STACK + 3;
+pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
+/// The words of a table.
+pub const WORDS: usize = WORD_ATOMIC + 1;
+/// MXCSR for generated code, and the host's behind it.
+pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
 /// Why generated code came back: the low byte of what it returns, with a number above it. This one is to go on at PC.
 pub const EXIT_GO_ON: u64 = 0;
@@ -29,6 +43,16 @@ pub const EXIT_LINK: u64 = 3;
 pub const EXIT_FAULT: u64 = 4;
 /// The block at PC has more instructions than may still be done.
 pub const EXIT_LATE: u64 = 5;
+
+/// An atomic access could not be done, and nothing has changed. The number has the instruction's in the block, and from bit 8
+/// on the length of the block.
+pub const EXIT_ATOMIC: u64 = 6;
+
+/// Does an instruction, whose operation has a number in [`ATOMIC`]. It gives 0 when it was done.
+pub type Atomic =
+    unsafe extern "C" fn(t: *mut ThreadContext, space: *const AddressSpace, u32, usize) -> u32;
+pub const ATOMIC: [Op; 7] =
+    [Op::Ldxr, Op::Ldxp, Op::Stxr, Op::Stxp, Op::Cas, Op::Casp, Op::AtomicOp];
 
 /// The longest block, in instructions.
 pub const LONGEST: usize = 64;
@@ -57,17 +81,17 @@ pub struct Place {
 const NOTHING: u8 = 0xff;
 
 impl Place {
-    /// Brings `registers` up to date. `pool` and `flags` are the host's.
-    pub fn restore(&self, registers: &mut Registers, pool: &[u64; POOL.len()], flags: u64) {
+    /// Brings `t` up to date. `pool` and `flags` are the host's.
+    pub fn restore(&self, t: &mut ThreadContext, pool: &[u64; POOL.len()], flags: u64) {
         for (&guest, &value) in self.held.iter().zip(pool) {
             if guest != NOTHING {
-                registers[guest as usize] = value;
+                *t.x.get_mut(guest as usize).unwrap_or(&mut t.sp) = value;
             }
         }
         if let Flags::Host { inverted } = self.flags {
-            let bit = |n: u32| flags >> n & 1;
-            let carry = bit(0) ^ u64::from(inverted);
-            registers[REG_NZCV] = bit(7) << 31 | bit(6) << 30 | carry << 29 | bit(11) << 28;
+            let bit = |n: u32| (flags >> n) as u32 & 1;
+            let carry = bit(0) ^ u32::from(inverted);
+            t.nzcv = bit(7) << 31 | bit(6) << 30 | carry << 29 | bit(11) << 28;
         }
     }
 }
@@ -83,6 +107,22 @@ pub const fn bit(word: u32, n: u32) -> bool {
 pub const fn sign_extend(value: u32, size: u32) -> i64 {
     ((value as u64) << (64 - size)) as i64 >> (64 - size)
 }
+
+/// The polynomial of CRC32, with its lowest bit for the highest power.
+const CHECKSUM: u64 = 0x1_db71_0641;
+
+/// What gives 1 when multiplied with [`CHECKSUM`], in the low 64 bits.
+const CHECKSUM_INVERSE: u64 = {
+    let (mut inverse, mut rest, mut n) = (0, 1_u64, 0);
+    while n < 64 {
+        if rest >> n & 1 == 1 {
+            inverse |= 1 << n;
+            rest ^= CHECKSUM << n;
+        }
+        n += 1;
+    }
+    inverse
+};
 
 /// The number of a logical operation with an immediate.
 fn bit_mask(word: u32) -> u64 {
@@ -118,19 +158,29 @@ fn accesses_memory(op: Op) -> bool {
             | Op::Ldar
             | Op::Pair
             | Op::Stlr
+            | Op::LdStSimdIndexed
+            | Op::LdStSimdReg
+            | Op::LdStSimdUnscaled
+            | Op::LdStSimdUnsigned
+            | Op::PairSimd
     )
 }
 
 /// The operation, if it is one that is translated. What an Arm processor leaves open is for the interpreter.
 pub fn supported(word: u32) -> Option<Op> {
+    decode(word).filter(|&op| can(op, word))
+}
+
+/// As [`supported`], for the word's operation.
+pub fn can(op: Op, word: u32) -> bool {
     use Op::{
-        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Bitfield, BranchReg, Brk, Cbz, Clz,
-        CondCmp, CondSel, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled, LdStUnsigned, Ldar,
-        LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair, Prfm, Rbit, ShiftReg,
-        Stlr, Svc, Tbz,
+        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Barrier, Bitfield, BranchReg, Brk, Cbz,
+        Clz, CondCmp, CondSel, Crc32, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled,
+        LdStUnsigned, Ldar, LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair,
+        Prfm, Rbit, Rev, ShiftReg, Stlr, Svc, Tbz,
     };
     let (d, n, second) = (word & 31, word >> 5 & 31, word >> 10 & 31);
-    decode(word).filter(|op| match op {
+    match op {
         LdStIndexed => n != d || n == 31,
         Pair => {
             let (load, write_back) = (word >> 22 & 1 == 1, word >> 23 & 1 == 1);
@@ -141,8 +191,18 @@ pub fn supported(word: u32) -> Option<Op> {
         | Cbz | Clz | CondCmp | CondSel | Div | Extr | Hint | Ldar | LdStReg | LdStUnscaled
         | LdStUnsigned | LogicImm | LogicShift | Madd | MaddLong | MovWide | MulHigh | Prfm
         | Rbit | ShiftReg | Stlr | Svc | Tbz => true,
-        _ => false,
-    })
+        // DMB and DSB, and not ISB. REV16 of X registers is missing.
+        Barrier => matches!(bits(word, 5, 3), 4 | 5),
+        Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
+        Crc32 => true,
+        _ if ATOMIC.contains(&op) => true,
+        _ => vector::can(op, word),
+    }
+}
+
+/// Whether generated code can give this instruction to the interpreter for its numbers, and not for its address.
+pub fn is_arithmetic(word: u32) -> bool {
+    supported(word).is_some_and(|op| !accesses_memory(op) && vector::can(op, word))
 }
 
 /// Whether this processor has the instructions that generated code uses.
@@ -150,6 +210,9 @@ pub fn host_can() -> bool {
     is_x86_feature_detected!("bmi1")
         && is_x86_feature_detected!("bmi2")
         && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("sse4.2")
+        && is_x86_feature_detected!("pclmulqdq")
 }
 
 /// A host register by its number.
@@ -159,7 +222,7 @@ const RCX: Reg = 1;
 const RDX: Reg = 2;
 /// Guest memory, and [`ADDRESS_BITS`] more: the view starts at a page, so the low six bits are a count for SHRX.
 const RSI: Reg = 6;
-/// The guest's registers.
+/// The guest's context.
 const RDI: Reg = 7;
 /// The table of lookup.
 const TABLES: Reg = 15;
@@ -197,6 +260,7 @@ struct Block {
     /// Host registers that this instruction uses.
     pinned: u16,
     now: usize,
+    length: usize,
     flags: Flags,
     /// Whether the flags from before this instruction are still wanted, and those after it.
     wanted: (bool, bool),
@@ -207,6 +271,8 @@ struct Block {
     places: Vec<Place>,
     /// Guest registers with an address that cannot reach past the space around the view, one bit each.
     checked: u64,
+    /// FPCR is known to be 0 in this block.
+    default_mode: bool,
 }
 
 /// The code of one block, whose words are all [`supported`]. X86-64 comes to it with a jump, with RDI, RSI and R15 as
@@ -216,12 +282,15 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
     let mut wanted = vec![true; words.len() + 1];
     for (n, &word) in words.iter().enumerate().rev() {
         let op = decode(word).expect("it is supported");
-        // A fault needs all of them.
-        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel) || accesses_memory(op);
+        // What can go to the interpreter needs all of them.
+        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel)
+            || accesses_memory(op)
+            || ATOMIC.contains(&op)
+            || vector::can(op, word);
         let writes = match op {
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
             Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
-            _ => op == Op::CondCmp,
+            _ => matches!(op, Op::CondCmp | Op::Fcmp),
         };
         wanted[n] = reads || wanted[n + 1] && !writes;
     }
@@ -230,6 +299,7 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
         held: [None; 16],
         pinned: 0,
         now: 0,
+        length: words.len(),
         flags: Flags::Memory,
         wanted: (true, true),
         pc,
@@ -237,13 +307,14 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
         links: Vec::new(),
         places: Vec::new(),
         checked: 0,
+        default_mode: false,
     };
     // Time that is up: go back before anything is done.
-    block.rm(0, true, 0x8b, RAX, Block::slot(REG_BUDGET), false);
+    block.rm(0, true, 0x8b, RAX, Block::table(WORD_BUDGET), false);
     block.ri(true, 5, RAX, words.len() as i32);
     block.code.extend([0x0f, 0x8c, 0, 0, 0, 0]);
     let late = block.code.len();
-    block.rm(0, true, 0x89, RAX, Block::slot(REG_BUDGET), false);
+    block.rm(0, true, 0x89, RAX, Block::table(WORD_BUDGET), false);
     let mut ended = false;
     for (n, &word) in words.iter().enumerate() {
         let op = decode(word).expect("it is supported");
@@ -268,14 +339,22 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
     Translated { code: block.code, stubs, places: block.places }
 }
 
-/// `extern "C" fn(registers, view, table, code) -> exit`, which calls a block, and where the call ends.
+/// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends.
 pub fn entry() -> (Vec<u8>, usize) {
+    // An instruction with a word of the table, whose address is in RDX or R15.
+    let table = |code: &mut Vec<u8>, bytes: &[u8], word: usize| {
+        code.extend(bytes);
+        code.extend((8 * word as u32).to_le_bytes());
+    };
     let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
     code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
-    code.extend([0x48, 0x89, 0xa7]); // MOV [RDI + offset], RSP
-    code.extend((8 * REG_STACK as u32).to_le_bytes());
+    table(&mut code, &[0x48, 0x89, 0xa2], WORD_STACK); // MOV
+    table(&mut code, &[0x0f, 0xae, 0x9a], WORD_MXCSR + 1); // STMXCSR
+    table(&mut code, &[0x0f, 0xae, 0x92], WORD_MXCSR); // LDMXCSR
     code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
     let back = code.len();
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
     (code, back)
@@ -412,8 +491,22 @@ impl Block {
         self.rm(0, wide, 0x8d, to, address, false);
     }
 
+    /// A register of the guest in its context.
     fn slot(n: usize) -> Address {
-        Address { base: RDI, index: None, offset: 8 * n as i32 }
+        let offset = match n {
+            REG_SP => offset_of!(ThreadContext, sp),
+            REG_PC => offset_of!(ThreadContext, pc),
+            REG_NZCV => offset_of!(ThreadContext, nzcv),
+            REG_TPIDR => offset_of!(ThreadContext, tpidr_el0),
+            n if n == REG_TPIDR + 1 => offset_of!(ThreadContext, tpidrro_el0),
+            _ => offset_of!(ThreadContext, x) + 8 * n,
+        };
+        Address { base: RDI, index: None, offset: offset as i32 }
+    }
+
+    /// A word of the core's table.
+    fn table(word: usize) -> Address {
+        Address { base: TABLES, index: None, offset: 8 * word as i32 }
     }
 
     fn store_pc(&mut self, from: Reg) {
@@ -545,7 +638,7 @@ impl Block {
         self.vex(false, 2, 2, RAX, RCX, RAX);
         self.code.extend([0xf5, 0xc0 | RAX << 3 | RCX]);
         self.shift(false, 4, RAX, 28);
-        self.rm(0, true, 0x89, RAX, Self::slot(REG_NZCV), false);
+        self.rm(0, false, 0x89, RAX, Self::slot(REG_NZCV), false);
         self.flags = Flags::Memory;
     }
 
@@ -704,6 +797,18 @@ impl Block {
         let jump = |field, size| pc.wrapping_add_signed(sign_extend(field, size) << 2);
         match op {
             Op::Hint | Op::Prfm => {}
+            Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
+            Op::Rev => {
+                let from = self.x(n, RAX);
+                let to = self.result(d);
+                self.mov(wide, to, from);
+                self.opcode(0, wide, 0x0fc8 | u32::from(to & 7), 0, 0, to, false); // BSWAP
+                match bits(word, 10, 2) {
+                    1 => self.rotate(false, to, to, 16),
+                    2 if wide => self.rotate(true, to, to, 32),
+                    _ => {}
+                }
+            }
             Op::Adr => {
                 let offset = sign_extend(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
                 let address = if wide {
@@ -784,7 +889,7 @@ impl Block {
                     let end = self.code.len();
                     self.code[other - 1] = (end - other) as u8;
                     self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
-                    self.rm(0, true, 0x89, RAX, Self::slot(REG_NZCV), false);
+                    self.rm(0, false, 0x89, RAX, Self::slot(REG_NZCV), false);
                     self.code[end - 1] = (self.code.len() - end) as u8;
                 }
             }
@@ -887,6 +992,8 @@ impl Block {
                 let to = self.result(d);
                 self.mov(true, to, RAX);
             }
+            Op::Crc32 => self.checksum(word),
+            _ if ATOMIC.contains(&op) => self.atomic(op, word),
             Op::Madd | Op::MaddLong => {
                 self.clobber();
                 let long = op == Op::MaddLong;
@@ -1057,9 +1164,90 @@ impl Block {
                 self.leave(after, kind | u64::from(bits(word, 5, 16)) << 8);
                 return true;
             }
-            _ => unreachable!("{op:?} is not supported"),
+            _ => self.vector_instruction(op, word),
         }
         false
+    }
+
+    /// CRC32 and CRC32C, of which the host has only the second.
+    fn checksum(&mut self, word: u32) {
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let width = 8 << bits(word, 10, 2);
+        let wide = width == 64;
+        if bit(word, 12) {
+            let (from, data) = (self.x(n, RAX), self.x(m, RCX));
+            self.mov(false, RAX, from);
+            if width == 16 {
+                self.byte(0x66);
+            }
+            self.byte(0xf2);
+            self.byte(0x40 | u8::from(wide) << 3 | data >> 3);
+            self.code.extend([0x0f, 0x38, if width == 8 { 0xf0 } else { 0xf1 }, 0xc0 | data & 7]);
+        } else {
+            self.clobber();
+            let (from, data) = (self.x(n, RDX), self.x(m, RCX));
+            // The polynomial goes into (sum ^ data) a number of times. That number is found by a multiplication with its
+            // inverse, and what remains is above the bits that it takes away.
+            self.mov(false, RAX, from);
+            self.rr(true, 0x33, RAX, data);
+            self.shift(true, 4, RAX, 64 - width);
+            self.xmm_from(0, RAX);
+            for factor in [CHECKSUM_INVERSE, CHECKSUM] {
+                self.number(RCX, factor);
+                self.xmm_from(1, RCX);
+                self.code.extend([0x66, 0x0f, 0x3a, 0x44, 0xc1, 0]); // PCLMULQDQ XMM0, XMM1
+            }
+            self.code.extend([0x66, 0x0f, 0x3a, 0x16, 0xc0, 2]); // PEXTRD EAX, XMM0, 2
+            if width < 32 {
+                self.mov(false, RCX, from);
+                self.shift(false, 5, RCX, width);
+                self.rr(false, 0x33, RAX, RCX);
+            }
+        }
+        let to = self.result(d);
+        self.mov(false, to, RAX);
+    }
+
+    fn xmm_from(&mut self, to: Reg, from: Reg) {
+        self.opcode(0x66, true, 0x0f6e, to, 0, from, false);
+        self.byte(0xc0 | (to & 7) << 3 | from & 7);
+    }
+
+    /// An access for which others must not write in between: a function does it, as memory notes each of them.
+    fn atomic(&mut self, op: Op, word: u32) {
+        self.save_flags();
+        for reg in POOL {
+            self.write_back(reg);
+            if let Some(held) = &mut self.held[reg as usize] {
+                held.changed = false;
+            }
+        }
+        self.code.extend([0x57, 0x56, 0x48, 0x83, 0xec, 8]); // PUSH RDI and RSI, SUB RSP, 8
+        self.rm(0, true, 0x8b, RSI, Self::table(WORD_SPACE), false);
+        self.number(RDX, word.into());
+        let kind = ATOMIC.iter().position(|&known| known == op).expect("the caller has looked");
+        self.number(RCX, kind as u64);
+        self.rm(0, false, 0xff, 2, Self::table(WORD_ATOMIC), false);
+        self.code.extend([0x48, 0x83, 0xc4, 8, 0x5e, 0x5f]);
+        self.rr(false, 0x85, RAX, RAX);
+        self.code.extend([0x74, 0]);
+        let start = self.code.len();
+        self.leave(self.pc, EXIT_ATOMIC | (self.now as u64 | (self.length as u64) << 8) << 8);
+        self.code[start - 1] = (self.code.len() - start) as u8;
+        let changed = match op {
+            Op::Stxr | Op::Stxp | Op::Cas => 1 << bits(word, 16, 5),
+            Op::Casp => 3 << bits(word, 16, 5),
+            Op::Ldxp => 1 << bits(word, 0, 5) | 1 << bits(word, 10, 5),
+            _ => 1 << bits(word, 0, 5),
+        } & 0x7fff_ffff_u64;
+        self.checked &= !changed;
+        for reg in POOL {
+            let held = &mut self.held[reg as usize];
+            // The host's functions keep the others.
+            if (8..12).contains(&reg) || held.is_some_and(|held| changed >> held.guest & 1 == 1) {
+                *held = None;
+            }
+        }
     }
 
     fn add_or_subtract(&mut self, op: Op, word: u32) {

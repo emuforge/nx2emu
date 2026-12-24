@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use nx2_mem::PhysicalMemory;
 use nx2_types::{GpuVa, PAddr};
 
+/// The size of the page of syncpoint values.
+pub const SYNCPOINT_PAGE: u64 = 0x1000;
+
 /// A range that has the same page kind and goes on without a break in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Range {
@@ -29,11 +32,27 @@ pub struct Found {
 #[derive(Clone, Debug, Default)]
 pub struct Space {
     ranges: BTreeMap<u64, Range>,
+    syncpoints: Option<GpuVa>,
     /// Goes up with each change.
     changes: u64,
 }
 
 impl Space {
+    /// Puts the page of syncpoint values at `at`, in place of the one that was there. It is a sparse range in itself, so
+    /// that writes go nowhere.
+    pub fn map_syncpoints(&mut self, at: GpuVa) {
+        if let Some(old) = self.syncpoints.replace(at) {
+            self.unmap(old, SYNCPOINT_PAGE);
+        }
+        self.map_sparse(at, SYNCPOINT_PAGE);
+    }
+
+    /// Where the values of the syncpoints are.
+    #[must_use]
+    pub const fn syncpoints(&self) -> Option<GpuVa> {
+        self.syncpoints
+    }
+
     /// Cuts a range in two at `at`, so that one starts there.
     fn cut(&mut self, at: u64) {
         let Some((&start, range)) = self.ranges.range_mut(..at).next_back() else { return };
@@ -244,6 +263,20 @@ mod tests {
         changed(&memory, &space);
         memory.device.as_mut().unwrap().map(GpuVa(0x8000), 0, 0x1000, 0);
         changed(&memory, &space);
+    }
+
+    #[test]
+    fn one_memory_is_at_two_addresses_with_other_page_kinds() {
+        let physical = PhysicalMemory::new(0x1000);
+        physical.write(PAddr(0x10), 7u32);
+        let memory = Memory { physical, device: None };
+        let mut space = Space::default();
+        space.map(GpuVa(0x1_0000), 0, 0x1000, 6);
+        space.map(GpuVa(0x5_0000), 0, 0x1000, 8);
+        for (at, kind) in [(0x1_0010, 6), (0x5_0010, 8)] {
+            assert_eq!(memory.word(&space, GpuVa(at)), Some(7));
+            assert_eq!(memory.find(&space, GpuVa(at)), Some((Some(PAddr(0x10)), 0xff0, kind)));
+        }
     }
 
     #[test]

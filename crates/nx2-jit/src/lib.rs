@@ -54,13 +54,14 @@ pub struct Jit {
 }
 
 impl Jit {
-    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2 or LZCNT.
+    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2, LZCNT, SSE4.1 or FMA.
     #[must_use]
     pub fn new(options: Options) -> Option<Self> {
         let counts = Counts {
             interpreted: (0..patterns().map(|(op, ..)| op as usize + 1).max()?)
                 .map(|_| AtomicU64::new(0))
                 .collect(),
+            instructions: AtomicU64::new(0),
             faults: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             blocks: Arc::default(),
@@ -103,6 +104,7 @@ fn host_can() -> bool {
 /// What the cores have done.
 pub struct Counts {
     interpreted: Box<[AtomicU64]>,
+    instructions: AtomicU64,
     faults: AtomicU64,
     checked: AtomicU64,
     blocks: Arc<AtomicU64>,
@@ -123,6 +125,12 @@ impl Counts {
         all.retain(|(_, count)| *count != 0);
         all.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         all
+    }
+
+    /// All instructions that ran, also those in the interpreter. The mode that checks does not count them.
+    #[must_use]
+    pub fn instructions(&self) -> u64 {
+        self.instructions.load(Relaxed)
     }
 
     /// Blocks that were made. One that was taken away counts again.
@@ -155,7 +163,9 @@ impl fmt::Display for Counts {
             self.faults(),
             self.checked()
         )?;
-        write!(f, "{sum} instructions were for the interpreter:")?;
-        interpreted.iter().take(25).try_for_each(|(op, count)| write!(f, " {op:?} {count}"))
+        let all = self.instructions();
+        let part = sum as f64 * 100.0 / all.max(1) as f64;
+        write!(f, "{sum} of {all} instructions ({part:.3}%) were for the interpreter:")?;
+        interpreted.iter().take(40).try_for_each(|(op, count)| write!(f, " {op:?} {count}"))
     }
 }

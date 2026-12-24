@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ash::{ext, vk};
+use ash::{ext, khr, vk};
 use nx2_shader::HostProfile;
 
 use crate::format;
@@ -19,12 +19,16 @@ static OPENING: Mutex<()> = Mutex::new(());
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 
+/// The extensions for pictures that others show.
+const SHARING: [&CStr; 2] = [khr::external_memory_fd::NAME, khr::external_semaphore_fd::NAME];
+
 /// The extensions that the renderer cannot do without.
-const EXTENSIONS: [&CStr; 6] = [
+const EXTENSIONS: [&CStr; 7] = [
     ext::depth_clip_control::NAME,
     ext::extended_dynamic_state3::NAME,
     ext::primitive_topology_list_restart::NAME,
     ext::provoking_vertex::NAME,
+    ext::robustness2::NAME,
     ext::vertex_attribute_divisor::NAME,
     ext::vertex_input_dynamic_state::NAME,
 ];
@@ -42,20 +46,38 @@ struct Features {
     provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     input: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
+    robust: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
 }
 
 impl Features {
     /// Each feature that the renderer needs, by its name.
-    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 25] {
-        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input } = self;
+    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 36] {
+        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input, robust } =
+            self;
         [
             (&mut core.depth_bias_clamp, "depthBiasClamp"),
             (&mut core.depth_clamp, "depthClamp"),
             (&mut core.dual_src_blend, "dualSrcBlend"),
             (&mut core.fill_mode_non_solid, "fillModeNonSolid"),
             (&mut core.full_draw_index_uint32, "fullDrawIndexUint32"),
+            (&mut core.fragment_stores_and_atomics, "fragmentStoresAndAtomics"),
+            (&mut core.image_cube_array, "imageCubeArray"),
             (&mut core.independent_blend, "independentBlend"),
             (&mut core.robust_buffer_access, "robustBufferAccess"),
+            (&mut core.sampler_anisotropy, "samplerAnisotropy"),
+            (
+                &mut core.shader_storage_image_read_without_format,
+                "shaderStorageImageReadWithoutFormat",
+            ),
+            (
+                &mut core.shader_storage_image_write_without_format,
+                "shaderStorageImageWriteWithoutFormat",
+            ),
+            (&mut core.texture_compression_bc, "textureCompressionBC"),
+            (&mut core.vertex_pipeline_stores_and_atomics, "vertexPipelineStoresAndAtomics"),
+            (&mut v12.sampler_mirror_clamp_to_edge, "samplerMirrorClampToEdge"),
+            (&mut v13.compute_full_subgroups, "computeFullSubgroups"),
+            (&mut v13.subgroup_size_control, "subgroupSizeControl"),
             (&mut v11.shader_draw_parameters, "shaderDrawParameters"),
             (&mut v12.timeline_semaphore, "timelineSemaphore"),
             (&mut v13.dynamic_rendering, "dynamicRendering"),
@@ -86,6 +108,7 @@ impl Features {
                 "vertexAttributeInstanceRateZeroDivisor",
             ),
             (&mut input.vertex_input_dynamic_state, "vertexInputDynamicState"),
+            (&mut robust.null_descriptor, "nullDescriptor"),
         ]
     }
 }
@@ -115,6 +138,8 @@ pub enum Error {
     },
     /// A call failed.
     Call(&'static str, vk::Result),
+    /// Only an image has what these bytes should be. They have to be written back first, and then it goes on from the start.
+    Drawn(u64, u64),
     /// The card did not finish in time.
     NoAnswer(&'static str),
     /// There is no memory of the kind that is needed.
@@ -149,6 +174,7 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Call(what, why) => write!(f, "{what} failed: {why}"),
+            Self::Drawn(from, to) => write!(f, "only an image has the bytes {from:#x} to {to:#x}"),
             Self::NoAnswer(what) => {
                 write!(f, "the graphics card did not answer in {} s ({what})", LIMIT.as_secs())
             }
@@ -197,6 +223,8 @@ pub struct Gpu {
     pub host: HostProfile,
     pub dynamic: ext::extended_dynamic_state3::Device,
     pub input: ext::vertex_input_dynamic_state::Device,
+    /// For pictures that others show, when the card can.
+    pub outside: Option<crate::share::Outside>,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -255,6 +283,31 @@ impl Opening {
     }
 }
 
+/// Whether buffers and semaphores can go to other programs as opaque file descriptors. The card has [`SHARING`].
+fn can_share(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let buffer = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(crate::share::USAGE)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let semaphore = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+    let mut buffers = vk::ExternalBufferProperties::default();
+    let mut semaphores = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: `physical` is of this instance, and the structures live until the calls return.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &buffer, &mut buffers);
+        instance.get_physical_device_external_semaphore_properties(
+            physical,
+            &semaphore,
+            &mut semaphores,
+        );
+    }
+    let buffers = buffers.external_memory_properties.external_memory_features;
+    buffers.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && semaphores
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
 struct Card {
     physical: vk::PhysicalDevice,
     kind: vk::PhysicalDeviceType,
@@ -265,6 +318,8 @@ struct Card {
     max_buffer: u64,
     host: HostProfile,
     has_budget: bool,
+    /// The UUIDs of the device and the driver, when it can share.
+    shares: Option<[[u8; 16]; 2]>,
     missing: Vec<String>,
 }
 
@@ -272,17 +327,22 @@ impl Card {
     fn look(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
         let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut lanes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut properties =
+            vk::PhysicalDeviceProperties2::default().push_next(&mut driver).push_next(&mut ids);
         // SAFETY: `physical` is of this instance, and the instance is of Vulkan 1.3 (as are the calls below).
         let version = unsafe { instance.get_physical_device_properties(physical) }.api_version;
         let new = version >= vk::API_VERSION_1_3;
         if new {
             properties = properties.push_next(&mut maintenance).push_next(&mut floats);
+            properties = properties.push_next(&mut lanes);
         }
         // SAFETY: as above. The chain has only structures that this version knows.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
         let base = properties.properties;
+        let uuids = [ids.device_uuid, ids.driver_uuid];
         let mut missing = Vec::new();
         if !new {
             missing.push(format!(
@@ -312,7 +372,8 @@ impl Card {
                 .push_next(&mut all.restart)
                 .push_next(&mut all.provoking)
                 .push_next(&mut all.divisor)
-                .push_next(&mut all.input);
+                .push_next(&mut all.input)
+                .push_next(&mut all.robust);
             // SAFETY: as above. The card has the extensions whose structures are in the chain.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
             all.core = features.features;
@@ -353,6 +414,10 @@ impl Card {
             limits,
             max_buffer: maintenance.max_buffer_size,
             host: HostProfile {
+                subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
+                    && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+                // The renderer needs the feature.
+                formatless_reads: true,
                 denormals_kept: floats.shader_denorm_preserve_float32 != 0,
                 denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
                 special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
@@ -360,6 +425,8 @@ impl Card {
                 ..HostProfile::default()
             },
             has_budget: has(ext::memory_budget::NAME),
+            shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
+                .then_some(uuids),
             missing,
         })
     }
@@ -433,7 +500,13 @@ impl Gpu {
                         opening.instance.get_physical_device_memory_properties(card.physical),
                     )
                 };
+                let outside = card.shares.map(|uuids| crate::share::Outside {
+                    memory: khr::external_memory_fd::Device::new(&opening.instance, &device),
+                    semaphore: khr::external_semaphore_fd::Device::new(&opening.instance, &device),
+                    uuids,
+                });
                 Ok(Self {
+                    outside,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     host: card.host,
@@ -508,7 +581,9 @@ impl Gpu {
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let budget = card.has_budget.then_some(ext::memory_budget::NAME);
-        let names: Vec<_> = EXTENSIONS.into_iter().chain(budget).map(CStr::as_ptr).collect();
+        let sharing = card.shares.iter().flat_map(|_| SHARING);
+        let names: Vec<_> =
+            EXTENSIONS.into_iter().chain(budget).chain(sharing).map(CStr::as_ptr).collect();
         let mut on = Features::default();
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
@@ -525,7 +600,8 @@ impl Gpu {
             .push_next(&mut on.restart)
             .push_next(&mut on.provoking)
             .push_next(&mut on.divisor)
-            .push_next(&mut on.input);
+            .push_next(&mut on.input)
+            .push_next(&mut on.robust);
         // SAFETY: the card has the queue family, the features and the extensions, as was checked above.
         let device = unsafe { instance.create_device(card.physical, &info, None) }
             .named("vkCreateDevice")?;

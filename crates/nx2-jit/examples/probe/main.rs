@@ -92,7 +92,7 @@ fn main() {
                 let blocks = made::made(seed, PART.min(count - first));
                 made::compare(&jit, &blocks, &mut sums);
             }
-            println!("made here: {sums}");
+            println!("made here: {sums}\n{}", jit.counts());
             for file in files {
                 let mut sums = made::Sums::default();
                 made::compare(&jit, &read_file(file), &mut sums);

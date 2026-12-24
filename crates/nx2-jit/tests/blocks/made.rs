@@ -42,7 +42,7 @@ impl Random {
 }
 
 /// What the made blocks have, and what ends them.
-const INSIDE: [Op; 30] = [
+const INSIDE: &[Op] = &[
     Op::LogicShift,
     Op::AddSubShift,
     Op::LogicImm,
@@ -73,8 +73,63 @@ const INSIDE: [Op; 30] = [
     Op::Ldar,
     Op::Stlr,
     Op::Mrs,
+    Op::Rev,
+    Op::Barrier,
+    Op::LdStSimdIndexed,
+    Op::LdStSimdReg,
+    Op::LdStSimdUnscaled,
+    Op::LdStSimdUnsigned,
+    Op::PairSimd,
+    Op::ModifiedImm,
+    Op::InsGeneral,
+    Op::InsElement,
+    Op::Umov,
+    Op::DupScalar,
+    Op::DupGeneral,
+    Op::DupElement,
+    Op::Logic,
+    Op::FmovReg,
+    Op::FmovImm,
+    Op::FmovGen,
+    Op::FabsScalar,
+    Op::FnegScalar,
+    Op::FaddScalar,
+    Op::FsubScalar,
+    Op::FmulScalar,
+    Op::FnmulScalar,
+    Op::FdivScalar,
+    Op::FsqrtScalar,
+    Op::FmaddScalar,
+    Op::Fcmp,
+    Op::Fcsel,
+    Op::Fcvt,
+    Op::CvtfInt,
+    Op::FcvtInt,
+    Op::Cvtf,
+    Op::Fadd,
+    Op::Fsub,
+    Op::Fmul,
+    Op::Fmla,
+    Op::Fmls,
+    Op::FmulElement,
+    Op::FmlaFmlsElement,
+    Op::FrintScalar,
+    Op::Crc32,
+    Op::Cas,
+    Op::Casp,
+    Op::AtomicOp,
+    Op::Ldxr,
+    Op::Ldxp,
+    Op::Stxr,
+    Op::Stxp,
 ];
-const ACCESSES: [Op; 7] = [
+const ACCESSES: [Op; 13] = [
+    Op::Cas,
+    Op::AtomicOp,
+    Op::Ldxr,
+    Op::LdStSimdReg,
+    Op::LdStSimdUnsigned,
+    Op::PairSimd,
     Op::LdStIndexed,
     Op::LdStUnsigned,
     Op::Pair,
@@ -100,7 +155,23 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
         let mut word = random.next() as u32 & !mask | value;
         let loads = matches!(
             op,
-            Op::LdStIndexed | Op::LdStUnsigned | Op::Pair | Op::LdStReg | Op::LdStUnscaled
+            Op::LdStIndexed
+                | Op::LdStUnsigned
+                | Op::Pair
+                | Op::LdStReg
+                | Op::LdStUnscaled
+                | Op::LdStSimdIndexed
+                | Op::LdStSimdReg
+                | Op::LdStSimdUnscaled
+                | Op::LdStSimdUnsigned
+                | Op::PairSimd
+                | Op::Cas
+                | Op::Casp
+                | Op::AtomicOp
+                | Op::Ldxr
+                | Op::Ldxp
+                | Op::Stxr
+                | Op::Stxp
         );
         if loads {
             let base = [20, 21, 22, 23, 31][random.below(5) as usize];
@@ -122,6 +193,31 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
                 1 => random.below(0x100),
                 _ => random.next(),
             });
+            // Mostly numbers that arithmetic is done with, and some that are special.
+            before.v = std::array::from_fn(|_| {
+                let single = |random: &mut Random| match random.below(12) {
+                    0 => [
+                        0,
+                        1 << 31,
+                        0x7f80_0000,
+                        0x7fc0_0001,
+                        0x7f80_0001,
+                        0x80_0000,
+                        1,
+                        0xff80_0000,
+                    ][random.below(8) as usize],
+                    1 => random.next() as u32,
+                    _ => ((random.below(1 << 24) as f32 - 8e6) / 1024.0).to_bits(),
+                };
+                match random.below(3) {
+                    0 => (0..4).fold(0, |all, _| all << 32 | u128::from(single(&mut random))),
+                    1 => (0..2).fold(0, |all, _| {
+                        all << 64
+                            | u128::from(f64::from(f32::from_bits(single(&mut random))).to_bits())
+                    }),
+                    _ => u128::from(random.next()) << 64 | u128::from(random.next()),
+                }
+            });
             before.x[20..24].fill(DATA + 2 * PAGE_SIZE);
             before.sp = DATA + 2 * PAGE_SIZE;
             (before.tpidr_el0, before.tpidrro_el0) = (random.next(), random.next());
@@ -137,7 +233,7 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
             let mut now = before.clone();
             let mut words = Vec::new();
             for _ in 0..1 + random.below(40) {
-                let word = word_of(&mut random, &INSIDE);
+                let word = word_of(&mut random, INSIDE);
                 space.memory().write(PAddr(4 * PAGE_SIZE + now.pc % PAGE_SIZE), word);
                 let mut after = now.clone();
                 let good = cpu.run(&mut after, 1) == Exit::Preempted
@@ -165,10 +261,14 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
         .collect()
 }
 
-/// The page with the code allows no stores: what a block does that changes itself is open without IC IVAU.
+/// The page with the code allows no stores, and the others no execution: what a program does that changes its code without
+/// IC IVAU is open.
 fn space_of(pages: &[(u64, Vec<u8>)], pc: u64) -> AddressSpace {
     let space = AddressSpace::new(PhysicalMemory::new(pages.len() as u64 * PAGE_SIZE), 39);
-    let access = |at| Permission { read: true, write: at != pc & !(PAGE_SIZE - 1), execute: true };
+    let access = |at| {
+        let code = at == pc & !(PAGE_SIZE - 1);
+        Permission { read: true, write: !code, execute: code }
+    };
     for (n, (at, _)) in pages.iter().enumerate() {
         space
             .map(VAddr(*at), PAddr(n as u64 * PAGE_SIZE), PAGE_SIZE, access(*at))
@@ -220,9 +320,8 @@ impl Pair {
             }
             cpu.invalidate(VAddr(block.before.pc), 4 * count as u64 + 4);
             let mut t = block.before.clone();
-            // With the BRK behind a shorter one, or the interpreter does it as there is not enough left.
-            let shorter = u64::from(count < block.words.len());
-            let exit = cpu.run(&mut t, count as u64 + shorter);
+            // With the BRK, as generated code only starts a block that it may do to its end.
+            let exit = cpu.run(&mut t, count as u64 + 1);
             (exit, t, content(&self.space))
         };
         let (exit, expected, memory) = run(&mut self.interpreter);
@@ -233,6 +332,8 @@ impl Pair {
             ("X", t.x == expected.x),
             ("SP", t.sp == expected.sp),
             ("NZCV", t.nzcv == expected.nzcv),
+            ("V", t.v == expected.v),
+            ("FPSR", t.fpsr == expected.fpsr),
             ("memory", memory == other_memory),
         ]
         .into_iter()

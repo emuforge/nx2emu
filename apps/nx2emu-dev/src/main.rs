@@ -2,6 +2,7 @@
 //! single shaders. Each part of nx2emu adds its own command.
 #![forbid(unsafe_code)]
 
+mod pictures;
 mod replay;
 
 use std::path::Path;
@@ -9,14 +10,21 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nx2_core::{Machine, Options};
+use nx2_core::{Drawing, Machine, Options, hid};
+use nx2_types::COUNTER_HZ;
+use pictures::Pictures;
 
 const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
-     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing] [--jit | --check-jit]
-                               runs it without a picture. A trace holds the game's own messages. Without
-                               --no-drawing it ends at the first command list for the graphics processor
+     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
+                          [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
+                          [--inputs FILE] [--times FILE]
+                               runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
+                               picture (60) as a PNG. Without that and --no-drawing it ends at the first command
+                               list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
+                               what a player, from 0, holds from a time on, with the bits of the buttons in hex.
+                               --times writes when the clock starts and when a picture is handed over
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
@@ -82,6 +90,8 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
     let mut counts = None;
+    let (mut folder, mut every, mut card, mut inputs) =
+        (None, 60, nx2_vk::Options::default(), None);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -89,15 +99,39 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 rest
             }
             ["--no-drawing", rest @ ..] => {
-                machine.no_drawing = true;
+                machine.drawing = Drawing::Count;
+                rest
+            }
+            ["--frames", name, rest @ ..] => {
+                folder = Some(Path::new(*name));
+                rest
+            }
+            ["--inputs", name, rest @ ..] => {
+                inputs = Some(Path::new(*name));
+                rest
+            }
+            ["--times", name, rest @ ..] => {
+                machine.times = Some(nx2_core::Times::new(Path::new(*name))?);
+                rest
+            }
+            ["--every", number, rest @ ..] => {
+                every = number.parse().ok().filter(|number| *number > 0).ok_or(USAGE)?;
+                rest
+            }
+            ["--card", name, rest @ ..] => {
+                card.card = Some((*name).to_owned());
+                rest
+            }
+            ["--validate", rest @ ..] => {
+                card.validation = true;
                 rest
             }
             // The second runs each block in the interpreter too, and stops at the first difference.
             [which @ ("--jit" | "--check-jit"), rest @ ..] => {
                 let options =
                     nx2_jit::Options { check: *which == "--check-jit", ..Default::default() };
-                let jit =
-                    nx2_jit::Jit::new(options).ok_or("the processor has no BMI1, BMI2 or LZCNT")?;
+                let jit = nx2_jit::Jit::new(options)
+                    .ok_or("the processor has no BMI1, BMI2, LZCNT, SSE4.1 or FMA")?;
                 counts = Some(jit.counts());
                 machine.cpu = Some(Box::new(move |space, clock| jit.core(space, clock)));
                 rest
@@ -114,7 +148,22 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
         };
     }
     let title = nx2_core::open(file).map_err(|why| why.to_string())?;
+    let pictures = folder.map(|folder| Pictures::new(folder, every)).transpose()?;
+    if let Some(pictures) = &pictures {
+        let log = std::sync::Arc::new(|line: &str| eprintln!("{line}"));
+        machine.drawing = Drawing::Card(card, pictures.watcher(), log);
+    }
     let mut machine = Machine::load(&title, machine)?;
+    if let Some(file) = inputs {
+        let text =
+            std::fs::read_to_string(file).map_err(|why| format!("{}: {why}", file.display()))?;
+        for (number, line) in text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty()) {
+            let (seconds, player, pad) = input(line).ok_or_else(|| {
+                format!("{}:{}: not an input: {line}", file.display(), number + 1)
+            })?;
+            machine.pads().set_at((seconds * COUNTER_HZ as f64) as u64, player, Some(pad));
+        }
+    }
     let (stop, start) = (AtomicBool::new(false), Instant::now());
     let ended = std::thread::scope(|scope| {
         let run = scope.spawn(|| machine.run(&stop));
@@ -140,5 +189,34 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     if let Some(left_out) = machine.left_out() {
         eprintln!("{left_out}");
     }
-    Ok(())
+    drop(machine);
+    pictures.map_or(Ok(()), Pictures::finish)
+}
+
+/// `SECONDS PLAYER BUTTONS LX LY RX RY`. What is missing at the end is 0.
+fn input(line: &str) -> Option<(f64, usize, hid::Pad)> {
+    let mut words = line.split_whitespace();
+    let seconds = words.next()?.parse().ok().filter(|seconds: &f64| *seconds >= 0.0)?;
+    let player = words.next()?.parse().ok().filter(|player| *player < hid::PLAYERS)?;
+    let buttons = u32::from_str_radix(words.next()?, 16).ok()?;
+    let mut stick = || words.next().map_or(Some(0), |word| word.parse().ok());
+    let (left, right) = ([stick()?, stick()?], [stick()?, stick()?]);
+    Some((seconds, player, hid::Pad { buttons, left, right, ..hid::Pad::default() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_inputs_has_a_time_a_player_buttons_and_sticks() {
+        let (seconds, player, pad) = input("12.5 1 401 -32767 5").unwrap();
+        assert_eq!((seconds, player, pad.buttons), (12.5, 1, 0x401));
+        assert_eq!((pad.left, pad.right), ([-32767, 5], [0, 0]));
+        assert!(
+            ["", "1 0", "1 8 0", "-1 0 0", "1 0 g", "1 0 1 x"]
+                .iter()
+                .all(|line| input(line).is_none())
+        );
+    }
 }

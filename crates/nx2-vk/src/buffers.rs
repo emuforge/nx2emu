@@ -45,8 +45,10 @@ pub struct Buffers {
     watched: Vec<bool>,
     /// What was written since the last [`Buffers::changes`], by whomever, for those who keep something made from memory.
     changes: Vec<Range<u64>>,
-    /// What draws read since the last [`Buffers::uses`].
-    uses: Vec<Range<u64>>,
+    /// What images have that memory does not. Whoever reads it gets [`Error::Drawn`].
+    pub drawn: Vec<Range<u64>>,
+    /// How often buffers became one. What was given out before is out of date then.
+    pub merges: u64,
 }
 
 fn pages(range: &Range<u64>) -> Range<u64> {
@@ -67,7 +69,7 @@ impl Buffers {
     pub fn new(guest: PhysicalMemory) -> Self {
         let watched = vec![false; guest.size().div_ceil(PAGE_SIZE) as usize];
         let (entries, on_card) = (BTreeMap::new(), Ranges::default());
-        Self { guest, entries, on_card, watched, changes: Vec::new(), uses: Vec::new() }
+        Self { guest, entries, on_card, watched, changes: Vec::new(), drawn: Vec::new(), merges: 0 }
     }
 
     /// What was written since the last call, as far as [`Buffers::look`] was asked about it.
@@ -75,14 +77,13 @@ impl Buffers {
         std::mem::take(&mut self.changes)
     }
 
-    /// Notes that a draw reads memory. [`Buffers::sync`] and [`Buffers::copy`] do it by themselves.
-    pub fn note_use(&mut self, at: PAddr, size: u64) {
-        self.uses.push(at.0..at.0 + size);
-    }
-
-    /// Which memory was used since the last call.
-    pub fn uses(&mut self) -> Vec<Range<u64>> {
-        std::mem::take(&mut self.uses)
+    /// Whether memory has everything of the range that was drawn.
+    fn is_back(&self, range: &Range<u64>) -> Result<(), Error> {
+        let is_in = |drawn: &&Range<u64>| drawn.start < range.end && range.start < drawn.end;
+        match self.drawn.iter().find(is_in) {
+            Some(_) => Err(Error::Drawn(range.start, range.end)),
+            None => Ok(()),
+        }
     }
 
     /// Whether bytes of the range are among the changes that nobody took yet.
@@ -134,6 +135,7 @@ impl Buffers {
         out: &mut [u8],
     ) -> Result<(), Error> {
         let range = at.0..at.0 + out.len() as u64;
+        self.is_back(&range)?;
         self.look(&range);
         if self.on_card.any(range.clone()) {
             self.download(recorder, range.clone())?;
@@ -154,7 +156,7 @@ impl Buffers {
         size: u64,
     ) -> Result<Option<(vk::Buffer, u64)>, Error> {
         let range = at.0..at.0 + bound.min(size);
-        self.uses.push(range.clone());
+        self.is_back(&range)?;
         self.look(&range);
         if self.on_card.any(range.clone()) {
             return Ok(None);
@@ -190,6 +192,7 @@ impl Buffers {
     ) -> Result<(vk::Buffer, u64), Error> {
         let touching = self.touching(range);
         if let [start] = touching[..]
+            && start <= range.start
             && let entry = &self.entries[&start]
             && entry.end(start) >= range.end
         {
@@ -216,6 +219,7 @@ impl Buffers {
         let buffer = recorder.buffer(end - start, usage, Purpose::Card)?;
         let mut current = vec![false; ((end - start) / PAGE_SIZE) as usize];
         if !touching.is_empty() {
+            self.merges += 1;
             recorder.full_barrier()?;
             let commands = recorder.commands()?;
             for other in touching {
@@ -272,7 +276,8 @@ impl Buffers {
         size: u64,
     ) -> Result<(vk::Buffer, u64), Error> {
         let range = at.0..at.0 + size;
-        self.uses.push(range.clone());
+        // An upload takes whole pages.
+        self.is_back(&pages(&range))?;
         let found = self.find(recorder, &range)?;
         let whole = pages(&range);
         self.look(&whole);

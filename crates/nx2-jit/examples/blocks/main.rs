@@ -36,6 +36,8 @@ struct Counts {
     blocks: HashMap<u64, u64>,
     /// The addresses of all instructions that ran.
     places: HashSet<u64>,
+    /// Their words.
+    words: HashSet<u32>,
 }
 
 /// What one thread of the host has seen.
@@ -70,6 +72,7 @@ fn counts() -> Counts {
         counts.operations.iter().for_each(|(&op, n)| *all.operations.entry(op).or_default() += n);
         counts.blocks.iter().for_each(|(&at, n)| *all.blocks.entry(at).or_default() += n);
         all.places.extend(counts.places);
+        all.words.extend(counts.words);
     }
     all
 }
@@ -131,7 +134,9 @@ fn see(space: &AddressSpace, t: &ThreadContext, word: u32) {
         if let Some(op) = op {
             *seen.counts.operations.entry(op).or_default() += 1;
         }
-        seen.counts.places.insert(t.pc);
+        if seen.counts.places.insert(t.pc) {
+            seen.counts.words.insert(word);
+        }
         if seen.next != t.pc || seen.length == LONGEST {
             seen.length = 0;
             let times = seen.counts.blocks.entry(t.pc).or_default();
@@ -249,6 +254,29 @@ fn main() {
             std::fs::write(file, &out).expect("the file is written");
             println!("{} blocks, {} bytes", records.len(), out.len());
         }
-        _ => panic!("count GAME, or record GAME FILE [COUNT]"),
+        ["words", game, file, seconds] => {
+            let title = nx2_core::open(Path::new(game)).expect("the game opens");
+            let options = nx2_core::Options {
+                strict: true,
+                drawing: nx2_core::Drawing::Count,
+                cpu: Some(Box::new(|space, clock| Box::new(Seeing::new(space, clock)))),
+                ..Default::default()
+            };
+            let mut machine = nx2_core::Machine::load(&title, options).expect("the game loads");
+            let stop = Arc::new(AtomicBool::new(false));
+            let (flag, time) = (stop.clone(), seconds.parse().expect("a number"));
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(time));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            println!("{:?}", machine.run(&stop));
+            let counts = counts();
+            let mut words: Vec<u32> = counts.words.into_iter().collect();
+            words.sort_unstable();
+            println!("{} addresses, {} words", counts.places.len(), words.len());
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(file, bytes).expect("the file is written");
+        }
+        _ => panic!("count GAME, record GAME FILE [COUNT], or words GAME FILE SECONDS"),
     }
 }

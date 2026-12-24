@@ -101,8 +101,8 @@ fn the_budget_ends_at_the_same_instruction() {
 
 #[test]
 fn what_is_not_translated_is_counted_by_name() {
-    // add x0, x0, #1; dmb ish; brk #3
-    let space = space_with(&[0x9100_0400, 0xd503_3bbf, 0xd420_0060]);
+    // add x0, x0, #1; isb; brk #3
+    let space = space_with(&[0x9100_0400, 0xd503_3fdf, 0xd420_0060]);
     let jit = jit();
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 9), Exit::Breakpoint(3));
@@ -212,4 +212,15 @@ fn the_checking_mode_finds_no_difference() {
     (t.x[1], t.x[2]) = (50, DATA);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 1000), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.x[3], jit.counts().checked()), (50, 1, 51));
+}
+
+/// `fdiv s0, s1, s1; add x0, x0, #1; brk #0`, for zero by zero: generated code leaves the NaN to the interpreter.
+#[test]
+fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
+    let space = space_with(&[0x1e21_1820, 0x9100_0400, 0xd420_0000]);
+    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let mut t = at(CODE);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
+    assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));
+    assert_eq!((jit.counts().faults(), jit.counts().checked()), (1, 1));
 }

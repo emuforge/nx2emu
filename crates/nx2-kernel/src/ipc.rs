@@ -2,7 +2,8 @@
 //!
 //! The kernel parses a message into a [`Request`] and gives it to the [`Session`] that the handle belongs to. The
 //! session answers with a [`Reply`], or says [`Outcome::Pending`] with an event: it is asked the same thing again
-//! when that event is signalled. **It never blocks**, as it runs on a guest core's thread, under the kernel's lock.
+//! when that event is signalled. **It never blocks**, as it runs on a guest core's thread, under the kernel's lock. What
+//! takes long goes into [`Outcome::Later`].
 
 use std::sync::Arc;
 
@@ -137,6 +138,9 @@ impl Reply {
     }
 }
 
+/// The rest of a request, for a thread of the host. It has no [`KernelCalls`], and takes along what it needs.
+pub type Work = Box<dyn FnOnce() -> Reply + Send>;
+
 /// What came of a request.
 #[must_use]
 pub enum Outcome {
@@ -144,6 +148,8 @@ pub enum Outcome {
     Reply(Reply),
     /// Ask again when this event is signalled. The caller's thread waits until then.
     Pending(EventId),
+    /// This gives the answer, without the kernel's lock. The caller's thread waits, and all else goes on.
+    Later(Work),
     /// The machine stops here with [`crate::Stopped::Unknown`], and the caller gets no answer. For `strict`.
     Stop(String),
 }

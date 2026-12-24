@@ -5,15 +5,21 @@
 //! that is in it comes to its end, which is at most [`LONGEST`] instructions away, and finds it no more.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use nx2_mem::AddressSpace;
 
-use crate::translate::{self, LONGEST, Place, Registers};
+use nx2_cpu::ThreadContext;
 
-/// Entries of a core's table: an address and its code.
-const ENTRIES: usize = 0x1_0000;
+use crate::translate::{
+    self, Atomic, ENTRIES, LONGEST, Place, WORD_ATOMIC, WORD_BUDGET, WORD_MXCSR, WORD_SPACE,
+    WORD_STACK, WORDS,
+};
+
 /// A block has at most two.
 const LINKS: usize = 1 << 21;
 /// For a block with everything that belongs to it. Checked when one is added.
@@ -21,6 +27,7 @@ const LONGEST_CODE: usize = 0x4000;
 
 /// What the cache keeps of a core.
 pub struct Table {
+    /// See [`WORDS`].
     entries: Box<[AtomicU64]>,
     /// Whether the core is in generated code, or still needs to know what its code was.
     inside: AtomicBool,
@@ -28,7 +35,7 @@ pub struct Table {
 
 impl Table {
     fn new() -> Self {
-        let entries = (0..2 * ENTRIES).map(|_| AtomicU64::new(0)).collect();
+        let entries = (0..WORDS).map(|_| AtomicU64::new(0)).collect();
         let table = Self { entries, inside: AtomicBool::new(false) };
         table.clear(0);
         table
@@ -53,6 +60,27 @@ impl Table {
         }
         self.leave();
         None
+    }
+
+    /// Instructions that may still be done, for generated code.
+    pub fn budget(&self) -> &AtomicU64 {
+        &self.entries[WORD_BUDGET]
+    }
+
+    /// MXCSR for generated code.
+    pub fn control(&self) -> &AtomicU64 {
+        &self.entries[WORD_MXCSR]
+    }
+
+    /// What atomic accesses are done with. The address space has to be there while the core is inside.
+    pub fn atomic(&self, function: Atomic, space: &AddressSpace) {
+        self.entries[WORD_ATOMIC].store(function as usize as u64, Relaxed);
+        self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
+    }
+
+    /// The host's stack pointer where generated code returns.
+    pub fn stack(&self) -> &AtomicU64 {
+        &self.entries[WORD_STACK]
     }
 
     pub fn leave(&self) {
@@ -293,15 +321,15 @@ impl Cache {
     /// address space, and a handler for the faults of the code is there.
     pub unsafe fn enter(
         &self,
-        registers: &mut Registers,
+        t: &mut ThreadContext,
         view: *mut u8,
         table: &Table,
         code: usize,
     ) -> u64 {
-        type Entry = extern "C" fn(*mut Registers, *mut u8, *const AtomicU64, usize) -> u64;
+        type Entry = extern "C" fn(*mut ThreadContext, *mut u8, *const AtomicU64, usize) -> u64;
         // SAFETY: the first code in the memory was made for this type. The caller answers for the rest.
         let entry: Entry = unsafe { std::mem::transmute(self.code().start) };
-        entry(registers, view, table.entries.as_ptr(), code)
+        entry(t, view, table.entries.as_ptr(), code)
     }
 }
 

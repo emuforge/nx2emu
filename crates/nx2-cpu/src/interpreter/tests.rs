@@ -1,6 +1,7 @@
 //! Single instructions with the results that the pseudocode of the Arm manual gives. The words were made with LLVM's
 //! assembler from the text next to them, and the results were worked out by hand.
 
+use crate::decode;
 use nx2_mem::{Fault, FaultKind, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAddr};
 
@@ -558,7 +559,7 @@ fn a_run_ends_with_what_the_kernel_has_to_do() {
 #[test]
 fn every_operation_is_written() {
     let space = space();
-    let cpu = Interpreter::new(space, Arc::new(Still));
+    let mut cpu = Interpreter::new(space, Arc::new(Still));
     let mut state = 1_u64;
     let mut random = || {
         state ^= state << 13;
