@@ -75,7 +75,7 @@ impl Refresh {
     pub fn count(&self) -> usize {
         lock(&self.0).len()
     }
-    fn signal(&self) {
+    pub fn signal(&self) {
         let all: Vec<_> = lock(&self.0).iter().map(|(_, signal)| signal.clone()).collect();
         all.iter().for_each(|signal| signal.signal());
     }

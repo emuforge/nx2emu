@@ -133,14 +133,17 @@ None: 2 TransmitHashedLog, 3 DevNotify, 11 Unknown11.
 | 1 | SetDeviceLocationName | 36 | 0 | works |
 | 2 | GetTotalLocationNameCount | 0 | 4 | works |
 | 3 | LoadLocationNameList | 4 | 4 | works |
+| 4 | LoadTimeZoneRule | 36 | 0 | works |
 | 6 | GetDeviceLocationNameAndUpdatedTime | 0 | 64 | works |
 | 7 | SetDeviceLocationNameWithTimeZoneRule | 36 | 0 | works |
 | 8 | ParseTimeZoneBinary | 0 | 0 | works |
 | 20 | GetDeviceLocationNameOperationEventReadableHandle | 0 | 0 | works |
+| 100 | ToCalendarTime | 8 | 32 | works |
 | 101 | ToCalendarTimeWithMyRule | 8 | 32 | works |
+| 201 | ToPosixTime | 8 | 4 | works |
 | 202 | ToPosixTimeWithMyRule | 8 | 4 | works |
 
-None: 4 LoadTimeZoneRule, 5 GetTimeZoneRuleVersion, 100 ToCalendarTime, 201 ToPosixTime.
+None: 5 GetTimeZoneRuleVersion.
 
 ## appletOE
 
@@ -749,6 +752,82 @@ None: 1 ActivateDebugPad, 21 ActivateMouse, 26 ActivateDebugMouse, 31 ActivateKe
 |---:|---|---:|---:|---|
 | 0 | ActivateVibrationDevice | 4 | 0 | fixed |
 
+## aud:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 2 | GetAudioRendererManager (guessed) | 0 | 0 | guess |
+
+None: 0 GetAudioInManager, 1 GetAudioOutManager (guessed).
+
+## audren:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenAudioRenderer | 72 | 0 | works |
+| 1 | GetWorkBufferSize | 52 | 8 | works |
+| 2 | GetAudioDeviceService | 8 | 0 | works |
+| 4 | GetAudioDeviceServiceWithRevisionInfo | 16 | 0 | works |
+
+None: 3 OpenAudioRendererForManualExecution.
+
+## IAudioRenderer
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSampleRate | 0 | 4 | works |
+| 1 | GetSampleCount | 0 | 4 | works |
+| 2 | GetMixBufferCount | 0 | 4 | works |
+| 3 | GetState | 0 | 4 | works |
+| 4 | RequestUpdate | 0 | 0 | fixed |
+| 5 | Start | 0 | 0 | works |
+| 6 | Stop | 0 | 0 | works |
+| 7 | QuerySystemEvent | 0 | 0 | works |
+| 8 | SetRenderingTimeLimit | 4 | 0 | works |
+| 9 | GetRenderingTimeLimit | 0 | 4 | works |
+| 10 | RequestUpdateAuto | 0 | 0 | fixed |
+| 12 | SetVoiceDropParameter | 4 | 0 | works |
+| 13 | GetVoiceDropParameter | 0 | 4 | works |
+
+None: 11 ExecuteAudioRendererRendering, 14 SetAsyncMemoryPoolControlEnabled.
+
+## IAudioDevice
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ListAudioDeviceName | 0 | 4 | works |
+| 1 | SetAudioDeviceOutputVolume | 4 | 0 | works |
+| 2 | GetAudioDeviceOutputVolume | 0 | 4 | works |
+| 3 | GetActiveAudioDeviceName | 0 | 0 | fixed |
+| 4 | QueryAudioDeviceSystemEvent | 0 | 0 | works |
+| 5 | GetActiveChannelCount | 0 | 4 | fixed |
+| 6 | ListAudioDeviceNameAuto | 0 | 4 | works |
+| 7 | SetAudioDeviceOutputVolumeAuto | 4 | 0 | works |
+| 8 | GetAudioDeviceOutputVolumeAuto | 0 | 4 | works |
+| 10 | GetActiveAudioDeviceNameAuto | 0 | 0 | fixed |
+| 11 | QueryAudioDeviceInputEvent | 0 | 0 | works |
+| 12 | QueryAudioDeviceOutputEvent | 0 | 0 | works |
+| 13 | GetActiveAudioOutputDeviceName | 0 | 0 | fixed |
+| 14 | ListAudioOutputDeviceName | 0 | 4 | works |
+| 15 | AcquireAudioInputDeviceNotification | 8 | 0 | works |
+| 16 | ReleaseAudioInputDeviceNotification | 8 | 0 | works |
+| 17 | AcquireAudioOutputDeviceNotification | 8 | 0 | works |
+| 18 | ReleaseAudioOutputDeviceNotification | 8 | 0 | works |
+| 19 | SetAudioDeviceOutputVolumeAutoTuneEnabled | 1 | 0 | fixed |
+| 20 | IsAudioDeviceOutputVolumeAutoTuneEnabled | 0 | 1 | fixed |
+
+None: 21 IsActiveOutputDeviceEstimatedLowLatency.
+
+## hwopus
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetWorkBufferSize | 8 | 4 | works |
+| 5 | GetWorkBufferSizeEx | 16 | 4 | works |
+| 8 | GetWorkBufferSizeExEx | 16 | 4 | works |
+
+None: 0 OpenHardwareOpusDecoder, 2 OpenOpusDecoderForMultiStream, 3 GetWorkBufferSizeForMultiStream, 4 OpenHardwareOpusDecoderEx, 6 OpenHardwareOpusDecoderForMultiStreamEx, 7 GetWorkBufferSizeForMultiStreamEx, 9 GetWorkBufferSizeForMultiStreamExEx, 100 GetClientSession.
+
 ## graphics server
 
 In the shorter form of messages (TIPC).
@@ -895,6 +974,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.
