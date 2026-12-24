@@ -166,7 +166,7 @@ struct Thread {
 }
 
 impl Thread {
-    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
+    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory, ending: Arc<AtomicBool>) -> Self {
         let (chunks, work) = sync_channel(WAITING);
         let (give, empty) = channel();
         let (answer, answers) = channel();
@@ -180,6 +180,7 @@ impl Thread {
             spaces: BTreeMap::new(),
             mirrors: Vec::new(),
             answer,
+            ending,
         };
         let idle = is_idle.clone();
         let thread = std::thread::Builder::new()
@@ -320,6 +321,7 @@ struct Worker {
     spaces: BTreeMap<u32, Space>,
     mirrors: Vec<Mirror>,
     answer: Sender<Answer>,
+    ending: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -423,6 +425,12 @@ impl Worker {
     }
 
     fn engine(&mut self, it: Differences, work: Work, words: &[u32], bytes: &[u8]) {
+        if self.ending.load(Ordering::Relaxed) {
+            if let Work::Copy(_) = work {
+                self.answer(Answer::Done(true));
+            }
+            return;
+        }
         while self.mirrors.len() <= it.mirror {
             self.mirrors.push(Mirror::new());
         }
@@ -474,7 +482,7 @@ enum Way {
 }
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
-pub struct Queue(Way);
+pub struct Queue(Way, Arc<AtomicBool>);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
@@ -489,13 +497,19 @@ impl Queue {
     /// Calls the renderer on the thread that the front end is on.
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
-        Self(Way::Direct(renderer, Box::default()))
+        Self(Way::Direct(renderer, Box::default()), Arc::default())
     }
 
-    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped.
+    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped, but for [`Queue::ending`].
     #[must_use]
     pub fn with_thread(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
-        Self(Way::Thread(Box::new(Thread::new(renderer, physical))))
+        let ending = Arc::<AtomicBool>::default();
+        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending)
+    }
+
+    /// Set by whoever turns the console off: what is not drawn yet is left out then.
+    pub(crate) fn ending(&self) -> Arc<AtomicBool> {
+        self.1.clone()
     }
 
     pub(crate) fn draw(&mut self, state: &mut State<'_>, draw: &Draw<'_>) {
@@ -958,5 +972,33 @@ mod tests {
                 assert_eq!(direct, threaded, "seed {seed}, call {index}");
             }
         }
+    }
+
+    #[test]
+    fn nothing_is_drawn_any_more_once_it_ends_and_nobody_waits() {
+        let (seen, physical) = (Arc::new(Mutex::new(Vec::new())), PhysicalMemory::new(1 << 20));
+        let looks = Looks { seen: seen.clone(), calls: 0 };
+        let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
+        let memory = Memory { physical, device: None };
+        let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));
+        let mut dirty = Dirty::ALL;
+        let mut state = State {
+            registers: &registers,
+            dirty: &mut dirty,
+            bound: Bound::Threed(&constants),
+            root_tables: None,
+            number: 0,
+            space: None,
+            memory: &memory,
+        };
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        queue.flush(PAddr(0), 1);
+        let before = seen.lock().unwrap().len();
+        assert!(before >= 2);
+        queue.ending().store(true, Ordering::Relaxed);
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        assert!(queue.copy(&mut state, Copy2d::Blit));
+        drop(queue);
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }

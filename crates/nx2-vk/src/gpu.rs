@@ -194,10 +194,13 @@ impl fmt::Display for Error {
             Self::NoCard { wanted, cards } => {
                 match wanted {
                     Some(name) => write!(f, "no graphics card named \"{name}\" can be used.")?,
-                    None => write!(f, "no graphics card can be used.")?,
+                    None => write!(
+                        f,
+                        "no graphics card can be used. nx2emu needs one with Vulkan 1.3."
+                    )?,
                 }
                 if cards.is_empty() {
-                    write!(f, " The driver names none.")?;
+                    write!(f, " No driver knows a card here.")?;
                 }
                 for (name, missing) in cards {
                     if missing.is_empty() {
@@ -768,8 +771,11 @@ impl Gpu {
             opening.debug = Some((debug, messenger));
         }
         // SAFETY: the instance is open.
-        let physical =
-            unsafe { instance.enumerate_physical_devices() }.named("vkEnumeratePhysicalDevices")?;
+        let physical = match unsafe { instance.enumerate_physical_devices() } {
+            // What the loader says when there are only drivers for other cards.
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED) => Vec::new(),
+            physical => physical.named("vkEnumeratePhysicalDevices")?,
+        };
         let mut cards = physical
             .into_iter()
             .map(|physical| Card::look(&instance, physical))

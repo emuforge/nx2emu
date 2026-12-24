@@ -601,6 +601,7 @@ impl Gpu {
     /// One without channels.
     #[must_use]
     pub fn new(memory: Memory, syncpoints: Arc<dyn Syncpoints>, renderer: Queue) -> Self {
+        let ending = renderer.ending();
         let shared = Shared {
             memory,
             spaces: BTreeMap::new(),
@@ -615,7 +616,7 @@ impl Gpu {
             groups: groups(),
             busy: false,
             sent: false,
-            ending: Arc::default(),
+            ending,
         };
         Self { shared, channels: BTreeMap::new() }
     }

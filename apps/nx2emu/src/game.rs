@@ -8,7 +8,7 @@ use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{Card, Live, SoundOut, Times, hid};
 
-use crate::notice::{self, Notice};
+use crate::notice::Notice;
 
 /// A game that runs.
 pub struct Game {
@@ -135,16 +135,16 @@ impl Game {
     /// Without a picture of the game, says what the console does if the player has to wait.
     fn notify(&mut self, screen: &mut Screen<'_>) {
         let (made, making) = self.live.as_ref().map(Live::making).unwrap_or_default();
-        if let Some(pixels) = self.notice.look(made, making) {
-            screen.pixels(notice::SIZE.0, notice::SIZE.1).copy_from_slice(pixels);
+        if let Some((size, pixels)) = self.notice.look(made, making) {
+            screen.pixels(size.0, size.1).copy_from_slice(pixels);
         }
     }
 
-    /// The game has a new picture of this size.
-    fn came(&mut self, width: u32, height: u32) {
+    /// The game has a new picture of this size. Says whether the notice should have it.
+    fn came(&mut self, width: u32, height: u32) -> bool {
         self.note_shown();
         self.shape = f64::from(width) / f64::from(height.max(1));
-        self.notice.picture();
+        self.notice.picture()
     }
 
     /// Shows the new picture, if there is one, from the renderer's own buffer.
@@ -167,7 +167,11 @@ impl Game {
             return Ok(());
         };
         let [width, height] = picture.size;
-        self.came(width, height);
+        if self.came(width, height)
+            && let Some(frame) = self.live.as_ref().and_then(Live::picture)
+        {
+            self.notice.keep((frame.width, frame.height), frame.rgba);
+        }
         screen.shared(SharedPicture {
             id: picture.id,
             size: (width, height),
@@ -184,7 +188,7 @@ impl Console for Game {
         data
     }
     fn about(&self) -> (&'static str, String) {
-        ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
+        ("Version", format!("{}, {:016x}", self.version, self.program_id))
     }
     fn title(&self) -> Option<String> {
         (!self.name.is_empty()).then(|| self.name.clone())
@@ -229,8 +233,11 @@ impl Console for Game {
         }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
-            self.came(frame.width, frame.height);
-            screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+            let size = (frame.width, frame.height);
+            screen.pixels(size.0, size.1).copy_from_slice(&frame.rgba);
+            if self.came(size.0, size.1) {
+                self.notice.keep(size, frame.rgba);
+            }
         } else {
             self.notify(screen);
         }
@@ -267,5 +274,40 @@ impl Console for Game {
     fn battery(&self) -> Option<&[u8]> {
         // Saved games are files in the data folder.
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nx2_core::hid::buttons as bit;
+
+    #[test]
+    fn a_key_presses_the_button_of_its_name() {
+        let names = [
+            ("a", bit::A),
+            ("b", bit::B),
+            ("x", bit::X),
+            ("y", bit::Y),
+            ("left_stick", bit::LEFT_STICK),
+            ("right_stick", bit::RIGHT_STICK),
+            ("l", bit::L),
+            ("r", bit::R),
+            ("zl", bit::ZL),
+            ("zr", bit::ZR),
+            ("plus", bit::PLUS),
+            ("minus", bit::MINUS),
+            ("left", bit::LEFT),
+            ("up", bit::UP),
+            ("right", bit::RIGHT),
+            ("down", bit::DOWN),
+        ];
+        assert_eq!(names.len(), crate::BUTTONS.len());
+        for (place, button) in crate::BUTTONS.iter().enumerate() {
+            let input = Input { buttons: 1 << place, axes: [1, 2, 3, 4], ..Input::default() };
+            let pad = pad(&input);
+            assert!(names.contains(&(button.name, pad.buttons)), "{}", button.name);
+            assert_eq!((pad.left, pad.right), ([1, 2], [3, 4]));
+        }
     }
 }
