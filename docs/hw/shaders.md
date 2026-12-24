@@ -113,7 +113,7 @@ The console runs 32 lanes together, and programs can see that: `VOTE`, `SHFL`, t
 
 The program header says what a stage uses: which inputs are interpolated and how, which components of which colours are written, and whether
 there are a depth and a sample mask. A pixel shader leaves these in registers from R0 on, four for each colour that it has. Then come the
-sample mask and the depth. This rests on Lichii.
+sample mask and the depth.
 
 | Place | What | Vertex | Pixel |
 |---|---|---|---|
@@ -125,18 +125,84 @@ sample mask and the depth. This rests on Lichii.
 
 - **Each component is a variable of its own,** with a location and a component. `Translation::inputs` and `outputs` have a bit for each. The host's
   state has to say what vertex attributes and colours hold (`Environment::attribute` and `target`), as Vulkan wants the same kind on both sides.
-- **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. This rests on
-  Lichii. Hosts do both, so the translation multiplies by the 1/w that the host has for the position, and the program takes it out again.
+- **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. Hosts do both, so the translation multiplies by the 1/w that the host has for the position, and the program takes it out again.
 - **Instances** count from 0 in each draw, and vertices from the draw's first one, as in Lichii. The host needs `shaderDrawParameters`.
 - **One way for each location.** An input whose components are interpolated in several ways is an error. llvmpipe takes one way for a whole location.
 - **`KILL`** makes the pixel a helper: it is not drawn, and its neighbours still get values from it.
+- **The row of a table of shading rates** (0x5c) that a vertex shader writes is left out, as in Lichii. NAK has its name. Hosts then shade each pixel.
+- **`KillsPixels`** in the header: by NVIDIA's document, `KILL` does nothing and raises an error where it is not set. The translation does not look
+  at it, nor does Lichii.
+- **`MrtEnable`** in the header: by the same document, where it is not set, the first colour goes to all targets that are on. Neither does that.
 - The position and depth are handed on as they are. What the console's viewport and depth range do to them belongs to the pipeline's state.
 
 ### Textures
 
-`TEX` and `TLD` read 2D textures whose handle is at a fixed place in a constant buffer. That place names the resource (`Resource::Texture`), and
-a translation does not depend on the handle's value if `Environment::texture_in` is answered without it. `TEX` takes its level from the neighbouring
-pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
+`TEX`, `TLD`, `TLD4` and `TXQ` read textures of one, two and three dimensions, cubes, and arrays of all but the third kind. The handle has to come straight from
+a known place in a constant buffer: in the instruction, or through a register. That place names the resource (`Resource::Texture`), and a
+translation does not depend on the handle's value if `Environment::texture_in` is answered without it.
+
+The operands are one list. The first group stands in A, and the second in B:
+
+| Group | Operands, in this order, each if it applies |
+|---|---|
+| 1 | The layer, as a whole number, then the coordinates |
+| 2 | The handle, the level or what is added to it, the offsets, what a depth is compared with |
+
+With `SCR`, a list of up to four is halved between A and B instead, and A has the larger half. Offsets are packed, with 4 bits for each axis, and 8 for `TLD4`. Of
+the results, the first two go to one place, and the others to another.
+
+- **The kind of a texture is the instruction's,** also where the handle names another, as a host can look at a texture in several ways. `TXQ`
+  does not say a kind, so there it is the bound one.
+- **The level** of `TEX` comes from the neighbouring pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
+- **Offsets** have to be known numbers, as hosts want that.
+
+### What this rests on
+
+| | NVIDIA's document | NAK | Lichii |
+|---|---|---|---|
+| Header: places of all fields, kinds of interpolation, colours, depth and mask | yes | yes, the same | yes, the same |
+| Header: what `MrtEnable` and `KillsPixels` do | yes | sets them | ignores them |
+| Order of the registers with colours, mask and depth | | yes | yes, the same |
+| `ALD`, `AST`: fields and places of attributes | | yes | yes, the same |
+| `IPA`: fields, and the division by w | | yes | yes, the same |
+| `IPA.SC` | | a name, `State` | not translated |
+| Order of a texture's operands | | yes | yes, the same |
+| `SCR` | | yes, halves a list that is all in the first group | yes, halves any list of up to four |
+| `TXQ`: order of the results | | yes, the levels are the fourth | not compared |
+| Order of the four texels of `TLD4` | | the host's | the host's |
+| Numbers of instances and vertices | | yes for the places | yes |
+
+The document is NVIDIA's [Shader Program Header](https://download.nvidia.com/open-gpu-doc/Shader-Program-Header/1/Shader-Program-Header.html), of an older
+generation. NAK is at commit `f725b21c` of Mesa.
+
+## What a renderer sees
+
+**Bindings.** `Translation::resources` lists what a program uses. The place in the list is the binding number, and the set is what the caller gives to
+`translate`. Stages of one pipeline need different sets, as each counts its bindings from 0. Each binding has one descriptor.
+
+| Resource | Descriptor | What to bind |
+|---|---|---|
+| `ConstantBuffer { bank, size }` | Uniform buffer, an array of `uvec4` | The stage's bank, `size` bytes of it. With a computed offset, the size is 64 KiB, and the end of a smaller bank needs `robustBufferAccess` or a copy |
+| `StorageBuffer { bank, offset, written }` | Storage buffer of words | The memory at the 64-bit pointer in that bank, from its address rounded down to `HostProfile::storage_alignment` |
+| `Texture { bank, offset, .. }` | Combined image and sampler | What the handle at that place names |
+
+**Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
+decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
+them.
+
+**The entry point** is `main`. There are no push constants and no specialization constants.
+
+**`Environment`.** `header` is the 32 words in front of the program and `instruction(0)` is the first one behind them. `constant` gives a bank's word at the time of the draw: it is
+asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
+have to match the formats of the pipeline.
+
+**`HostProfile`.** What is used today is `subgroup32`, the three float controls and `storage_alignment`. The others may stay at their defaults.
+
+**Left to the pipeline's state,** as the program's position is handed on unchanged:
+
+- The console can have depths from -w to w, where Vulkan has 0 to w. `VK_EXT_depth_clip_control` is one way, and both test devices have it.
+- The direction of y, through a viewport with a negative height, and with it which side is the front.
+- The alpha test, and a fixed point size.
 
 ## The test on a device
 
@@ -146,8 +212,22 @@ be the same bit for bit, except that one NaN is as good as another, and -0 as 0.
 the limit is the Vulkan specification's. Programs that count lanes are compared only where the device can run 32 together.
 
 Vertex and pixel shaders, and textures, are drawn to small images. The evaluator does not run them: the test works out
-each pixel by itself. That shows what the host does with a translation. It does not show that the header, the attributes and the order of
-texture operands were read rightly. On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and
+each pixel by itself. That shows what the host does with a translation. It does not show that instructions were read rightly.
+
+For that there is Lichii's synthetic trace of draws (`tests/shaders/lichii.rs`). Its authors wrote a vertex and a pixel shader for it. The test draws the
+trace's 1,200 rectangles with our translations and compares four pictures with Lichii's replays. It proves `ALD` and `AST` with several components, `FMUL` and
+`FADD` with a constant, `MOV`, `EXIT`, the position, one attribute, and the first colour. It says nothing about `IPA`, textures, depth, `KILL` or branches. Lichii's
+replays go through its filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
+neighbours. The trace is not in the repository, and without it the test says that it was skipped.
+
+**One fault of Mesa's compiler for Intel is not avoided.** For `!(a & b)`, `!(a | b)` and `!(a ^ b)` it leaves out the inner operation and reads `a` and `b`
+again where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`). If one of them was given a new value in between, it takes the new one. Seen in Mesa 25.0.7 on
+an Arc A750, in one of 1,000 programs of `calls_and_tables`, where a `PLOP3` writes a predicate that it also reads. To see it:
+`NX2_SHADER_SEED=700000 NX2_SHADER_FIRST=174 NX2_SHADER_ROUNDS=1`. llvmpipe agrees with the evaluator there.
+
+llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros. The test counts those there, and lets them through on no other driver.
+
+On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and
 the test counts those and does not compare them. The cause is not known. The same modules are right on an Arc A750.
 
 A program that does not end in 20 seconds stops the test, with its number. llvmpipe's compiler does that now and then.
@@ -167,7 +247,8 @@ Guesses:
 - Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC`, `PIXLD`,
   and the coordinates inside of points.
 - What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
-- Of textures: all but 2D, handles in registers, comparison with a depth, offsets, results of 16 bits, `TLD4`, `TXQ`, `TXD`, `TMML`, and images.
+- Of textures: buffers, several samples, results of 16 bits, a least level (`LC`), `TXD`, `TMML`, offsets that are not known numbers, a handle that is put together
+  from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have. Images.
 - 64-bit floats. The A750 has none, so they need integer instructions.
 - `FFMA` that does not round to the nearest, and the scale of `FMUL`.
 - Atomics of 64 bits and of pairs of halves, `MATCH`, and `BRA.DIV` and `BRA.CONV`.
