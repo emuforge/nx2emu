@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use nx2_gpu::{Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, Renderer, Replay};
-use nx2_types::{COUNTER_HZ, Clock, Fence, PAddr};
+use nx2_core::{Watched, Watcher};
+use nx2_gpu::{Frame, Renderer, Replay};
+use nx2_types::{COUNTER_HZ, Clock};
 use nx2_vk::{Messages, Options, Report, VulkanRenderer};
 
 struct Watch(Instant);
@@ -22,63 +23,17 @@ impl Clock for Watch {
 
 /// Reads each picture back when it is shown.
 struct Pictures {
-    renderer: VulkanRenderer,
     frames: Arc<Mutex<Vec<Option<Frame>>>>,
     report: Arc<Mutex<Report>>,
 }
 
-impl Drop for Pictures {
-    fn drop(&mut self) {
-        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = self.renderer.report();
-    }
-}
-
-impl Renderer for Pictures {
-    fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
-        self.renderer.draw(state, draw);
-    }
-    fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
-        self.renderer.clear(state, clear);
-    }
-    fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
-        self.renderer.dispatch(state, dispatch);
-    }
-    fn copy(&mut self, state: &mut dyn EngineState, copy: Copy2d) -> bool {
-        self.renderer.copy(state, copy)
-    }
-    fn inline_write(&mut self, at: PAddr, data: &[u8]) {
-        self.renderer.inline_write(at, data);
-    }
-    fn query(&mut self, query: &Query) {
-        self.renderer.query(query);
-    }
-    fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
-        self.renderer.fence(done);
-    }
-    fn wait_for_idle(&mut self) {
-        self.renderer.wait_for_idle();
-    }
-    fn submit(&mut self) {
-        self.renderer.submit();
-    }
-    fn flush(&mut self, at: PAddr, size: u64) {
-        self.renderer.flush(at, size);
-    }
-    fn invalidate(&mut self, at: PAddr, size: u64) {
-        self.renderer.invalidate(at, size);
-    }
-    fn present(
-        &mut self,
-        layers: &[Layer],
-        fences: &[Fence],
-        translate: &dyn Fn(&Layer) -> Option<PAddr>,
-    ) {
-        self.renderer.present(layers, fences, translate);
-        let frame = self.renderer.read_frame();
+impl Watcher for Pictures {
+    fn shown(&mut self, renderer: &mut VulkanRenderer) {
+        let frame = renderer.read_frame();
         self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(frame);
     }
-    fn read_frame(&mut self) -> Option<Frame> {
-        self.renderer.read_frame()
+    fn ended(&mut self, renderer: &VulkanRenderer) {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = renderer.report();
     }
 }
 
@@ -98,7 +53,8 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
             let renderer = VulkanRenderer::new(memory.clone(), &options, clock, log)
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
-            Box::new(Pictures { renderer, frames: pictures.clone(), report: counts.clone() })
+            let pictures = Pictures { frames: pictures.clone(), report: counts.clone() };
+            Box::new(Watched::new(renderer, Box::new(pictures)))
         }),
     );
     let result = replay.run(&mut trace, |_| {});
@@ -119,7 +75,7 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
     result
 }
 
-fn print(report: &Report) {
+pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("programs that run, and that do not: {:?}", report.programs);
     for (title, counts) in [("left out", &report.left_out), ("written back", &report.stored)] {
@@ -130,7 +86,7 @@ fn print(report: &Report) {
     }
 }
 
-fn save(path: &Path, frame: &Frame) -> Result<(), String> {
+pub fn save(path: &Path, frame: &Frame) -> Result<(), String> {
     let say = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
     let file = File::create(path).map_err(|why| say(&why))?;
     let mut picture = png::Encoder::new(file, frame.width, frame.height);

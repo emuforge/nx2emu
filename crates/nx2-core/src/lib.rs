@@ -3,6 +3,7 @@
 
 mod no_gpu;
 mod spaces;
+mod watched;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,14 +12,28 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
-use nx2_gpu::{FrontEnd, GpuPort, NullRenderer};
+use nx2_gpu::{FrontEnd, GpuPort, NullRenderer, Renderer};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_mem::PhysicalMemory;
 use nx2_services::Console;
 use nx2_types::{COUNTER_HZ, Clock};
+use nx2_vk::VulkanRenderer;
 
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
+pub use watched::{Watched, Watcher};
+
+/// What becomes of the command lists.
+#[derive(Default)]
+pub enum Drawing {
+    /// The first list ends the run.
+    #[default]
+    End,
+    /// They run, macros too, with nothing drawn or computed.
+    Count,
+    /// They are drawn on a card. The last gets the renderer's log.
+    Card(nx2_vk::Options, Box<dyn Watcher>, nx2_vk::Log),
+}
 
 /// How a machine is started.
 #[derive(Default)]
@@ -27,8 +42,8 @@ pub struct Options {
     pub strict: bool,
     /// Gets a line for each system call. They hold a game's messages.
     pub trace: Option<Trace>,
-    /// Runs the command lists, macros too, and lets the game go on, with nothing drawn or computed. Without it the first list ends the run.
-    pub no_drawing: bool,
+    /// What becomes of the command lists.
+    pub drawing: Drawing,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
     /// Makes the processor's cores. Without it, they are the interpreter.
@@ -40,7 +55,7 @@ pub struct Machine {
     kernel: Kernel,
     /// The first call that needed a graphics processor.
     wanted: Arc<OnceLock<String>>,
-    /// The graphics processor's front end, with no renderer behind it.
+    /// The graphics processor's front end.
     front: Option<Arc<FrontEnd>>,
     _saves: Option<Temporary>,
 }
@@ -65,10 +80,19 @@ impl Machine {
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
         let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
         let memory = PhysicalMemory::new(MEMORY_SIZE);
-        let front = options.no_drawing.then(|| {
-            let null = NullRenderer::new(memory.clone(), drop).with_clock(clock.clone());
-            Arc::new(FrontEnd::new(clock.clone(), memory.clone(), Box::new(null)))
-        });
+        let renderer: Option<Box<dyn Renderer>> = match options.drawing {
+            Drawing::End => None,
+            Drawing::Count => {
+                Some(Box::new(NullRenderer::new(memory.clone(), drop).with_clock(clock.clone())))
+            }
+            Drawing::Card(options, watcher, log) => {
+                let renderer = VulkanRenderer::new(memory.clone(), &options, clock.clone(), log)
+                    .map_err(|why| why.to_string())?;
+                Some(Box::new(Watched::new(renderer, watcher)))
+            }
+        };
+        let front = renderer
+            .map(|renderer| Arc::new(FrontEnd::new(clock.clone(), memory.clone(), renderer)));
         let (gpu, wanted): (Arc<dyn GpuPort>, _) = match &front {
             Some(front) => (front.clone(), Arc::default()),
             None => {
@@ -100,7 +124,7 @@ impl Machine {
         Ok(Self { kernel, wanted, front, _saves: temporary })
     }
 
-    /// What the graphics processor's front end did and did not do, for a machine that does not draw.
+    /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
     pub fn left_out(&self) -> Option<String> {
         self.front.as_ref().map(|front| front.report())
     }

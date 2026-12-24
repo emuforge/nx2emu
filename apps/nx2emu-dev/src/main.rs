@@ -2,6 +2,7 @@
 //! single shaders. Each part of nx2emu adds its own command.
 #![forbid(unsafe_code)]
 
+mod pictures;
 mod replay;
 
 use std::path::Path;
@@ -9,14 +10,17 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nx2_core::{Machine, Options};
+use nx2_core::{Drawing, Machine, Options};
+use pictures::Pictures;
 
 const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
-     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing] [--jit | --check-jit]
-                               runs it without a picture. A trace holds the game's own messages. Without
-                               --no-drawing it ends at the first command list for the graphics processor
+     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
+                          [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
+                               runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
+                               picture (60) as a PNG. Without that and --no-drawing it ends at the first command
+                               list for the graphics processor
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
@@ -82,6 +86,7 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
     let mut counts = None;
+    let (mut folder, mut every, mut card) = (None, 60, nx2_vk::Options::default());
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -89,7 +94,23 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 rest
             }
             ["--no-drawing", rest @ ..] => {
-                machine.no_drawing = true;
+                machine.drawing = Drawing::Count;
+                rest
+            }
+            ["--frames", name, rest @ ..] => {
+                folder = Some(Path::new(*name));
+                rest
+            }
+            ["--every", number, rest @ ..] => {
+                every = number.parse().ok().filter(|number| *number > 0).ok_or(USAGE)?;
+                rest
+            }
+            ["--card", name, rest @ ..] => {
+                card.card = Some((*name).to_owned());
+                rest
+            }
+            ["--validate", rest @ ..] => {
+                card.validation = true;
                 rest
             }
             // The second runs each block in the interpreter too, and stops at the first difference.
@@ -114,6 +135,11 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
         };
     }
     let title = nx2_core::open(file).map_err(|why| why.to_string())?;
+    let pictures = folder.map(|folder| Pictures::new(folder, every)).transpose()?;
+    if let Some(pictures) = &pictures {
+        let log = std::sync::Arc::new(|line: &str| eprintln!("{line}"));
+        machine.drawing = Drawing::Card(card, pictures.watcher(), log);
+    }
     let mut machine = Machine::load(&title, machine)?;
     let (stop, start) = (AtomicBool::new(false), Instant::now());
     let ended = std::thread::scope(|scope| {
@@ -140,5 +166,6 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     if let Some(left_out) = machine.left_out() {
         eprintln!("{left_out}");
     }
-    Ok(())
+    drop(machine);
+    pictures.map_or(Ok(()), Pictures::finish)
 }
