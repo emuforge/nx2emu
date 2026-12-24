@@ -37,8 +37,32 @@ pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
 pub const WORD_OUTSIDE: usize = WORD_ATOMIC + 1;
 pub const WORD_ARITHMETIC: usize = WORD_OUTSIDE + 1;
 pub const WORD_COUNTS: usize = WORD_ARITHMETIC + 1;
+/// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign, the largest number that
+/// is not infinite, and the smallest that is normal. Then the last two again for one number: the first infinite one and the
+/// smallest, both without their sign and with a zero behind.
+pub const WORD_NUMBERS: usize = WORD_COUNTS + 1;
+pub const NUMBERS: [u64; 14] = {
+    let (all, most, least) = (0x7fff_ffff, 0x7f7f_ffff, 0x0080_0000);
+    let (all_64, most_64, least_64) = (u64::MAX >> 1, 0x7fef_ffff_ffff_ffff, 1 << 52);
+    [
+        all | all << 32,
+        all | all << 32,
+        most | most << 32,
+        most | most << 32,
+        least | least << 32,
+        least | least << 32,
+        all_64,
+        all_64,
+        most_64,
+        most_64,
+        least_64,
+        least_64,
+        0x7ff << 53,
+        1 << 53,
+    ]
+};
 /// The words of a table.
-pub const WORDS: usize = WORD_COUNTS + 1;
+pub const WORDS: usize = WORD_NUMBERS + NUMBERS.len();
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
@@ -288,6 +312,10 @@ struct Block {
     used: (u64, u64),
     /// All that is held stays where it is, as the block is a loop.
     fixed: bool,
+    /// The guest registers whose number is in the program.
+    known: [Option<u64>; 64],
+    /// The word of the next instruction, when it follows in the block.
+    next: Option<u32>,
     now: usize,
     length: usize,
     flags: Flags,
@@ -410,6 +438,8 @@ impl Block {
             pinned: 0,
             used: (0, 0),
             fixed: false,
+            known: [None; 64],
+            next: None,
             now: 0,
             length: trace.steps.len(),
             flags: Flags::Memory,
@@ -479,6 +509,7 @@ impl Block {
             (self.pinned, self.now, self.wanted) = (0, n, (wanted[n], wanted[n + 1]));
             self.pc = step.pc;
             let next = trace.steps.get(n + 1).map(|step| step.pc);
+            self.next = trace.steps.get(n + 1).map(|step| step.word);
             end = Some(step.pc.wrapping_add(4));
             let Some((target, conditional)) = jump(step) else {
                 if step.op == Op::BranchReg && next.is_some() {
@@ -742,6 +773,7 @@ impl Block {
         self.used.0 |= 1 << guest;
         if changed {
             self.used.1 |= 1 << guest;
+            self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
         }
         let held = self.held[reg as usize].as_mut().expect("it was just set");
@@ -1027,6 +1059,7 @@ impl Block {
                 };
                 let to = self.result(d);
                 self.number(to, address);
+                self.known[d as usize] = (d != 31).then_some(address);
             }
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => self.add_or_subtract(op, word),
             Op::LogicImm | Op::LogicShift => self.logic(op, word),
@@ -1034,7 +1067,24 @@ impl Block {
                 let by = 16 * bits(word, 21, 2);
                 let value = u64::from(bits(word, 5, 16)) << by;
                 let mask = if wide { u64::MAX } else { 0xffff_ffff };
-                match bits(word, 29, 2) {
+                let kind = bits(word, 29, 2);
+                let known = self.known.get(d as usize).copied().flatten().filter(|_| d != 31);
+                let made = match kind {
+                    0 => Some(!value & mask),
+                    2 => Some(value),
+                    _ => known.map(|known| (known & !(0xffff << by) | value) & mask),
+                };
+                if let Some(made) = made.filter(|_| d != 31) {
+                    // Another MOVK for the same register makes the number itself. Its word differs in the number and the place.
+                    let more = |next: u32| next & 0xff80_001f == word & 0x8000_001f | 0x7280_0000;
+                    if !self.next.is_some_and(more) {
+                        let to = self.result(d);
+                        self.number(to, made);
+                    }
+                    self.known[d as usize] = Some(made);
+                    return false;
+                }
+                match kind {
                     3 if d != 31 => {
                         self.clobber();
                         let to = self.hold(d, true, true);
@@ -1408,6 +1458,7 @@ impl Block {
             _ => 1 << bits(word, 0, 5),
         } & 0x7fff_ffff_u64;
         self.checked &= !changed;
+        self.known = [None; 64];
         if self.fixed {
             return self.load_all();
         }
