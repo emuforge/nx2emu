@@ -414,6 +414,8 @@ struct Block {
     /// What was held before the arithmetic of this instruction, and the ends of the jumps to where it is given up.
     before: Registers,
     given_up: Vec<i64>,
+    /// Where the last check of a result ends.
+    checked_result: i64,
     cold: Vec<Cold>,
     slow: Vec<atomic::Slow>,
     sides: Vec<Side>,
@@ -444,6 +446,8 @@ struct Side {
 
 /// An instruction that was given up: the jumps that lead here, where it goes on, and what is held before and after it.
 struct Cold {
+    /// Where the check of its result ends, when that can be right although it is infinite.
+    infinite: Option<i64>,
     from: Vec<i64>,
     back: i64,
     before: Registers,
@@ -634,6 +638,7 @@ impl Block {
             checked: 0,
             before: Registers::default(),
             given_up: Vec::new(),
+            checked_result: 0,
             cold: Vec::new(),
             slow: Vec::new(),
             sides: Vec::new(),

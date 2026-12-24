@@ -2,7 +2,7 @@
 //! an instruction.
 //!
 //! The host's MXCSR is set for the guest's FPCR, and its flags become those of FPSR when generated code returns. Three
-//! results are for the interpreter: NaN, as the hosts' choices differ, infinity, which [`Block::check_number`] explains, and
+//! results are for the interpreter: NaN, as the hosts' choices differ, infinity of an infinite operand, which [`Block::check_number`] explains, and
 //! the smallest normal number, where it depends on the processor whether that was an underflow. The interpreter's function is then called without leaving the block.
 
 use std::mem::offset_of;
@@ -347,6 +347,7 @@ impl Block {
             self.ri(false, 7, RAX, 0xff00_0000_u32 as i32);
         }
         self.give_up(ABOVE_OR_EQUAL);
+        self.checked_result = self.here();
     }
 
     /// The same for each number in XMM0. Changes XMM2 and XMM3.
@@ -361,6 +362,49 @@ impl Block {
         self.sse(0x66, false, 0x0feb, 2, 3); // POR
         self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST
         self.give_up(NOT_EQUAL);
+        self.checked_result = self.here();
+    }
+
+    /// The result in XMM0 did not pass its check. When no operand is infinite or NaN, an infinite one is right, and so are the
+    /// host's flags: the arithmetic has overflowed, or divided by zero. Then it goes on at `back`. A small number divided by
+    /// zero is NaN when FPCR wants the small one to be zero, and the host only tells of the division. Changes XMM1 to XMM3.
+    fn allow_infinite(&mut self, op: Op, word: u32, back: i64) {
+        let double = bit(word, 22);
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
+        let mut operands = vec![bits(word, 5, 5), bits(word, 16, 5)];
+        match op {
+            Op::FmaddScalar => operands.push(bits(word, 10, 5)),
+            Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => operands.push(bits(word, 0, 5)),
+            _ => {}
+        }
+        // Whether the result is NaN, or the smallest normal number.
+        self.sse(0, false, 0x0f28, 1, 0);
+        self.sse(if double { 0x66 } else { 0 }, false, 0x0fc2, 1, 1); // CMPPS for unordered ones
+        self.byte(3);
+        self.with_table(1, 0xdb, 2, 0, first); // VPAND
+        self.with_table(map, equal, 2, 2, first + 4);
+        self.sse(0x66, false, 0x0feb, 1, 2); // POR
+        for guest in operands {
+            let held = VECTORS
+                .into_iter()
+                .find(|&r| self.held.vectors[r as usize].is_some_and(|held| held.guest == guest));
+            let from = held.unwrap_or_else(|| {
+                self.load_vector(2, 16, Self::v(guest));
+                2
+            });
+            self.with_table(1, 0xdb, 2, from, first);
+            self.with_table(map, greater, 3, 2, first + 2);
+            self.sse(0x66, false, 0x0feb, 1, 3);
+            if matches!(op, Op::Fdiv | Op::FdivScalar) {
+                self.with_table(map, greater, 3, 2, first + 4);
+                self.sse(0x66, false, 0x0fdf, 3, 2); // PANDN: what is not zero, and not above the smallest normal number
+                self.sse(0x66, false, 0x0feb, 1, 3);
+            }
+        }
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xc9]); // PTEST
+        self.code.extend([0x75, 5, 0xe9]); // JNE, and JMP
+        self.distance(back);
     }
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
@@ -421,7 +465,26 @@ impl Block {
         if !self.given_up.is_empty() {
             let from = std::mem::take(&mut self.given_up);
             let back = self.here();
-            self.cold.push(Cold { from, back, before: self.before, after: self.held, op, word });
+            let infinite = matches!(
+                op,
+                Op::FaddScalar
+                    | Op::FsubScalar
+                    | Op::FmulScalar
+                    | Op::FnmulScalar
+                    | Op::FdivScalar
+                    | Op::FmaddScalar
+                    | Op::Fadd
+                    | Op::Fsub
+                    | Op::Fmul
+                    | Op::FmulElement
+                    | Op::Fdiv
+                    | Op::Fmla
+                    | Op::Fmls
+                    | Op::FmlaFmlsElement
+            );
+            let infinite = infinite.then_some(self.checked_result);
+            let (before, after) = (self.before, self.held);
+            self.cold.push(Cold { infinite, from, back, before, after, op, word });
         }
     }
 
@@ -458,6 +521,9 @@ impl Block {
             let operands = [0, 5, 10, 16].map(|field| bits(word, field, 5));
             let (before, after) = (cold.before, cold.after);
             self.held = before;
+            if let Some(back) = cold.infinite {
+                self.allow_infinite(cold.op, word, back);
+            }
             // The operands, and what is held no more behind the instruction.
             for reg in POOL {
                 let n = reg as usize;
