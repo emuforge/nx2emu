@@ -2,6 +2,8 @@
 //! single shaders. Each part of nx2emu adds its own command.
 #![forbid(unsafe_code)]
 
+mod replay;
+
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +16,9 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing]
                                runs it without a picture. A trace holds the game's own messages. Without
-                               --no-drawing it ends at the first command list for the graphics processor";
+                               --no-drawing it ends at the first command list for the graphics processor
+     nx2emu-dev replay TRACE [--strict]
+                               runs recorded graphics work (.lxtrace) and counts what is in it";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -22,6 +26,8 @@ fn main() -> ExitCode {
     let result = match arguments[..] {
         ["mount", file] => mount(Path::new(file)),
         ["boot", file, ref options @ ..] => boot(Path::new(file), options),
+        ["replay", file] => replay::replay(Path::new(file), false),
+        ["replay", file, "--strict"] => replay::replay(Path::new(file), true),
         ["verify", file] => nx2_core::verify(Path::new(file))
             .map(|()| println!("every checksum is right"))
             .map_err(|why| why.to_string()),

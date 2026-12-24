@@ -1,0 +1,1400 @@
+//! Runs command lists: channels and their waits, the registers of the engines, and what the engines write to memory
+//! themselves. Drawing, compute launches and copies of images are counted, and nothing does them yet.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::ops::{AddAssign, Sub};
+
+use nx2_types::{GpuVa, PAddr};
+
+use crate::classes::{Class, METHODS};
+use crate::mme::{self, CODE_WORDS, DATA_WORDS};
+use crate::pushbuffer::{Entry, Method, Parser, Step};
+use crate::qmd::{self, Launches, Release, reduce};
+use crate::space::{Memory, Space};
+use crate::trace::{Submit, words};
+
+/// Who writes the semaphores of the channel's own methods.
+const HOST: &str = "a channel's semaphore";
+/// Where macros can start.
+const STARTS: usize = 0x80;
+/// Methods below this one are the channel's own, whatever a subchannel is bound to.
+const HOST_METHODS: u16 = 0x40;
+/// Methods from here on are macros.
+const MACROS: u16 = 0xe00;
+/// What the host class and the copy class call their reductions, as the numbers of the other classes.
+const HOST_REDUCTIONS: [u32; 8] = [1, 2, 7, 5, 6, 0, 3, 4];
+
+macro_rules! counts {
+    ($($(#[$doc:meta])* $name:ident $text:literal),* $(,)?) => {
+        /// How much was done.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Counts {
+            /// Methods of each class, in the order of [`Class::ALL`]. What macros send is not in it.
+            pub methods: [u64; Class::ALL.len()],
+            $($(#[$doc])* pub $name: u64),*
+        }
+        impl AddAssign for Counts {
+            fn add_assign(&mut self, by: Self) {
+                for (to, by) in self.methods.iter_mut().zip(by.methods) { *to += by; }
+                $(self.$name += by.$name;)*
+            }
+        }
+        impl Sub for Counts {
+            type Output = Self;
+            fn sub(mut self, by: Self) -> Self {
+                for (to, by) in self.methods.iter_mut().zip(by.methods) { *to -= by; }
+                $(self.$name -= by.$name;)*
+                self
+            }
+        }
+        impl fmt::Display for Counts {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut first = true;
+                let mut put = |f: &mut fmt::Formatter<'_>, text: &str, count: u64| {
+                    if count == 0 { return Ok(()); }
+                    let comma = if std::mem::take(&mut first) { "" } else { ", " };
+                    write!(f, "{comma}{count} {text}")
+                };
+                $(put(f, $text, self.$name)?;)*
+                for (class, count) in Class::ALL.iter().zip(self.methods) {
+                    put(f, &format!("methods {class:?}"), count)?;
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+counts! {
+    /// Submits that began to run.
+    submits "submits",
+    /// GPFIFO entries.
+    entries "entries",
+    /// Words of command lists.
+    words "words",
+    /// Entries that go on with a method that began in the one before.
+    carried "carried methods",
+    /// Of those, entries that are not behind the one before in memory.
+    carried_apart "carried methods apart",
+    /// Macros that were called.
+    macros "macro calls",
+    /// Methods that macros sent.
+    macro_methods "macro methods",
+    /// Draws, each instance that the list goes round for as one.
+    draws "draws",
+    /// Of those, draws that only repeat the one before for the next instance.
+    repeats "of them next instances",
+    /// Of the draws, those with mesh shaders.
+    meshes "of them mesh",
+    /// Of the draws and clears, those that a condition in memory decides on.
+    conditional "conditional",
+    /// Of the draws and clears, those that are switched off.
+    off "switched off",
+    /// Draws without vertices.
+    hollow "draws without vertices",
+    /// Clears.
+    clears "clears",
+    /// Compute launches that have work.
+    dispatches "dispatches",
+    /// Compute launches whose size is zero.
+    empty "empty launches",
+    /// Copies of the copy class.
+    copies "copies",
+    /// Of those, copies that were done: from linear memory to linear memory.
+    linear "of them done",
+    /// Blits of the 2D class.
+    blits "blits",
+    /// Uploads out of a command list.
+    uploads "uploads",
+    /// Semaphores that were waited for.
+    acquires "acquires",
+    /// Of those, the ones that stopped the channel.
+    holds "of them held",
+    /// Semaphores that were written, and other reports.
+    releases "releases",
+    /// Syncpoints that went up.
+    increments "syncpoint increments",
+}
+
+/// What stops a channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// A value in memory: how it is compared, with what, and whether both have 64 bits.
+    Memory {
+        /// The graphics address.
+        at: u64,
+        /// The comparison, as `SEM_EXECUTE` numbers it.
+        how: u32,
+        /// What the value is compared with.
+        payload: u64,
+        /// Both have 64 bits.
+        wide: bool,
+    },
+    /// A syncpoint has to reach a value.
+    Syncpoint {
+        /// Which one.
+        id: u32,
+        /// The value.
+        value: u32,
+    },
+}
+
+impl fmt::Display for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Memory { at, how, payload, .. } => {
+                let how = ["==", "", ">=", ">= (around)", "&", "nor"][*how as usize];
+                write!(f, "waits for the value at {at:#x} {how} {payload:#x}")
+            }
+            Self::Syncpoint { id, value } => write!(f, "waits for syncpoint {id} at {value}"),
+        }
+    }
+}
+
+/// Programs of the macro engine, and where they start.
+struct Macros {
+    code: Vec<u32>,
+    starts: Vec<u32>,
+    /// The compute class uses the 3D class's programs, or starts, until it loads its own.
+    own_code: bool,
+    own_starts: bool,
+}
+
+impl Default for Macros {
+    fn default() -> Self {
+        let (code, starts) = (vec![0; CODE_WORDS], vec![0; STARTS]);
+        Self { code, starts, own_code: false, own_starts: false }
+    }
+}
+
+struct Queued {
+    submit: Submit,
+    /// The next entry.
+    entry: usize,
+    prefetched: bool,
+    /// Its words are read from memory, as they may have changed while the channel was stopped.
+    fresh: bool,
+}
+
+/// One channel.
+pub struct Channel {
+    space: u32,
+    queue: VecDeque<Queued>,
+    words: Vec<u32>,
+    at: usize,
+    /// Where the current words are. `None` when they have no address.
+    entry: Option<u64>,
+    parser: Parser,
+    bound: [Option<Class>; 8],
+    /// The registers of each class, in the order of [`Class::ALL`].
+    registers: [Vec<u32>; Class::ALL.len()],
+    shadow: Vec<u32>,
+    /// What macros of this channel keep.
+    data: Vec<u32>,
+    call: Option<(u16, Vec<u32>)>,
+    upload: Vec<u8>,
+    /// The draw between a begin and an end has vertices.
+    drawn: bool,
+    /// What the channel waits for.
+    pub hold: Option<Hold>,
+}
+
+impl Channel {
+    fn new(space: u32) -> Self {
+        let mut registers = std::array::from_fn(|_| vec![0; METHODS]);
+        // Draws are on until a list switches them off. That it starts so is Lichii's.
+        registers[Class::Threed as usize][0x556] = 1;
+        Self {
+            space,
+            queue: VecDeque::new(),
+            words: Vec::new(),
+            at: 0,
+            entry: None,
+            parser: Parser::default(),
+            bound: [None; 8],
+            registers,
+            shadow: vec![0; METHODS],
+            data: vec![0; DATA_WORDS],
+            call: None,
+            upload: Vec::new(),
+            drawn: false,
+            hold: None,
+        }
+    }
+
+    /// Binds a subchannel to a class.
+    pub fn bind(&mut self, subchannel: usize, class: Class) {
+        self.bound[subchannel] = Some(class);
+    }
+
+    /// Submits that are not done.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+/// What all channels share.
+pub struct Shared {
+    /// Memory.
+    pub memory: Memory,
+    /// Address spaces by their number.
+    pub spaces: BTreeMap<u32, Space>,
+    /// The values of the syncpoints.
+    pub syncpoints: Vec<u32>,
+    /// Compute launches.
+    pub launches: Launches,
+    /// How much was done.
+    pub counts: Counts,
+    /// What was not understood, and how often.
+    pub unknown: BTreeMap<String, u64>,
+    /// What was understood and is not done yet.
+    pub missing: BTreeMap<String, u64>,
+    /// Stops at the first thing that is not understood.
+    pub strict: bool,
+    /// What it stopped at.
+    pub stopped: Option<String>,
+    macros: [Macros; 2],
+    /// Counts up with each time that is written. It is no real time.
+    clock: u64,
+}
+
+impl Shared {
+    fn unknown(&mut self, what: String) {
+        if self.strict && self.stopped.is_none() {
+            self.stopped = Some(what.clone());
+        }
+        *self.unknown.entry(what).or_default() += 1;
+    }
+
+    fn missing(&mut self, what: &str) {
+        match self.missing.get_mut(what) {
+            Some(count) => *count += 1,
+            None => _ = self.missing.insert(what.into(), 1),
+        }
+    }
+
+    fn read(&mut self, space: u32, at: u64, out: &mut [u8]) -> bool {
+        let Some(space) = self.spaces.get(&space) else { return false };
+        self.memory.read(space, GpuVa(at), out)
+    }
+
+    fn read_words(&mut self, space: u32, at: u64, count: usize) -> Option<Vec<u32>> {
+        let mut bytes = vec![0; count * 4];
+        self.read(space, at, &mut bytes).then(|| words(&bytes))
+    }
+
+    fn write(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
+        let physical = self.memory.physical.clone();
+        let put = |place: PAddr, part: std::ops::Range<usize>| physical.copy_in(place, &data[part]);
+        let mapped = self
+            .spaces
+            .get(&space)
+            .is_some_and(|space| self.memory.parts(space, GpuVa(at), data.len(), put));
+        if !mapped {
+            let place = if at == 0 { "to address 0" } else { "where nothing is mapped" };
+            self.unknown(format!("{who} writes {place}"));
+        }
+    }
+
+    /// Writes a payload of one, two or four words. Four are the payload and the time.
+    fn release(
+        &mut self,
+        space: u32,
+        at: u64,
+        payload: u64,
+        size: usize,
+        reduction: Option<(u32, bool)>,
+        who: &str,
+    ) {
+        self.counts.releases += 1;
+        let wide = size == 2;
+        let mut payload = payload;
+        if let Some((way, signed)) = reduction {
+            let mut old = [0; 8];
+            self.read(space, at, &mut old[..if wide { 8 } else { 4 }]);
+            payload = reduce(way, signed, u64::from_le_bytes(old), payload, wide);
+        }
+        self.clock += 1;
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&payload.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.clock.to_le_bytes());
+        self.write(space, at, &bytes[..size * 4], who);
+    }
+
+    fn increment(&mut self, id: u32) {
+        self.counts.increments += 1;
+        match self.syncpoints.get_mut(id as usize) {
+            Some(value) => *value = value.wrapping_add(1),
+            None => self.unknown(format!("syncpoint {id}, which there is not")),
+        }
+    }
+}
+
+/// Channels, and what they work on.
+pub struct Gpu {
+    /// What all channels share.
+    pub shared: Shared,
+    /// The channels by their number.
+    pub channels: BTreeMap<i32, Channel>,
+}
+
+impl Gpu {
+    /// One without channels.
+    #[must_use]
+    pub fn new(memory: Memory, syncpoints: usize) -> Self {
+        let shared = Shared {
+            memory,
+            spaces: BTreeMap::new(),
+            syncpoints: vec![0; syncpoints],
+            launches: Launches::default(),
+            counts: Counts::default(),
+            unknown: BTreeMap::new(),
+            missing: BTreeMap::new(),
+            strict: false,
+            stopped: None,
+            macros: Default::default(),
+            clock: 0,
+        };
+        Self { shared, channels: BTreeMap::new() }
+    }
+
+    /// Opens a channel on an address space.
+    pub fn open(&mut self, id: i32, space: u32) {
+        self.channels.insert(id, Channel::new(space));
+    }
+
+    /// Queues command lists. `false` when there is no such channel.
+    pub fn submit(&mut self, submit: Submit) -> bool {
+        let Some(channel) = self.channels.get_mut(&submit.channel) else { return false };
+        channel.queue.push_back(Queued { submit, entry: 0, prefetched: false, fresh: false });
+        true
+    }
+
+    /// Runs all channels until each is done or waits for something that no other channel does.
+    pub fn run(&mut self) {
+        let mut moved = true;
+        while moved && self.shared.stopped.is_none() {
+            moved = false;
+            for channel in self.channels.values_mut() {
+                moved |= Context { shared: &mut self.shared, channel }.run();
+            }
+        }
+    }
+
+    /// Puts a part of a recorded state back. The kinds and their contents are Lichii's (`docs/hw/graphics.md`).
+    ///
+    /// # Errors
+    /// When it does not have the size or the channel that it has to have.
+    pub fn restore(&mut self, kind: u32, channel: i32, data: &[u8]) -> Result<(), String> {
+        let size = |size: usize| match data.len() == size {
+            true => Ok(()),
+            false => Err(format!("state {kind} has {} bytes, not {size}", data.len())),
+        };
+        let all = words(data);
+        let to = self.channels.get_mut(&channel).ok_or("state for a channel that there is not");
+        match kind {
+            1 => {
+                if data.len() == 88 {
+                    return Err("the state of a channel is of version 1, which is not read".into());
+                }
+                size(9852)?;
+                let (to, increasing, once) = (to?, data[32] == 0, all[10] != 0);
+                to.parser = Parser::inside(all[1] as u8, all[0] as u16, all[2], increasing, once);
+                let host = 19 + 0x800 + 0x7f;
+                let mut put = |class: Class, from: usize, count: usize| {
+                    to.registers[class as usize][..count].copy_from_slice(&all[from..][..count]);
+                };
+                put(Class::Copy, 19, 0x800);
+                put(Class::Upload, 19 + 0x800, 0x7f);
+                put(Class::Channel, host, 0x40);
+                // Lichii has the numbers of older classes for some, with the same uses.
+                for (bound, class) in to.bound.iter_mut().zip(&all[host + 0x105..]) {
+                    *bound = Class::of(match class {
+                        0xb197 => 0xc797,
+                        0xb1c0 => 0xc7c0,
+                        0xb0b5 => 0xc7b5,
+                        other => *other,
+                    });
+                }
+            }
+            2 => {
+                size(45196)?;
+                let (to, count) = (to?, usize::from(MACROS));
+                to.registers[Class::Threed as usize][..count].copy_from_slice(&all[..count]);
+                to.shadow[..count].copy_from_slice(&all[count..2 * count]);
+                to.data.copy_from_slice(&all[2 * count + (2160 + 2072) / 4..][..DATA_WORDS]);
+            }
+            3 => {
+                size(29928)?;
+                to?.registers[Class::Compute as usize]
+                    .copy_from_slice(&all[0xcf8 + 64..][..METHODS]);
+                let flags = all[0xcf8 + 64 + METHODS];
+                let own = if flags & 4 != 0 { flags } else { u32::from(flags != 0) * 3 };
+                let macros = &mut self.shared.macros[1];
+                macros.own_code |= own & 1 != 0;
+                macros.own_starts |= own & 2 != 0;
+            }
+            4..=6 => {
+                let (class, count) =
+                    [(Class::Twod, 0x258), (Class::Copy, 0x800), (Class::Upload, 0x7f)]
+                        [kind as usize - 4];
+                size(count * 4)?;
+                to?.registers[class as usize][..count].copy_from_slice(&all);
+            }
+            7 => {
+                let one = CODE_WORDS + 2 + STARTS;
+                size(one * 8)?;
+                for (macros, all) in self.shared.macros.iter_mut().zip(all.chunks_exact(one)) {
+                    macros.code.copy_from_slice(&all[..CODE_WORDS]);
+                    macros.starts.copy_from_slice(&all[CODE_WORDS + 2..]);
+                }
+            }
+            8 => {
+                if !data.len().is_multiple_of(20) {
+                    return Err("the state of compute launches is of version 1".into());
+                }
+                for state in data.as_chunks::<20>().0 {
+                    let all = words(state);
+                    self.shared.launches.states.insert(
+                        u64::from(all[1]) << 32 | u64::from(all[0]),
+                        qmd::State {
+                            dependencies: all[2] as i32,
+                            deferred: all[3] as i32,
+                            loaded: state[16] != 0,
+                            scheduled: state[17] != 0,
+                            completed: state[18] != 0,
+                        },
+                    );
+                }
+            }
+            9 => {
+                self.shared.syncpoints =
+                    all.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
+            }
+            // Places where Lichii writes a semaphore a second time. Nothing says that the console does.
+            10 => self.shared.missing("semaphore regions of the snapshot"),
+            _ => return Err(format!("state of the unknown kind {kind}")),
+        }
+        Ok(())
+    }
+}
+
+/// A channel at work.
+struct Context<'a> {
+    shared: &'a mut Shared,
+    channel: &'a mut Channel,
+}
+
+impl Context<'_> {
+    fn met(&mut self, hold: Hold) -> bool {
+        match hold {
+            Hold::Syncpoint { id, value } => {
+                let now = self.shared.syncpoints.get(id as usize);
+                now.is_none_or(|now| now.wrapping_sub(value).cast_signed() >= 0)
+            }
+            Hold::Memory { at, how, payload, wide } => {
+                let mut bytes = [0; 8];
+                let size = if wide { 8 } else { 4 };
+                if !self.shared.read(self.channel.space, at, &mut bytes[..size]) {
+                    self.shared.unknown("a channel waits where nothing is mapped".into());
+                }
+                let now = u64::from_le_bytes(bytes);
+                let ahead = now.wrapping_sub(payload);
+                match how {
+                    0 => now == payload,
+                    2 => now >= payload,
+                    3 if wide => ahead.cast_signed() >= 0,
+                    3 => (ahead as u32).cast_signed() >= 0,
+                    4 => now & payload != 0,
+                    _ => now & payload != payload,
+                }
+            }
+        }
+    }
+
+    /// Goes on until the lists end or something is not reached. Whether anything was done.
+    fn run(&mut self) -> bool {
+        let mut moved = false;
+        while self.shared.stopped.is_none() {
+            if let Some(hold) = self.channel.hold {
+                if !self.met(hold) {
+                    break;
+                }
+                self.channel.hold = None;
+                self.read_again();
+            } else if self.channel.at == self.channel.words.len() {
+                if !self.next_entry() {
+                    break;
+                }
+            } else {
+                let word = self.channel.words[self.channel.at];
+                self.channel.at += 1;
+                match self.channel.parser.step(word) {
+                    Step::Nothing => {}
+                    Step::Method(method) => self.method(method),
+                    Step::EndOfEntry => self.channel.at = self.channel.words.len(),
+                    Step::Unknown => {
+                        self.shared.unknown(format!("a method header of form {word:#x}"))
+                    }
+                }
+            }
+            moved = true;
+        }
+        moved
+    }
+
+    /// Lists can change while a channel waits, so what is left of them is read from memory.
+    fn read_again(&mut self) {
+        for queued in &mut self.channel.queue {
+            queued.fresh = true;
+        }
+        let (Some(entry), at) = (self.channel.entry, self.channel.at) else { return };
+        let left = self.channel.words.len() - at;
+        let words = self.shared.read_words(self.channel.space, entry + at as u64 * 4, left);
+        if let Some(words) = words {
+            self.channel.words[at..].copy_from_slice(&words);
+        }
+    }
+
+    fn next_entry(&mut self) -> bool {
+        let channel = &mut *self.channel;
+        let behind = channel.entry.map(|entry| entry + channel.words.len() as u64 * 4);
+        (channel.at, channel.entry) = (0, None);
+        channel.words.clear();
+        let Some(queued) = channel.queue.front_mut() else { return false };
+        if queued.entry == 0 && !queued.prefetched {
+            self.shared.counts.submits += 1;
+        }
+        if !std::mem::replace(&mut queued.prefetched, true) && !queued.submit.prefetch.is_empty() {
+            channel.words.append(&mut queued.submit.prefetch);
+            self.shared.counts.words += channel.words.len() as u64;
+            return true;
+        }
+        let index = queued.entry;
+        let Some(&entry) = queued.submit.entries.get(index) else {
+            channel.queue.pop_front();
+            return true;
+        };
+        queued.entry += 1;
+        self.shared.counts.entries += 1;
+        let (entry, size) = (Entry(entry), Entry(entry).size() as usize);
+        if size == 0 {
+            if entry.opcode() != 0 {
+                self.shared.unknown(format!("GPFIFO entry with the opcode {}", entry.opcode()));
+            }
+            return true;
+        }
+        if entry.conditional() {
+            self.shared.unknown("a GPFIFO entry with a condition".into());
+        }
+        let copied = queued.submit.offsets.get(index).and_then(|offset| {
+            let deferred = queued.fresh || queued.submit.deferred.contains(&(index as u32));
+            queued.submit.words.get(*offset as usize..)?.get(..size).filter(|_| !deferred)
+        });
+        if let Some(words) = copied {
+            channel.words.extend_from_slice(words);
+        } else if let Some(words) = self.shared.read_words(channel.space, entry.address(), size) {
+            channel.words = words;
+        } else {
+            self.shared.unknown("a command list where nothing is mapped".into());
+            return true;
+        }
+        channel.entry = Some(entry.address());
+        self.shared.counts.words += size as u64;
+        if channel.parser.left() > 0 {
+            self.shared.counts.carried += 1;
+            self.shared.counts.carried_apart += u64::from(behind != Some(entry.address()));
+        }
+        true
+    }
+
+    fn method(&mut self, m: Method) {
+        if m.method < HOST_METHODS {
+            self.shared.counts.methods[Class::Channel as usize] += 1;
+            return self.host(m);
+        }
+        let Some(class) = self.channel.bound[usize::from(m.subchannel)] else {
+            return self
+                .shared
+                .unknown(format!("methods on subchannel {} without a class", m.subchannel));
+        };
+        self.shared.counts.methods[class as usize] += 1;
+        if m.method >= MACROS && matches!(class, Class::Threed | Class::Compute) {
+            return self.call(class, m);
+        }
+        let mut data = std::mem::take(&mut self.channel.data);
+        self.engine(class, m.method, m.value, None, &mut data);
+        self.channel.data = data;
+    }
+
+    /// The channel's own methods.
+    fn host(&mut self, m: Method) {
+        let registers = &mut self.channel.registers[Class::Channel as usize];
+        registers[usize::from(m.method)] = m.value;
+        let register = |method: usize| u64::from(registers[method]);
+        let pair = |high: usize, low: usize| (register(high) & 0xff) << 32 | register(low) & !3;
+        match m.method {
+            0 => {
+                let class = Class::of(m.value & 0xffff);
+                if class.is_none() && m.value != 0 {
+                    self.shared.unknown(format!("the class {:#x}", m.value & 0xffff));
+                }
+                self.channel.bound[usize::from(m.subchannel)] = class;
+            }
+            7 => {
+                let (at, payload) = (pair(4, 5), register(6));
+                let size = if m.value >> 24 & 1 == 1 { 1 } else { 4 };
+                match m.value & 31 {
+                    1 => self.acquire(Hold::Memory { at, how: 0, payload, wide: false }),
+                    2 => self.shared.release(self.channel.space, at, payload, size, None, HOST),
+                    4 => self.acquire(Hold::Memory { at, how: 3, payload, wide: false }),
+                    8 => self.acquire(Hold::Memory { at, how: 4, payload, wide: false }),
+                    16 if m.value >> 27 & 15 < 8 => {
+                        let way = HOST_REDUCTIONS[(m.value >> 27 & 7) as usize];
+                        let reduction = Some((way, m.value >> 31 == 0));
+                        self.shared.release(self.channel.space, at, payload, size, reduction, HOST);
+                    }
+                    _ => self.shared.unknown(format!("SEMAPHORED with {:#x}", m.value)),
+                }
+            }
+            0x1b => {
+                let wide = m.value >> 24 & 1 == 1;
+                let (at, mut payload) = (pair(0x18, 0x17), register(0x19));
+                if wide {
+                    payload |= register(0x1a) << 32;
+                }
+                let size = match (m.value >> 25 & 1, wide) {
+                    (1, _) => 4,
+                    (_, true) => 2,
+                    _ => 1,
+                };
+                match m.value & 7 {
+                    1 => self.shared.release(self.channel.space, at, payload, size, None, HOST),
+                    how @ (0 | 2..=5) => self.acquire(Hold::Memory { at, how, payload, wide }),
+                    6 if m.value >> 27 & 15 < 8 => {
+                        let way = HOST_REDUCTIONS[(m.value >> 27 & 7) as usize];
+                        let reduction = Some((way, m.value >> 31 == 0));
+                        self.shared.release(self.channel.space, at, payload, size, reduction, HOST);
+                    }
+                    _ => self.shared.unknown(format!("SEM_EXECUTE with {:#x}", m.value)),
+                }
+            }
+            // Not in the class's header. As Lichii has it, and as on the first Switch.
+            0x1d if m.value & 1 == 1 => self.shared.increment(m.value >> 8),
+            0x1d => {
+                let value = register(0x1c) as u32;
+                self.acquire(Hold::Syncpoint { id: m.value >> 8, value });
+            }
+            // Registers for the ones above, and orders that matter only when work is not done at once.
+            2 | 4..=6 | 8..=0xd | 0x14 | 0x17..=0x1a | 0x1c | 0x1e | 0x20 => {}
+            other => {
+                let name = Class::Channel.names().get(other).unwrap_or("without a name");
+                self.shared.unknown(format!("the channel's method {other:#x} {name}"));
+            }
+        }
+    }
+
+    fn acquire(&mut self, hold: Hold) {
+        self.shared.counts.acquires += 1;
+        if !self.met(hold) {
+            self.shared.counts.holds += 1;
+            self.channel.hold = Some(hold);
+        }
+    }
+
+    /// Collects the parameters of a macro, and runs it with the last.
+    fn call(&mut self, class: Class, m: Method) {
+        let call = self.channel.call.get_or_insert_with(|| (m.method, Vec::new()));
+        call.1.push(m.value);
+        if !m.last {
+            return;
+        }
+        let (method, mut fifo) = self.channel.call.take().expect("it was put there");
+        if method % 2 == 1 {
+            return self.shared.unknown("parameters for a macro that was not called".into());
+        }
+        self.shared.counts.macros += 1;
+        let own = &self.shared.macros[1];
+        let compute = class == Class::Compute;
+        let (from, starts) =
+            (usize::from(compute && own.own_code), usize::from(compute && own.own_starts));
+        let start = self.shared.macros[starts].starts[usize::from((method - MACROS) >> 1) % STARTS];
+        let code = std::mem::take(&mut self.shared.macros[from].code);
+        let mut data = std::mem::take(&mut self.channel.data);
+        let mut host = Macro { context: self, class };
+        let result = mme::run(&code, start, &mut fifo, &mut data, &mut host);
+        self.shared.macros[from].code = code;
+        self.channel.data = data;
+        if let Err(why) = result {
+            self.shared.unknown(format!("a macro at {start:#x} stops: {why}"));
+        }
+    }
+
+    /// A method of a class that a subchannel is bound to, from a list or from a macro.
+    fn engine(
+        &mut self,
+        class: Class,
+        method: u16,
+        mut value: u32,
+        fifo: Option<&mut Vec<u32>>,
+        data: &mut [u32],
+    ) {
+        let index = usize::from(method);
+        if class == Class::Threed {
+            match self.channel.registers[class as usize][0x49] {
+                0 | 1 => self.channel.shadow[index] = value,
+                3 if method != 0x49 => value = self.channel.shadow[index],
+                _ => {}
+            }
+        }
+        self.channel.registers[class as usize][index] = value;
+        match class {
+            Class::Threed | Class::Compute => {
+                if !self.common(class, method, value, fifo, data) {
+                    match class {
+                        Class::Threed => self.threed(method, value),
+                        _ => self.compute(method, value),
+                    }
+                }
+            }
+            Class::Upload if self.upload(class, method, value) => {}
+            Class::Copy if method == 0xc0 => self.copy(value),
+            Class::Twod if method == 0x237 => {
+                self.shared.counts.blits += 1;
+                self.shared.missing("2D blits");
+            }
+            _ => self.named(class, method),
+        }
+    }
+
+    /// Says so when a method is not in the class's header.
+    fn named(&mut self, class: Class, method: u16) {
+        if class.names().get(method).is_none() {
+            self.shared.unknown(format!("{class:?} method {method:#05x} without a name"));
+        }
+    }
+
+    fn register(&self, class: Class, method: usize) -> u32 {
+        self.channel.registers[class as usize][method]
+    }
+
+    /// An address out of two registers.
+    fn address(&self, class: Class, high: usize, low: usize) -> u64 {
+        (u64::from(self.register(class, high)) & 0x1ff_ffff) << 32
+            | u64::from(self.register(class, low))
+    }
+
+    /// Methods that the 3D and the compute class both have.
+    fn common(
+        &mut self,
+        class: Class,
+        method: u16,
+        value: u32,
+        fifo: Option<&mut Vec<u32>>,
+        data: &mut [u32],
+    ) -> bool {
+        let space = self.channel.space;
+        let ram = self.register(class, 0x156) as usize;
+        let at = self.address(class, 0x154, 0x155);
+        match method {
+            0x46 | 0x48 => {
+                let pointer = &mut self.channel.registers[class as usize][usize::from(method) - 1];
+                let place = *pointer as usize;
+                *pointer = pointer.wrapping_add(1);
+                let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
+                let to = if method == 0x46 {
+                    macros.own_code = true;
+                    macros.code.get_mut(place)
+                } else {
+                    macros.own_starts = true;
+                    macros.starts.get_mut(place)
+                };
+                match to {
+                    Some(to) => *to = value,
+                    None => self.shared.unknown("a macro is loaded behind the macro memory".into()),
+                }
+            }
+            0x5a | 0x6c3 => self.report(class, method, value),
+            0x157 | 0x158 => {
+                let count = value as usize;
+                if count > DATA_WORDS {
+                    self.shared.unknown("a macro reads more than its memory holds".into());
+                    return true;
+                }
+                let Some(words) = self.shared.read_words(space, at, count) else {
+                    self.shared.unknown("a macro reads where nothing is mapped".into());
+                    return true;
+                };
+                if method == 0x157 {
+                    match data.get_mut(ram..ram + count) {
+                        Some(to) => to.copy_from_slice(&words),
+                        None => self.shared.unknown("a macro reads behind its memory".into()),
+                    }
+                } else if let Some(fifo) = fifo {
+                    fifo.extend(words);
+                } else {
+                    self.shared.unknown("parameters are read outside of a macro".into());
+                }
+            }
+            0x159 => match data.get(ram..).and_then(|data| data.get(..value as usize)) {
+                Some(words) => {
+                    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    self.shared.write(space, at, &bytes, "a macro");
+                }
+                None => self.shared.unknown("a macro writes from behind its memory".into()),
+            },
+            0x15a => {
+                let word = |at: usize| u64::from(data.get(at).copied().unwrap_or(0));
+                let wide = value >> 8 & 1 == 1;
+                let payload = word(ram) | if wide { word(ram + 1) << 32 } else { 0 };
+                let reduction = Some((value & 7, value >> 4 & 3 == 1));
+                let size = if wide { 2 } else { 1 };
+                self.shared.release(space, at, payload, size, reduction, "a macro");
+            }
+            // As Lichii has it: the value is there once all before it was read and written.
+            0x15c => match data.get_mut(ram) {
+                Some(to) => *to = value,
+                None => self.shared.unknown("a macro waits behind its memory".into()),
+            },
+            _ => return self.upload(class, method, value),
+        }
+        true
+    }
+
+    /// Semaphores and reports of the 3D and the compute class.
+    fn report(&mut self, class: Class, method: u16, value: u32) {
+        let field = |low: u32, count: u32| value >> low & ((1 << count) - 1);
+        // Size, whether there is a reduction, its way and its format, the report.
+        let (size, reduction, way, format, report, wide) = match (method, class) {
+            (0x5a, Class::Threed) => {
+                (field(13, 2), field(20, 1), field(21, 3), field(24, 2), field(7, 5), field(27, 1))
+            }
+            (0x5a, _) => (field(3, 2), field(6, 1), field(7, 3), field(10, 2), 0, field(12, 1)),
+            _ => {
+                let report = if class == Class::Threed { field(23, 5) } else { 0 };
+                (field(28, 1), field(3, 1), field(9, 3), field(17, 2), report, 0)
+            }
+        };
+        let (at, low, high) = match method {
+            0x5a => (self.address(class, 0x59, 0x58), 0x56, Some(0x57)),
+            _ => (self.address(class, 0x6c0, 0x6c1), 0x6c2, None),
+        };
+        let operation = value & 3;
+        if operation & 1 == 1 || size > 2 || format > 1 {
+            return self.shared.unknown(format!("{class:?} semaphore {method:#x} with {value:#x}"));
+        }
+        let size = [4, 1, 2][size as usize];
+        let mut payload = u64::from(self.register(class, low));
+        if let Some(high) = high.filter(|_| wide == 1 || size == 2) {
+            payload |= u64::from(self.register(class, high)) << 32;
+        }
+        if report != 0 {
+            // A guess that shows the most: something passed, so what depends on it is drawn.
+            self.shared.missing("reports of counters (1 is written)");
+            payload = 1;
+        }
+        let reduction = (reduction == 1).then_some((way, format == 1));
+        let who = if class == Class::Threed { "a 3D semaphore" } else { "a compute semaphore" };
+        self.shared.release(self.channel.space, at, payload, size, reduction, who);
+    }
+
+    /// Uploads out of the list. `false` when the method is none of theirs.
+    fn upload(&mut self, class: Class, method: u16, value: u32) -> bool {
+        let register = |method| self.channel.registers[class as usize][method];
+        match method {
+            0x6c => {
+                self.shared.counts.uploads += 1;
+                if !std::mem::take(&mut self.channel.upload).is_empty() {
+                    self.shared.unknown("an upload with too few words".into());
+                }
+                if value >> 1 & 1 == 1 {
+                    self.shared.unknown(format!("{class:?} upload with {value:#x}"));
+                }
+            }
+            0x6d => {
+                let (length, lines) = (register(0x60) as usize, register(0x61) as usize);
+                let (pitch, launch) = (u64::from(register(0x64)), register(0x6c));
+                let (semaphore, payload) = (self.address(class, 0x77, 0x78), register(0x79));
+                self.channel.upload.extend(value.to_le_bytes());
+                let size = length.saturating_mul(lines);
+                if self.channel.upload.len() < size {
+                    return true;
+                }
+                let at = self.address(class, 0x62, 0x63);
+                let bytes = std::mem::take(&mut self.channel.upload);
+                if launch & 1 == 1 {
+                    for (line, bytes) in
+                        bytes[..size.min(bytes.len())].chunks(length.max(1)).enumerate()
+                    {
+                        self.shared.write(
+                            self.channel.space,
+                            at + line as u64 * pitch,
+                            bytes,
+                            "an upload",
+                        );
+                    }
+                } else {
+                    self.shared.missing("uploads to images");
+                }
+                if launch >> 4 & 3 == 2 {
+                    let size = if launch >> 12 & 1 == 1 { 1 } else { 4 };
+                    self.shared.release(
+                        self.channel.space,
+                        semaphore,
+                        payload.into(),
+                        size,
+                        None,
+                        "an upload's semaphore",
+                    );
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn picture(&mut self) {
+        let class = Class::Threed;
+        let (condition, always) = (self.register(class, 0x556), self.register(class, 0x651) & 3);
+        match (always, condition & 7) {
+            (2, _) | (0, 0) => self.shared.counts.off += 1,
+            (0, 2..) => self.shared.counts.conditional += 1,
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, next: bool) {
+        self.shared.counts.draws += 1;
+        self.shared.counts.repeats += u64::from(next);
+        self.shared.counts.meshes += u64::from(self.register(Class::Threed, 0x453) & 1);
+        self.picture();
+    }
+
+    fn threed(&mut self, method: u16, value: u32) {
+        let class = Class::Threed;
+        match method {
+            0x35e | 0x5f8 => self.channel.drawn |= value != 0,
+            0x4c1 | 0x57a | 0x57c => self.channel.drawn = true,
+            0x586 => self.channel.drawn = false,
+            0x585 if std::mem::take(&mut self.channel.drawn) => {
+                self.draw(self.register(class, 0x586) >> 26 & 3 == 1);
+            }
+            0x585 => self.shared.counts.hollow += 1,
+            0x9b | 0x9d if value != 0 => self.draw(false),
+            0x485 | 0x5f9..=0x5fb => self.draw(false),
+            0x486 | 0x5fc..=0x5fe => self.draw(true),
+            0xc1 | 0x48f => {
+                self.draw(false);
+                self.named(class, method);
+            }
+            0x674 => {
+                self.shared.counts.clears += 1;
+                self.picture();
+            }
+            // Not in the class's header, and from Lichii.
+            0xb2 => self.shared.increment(value & 0xffff),
+            // Asks the front end's own processor for something, and macros then wait for this register. Lichii's guess.
+            0x8c4 => self.channel.registers[class as usize][0xd00] = 1,
+            0x8e4..=0x8f3 => {
+                let offset = self.register(class, 0x8e3) & 0xffff;
+                let at = self.address(class, 0x8e1, 0x8e2) + u64::from(offset);
+                self.shared.write(self.channel.space, at, &value.to_le_bytes(), "a constant");
+                self.channel.registers[class as usize][0x8e3] = offset + 4;
+            }
+            _ => self.named(class, method),
+        }
+    }
+
+    fn compute(&mut self, method: u16, value: u32) {
+        let class = Class::Compute;
+        let shifted = u64::from(self.register(class, 0xad)) << 8;
+        match method {
+            0xaf if value >> 1 & 1 == 1 => self.signal(shifted, 2 | value & 1),
+            0xb0 => self.signal(shifted, value),
+            0x107 => {
+                let at = u64::from(self.register(class, 0xc6)) << 40
+                    | u64::from(self.register(class, 0xc7)) << 8;
+                let words = &self.channel.registers[class as usize][0xc8..0x108];
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                self.shared.write(self.channel.space, at, &bytes, "a compute launch");
+                // Word 4 bit 12 says that the last word does not start it. After Lichii.
+                let starts = self.register(class, 0xa7) >> 24 & 1 == 1
+                    || self.register(class, 0xcc) >> 12 & 1 == 0;
+                if starts {
+                    self.signal(at, 3);
+                }
+            }
+            _ => self.named(class, method),
+        }
+    }
+
+    fn signal(&mut self, at: u64, argument: u32) {
+        let mut launches = std::mem::take(&mut self.shared.launches);
+        launches.signal(at, argument, &mut Compute { context: self });
+        self.shared.launches = launches;
+    }
+
+    fn copy(&mut self, value: u32) {
+        let class = Class::Copy;
+        let space = self.channel.space;
+        if value & 3 != 0 {
+            self.shared.counts.copies += 1;
+            let linear = value >> 7 & 3 == 3 && value >> 10 & 1 == 0;
+            let lines = if value >> 9 & 1 == 1 { self.register(class, 0x107) } else { 1 };
+            let from = self.address(class, 0x100, 0x101);
+            let to = self.address(class, 0x102, 0x103);
+            let pitch = [self.register(class, 0x104), self.register(class, 0x105)]
+                .map(|pitch| i64::from(pitch.cast_signed()));
+            if linear {
+                self.shared.counts.linear += 1;
+                let mut bytes = vec![0; self.register(class, 0x106) as usize];
+                for line in 0..i64::from(lines) {
+                    if !self.shared.read(
+                        space,
+                        from.wrapping_add_signed(line * pitch[0]),
+                        &mut bytes,
+                    ) {
+                        self.shared.unknown("a copy reads where nothing is mapped".into());
+                    }
+                    self.shared.write(
+                        space,
+                        to.wrapping_add_signed(line * pitch[1]),
+                        &bytes,
+                        "a copy",
+                    );
+                }
+            } else {
+                self.shared.missing("copies of images, and fills");
+            }
+        }
+        let kind = value >> 3 & 3;
+        if kind != 0 {
+            let at = self.address(class, 0x90, 0x91);
+            let wide = value >> 27 & 1 == 1;
+            let mut payload = u64::from(self.register(class, 0x92));
+            if wide {
+                payload |= u64::from(self.register(class, 0x93)) << 32;
+            }
+            let way = (value >> 14 & 15) as usize;
+            let reduction = (value >> 19 & 1 == 1).then_some(way);
+            if kind == 3 || reduction.is_some_and(|way| way > 7) {
+                return self.shared.unknown(format!("a copy's semaphore with {value:#x}"));
+            }
+            let size = match (kind, wide) {
+                (2, _) => 4,
+                (_, true) => 2,
+                _ => 1,
+            };
+            let reduction = reduction.map(|way| (HOST_REDUCTIONS[way], value >> 18 & 1 == 0));
+            self.shared.release(space, at, payload, size, reduction, "a copy's semaphore");
+        }
+    }
+}
+
+/// What a macro reaches.
+struct Macro<'a, 'b> {
+    context: &'a mut Context<'b>,
+    class: Class,
+}
+
+impl mme::Host for Macro<'_, '_> {
+    fn read(&mut self, method: u32) -> u32 {
+        let registers = &self.context.channel.registers[self.class as usize];
+        let value = registers.get(method as usize).copied();
+        value.unwrap_or_else(|| {
+            self.context.shared.unknown(format!("a macro reads register {method:#x}"));
+            0
+        })
+    }
+
+    fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]) {
+        self.context.shared.counts.macro_methods += 1;
+        let method = (method & 0xfff) as u16;
+        if !(HOST_METHODS..MACROS).contains(&method) {
+            return self.context.shared.unknown(format!("a macro sends method {method:#x}"));
+        }
+        self.context.engine(self.class, method, value, Some(fifo), data);
+    }
+}
+
+/// What a compute launch reaches.
+struct Compute<'a, 'b> {
+    context: &'a mut Context<'b>,
+}
+
+impl qmd::Host for Compute<'_, '_> {
+    fn read(&mut self, address: u64) -> Option<qmd::Words> {
+        let words = self.context.shared.read_words(self.context.channel.space, address, 64)?;
+        words.try_into().ok()
+    }
+    fn launch(&mut self, _: &qmd::Words, work: bool) {
+        if !work {
+            self.context.shared.counts.empty += 1;
+            return;
+        }
+        self.context.shared.counts.dispatches += 1;
+        self.context.shared.missing("compute launches (their writes to memory are not there)");
+    }
+    fn release(&mut self, it: Release) {
+        let size = if it.long { 4 } else { 1 };
+        let space = self.context.channel.space;
+        self.context.shared.release(
+            space,
+            it.address,
+            it.payload.into(),
+            size,
+            it.reduction,
+            "a compute launch's release",
+        );
+    }
+    fn unknown(&mut self, what: String) {
+        self.context.shared.unknown(what);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nx2_mem::PhysicalMemory;
+
+    use super::*;
+    use crate::mme::tests::{IDLE, Make};
+
+    /// Graphics addresses are 0x10_0000 above memory.
+    const AT: u32 = 0x10_0000;
+
+    fn gpu() -> Gpu {
+        let physical = PhysicalMemory::new(0x10_0000);
+        let mut gpu = Gpu::new(Memory { physical, device: None }, 192);
+        let mut space = Space::default();
+        space.map(GpuVa(AT.into()), 0, 0x10_0000, 0);
+        gpu.shared.spaces.insert(1, space);
+        for channel in 1..=2 {
+            gpu.open(channel, 1);
+        }
+        gpu
+    }
+
+    /// A header that counts up, and its values.
+    fn send(subchannel: u32, method: u32, values: &[u32]) -> Vec<u32> {
+        let header = 1 << 29 | (values.len() as u32) << 16 | subchannel << 13 | method;
+        [&[header], values].concat()
+    }
+
+    fn put(gpu: &Gpu, at: u64, words: &[u32]) {
+        for (index, word) in words.iter().enumerate() {
+            gpu.shared.memory.physical.write(PAddr(at + index as u64 * 4), *word);
+        }
+    }
+
+    /// Queues lists, each as an entry whose words are copied. They are in memory too.
+    fn submit(gpu: &mut Gpu, channel: i32, lists: &[(u32, Vec<u32>)]) {
+        let mut submit = Submit { channel, ..Submit::default() };
+        for (at, words) in lists {
+            submit.entries.push((words.len() as u64) << 42 | u64::from(*at));
+            submit.offsets.push(submit.words.len() as u32);
+            submit.words.extend(words);
+            put(gpu, u64::from(at - AT), words);
+        }
+        assert!(gpu.submit(submit));
+        gpu.run();
+    }
+
+    fn list(gpu: &mut Gpu, channel: i32, parts: &[Vec<u32>]) {
+        submit(gpu, channel, &[(AT + channel as u32 * 0x8000, parts.concat())]);
+    }
+
+    fn word(gpu: &Gpu, at: u64) -> u32 {
+        gpu.shared.memory.physical.read(PAddr(at))
+    }
+
+    fn bind() -> Vec<u32> {
+        send(0, 0, &[0xc797])
+    }
+
+    #[test]
+    fn a_channel_stops_at_a_semaphore_until_another_one_writes_it() {
+        let mut gpu = gpu();
+        let acquire = send(0, 0x17, &[AT + 0x100, 0, 5, 0, 3]);
+        list(&mut gpu, 1, &[bind(), acquire, send(0, 0x674, &[1])]);
+        assert_eq!((gpu.shared.counts.clears, gpu.shared.counts.holds), (0, 1));
+        // Not far enough, then as far as it has to be. The value goes around.
+        list(&mut gpu, 2, &[send(0, 0x17, &[AT + 0x100, 0, 0xffff_ffff, 0, 1])]);
+        assert_eq!(gpu.shared.counts.clears, 0);
+        list(&mut gpu, 2, &[send(0, 0x17, &[AT + 0x100, 0, 6, 0, 1])]);
+        assert_eq!(gpu.shared.counts.clears, 1);
+        assert!(gpu.channels[&1].hold.is_none() && gpu.shared.unknown.is_empty());
+    }
+
+    #[test]
+    fn lists_are_read_again_after_a_wait() {
+        let mut gpu = gpu();
+        let acquire = send(0, 0x17, &[AT + 0x100, 0, 1, 0, 0]);
+        let old = [bind(), acquire, send(0, 0x674, &[1])].concat();
+        let mut new = old.clone();
+        // A copy with no clear in it comes to lie there while the channel waits.
+        new[old.len() - 2..].fill(0);
+        submit(&mut gpu, 1, &[(AT + 0x1000, old), (AT + 0x2000, send(0, 0x674, &[1]))]);
+        put(&gpu, 0x1000, &new);
+        put(&gpu, 0x2000, &[0, 0]);
+        list(&mut gpu, 2, &[send(0, 0x17, &[AT + 0x100, 0, 1, 0, 1])]);
+        assert_eq!((gpu.channels[&1].waiting(), gpu.shared.counts.clears), (0, 0));
+    }
+
+    #[test]
+    fn a_syncpoint_goes_up_and_lets_a_channel_go_on() {
+        let mut gpu = gpu();
+        list(&mut gpu, 1, &[bind(), send(0, 0x1c, &[2, 7 << 8]), send(0, 0x674, &[1])]);
+        for clears in 0..2 {
+            assert_eq!(gpu.shared.counts.clears, clears / 2);
+            list(&mut gpu, 2, &[send(0, 0x1d, &[7 << 8 | 1])]);
+        }
+        assert_eq!((gpu.shared.syncpoints[7], gpu.shared.counts.clears), (2, 1));
+    }
+
+    #[test]
+    fn a_release_writes_one_two_or_four_words() {
+        let mut gpu = gpu();
+        gpu.shared.memory.physical.copy_in(PAddr(0x100), &[0xff; 0x40]);
+        let release = |at: u32, how: u32| send(0, 0x17, &[AT + at, 0, 1, 2, how]);
+        let ways = [release(0x100, 1), release(0x110, 1 | 1 << 24), release(0x120, 1 | 1 << 25)];
+        list(&mut gpu, 1, &ways);
+        assert_eq!([0x100, 0x104].map(|at| word(&gpu, at)), [1, u32::MAX]);
+        assert_eq!([0x110, 0x114, 0x118].map(|at| word(&gpu, at)), [1, 2, u32::MAX]);
+        // The upper half of a payload of 32 bits is zero, and the time is behind it.
+        assert_eq!([0x120, 0x124, 0x12c].map(|at| word(&gpu, at)), [1, 0, 0]);
+        // The larger one stays: IMAX without a sign.
+        list(&mut gpu, 1, &[send(0, 0x17, &[AT + 0x110, 0, 9, 0, 6 | 1 << 27 | 1 << 31])]);
+        assert_eq!(word(&gpu, 0x110), 9);
+    }
+
+    #[test]
+    fn a_method_goes_on_in_the_next_entry_wherever_that_is() {
+        let mut gpu = gpu();
+        let header = 3 << 29 | 3 << 16 | 0x674;
+        let lists = [
+            (AT, [bind(), vec![header, 1]].concat()),
+            (AT + 0x800, vec![1, 1]),
+            (AT + 0x40, bind()),
+        ];
+        submit(&mut gpu, 1, &lists);
+        let counts = gpu.shared.counts;
+        assert_eq!((counts.clears, counts.carried, counts.carried_apart), (3, 1, 1));
+        assert!(gpu.shared.unknown.is_empty());
+    }
+
+    #[test]
+    fn a_macro_runs_with_its_last_parameter_and_draws() {
+        let mut gpu = gpu();
+        // Sends its two parameters to 0x35e, the number of vertices, and 0x35f.
+        let start = Make {
+            end: true,
+            lanes: [(0, 24, 24, 24, 0x135e), IDLE.lanes[1]],
+            out: [(5, 3), (0, 4)],
+            ..IDLE
+        };
+        let mut code = vec![6];
+        code.extend(start.words().into_iter().chain(IDLE.words()));
+        let load = 5 << 29 | (code.len() as u32) << 16 | 0x45;
+        list(
+            &mut gpu,
+            1,
+            &[bind(), [vec![load], code].concat(), send(0, 0x47, &[3, 2]), send(0, 0x586, &[4])],
+        );
+        let call = 5 << 29 | 2 << 16 | 0xe06;
+        submit(&mut gpu, 1, &[(AT, vec![call, 3]), (AT, vec![0]), (AT, send(0, 0x585, &[0]))]);
+        let counts = gpu.shared.counts;
+        assert_eq!((counts.macros, counts.macro_methods, counts.draws), (1, 2, 1));
+        assert_eq!(gpu.shared.unknown.keys().next().map(String::as_str), None);
+    }
+
+    #[test]
+    fn uploads_constants_and_linear_copies_reach_memory() {
+        let mut gpu = gpu();
+        let upload = [
+            send(0, 0x60, &[5, 2, 0, AT + 0x1000, 0x10]),
+            send(0, 0x6c, &[1]),
+            // Two lines of 5 bytes, one right behind the other.
+            send(0, 0x6d, &[0x0403_0201]),
+            send(0, 0x6d, &[0x1312_1105]),
+            send(0, 0x6d, &[0x1514]),
+        ];
+        list(&mut gpu, 1, &[vec![bind()], upload.to_vec()].concat());
+        assert_eq!(
+            [0x1000, 0x1004, 0x1010, 0x1014].map(|at| word(&gpu, at)),
+            [0x0403_0201, 5, 0x1413_1211, 0x15]
+        );
+        let constant = [send(0, 0x8e1, &[0, AT + 0x2000, 8]), send(0, 0x8e4, &[7, 8])];
+        list(&mut gpu, 1, &constant);
+        assert_eq!([0x2008, 0x200c].map(|at| word(&gpu, at)), [7, 8]);
+        let copy = [
+            send(4, 0, &[0xc7b5]),
+            send(4, 0x100, &[0, AT + 0x1000, 0, AT + 0x3000, 0x10, 0x20, 5, 2]),
+            send(4, 0x90, &[0, AT + 0x4000, 3]),
+            send(4, 0xc0, &[1 | 1 << 3 | 3 << 7 | 1 << 9]),
+        ];
+        list(&mut gpu, 1, &copy);
+        assert_eq!(
+            [0x3000, 0x3004, 0x3020, 0x4000].map(|at| word(&gpu, at)),
+            [0x0403_0201, 5, 0x1413_1211, 3]
+        );
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_launch_is_counted_when_it_has_work() {
+        let mut gpu = gpu();
+        let mut qmd = vec![0; 64];
+        (qmd[12], qmd[13], qmd[14], qmd[18]) = (4, 1, 1, 0x30);
+        let inline = |at: u32, qmd: &[u32]| {
+            [send(1, 0xc6, &[0, (AT + at) >> 8]), send(1, 0xc8, qmd)].concat()
+        };
+        list(&mut gpu, 1, &[send(1, 0, &[0xc7c0]), inline(0x1000, &qmd)]);
+        qmd[12] = 0;
+        list(&mut gpu, 1, &[inline(0x1000, &qmd)]);
+        assert_eq!((gpu.shared.counts.dispatches, gpu.shared.counts.empty), (1, 1));
+        assert!(gpu.shared.unknown.is_empty());
+    }
+
+    #[test]
+    fn what_is_not_understood_is_counted_by_name_and_stops_a_strict_run() {
+        let wrong = [bind(), send(0, 0x3df, &[0, 0]), send(3, 0x100, &[0]), send(0, 0, &[0x1234])];
+        let mut gpu = gpu();
+        list(&mut gpu, 1, &wrong);
+        let unknown: Vec<_> = gpu.shared.unknown.into_iter().collect();
+        assert_eq!(
+            unknown,
+            [
+                ("Threed method 0x3df without a name".to_owned(), 1),
+                ("Threed method 0x3e0 without a name".to_owned(), 1),
+                ("methods on subchannel 3 without a class".to_owned(), 1),
+                ("the class 0x1234".to_owned(), 1),
+            ]
+        );
+        let mut gpu = self::gpu();
+        gpu.shared.strict = true;
+        list(&mut gpu, 1, &wrong);
+        assert_eq!(gpu.shared.stopped.as_deref(), Some("Threed method 0x3df without a name"));
+        assert_eq!(gpu.shared.unknown.len(), 1);
+    }
+
+    #[test]
+    fn a_state_of_another_size_is_refused() {
+        let mut gpu = gpu();
+        for kind in (1..=7).chain([11]) {
+            assert!(gpu.restore(kind, 1, &[0; 100]).is_err(), "{kind}");
+        }
+        assert!(gpu.restore(2, 9, &[0; 45196]).is_err());
+        let mut state = vec![0; 9852];
+        // The next method, how many values it needs, and what the first subchannel is bound to.
+        state[0..2].copy_from_slice(&0x674_u16.to_le_bytes());
+        state[8] = 2;
+        let bound = (19 + 0x800 + 0x7f + 0x105) * 4;
+        state[bound..bound + 4].copy_from_slice(&0xb197_u32.to_le_bytes());
+        state[32] = 1;
+        gpu.restore(1, 1, &state).unwrap();
+        list(&mut gpu, 1, &[vec![1, 1]]);
+        assert_eq!(gpu.shared.counts.clears, 2);
+    }
+}
