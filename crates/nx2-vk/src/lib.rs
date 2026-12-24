@@ -29,6 +29,7 @@ mod tiles;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{
@@ -83,6 +84,14 @@ pub struct Report {
     pub stored: BTreeMap<String, u64>,
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
+    /// How many translations and pipelines were made, and how long that took.
+    pub made: [(u64, Duration); 2],
+}
+
+/// Counts something that began at `start`.
+fn count(made: &mut (u64, Duration), start: Instant) {
+    made.0 += 1;
+    made.1 += start.elapsed();
 }
 
 /// An image as a program sees it, and what its texels are.
@@ -215,7 +224,8 @@ impl VulkanRenderer {
     #[must_use]
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
-        Report { programs: inner.programs.counts(), ..inner.report.clone() }
+        let made = [inner.programs.made, inner.draws.made];
+        Report { programs: inner.programs.counts(), made, ..inner.report.clone() }
     }
 
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.
