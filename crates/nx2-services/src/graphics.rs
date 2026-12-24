@@ -75,7 +75,7 @@ impl Refresh {
     pub fn count(&self) -> usize {
         lock(&self.0).len()
     }
-    fn signal(&self) {
+    pub fn signal(&self) {
         let all: Vec<_> = lock(&self.0).iter().map(|(_, signal)| signal.clone()).collect();
         all.iter().for_each(|signal| signal.signal());
     }
@@ -118,7 +118,7 @@ impl Pages {
 }
 
 /// Memory with a handle, whose pieces need not lie side by side.
-struct Pieces(PhysicalMemory, Vec<(PAddr, u64)>);
+pub(crate) struct Pieces(pub PhysicalMemory, pub Vec<(PAddr, u64)>);
 
 impl Pieces {
     /// Where `N` bytes are. No value here goes over the end of a page.
@@ -131,13 +131,13 @@ impl Pieces {
         }
         None
     }
-    fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.1.iter().map(|(_, length)| length).sum()
     }
-    fn read(&self, offset: u64) -> u64 {
+    pub fn read(&self, offset: u64) -> u64 {
         self.at(offset, 8).map_or(0, |at| self.0.read(at))
     }
-    fn write(&self, offset: u64, value: u64) {
+    pub fn write(&self, offset: u64, value: u64) {
         if let Some(at) = self.at(offset, 8) {
             self.0.write(at, value);
         }
@@ -657,8 +657,7 @@ mod tests {
         server: &mut Probe<GraphicsServer>,
         kernel: &mut FakeKernel,
     ) -> ([PAddr; 2], [EventId; 2]) {
-        let memory = [0x1000, 0x2000]
-            .map(|size| kernel.create_shared_memory(size, true).expect("there is room"));
+        let memory = [0x1000, 0x2000].map(|size| kernel.game_memory(size));
         let copied = memory.map(Object::Memory);
         let reply = server.full(kernel, 204, &[1, 0, 0, 0, 0xff, 0xff, 0, 0], &[], &copied);
         assert_eq!(reply.result, ResultCode::SUCCESS);
@@ -711,7 +710,7 @@ mod tests {
         // Once more, then with what is not two pieces of memory of the right size.
         attach(&mut server, kernel);
         assert_eq!((kernel.kept.len(), kernel.events()), (2, 2));
-        let small = kernel.create_shared_memory(0x1000, true).expect("there is room");
+        let small = kernel.game_memory(0x1000);
         for copied in [vec![], vec![Object::Other(1); 2], vec![Object::Memory(small); 2]] {
             let reply = server.full(kernel, 204, &[1, 0, 0, 0, 1, 0, 0, 0], &[], &copied);
             assert_eq!(reply.result, results::BAD_MEMORY);

@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
-    acc, am, aoc, apm, display, friends, fsp, gpu_session, graphics, lm, nifm, nvdrv, pctl, ports,
-    prepo, set, sm, time,
+    acc, am, aoc, apm, display, friends, fsp, gpu_session, graphics, hid, lm, nifm, nvdrv, pctl,
+    ports, prepo, set, sm, sound, time,
 };
 
 const INTRO: &str = "\
@@ -124,6 +124,14 @@ fn write() -> String {
     section::<fsp::Directory>(p);
     section::<fsp::SaveList>(p);
     section::<fsp::TransferProhibiter>(p);
+    section::<hid::Controllers>(p);
+    section::<hid::AppletResource>(p);
+    section::<hid::VibrationList>(p);
+    section::<sound::AudioClient>(p);
+    section::<sound::RendererManager>(p);
+    section::<sound::Renderer>(p);
+    section::<sound::AudioDevice>(p);
+    section::<sound::OpusDecoders>(p);
     section::<graphics::GraphicsServer>(p);
     section::<nvdrv::DriverSession>(p);
     section::<gpu_session::GpuSession>(p);
@@ -199,6 +207,10 @@ fn every_table_is_in_order() {
     sorted::<fsp::MultiCommitManager>();
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
+    sorted::<hid::Controllers>();
+    sorted::<sound::Renderer>();
+    sorted::<sound::AudioDevice>();
+    sorted::<sound::OpusDecoders>();
     sorted::<graphics::GraphicsServer>();
     sorted::<nvdrv::DriverSession>();
     sorted::<gpu_session::GpuSession>();
