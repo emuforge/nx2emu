@@ -68,6 +68,7 @@ mod op {
     pub const AccessChain: u16 = 65;
     pub const Decorate: u16 = 71;
     pub const MemberDecorate: u16 = 72;
+    pub const VectorShuffle: u16 = 79;
     pub const CompositeExtract: u16 = 81;
     pub const ConvertFToU: u16 = 109;
     pub const ConvertFToS: u16 = 110;
@@ -160,6 +161,10 @@ const PRIVATE: u32 = 6;
 const PAYLOAD: u32 = 5402;
 const FUNCTION: u32 = 7;
 const STORAGE: u32 = 12;
+const PUSHED: u32 = 9;
+const BY_ADDRESS: u32 = 5349;
+/// The rows of a mesh program are before those of its task program.
+const TASK_ROW: u32 = 64;
 
 type Id = u32;
 
@@ -209,6 +214,12 @@ struct Writer<'a> {
     resources: Vec<Resource>,
     banks: BTreeMap<u8, Id>,
     buffers: BTreeMap<Pointer, Id>,
+    /// The table with the buffers' addresses, for programs that have no descriptors, and each buffer's size in words.
+    table: Option<Id>,
+    sizes_of: HashMap<Id, Id>,
+    /// What stands before the program's first block, and where.
+    early: Vec<u32>,
+    early_at: usize,
     /// The words of memory that is not global.
     words: BTreeMap<Space, Id>,
     /// Variables that no other list for the entry point has.
@@ -323,6 +334,10 @@ pub fn write(
         resources: Vec::new(),
         banks: BTreeMap::new(),
         buffers: BTreeMap::new(),
+        table: None,
+        sizes_of: HashMap::new(),
+        early: Vec::new(),
+        early_at: 0,
         variables: BTreeMap::new(),
         words: BTreeMap::new(),
         others: Vec::new(),
@@ -414,7 +429,21 @@ impl Writer<'_> {
         self.plain(op::Branch, &[to]);
     }
 
+    fn is_by_address(&self) -> bool {
+        self.host.meshes_by_address && matches!(self.stage, Stage::Task | Stage::Mesh)
+    }
+
+    /// The first row of the program's resources in the table.
+    fn first_row(&self) -> u32 {
+        if self.stage == Stage::Task { TASK_ROW } else { 0 }
+    }
+
     fn module(mut self) -> Result<Translation, Error> {
+        let samples = !self.program.textures.is_empty() || !self.program.images.is_empty();
+        if self.is_by_address() && samples {
+            let text = "the host's task and mesh programs have no textures";
+            return Err(Error::Other(text.into()));
+        }
         self.extended = self.id();
         self.main = self.id();
         let flushes: BTreeSet<bool> = self
@@ -471,6 +500,7 @@ impl Writer<'_> {
         let entry = self.id();
         self.start(entry);
         self.declare_variables();
+        self.early_at = self.code.len();
 
         let mut unstructured_blocks = 0;
         if let Some(nodes) = structure(self.program) {
@@ -486,6 +516,11 @@ impl Writer<'_> {
             self.dispatch()?;
         }
         self.plain(op::FunctionEnd, &[]);
+        let early = std::mem::take(&mut self.early);
+        self.code.splice(self.early_at..self.early_at, early);
+        if self.is_by_address() && self.resources.len() > TASK_ROW as usize {
+            return Err(Error::Other("a task or mesh program has too many buffers".into()));
+        }
         if is_mesh {
             let main = self.main;
             self.plain(op::Function, &[void, main, 0, kind]);
@@ -499,7 +534,11 @@ impl Writer<'_> {
             self.plain(op::FunctionEnd, &[]);
         }
 
-        if fences {
+        if fences && self.is_by_address() {
+            let int = self.int();
+            let block = self.buffer_type(int, op::TypeRuntimeArray, 4, &[]);
+            put(&mut self.decorations, op::MemberDecorate, &[block, 0, 23]);
+        } else if fences {
             for &variable in self.buffers.values() {
                 put(&mut self.decorations, op::Decorate, &[variable, 23]);
             }
@@ -527,8 +566,10 @@ impl Writer<'_> {
         for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
             spirv.extend_from_slice(section);
         }
+        let first_row = self.is_by_address().then(|| self.first_row());
         Ok(Translation {
             spirv,
+            first_row,
             resources: self.resources,
             unstructured_blocks,
             needs_subgroup32: counts_lanes,
@@ -582,6 +623,9 @@ impl Writer<'_> {
         if is_mesh || self.reads_primitives {
             capabilities.push(5283);
         }
+        if self.is_by_address() {
+            capabilities.push(5347);
+        }
         if counts_lanes {
             // Groups: their numbers, votes, arithmetic, ballots and shuffles.
             capabilities.extend([61, 62, 63, 64, 65]);
@@ -614,10 +658,14 @@ impl Writer<'_> {
         if is_mesh || self.reads_primitives {
             put(&mut self.head, op::Extension, &text("SPV_EXT_mesh_shader"));
         }
+        if self.is_by_address() {
+            put(&mut self.head, op::Extension, &text("SPV_KHR_physical_storage_buffer"));
+        }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
-        put(&mut self.head, op::MemoryModel, &[0, 1]);
+        let addresses = if self.is_by_address() { 5348 } else { 0 };
+        put(&mut self.head, op::MemoryModel, &[addresses, 1]);
         let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
         match self.stage {
             Stage::Compute => modes.push(vec![17, x, y, z]),
@@ -1764,8 +1812,62 @@ impl Writer<'_> {
         }
     }
 
+    /// Where the next resource's address is, read before the program's first block: a pointer to `kind`.
+    fn find(&mut self, kind: Id, resource: Resource) -> Id {
+        const ALIGNED: u32 = 2;
+        std::mem::swap(&mut self.code, &mut self.early);
+        let int = self.int();
+        let (pair, four) =
+            (self.global(op::TypeVector, &[int, 2]), self.global(op::TypeVector, &[int, 4]));
+        let rows = self.buffer_type(four, op::TypeRuntimeArray, 16, &[]);
+        let table = self.table.unwrap_or_else(|| {
+            let block = self.global(op::TypeStruct, &[four, four]);
+            put(&mut self.decorations, op::Decorate, &[block, 2]);
+            for member in 0..2 {
+                let offset = [block, member, 35, 16 * member];
+                put(&mut self.decorations, op::MemberDecorate, &offset);
+            }
+            let kind = self.pointer(PUSHED, block);
+            let pushed = self.id();
+            put(&mut self.globals, op::Variable, &[kind, pushed, PUSHED]);
+            self.others.push(pushed);
+            let (kind, zero) = (self.pointer(PUSHED, four), self.number(0));
+            let words = self.emit(op::AccessChain, kind, &[pushed, zero]);
+            let words = self.emit(op::Load, four, &[words]);
+            // Mesa before 25.1 on Intel has pushed words two places further on: what is at 2 and 3 are the first ones.
+            let address = self.emit(op::VectorShuffle, pair, &[words, words, 2, 3]);
+            let kind = self.pointer(BY_ADDRESS, rows);
+            self.emit(op::Bitcast, kind, &[address])
+        });
+        self.table = Some(table);
+        let row = self.first_row() + self.resources.len() as u32;
+        let (to_row, zero, row) =
+            (self.pointer(BY_ADDRESS, four), self.number(0), self.number(row));
+        let row = self.emit(op::AccessChain, to_row, &[table, zero, row]);
+        let row = self.emit(op::Load, four, &[row, ALIGNED, 16]);
+        let address = self.emit(op::VectorShuffle, pair, &[row, row, 0, 1]);
+        let kind = self.pointer(BY_ADDRESS, kind);
+        let address = self.emit(op::Bitcast, kind, &[address]);
+        let (bytes, two) = (self.on_ints(op::CompositeExtract, &[row, 2]), self.number(2));
+        let words = self.on_ints(op::ShiftRightLogical, &[bytes, two]);
+        self.sizes_of.insert(address, words);
+        self.resources.push(resource);
+        std::mem::swap(&mut self.code, &mut self.early);
+        address
+    }
+
+    /// A word of a buffer.
+    fn read(&mut self, at: Id, is_buffer: bool) -> Id {
+        let int = self.int();
+        let aligned: &[u32] = if is_buffer && self.is_by_address() { &[at, 2, 4] } else { &[at] };
+        self.emit(op::Load, int, aligned)
+    }
+
     /// A variable for the next resource, with its descriptor set and binding.
     fn bind(&mut self, class: u32, kind: Id, resource: Resource) -> Id {
+        if self.is_by_address() {
+            return self.find(kind, resource);
+        }
         let kind = self.pointer(class, kind);
         let variable = self.id();
         put(&mut self.globals, op::Variable, &[kind, variable, class]);
@@ -1815,23 +1917,32 @@ impl Writer<'_> {
                 *size = (*size).max(end.min(WHOLE));
             }
         }
-        let kind = self.pointer(UNIFORM, int);
+        let class = if self.is_by_address() { BY_ADDRESS } else { UNIFORM };
+        let kind = self.pointer(class, int);
         let (zero, two, three, four) =
             (self.number(0), self.number(2), self.number(3), self.number(4));
         let row = self.on_ints(op::ShiftRightLogical, &[offset, four]);
         let word = self.on_ints(op::ShiftRightLogical, &[offset, two]);
+        let inside = if let Some(&words) = self.sizes_of.get(&variable) {
+            self.on_truths(op::ULessThan, &[word, words])
+        } else {
+            // Behind the largest buffer there is nothing, and the array has no such rows.
+            let rows = self.number(WHOLE / 16);
+            self.on_truths(op::ULessThan, &[row, rows])
+        };
         let word = self.on_ints(op::BitwiseAnd, &[word, three]);
-        // Behind the largest buffer there is nothing, and the array has no such rows.
-        let rows = self.number(WHOLE / 16);
-        let inside = self.on_truths(op::ULessThan, &[row, rows]);
         let row = self.on_ints(op::Select, &[inside, row, zero]);
         let at = self.emit(op::AccessChain, kind, &[variable, zero, row, word]);
-        let value = self.emit(op::Load, int, &[at]);
-        if end < WHOLE { value } else { self.on_ints(op::Select, &[inside, value, zero]) }
+        let value = self.read(at, true);
+        if end < WHOLE && !self.is_by_address() {
+            value
+        } else {
+            self.on_ints(op::Select, &[inside, value, zero])
+        }
     }
 
-    /// The word of a storage buffer that an access is in, and the bits before the bytes that it means.
-    fn place(&mut self, access: Value, low: Id, written: bool) -> (Id, Id) {
+    /// The storage buffer that an access is in, the number of the word, and that of the byte in it.
+    fn part(&mut self, access: Value, low: Id, written: bool) -> [Id; 3] {
         let address = self.program.arguments(access)[0];
         let pointer @ (bank, offset) = self.pointers[&address];
         let int = self.int();
@@ -1856,12 +1967,18 @@ impl Writer<'_> {
         let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
         let base = self.on_ints(op::BitwiseAnd, &[base, mask]);
         let bytes = self.on_ints(op::ISub, &[low, base]);
-        let (two, three, eight, zero) =
-            (self.number(2), self.number(3), self.number(8), self.number(0));
+        let (two, three) = (self.number(2), self.number(3));
         let word = self.on_ints(op::ShiftRightLogical, &[bytes, two]);
-        let byte = self.on_ints(op::BitwiseAnd, &[bytes, three]);
+        [variable, word, self.on_ints(op::BitwiseAnd, &[bytes, three])]
+    }
+
+    /// The word of a storage buffer that an access is in, and the bits before the bytes that it means.
+    fn place(&mut self, access: Value, low: Id, written: bool) -> (Id, Id) {
+        let [variable, word, byte] = self.part(access, low, written);
+        let (int, eight, zero) = (self.int(), self.number(8), self.number(0));
         let before = self.on_ints(op::IMul, &[byte, eight]);
-        let kind = self.pointer(STORAGE, int);
+        let class = if self.is_by_address() { BY_ADDRESS } else { STORAGE };
+        let kind = self.pointer(class, int);
         (self.emit(op::AccessChain, kind, &[variable, zero, word]), before)
     }
 
@@ -1903,25 +2020,31 @@ impl Writer<'_> {
         bytes.div_ceil(4).max(1)
     }
 
-    /// Whether an access happens. Behind the end of shared and of local memory nothing does.
-    fn reaches(&mut self, space: Space, low: Id, when: Id) -> Id {
-        if space == Space::Global {
+    /// Whether an access happens. Behind the end of memory nothing does. For storage buffers the host sees to that, but not when
+    /// they are read by address.
+    fn reaches(&mut self, access: Value, space: Space, low: Id, when: Id) -> Id {
+        let inside = if space != Space::Global {
+            let end = self.number(self.words_in(space).saturating_mul(4));
+            self.on_truths(op::ULessThan, &[low, end])
+        } else if self.is_by_address() {
+            let [buffer, word, _] = self.part(access, low, false);
+            let end = self.sizes_of[&buffer];
+            self.on_truths(op::ULessThan, &[word, end])
+        } else {
             return when;
-        }
-        let end = self.number(self.words_in(space).saturating_mul(4));
-        let inside = self.on_truths(op::ULessThan, &[low, end]);
+        };
         self.on_truths(op::LogicalAnd, &[inside, when])
     }
 
     fn load(&mut self, value: Value, space: Space, bytes: u8, signed: bool, x: &[Id]) -> Id {
         let (int, zero) = (self.int(), self.number(0));
-        let when = self.reaches(space, x[0], x[2]);
+        let when = self.reaches(value, space, x[0], x[2]);
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
         let (at, by) = self.word(value, space, x[0], false);
-        let mut loaded = self.emit(op::Load, int, &[at]);
+        let mut loaded = self.read(at, space == Space::Global);
         if bytes < 4 {
             let rest = self.number(32 - 8 * u32::from(bytes));
             loaded = self.on_ints(op::ShiftRightLogical, &[loaded, by]);
@@ -1935,13 +2058,15 @@ impl Writer<'_> {
     }
 
     fn store(&mut self, value: Value, space: Space, bytes: u8, x: &[Id]) -> Id {
-        let when = self.reaches(space, x[0], x[2]);
+        let when = self.reaches(value, space, x[0], x[2]);
         let (then, merge) = (self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
         let (at, by) = self.word(value, space, x[0], true);
-        if bytes == 4 {
+        if bytes == 4 && space == Space::Global && self.is_by_address() {
+            self.plain(op::Store, &[at, x[3], 2, 4]);
+        } else if bytes == 4 {
             self.plain(op::Store, &[at, x[3]]);
         } else {
             let mask = self.number((1 << (8 * u32::from(bytes))) - 1);
@@ -1974,7 +2099,7 @@ impl Writer<'_> {
 
     fn atomic(&mut self, value: Value, space: Space, atomic: Atomic, x: &[Id]) -> Id {
         let (int, zero) = (self.int(), self.number(0));
-        let when = self.reaches(space, x[0], x[2]);
+        let when = self.reaches(value, space, x[0], x[2]);
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);
