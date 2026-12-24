@@ -130,6 +130,8 @@ impl Regs<'_> {
             depth: size >> 8 & 7,
             layer: u64::from(layer) << 2,
             pitch: if size >> 12 & 1 != 0 { width } else { 0 },
+            wide: 0,
+            old: false,
         }
     }
 

@@ -243,23 +243,96 @@ fn a_target_and_a_picture_are_loaded_when_the_guest_wrote_them() {
 }
 
 #[test]
-fn a_draw_that_reads_where_a_target_was_drawn_says_so() {
-    let line =
-        "graphics card: memory is read where a target was drawn, and does not have the drawing";
-    each_card(&[line], |bench| {
+fn targets_of_different_shapes_over_the_same_memory_see_each_other() {
+    each_card(&[], |bench| {
+        // Address, format number, bytes of a pixel, blocks, width and height. They overlap in part.
+        let shapes = [
+            (0u64, 0xd5, 4u32, 0u32, [64u32, 64u32]),
+            (0x1000, 0xc9, 8, 1, [40, 48]),
+            (0x2000, 0xf3, 1, 2, [130, 70]),
+            (0x800, 0xe4, 4, 0, [33, 20]),
+        ];
+        let mut model = vec![0u8; 0x10000];
+        let mut random = Random(9);
+        for step in 0..120 {
+            let (at, number, bytes, blocks, size) = shapes[random.next(4) as usize];
+            let mut state = State::new();
+            state.colour(0, at, number, [size[0], size[1], 1], false);
+            state.set(0x814, blocks << 4).set(0x10f8, 1 << 4);
+            let (left, top) = (random.next(size[0]), random.next(size[1]));
+            let rect = if random.next(3) == 0 {
+                [0, 0, size[0], size[1]]
+            } else {
+                [
+                    left,
+                    top,
+                    left + 1 + random.next(size[0] - left),
+                    top + 1 + random.next(size[1] - top),
+                ]
+            };
+            state.set(0xd6c, rect[0] | rect[2] << 16).set(0xd70, rect[1] | rect[3] << 16);
+            let part = random.next(256) as u8;
+            let value = match number {
+                0xd5 | 0xf3 => (f32::from(part) / 255.0).to_bits(),
+                _ => part.into(),
+            };
+            let pixel: &[u8] = match number {
+                0xc9 => &[part, 0, part, 0, part, 0, part, 0],
+                0xe4 => &[part, 0, 0, 0],
+                _ => &[part; 4],
+            };
+            state.values([value; 4]);
+            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+            let tiles = Tiles { height: blocks, ..Tiles::default() };
+            let row = (size[0] * bytes) as usize;
+            for y in rect[1]..rect[3] {
+                for x in rect[0] * bytes..rect[2] * bytes {
+                    let place = tiles::tests::place(
+                        x as usize,
+                        y as usize,
+                        0,
+                        row,
+                        size[1] as usize,
+                        tiles,
+                    );
+                    model[at as usize + place] = pixel[(x % bytes) as usize];
+                }
+            }
+            if step % 10 == 9 {
+                bench.renderer.flush(PAddr(0), model.len() as u64);
+                let mut memory = vec![0; model.len()];
+                bench.guest.copy_out(PAddr(0), &mut memory);
+                assert!(memory == model, "step {step}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_draw_reads_vertices_where_a_target_was_drawn() {
+    each_card(&[], |bench| {
         let mut state = drawing(&bench.guest);
+        state.set(0x1a00, 0x1111);
+        bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &bytes_of(&[1.0; 4]));
+        // The first corners come from clears of a target of four floats, one pixel for each.
+        let corners = corners([0, 0, SIZE[0], SIZE[1]], 0.0);
+        let mut other = State::new();
+        other.colour(0, VERTICES, 0xc0, [64, 1, 1], false);
+        // In rows of 64 bytes, as vertices are.
+        other.set(0x814, 1 << 12);
+        other.set(0x10f8, 1 << 4).set(0xd70, 1 << 16);
+        for (x, corner) in (0..4).zip(corners) {
+            other.set(0xd6c, x | (x + 1) << 16).values(corner.map(f32::to_bits));
+            bench.renderer.clear(&mut other, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        }
         let draw = Draw {
-            kind: DrawKind::Array { first: 0, count: 3 },
-            topology: 4,
+            kind: DrawKind::Array { first: 0, count: 4 },
+            topology: 7,
             first_instance: 0,
             instances: 1,
             inline_indices: &[],
         };
         bench.renderer.draw(&mut state, &draw);
-        assert!(bench.said.lock().unwrap().is_empty());
-        let mut other = State::new();
-        other.colour(0, VERTICES, 0xd5, [16, 8, 1], false);
-        bench.renderer.clear(&mut other, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
-        bench.renderer.draw(&mut state, &draw);
+        assert!(bench.target(COLOURS, 0, COLOUR).iter().all(|&byte| byte == 255));
     });
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use nx2_gpu::{Draw, DrawKind, EngineState, IndexFormat, ShaderStage};
-use nx2_shader::{Resource, TexelKind};
+use nx2_shader::TexelKind;
 use nx2_types::{GpuVa, PAddr};
 
 use crate::buffers::Buffers;
@@ -59,8 +59,16 @@ pub struct Indices {
     base: i32,
 }
 
-/// A uniform buffer: the buffer, the offset and the size.
-type Bound = (vk::Buffer, u64, u64);
+/// A part of a buffer: the buffer, the offset and the size.
+type Part = (vk::Buffer, u64, u64);
+
+/// What is bound for a resource of a program.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bound {
+    Uniform(Part),
+    Storage(Part),
+    Texture(vk::ImageView, vk::Sampler),
+}
 
 /// What the open rendering has.
 #[derive(Default)]
@@ -76,8 +84,10 @@ struct Set {
 #[derive(Default)]
 pub struct Draws {
     pipelines: HashMap<Key, Pipeline>,
+    /// By the number of the program.
+    launches: HashMap<u64, Pipeline>,
     /// Copies of constant buffers by address and size, and the number of the recorder until which they can be used.
-    copies: HashMap<(u64, u64, u64), Bound>,
+    copies: HashMap<(u64, u64, u64), Part>,
     copies_until: u64,
     set: Set,
 }
@@ -89,7 +99,7 @@ pub type Refused = String;
 pub type Order = (vk::PrimitiveTopology, bool, Option<Indices>);
 
 /// A vertex buffer with its stride, and the instances for each step, or `None` for a step with each vertex.
-type Stream = (Bound, (u32, Option<u32>));
+type Stream = (Part, (u32, Option<u32>));
 
 /// The class whose pipelines a topology can use.
 pub fn class(topology: vk::PrimitiveTopology) -> vk::PrimitiveTopology {
@@ -144,7 +154,7 @@ fn rewritten(number: u32, from: &[u32]) -> Option<(vk::PrimitiveTopology, Vec<u3
 }
 
 /// The places of what a draw takes: all the memory that it reads in one go.
-fn piece(
+pub fn piece(
     state: &dyn EngineState,
     buffers: &Buffers,
     at: GpuVa,
@@ -236,7 +246,6 @@ impl Draws {
         if is_inline {
             data.copy_from_slice(&draw.inline_indices[..size as usize]);
         } else {
-            buffers.note_use(from, size);
             buffers.read(recorder, from, &mut data)?;
         }
         let wide = |bytes: &[u8]| {
@@ -386,61 +395,103 @@ impl Draws {
         Ok(Ok(((buffer, offset, size), (stride, step))))
     }
 
-    /// The constant buffers of a program.
-    pub fn constants(
+    /// `size` bytes of a constant buffer of a stage.
+    pub fn constant(
         &mut self,
         recorder: &mut Recorder,
         buffers: &mut Buffers,
         state: &dyn EngineState,
         stage: ShaderStage,
-        shader: &Shader,
-    ) -> Result<Result<Vec<Bound>, Refused>, Error> {
+        (bank, size): (u32, u32),
+    ) -> Result<Result<Part, Refused>, Error> {
         if self.copies_until != recorder.number() {
             self.copies.clear();
         }
-        let mut out = Vec::with_capacity(shader.resources.len());
-        for resource in &shader.resources {
-            let Resource::ConstantBuffer { bank, size } = *resource else {
-                return Ok(Err(format!("{resource:?} is not supported yet")));
-            };
-            let size = u64::from(size).next_multiple_of(16);
-            let Some((at, bound)) = state.constant_buffer(stage, bank).filter(|b| b.1 != 0) else {
-                // Nothing is bound, and reads give 0.
-                let (buffer, offset) = recorder.upload(size, |out| out.fill(0))?;
-                out.push((buffer, offset, size));
-                continue;
-            };
-            let bound = u64::from(bound).min(size);
-            let from = match piece(state, buffers, at, bound) {
-                Ok(from) => from,
-                Err(why) => return Ok(Err(format!("a constant buffer {why} is not supported"))),
-            };
-            buffers.look(&(from.0..from.0 + bound));
-            let key = (from.0, bound, size);
-            if let Some(&copy) = self.copies.get(&key)
-                && !buffers.has_changed(&(from.0..from.0 + bound))
-            {
-                out.push(copy);
-                continue;
-            }
-            let copy = match buffers.copy(recorder, from, bound, size)? {
-                Some((buffer, offset)) => (buffer, offset, size),
-                None => {
-                    let (buffer, offset) = buffers.sync(recorder, from, bound)?;
-                    let step = recorder.gpu.limits.min_uniform_buffer_offset_alignment;
-                    if offset % step != 0 {
-                        let why = "a constant buffer that the card wrote at an odd address";
-                        return Ok(Err(format!("{why} is not supported")));
-                    }
-                    out.push((buffer, offset, bound));
-                    continue;
-                }
-            };
+        let size = u64::from(size).next_multiple_of(16);
+        let Some((at, bound)) = state.constant_buffer(stage, bank).filter(|b| b.1 != 0) else {
+            // Nothing is bound, and reads give 0.
+            let (buffer, offset) = recorder.upload(size, |out| out.fill(0))?;
+            return Ok(Ok((buffer, offset, size)));
+        };
+        let bound = u64::from(bound).min(size);
+        let from = match piece(state, buffers, at, bound) {
+            Ok(from) => from,
+            Err(why) => return Ok(Err(format!("a constant buffer {why} is not supported"))),
+        };
+        buffers.look(&(from.0..from.0 + bound));
+        let key = (from.0, bound, size);
+        if let Some(&copy) = self.copies.get(&key)
+            && !buffers.has_changed(&(from.0..from.0 + bound))
+        {
+            return Ok(Ok(copy));
+        }
+        if let Some((buffer, offset)) = buffers.copy(recorder, from, bound, size)? {
+            let copy = (buffer, offset, size);
             self.copies.insert(key, copy);
             self.copies_until = recorder.number();
-            out.push(copy);
+            return Ok(Ok(copy));
         }
-        Ok(Ok(out))
+        let (buffer, offset) = buffers.sync(recorder, from, bound)?;
+        if offset % recorder.gpu.limits.min_uniform_buffer_offset_alignment != 0 {
+            let why = "a constant buffer that the card wrote at an odd address is not supported";
+            return Ok(Err(why.into()));
+        }
+        Ok(Ok((buffer, offset, bound)))
+    }
+
+    /// The pipeline of a compute program.
+    pub fn launch(
+        &mut self,
+        recorder: &mut Recorder,
+        shader: &Shader,
+        bound: &[Bound],
+        grid: [u32; 3],
+    ) -> Result<(), Error> {
+        let gpu = recorder.gpu.clone();
+        let pipeline = match self.launches.get(&shader.id) {
+            Some(&pipeline) => pipeline,
+            None => {
+                let layouts = [shader.layout];
+                let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+                // SAFETY: the layout lives as long as the program, which goes last.
+                let layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
+                    .named("vkCreatePipelineLayout")?;
+                let mut lanes = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(32);
+                let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(shader.module)
+                    .name(c"main");
+                if shader.needs_subgroup32 && gpu.host.subgroup32 {
+                    stage = stage.push_next(&mut lanes);
+                }
+                let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+                let cache = vk::PipelineCache::null();
+                // SAFETY: the module and the layout are alive, and the card can fix the lanes when it is asked to.
+                let made = unsafe { gpu.device.create_compute_pipelines(cache, &info, None) };
+                let made = made.map_err(|(_, why)| {
+                    // SAFETY: nothing uses it.
+                    unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
+                    Error::Call("vkCreateComputePipelines", why)
+                })?;
+                let pipeline = Pipeline { handle: made[0], layout };
+                self.launches.insert(shader.id, pipeline);
+                pipeline
+            }
+        };
+        let set = recorder.set(shader.layout)?;
+        write_set(&gpu.device, set, bound);
+        recorder.full_barrier()?;
+        let commands = recorder.commands()?;
+        let compute = vk::PipelineBindPoint::COMPUTE;
+        // SAFETY: no rendering is open, the set has the layout of the pipeline, and what is in it lives until the
+        // commands are done. The caller has checked the grid.
+        unsafe {
+            gpu.device.cmd_bind_pipeline(commands, compute, pipeline.handle);
+            gpu.device.cmd_bind_descriptor_sets(commands, compute, pipeline.layout, 0, &[set], &[]);
+            gpu.device.cmd_dispatch(commands, grid[0], grid[1], grid[2]);
+        }
+        recorder.full_barrier()
     }
 
     /// The pipeline for two programs.
@@ -643,7 +694,8 @@ impl Draws {
 
     /// Destroys everything. The card is done with it.
     pub fn close(&mut self, gpu: &Gpu) {
-        for (_, pipeline) in self.pipelines.drain() {
+        let launches = self.launches.drain().map(|(_, pipeline)| pipeline);
+        for pipeline in self.pipelines.drain().map(|(_, pipeline)| pipeline).chain(launches) {
             // SAFETY: the caller's word, and each is in the list once.
             unsafe {
                 gpu.device.destroy_pipeline(pipeline.handle, None);
@@ -654,22 +706,40 @@ impl Draws {
 }
 
 fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {
-    let infos: Vec<_> = bound
+    use vk::DescriptorType as T;
+    type Infos = ([vk::DescriptorBufferInfo; 1], [vk::DescriptorImageInfo; 1]);
+    let infos: Vec<(T, Infos)> = bound
         .iter()
-        .map(|&(buffer, offset, range)| [vk::DescriptorBufferInfo { buffer, offset, range }])
+        .map(|&bound| {
+            let part = |(buffer, offset, range)| vk::DescriptorBufferInfo { buffer, offset, range };
+            let none = vk::DescriptorImageInfo::default();
+            match bound {
+                Bound::Uniform(it) => (T::UNIFORM_BUFFER, ([part(it)], [none])),
+                Bound::Storage(it) => (T::STORAGE_BUFFER, ([part(it)], [none])),
+                Bound::Texture(image_view, sampler) => {
+                    let image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    let info = vk::DescriptorImageInfo { sampler, image_view, image_layout };
+                    (T::COMBINED_IMAGE_SAMPLER, ([vk::DescriptorBufferInfo::default()], [info]))
+                }
+            }
+        })
         .collect();
     let writes: Vec<_> = infos
         .iter()
-        .enumerate()
-        .map(|(binding, info)| {
-            vk::WriteDescriptorSet::default()
+        .zip(0..)
+        .map(|((kind, (part, image)), binding)| {
+            let write = vk::WriteDescriptorSet::default()
                 .dst_set(set)
-                .dst_binding(binding as u32)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(info)
+                .dst_binding(binding)
+                .descriptor_type(*kind);
+            if *kind == T::COMBINED_IMAGE_SAMPLER {
+                write.image_info(image)
+            } else {
+                write.buffer_info(part)
+            }
         })
         .collect();
-    // SAFETY: the set is new, so no commands use it, and its layout has a uniform buffer at each of these bindings.
+    // SAFETY: the set is new, so no commands use it, and its layout has these kinds at these bindings.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }
 
@@ -704,7 +774,7 @@ unsafe fn set_vertices(gpu: &Gpu, commands: vk::CommandBuffer, vertices: &Vertic
                 .offset(offset)
         })
         .collect();
-    let part = |of: fn(&Bound) -> u64| vertices.buffers.iter().map(of).collect::<Vec<_>>();
+    let part = |of: fn(&Part) -> u64| vertices.buffers.iter().map(of).collect::<Vec<_>>();
     let (offsets, sizes) = (part(|bound| bound.1), part(|bound| bound.2));
     let buffers: Vec<_> = vertices.buffers.iter().map(|bound| bound.0).collect();
     // SAFETY: the caller's promise.
