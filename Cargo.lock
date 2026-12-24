@@ -473,6 +473,11 @@ dependencies = [
 [[package]]
 name = "nx2-shader"
 version = "0.1.0"
+dependencies = [
+ "nx2-gpu",
+ "nx2-mem",
+ "nx2-types",
+]
 
 [[package]]
 name = "nx2-types"

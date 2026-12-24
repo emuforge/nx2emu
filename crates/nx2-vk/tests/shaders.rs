@@ -1,7 +1,7 @@
 //! Runs our own compute programs on a Vulkan device and in the evaluator, and compares what they write.
 //!
-//! `NX2_VULKAN_DEVICE` is the number of the device. Without it a software device is taken when there is one, so that a
-//! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
+//! `NX2_VULKAN_DEVICE` is the number of the device, or a part of its name, and the tests fail where there is no such device.
+//! Without it a software device is taken when there is one, so that a test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
 //! `NX2_SHADER_FIRST` the number of the first, to run one again. `NX2_SHADER_SEED` gives all random tests other
 //! programs. Those that differ are written to `NX2_SHADER_KEEP`, when that names a folder.
 
@@ -15,8 +15,8 @@ use nx2_shader::{
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "shaders/lichii.rs"]
 mod lichii;
@@ -302,6 +302,14 @@ struct Gpu {
     /// The device's name.
     name: String,
     is_llvmpipe: bool,
+    /// A driver of Mesa's that was seen to have the faults of `said_otherwise`.
+    has_faults: bool,
+}
+
+/// Held while a device is opened or closed: the Vulkan loader (1.4.309) reads its list of instances without a lock.
+fn opening() -> MutexGuard<'static, ()> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    OPENING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Buffer {
@@ -314,8 +322,10 @@ const DRAWS_AND_COMPUTES: vk::QueueFlags =
     vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw());
 
 impl Gpu {
-    /// The device, or `None` where there is no Vulkan.
+    /// The device, or `None` where there is no Vulkan and none was asked for.
     fn new() -> Option<Self> {
+        let _opening = opening();
+        let wanted = std::env::var("NX2_VULKAN_DEVICE").ok();
         // SAFETY: the loader is the system's Vulkan library.
         let entry = unsafe { ash::Entry::load() }.ok();
         let found = entry.and_then(|entry| {
@@ -326,21 +336,38 @@ impl Gpu {
             // SAFETY: the instance is valid.
             let devices = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
             // SAFETY: each device is one of this instance.
-            let kind =
-                |device| unsafe { instance.get_physical_device_properties(device) }.device_type;
-            let chosen = match std::env::var("NX2_VULKAN_DEVICE") {
-                Ok(number) => devices.get(number.parse::<usize>().ok()?).copied(),
-                Err(_) => devices
+            let about = |device: vk::PhysicalDevice| unsafe {
+                instance.get_physical_device_properties(device)
+            };
+            let chosen = if let Some(wanted) = &wanted {
+                let names: Vec<String> = devices
                     .iter()
-                    .copied()
-                    .find(|&device| kind(device) == vk::PhysicalDeviceType::CPU)
-                    .or(devices.first().copied()),
+                    .map(|device| {
+                        about(*device).device_name_as_c_str().unwrap_or_default().to_owned()
+                    })
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .collect();
+                let at = match wanted.parse::<usize>() {
+                    Ok(number) => Some(number).filter(|&number| number < names.len()),
+                    Err(_) if wanted.is_empty() => None,
+                    Err(_) => names.iter().position(|name| name.contains(wanted.as_str())),
+                };
+                let at = at.unwrap_or_else(|| {
+                    panic!("NX2_VULKAN_DEVICE is {wanted:?}, and the devices are {names:?}")
+                });
+                Some(devices[at])
+            } else {
+                let is_software = |device: &vk::PhysicalDevice| {
+                    about(*device).device_type == vk::PhysicalDeviceType::CPU
+                };
+                devices.iter().copied().find(is_software).or(devices.first().copied())
             };
             Self::open(entry, instance, chosen?)
         });
-        if found.is_none() {
-            eprintln!("skipped: there is no Vulkan device");
-        }
+        assert!(
+            found.is_some() || wanted.is_none(),
+            "NX2_VULKAN_DEVICE is {wanted:?}, and that device cannot be opened"
+        );
         found
     }
 
@@ -358,11 +385,13 @@ impl Gpu {
             .push_next(&mut driver);
         let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut control);
+        let given;
         // SAFETY: the device is one of this instance, which is of version 1.3.
         let (families, memory) = unsafe {
             instance.get_physical_device_properties2(chosen, &mut properties);
 
             instance.get_physical_device_features2(chosen, &mut features);
+            given = features.features;
             (
                 instance.get_physical_device_queue_family_properties(chosen),
                 instance.get_physical_device_memory_properties(chosen),
@@ -376,11 +405,23 @@ impl Gpu {
             && control.compute_full_subgroups != 0
             && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
             && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+        let formatless_reads = given.shader_storage_image_read_without_format != 0;
+        let wanted = vk::PhysicalDeviceFeatures {
+            fragment_stores_and_atomics: given.fragment_stores_and_atomics,
+            image_cube_array: given.image_cube_array,
+            shader_storage_image_read_without_format: given
+                .shader_storage_image_read_without_format,
+            shader_storage_image_write_without_format: given
+                .shader_storage_image_write_without_format,
+            ..Default::default()
+        };
         let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
+        let has_faults = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
         let host = HostProfile {
             subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
             denormals_flushed: controls.shader_denorm_flush_to_zero_float32 != 0,
+            formatless_reads,
             special_floats_kept: controls.shader_signed_zero_inf_nan_preserve_float32 != 0,
             storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
             ..HostProfile::default()
@@ -401,7 +442,8 @@ impl Gpu {
             .shader_demote_to_helper_invocation(true);
         let mut draws =
             vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
-        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let mut info =
+            vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&wanted);
         if version >= vk::API_VERSION_1_3 {
             info = info.push_next(&mut rendering).push_next(&mut demote).push_next(&mut draws);
         }
@@ -416,7 +458,18 @@ impl Gpu {
             (device.get_device_queue(family, 0), device.create_command_pool(&info, None).ok()?)
         };
         let name = name.to_string_lossy().into_owned();
-        Some(Self { name, is_llvmpipe, _entry: entry, instance, device, queue, pool, memory, host })
+        Some(Self {
+            name,
+            is_llvmpipe,
+            has_faults,
+            _entry: entry,
+            instance,
+            device,
+            queue,
+            pool,
+            memory,
+            host,
+        })
     }
 
     fn buffer(&self, words: &[u32], usage: vk::BufferUsageFlags) -> Buffer {
@@ -446,7 +499,7 @@ impl Gpu {
     }
 
     /// Runs one workgroup, and gives what the output has after it.
-    fn run(&self, translation: &Translation, world: &World, name: &str) -> Vec<u32> {
+    fn run(&self, translation: &Translation, spirv: &[u32], world: &World, name: &str) -> Vec<u32> {
         let mut bank = world.bank.clone();
         bank.resize(0x1_0000 / 4, 0);
         let uniform = vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -479,7 +532,7 @@ impl Gpu {
         // SAFETY: every object is of this device, lives until the queue is idle, and is destroyed once. The module has
         // passed spirv-val, and the bindings are those that the translation names. The copy stays in the mapped range.
         unsafe {
-            let info = vk::ShaderModuleCreateInfo::default().code(&translation.spirv);
+            let info = vk::ShaderModuleCreateInfo::default().code(spirv);
             let module = device.create_shader_module(&info, None).expect("a module");
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
             let layouts = [device.create_descriptor_set_layout(&info, None).expect("a layout")];
@@ -603,6 +656,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        let _opening = opening();
         // SAFETY: nothing runs any more, and nothing of the device is used after this.
         unsafe {
             self.device.destroy_command_pool(self.pool, None);
@@ -613,7 +667,7 @@ impl Drop for Gpu {
 }
 
 fn name_of(gpu: Option<&Gpu>) -> String {
-    gpu.map_or("no device".into(), |gpu| gpu.name.clone())
+    gpu.map_or("not compared, as there is no Vulkan device".into(), |gpu| gpu.name.clone())
 }
 
 fn rounds(standard: u32) -> std::ops::Range<u32> {
@@ -637,7 +691,7 @@ fn both(gpu: Option<&Gpu>, world: &World, name: &str) -> (Translation, Vec<u32>,
     one_way_back(&translation.spirv);
     let expected = evaluate(world);
     let fits = |gpu: &&Gpu| !translation.needs_subgroup32 || gpu.host.subgroup32;
-    let found = gpu.filter(fits).map(|gpu| gpu.run(&translation, world, name));
+    let found = gpu.filter(fits).map(|gpu| gpu.run(&translation, &translation.spirv, world, name));
     (translation, expected, found)
 }
 
@@ -666,6 +720,78 @@ fn one_way_back(spirv: &[u32]) {
     for block in again {
         assert_eq!(ways.get(&block), Some(&1), "ways to the continue block %{block}");
     }
+}
+
+/// The same program, said so that two faults of Mesa 25.0.7 do not come up. A zero that is computed when the program runs is
+/// mixed into 1.0, -1.0 and -0.0, and each `!` is an exclusive or with a value that is computed too. The module means the
+/// same, so where only this one gives what the evaluator does, the translation is right and the compiler is wrong.
+///
+/// - All of Mesa's drivers take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)` (`nir_opt_algebraic.py`), which gives -0.0 for 0.0, also
+///   when the program only copies the bits.
+/// - The one for Intel's cards reads `a` and `b` of `!(a & b)` where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`), also
+///   when one of them has a new value there.
+fn said_otherwise(spirv: &[u32]) -> Vec<u32> {
+    let mut made = spirv[..5].to_vec();
+    let mut id = made[3];
+    let mut next = || {
+        id += 1;
+        id - 1
+    };
+    let [shift, nothing, ones] = [5, 0, u32::MAX].map(|value| (next(), value));
+    let [all, lane, zero, yes, full] = [(); 5].map(|()| next());
+    let (mut hidden, mut place, mut int, mut bool, mut three) = (Vec::new(), 0, 0, 0, 0);
+    // Inside of the function, and behind its variables.
+    let (mut is_inside, mut is_started) = (false, false);
+    let mut rest = &spirv[5..];
+    while let Some(&first) = rest.first() {
+        let (words, after) = rest.split_at((first >> 16) as usize);
+        rest = after;
+        match (first & 0xffff, words) {
+            // The decoration of LocalInvocationId, the types that are needed, and a constant.
+            (71, &[_, of, 11, 27]) => place = of,
+            (20, &[_, of]) => bool = of,
+            (21, &[_, of, 32, 0]) => int = of,
+            (23, &[_, of, _, 3]) => three = of,
+            (43, &[head, of, constant, value])
+                if of == int && matches!(value, 0x3f80_0000 | 0xbf80_0000 | 0x8000_0000) =>
+            {
+                let other = next();
+                hidden.push((constant, other));
+                made.extend([head, of, other, value]);
+                continue;
+            }
+            (54, _) => {
+                is_inside = true;
+                for (constant, value) in [shift, nothing, ones] {
+                    made.extend([4 << 16 | 43, int, constant, value]);
+                }
+            }
+            // The function's parameters, its first label and its variables.
+            (55 | 59 | 248, _) => {}
+            _ if is_inside && !is_started => {
+                is_started = true;
+                assert!(place != 0 && bool != 0, "each program reads its lane and compares");
+                made.extend([4 << 16 | 61, three, all, place]);
+                made.extend([5 << 16 | 81, int, lane, all, 0]);
+                made.extend([5 << 16 | 194, int, zero, lane, shift.0]);
+                made.extend([5 << 16 | 170, bool, yes, zero, nothing.0]);
+                made.extend([5 << 16 | 198, int, full, ones.0, zero]);
+                for &(constant, other) in &hidden {
+                    made.extend([5 << 16 | 198, int, constant, other, zero]);
+                }
+            }
+            _ => {}
+        }
+        match (first & 0xffff, words) {
+            (168, &[_, of, result, x]) => made.extend([5 << 16 | 165, of, result, x, yes]),
+            (200, &[_, of, result, x]) if of == int => {
+                made.extend([5 << 16 | 198, of, result, x, full]);
+            }
+            _ => made.extend(words),
+        }
+    }
+    made[3] = id;
+    made
 }
 
 fn first_difference(expected: &[u32], found: &[u32]) -> Option<String> {
@@ -776,7 +902,8 @@ fn compare_all(
     make: impl Fn(&mut Random) -> (String, World) + Sync,
 ) {
     let next = AtomicU32::new(rounds.start);
-    let unstructured = AtomicU32::new(0);
+    let [unstructured, compared] = [(); 2].map(|()| AtomicU32::new(0));
+    let faults = Mutex::new(BTreeMap::new());
     let different = Mutex::new(BTreeMap::new());
     let device = Mutex::new(String::new());
     let work = || {
@@ -795,8 +922,16 @@ fn compare_all(
                 "nothing was written\n{text}"
             );
             unstructured.fetch_add(u32::from(translation.unstructured_blocks != 0), Relaxed);
-            let Some(found) = found else { continue };
+            let Some((gpu, found)) = gpu.as_ref().zip(found) else { continue };
+            compared.fetch_add(1, Relaxed);
             if let Some(difference) = first_difference(&expected, &found) {
+                let spirv = said_otherwise(&translation.spirv);
+                validate(&spirv);
+                let name = format!("Program {round} from seed {seed}, said otherwise");
+                if gpu.has_faults && gpu.run(&translation, &spirv, &world, &name) == expected {
+                    faults.lock().unwrap().insert(round, difference);
+                    continue;
+                }
                 keep(seed, round, &text, &world, &translation, [&expected, &found]);
                 different.lock().unwrap().insert(round, (difference, text));
             }
@@ -807,14 +942,20 @@ fn compare_all(
             scope.spawn(work);
         }
     });
-    let unstructured = unstructured.into_inner();
+    let [unstructured, compared] = [unstructured, compared].map(AtomicU32::into_inner);
+    let faults = faults.into_inner().unwrap();
     let different = different.into_inner().unwrap();
     eprintln!(
-        "{}: {} programs from seed {seed}, {unstructured} without structure, {} differ",
+        "{}: {compared} of {} programs from seed {seed} compared, {unstructured} without structure, {} differ, \
+         {} by a fault of Mesa's compiler",
         device.into_inner().unwrap(),
         rounds.len(),
-        different.len()
+        different.len(),
+        faults.len()
     );
+    for (round, difference) in &faults {
+        eprintln!("round {round}, right when it is said otherwise: {difference}");
+    }
     for (round, (difference, _)) in &different {
         eprintln!("round {round}: {difference}");
     }
@@ -1034,9 +1175,12 @@ fn floats() {
             let third = if b.contains('R') { "" } else { ", place=c" };
             let round = r.pick(&["", ".RM", ".RP", ".RZ"]);
             let toward = r.pick(&["RM", "RP", "RZ"]);
-            let (name, line) = match r.below(18) {
+            let (name, line) = match r.below(20) {
                 0 => ("FADD", format!("FADD{sat}{ftz} R{to}, {a}, {b}{third}")),
-                1 => ("FMUL", format!("FMUL{sat}{ftz} R{to}, {a}, {b}")),
+                1 => {
+                    let scale = r.pick(&["", "", ".D8", ".D4", ".D2", ".M2", ".M4", ".M8"]);
+                    ("FMUL", format!("FMUL{sat}{ftz}{scale} R{to}, {a}, {b}"))
+                }
                 2 => ("FMUL.DNZ", format!("FMUL.DNZ{sat}{ftz} R{to}, {a}, {b}")),
                 3 => ("FFMA", format!("FFMA{sat}{ftz} R{to}, {a}, {b}, {last}")),
                 4 => ("FFMA.DNZ", format!("FFMA.DNZ{sat}{ftz} R{to}, {a}, {b}, {last}")),
@@ -1044,10 +1188,11 @@ fn floats() {
                 6 => ("FSET", format!("FSET.AND.{compare}{ftz} R{to}, {a}, {b}, PT")),
                 7 => ("FRND", format!("FRND.TO_F32.FROM_F32{round}{ftz} R{to}, {b}")),
                 8 => {
-                    let sign = r.pick(&["U", "S"]);
-                    ("F2I", format!("F2I.{sign}.TO_32.FROM_F32{round}{ftz} R{to}, {b}"))
+                    let kind = r.pick(&["U.TO_16", "U.TO_32", "S.TO_32"]);
+                    ("F2I", format!("F2I.{kind}.FROM_F32{round}{ftz} R{to}, {b}"))
                 }
                 9 => ("DIRECTED", format!("FADD.{toward}{ftz} R{to}, {a}, {b}{third}")),
+                16 => ("DIRECTED", format!("FFMA.{toward}{ftz} R{to}, {a}, {b}, {last}")),
                 10 => ("DIRECTED", format!("FMUL.{toward}{ftz} R{to}, {a}, {b}")),
                 11 => {
                     let sign = r.pick(&["U", "S"]);
@@ -1055,6 +1200,7 @@ fn floats() {
                     ("I2F", format!("I2F.{sign}.TO_F32.FROM_32.{toward} R{to}, {word}"))
                 }
                 12 => ("HALF", format!("F2F.TO_F16.FROM_F32{round}{ftz} R{to}, {b}")),
+                17 => ("HALF", format!("F2FP{round} R{to}, {}, {}, RZ", register(r), register(r))),
                 13 => ("F2F", format!("F2F.TO_F32.FROM_F16{ftz} R{to}, {}", register(r))),
                 14 | 15 => {
                     let [x, y, z] = [0; 3].map(|_: u32| {
@@ -1145,6 +1291,80 @@ fn floats() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Carries into the upper word, and predicates in a register.
+#[test]
+fn carries_and_predicates() {
+    compare_all(rounds(12), seed(6000), |random| {
+        // An address for random instructions that read, as in `integers`.
+        let output = "IADD3 R2, P0, PT, R1, c[0x0][0x18]";
+        let row = "IADD3 R40, P0, PT, R2, 0x20, RZ, !PT, !PT
+            IADD3.X R41, PT, PT, RZ, R3, RZ, P0, !PT\n";
+        let mut text = START.replace(output, &format!("{row}{output}"));
+        for at in 0..60 {
+            let to = 20 + at % 15;
+            let (a, b, c) = (register(random), any_source(random), register(random));
+            let minus = random.pick(&["", "-"]);
+            let sign = random.pick(&["U32", "S32"]);
+            let (mask, byte) = (random.below(16), random.below(4));
+            let byte = if byte == 0 { String::new() } else { format!(", byte={byte:#x}") };
+            text += &match random.below(6) {
+                0 => format!(
+                    "IMAD.{sign}.X R{to}, PT, {a}, {b}, {minus}{c}, {}\n",
+                    condition(random)
+                ),
+                1 => {
+                    let c = random.pick(&["R4", "R6", "R18", "RZ"]);
+                    format!("IMAD.HI.{sign} R{to}, PT, {a}, {b}, {c}, P0\n")
+                }
+                2 => format!(
+                    "LEA.HI.SX32 R{to}, PT, {a}, {b}, RZ, P0, shift={:#x}\n",
+                    1 + random.below(31)
+                ),
+                3 => format!("R2P {a}, {mask:#x}{byte}\n"),
+                4 => format!("P2R R{to}, {a}, {mask:#x}{byte}\n"),
+                _ => integer_instruction(random, to),
+            };
+            let (x, y) = (4 + random.below(16), 4 + random.below(16));
+            let _ = writeln!(text, "LOP3 R{x}, PT, R{to}, R{y}, RZ, 0x3c, !PT");
+        }
+        text += "P2R R35, RZ, 0xf\n";
+        text += STORE;
+        let world = World::new(program(&text), || random.word());
+        (text, world)
+    });
+}
+
+/// A choice between -1.0 and nothing, as a choice and by a jump. The zero has no sign.
+#[test]
+fn minus_one_or_nothing() {
+    let chosen = "SEL R20, RZ, 0xbf800000, P1";
+    let jumped = "MOV R20, RZ, lanes=0xf
+        @P1 BRA %JOIN, PT
+        MOV R20, 0xbf800000, lanes=0xf
+        JOIN:";
+    let gpu = Gpu::new();
+    for text in [chosen, jumped] {
+        let text = format!("{START}ISETP.U32.AND.LT P1, PT, R0, 0x10, PT, PT\n{text}\n{STORE}");
+        let world = World::new(program(&text), || 0);
+        let (translation, expected, found) = both(gpu.as_ref(), &world, "Minus one or nothing");
+        let first: Vec<u32> = expected.iter().step_by(WORDS).copied().collect();
+        assert_eq!(first, [[0; 16], [0xbf80_0000; 16]].concat(), "the evaluator");
+        let (Some(gpu), Some(found)) = (&gpu, found) else { continue };
+        let spirv = said_otherwise(&translation.spirv);
+        validate(&spirv);
+        let other = gpu.run(&translation, &spirv, &world, "Minus one or nothing, said otherwise");
+        assert_eq!(other, expected, "{}: said otherwise", gpu.name);
+        let is_right = found == expected;
+        eprintln!(
+            "{}: -1.0 or nothing is {}",
+            gpu.name,
+            if is_right { "right" } else { "-1.0 or -0.0" }
+        );
+        assert!(is_right || gpu.has_faults, "{}: {found:x?}", gpu.name);
+    }
+    eprintln!("{}: minus one or nothing", name_of(gpu.as_ref()));
+}
+
 /// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
 #[test]
 fn two_loops() {
@@ -1183,7 +1403,17 @@ fn step_together(random: &mut Random, to: u32) -> String {
     let p = r.below(4);
     let c = condition(r);
     let word = 4 * r.below(16);
-    match r.below(12) {
+    match r.below(14) {
+        12 => {
+            let (kind, a) = r.pick(&[("B32", a.as_str()), ("B64", "R4"), ("B64", "RZ")]);
+            let guard = r.pick(&["", "@P1 ", "@!P2 "]);
+            format!("{guard}MATCH.{kind}.ALL R{to}, P{p}, {a}\n")
+        }
+        13 => {
+            let reduction = r.pick(&["SUM", "AND", "OR", "XOR", "MIN", "MAX"]);
+            let sign = r.pick(&["U32", "S32"]);
+            format!("REDUX.{sign}.{reduction} UR5, {a}\nMOV R{to}, UR5, lanes=0xf\n")
+        }
         0 | 1 => {
             let vote = r.pick(&["ALL", "ANY", "EQ"]);
             let guard = r.pick(&["", "@P1 ", "@!P2 "]);
@@ -1379,7 +1609,7 @@ struct Sampled {
 
 impl Gpu {
     /// Makes a texture with two levels, and what is needed to fill it.
-    fn texture(&self, kind: TextureKind, is_depth: bool) -> Sampled {
+    fn texture(&self, kind: TextureKind, is_depth: bool, is_image: bool) -> Sampled {
         let device = &self.device;
         let (format, aspect) = if is_depth {
             (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
@@ -1434,6 +1664,8 @@ impl Gpu {
         } else {
             vk::ImageCreateFlags::empty()
         };
+        let use_as =
+            if is_image { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED };
         // SAFETY: every object is of this device, and `draw` destroys them after their last use.
         unsafe {
             let info = vk::ImageCreateInfo::default()
@@ -1444,7 +1676,7 @@ impl Gpu {
                 .mip_levels(2)
                 .array_layers(layers)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+                .usage(use_as | vk::ImageUsageFlags::TRANSFER_DST);
             let image = device.create_image(&info, None).expect("an image");
             let needs = device.get_image_memory_requirements(image);
             let info = vk::MemoryAllocateInfo::default()
@@ -1594,7 +1826,10 @@ impl Gpu {
                 .iter()
                 .map(|shader| {
                     let texture = |resource: &Resource| match *resource {
-                        Resource::Texture { kind, depth, .. } => Some(self.texture(kind, depth)),
+                        Resource::Texture { kind, depth, .. } => {
+                            Some(self.texture(kind, depth, false))
+                        }
+                        Resource::Image { kind, .. } => Some(self.texture(kind, false, true)),
                         _ => None,
                     };
                     shader.resources.iter().map(texture).collect()
@@ -1627,6 +1862,7 @@ impl Gpu {
                 let kind = |resource: &Resource| match resource {
                     Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
                     Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    Resource::Image { .. } => vk::DescriptorType::STORAGE_IMAGE,
                     other => panic!("{other:?} is not in a draw"),
                 };
                 shader.resources.iter().map(kind).collect()
@@ -2259,6 +2495,43 @@ fn textures() {
                 let first = passes(depth_texel(0, x / 2, y / 2, 0));
                 [first, passes(depth_texel(1, x / 4, y / 4, 1)), 0.0, 0.0, a, b, c, d]
             },
+        ),
+        (
+            "images: a load from a layer, stores that a load finds, and one that does not happen",
+            "MOV R26, 0x2, lanes=0xf
+            MOV R30, c[0x0][0x4c], lanes=0xf
+            SULD.P.ARRAY_2D R8, PT, R24, R30, mask=0xf
+            FADD R12, R9, 0x3f800000
+            FADD R13, R8, 0x3f800000
+            FADD R14, R11, 0x3f800000
+            FADD R15, R10, 0x3f800000
+            MOV R26, RZ, lanes=0xf
+            SUST.P.ARRAY_2D R24, R12, R30, mask=0xf
+            SULD.P.ARRAY_2D R0, PT, R24, R30, mask=0xf
+            MOV R26, 0x2, lanes=0xf
+            @!PT SUST.P.ARRAY_2D R24, RZ, R30, mask=0xf
+            MOV R31, c[0x0][0x50], lanes=0xf
+            SUST.P.3D R24, R12, R31, mask=0xf
+            SULD.P.3D R4, PT, R24, R31, mask=0x3
+            MOV R26, 0x1, lanes=0xf
+            SULD.P.3D R6, PT, R24, R31, mask=0xc",
+            |x, y| {
+                let of = |z, part| texel(0, x / 2, y / 2, z, part);
+                let [a, b, c, d] = [1, 0, 3, 2].map(|part| of(2, part) + 1.0);
+                [a, b, c, d, a, b, of(1, 2), of(1, 3)]
+            },
+        ),
+        (
+            "the level that a sample would take: half a texel for each pixel, and then two",
+            "TMML.2D R0, RZ, R20, RZ, c[0x0][0x48], mask=0x3
+            FMUL.M4 R20, R20, 0x3f800000
+            FMUL.M4 R21, R21, 0x3f800000
+            TMML.2D R2, RZ, R20, RZ, c[0x0][0x48], mask=0x3
+            I2F.U.TO_F32.FROM_32 R0, R0
+            I2F.U.TO_F32.FROM_32 R1, R1
+            I2F.U.TO_F32.FROM_32 R2, R2
+            I2F.U.TO_F32.FROM_32 R3, R3",
+            |_, _| [65280.0, 0.0, 256.0, 256.0, 0.0, 0.0, 0.0, 0.0],
         ),
         (
             "sizes",
