@@ -4,10 +4,15 @@
 //! does not keep which block dominates which, and every driver turns variables into values again.
 
 use crate::eval::edge;
-use crate::ir::{End, Function, Input, Op, Program, Rounding, Value};
+use crate::ir::{
+    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Rounding, Sampling, Space,
+    Texture, Value, Vote,
+};
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
-use crate::{ComputeSizes, Error, HostProfile, Resource, Translation};
+use crate::{
+    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, Translation,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The numbers of SPIR-V's instructions and constants that are used here, with the specification's names.
@@ -25,6 +30,13 @@ mod op {
     pub const TypeInt: u16 = 21;
     pub const TypeFloat: u16 = 22;
     pub const TypeVector: u16 = 23;
+    pub const CompositeConstruct: u16 = 80;
+    pub const TypeImage: u16 = 25;
+    pub const TypeSampledImage: u16 = 27;
+    pub const ImageSampleImplicitLod: u16 = 87;
+    pub const ImageSampleExplicitLod: u16 = 88;
+    pub const ImageFetch: u16 = 95;
+    pub const Image: u16 = 100;
     pub const TypeArray: u16 = 28;
     pub const TypeRuntimeArray: u16 = 29;
     pub const TypeStruct: u16 = 30;
@@ -77,8 +89,19 @@ mod op {
     pub const Not: u16 = 200;
     pub const BitReverse: u16 = 204;
     pub const BitCount: u16 = 205;
+    pub const ControlBarrier: u16 = 224;
+    pub const MemoryBarrier: u16 = 225;
+    pub const AtomicLoad: u16 = 227;
+    pub const AtomicExchange: u16 = 229;
+    pub const AtomicCompareExchange: u16 = 230;
+    pub const AtomicIAdd: u16 = 234;
+    pub const AtomicSMin: u16 = 236;
+    pub const AtomicUMin: u16 = 237;
+    pub const AtomicSMax: u16 = 238;
+    pub const AtomicUMax: u16 = 239;
     pub const AtomicAnd: u16 = 240;
     pub const AtomicOr: u16 = 241;
+    pub const AtomicXor: u16 = 242;
     pub const Phi: u16 = 245;
     pub const LoopMerge: u16 = 246;
     pub const SelectionMerge: u16 = 247;
@@ -88,11 +111,26 @@ mod op {
     pub const Switch: u16 = 251;
     pub const Return: u16 = 253;
     pub const Unreachable: u16 = 255;
+    pub const GroupNonUniformAll: u16 = 334;
+    pub const GroupNonUniformAny: u16 = 335;
+    pub const GroupNonUniformAllEqual: u16 = 336;
+    pub const GroupNonUniformBallot: u16 = 339;
+    pub const GroupNonUniformShuffle: u16 = 345;
+    pub const GroupNonUniformQuadBroadcast: u16 = 365;
+    pub const GroupNonUniformQuadSwap: u16 = 366;
+    pub const DemoteToHelperInvocation: u16 = 5380;
 }
 
 /// Storage classes.
 const INPUT: u32 = 1;
 const UNIFORM: u32 = 2;
+const OUTPUT: u32 = 3;
+
+/// Places of attributes, in bytes divided by 4. The second is not the console's: it is what the host counts from.
+const INSTANCE: u8 = 190;
+const FIRST_INSTANCE: u8 = 189;
+const WORKGROUP: u32 = 4;
+const PRIVATE: u32 = 6;
 const FUNCTION: u32 = 7;
 const STORAGE: u32 = 12;
 
@@ -124,6 +162,9 @@ struct Writer<'a> {
     program: &'a Program,
     pointers: &'a BTreeMap<Value, Pointer>,
     host: &'a HostProfile,
+    stage: Stage,
+    kinds: &'a Kinds,
+    sizes: ComputeSizes,
     next: Id,
     head: Vec<u32>,
     modes: Vec<u32>,
@@ -138,6 +179,16 @@ struct Writer<'a> {
     resources: Vec<Resource>,
     banks: BTreeMap<u8, Id>,
     buffers: BTreeMap<Pointer, Id>,
+    /// Shared memory's and local memory's words, by their storage class.
+    words: BTreeMap<u32, Id>,
+    /// Textures by their number.
+    textures: BTreeMap<u16, Id>,
+    /// Inputs that come from attributes, by their place, with their type.
+    attributes: BTreeMap<u8, (Id, Id)>,
+    /// Outputs with their type.
+    outputs: BTreeMap<(u32, u32), (Id, Id)>,
+    /// Generic inputs and outputs, a bit for each component.
+    used: [u128; 2],
     /// Where values are that other blocks use.
     variables: BTreeMap<Value, Id>,
     /// What the block that is written has so far.
@@ -150,10 +201,41 @@ struct Writer<'a> {
     flush_by_hand: bool,
 }
 
-/// Writes a compute program.
+/// What the inputs and outputs that the state decides hold.
+#[derive(Default)]
+pub struct Kinds {
+    attributes: BTreeMap<u8, TexelKind>,
+    targets: BTreeMap<u8, TexelKind>,
+}
+
+impl Kinds {
+    /// Asks for those that a program uses.
+    pub fn of(stage: Stage, program: &Program, environment: &mut dyn Environment) -> Self {
+        let mut kinds = Self::default();
+        for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
+            match program.op(value) {
+                Op::Attribute { place: place @ 32..160, .. } if stage == Stage::Vertex => {
+                    let location = (place - 32) / 4;
+                    let ask = || environment.attribute(location.into());
+                    kinds.attributes.entry(location).or_insert_with(ask);
+                }
+                Op::Export(Output::Color(place)) => {
+                    let ask = || environment.target(u32::from(place / 4));
+                    kinds.targets.entry(place / 4).or_insert_with(ask);
+                }
+                _ => {}
+            }
+        }
+        kinds
+    }
+}
+
+/// Writes a program.
 pub fn write(
     program: &Program,
     pointers: &BTreeMap<Value, Pointer>,
+    stage: Stage,
+    kinds: &Kinds,
     sizes: ComputeSizes,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
@@ -161,6 +243,9 @@ pub fn write(
         program,
         pointers,
         host,
+        stage,
+        kinds,
+        sizes,
         next: 1,
         head: Vec::new(),
         modes: Vec::new(),
@@ -175,13 +260,18 @@ pub fn write(
         banks: BTreeMap::new(),
         buffers: BTreeMap::new(),
         variables: BTreeMap::new(),
+        words: BTreeMap::new(),
+        textures: BTreeMap::new(),
+        attributes: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        used: [0; 2],
         here: HashMap::new(),
         label: 0,
         constructs: Vec::new(),
         leaving: 0,
         flush_by_hand: false,
     };
-    writer.module(sizes)
+    writer.module()
 }
 
 impl Writer<'_> {
@@ -255,7 +345,7 @@ impl Writer<'_> {
         self.plain(op::Branch, &[to]);
     }
 
-    fn module(mut self, sizes: ComputeSizes) -> Result<Translation, Error> {
+    fn module(mut self) -> Result<Translation, Error> {
         self.extended = self.id();
         self.main = self.id();
         let flushes: BTreeSet<bool> = self
@@ -265,7 +355,34 @@ impl Writer<'_> {
             .flat_map(|block| &block.instructions)
             .filter_map(|&value| self.program.op(value).flushes())
             .collect();
-        self.declare(&flushes, sizes);
+        let ops = |mut is: Box<dyn FnMut(Op) -> bool>| {
+            let blocks = self.program.blocks.iter();
+            blocks.flat_map(|block| &block.instructions).any(|&value| is(self.program.op(value)))
+        };
+        let counts_lanes = ops(Box::new(Op::counts_lanes));
+        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Fence { .. })));
+        if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
+            let text = "the program looks into a convergence barrier";
+            return Err(Error::Other(text.into()));
+        }
+        let demotes = ops(Box::new(|op| op == Op::Discard));
+        let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
+        let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
+        // Hosts interpolate all components of a location in one way.
+        let mut ways = BTreeMap::new();
+        for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
+            if let Op::Attribute { place: place @ 32..160, between, centroid } =
+                self.program.op(value)
+            {
+                let input = (place - 32) / 4;
+                if *ways.entry(input).or_insert((between, centroid)) != (between, centroid) {
+                    let text = format!("input {input} is interpolated in two ways");
+                    return Err(Error::Other(text));
+                }
+            }
+        }
+        let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
+        self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances]);
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
@@ -281,14 +398,30 @@ impl Writer<'_> {
                 return Err(Error::Other("a way through the program has no end".into()));
             }
         } else {
+            if counts_lanes {
+                let text = "lanes work together in control flow without structure";
+                return Err(Error::Other(text.into()));
+            }
             unstructured_blocks = self.program.blocks.len() as u32;
             self.dispatch()?;
         }
         self.plain(op::FunctionEnd, &[]);
 
-        let mut entry = vec![5, self.main];
+        if fences {
+            for &variable in self.buffers.values() {
+                put(&mut self.decorations, op::Decorate, &[variable, 23]);
+            }
+        }
+        let model = match self.stage {
+            Stage::Vertex => 0,
+            Stage::Fragment => 4,
+            _ => 5,
+        };
+        let mut entry = vec![model, self.main];
         entry.extend(text("main"));
         entry.extend(self.inputs.values());
+        entry.extend(self.attributes.values().map(|(variable, _)| variable));
+        entry.extend(self.outputs.values().map(|(variable, _)| variable));
         put(&mut self.head, op::EntryPoint, &entry);
         let mut spirv = vec![0x0723_0203, 0x0001_0300, 0, self.next, 0];
         for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
@@ -298,14 +431,30 @@ impl Writer<'_> {
             spirv,
             resources: self.resources,
             unstructured_blocks,
-            ..Translation::default()
+            needs_subgroup32: counts_lanes,
+            inputs: self.used[0],
+            outputs: self.used[1],
         })
     }
 
     /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
     /// host has no such mode, flushing is done by hand.
-    fn declare(&mut self, flushes: &BTreeSet<bool>, sizes: ComputeSizes) {
+    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 5]) {
+        let [counts_lanes, demotes, quads, depth, instances] = uses;
         let mut capabilities = vec![1];
+        if demotes {
+            capabilities.push(5379);
+        }
+        if instances {
+            capabilities.push(4427);
+        }
+        if quads {
+            capabilities.extend([61, 68]);
+        }
+        if counts_lanes {
+            // Groups: their numbers, votes, ballots and shuffles.
+            capabilities.extend([61, 62, 64, 65]);
+        }
         let mut modes: Vec<Vec<u32>> = Vec::new();
         let only_flushes = flushes.contains(&true) && !flushes.contains(&false);
         if only_flushes && self.host.denormals_flushed {
@@ -328,12 +477,23 @@ impl Writer<'_> {
         if !modes.is_empty() {
             put(&mut self.head, op::Extension, &text("SPV_KHR_float_controls"));
         }
+        if demotes {
+            put(&mut self.head, op::Extension, &text("SPV_EXT_demote_to_helper_invocation"));
+        }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
         put(&mut self.head, op::MemoryModel, &[0, 1]);
-        let [x, y, z] = sizes.workgroup.map(|size| size.max(1));
-        modes.push(vec![17, x, y, z]);
+        let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
+        match self.stage {
+            Stage::Compute => modes.push(vec![17, x, y, z]),
+            // The first row is the upper one.
+            Stage::Fragment => modes.push(vec![7]),
+            _ => {}
+        }
+        if depth {
+            modes.push(vec![12]);
+        }
         for mode in modes {
             let mut words = vec![self.main];
             words.extend(mode);
@@ -652,7 +812,9 @@ impl Writer<'_> {
                 continue;
             }
             let id = self.instruction(value);
-            if matches!(program.op(value), Op::Store { .. }) {
+            let without_result = [Op::Barrier, Op::Discard].contains(&program.op(value))
+                || matches!(program.op(value), Op::Store { .. } | Op::Fence { .. } | Op::Export(_));
+            if without_result {
                 continue;
             }
             self.here.insert(value, id);
@@ -814,13 +976,26 @@ impl Writer<'_> {
                 self.on_ints(op::Bitcast, &[id])
             }
             Op::ToInteger { signed } => self.as_integer(signed, x[0]),
-            Op::Input(input) => {
-                let (built_in, axis) = match input {
-                    Input::Local(axis) => (27, axis),
-                    Input::Group(axis) => (26, axis),
-                };
-                self.input(built_in, axis)
-            }
+            Op::Input(input) => match input {
+                Input::Local(axis) => self.input(27, Some(axis)),
+                Input::Group(axis) => self.input(26, Some(axis)),
+                Input::Lane => self.input(41, None),
+                Input::Quad => {
+                    // Quads start at pixels with even numbers.
+                    let [x, y] = [0, 1].map(|axis| {
+                        let (int, float) = (self.int(), self.float());
+                        let bits = self.attribute(28 + axis, what);
+                        let place = self.emit(op::Bitcast, float, &[bits]);
+                        let whole = self.emit(op::ConvertFToU, int, &[place]);
+                        let one = self.number(1);
+                        self.on_ints(op::BitwiseAnd, &[whole, one])
+                    });
+                    let one = self.number(1);
+                    let y = self.on_ints(op::ShiftLeftLogical, &[y, one]);
+                    self.on_ints(op::BitwiseOr, &[x, y])
+                }
+                Input::Convergence => unreachable!("such a program is refused"),
+            },
             Op::LoadConstant { bank } => {
                 let known = match program.op(program.arguments(value)[0]) {
                     Op::Const(offset) => Some(offset),
@@ -828,8 +1003,80 @@ impl Writer<'_> {
                 };
                 self.load_constant(bank, x[0], known)
             }
-            Op::Load { bytes, signed } => self.load(value, bytes, signed, &x),
-            Op::Store { bytes } => self.store(value, bytes, &x),
+            Op::Load { space, bytes, signed } => self.load(value, space, bytes, signed, &x),
+            Op::Store { space, bytes } => self.store(value, space, bytes, &x),
+            Op::Atomic { space, atomic } => self.atomic(value, space, atomic, &x),
+            Op::Barrier => {
+                // Both sides of it: acquire and release, for buffers and shared memory.
+                let (workgroup, how) = (self.number(2), self.number(0x148));
+                self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+                0
+            }
+            Op::Fence { workgroup } => {
+                let (scope, how) = (self.number(if workgroup { 2 } else { 1 }), self.number(0x948));
+                self.plain(op::MemoryBarrier, &[scope, how]);
+                0
+            }
+            Op::Vote(vote) => {
+                let code = match vote {
+                    Vote::All => op::GroupNonUniformAll,
+                    Vote::Any => op::GroupNonUniformAny,
+                    Vote::Same => op::GroupNonUniformAllEqual,
+                };
+                let truth = self.truth();
+                let no = self.global(op::ConstantFalse, &[truth]);
+                self.when(value, x[1], truth, no, |writer| {
+                    let group = writer.number(3);
+                    writer.emit(code, truth, &[group, x[0]])
+                })
+            }
+            Op::Ballot => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[1], int, zero, |writer| {
+                    let group = writer.number(3);
+                    let vector = writer.global(op::TypeVector, &[int, 4]);
+                    let bits = writer.emit(op::GroupNonUniformBallot, vector, &[group, x[0]]);
+                    writer.on_ints(op::CompositeExtract, &[bits, 0])
+                })
+            }
+            Op::Quad(quad) => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[1], int, zero, |writer| {
+                    let group = writer.number(3);
+                    let (code, which) = match quad {
+                        Quad::Across(which) => (op::GroupNonUniformQuadSwap, which - 1),
+                        Quad::From(which) => (op::GroupNonUniformQuadBroadcast, which),
+                    };
+                    let which = writer.number(which.into());
+                    writer.on_ints(code, &[group, x[0], which])
+                })
+            }
+            Op::Attribute { place, .. } => self.attribute(place, what),
+            Op::Sample { texture, how, component } => self.sample(texture, how, component, &x),
+            Op::Export(output) => {
+                let (at, kind) = self.output(output);
+                self.only_where(value, x[1], |writer| {
+                    let int = writer.int();
+                    let bits = x[0];
+                    let id =
+                        if kind == int { bits } else { writer.emit(op::Bitcast, kind, &[bits]) };
+                    writer.plain(op::Store, &[at, id]);
+                });
+                0
+            }
+            Op::Discard => {
+                self.only_where(value, x[0], |writer| {
+                    writer.plain(op::DemoteToHelperInvocation, &[]);
+                });
+                0
+            }
+            Op::Shuffle => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[2], int, zero, |writer| {
+                    let group = writer.number(3);
+                    writer.on_ints(op::GroupNonUniformShuffle, &[group, x[0], x[1]])
+                })
+            }
             _ => unreachable!("{what:?} was handled before"),
         }
     }
@@ -891,9 +1138,229 @@ impl Writer<'_> {
         self.on_ints(op::Select, &[nan, zero, value])
     }
 
-    fn input(&mut self, built_in: u32, axis: u8) -> Id {
+    /// What the last argument, whether it happens, guards. It has no branch where it always happens.
+    fn when(
+        &mut self,
+        value: Value,
+        condition: Id,
+        kind: Id,
+        otherwise: Id,
+        what: impl FnOnce(&mut Self) -> Id,
+    ) -> Id {
+        let last = self.program.arguments(value).last();
+        if last.is_some_and(|&last| self.program.op(last) == Op::Bool(true)) {
+            return what(self);
+        }
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[condition, then, merge]);
+        self.start(then);
+        let result = what(self);
+        let end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        self.emit(op::Phi, kind, &[otherwise, before, result, end])
+    }
+
+    /// The same for what has no result.
+    fn only_where(&mut self, value: Value, condition: Id, what: impl FnOnce(&mut Self)) {
+        let last = self.program.arguments(value).last();
+        if last.is_some_and(|&last| self.program.op(last) == Op::Bool(true)) {
+            return what(self);
+        }
+        let (then, merge) = (self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[condition, then, merge]);
+        self.start(then);
+        what(self);
+        self.branch(merge);
+        self.start(merge);
+    }
+
+    /// A component's bits. Each component is a sample of its own, and drivers make one of those that are the same.
+    fn sample(&mut self, number: u16, how: Sampling, component: u8, x: &[Id]) -> Id {
+        const TWO_DIMENSIONS: u32 = 1;
+        const BIAS: u32 = 1;
+        const LEVEL: u32 = 2;
+        let Texture { bank, offset, kind, texel } = self.program.textures[usize::from(number)];
+        let (int, float) = (self.int(), self.float());
+        let of = self.kind(texel);
+        let image = self.global(op::TypeImage, &[of, TWO_DIMENSIONS, 0, 0, 0, 1, 0]);
+        let sampled = self.global(op::TypeSampledImage, &[image]);
+        let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
+            let (bank, offset) = (bank.into(), offset.into());
+            let resource = Resource::Texture { bank, offset, count: 1, kind, depth: false };
+            let variable = self.bind(0, sampled, resource);
+            self.textures.insert(number, variable);
+            variable
+        });
+        let texture = self.emit(op::Load, sampled, &[variable]);
+        let (x, last) = x.split_at(2);
+        let axis = if how == Sampling::Texel { int } else { float };
+        let pair = self.global(op::TypeVector, &[axis, 2]);
+        let mut parts = x.to_vec();
+        if axis == float {
+            for part in &mut parts {
+                *part = self.emit(op::Bitcast, float, &[*part]);
+            }
+        }
+        let place = self.emit(op::CompositeConstruct, pair, &parts);
+        let mut level = || self.emit(op::Bitcast, float, &[last[0]]);
+        let (code, words) = match how {
+            Sampling::Automatic => (op::ImageSampleImplicitLod, vec![texture, place]),
+            Sampling::Bias => (op::ImageSampleImplicitLod, vec![texture, place, BIAS, level()]),
+            Sampling::Level => (op::ImageSampleExplicitLod, vec![texture, place, LEVEL, level()]),
+            Sampling::Texel => {
+                let texture = self.emit(op::Image, image, &[texture]);
+                (op::ImageFetch, vec![texture, place, LEVEL, last[0]])
+            }
+        };
+        let four = self.global(op::TypeVector, &[of, 4]);
+        let value = self.emit(code, four, &words);
+        let value = self.emit(op::CompositeExtract, of, &[value, component.into()]);
+        if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    fn kind(&mut self, kind: TexelKind) -> Id {
+        match kind {
+            TexelKind::Float => self.float(),
+            TexelKind::Uint => self.int(),
+            TexelKind::Sint => self.global(op::TypeInt, &[32, 1]),
+        }
+    }
+
+    /// A variable that another stage or a target is on the other side of.
+    fn interface(&mut self, class: u32, kind: Id, decorations: &[(u32, u32)]) -> Id {
+        let kind = self.pointer(class, kind);
+        let variable = self.id();
+        put(&mut self.globals, op::Variable, &[kind, variable, class]);
+        for &(decoration, number) in decorations {
+            put(&mut self.decorations, op::Decorate, &[variable, decoration, number]);
+        }
+        variable
+    }
+
+    /// An attribute's bits. Each component of a generic one is a variable of its own, so that each can be interpolated in
+    /// its own way and both sides match whatever they use.
+    fn attribute(&mut self, place: u8, what: Op) -> Id {
+        const LOCATION: u32 = 30;
+        const COMPONENT: u32 = 31;
+        const BUILT_IN: u32 = 11;
+        let (int, float) = (self.int(), self.float());
+        let is_position = (28..=31).contains(&place);
+        let key = if is_position { 28 } else { place };
+        let known = self.attributes.get(&key).copied();
+        let (variable, kind) = known.unwrap_or_else(|| {
+            let mut decorations = Vec::new();
+            let kind = match place {
+                32..160 => {
+                    let component = u32::from(place - 32);
+                    self.used[0] |= 1 << component;
+                    decorations.push((LOCATION, component / 4));
+                    decorations.push((COMPONENT, component % 4));
+                    let location = (component / 4) as u8;
+                    let of = self.kinds.attributes.get(&location).copied();
+                    self.kind(of.unwrap_or(TexelKind::Float))
+                }
+                28..=31 => {
+                    decorations.push((BUILT_IN, 15));
+                    self.global(op::TypeVector, &[float, 4])
+                }
+                FIRST_INSTANCE | INSTANCE | 191 => {
+                    let which = match place {
+                        FIRST_INSTANCE => 4425,
+                        INSTANCE => 43,
+                        _ => 42,
+                    };
+                    decorations.push((BUILT_IN, which));
+                    int
+                }
+                _ => {
+                    decorations.push((BUILT_IN, 17));
+                    self.truth()
+                }
+            };
+            let variable = self.interface(INPUT, kind, &decorations);
+            if let Op::Attribute { place: 32..160, between, centroid } = what
+                && self.stage == Stage::Fragment
+            {
+                match between {
+                    Between::Flat => put(&mut self.decorations, op::Decorate, &[variable, 14]),
+                    Between::Screen => put(&mut self.decorations, op::Decorate, &[variable, 13]),
+                    Between::Space => {}
+                }
+                if centroid {
+                    put(&mut self.decorations, op::Decorate, &[variable, 16]);
+                }
+            }
+            self.attributes.insert(key, (variable, kind));
+            (variable, kind)
+        });
+        let loaded = self.emit(op::Load, kind, &[variable]);
+        if is_position {
+            let number = self.emit(op::CompositeExtract, float, &[loaded, u32::from(place - 28)]);
+            return self.on_ints(op::Bitcast, &[number]);
+        }
+        if place == 255 {
+            let (all, none) = (self.number(!0), self.number(0));
+            return self.on_ints(op::Select, &[loaded, all, none]);
+        }
+        if place == INSTANCE {
+            let first = self.attribute(FIRST_INSTANCE, what);
+            return self.on_ints(op::ISub, &[loaded, first]);
+        }
+        if kind == int { loaded } else { self.on_ints(op::Bitcast, &[loaded]) }
+    }
+
+    /// Where an output goes, and its type.
+    fn output(&mut self, output: Output) -> (Id, Id) {
+        let (int, float) = (self.int(), self.float());
+        // Which kind, and which component of it.
+        let key = match output {
+            Output::Attribute(place @ 28..=31) => (0, u32::from(place - 28)),
+            Output::Attribute(27) => (1, 0),
+            Output::Attribute(place) => (2, u32::from(place) - 32),
+            Output::Color(place) => (2, place.into()),
+            Output::Depth => (3, 0),
+            Output::Samples => (4, 0),
+        };
+        let name = (key.0, if key.0 == 2 { key.1 } else { 0 });
+        let known = self.outputs.get(&name).copied();
+        let (variable, kind) = known.unwrap_or_else(|| {
+            let (kind, decorations) = match key.0 {
+                0 => (self.global(op::TypeVector, &[float, 4]), vec![(11, 0)]),
+                1 => (float, vec![(11, 1)]),
+                2 => {
+                    self.used[1] |= 1 << key.1;
+                    let of = match output {
+                        Output::Color(place) => self.kinds.targets.get(&(place / 4)).copied(),
+                        _ => None,
+                    };
+                    let kind = self.kind(of.unwrap_or(TexelKind::Float));
+                    (kind, vec![(30, key.1 / 4), (31, key.1 % 4)])
+                }
+                3 => (float, vec![(11, 22)]),
+                _ => {
+                    let one = self.number(1);
+                    (self.global(op::TypeArray, &[int, one]), vec![(11, 20)])
+                }
+            };
+            let variable = self.interface(OUTPUT, kind, &decorations);
+            self.outputs.insert(name, (variable, kind));
+            (variable, kind)
+        });
+        if !matches!(key.0, 0 | 4) {
+            return (variable, kind);
+        }
+        let part = if key.0 == 0 { float } else { int };
+        let (kind, at) = (self.pointer(OUTPUT, part), self.number(key.1));
+        (self.emit(op::AccessChain, kind, &[variable, at]), part)
+    }
+
+    /// An input, of three numbers where an axis is given.
+    fn input(&mut self, built_in: u32, axis: Option<u8>) -> Id {
         let int = self.int();
-        let vector = self.global(op::TypeVector, &[int, 3]);
+        let vector = if axis.is_some() { self.global(op::TypeVector, &[int, 3]) } else { int };
         let variable = if let Some(&variable) = self.inputs.get(&built_in) {
             variable
         } else {
@@ -905,7 +1372,10 @@ impl Writer<'_> {
             variable
         };
         let all = self.emit(op::Load, vector, &[variable]);
-        self.on_ints(op::CompositeExtract, &[all, axis.into()])
+        match axis {
+            Some(axis) => self.on_ints(op::CompositeExtract, &[all, axis.into()]),
+            None => all,
+        }
     }
 
     /// A variable for the next resource, with its descriptor set and binding.
@@ -1008,13 +1478,52 @@ impl Writer<'_> {
         (self.emit(op::AccessChain, kind, &[variable, zero, word]), before)
     }
 
-    fn load(&mut self, value: Value, bytes: u8, signed: bool, x: &[Id]) -> Id {
+    /// The same for each kind of memory.
+    fn word(&mut self, access: Value, space: Space, low: Id, written: bool) -> (Id, Id) {
+        let Some(class) = class(space) else { return self.place(access, low, written) };
+        let int = self.int();
+        let variable = if let Some(&variable) = self.words.get(&class) {
+            variable
+        } else {
+            let count = self.number(self.words_in(space));
+            let array = self.global(op::TypeArray, &[int, count]);
+            let kind = self.pointer(class, array);
+            let variable = self.id();
+            put(&mut self.globals, op::Variable, &[kind, variable, class]);
+            self.words.insert(class, variable);
+            variable
+        };
+        let (two, three, eight) = (self.number(2), self.number(3), self.number(8));
+        let word = self.on_ints(op::ShiftRightLogical, &[low, two]);
+        let byte = self.on_ints(op::BitwiseAnd, &[low, three]);
+        let before = self.on_ints(op::IMul, &[byte, eight]);
+        let kind = self.pointer(class, int);
+        (self.emit(op::AccessChain, kind, &[variable, word]), before)
+    }
+
+    fn words_in(&self, space: Space) -> u32 {
+        let bytes = if space == Space::Shared { self.sizes.shared } else { self.sizes.local };
+        bytes.div_ceil(4).max(1)
+    }
+
+    /// Whether an access happens. Behind the end of shared and of local memory nothing does.
+    fn reaches(&mut self, space: Space, low: Id, when: Id) -> Id {
+        if space == Space::Global {
+            return when;
+        }
+        let end = self.number(self.words_in(space).saturating_mul(4));
+        let inside = self.on_truths(op::ULessThan, &[low, end]);
+        self.on_truths(op::LogicalAnd, &[inside, when])
+    }
+
+    fn load(&mut self, value: Value, space: Space, bytes: u8, signed: bool, x: &[Id]) -> Id {
         let (int, zero) = (self.int(), self.number(0));
+        let when = self.reaches(space, x[0], x[2]);
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[x[2], then, merge]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
-        let (at, by) = self.place(value, x[0], false);
+        let (at, by) = self.word(value, space, x[0], false);
         let mut loaded = self.emit(op::Load, int, &[at]);
         if bytes < 4 {
             let rest = self.number(32 - 8 * u32::from(bytes));
@@ -1028,27 +1537,129 @@ impl Writer<'_> {
         self.emit(op::Phi, int, &[zero, before, loaded, then])
     }
 
-    fn store(&mut self, value: Value, bytes: u8, x: &[Id]) -> Id {
+    fn store(&mut self, value: Value, space: Space, bytes: u8, x: &[Id]) -> Id {
+        let when = self.reaches(space, x[0], x[2]);
         let (then, merge) = (self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[x[2], then, merge]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
-        let (at, by) = self.place(value, x[0], true);
+        let (at, by) = self.word(value, space, x[0], true);
         if bytes == 4 {
             self.plain(op::Store, &[at, x[3]]);
         } else {
-            // Another invocation can write the word's other bytes at the same time, so each step leaves them alone.
             let mask = self.number((1 << (8 * u32::from(bytes))) - 1);
-            let (scope, relaxed) = (self.number(1), self.number(0));
             let bits = self.on_ints(op::BitwiseAnd, &[x[3], mask]);
             let bits = self.on_ints(op::ShiftLeftLogical, &[bits, by]);
             let hole = self.on_ints(op::ShiftLeftLogical, &[mask, by]);
             let hole = self.on_ints(op::Not, &[hole]);
-            self.on_ints(op::AtomicAnd, &[at, scope, relaxed, hole]);
-            self.on_ints(op::AtomicOr, &[at, scope, relaxed, bits]);
+            if space == Space::Local {
+                let int = self.int();
+                let old = self.emit(op::Load, int, &[at]);
+                let old = self.on_ints(op::BitwiseAnd, &[old, hole]);
+                let new = self.on_ints(op::BitwiseOr, &[old, bits]);
+                self.plain(op::Store, &[at, new]);
+            } else {
+                // Another invocation can write the word's other bytes at the same time, so each step leaves them alone.
+                let (scope, relaxed) = (self.scope(space), self.number(0));
+                self.on_ints(op::AtomicAnd, &[at, scope, relaxed, hole]);
+                self.on_ints(op::AtomicOr, &[at, scope, relaxed, bits]);
+            }
         }
         self.branch(merge);
         self.start(merge);
         0
+    }
+
+    /// Who an atomic operation is for: the device, or the workgroup.
+    fn scope(&mut self, space: Space) -> Id {
+        self.number(if space == Space::Shared { 2 } else { 1 })
+    }
+
+    fn atomic(&mut self, value: Value, space: Space, atomic: Atomic, x: &[Id]) -> Id {
+        let (int, zero) = (self.int(), self.number(0));
+        let when = self.reaches(space, x[0], x[2]);
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        let (at, _) = self.word(value, space, x[0], true);
+        let scope = self.scope(space);
+        let code = match atomic {
+            Atomic::Add => op::AtomicIAdd,
+            Atomic::Min { signed: false } => op::AtomicUMin,
+            Atomic::Min { signed: true } => op::AtomicSMin,
+            Atomic::Max { signed: false } => op::AtomicUMax,
+            Atomic::Max { signed: true } => op::AtomicSMax,
+            Atomic::And => op::AtomicAnd,
+            Atomic::Or => op::AtomicOr,
+            Atomic::Xor => op::AtomicXor,
+            Atomic::Exchange => op::AtomicExchange,
+            Atomic::CompareExchange | Atomic::Increment | Atomic::Decrement | Atomic::FloatAdd => 0,
+        };
+        let old = if code != 0 {
+            self.on_ints(code, &[at, scope, zero, x[3]])
+        } else if atomic == Atomic::CompareExchange {
+            self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, x[3], x[4]])
+        } else {
+            self.until_kept(at, scope, |writer, old| writer.changed(atomic, old, x[3]))
+        };
+        let end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        self.emit(op::Phi, int, &[zero, before, old, end])
+    }
+
+    /// What an operation that Vulkan does not have leaves in memory.
+    fn changed(&mut self, atomic: Atomic, old: Id, by: Id) -> Id {
+        let (zero, one) = (self.number(0), self.number(1));
+        match atomic {
+            Atomic::Increment => {
+                let more = self.on_ints(op::IAdd, &[old, one]);
+                let below = self.on_truths(op::ULessThan, &[old, by]);
+                self.on_ints(op::Select, &[below, more, zero])
+            }
+            Atomic::Decrement => {
+                let less = self.on_ints(op::ISub, &[old, one]);
+                // Zero less one is above everything.
+                let inside = self.on_truths(op::ULessThan, &[less, by]);
+                self.on_ints(op::Select, &[inside, less, by])
+            }
+            _ => {
+                let float = self.float();
+                let [a, b] = [old, by].map(|bits| self.emit(op::Bitcast, float, &[bits]));
+                let sum = self.emit(op::FAdd, float, &[a, b]);
+                self.exact(sum);
+                self.on_ints(op::Bitcast, &[sum])
+            }
+        }
+    }
+
+    /// Tries until nobody else has changed the word in between. Gives what was there before.
+    fn until_kept(&mut self, at: Id, scope: Id, new: impl FnOnce(&mut Self, Id) -> Id) -> Id {
+        let zero = self.number(0);
+        let [head, inside, again, merge] = [(); 4].map(|()| self.id());
+        self.branch(head);
+        self.start(head);
+        self.plain(op::LoopMerge, &[merge, again, 0]);
+        self.branch(inside);
+        self.start(inside);
+        let old = self.on_ints(op::AtomicLoad, &[at, scope, zero]);
+        let new = new(self, old);
+        let found = self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, new, old]);
+        let kept = self.on_truths(op::IEqual, &[found, old]);
+        self.branch(again);
+        self.start(again);
+        self.plain(op::BranchConditional, &[kept, merge, head]);
+        self.start(merge);
+        old
+    }
+}
+
+/// The storage class of memory that is not global.
+fn class(space: Space) -> Option<u32> {
+    match space {
+        Space::Global => None,
+        Space::Shared => Some(WORKGROUP),
+        Space::Local => Some(PRIVATE),
     }
 }
