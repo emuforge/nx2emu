@@ -37,7 +37,7 @@ and Lichii compares without going around.
 - Uploads out of a list, constants, and copies from linear memory to linear memory are written to memory. Copies and blits
   go to the renderer first. What it leaves of images is counted, and so are uploads to images.
 - Macros run in `mme.rs`, with their reads and writes of memory. The compute class uses the programs of the 3D class
-  until it loads its own (from Lichii).
+  until it loads its own (from Lichii). The pointer into their memory counts instructions, and one has three words.
 - Compute launches wait for what they depend on and write their releases (`qmd.rs`). What the actions do to the
   counter, the third release, and that a release with bit 19 never makes a value smaller are Lichii's findings.
 - Reports of counters, such as how many samples passed, come from the renderer. The null renderer writes 1, so that what
@@ -49,7 +49,8 @@ number. `--strict` stops at the first.
 
 Memory that a game gives a queue for its progress can have two pages. Compute launches and 3D semaphores then write the
 first page, which channels wait on, and the channel's own semaphores write other counters into the second. So
-nothing is copied between the two, as Lichii does.
+nothing is copied between the two, as Lichii does. The value that a launch releases is not in the list: a macro writes
+it into the QMD before the launch.
 
 ## Calls of a renderer
 
@@ -63,7 +64,19 @@ nothing is copied between the two, as Lichii does.
 - Before the front end reads memory it asks the renderer for what the card wrote there. A channel that waits has the
   renderer finish its work first, and looks again.
 - A syncpoint goes up when the work before it is done.
-- Draws and clears that a condition switches off are not handed on. A list can do that for single clears.
+- Draws and clears that a condition switches off are not handed on. A list can do that for single clears. Lichii's
+  replay does such clears all the same. Ours goes by the header, and why the two differ is not known.
+
+## In a console that runs
+
+`front.rs` is the `GpuPort` of the services. One thread takes lists, mappings and pictures in the order in which they
+come, and does each as far as it can. A list that waits does not hold up what comes behind it. So a mapping changes
+behind all lists before it that could run, and a list that still waits sees the new one.
+
+- A list's words are read when it runs. It starts when its fences are reached, and raises its syncpoints at its end.
+- The thread looks at a value in memory that a channel waits for every 0.3 ms, as nobody says when the game changes it.
+- The page of syncpoint values can be read, and waited for. Writes to it go nowhere.
+- What is not understood is logged once, and the channel goes on.
 
 ## Address spaces
 
@@ -101,14 +114,18 @@ A file without its End is cut off, and the reader says so.
   reached, and no channel waits at the end.
 - The numbers of records and submits are those of a separate reader of the format. The numbers of entries, words, macro
   calls and methods of each class are those of a separate script that only parses the lists.
-- The numbers of clears are those of Lichii's own replay. Those of draws are not compared with its reference mode yet.
+- Draws and clears were compared one by one with those that Lichii's replay hands to its renderer. In one recording every
+  draw of ours is one of Lichii's. Lichii has more: a list takes the arguments of these from memory that only a shader can
+  have written, and the null renderer runs none.
 - The calls of the null renderer are the draws, clears and launches that were counted.
 - The tests make their own lists.
 
 ## What is missing
 
 - Three registers of the 3D class have no name in the header: `0xf74`, `0xf7c` and `0xf80`.
-- Some semaphores are written to address 0, where nothing is mapped. What the console does then is not known.
+- Some semaphores are written to address 0, where nothing is mapped, and are left out. A list was seen to have as many
+  of them, each with the value 1, as its submission raises its syncpoint by. So they are probably the driver's raises, at
+  an address of the syncpoint that a call should have given it. That is a guess. The port raises the syncpoint.
 - Values of root tables, conditions on compute launches, and draws whose size transform feedback or `DRAW_ZERO_INDEX` gives.
 - Interrupts, faults, and entries with a condition.
 - Uploads to images, and copies of images when the renderer does not do them.
