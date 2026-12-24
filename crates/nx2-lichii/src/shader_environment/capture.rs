@@ -128,10 +128,8 @@ impl ProgramCaptureState {
             let unreachable_after_predicated_exit = self.predicated_exit_seen
                 && after_unconditional_backward_branch
                 && prior_forward_target < index;
-            let always = opcode == 0x947
-                && unconditional
-                && !diverged_only
-                && instruction.bits(87, 4) == 7;
+            let always =
+                opcode == 0x947 && unconditional && !diverged_only && instruction.bits(87, 4) == 7;
             if always
                 && target == here
                 && (self.computed_branch
@@ -282,9 +280,8 @@ pub fn verify_trap_guards(
                     return false;
                 }
                 value = match op {
-                    0x624 => cbuf().map(|value| {
-                        if negated_cbuf { 0u32.wrapping_sub(value) } else { value }
-                    }),
+                    0x624 => cbuf()
+                        .map(|value| if negated_cbuf { 0u32.wrapping_sub(value) } else { value }),
                     0x424 => Some(insn.words[1]),
                     _ => regs[insn.bits(32, 8) as usize],
                 };
@@ -398,7 +395,8 @@ pub struct NativeLoweringInputs {
 /// Byte offsets of the trap instructions, whose guards the caller verifies before lowering
 #[must_use]
 pub fn native_trap_offsets(native: &[Instruction]) -> Vec<u32> {
-    let traps = native.iter().enumerate().filter(|(_, instruction)| instruction.bits(0, 12) == 0x95c);
+    let traps =
+        native.iter().enumerate().filter(|(_, instruction)| instruction.bits(0, 12) == 0x95c);
     traps.map(|(index, _)| (index * Instruction::SIZE) as u32).collect()
 }
 

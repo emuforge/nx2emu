@@ -198,11 +198,8 @@ impl<Image, Key: PartialEq + Clone> ImagePool<Image, Key> {
                 if !from_doomed && (target.is_none() || !over || state.entries.is_empty()) {
                     return;
                 }
-                let entry = if from_doomed {
-                    state.doomed.pop_front()
-                } else {
-                    state.entries.pop_front()
-                };
+                let entry =
+                    if from_doomed { state.doomed.pop_front() } else { state.entries.pop_front() };
                 let Some(entry) = entry else { return };
                 freed = entry.bytes;
                 if from_doomed {

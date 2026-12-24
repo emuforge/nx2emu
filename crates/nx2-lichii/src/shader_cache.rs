@@ -380,8 +380,7 @@ impl ShaderCache {
         let regs = &maxwell3d.regs;
         let reg_array = regs.reg_array();
         let mut state = [0; 4 * (3 + 20)];
-        let registers =
-            [maxwell::MESH_SHADER_A, maxwell::MESH_SHADER_B, maxwell::MESH_INIT_SHADER];
+        let registers = [maxwell::MESH_SHADER_A, maxwell::MESH_SHADER_B, maxwell::MESH_INIT_SHADER];
         for (word, register) in state.as_chunks_mut::<4>().0.iter_mut().zip(registers) {
             *word = reg_array[register].to_le_bytes();
         }
@@ -449,8 +448,7 @@ impl ShaderCache {
                 continue;
             }
             let shader_addr = program_address(regs, index);
-            let cache_idx =
-                ((shader_addr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+            let cache_idx = ((shader_addr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
             let cache_entry = &self.stage_addr_cache[cache_idx];
             let cached = cache_entry.info.as_ref().filter(|_| cache_entry.gpu_addr == shader_addr);
             let shader_info = match cached {
@@ -616,10 +614,7 @@ impl ShaderCache {
             return Ok(Some(shader));
         }
         let map_serial = gpu_memory.host_pointer_serial();
-        if self
-            .lookup_rejection(gpu_memory, cpu_shader_addr, shader_addr, map_serial)
-            .is_some()
-        {
+        if self.lookup_rejection(gpu_memory, cpu_shader_addr, shader_addr, map_serial).is_some() {
             return Ok(None);
         }
         let cache_v2 = self.shader_cache_v2.clone();
@@ -726,7 +721,11 @@ impl ShaderCache {
             watched.refs -= 1;
             if watched.refs == 0 {
                 if watched.cpu_watched {
-                    self.device_memory.update_pages_cached_count(page, DEVICE_PAGESIZE as usize, -1);
+                    self.device_memory.update_pages_cached_count(
+                        page,
+                        DEVICE_PAGESIZE as usize,
+                        -1,
+                    );
                 }
                 self.rejected_page_refs.remove(&page);
             }

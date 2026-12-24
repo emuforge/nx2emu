@@ -15,10 +15,7 @@ pub struct ScratchBuffer<T> {
 
 impl<T: Copy + Default> ScratchBuffer<T> {
     pub fn new(initial_capacity: usize) -> Self {
-        Self {
-            last_requested_size: initial_capacity,
-            buffer: vec![T::default(); initial_capacity],
-        }
+        Self { last_requested_size: initial_capacity, buffer: vec![T::default(); initial_capacity] }
     }
 
     /// This will only grow the buffer's capacity if size is greater than the current capacity.

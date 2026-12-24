@@ -367,7 +367,13 @@ pub fn parse_log<'a>(bytes: &'a [u8], for_each: Option<ForEach<'_>>) -> ParsedLo
             |_, _, _| true,
             |_, offset, header, payload, _| {
                 let intact = AtomicU8::new(0);
-                checked.push(Checked { offset, payload, kind: header.kind, key: header.key, intact });
+                checked.push(Checked {
+                    offset,
+                    payload,
+                    kind: header.kind,
+                    key: header.key,
+                    intact,
+                });
             },
         );
         let chunks = checked.len().min(256);

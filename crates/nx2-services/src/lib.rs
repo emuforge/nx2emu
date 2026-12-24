@@ -164,8 +164,7 @@ impl Console {
     #[must_use]
     pub fn with_profile(config: Config, profile: Profile) -> Self {
         let control = control::Control::read(&config.control);
-        let applet =
-            Applet::new(profile.docked, profile.fps_limit, am::launch_user(profile.user));
+        let applet = Applet::new(profile.docked, profile.fps_limit, am::launch_user(profile.user));
         let ports = ports::Ports::default();
         let files = fsp::Files {
             saves: Arc::new(Mutex::new(saves::Saves::new(config.saves, config.program_id))),

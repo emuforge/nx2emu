@@ -49,10 +49,9 @@ impl PipelineStatistics {
         let properties =
             logical.get_pipeline_executable_properties_khr(pipeline).unwrap_or_default();
         for executable in 0..properties.len() as u32 {
-            let statistics =
-                logical
-                    .get_pipeline_executable_statistics_khr(pipeline, executable)
-                    .unwrap_or_default();
+            let statistics = logical
+                .get_pipeline_executable_statistics_khr(pipeline, executable)
+                .unwrap_or_default();
             if statistics.is_empty() {
                 continue;
             }
@@ -72,10 +71,7 @@ impl PipelineStatistics {
                 };
                 *value = get_uint64(statistic);
             }
-            self.collected_stats
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(stage_stats);
+            self.collected_stats.lock().unwrap_or_else(PoisonError::into_inner).push(stage_stats);
         }
     }
 

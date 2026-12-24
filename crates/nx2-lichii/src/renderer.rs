@@ -558,7 +558,13 @@ impl VulkanRenderer {
         let (draws, dispatches) = rasterizer.frame_dump.counts();
         rasterizer.frame_dump.stop();
         let what = format!("the end, after {draws} draws and {dispatches} launches");
-        (telling.each)(Step { number: telling.number, what, uses: Vec::new(), buffers: Vec::new(), pictures });
+        (telling.each)(Step {
+            number: telling.number,
+            what,
+            uses: Vec::new(),
+            buffers: Vec::new(),
+            pictures,
+        });
     }
 
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.

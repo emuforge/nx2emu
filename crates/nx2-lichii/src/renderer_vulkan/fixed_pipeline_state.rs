@@ -696,8 +696,7 @@ impl FixedPipelineState {
                         if is_enabled { regs.vertex_streams[index].frequency } else { 0 };
                     self.attribute_types |= u64::from(is_enabled) << index;
                 }
-                for (attribute, input) in
-                    self.attributes.iter_mut().zip(&regs.vertex_attrib_format)
+                for (attribute, input) in self.attributes.iter_mut().zip(&regs.vertex_attrib_format)
                 {
                     attribute.raw = 0;
                     attribute.set_enabled(u32::from(input.constant() == 0));
@@ -994,8 +993,6 @@ impl Hash for FixedPipelineState {
 impl FixedPipelineState {
     fn whole_bytes(&self) -> &[u8] {
         // SAFETY: the structure is `repr(C)` and has no padding.
-        unsafe {
-            std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size_of::<Self>())
-        }
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), size_of::<Self>()) }
     }
 }

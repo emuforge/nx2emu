@@ -16,17 +16,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nx2_cpu::Interpreter;
 use nx2_gpu::{DeviceRanges, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
+use nx2_lichii::VulkanRenderer;
 use nx2_mem::PhysicalMemory;
 use nx2_services::{Console, Journal, Profile};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_lichii::VulkanRenderer;
 
 pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
+pub use nx2_lichii::Options as Card;
 pub use nx2_services::{Applet, SoundOut, hid};
 pub use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
-pub use nx2_lichii::Options as Card;
 pub use times::Times;
 pub use watched::{Watched, Watcher};
 

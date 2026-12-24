@@ -907,8 +907,7 @@ mod bc6h {
                             usize::from(PARTITION_TABLE2[partition as usize][pixel_num]) * 2;
                     }
 
-                    let value =
-                        data.consume_bits(num_bits as u32 - u32::from(is_anchor) - 1, 0);
+                    let value = data.consume_bits(num_bits as u32 - u32::from(is_anchor) - 1, 0);
                     let idx = IndexInfo { value: u64::from(value), num_bits };
 
                     // Don't exit the loop early, we need to consume these index bits regardless if

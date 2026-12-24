@@ -73,12 +73,7 @@ const fn set_index(address_space: u64, code_addr: u64) -> usize {
     (hash >> 32) as usize & (TABLE_SETS - 1)
 }
 
-pub fn publish(
-    address_space: u64,
-    code_addr: u64,
-    info: &Info,
-    null_pointer_slots: &[(u32, u32)],
-) {
+pub fn publish(address_space: u64, code_addr: u64, info: &Info, null_pointer_slots: &[(u32, u32)]) {
     let mut schema =
         Schema { address_space, code_addr, generation: generation(), ..Schema::default() };
     let mut ok = null_pointer_slots.len() <= MAX_NULL_POINTER_SLOTS
@@ -90,10 +85,8 @@ pub fn publish(
                 ok = false;
                 break;
             }
-            schema.null_slots[usize::from(schema.null_count)] = NullPointerSlot {
-                cbuf_index: *cbuf_index as u8,
-                cbuf_offset: *cbuf_offset as u16,
-            };
+            schema.null_slots[usize::from(schema.null_count)] =
+                NullPointerSlot { cbuf_index: *cbuf_index as u8, cbuf_offset: *cbuf_offset as u16 };
             schema.null_count += 1;
         }
     }

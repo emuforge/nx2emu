@@ -276,10 +276,12 @@ impl Shared {
                     state.stats.failed += 1;
                 }
                 let size = batch.len() as u64;
-                batch_index.extend(state.queued_index.iter().map(|record| WrittenRecord {
-                    offset: record.offset + size,
-                    ..*record
-                }));
+                batch_index.extend(
+                    state
+                        .queued_index
+                        .iter()
+                        .map(|record| WrittenRecord { offset: record.offset + size, ..*record }),
+                );
                 state.queued_index = batch_index;
                 batch.append(&mut state.queued);
                 state.queued = batch;

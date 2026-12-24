@@ -19,7 +19,8 @@ pub fn trace_pipeline_build(
     elapsed_ms: Option<f64>,
 ) {
     static FILE: LazyLock<Option<Mutex<File>>> = LazyLock::new(|| {
-        let path = std::env::var_os("EDEN_NX2_PIPELINE_BUILD_TRACE").filter(|path| !path.is_empty())?;
+        let path =
+            std::env::var_os("EDEN_NX2_PIPELINE_BUILD_TRACE").filter(|path| !path.is_empty())?;
         File::options().append(true).create(true).open(path).ok().map(Mutex::new)
     });
     let Some(file) = &*FILE else {
