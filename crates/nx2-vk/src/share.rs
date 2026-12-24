@@ -71,7 +71,6 @@ struct Slot {
     id: u32,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    allocation: u64,
     size: u64,
     ready: vk::Semaphore,
     released: vk::Semaphore,
@@ -231,17 +230,7 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     std::mem::take(&mut undo.0);
     let allocation = needs.size;
     Ok((
-        Slot {
-            id,
-            buffer,
-            memory,
-            allocation,
-            size,
-            ready,
-            released,
-            turn: Turn::Fresh,
-            handed: 0,
-        },
+        Slot { id, buffer, memory, size, ready, released, turn: Turn::Fresh, handed: 0 },
         SharedBuffer {
             id,
             memory: shared,
