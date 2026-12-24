@@ -210,6 +210,7 @@ fn accesses_memory(op: Op) -> bool {
             | Op::PairSimd
             | Op::Structures
             | Op::StructureElement
+            | Op::DcClean
     )
 }
 
@@ -242,6 +243,8 @@ pub fn can(op: Op, word: u32) -> bool {
         Barrier => matches!(bits(word, 5, 3), 4 | 5),
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
+        // Of address 0, it is for the interpreter.
+        Op::DcClean => d != 31,
         _ if ATOMIC.contains(&op) => true,
         // Without a translation, a block calls the interpreter's function. It has none for accesses to memory.
         _ => is_vector(op) || vector::can(op, word),
@@ -1038,6 +1041,12 @@ impl Block {
         let next = pc.wrapping_add(4);
         match op {
             Op::Hint | Op::Prfm => {}
+            // It only has to be there.
+            Op::DcClean => {
+                let address = self.x(d, RDX);
+                self.check(address);
+                self.rm(0, false, 0x0fb6, RAX, Self::guest(address, 0), false);
+            }
             Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
             Op::Rev => {
                 let from = self.x(n, RAX);

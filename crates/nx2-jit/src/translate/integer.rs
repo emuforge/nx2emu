@@ -40,6 +40,8 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Aba
         | Op::ShrImm
         | Op::SraImm
+        | Op::RshrImm
+        | Op::RsraImm
         | Op::ShlSli
         | Op::Shll2
         | Op::AddSubLong
@@ -55,6 +57,7 @@ pub fn can(op: Op, word: u32) -> bool {
         // The host shifts these by a number for each lane, but signed ones of 64 bits.
         Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
         Op::AddLongAcross => scale == 0 && bit(word, 29),
+        Op::Qadd => !bit(word, 28) && (scale < 2 || scale == 2 && !bit(word, 29)),
         // Of vectors, and not from 64 bits, which the host does not have.
         Op::Qxtn | Op::Qxtun => scale < 2 && !bit(word, 28),
         // Without rounding.
@@ -290,11 +293,38 @@ impl Block {
                 | Op::Shl
                 | Op::Logic
                 | Op::AddPair
+                | Op::Qadd
         );
         if second {
             self.load_vector(1, size, Self::v(m, 0));
         }
         match op {
+            Op::Qadd => {
+                self.clobber();
+                self.copy(2, 0);
+                self.add_lanes(scale, 2, 1);
+                if scale == 2 {
+                    // The host does not have it. A sum whose sign is that of neither number is too large.
+                    self.copy(3, 0);
+                    self.packed(0xef, 3, 2);
+                    self.packed(0xef, 1, 2);
+                    self.packed(0xdb, 1, 3);
+                    self.shift_lanes(2, 4, 1, 31);
+                    // 0x7fffffff, or the same with all bits changed for two negative ones.
+                    self.shift_lanes(2, 4, 0, 31);
+                    self.packed(0x76, 3, 3);
+                    self.shift_lanes(2, RIGHT, 3, 1);
+                    self.packed(0xef, 0, 3);
+                    // Where it is too large, and the sum elsewhere.
+                    self.packed(0xdb, 0, 1);
+                    self.copy(3, 1);
+                    self.packed(0xdf, 3, 2); // PANDN
+                    self.packed(0xeb, 0, 3);
+                } else {
+                    self.packed([[0xec, 0xed], [0xdc, 0xdd]][usize::from(u)][scale as usize], 0, 1);
+                }
+                self.saturated(2, 0);
+            }
             Op::AddSub if u => self.subtract_lanes(scale, 0, 1),
             Op::AddSub => self.add_lanes(scale, 0, 1),
             Op::Cmgt | Op::Cmge => {
@@ -397,7 +427,7 @@ impl Block {
             }
             Op::Shl => self.shift_by_lanes(scale, u),
             Op::Logic => self.select(word, size),
-            Op::ShrImm | Op::SraImm | Op::ShlSli | Op::Shrn => {
+            Op::ShrImm | Op::SraImm | Op::RshrImm | Op::RsraImm | Op::ShlSli | Op::Shrn => {
                 return self.shift_by_number(op, word, size);
             }
             Op::Cnt => {
@@ -448,14 +478,7 @@ impl Block {
                 // QC, when they are not the same any more.
                 self.copy(1, 0);
                 self.widen(scale, unsigned, 1);
-                self.equal(0, 1, 2);
-                self.packed(0xd7, RAX, 1); // PMOVMSKB
-                self.rr(false, 0x33, RCX, RCX);
-                self.ri(false, 7, RAX, 0xffff);
-                self.opcode(0, false, 0x0f95, 0, 0, RCX, false); // SETNE
-                self.byte(0xc0 | RCX);
-                self.shift(false, 4, RCX, 27);
-                self.rm(0, false, 0x09, RCX, Self::fpsr(), false);
+                self.saturated(1, 2);
                 self.only(8, 0);
                 return self.set_half(d, bit(word, 30));
             }
@@ -511,6 +534,18 @@ impl Block {
         let size = if matches!(op, Op::AddpScalar | Op::AddLongAcross) { 8 } else { size };
         self.only(size, 0);
         self.set_v(d, 0);
+    }
+
+    /// Sets QC in FPSR when two are not the same. Changes the first one, RAX, RCX and the host's flags.
+    fn saturated(&mut self, one: Reg, other: Reg) {
+        self.equal(0, one, other);
+        self.packed(0xd7, RAX, one); // PMOVMSKB
+        self.rr(false, 0x33, RCX, RCX);
+        self.ri(false, 7, RAX, 0xffff);
+        self.opcode(0, false, 0x0f95, 0, 0, RCX, false); // SETNE
+        self.byte(0xc0 | RCX);
+        self.shift(false, 4, RCX, 27);
+        self.rm(0, false, 0x09, RCX, Self::fpsr(), false);
     }
 
     /// A shift to the right without a change of the flags.
@@ -629,12 +664,22 @@ impl Block {
             }
             _ => {
                 let by = 2 * lane - number;
+                let rounded = matches!(op, Op::RshrImm | Op::RsraImm);
+                if rounded {
+                    // The highest bit of those that leave.
+                    self.copy(1, 0);
+                    self.shift_lanes(scale, LEFT, 1, lane - by);
+                    self.shift_lanes(scale, RIGHT, 1, lane - 1);
+                }
                 if bit(word, 29) {
                     self.shift_lanes(scale, RIGHT, 0, by);
                 } else {
                     self.shift_signed(scale, 0, by);
                 }
-                if op == Op::SraImm {
+                if rounded {
+                    self.add_lanes(scale, 0, 1);
+                }
+                if matches!(op, Op::SraImm | Op::RsraImm) {
                     self.load_vector(1, size, Self::v(d, 0));
                     self.add_lanes(scale, 0, 1);
                 }
