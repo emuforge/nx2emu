@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
@@ -42,12 +42,50 @@ type Listener = Box<dyn Fn(VAddr, u64) + Send + Sync>;
 /// By the first page.
 type Extents = BTreeMap<u64, Extent>;
 
+/// The extents in the order of their memory.
+struct Places {
+    /// The first page in main memory, and that of the address space.
+    list: Vec<(u64, u64, Extent)>,
+    /// The pages of the largest.
+    longest: u64,
+}
+
+impl Places {
+    fn new(extents: &Extents) -> Self {
+        let mut list: Vec<_> = extents
+            .iter()
+            .map(|(&first, &extent)| (extent.physical.page_index(), first, extent))
+            .collect();
+        list.sort_unstable_by_key(|&(page, first, _)| (page, first));
+        let longest = list.iter().map(|(.., extent)| extent.pages).max().unwrap_or(0);
+        Self { list, longest }
+    }
+
+    /// The parts of extents that have some of these pages of main memory, each with its first page.
+    fn within(&self, pages: &Range<u64>) -> impl Iterator<Item = (u64, Extent)> {
+        let end = self.list.partition_point(|&(page, ..)| page < pages.end);
+        let from = pages.start;
+        let to = pages.end;
+        let near = self.list[..end].iter().rev();
+        near.take_while(move |&&(page, ..)| page + self.longest > from).filter_map(
+            move |&(page, first, extent)| {
+                let (start, end) = (page.max(from), (page + extent.pages).min(to));
+                let physical = PAddr(start * PAGE_SIZE);
+                let part = Extent { pages: end.checked_sub(start)?, physical, ..extent };
+                (part.pages != 0).then_some((first + (start - page), part))
+            },
+        )
+    }
+}
+
 pub(super) struct Inner {
     memory: PhysicalMemory,
     limit: u64,
     /// For accesses. It is changed only with the lock on `extents`, and read without it.
     table: Table<AtomicU64>,
     extents: RwLock<Extents>,
+    /// The extents by where they are in main memory, once somebody asked. Every change of `extents` takes it away.
+    places: Mutex<Option<Places>>,
     view: OnceLock<View>,
     listeners: RwLock<Vec<Listener>>,
 }
@@ -66,6 +104,7 @@ impl AddressSpace {
             limit,
             table: Table::new((limit / PAGE_SIZE) as usize),
             extents: RwLock::default(),
+            places: Mutex::default(),
             view: OnceLock::new(),
             listeners: RwLock::default(),
         }))
@@ -407,8 +446,11 @@ fn cut_out(extents: &mut Extents, range: &Range<u64>) -> Result<Vec<u64>, MapErr
 }
 
 impl Inner {
+    /// The extents, to be changed.
     fn write(&self) -> RwLockWriteGuard<'_, Extents> {
-        self.extents.write().expect("no panic under the lock")
+        let extents = self.extents.write().expect("no panic under the lock");
+        *self.places.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        extents
     }
 
     fn tell(&self, at: VAddr, size: u64) {
@@ -452,19 +494,11 @@ impl Inner {
         if self.view.get().is_none() {
             return;
         }
-        let extents = self.write();
-        for (&first, extent) in &*extents {
-            let physical = extent.physical.page_index();
-            let start = physical.max(pages.start);
-            let end = (physical + extent.pages).min(pages.end);
-            if start < end {
-                let part = Extent {
-                    pages: end - start,
-                    physical: PAddr(start * PAGE_SIZE),
-                    permission: extent.permission,
-                };
-                self.show(first + (start - physical), part, false);
-            }
+        // Two changes of the same page must not cross, so that the protection is that of the last state.
+        let extents = self.extents.write().expect("no panic under the lock");
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        for (first, part) in places.get_or_insert_with(|| Places::new(&extents)).within(&pages) {
+            self.show(first, part, false);
         }
     }
 }
