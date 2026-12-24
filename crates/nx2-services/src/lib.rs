@@ -17,10 +17,12 @@ mod am;
 mod aoc;
 mod apm;
 mod applet;
+mod applets;
 mod background;
 mod channel;
 mod control;
 mod display;
+mod ectx;
 mod framework;
 mod friends;
 mod fsp;
@@ -170,7 +172,9 @@ impl Console {
         let pads = hid::Pads::new(true);
         let controllers = pads.clone();
         let sound = sound::Sound::new(true, config.sound);
-        let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
+        let applets = applets::Applets::new(applet.clone(), pads.clone(), profile.user);
+        let shared =
+            am::Shared { files, graphics, applet: applet.clone(), applets, control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         ports
             .register("hid", move |_| hid::Controllers(controllers.clone()))
@@ -216,6 +220,7 @@ fn register(ports: &ports::Ports, shared: &am::Shared, program: u64) -> Result<(
     let am::Shared { files, applet, control, profile, .. } = shared;
     let all = shared.clone();
     ports.register("appletOE", move |_| am::AppletService(all.clone()))?;
+    ports.register("ectx:aw", |_| ectx::ErrorContexts)?;
     let files = files.clone();
     ports.register("fsp-srv", move |_| fsp::FileService::new(files.clone(), program))?;
     for (name, application) in

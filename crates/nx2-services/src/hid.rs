@@ -531,6 +531,15 @@ impl Pads {
         tell.iter().for_each(|signal| signal.signal());
     }
 
+    /// Brings back what the game disconnected. Returns how many players have a controller, and the first of them.
+    pub(crate) fn wake(&self) -> (usize, u32) {
+        self.change(|state| state.asleep = [false; PLAYERS]);
+        let state = self.state();
+        let mut there = (0..PLAYERS).filter(|player| state.style(*player).is_some());
+        let first = there.next();
+        (usize::from(first.is_some()) + there.count(), first.unwrap_or(0) as u32)
+    }
+
     /// The first game that asks for the memory starts the clock of the states.
     fn start(&self, clock: Arc<dyn Clock>) {
         let mut state = self.state();

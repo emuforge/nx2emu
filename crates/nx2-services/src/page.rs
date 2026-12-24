@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
-    acc, am, aoc, apm, display, friends, fsp, gpu_session, graphics, hid, lm, nifm, nvdrv, pctl,
-    ports, prepo, set, sm, sound, time, video,
+    acc, am, aoc, apm, applets, display, ectx, friends, fsp, gpu_session, graphics, hid, lm, nifm,
+    nvdrv, pctl, ports, prepo, set, sm, sound, time, video,
 };
 
 const INTRO: &str = "\
@@ -94,12 +94,15 @@ fn write() -> String {
     section::<am::AudioController>(p);
     section::<am::DisplayController>(p);
     section::<am::WindingController>(p);
-    section::<am::AppletCreator>(p);
-    section::<am::Storage>(p);
-    section::<am::StorageAccessor>(p);
+    section::<applets::AppletCreator>(p);
+    section::<applets::AppletAccessor>(p);
+    section::<applets::Storage>(p);
+    section::<applets::StorageAccessor>(p);
     section::<am::ApplicationFunctions>(p);
     section::<am::GraphicsScale>(p);
     section::<am::DebugFunctions>(p);
+    section::<ectx::ErrorContexts>(p);
+    section::<ectx::ContextRegistrar>(p);
     section::<acc::Accounts>(p);
     section::<acc::UserProfile>(p);
     section::<acc::AccountManager>(p);
@@ -186,11 +189,13 @@ fn every_table_is_in_order() {
     sorted::<am::AudioController>();
     sorted::<am::DisplayController>();
     sorted::<am::WindingController>();
-    sorted::<am::AppletCreator>();
-    sorted::<am::StorageAccessor>();
+    sorted::<applets::AppletCreator>();
+    sorted::<applets::AppletAccessor>();
+    sorted::<applets::StorageAccessor>();
     sorted::<am::ApplicationFunctions>();
     sorted::<am::GraphicsScale>();
     sorted::<am::DebugFunctions>();
+    sorted::<ectx::ErrorContexts>();
     sorted::<acc::Accounts>();
     sorted::<acc::UserProfile>();
     sorted::<acc::AccountManager>();

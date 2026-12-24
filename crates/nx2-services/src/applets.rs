@@ -1,0 +1,591 @@
+//! The console's own programs that a game can open: the ones for controllers, users and errors.
+//!
+//! None of them draws anything. Each has its answer as soon as it is started, from what the console knows already.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
+
+use nx2_kernel::ipc::{EventId, KernelCalls, Object};
+use nx2_types::ResultCode;
+
+use crate::applet::Applet;
+use crate::framework::{
+    Answer, Call, Command, Interface, Journal, Out, done, event, fixed, guess, named, real,
+    results, token,
+};
+use crate::hid::Pads;
+use crate::saves::lock;
+
+const NO_DATA: ResultCode = ResultCode::new(128, 2);
+const BAD_OFFSET: ResultCode = ResultCode::new(128, 503);
+/// `nn::account`: the player chose nobody.
+const NOBODY: ResultCode = ResultCode::new(124, 1);
+
+type Data = Arc<Mutex<Vec<u8>>>;
+type Open = BTreeMap<u64, Weak<Mutex<Vec<u8>>>>;
+
+/// What applets need of the console.
+#[derive(Clone)]
+pub(crate) struct Applets {
+    pub applet: Applet,
+    pub pads: Pads,
+    pub user: [u8; 16],
+    /// The storages that the game has open, by the numbers of their sessions.
+    storages: Arc<Mutex<Open>>,
+}
+
+impl Applets {
+    pub fn new(applet: Applet, pads: Pads, user: [u8; 16]) -> Self {
+        Self { applet, pads, user, storages: Arc::default() }
+    }
+
+    pub fn storage(&self, data: Vec<u8>) -> Storage {
+        self.share(Arc::new(Mutex::new(data)))
+    }
+
+    fn share(&self, data: Data) -> Storage {
+        let token = token();
+        lock(&self.storages).insert(token, Arc::downgrade(&data));
+        Storage { data, token, all: self.clone() }
+    }
+
+    /// The storage that came with a request.
+    fn given(&self, call: &Call<'_>) -> Option<Data> {
+        let request = call.request;
+        let mut given = request.objects.iter().chain(request.moved).chain(request.copied);
+        let Some(Object::Session(token)) = given.next() else { return None };
+        lock(&self.storages).get(token)?.upgrade()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Controllers = 0x0c,
+    Error = 0x0e,
+    Users = 0x10,
+}
+
+impl Kind {
+    /// The bits above the first byte are not known, and Lichii leaves them out too.
+    fn of(number: u32) -> Option<Self> {
+        match number & 0xff {
+            0x0c => Some(Self::Controllers),
+            0x0e => Some(Self::Error),
+            0x10 => Some(Self::Users),
+            _ => None,
+        }
+    }
+}
+
+/// `ILibraryAppletCreator`.
+pub struct AppletCreator(pub(crate) Applets);
+
+impl AppletCreator {
+    fn create(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let [number, mode] = [params.u32()?, params.u32()?];
+        let Some(kind) = Kind::of(number) else {
+            call.journal
+                .say(format!("applet {number:#x} is not written, and the game cannot open it"));
+            return Err(results::UNKNOWN.into());
+        };
+        let [state, out, unknown] = std::array::from_fn(|_| call.kernel.create_event());
+        self.0.applet.launchable();
+        call.session(AppletAccessor {
+            all: self.0.clone(),
+            kind,
+            mode,
+            given: VecDeque::new(),
+            answers: VecDeque::new(),
+            started: false,
+            completed: false,
+            events: Events { state, out, unknown },
+        })
+    }
+    /// Each has ended when its start is answered.
+    fn left(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bool(false).reply()
+    }
+    fn end_all(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+    fn storage(&mut self, call: &mut Call<'_>) -> Answer {
+        /// More than a game passes to an applet, so that a wrong size does not take the host's memory.
+        const MOST: i64 = 64 << 20;
+        let size = call.params().i64()?;
+        if !(1..=MOST).contains(&size) {
+            return Err(results::UNKNOWN.into());
+        }
+        call.session(self.0.storage(vec![0; size as usize]))
+    }
+}
+
+impl Interface for AppletCreator {
+    const NAME: &'static str = "ILibraryAppletCreator";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "CreateLibraryApplet", 8, 0, Self::create),
+        fixed(1, "TerminateAllLibraryApplets", 0, 0, Self::end_all),
+        real(2, "AreAnyLibraryAppletsLeft", 0, 1, Self::left),
+        real(3, "CreateLibraryAppletEx", 16, 0, Self::create),
+        real(10, "CreateStorage", 8, 0, Self::storage),
+        named(11, "CreateTransferMemoryStorage"),
+        named(12, "CreateHandleStorage"),
+    ];
+}
+
+struct Events {
+    state: EventId,
+    out: EventId,
+    unknown: EventId,
+}
+
+/// `ILibraryAppletAccessor`: one applet, from the game's side.
+pub struct AppletAccessor {
+    all: Applets,
+    kind: Kind,
+    mode: u32,
+    given: VecDeque<Data>,
+    answers: VecDeque<Vec<u8>>,
+    started: bool,
+    completed: bool,
+    events: Events,
+}
+
+fn word(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Text up to its first zero, for the log.
+fn text(data: &[u8], at: usize) -> String {
+    let data = data.get(at..).unwrap_or_default();
+    let data = &data[..data.len().min(0x800)];
+    let end = data.iter().position(|byte| *byte == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end]).into_owned()
+}
+
+/// `ControllerSupportArgPrivate` says in byte 10 what is wanted, and `ControllerSupportArg` starts with the fewest and most
+/// players, and has whether it is for one player in byte 5.
+fn controllers(pads: &Pads, given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
+    const CANCELLED: u32 = 2;
+    let [_, private, rest @ ..] = given else { return None };
+    // Some games leave a value there that is not one, and mean 0.
+    let shown = Some(*private.get(10)?).filter(|shown| *shown < 4).unwrap_or(0);
+    let (fewest, one) = match (shown, rest) {
+        (0, [wanted, ..]) => (usize::from(*wanted.first()?).max(1), *wanted.get(5)? != 0),
+        (0, []) => return None,
+        _ => (0, false),
+    };
+    let (there, first) = pads.wake();
+    let enough = there >= if one { 1 } else { fewest };
+    if shown > 1 {
+        journal.say(format!(
+            "the controller applet cannot do {shown}, and answers that it was cancelled"
+        ));
+    } else if !enough {
+        journal.say(format!("the game wants {fewest} controllers, and there are {there}"));
+    }
+    let result = if enough && shown <= 1 { 0 } else { CANCELLED };
+    let players = if one { 1 } else { there as u32 };
+    Some(Out::new().u32(players).u32(first).u32(result).into_bytes())
+}
+
+/// `UiSettings` starts with what is wanted, and has the users that cannot be chosen from byte 8.
+fn users(user: [u8; 16], given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
+    let [_, wanted, ..] = given else { return None };
+    let refused = wanted.get(8..0x88)?.chunks(16).any(|refused| refused == user);
+    let shown = word(wanted, 0)?;
+    if shown != 0 {
+        journal
+            .say(format!("the user applet cannot do {shown}, and answers that it was cancelled"));
+    }
+    let (result, user) = if shown != 0 || refused { (NOBODY.0, [0; 16]) } else { (0, user) };
+    let mut answer = u64::from(result).to_le_bytes().to_vec();
+    answer.extend(user);
+    Some(answer)
+}
+
+/// Says in the log what the game would show.
+fn error(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
+    let [_, data, ..] = given else { return None };
+    let shown = *data.first()?;
+    let pair = |at| Some(format!("{:04}-{:04}", word(data, at)?, word(data, at + 4)?));
+    let code = |at| {
+        let code = word(data, at)?;
+        Some(format!("{:04}-{:04}", 2000 + (code & 0x1ff), code >> 9 & 0x1fff))
+    };
+    let what = match shown {
+        0 if *data.get(6)? != 0 => pair(8)?,
+        0 => code(16)?,
+        1 => format!("{} {:?} {:?}", pair(8)?, text(data, 0x18), text(data, 0x818)),
+        2 => format!("{} {:?} {:?}", code(8)?, text(data, 0x14), text(data, 0x814)),
+        4 => code(8)?,
+        5 => pair(8)?,
+        _ => format!("of kind {shown}, which is not known"),
+    };
+    journal.say(format!("the game shows an error: {what}"));
+    Some(vec![0; 0x1000])
+}
+
+impl AppletAccessor {
+    fn state_event(&mut self, _: &mut Call<'_>) -> Answer {
+        event(self.events.state)
+    }
+    fn is_completed(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bool(self.completed).reply()
+    }
+    fn end(&mut self, kernel: &mut dyn KernelCalls) {
+        self.completed = true;
+        kernel.signal(self.events.state);
+    }
+    fn start(&mut self, call: &mut Call<'_>) -> Answer {
+        if self.started {
+            return Err(results::UNKNOWN.into());
+        }
+        let given: Vec<_> = self.given.iter().map(|data| lock(data).clone()).collect();
+        let answer = match self.kind {
+            Kind::Controllers => controllers(&self.all.pads, &given, call.journal),
+            Kind::Users => users(self.all.user, &given, call.journal),
+            Kind::Error => error(&given, call.journal),
+        };
+        let Some(answer) = answer else {
+            call.journal.say(format!("the applet for {:?} was given too little", self.kind));
+            return Err(NO_DATA.into());
+        };
+        self.started = true;
+        self.given.clear();
+        self.answers.push_back(answer);
+        call.kernel.signal(self.events.out);
+        self.end(call.kernel);
+        done()
+    }
+    /// One that was started has ended already.
+    fn stop(&mut self, call: &mut Call<'_>) -> Answer {
+        self.started = true;
+        self.end(call.kernel);
+        done()
+    }
+    fn result(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+    fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+    fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
+        call.journal.once("ILibraryAppletAccessor 90 does nothing".into());
+        done()
+    }
+    fn push(&mut self, call: &mut Call<'_>) -> Answer {
+        self.given.push_back(self.all.given(call).ok_or(results::UNKNOWN)?);
+        done()
+    }
+    fn pop(&mut self, call: &mut Call<'_>) -> Answer {
+        let answer = self.answers.pop_front().ok_or(NO_DATA)?;
+        if self.answers.is_empty() {
+            call.kernel.clear(self.events.out);
+        }
+        // The game has the screen again.
+        self.all.applet.tell_focus();
+        call.session(self.all.storage(answer))
+    }
+    fn out_event(&mut self, _: &mut Call<'_>) -> Answer {
+        event(self.events.out)
+    }
+    fn info(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(self.kind as u32).u32(self.mode).reply()
+    }
+    fn unknown_event(&mut self, call: &mut Call<'_>) -> Answer {
+        call.journal.once("ILibraryAppletAccessor 170 gives an event that never comes".into());
+        event(self.events.unknown)
+    }
+}
+
+impl Interface for AppletAccessor {
+    const NAME: &'static str = "ILibraryAppletAccessor";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "GetAppletStateChangedEvent", 0, 0, Self::state_event),
+        real(1, "IsCompleted", 0, 1, Self::is_completed),
+        real(10, "Start", 0, 0, Self::start),
+        real(20, "RequestExit", 0, 0, Self::stop),
+        real(25, "Terminate", 0, 0, Self::stop),
+        fixed(30, "GetResult", 0, 0, Self::result),
+        named(50, "SetOutOfFocusApplicationSuspendingEnabled"),
+        fixed(60, "PresetLibraryAppletGpuTimeSliceZero", 0, 0, Self::nothing),
+        named(80, "RequestForLibraryAppletToGetForeground"),
+        named(81, "GetCurrentChildLibraryApplet"),
+        guess(90, "Unknown90", 0, 0, Self::unknown),
+        real(100, "PushInData", 0, 0, Self::push),
+        real(101, "PopOutData", 0, 0, Self::pop),
+        named(102, "PushExtraStorage"),
+        named(103, "PushInteractiveInData"),
+        named(104, "PopInteractiveOutData"),
+        real(105, "GetPopOutDataEvent", 0, 0, Self::out_event),
+        named(106, "GetPopInteractiveOutDataEvent"),
+        named(110, "NeedsToExitProcess"),
+        real(120, "GetLibraryAppletInfo", 0, 8, Self::info),
+        named(150, "RequestForAppletToGetForeground"),
+        named(160, "GetIndirectLayerConsumerHandle"),
+        guess(170, "Unknown170", 0, 0, Self::unknown_event),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        let Events { state, out, unknown } = self.events;
+        [state, out, unknown].into_iter().for_each(|event| kernel.close_event(event));
+    }
+}
+
+/// `IStorage`: bytes that are passed between a game and an applet.
+pub struct Storage {
+    data: Data,
+    token: u64,
+    all: Applets,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        lock(&self.all.storages).remove(&self.token);
+    }
+}
+
+impl Storage {
+    fn open(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(StorageAccessor(self.data.clone()))
+    }
+}
+
+impl Interface for Storage {
+    const NAME: &'static str = "IStorage";
+    const CMIF: &'static [Command<Self>] =
+        &[real(0, "Open", 0, 0, Self::open), named(1, "OpenTransferStorage")];
+    fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+/// `IStorageAccessor`.
+pub struct StorageAccessor(Data);
+
+fn range(offset: i64, size: usize, all: usize) -> Result<std::ops::Range<usize>, ResultCode> {
+    let start = usize::try_from(offset).map_err(|_| BAD_OFFSET)?;
+    let end = start.checked_add(size).filter(|end| *end <= all).ok_or(BAD_OFFSET)?;
+    Ok(start..end)
+}
+
+impl StorageAccessor {
+    fn size(&mut self, _: &mut Call<'_>) -> Answer {
+        let size = lock(&self.0).len();
+        Out::new().u64(size as u64).reply()
+    }
+    fn write(&mut self, call: &mut Call<'_>) -> Answer {
+        let data = call.read(0)?;
+        let mut all = lock(&self.0);
+        let range = range(call.params().i64()?, data.len(), all.len())?;
+        all[range].copy_from_slice(&data);
+        done()
+    }
+    fn read(&mut self, call: &mut Call<'_>) -> Answer {
+        let all = lock(&self.0);
+        let range = range(call.params().i64()?, call.output_size(0), all.len())?;
+        call.write(0, &all[range])?;
+        done()
+    }
+}
+
+impl Interface for StorageAccessor {
+    const NAME: &'static str = "IStorageAccessor";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "GetSize", 0, 8, Self::size),
+        real(10, "Write", 8, 0, Self::write),
+        real(11, "Read", 8, 0, Self::read),
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use nx2_kernel::ipc::Direction::{In, Out as Write};
+    use nx2_types::VAddr;
+
+    use super::*;
+    use crate::hid::Controllers;
+    use crate::testing::{AT, FakeKernel, Probe, buffer, memory};
+
+    const USER: [u8; 16] = [7; 16];
+
+    fn applets() -> Applets {
+        Applets::new(Applet::new(true, Vec::new()), Pads::new(false), USER)
+    }
+
+    struct Setup {
+        kernel: FakeKernel,
+        all: Applets,
+        creator: Probe<AppletCreator>,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let all = applets();
+            let creator = Probe::new(AppletCreator(all.clone()));
+            Self { kernel: FakeKernel::new(), all, creator }
+        }
+
+        fn open(&mut self, kind: u32, given: &[&[u8]]) -> Probe<AppletAccessor> {
+            let data = Out::new().u32(kind).u32(0).into_bytes();
+            let mut applet: Probe<AppletAccessor> = self.creator.opens(&mut self.kernel, 0, &data);
+            for data in given {
+                let storage = Probe::new(self.all.storage(data.to_vec()));
+                applet.objects = vec![Object::Session(storage.session.token())];
+                applet.gives(&mut self.kernel, 100, &[], &[]);
+            }
+            applet
+        }
+
+        /// What an applet answers, and the applet.
+        fn run(&mut self, kind: u32, given: &[&[u8]]) -> (Vec<u8>, Probe<AppletAccessor>) {
+            let mut applet = self.open(kind, given);
+            let kernel = &mut self.kernel;
+            let [state, out] = [0, 105].map(|command| applet.event(kernel, command, &[]));
+            applet.gives(kernel, 1, &[], &[0, 0, 0, 0]);
+            applet.fails(kernel, 101, &[], NO_DATA);
+            assert!(!kernel.is_signalled(state) && !kernel.is_signalled(out));
+            applet.gives(kernel, 10, &[], &[]);
+            assert!(kernel.is_signalled(state) && kernel.is_signalled(out));
+            applet.gives(kernel, 1, &[], &[1, 0, 0, 0]);
+            applet.gives(kernel, 30, &[], &[]);
+            let storage: Probe<Storage> = applet.opens(kernel, 101, &[]);
+            assert!(!kernel.is_signalled(out));
+            let data =
+                lock(&self.all.storages)[&storage.session.token()].upgrade().expect("it is open");
+            let data = lock(&data).clone();
+            (data, applet)
+        }
+    }
+
+    /// `ControllerSupportArgPrivate` and `ControllerSupportArg`.
+    fn wanted(shown: u8, fewest: u8, one: bool) -> [Vec<u8>; 2] {
+        let mut private = vec![0; 0x14];
+        private[10] = shown;
+        let mut wanted = vec![0; 0x430];
+        [wanted[0], wanted[1], wanted[5]] = [fewest, 8, one.into()];
+        [private, wanted]
+    }
+
+    #[test]
+    fn the_controller_applet_says_who_is_there() {
+        let mut s = Setup::new();
+        let mut hid = Probe::new(Controllers(s.all.pads.clone()));
+        hid.gives(&mut s.kernel, 100, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[]);
+        let players = [buffer(0, 8, In, true)];
+        s.kernel.space.copy_in(VAddr(AT), &[0, 0, 0, 0, 1, 0, 0, 0]).expect("mapped");
+        hid.gives_with(&mut s.kernel, 102, &[0; 8], &players, &[]);
+        let answer = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+        for (shown, fewest, one, expected) in [
+            (0, 0, false, [1, 0, 0]),
+            (0, 1, false, [1, 0, 0]),
+            (0, 2, true, [1, 0, 0]),
+            (0, 2, false, [1, 0, 2]),
+            (9, 2, false, [1, 0, 2]),
+            (1, 0, false, [1, 0, 0]),
+            (2, 0, false, [1, 0, 2]),
+        ] {
+            // It brings back a controller that the game disconnected.
+            hid.gives(&mut s.kernel, 107, &[0; 16], &[]);
+            let [private, wanted] = wanted(shown, fewest, one);
+            let (data, _) = s.run(0x0c, &[&[0; 0x20], &private, &wanted]);
+            assert_eq!(data, answer(expected), "{shown} {fewest} {one}");
+        }
+    }
+
+    #[test]
+    fn the_user_applet_gives_the_one_user() {
+        let mut s = Setup::new();
+        let mut settings = vec![0; 0xa0];
+        let (data, _) = s.run(0x10, &[&[0; 0x20], &settings]);
+        assert_eq!(data, [&[0; 8], &USER[..]].concat());
+        // It is taken already.
+        settings[0x18..0x28].copy_from_slice(&USER);
+        let refused = [&u64::from(NOBODY.0).to_le_bytes()[..], &[0; 16]].concat();
+        assert_eq!(s.run(0x10, &[&[0; 0x20], &settings]).0, refused);
+        // Something other than to choose one.
+        let mut settings = vec![0; 0x98];
+        settings[0] = 2;
+        assert_eq!(s.run(0x10, &[&[0; 0x20], &settings]).0, refused);
+    }
+
+    #[test]
+    fn an_error_is_said_in_the_log() {
+        let mut s = Setup::new();
+        let mut shown = vec![0; 0x1014];
+        shown[0] = 2;
+        shown[8..12].copy_from_slice(&ResultCode::new(10, 221).0.to_le_bytes());
+        shown[0x14..0x19].copy_from_slice(b"first");
+        shown[0x814..0x81a].copy_from_slice(b"second");
+        let (data, applet) = s.run(0x0e, &[&[0; 0x20], &shown]);
+        assert_eq!(data, vec![0; 0x1000]);
+        let lines = applet.journal.take_lines();
+        let expected = r#"2010-0221 "first" "second""#;
+        assert!(lines.iter().any(|line| line.contains(expected)), "{lines:?}");
+        let mut shown = [0; 0x14];
+        shown[6] = 1;
+        shown[8..16].copy_from_slice(&(2110_u64 | 1234 << 32).to_le_bytes());
+        let (_, applet) = s.run(0x0e, &[&[0; 0x20], &shown]);
+        assert!(applet.journal.take_lines().iter().any(|line| line.contains("2110-1234")));
+    }
+
+    #[test]
+    fn applets_answer_as_they_should() {
+        let mut s = Setup::new();
+        let keyboard = Out::new().u32(0x11).u32(0).into_bytes();
+        s.creator.fails(&mut s.kernel, 0, &keyboard, results::UNKNOWN);
+        let mut applet = s.open(0x10, &[&[0; 0x20]]);
+        let kernel = &mut s.kernel;
+        applet.fails(kernel, 10, &[], NO_DATA);
+        applet.objects = vec![Object::Session(0)];
+        applet.fails(kernel, 100, &[], results::UNKNOWN);
+        applet.gives(kernel, 120, &[], &[0x10, 0, 0, 0, 0, 0, 0, 0]);
+        applet.gives(kernel, 60, &[], &[]);
+        applet.gives(kernel, 90, &[], &[]);
+        applet.event(kernel, 170, &[]);
+        applet.gives(kernel, 30, &[], &[]);
+        applet.gives(kernel, 25, &[], &[]);
+        applet.gives(kernel, 20, &[], &[]);
+        applet.gives(kernel, 1, &[], &[1, 0, 0, 0]);
+        applet.fails(kernel, 10, &[], results::UNKNOWN);
+        applet.fails(kernel, 101, &[], NO_DATA);
+        for command in [0, 105] {
+            applet.event(kernel, command, &[]);
+        }
+        applet.all_tried(kernel);
+
+        let data = Out::new().u32(0x0c).u32(3).u64(0).into_bytes();
+        let mut applet: Probe<AppletAccessor> = s.creator.opens(kernel, 3, &data);
+        applet.gives(kernel, 120, &[], &[0x0c, 0, 0, 0, 3, 0, 0, 0]);
+        s.creator.gives(kernel, 1, &[], &[]);
+        s.creator.gives(kernel, 2, &[], &[0, 0, 0, 0]);
+        let _: Probe<Storage> = s.creator.opens(kernel, 10, &8_i64.to_le_bytes());
+        s.creator.all_tried(kernel);
+    }
+
+    #[test]
+    fn storages_keep_their_bounds() {
+        let kernel = &mut FakeKernel::new();
+        let mut creator = Probe::new(AppletCreator(applets()));
+        for size in [0_i64, -1, i64::MAX] {
+            creator.fails(kernel, 10, &size.to_le_bytes(), results::UNKNOWN);
+        }
+        let mut storage: Probe<Storage> = creator.opens(kernel, 10, &8_i64.to_le_bytes());
+        let mut access: Probe<StorageAccessor> = storage.opens(kernel, 0, &[]);
+        storage.all_tried(kernel);
+        access.gives(kernel, 0, &[], &8_u64.to_le_bytes());
+        kernel.space.copy_in(VAddr(AT), b"abcd").expect("mapped");
+        let from = [buffer(0, 4, In, false)];
+        access.gives_with(kernel, 10, &4_i64.to_le_bytes(), &from, &[]);
+        for offset in [5_i64, -1, i64::MAX] {
+            let reply = access.full(kernel, 10, &offset.to_le_bytes(), &from, &[]);
+            assert_eq!(reply.result, BAD_OFFSET);
+        }
+        // With both kinds of buffer, the one that is not empty holds.
+        let to = [buffer(0, 0, Write, false), buffer(0x100, 6, Write, true)];
+        let reply = access.full(kernel, 11, &2_i64.to_le_bytes(), &to, &[]);
+        assert_eq!((reply.result, &reply.pointer_sizes[..]), (ResultCode::SUCCESS, &[6][..]));
+        assert_eq!(memory(kernel, 0x100, 6), *b"\0\0abcd");
+        access.all_tried(kernel);
+    }
+}

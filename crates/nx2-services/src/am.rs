@@ -6,6 +6,7 @@ use nx2_kernel::ipc::KernelCalls;
 use nx2_types::ResultCode;
 
 use crate::applet::{Applet, Happening, Message};
+use crate::applets::{AppletCreator, Applets};
 use crate::control::Control;
 use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, Params, done, event, fixed, guess, named, real,
@@ -18,7 +19,6 @@ use crate::{Profile, apm, language};
 
 const NO_DATA: ResultCode = ResultCode::new(128, 2);
 const NO_MESSAGE: ResultCode = ResultCode::new(128, 3);
-const BAD_OFFSET: ResultCode = ResultCode::new(128, 503);
 const FATAL_SECTIONS: ResultCode = ResultCode::new(128, 512);
 const NO_LANGUAGE: ResultCode = ResultCode::new(15, 300);
 
@@ -28,6 +28,7 @@ pub(crate) struct Shared {
     pub files: Files,
     pub graphics: Graphics,
     pub applet: Applet,
+    pub applets: Applets,
     pub control: Control,
     pub profile: Profile,
 }
@@ -75,7 +76,7 @@ impl ApplicationProxy {
         call.session(WindingController)
     }
     fn creator(&mut self, call: &mut Call<'_>) -> Answer {
-        call.session(AppletCreator)
+        call.session(AppletCreator(self.0.applets.clone()))
     }
     fn functions(&mut self, call: &mut Call<'_>) -> Answer {
         call.session(ApplicationFunctions(self.0.clone()))
@@ -717,90 +718,6 @@ impl Interface for GraphicsScale {
     ];
 }
 
-/// `ILibraryAppletCreator`. It only makes storages; no applet is written yet.
-pub struct AppletCreator;
-
-impl AppletCreator {
-    fn storage(&mut self, call: &mut Call<'_>) -> Answer {
-        /// More than a game passes to an applet, so that a wrong size does not take the host's memory.
-        const MOST: i64 = 64 << 20;
-        let size = call.params().i64()?;
-        if !(1..=MOST).contains(&size) {
-            return Err(results::UNKNOWN.into());
-        }
-        call.session(Storage::new(vec![0; size as usize]))
-    }
-}
-
-impl Interface for AppletCreator {
-    const NAME: &'static str = "ILibraryAppletCreator";
-    const CMIF: &'static [Command<Self>] = &[
-        named(0, "CreateLibraryApplet"),
-        named(1, "TerminateAllLibraryApplets"),
-        named(2, "AreAnyLibraryAppletsLeft"),
-        named(3, "CreateLibraryAppletEx"),
-        real(10, "CreateStorage", 8, 0, Self::storage),
-        named(11, "CreateTransferMemoryStorage"),
-        named(12, "CreateHandleStorage"),
-    ];
-}
-
-/// `IStorage`: bytes that are passed between a game and an applet.
-pub struct Storage(Arc<Mutex<Vec<u8>>>);
-
-impl Storage {
-    fn new(data: Vec<u8>) -> Self {
-        Self(Arc::new(Mutex::new(data)))
-    }
-    fn open(&mut self, call: &mut Call<'_>) -> Answer {
-        call.session(StorageAccessor(self.0.clone()))
-    }
-}
-
-impl Interface for Storage {
-    const NAME: &'static str = "IStorage";
-    const CMIF: &'static [Command<Self>] =
-        &[real(0, "Open", 0, 0, Self::open), named(1, "OpenTransferStorage")];
-}
-
-/// `IStorageAccessor`.
-pub struct StorageAccessor(Arc<Mutex<Vec<u8>>>);
-
-fn range(offset: i64, size: usize, all: usize) -> Result<std::ops::Range<usize>, ResultCode> {
-    let start = usize::try_from(offset).map_err(|_| BAD_OFFSET)?;
-    let end = start.checked_add(size).filter(|end| *end <= all).ok_or(BAD_OFFSET)?;
-    Ok(start..end)
-}
-
-impl StorageAccessor {
-    fn size(&mut self, _: &mut Call<'_>) -> Answer {
-        let size = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
-        Out::new().u64(size as u64).reply()
-    }
-    fn write(&mut self, call: &mut Call<'_>) -> Answer {
-        let data = call.read(0)?;
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let range = range(call.params().i64()?, data.len(), all.len())?;
-        all[range].copy_from_slice(&data);
-        done()
-    }
-    fn read(&mut self, call: &mut Call<'_>) -> Answer {
-        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let range = range(call.params().i64()?, call.output_size(0), all.len())?;
-        call.write(0, &all[range])?;
-        done()
-    }
-}
-
-impl Interface for StorageAccessor {
-    const NAME: &'static str = "IStorageAccessor";
-    const CMIF: &'static [Command<Self>] = &[
-        real(0, "GetSize", 0, 8, Self::size),
-        real(10, "Write", 8, 0, Self::write),
-        real(11, "Read", 8, 0, Self::read),
-    ];
-}
-
 /// `IApplicationFunctions`.
 pub struct ApplicationFunctions(Shared);
 
@@ -879,7 +796,7 @@ impl ApplicationFunctions {
             2 => self.0.applet.state().launch_user.take(),
             _ => None,
         };
-        call.session(Storage::new(data.ok_or(NO_DATA)?))
+        call.session(self.0.applets.storage(data.ok_or(NO_DATA)?))
     }
     fn language(&mut self, _: &mut Call<'_>) -> Answer {
         let language = language::for_game(self.0.profile.language(), self.0.control.languages());
@@ -1027,12 +944,12 @@ impl Interface for ApplicationFunctions {
 
 #[cfg(test)]
 mod tests {
-    use nx2_kernel::ipc::Direction::{In, Out as Write};
+    use nx2_kernel::ipc::Direction::Out as Write;
     use nx2_kernel::ipc::Give;
-    use nx2_types::VAddr;
 
     use super::*;
-    use crate::testing::{AT, FakeKernel, PID, Probe, buffer, memory};
+    use crate::applets::{Storage, StorageAccessor};
+    use crate::testing::{FakeKernel, PID, Probe, buffer, memory};
 
     fn shared() -> Shared {
         let console = crate::test_console();
@@ -1254,33 +1171,6 @@ mod tests {
         audio.gives(kernel, 1, &[], &0.5_f32.to_le_bytes());
         audio.gives(kernel, 4, &[0; 4], &[]);
         audio.all_tried(kernel);
-    }
-
-    #[test]
-    fn storages_keep_their_bounds() {
-        let kernel = &mut FakeKernel::new();
-        let mut creator = Probe::new(AppletCreator);
-        for size in [0_i64, -1, i64::MAX] {
-            creator.fails(kernel, 10, &size.to_le_bytes(), results::UNKNOWN);
-        }
-        let mut storage: Probe<Storage> = creator.opens(kernel, 10, &8_i64.to_le_bytes());
-        creator.all_tried(kernel);
-        let mut access: Probe<StorageAccessor> = storage.opens(kernel, 0, &[]);
-        storage.all_tried(kernel);
-        access.gives(kernel, 0, &[], &8_u64.to_le_bytes());
-        kernel.space.copy_in(VAddr(AT), b"abcd").expect("mapped");
-        let from = [buffer(0, 4, In, false)];
-        access.gives_with(kernel, 10, &4_i64.to_le_bytes(), &from, &[]);
-        for offset in [5_i64, -1, i64::MAX] {
-            let reply = access.full(kernel, 10, &offset.to_le_bytes(), &from, &[]);
-            assert_eq!(reply.result, BAD_OFFSET);
-        }
-        // With both kinds of buffer, the one that is not empty holds.
-        let to = [buffer(0, 0, Write, false), buffer(0x100, 6, Write, true)];
-        let reply = access.full(kernel, 11, &2_i64.to_le_bytes(), &to, &[]);
-        assert_eq!((reply.result, &reply.pointer_sizes[..]), (ResultCode::SUCCESS, &[6][..]));
-        assert_eq!(memory(kernel, 0x100, 6), *b"\0\0abcd");
-        access.all_tried(kernel);
     }
 
     #[test]

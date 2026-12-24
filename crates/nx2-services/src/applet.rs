@@ -160,6 +160,19 @@ impl Applet {
         });
     }
 
+    /// The game can open another of the console's applets.
+    pub(crate) fn launchable(&self) {
+        self.change(|_| &[Happening::LibraryAppletLaunchable]);
+    }
+
+    /// Tells the game about its focus once more, as after an applet had the screen.
+    pub(crate) fn tell_focus(&self) {
+        self.change(|state| {
+            state.focus_changed = true;
+            &[]
+        });
+    }
+
     /// Brings the game to the front, or puts something else there.
     pub fn set_in_front(&self, in_front: bool) {
         self.change(|state| {

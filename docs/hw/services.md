@@ -312,9 +312,33 @@ None: 0 GetLaunchReason, 11 OpenCallingLibraryApplet, 21 PushContext, 22 PopCont
 
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
+| 0 | CreateLibraryApplet | 8 | 0 | works |
+| 1 | TerminateAllLibraryApplets | 0 | 0 | fixed |
+| 2 | AreAnyLibraryAppletsLeft | 0 | 1 | works |
+| 3 | CreateLibraryAppletEx | 16 | 0 | works |
 | 10 | CreateStorage | 8 | 0 | works |
 
-None: 0 CreateLibraryApplet, 1 TerminateAllLibraryApplets, 2 AreAnyLibraryAppletsLeft, 3 CreateLibraryAppletEx, 11 CreateTransferMemoryStorage, 12 CreateHandleStorage.
+None: 11 CreateTransferMemoryStorage, 12 CreateHandleStorage.
+
+## ILibraryAppletAccessor
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetAppletStateChangedEvent | 0 | 0 | works |
+| 1 | IsCompleted | 0 | 1 | works |
+| 10 | Start | 0 | 0 | works |
+| 20 | RequestExit | 0 | 0 | works |
+| 25 | Terminate | 0 | 0 | works |
+| 30 | GetResult | 0 | 0 | fixed |
+| 60 | PresetLibraryAppletGpuTimeSliceZero | 0 | 0 | fixed |
+| 90 | Unknown90 | 0 | 0 | guess |
+| 100 | PushInData | 0 | 0 | works |
+| 101 | PopOutData | 0 | 0 | works |
+| 105 | GetPopOutDataEvent | 0 | 0 | works |
+| 120 | GetLibraryAppletInfo | 0 | 8 | works |
+| 170 | Unknown170 | 0 | 0 | guess |
+
+None: 50 SetOutOfFocusApplicationSuspendingEnabled, 80 RequestForLibraryAppletToGetForeground, 81 GetCurrentChildLibraryApplet, 102 PushExtraStorage, 103 PushInteractiveInData, 104 PopInteractiveOutData, 106 GetPopInteractiveOutDataEvent, 110 NeedsToExitProcess, 150 RequestForAppletToGetForeground, 160 GetIndirectLayerConsumerHandle.
 
 ## IStorage
 
@@ -389,6 +413,20 @@ None: 0 Unknown0, 10 CreateApplicationAndPushAndRequestToStart, 11 CreateApplica
 Nothing is answered yet.
 
 None: 0 NotifyMessageToHomeMenuForDebug, 1 OpenMainApplication, 10 PerformSystemButtonPressing, 20 InvalidateTransitionLayer, 30 RequestLaunchApplicationWithUserAndArgumentForDebug, 31 RequestLaunchApplicationByApplicationLaunchInfoForDebug, 40 GetAppletResourceUsageInfo, 50 AddSystemProgramIdAndAppletIdForDebug, 51 AddOperationConfirmedLibraryAppletIdForDebug, 100 SetCpuBoostModeForApplet, 101 CancelCpuBoostModeForApplet, 110 PushToAppletBoundChannelForDebug, 111 TryPopFromAppletBoundChannelForDebug, 120 AlarmSettingNotificationEnableAppEventReserve, 121 AlarmSettingNotificationDisableAppEventReserve, 122 AlarmSettingNotificationPushAppEventNotify, 130 FriendInvitationSetApplicationParameter, 131 FriendInvitationClearApplicationParameter, 132 FriendInvitationPushApplicationParameter, 140 RestrictPowerOperationForSecureLaunchModeForDebug, 200 CreateFloatingLibraryAppletAccepterForDebug, 300 TerminateAllRunningApplicationsForDebug, 900 GetGrcProcessLaunchedSystemEvent.
+
+## ectx:aw
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateContextRegistrar | 0 | 0 | works |
+
+None: 1 CommitContext.
+
+## IContextRegistrar
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Complete | 4 | 4 | guess |
 
 ## acc:u0
 
@@ -1068,6 +1106,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.
