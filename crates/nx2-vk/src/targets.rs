@@ -109,6 +109,8 @@ pub struct Targets {
     names: QuickSet<(u32, GpuVa)>,
     count: u64,
     picture: u64,
+    /// How often images were dropped. An [`Index`] from before is another one's then.
+    pub dropped: u64,
 }
 
 /// From how many bytes of pixels in the first level on, ASTC becomes BC7. The number is a guess: the colours of smaller images
@@ -333,6 +335,13 @@ impl Targets {
         Ok(Some(Index(index)))
     }
 
+    /// Counts an image as used, as [`Targets::get`] does.
+    pub fn used(&mut self, index: Index) {
+        self.count += 1;
+        let target = &mut self.list[index.0];
+        (target.drawn, target.picture) = (self.count, self.picture);
+    }
+
     /// Adds one to the list.
     fn add(&mut self, target: Target) -> usize {
         let index = self.list.len();
@@ -453,6 +462,7 @@ impl Targets {
 
     /// Destroys images, the last use of which can still be running. `kept` is the same image before and after this.
     pub fn drop_all(&mut self, recorder: &mut Recorder, gone: &[Index], kept: &mut Option<Index>) {
+        self.dropped += 1;
         let mut place = 0;
         let last = kept.take();
         let owners = std::mem::take(&mut self.owners);
@@ -615,7 +625,9 @@ impl Targets {
     /// Drops all images, for the tests.
     #[cfg(test)]
     pub fn forget_all(&mut self, recorder: &mut Recorder) {
+        let dropped = self.dropped + 1;
         self.close().into_iter().for_each(|garbage| recorder.retire(garbage));
+        self.dropped = dropped;
     }
 
     /// Everything, to be destroyed.
@@ -829,6 +841,11 @@ impl Target {
     /// The card is about to write to it. Where it is in the guest's memory it has some of the card's after the next load.
     pub fn write(&mut self) -> bool {
         self.sparse.as_mut().is_some_and(|sparse| sparse.write(&self.place))
+    }
+
+    /// It has memory only in parts.
+    pub fn has_parts(&self) -> bool {
+        self.sparse.is_some()
     }
 
     /// Its bytes from memory.

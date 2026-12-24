@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use nx2_mem::PhysicalMemory;
 use nx2_types::{GpuVa, PAddr};
 
 use crate::gpu::Counts;
@@ -56,6 +57,34 @@ pub(crate) fn read(
         }
     });
     is_mapped
+}
+
+/// Bytes that are not in memory yet, with their place.
+pub(crate) type Patch = (PAddr, Vec<u8>);
+
+/// Has the card's bytes of these ranges in memory. What waits for more than that comes back.
+pub(crate) fn fetch(
+    renderer: &mut dyn Renderer,
+    memory: &PhysicalMemory,
+    ranges: &[(PAddr, usize)],
+) -> Vec<Patch> {
+    let mut patches = Vec::new();
+    let (mut now, mut latest) = (Vec::new(), Vec::new());
+    for &(at, size) in ranges {
+        now.clear();
+        latest.clear();
+        now.resize(size, 0);
+        latest.resize(size, 0);
+        if !renderer.latest(at, &mut latest) {
+            renderer.flush(at, size as u64);
+            continue;
+        }
+        memory.copy_out(at, &mut now);
+        if now != latest {
+            patches.push((at, latest.clone()));
+        }
+    }
+    patches
 }
 
 /// Where a payload goes, or what is wrong with that. `None` for a sparse range, where writes go nowhere.

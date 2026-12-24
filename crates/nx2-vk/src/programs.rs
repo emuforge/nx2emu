@@ -159,6 +159,14 @@ impl Asking<'_, '_> {
     }
 
     fn constant(&mut self, bank: u32, offset: u32) -> Option<u32> {
+        if offset.is_multiple_of(4) {
+            let which = (self.stage, bank, offset);
+            let word = textures::word(self.scene.state, self.recorder, self.buffers, which);
+            return word.unwrap_or_else(|error| {
+                self.error.get_or_insert(error);
+                None
+            });
+        }
         let (at, size) = self.scene.state.constant_buffer(self.stage, bank)?;
         let mut word = [0; 4];
         let inside = offset.checked_add(4).is_some_and(|end| end <= size);

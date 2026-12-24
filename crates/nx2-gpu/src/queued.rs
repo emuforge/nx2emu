@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr};
 
-use crate::behind::{Behind, Notes, Payload};
+use crate::behind::{self, Behind, Notes, Patch, Payload};
 use crate::classes::METHODS;
 use crate::port::Layer;
 use crate::qmd;
@@ -88,12 +88,14 @@ enum Command {
     CatchUp,
     Flush(PAddr, u64),
     Latest(PAddr, usize),
+    Fetch(Vec<(PAddr, usize)>),
     ReadFrame,
 }
 
 enum Answer {
     Done(bool),
     Latest(Option<Vec<u8>>),
+    Fetched(Vec<Patch>),
     Frame(Option<Frame>),
 }
 
@@ -409,6 +411,10 @@ impl Worker {
                 let is_known = renderer.latest(at, &mut out);
                 self.answer(Answer::Latest(is_known.then_some(out)));
             }
+            Command::Fetch(ranges) => {
+                let patches = behind::fetch(renderer.as_mut(), &self.memory.physical, &ranges);
+                self.answer(Answer::Fetched(patches));
+            }
             Command::ReadFrame => {
                 let frame = renderer.read_frame();
                 self.answer(Answer::Frame(frame));
@@ -618,6 +624,20 @@ impl Queue {
             let Some(Answer::Latest(Some(bytes))) = answer else { return false };
             out.copy_from_slice(&bytes);
             true
+        })
+    }
+
+    /// Has the card's bytes of these ranges in `memory`. What waits for more than that comes back.
+    pub(crate) fn fetch(
+        &mut self,
+        memory: &PhysicalMemory,
+        ranges: Vec<(PAddr, usize)>,
+    ) -> Vec<Patch> {
+        passed_on!(self, renderer => behind::fetch(renderer.as_mut(), memory, &ranges), thread => {
+            match thread.ask(Command::Fetch(ranges)) {
+                Some(Answer::Fetched(patches)) => patches,
+                _ => Vec::new(),
+            }
         })
     }
 
@@ -894,7 +914,16 @@ mod tests {
                 3 => queue.flush(at, 7),
                 4 => queue.invalidate(at, 9),
                 5 => queue.inline_write(at, &step.to_le_bytes()[..random.next(5) as usize]),
-                6 => queue.wait_for_idle(),
+                6 => {
+                    let ranges = (0..random.next(5))
+                        .map(|_| {
+                            (PAddr(random.next(1 << 20) & !3), random.next(64) as usize * 4 + 4)
+                        })
+                        .collect();
+                    let patches = queue.fetch(&memory.physical, ranges);
+                    seen.lock().unwrap().push(format!("{patches:?}"));
+                }
+                12 => queue.wait_for_idle(),
                 7 => queue.reset_counter(QueryKind::SamplesPassed),
                 8 => {
                     let (done, wait) = channel();
