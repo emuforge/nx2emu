@@ -318,8 +318,12 @@ fn a_point() {
         validate(&made.spirv);
         (stage, made)
     });
-    // It needs no descriptor, so it runs on every device with mesh programs.
-    let Some(gpu) = gpu.as_ref().filter(|gpu| gpu.meshes.is_some()) else { return };
+    // Mesa's compiler for Intel crashes when a mesh program and `PointCoord` are in one pipeline.
+    let is_intel = |gpu: &Gpu| gpu.has_faults && !gpu.is_llvmpipe;
+    let Some(gpu) = gpu.as_ref().filter(|gpu| gpu.meshes.is_some() && !is_intel(gpu)) else {
+        eprintln!("{}: a point is not compared", name_of(gpu.as_ref()));
+        return;
+    };
     let shaders = translations.each_ref().map(|(stage, made)| (*stage, made));
     let [color, ..] = gpu.draw(&shaders, &[], &What::Meshes(1), TexelKind::Float, "A point");
     for (at, pixel) in color.as_chunks::<4>().0.iter().enumerate() {
