@@ -5,33 +5,14 @@
 //! have ended. It goes on while one of them has a next part. Lanes that wait at different barriers meet as on the console.
 
 use crate::ir::{Block, End, Instruction, Op, Program, Value};
+use crate::together::apart;
 
 /// Whether a lane can end without passing a barrier, or pass it another number of times than others.
 fn is_missed(program: &Program) -> bool {
-    let dominators = program.dominators();
-    let repeats = |at: usize| {
-        let mut seen = vec![false; program.blocks.len()];
-        let mut work: Vec<usize> = program.blocks[at].end.targets().collect();
-        while let Some(next) = work.pop() {
-            if !std::mem::replace(&mut seen[next], true) {
-                work.extend(program.blocks[next].end.targets());
-            }
-        }
-        seen[at]
+    let waits = |at: usize| {
+        program.blocks[at].instructions.iter().any(|&value| program.op(value) == Op::Barrier)
     };
-    let precedes = |at: usize, mut exit: usize| {
-        while exit > at {
-            exit = dominators[exit];
-        }
-        exit == at
-    };
-    let exits: Vec<usize> =
-        (0..program.blocks.len()).filter(|&at| program.blocks[at].end == End::Exit).collect();
-    (0..program.blocks.len())
-        .filter(|&at| {
-            program.blocks[at].instructions.iter().any(|&value| program.op(value) == Op::Barrier)
-        })
-        .any(|at| repeats(at) || !exits.iter().all(|&exit| precedes(at, exit)))
+    (0..program.blocks.len()).any(waits) && apart(program).iter().flatten().any(|&at| waits(at))
 }
 
 /// Gives a program one place where all lanes meet, when it needs that.
