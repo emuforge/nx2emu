@@ -130,6 +130,7 @@ impl Machine {
             romfs_image: Some(nx2_formats::romfs_image(&title.romfs)),
             control: title.control.clone(),
             saves: saves.expect("one of the two"),
+            sound: None,
             strict: options.strict,
         });
         let pads = services.pads().clone();
