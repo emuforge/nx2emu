@@ -7,6 +7,8 @@ use crate::isa::Instruction;
 
 /// Places of attributes, in bytes divided by 4.
 const GENERIC: std::ops::Range<u8> = 32..160;
+/// The row of a table of shading rates. NAK calls it `VPRS_TABLE_INDEX`.
+const SHADING_RATE: u8 = 23;
 const POINT_SIZE: u8 = 27;
 const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
 const INSTANCE: u8 = 190;
@@ -123,6 +125,10 @@ impl Lift {
         }
         let first = (offset / 4) as u8;
         let words = 1 + instruction.value(Field::Components).unwrap_or_default() as u8;
+        if instruction.op() == Code::Ast && first == SHADING_RATE && words == 1 {
+            // Hosts shade each pixel, which gives no less.
+            return Ok(());
+        }
         let guard = self.guard;
         let mut values = Vec::new();
         for word in 0..words {

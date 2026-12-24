@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nx2_gpu::{Dirty, ShaderStage, SpaceKind};
+use nx2_gpu::{Dirty, Mappings, ShaderStage, SpaceKind};
 use nx2_mem::{AddressSpace, Permission};
 use nx2_types::{GpuVa, VAddr};
 
@@ -71,6 +71,9 @@ impl EngineState for State {
     }
     fn page_kind(&self, _: GpuVa) -> u8 {
         0
+    }
+    fn mappings(&self) -> Mappings {
+        Mappings { space: 1, changes: 0 }
     }
 }
 

@@ -110,7 +110,7 @@ fn a_guard_is_read_once() {
 #[test]
 fn an_address_needs_one_pointer() {
     let host = HostProfile::default();
-    let translated = |text: &str| translate(Stage::Compute, &mut World::new(text), &host);
+    let translated = |text: &str| translate(Stage::Compute, 0, &mut World::new(text), &host);
     let one = translated(&format!("{POINTER}{DONE}")).unwrap();
     let constants = Resource::ConstantBuffer { bank: 0, size: 0x18 };
     let buffer = Resource::StorageBuffer { bank: 0, offset: 0x10, written: true };
@@ -127,9 +127,12 @@ fn an_address_needs_one_pointer() {
 #[test]
 fn what_is_not_translated_is_named() {
     let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
-    for text in
-        ["FFMA.RM R0, R0, R0, R0", "S2R R0, 0x50", "BRX R2, 0x0, PT", "TXQ.DIMENSION R0, RZ, R2"]
-    {
+    for text in [
+        "FFMA.RM R0, R0, R0, R0",
+        "S2R R0, 0x50",
+        "BRX R2, 0x0, PT",
+        "TMML.2D R0, RZ, R2, RZ, mask=0x1",
+    ] {
         let Error::Instruction { offset, name, unknown, .. } =
             refused(&format!("NOP\n{text}\nEXIT PT"))
         else {

@@ -1,70 +1,236 @@
 //! Reading textures.
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
-use crate::ir::{Op, Sampling, Texture};
+use crate::ir::{Op, Sampling, Texture, Value};
 use crate::isa::Instruction;
-use crate::{Environment, Stage, TextureKind};
+use crate::{Environment, Stage, TexelKind, TextureKind};
+
+/// The operands of an instruction, in their order: a first group in A, and the rest in B.
+struct Operands {
+    values: Vec<Value>,
+    next: usize,
+}
+
+impl Operands {
+    fn take(&mut self) -> Value {
+        self.next += 1;
+        self.values[self.next - 1]
+    }
+}
 
 impl Lift {
-    /// `TEX` and `TLD` of a 2D texture whose handle is in a constant buffer.
+    /// `TEX`, `TLD` and `TLD4`.
     ///
-    /// With `SCR`, two operands are one in A and one in B, and three are two in A and one in B. This rests on Lichii.
+    /// The first group is the layer, as a whole number, and the coordinates. The second is the handle, the level or what is
+    /// added to it, the offsets, and what a depth is compared with. With `SCR`, up to four operands are halved between A and
+    /// B. NAK writes them like this (`nak_nir_lower_tex.c`), and Lichii reads them like this.
     pub(super) fn texture(
         &mut self,
         instruction: &Instruction,
         environment: &mut dyn Environment,
     ) -> Result<(), Error> {
-        let error = || unsupported(self.offset, instruction);
-        let others = [Field::TexelOffsets, Field::Depth, Field::Half, Field::Clamp, Field::Samples];
-        let refused = !instruction.flag(Field::Scalar)
-            || instruction.named(Field::Dimension) != Some("2D")
-            || others.iter().any(|&field| instruction.flag(field))
-            || Self::writes(instruction, Field::PredicateOut);
-        let handle = instruction.source(Field::Handle).map(|source| source.value);
-        let Some(isa::Value::Constant { bank, offset }) = handle.filter(|_| !refused) else {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        let others = [Field::Half, Field::Clamp, Field::Samples];
+        if others.iter().any(|&field| instruction.flag(field))
+            || Self::writes(instruction, Field::PredicateOut)
+        {
             return Err(error());
-        };
-        let fetches = instruction.op() == Code::Tld;
-        // Only pixels have neighbours to take a level from.
-        let is_pixel = self.stage == Stage::Fragment && !instruction.flag(Field::NonDivergent);
-        let (how, has_level) = match instruction.named(Field::Lod).unwrap_or_default() {
-            "" if !fetches && is_pixel => (Sampling::Automatic, false),
-            "LB" if !fetches && is_pixel => (Sampling::Bias, true),
-            "LZ" if fetches => (Sampling::Texel, false),
-            "LL" if fetches => (Sampling::Texel, true),
-            "LZ" => (Sampling::Level, false),
-            "LL" => (Sampling::Level, true),
+        }
+        let kind = match instruction.named(Field::Dimension) {
+            Some("1D") => TextureKind::D1,
+            Some("2D") => TextureKind::D2,
+            Some("3D") => TextureKind::D3,
+            Some("CUBE") => TextureKind::Cube,
+            Some("ARRAY_1D") => TextureKind::D1Array,
+            Some("ARRAY_2D") => TextureKind::D2Array,
+            Some("ARRAY_CUBE") => TextureKind::CubeArray,
             _ => return Err(error()),
         };
-        let bound = environment.texture_in(bank.into(), offset.into());
-        let Some((TextureKind::D2, texel)) = bound else {
-            return Err(Error::Other(format!(
-                "the shader at {:#x} reads a 2D texture, and c[{bank:#x}][{offset:#x}] has {bound:?}",
-                self.offset
-            )));
+        let (axes, is_array) = kind.axes();
+        let is_cube = matches!(kind, TextureKind::Cube | TextureKind::CubeArray);
+        // Only pixels have neighbours to take a level from.
+        let is_pixel = self.stage == Stage::Fragment && !instruction.flag(Field::NonDivergent);
+        let (how, has_level) = match (instruction.op(), instruction.named(Field::Lod)) {
+            (Code::Tld4, _) if is_cube || axes == 2 => {
+                (Sampling::Gather(instruction.value(Field::Component).unwrap_or(0) as u8), false)
+            }
+            (Code::Tld, Some("LZ")) if !is_cube => (Sampling::Texel, false),
+            (Code::Tld, Some("LL")) if !is_cube => (Sampling::Texel, true),
+            (Code::Tex, Some("LZ")) => (Sampling::Level, false),
+            (Code::Tex, Some("LL")) => (Sampling::Level, true),
+            (Code::Tex, Some("LB")) if is_pixel => (Sampling::Bias, true),
+            (Code::Tex, Some("") | None) if is_pixel => (Sampling::Automatic, false),
+            _ => return Err(error()),
         };
-        let texture = Texture { bank, offset, kind: TextureKind::D2, texel };
-        let known = self.program.textures.iter().position(|other| *other == texture);
-        let at = known.unwrap_or_else(|| {
-            self.program.textures.push(texture);
-            self.program.textures.len() - 1
-        });
+        // Four bits for each axis, or eight. `TLD4` can have an offset for each of its four texels instead, which is refused.
+        let offset_bits = if instruction.op() == Code::Tld4 { 8 } else { 4 };
+        let has_offsets = match instruction.value(Field::TexelOffsets).unwrap_or(0) {
+            0 => false,
+            1 if !is_cube => true,
+            _ => return Err(error()),
+        };
+        let depth = instruction.flag(Field::Depth);
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
 
-        let mut arguments = vec![self.plain(instruction, Field::A, 0)?];
-        if has_level {
-            arguments.push(self.plain(instruction, Field::A, 1)?);
+        let first = axes + usize::from(is_array);
+        let rest = [bound.is_none(), has_level, has_offsets, depth];
+        let all = first + rest.iter().filter(|&&is| is).count();
+        let is_halved = instruction.flag(Field::Scalar) && all <= 4;
+        let in_a = if is_halved { all.div_ceil(2) } else { first };
+        let mut operands = Operands { values: Vec::new(), next: 0 };
+        for at in 0..all {
+            let (field, at) = if at < in_a { (Field::A, at) } else { (Field::B, at - in_a) };
+            operands.values.push(self.plain(instruction, field, at as u8)?);
         }
-        arguments.push(self.plain(instruction, Field::B, 0)?);
-        if !has_level && how != Sampling::Automatic {
+
+        let layer = is_array.then(|| operands.take());
+        let mut arguments: Vec<Value> = (0..axes).map(|_| operands.take()).collect();
+        arguments.extend(layer);
+        let handle = match bound {
+            None => Some(operands.take()),
+            Some(value @ isa::Value::Uniform(_)) => self.register(value, 0),
+            Some(_) => None,
+        };
+        if has_level {
+            arguments.push(operands.take());
+        } else if matches!(how, Sampling::Level | Sampling::Texel) {
             arguments.push(self.number(0));
         }
-        // The first two components go to one place and the others to another, if there is one.
-        let mask = instruction.value(Field::Components).unwrap_or_default();
-        let mut values = Vec::new();
-        for component in (0..4).filter(|component| mask >> component & 1 != 0) {
-            let sample = Op::Sample { texture: at as u16, how, component };
-            values.push(self.emit(sample, &arguments));
+        let mut offsets = [0_i8; 3];
+        if has_offsets {
+            let packed = operands.take();
+            // Hosts take only numbers that are known.
+            let packed = self.program.constant(packed).ok_or_else(error)?;
+            for (axis, offset) in offsets.iter_mut().enumerate().take(axes) {
+                let above = 32 - offset_bits * (axis as u32 + 1);
+                *offset = ((packed << above) as i32 >> (32 - offset_bits)) as i8;
+            }
         }
+        if depth {
+            arguments.push(operands.take());
+        }
+
+        let texture = self.bound(instruction, bound, handle, environment)?;
+        let texture = self.texture_number(Texture { kind, depth, ..texture });
+        let components = self.components(instruction);
+        if depth && !matches!(how, Sampling::Gather(_)) && components != [0] {
+            return Err(error());
+        }
+        let values = components
+            .into_iter()
+            .map(|component| {
+                let sample = Op::Sample { texture, how, component, offsets };
+                self.emit(sample, &arguments)
+            })
+            .collect();
+        self.write_components(instruction, values)
+    }
+
+    /// `TXQ.DIMENSION`: width, height, depth or layers, and how many levels there are. The level is in A.
+    pub(super) fn texture_size(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        if instruction.named(Field::Operation) != Some("DIMENSION") {
+            return Err(error());
+        }
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
+        let (handle, level) = match bound {
+            None => {
+                (Some(self.plain(instruction, Field::A, 0)?), self.plain(instruction, Field::A, 1)?)
+            }
+            Some(value) => {
+                let handle = match value {
+                    isa::Value::Uniform(_) => self.register(value, 0),
+                    _ => None,
+                };
+                (handle, self.plain(instruction, Field::A, 0)?)
+            }
+        };
+        let texture = self.bound(instruction, bound, handle, environment)?;
+        let (axes, is_array) = texture.kind.axes();
+        let is_cube = matches!(texture.kind, TextureKind::Cube | TextureKind::CubeArray);
+        let axes = if is_cube { 2 } else { axes };
+        let texture = self.texture_number(texture);
+        let mut values = Vec::new();
+        for component in self.components(instruction) {
+            // Where the host's answer has it. What the console gives for an axis that a texture does not have is not known,
+            // nor whether it counts the faces of cubes in an array.
+            let place = match component {
+                3 => 3,
+                2 if is_array && !is_cube => axes as u8,
+                axis if usize::from(axis) < axes => axis,
+                _ => return Err(error()),
+            };
+            values.push(self.emit(Op::TextureSize { texture, place }, &[level]));
+        }
+        self.write_components(instruction, values)
+    }
+
+    /// The texture that an instruction names. Its handle has to come from a known place in a constant buffer.
+    fn bound(
+        &self,
+        instruction: &Instruction,
+        bound: Option<isa::Value>,
+        handle: Option<Value>,
+        environment: &mut dyn Environment,
+    ) -> Result<Texture, Error> {
+        let place = match (bound, handle) {
+            (Some(isa::Value::Constant { bank, offset }), _) => Some((bank, offset)),
+            (_, Some(handle)) => match self.program.op(handle) {
+                Op::LoadConstant { bank } => self
+                    .program
+                    .constant(self.program.arguments(handle)[0])
+                    .and_then(|offset| Some((bank, u16::try_from(offset).ok()?))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((bank, offset)) = place else {
+            let at = self.offset;
+            return Err(Error::Other(format!(
+                "the handle of {instruction} at {at:#x} does not come straight from a constant buffer"
+            )));
+        };
+        let Some((kind, texel)) = environment.texture_in(bank.into(), offset.into()) else {
+            let at = self.offset;
+            return Err(Error::Other(format!(
+                "the shader reads a texture at {at:#x}, and c[{bank:#x}][{offset:#x}] has none"
+            )));
+        };
+        if kind == TextureKind::Buffer {
+            return Err(unsupported(self.offset, instruction));
+        }
+        Ok(Texture { bank, offset, kind, texel, depth: false })
+    }
+
+    fn texture_number(&mut self, texture: Texture) -> u16 {
+        // A depth that is compared is read as a float, whatever else is known of it.
+        let texel = if texture.depth { TexelKind::Float } else { texture.texel };
+        let texture = Texture { texel, ..texture };
+        let known = self.program.textures.iter().position(|other| *other == texture);
+        known.unwrap_or_else(|| {
+            self.program.textures.push(texture);
+            self.program.textures.len() - 1
+        }) as u16
+    }
+
+    /// Which components an instruction gives.
+    fn components(&self, instruction: &Instruction) -> Vec<u8> {
+        let mask = instruction.value(Field::Components).unwrap_or_default();
+        (0..4).filter(|component| mask >> component & 1 != 0).collect()
+    }
+
+    /// The first two components go to one place, and the others to another.
+    fn write_components(
+        &mut self,
+        instruction: &Instruction,
+        mut values: Vec<Value>,
+    ) -> Result<(), Error> {
         let second = match instruction.source(Field::Destination2).map(|source| source.value) {
             Some(isa::Value::Register(255)) | None => None,
             Some(isa::Value::Register(number)) => Some(usize::from(number)),

@@ -1,8 +1,7 @@
 # The graphics processor's front end
 
-The part of the graphics processor that reads command lists, up to the calls of a renderer. It is in
-`crates/nx2-gpu`. Drawing itself is not there yet: draws, clears, compute launches and copies of images are found
-and counted, and nothing does them.
+The part of the graphics processor that reads command lists, up to the calls of a renderer (`Renderer` in
+`crates/nx2-gpu`). It does not draw: a renderer does, and the null renderer only counts what it is asked.
 
 ## Where the facts are from
 
@@ -21,9 +20,8 @@ and counted, and nothing does them.
 - A GPFIFO entry has an address, a size in words, and an opcode when the size is zero.
 - A header has a method, a subchannel, a count and a form: counting up, counting up once, not counting, a value in the
   header itself, the end of the entry, and two old forms. The masks of subdevices are not understood, and are counted.
-- A method whose values are not all in one entry goes on in the next, wherever that is in memory. Mario Kart World
-  does this 1,008 and 2,234 times in the two recordings below. The next entry had exactly the missing values, or fewer
-  and then others followed, and never more.
+- A method whose values are not all in one entry goes on in the next, wherever that is in memory. Lists were seen to do
+  this, with the missing values and never more in the next entry.
 - A subchannel has the class that `SET_OBJECT` gives it. Methods below `0x100` are the channel's own on each subchannel.
 
 A channel stops at a semaphore or a syncpoint whose value is not there, and no word behind it is looked at. Others
@@ -36,23 +34,36 @@ and Lichii compares without going around.
 ## Engines
 
 - Semaphores of one, two and four words, with their reductions. The time in them only counts up. It is no real time.
-- Uploads out of a list, constants, and copies from linear memory to linear memory are written to memory. Uploads and
-  copies of images are counted.
+- Uploads out of a list, constants, and copies from linear memory to linear memory are written to memory. Copies and blits
+  go to the renderer first. What it leaves of images is counted, and so are uploads to images.
 - Macros run in `mme.rs`, with their reads and writes of memory. The compute class uses the programs of the 3D class
   until it loads its own (from Lichii).
 - Compute launches wait for what they depend on and write their releases (`qmd.rs`). What the actions do to the
   counter, the third release, and that a release with bit 19 never makes a value smaller are Lichii's findings.
-- Reports of counters, such as how many samples passed, write 1. This is a guess that draws the most. A renderer has
-  to give the real number.
+- Reports of counters, such as how many samples passed, come from the renderer. The null renderer writes 1, so that what
+  depends on them is drawn. No call says yet when a counter starts at zero again.
 - Falcon method `0x2310` puts 1 into scratch register `0x3400`, which macros wait for (from Lichii).
 
 A method that the class's header has no name for, and every use that is not understood, is counted by its name and
 number. `--strict` stops at the first.
 
-A queue of Mario Kart World has two pages for its progress. Its compute launches and 3D semaphores write the first
-page, which channels wait on, and the channel's own semaphores write other counters into the second. In the two
-recordings below each such release is one higher than the one before it, and no channel waits for a value of the first
-page that they do not reach. Lichii copies the second page to the first. That is not needed here, and not done.
+Memory that a game gives a queue for its progress can have two pages. Compute launches and 3D semaphores then write the
+first page, which channels wait on, and the channel's own semaphores write other counters into the second. So
+nothing is copied between the two, as Lichii does.
+
+## Calls of a renderer
+
+- A draw is handed on when its number of vertices is written between a begin and an end. Draws that a list repeats for
+  the next instance are one call with more instances, as long as nothing else changes between them. The first
+  instance of a call is the base out of the register plus the number of instances before it.
+- Registers are in groups by their names in the header (`state.rs`). One that is not known to belong to one group
+  counts as a change of all of them, except for orders and for values that calls have themselves.
+- Constant buffers are found through the group that a stage is bound to. The slots of task and mesh programs are from
+  Lichii. For a compute launch they are in the QMD.
+- Before the front end reads memory it asks the renderer for what the card wrote there. A channel that waits has the
+  renderer finish its work first, and looks again.
+- A syncpoint goes up when the work before it is done.
+- Draws and clears that a condition switches off are not handed on. A list can do that for single clears.
 
 ## Address spaces
 
@@ -84,34 +95,20 @@ the kind and a reserved word, the size as 64 bits, and the contents. All numbers
 
 A file without its End is cut off, and the reader says so.
 
-## What was checked
+## How it was checked
 
-Two recordings of Mario Kart World, 30 presents each, made by Lichii while the game loads and in its opening:
-
-| | Loading | Opening |
-|---|---|---|
-| Submits | 187 | 218 |
-| Words | 801,797 | 7,132,127 |
-| Macro calls | 103,278 | 1,133,626 |
-| Clears | 385 | 961 |
-| Compute launches with work | 910 | 3,403 |
-| Draws, repeats for the next instance not counted | 2,650 | 57,015 |
-
-- Records, submits, entries, words, macro calls and the methods of each class are the same as in a count by a separate
-  script that reads the lists and runs nothing.
-- Every present's fences are reached, and no channel waits at the end.
-- Clears are the same as in Lichii's own replay of both. Compute launches are the same in the opening, and Lichii has 926
-  while loading. Lichii has more draws: 2,828 and 58,654. Shaders do not run here, so the numbers that they
-  leave in memory for later draws and launches are missing. That this is the whole difference is not shown.
-
-- Lichii's generated recording of 1,200 draws and 12 clears has 1,200 pairs of a begin and an end here, and 12 clears. The
-  draws count as empty: the generator sets the number of vertices before the begin, and the front end draws what is set
-  between the two.
+- Two long recordings of a game's scenes, and Lichii's generated ones, run to their end. Every present's fences are
+  reached, and no channel waits at the end.
+- The numbers of records and submits are those of a separate reader of the format. The numbers of entries, words, macro
+  calls and methods of each class are those of a separate script that only parses the lists.
+- The numbers of clears are those of Lichii's own replay. Those of draws are not compared with its reference mode yet.
+- The calls of the null renderer are the draws, clears and launches that were counted.
+- The tests make their own lists.
 
 ## What is missing
 
 - Three registers of the 3D class have no name in the header: `0xf74`, `0xf7c` and `0xf80`.
-- Some semaphores are written to address 0, where nothing is mapped: 154 and 424 times. Why is not known.
-- Conditions on draws (`SET_RENDER_ENABLE`) are counted, and not looked at.
+- Some semaphores are written to address 0, where nothing is mapped. What the console does then is not known.
+- Values of root tables, conditions on compute launches, and draws whose size transform feedback or `DRAW_ZERO_INDEX` gives.
 - Interrupts, faults, and entries with a condition.
-- 2D blits, fills, and images in block-linear memory.
+- Uploads to images, and copies of images when the renderer does not do them.

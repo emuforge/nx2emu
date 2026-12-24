@@ -97,12 +97,14 @@ pub enum Quad {
 pub enum Sampling {
     /// The level comes from how the coordinates change between pixels.
     Automatic,
-    /// The same, and the last argument is added to it.
+    /// The same, and an argument is added to it.
     Bias,
-    /// The last argument is the level.
+    /// An argument is the level.
     Level,
-    /// The coordinates are a texel's whole numbers, and the last argument is the level.
+    /// The coordinates are a texel's whole numbers, and an argument is the level.
     Texel,
+    /// One component, with this number, of the four texels that a linear filter would mix.
+    Gather(u8),
 }
 
 /// A texture that a program uses, by the place of its handle.
@@ -116,6 +118,8 @@ pub struct Texture {
     pub kind: TextureKind,
     /// What its texels are.
     pub texel: TexelKind,
+    /// Whether it is compared with a depth.
+    pub depth: bool,
 }
 
 /// Where memory is.
@@ -340,11 +344,20 @@ pub enum Op {
         /// At the middle of the part of the pixel that is covered.
         centroid: bool,
     },
-    /// A component of a texture's value, by the texture's number in the program. Arguments: x, y, and what `how` says.
+    /// A component of a texture's value, by the texture's number in the program. Arguments: the coordinates, the layer as a
+    /// whole number, the level or what is added to it, and what a depth is compared with. Each is there if it applies.
     Sample {
         texture: u16,
         how: Sampling,
         component: u8,
+        /// Added to the coordinates, in texels.
+        offsets: [i8; 3],
+    },
+    /// A texture's size at the level that is the argument, by the axis, with the layers behind the axes. 3 is the number
+    /// of levels.
+    TextureSize {
+        texture: u16,
+        place: u8,
     },
     /// Arguments: the value, and whether it happens.
     Export(Output),
@@ -399,6 +412,7 @@ impl Op {
             Self::Quad(_)
                 | Self::Attribute { .. }
                 | Self::Sample { .. }
+                | Self::TextureSize { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -594,6 +608,7 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Quad(_)
         | Op::Attribute { .. }
         | Op::Sample { .. }
+        | Op::TextureSize { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }
