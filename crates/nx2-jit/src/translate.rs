@@ -219,8 +219,8 @@ pub fn can(op: Op, word: u32) -> bool {
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
         _ if ATOMIC.contains(&op) => true,
-        // Without a translation, a block calls the interpreter's function.
-        _ => is_vector(op),
+        // Without a translation, a block calls the interpreter's function. It has none for accesses to memory.
+        _ => is_vector(op) || vector::can(op, word),
     }
 }
 

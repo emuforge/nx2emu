@@ -169,6 +169,29 @@ fn six_cores_see_changed_code() {
     });
 }
 
+/// Accesses with vector registers do not leave generated code.
+#[test]
+fn vector_accesses_are_translated() {
+    // ldr q0, [x0]; ldp q1, q2, [x0]; ldr s3, [x0, #4]; ldr d4, [x0], #8; ldur q5, [x0, #-8]; str q0, [x0, x1];
+    // ld1 {v6.4s}, [x0]; stp d1, d2, [x0]; brk #0
+    let code = [
+        0x3dc0_0000,
+        0xad40_0801,
+        0xbd40_0403,
+        0xfc40_8404,
+        0x3cdf_8005,
+        0x3ca1_6800,
+        0x4c40_7806,
+        0x6d00_0801,
+        0xd420_0000,
+    ];
+    let jit = jit();
+    let mut t = at(CODE);
+    (t.x[0], t.x[1]) = (DATA, 64);
+    assert_eq!(jit.core(&space_with(&code), Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
+    assert_eq!(jit.counts().interpreted(), []);
+}
+
 /// The flags are overwritten behind the jump, but not before a load that faults.
 #[test]
 fn a_fault_behind_a_jump_shows_the_flags() {
