@@ -7,6 +7,7 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 
 - [The processor](processor.md): what the interpreter does, and how it is checked
 - [Game files](game-files.md): `.nx`, `.nup`, `main.npdm` and NSO
+- [ZBIC](zbic.md): how the packed segments of newer games differ from Zstandard
 - [The services](services.md): each interface with its commands, and what the answers rest on
 - [Saves](saves.md): how they are kept, and what a commit does
 - [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked
