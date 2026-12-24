@@ -35,7 +35,8 @@ impl Format {
 pub fn can(op: Op, word: u32) -> bool {
     use Op::{
         CvtfInt, FabsScalar, FaddScalar, Fcmp, Fcsel, Fcvt, FcvtInt, FdivScalar, FmaddScalar,
-        FmovGen, FmovImm, FmovReg, FmulScalar, FnegScalar, FnmulScalar, FsqrtScalar, FsubScalar,
+        FmovGen, FmovImm, FmovReg, FmulScalar, FnegScalar, FnmulScalar, FrintScalar, FsqrtScalar,
+        FsubScalar,
     };
     let half = bits(word, 22, 2) == 3;
     match op {
@@ -53,11 +54,12 @@ pub fn can(op: Op, word: u32) -> bool {
         | FdivScalar | FsqrtScalar | FmaddScalar | Fcmp | Fcsel | FmovImm => !half,
         FmovGen => bits(word, 22, 2) != 3,
         Fcvt => !half && bits(word, 15, 2) < 2,
-        // Unsigned numbers of 64 bits do not fit the host's instruction.
-        CvtfInt => !half && !(bit(word, 16) && bit(word, 31)),
-        // FCVTZS
-        FcvtInt => !half && bits(word, 16, 5) == 0b11000,
-        Op::Cvtf => bits(word, 21, 3) == 1 && !bit(word, 29),
+        CvtfInt => !half,
+        // Not away from zero for the half, which the host does not have.
+        FcvtInt => !half && bits(word, 16, 3) < 2,
+        FrintScalar => !half && bits(word, 15, 3) != 4,
+        // Of one number, or of signed ones.
+        Op::Cvtf => !bit(word, 20) && (bit(word, 28) || !bit(word, 29)),
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fmla | Op::Fmls => bit(word, 21),
         Op::FmulElement | Op::FmlaFmlsElement => bit(word, 23),
         Op::Logic => !bit(word, 29) || bits(word, 22, 2) == 0,
@@ -512,12 +514,20 @@ impl Block {
             Op::CvtfInt => {
                 let mut from = general.unwrap_or_else(|| self.x(31, RAX));
                 let mut long = bit(word, 31);
-                if bit(word, 16) {
+                if bit(word, 16) && long {
+                    // The upper half of these does not fit the host's instruction.
+                    self.rr(true, 0x85, from, from);
+                    self.code.extend([0x79, 1, 0xf4]); // JNS and HLT
+                } else if bit(word, 16) {
                     self.mov(false, RAX, from);
                     (from, long) = (RAX, true);
                 }
                 self.sse(0, false, 0x0f57, 0, 0);
                 self.sse(scalar, long, 0x0f2a, 0, from);
+            }
+            Op::FcvtInt if bits(word, 16, 5) != 0b11000 => {
+                self.integer_of(word, f);
+                return;
             }
             Op::FcvtInt => {
                 let long = bit(word, 31);
@@ -531,6 +541,35 @@ impl Block {
                 self.mov(true, to, RAX);
                 return;
             }
+            Op::FrintScalar => {
+                self.number_of(0, n, f);
+                // Even, up, down, zero, and twice the mode of FPCR, which is even. Only FRINTX says that it was not exact.
+                let mode = [8, 10, 9, 11, 0, 0, 0, 8][bits(word, 15, 3) as usize];
+                self.round(f, 0, 0, mode);
+                self.check_number(f);
+            }
+            Op::Cvtf if bit(word, 28) || f == Double => {
+                let unsigned = bit(word, 29);
+                self.sse(0, false, 0x0f57, 0, 0);
+                self.rm(
+                    0,
+                    wide || !unsigned,
+                    if wide || unsigned { 0x8b } else { 0x63 },
+                    RAX,
+                    Self::v(n, 0),
+                    false,
+                );
+                if wide && unsigned {
+                    self.rr(true, 0x85, RAX, RAX);
+                    self.code.extend([0x79, 1, 0xf4]); // JNS and HLT
+                }
+                self.sse(scalar, true, 0x0f2a, 0, RAX);
+                if !bit(word, 28) {
+                    self.sse(0, false, 0x0f57, 1, 1);
+                    self.rm(0xf2, true, 0x0f2a, 1, Self::v(n, 8), false);
+                    self.sse(0x66, false, 0x0f6c, 0, 1); // PUNPCKLQDQ
+                }
+            }
             Op::Cvtf => {
                 let one = bit(word, 28);
                 let size = if one { 4 } else { 8 << bits(word, 30, 1) };
@@ -540,6 +579,42 @@ impl Block {
             _ => self.vectors(op, word, f, vector),
         }
         self.set_v(d, 0);
+    }
+
+    /// ROUNDSS and ROUNDSD. `mode` is 0 for even, 1 down, 2 up and 3 zero, and 8 more without the flag for an inexact result.
+    fn round(&mut self, f: Format, to: Reg, from: Reg, mode: u8) {
+        self.code.extend([0x66, 0x0f, 0x3a, if f == Double { 0x0b } else { 0x0a }]);
+        self.code.extend([0xc0 | to << 3 | from, mode]);
+    }
+
+    /// FCVTNS and its relatives. What does not fit is for the interpreter, before a flag is set that only the host sets.
+    fn integer_of(&mut self, word: u32, f: Format) {
+        let (d, n) = (bits(word, 0, 5), bits(word, 5, 5));
+        let (long, unsigned) = (bit(word, 31), bit(word, 16));
+        let (scalar, wide) = (f.scalar(), f == Double);
+        self.number_of(0, n, f);
+        self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
+        if unsigned && long {
+            self.sse(0x66, wide, 0x0f7e, 1, RAX);
+            // The number 2^63, below which are all that are neither negative nor too large.
+            self.number(RCX, if wide { 0x43e0 << 48 } else { 0x5f00 << 16 });
+            self.rr(wide, 0x3b, RAX, RCX);
+            self.code.extend([0x72, 1, 0xf4]); // JB and HLT
+        }
+        self.sse(scalar, long || unsigned, 0x0f2c, RAX, 1);
+        if !unsigned {
+            self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
+            self.rr(long, 0x3b, RAX, RCX);
+            self.code.extend([0x75, 1, 0xf4]); // JNE and HLT
+        } else if !long {
+            self.mov(true, RCX, RAX);
+            self.shift(true, 5, RCX, 32);
+            self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+        }
+        // For the flag of an inexact result.
+        self.sse(scalar, true, 0x0f2c, RDX, 0);
+        let to = self.result(d);
+        self.mov(true, to, RAX);
     }
 
     /// FADD, FSUB, FMUL, FMLA and FMLS, also with one element for all lanes.

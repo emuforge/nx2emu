@@ -17,6 +17,8 @@ use std::sync::atomic::{Ordering, fence};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
+pub use memory::atomic_access;
+
 use crate::{Cpu, Decoder, Exit, Halt, Op, ThreadContext};
 
 /// A core that runs one instruction after another.

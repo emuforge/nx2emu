@@ -113,8 +113,20 @@ const INSIDE: &[Op] = &[
     Op::Fmls,
     Op::FmulElement,
     Op::FmlaFmlsElement,
+    Op::FrintScalar,
+    Op::Crc32,
+    Op::Cas,
+    Op::Casp,
+    Op::AtomicOp,
+    Op::Ldxr,
+    Op::Ldxp,
+    Op::Stxr,
+    Op::Stxp,
 ];
-const ACCESSES: [Op; 10] = [
+const ACCESSES: [Op; 13] = [
+    Op::Cas,
+    Op::AtomicOp,
+    Op::Ldxr,
     Op::LdStSimdReg,
     Op::LdStSimdUnsigned,
     Op::PairSimd,
@@ -153,6 +165,13 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
                 | Op::LdStSimdUnscaled
                 | Op::LdStSimdUnsigned
                 | Op::PairSimd
+                | Op::Cas
+                | Op::Casp
+                | Op::AtomicOp
+                | Op::Ldxr
+                | Op::Ldxp
+                | Op::Stxr
+                | Op::Stxp
         );
         if loads {
             let base = [20, 21, 22, 23, 31][random.below(5) as usize];

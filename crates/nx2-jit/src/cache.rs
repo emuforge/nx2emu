@@ -5,14 +5,20 @@
 //! that is in it comes to its end, which is at most [`LONGEST`] instructions away, and finds it no more.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use nx2_mem::AddressSpace;
 
 use nx2_cpu::ThreadContext;
 
-use crate::translate::{self, ENTRIES, LONGEST, Place, WORD_BUDGET, WORD_MXCSR, WORD_STACK, WORDS};
+use crate::translate::{
+    self, Atomic, ENTRIES, LONGEST, Place, WORD_ATOMIC, WORD_BUDGET, WORD_MXCSR, WORD_SPACE,
+    WORD_STACK, WORDS,
+};
 
 /// A block has at most two.
 const LINKS: usize = 1 << 21;
@@ -64,6 +70,12 @@ impl Table {
     /// MXCSR for generated code.
     pub fn control(&self) -> &AtomicU64 {
         &self.entries[WORD_MXCSR]
+    }
+
+    /// What atomic accesses are done with. The address space has to be there while the core is inside.
+    pub fn atomic(&self, function: Atomic, space: &AddressSpace) {
+        self.entries[WORD_ATOMIC].store(function as usize as u64, Relaxed);
+        self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
     }
 
     /// The host's stack pointer where generated code returns.

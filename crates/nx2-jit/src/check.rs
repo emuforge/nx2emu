@@ -9,7 +9,7 @@ use nx2_cpu::{Cpu, Exit, Op, ThreadContext, decode};
 use nx2_types::VAddr;
 
 use crate::core::{Back, Core};
-use crate::translate::{bit, bits, sign_extend};
+use crate::translate::{bit, bits, is_arithmetic, sign_extend};
 
 /// The kernel and the graphics processor can write to memory between the two runs. Then the next try is the same in both.
 const TRIES: usize = 5;
@@ -52,9 +52,8 @@ fn block(core: &mut Core, t: &mut ThreadContext, words: &[u32]) -> (Exit, u64) {
     for _ in 0..TRIES {
         let expected = interpret(core, t, words);
         let (mut now, mut budget) = (t.clone(), words.len() as u64);
-        let back = core.run_code(&mut now, &mut budget, None);
-        core.leave();
-        wrong = differences(core, &expected, &back, &now, words.len() as u64 - budget);
+        let exit = generated(core, &mut now, &mut budget);
+        wrong = differences(core, &expected, exit, &now, words.len() as u64 - budget);
         if wrong.is_empty() {
             core.counts.checked.fetch_add(1, Relaxed);
             *t = expected.context;
@@ -64,6 +63,32 @@ fn block(core: &mut Core, t: &mut ThreadContext, words: &[u32]) -> (Exit, u64) {
     }
     let names: Vec<_> = words.iter().filter_map(|&word| decode(word)).collect();
     panic!("the block at {:#x} differs in {}: {names:?}", t.pc, wrong.join(", "));
+}
+
+/// Runs generated code for `budget` instructions, as [`Core`] does it. Without an exit, it handed over an access that the
+/// interpreter can do.
+fn generated(core: &mut Core, t: &mut ThreadContext, budget: &mut u64) -> Option<Exit> {
+    while *budget > 0 {
+        let count = match core.run_code(t, budget, None) {
+            Back::GoOn(_) => 0,
+            Back::Exit(exit) => return Some(exit),
+            Back::Late => *budget,
+            Back::Fault => 1,
+        };
+        core.leave();
+        for _ in 0..count {
+            let arithmetic = core.words(t.pc).first().is_some_and(|&word| is_arithmetic(word));
+            *budget -= 1;
+            let exit = core.interpreter.run(t, 1);
+            if exit != Exit::Preempted {
+                return Some(exit);
+            }
+            if count == 1 && !arithmetic {
+                return None;
+            }
+        }
+    }
+    Some(Exit::Preempted)
 }
 
 fn interpret(core: &mut Core, t: &ThreadContext, words: &[u32]) -> Expected {
@@ -100,17 +125,10 @@ fn take_back(core: &Core, stores: &[Store]) {
 fn differences(
     core: &Core,
     expected: &Expected,
-    back: &Back,
+    exit: Option<Exit>,
     now: &ThreadContext,
     done: u64,
 ) -> Vec<&'static str> {
-    let same_exit = match (back, expected.exit) {
-        (Back::GoOn(_) | Back::Late, Exit::Preempted) | (Back::Fault, Exit::MemoryFault(_)) => true,
-        (Back::Exit(exit), other) => *exit == other,
-        _ => false,
-    };
-    // An instruction that faults is not done yet.
-    let expected_done = expected.done - u64::from(matches!(back, Back::Fault));
     let stores = || {
         expected.stores.iter().all(|store| {
             let mut now = vec![0; store.after.len()];
@@ -119,8 +137,8 @@ fn differences(
     };
     let t = &expected.context;
     [
-        ("the exit", same_exit),
-        ("the count", done == expected_done),
+        ("the exit", exit == Some(expected.exit)),
+        ("the count", done == expected.done),
         ("PC", now.pc == t.pc),
         ("X", now.x == t.x),
         ("SP", now.sp == t.sp),
@@ -176,7 +194,8 @@ fn stored(t: &ThreadContext, word: u32) -> Option<(u64, usize)> {
             let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
             (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
         }
-        Op::Stlr => (0, single),
+        Op::Stlr | Op::Cas | Op::AtomicOp => (0, single),
+        Op::Casp => (0, if bit(word, 30) { 16 } else { 8 }),
         _ => return None,
     };
     Some((base.wrapping_add(offset), size as usize))
