@@ -157,7 +157,7 @@ pub type TextureCacheGPUMap = HashMap<u64, Vec<ImageId>>;
 
 /// The flags of `maxwell3d->dirty` that deleting or scaling an image sets. It happens where the rasterizer has no engine at
 /// hand (`TickFrame`, unmapped memory), so the channel keeps them until the cache next has its engine
-/// (`apply_dirty_render_targets`). Only the texture cache reads these flags.
+/// (`apply_dirty_render_targets`). Outside the cache they are read with `render_targets_dirty`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderTargetsDirty {
     pub render_targets: bool,
@@ -1099,11 +1099,11 @@ pub struct TextureCache {
     pub(super) swizzle_chunk_size: usize,
     pub(super) swizzle_slices_per_batch: u32,
 
-    pub(super) slot_images: SlotVector<Image>,
+    pub slot_images: SlotVector<Image>,
     pub(super) slot_map_views: SlotVector<super::image_base::ImageMapView>,
-    pub(super) slot_image_views: ImageViewSlots<ImageView>,
+    pub slot_image_views: ImageViewSlots<ImageView>,
     pub(super) slot_image_allocs: SlotVector<ImageAlloc>,
-    pub(super) slot_samplers: SlotVector<Sampler>,
+    pub slot_samplers: SlotVector<Sampler>,
     pub(super) slot_framebuffers: SlotVector<Framebuffer>,
     pub(super) slot_buffer_downloads: SlotVector<BufferDownload>,
 
