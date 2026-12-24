@@ -74,6 +74,7 @@ use crate::shader_environment::shader_info::{TextureType, spirv};
 use crate::surface;
 use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
+use crate::texture_cache::image_view_base::ImageViewFlagBits;
 use crate::texture_cache::texture_cache_base::{RasterizerFlush, TextureCache};
 use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID};
 use crate::texture_cache::util as texture_util;
@@ -3062,8 +3063,7 @@ impl RasterizerVulkan {
             return false;
         }
         let view = self.texture_cache.get_image_view(view_id);
-        let is_volume =
-            view.flags.contains(crate::texture_cache::image_view_base::ImageViewFlagBits::Slice);
+        let is_volume = (view.flags & ImageViewFlagBits::Slice).any();
         let clears_all_channels = clear_surface.r() != 0
             && clear_surface.g() != 0
             && clear_surface.b() != 0
@@ -5284,6 +5284,8 @@ impl RasterizerVulkan {
                 .iter()
                 .zip(&self.dynamic_state_mask)
                 .any(|(flag, mask)| *flag && *mask)
+            // The render target flags that deleting or scaling an image left in the texture cache.
+            && !self.texture_cache.render_targets_dirty(channel.maxwell3d)
         {
             return;
         }
