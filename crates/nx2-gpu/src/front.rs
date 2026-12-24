@@ -23,6 +23,7 @@ use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
 use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
+use crate::present_pacer::{Display, PresentPacer};
 use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
@@ -64,7 +65,7 @@ pub struct Refresh(Mutex<Option<OnRefresh>>);
 
 impl Refresh {
     /// Takes another function, or none.
-    pub fn set(&self, f: Option<OnRefresh>, clock: Arc<dyn Clock>) {
+    pub fn set(&self, f: Option<OnRefresh>, clock: Arc<dyn Clock>, display: Arc<Display>) {
         // The thread of the one before ends when nothing has its function any more.
         let mut refresh = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         *refresh = f;
@@ -72,10 +73,10 @@ impl Refresh {
         let f = Arc::downgrade(f);
         let refresh = std::thread::Builder::new().name("refresh".to_owned());
         let thread = refresh.spawn(move || {
-            let start = Instant::now();
-            for number in 1u32.. {
-                let next = Duration::from_secs(1) * number / 60;
-                std::thread::sleep(next.saturating_sub(start.elapsed()));
+            let mut last = display.refresh_before(Instant::now());
+            loop {
+                last = display.refresh_after(last);
+                std::thread::sleep(last.saturating_duration_since(Instant::now()));
                 let Some(f) = f.upgrade() else { return };
                 f(clock.ticks());
             }
@@ -135,6 +136,7 @@ pub struct FrontEnd {
     device_ranges: Arc<DeviceRanges>,
     clock: Arc<dyn Clock>,
     refresh: Refresh,
+    display: Arc<Display>,
 }
 
 impl FrontEnd {
@@ -156,6 +158,7 @@ impl FrontEnd {
             sparse_regions: sparse_regions.clone(),
         };
         let (names, memory) = (Names::new(memory()), memory());
+        let display = Arc::<Display>::default();
         let worker = Worker {
             gpu: Gpu::new(memory, counters.clone(), renderer),
             moved: Instant::now(),
@@ -167,8 +170,9 @@ impl FrontEnd {
             presents: VecDeque::new(),
             shown: 0,
             said: HashSet::new(),
-            start: Instant::now(),
-            until: 0,
+            display: display.clone(),
+            pacer: PresentPacer::default(),
+            due: None,
             released: None,
         };
         let ending = worker.gpu.shared.ending.clone();
@@ -189,6 +193,7 @@ impl FrontEnd {
             device_ranges,
             clock,
             refresh: Refresh::default(),
+            display,
         }
     }
 
@@ -355,8 +360,11 @@ impl GpuPort for FrontEnd {
     fn present(&self, present: Present) {
         self.send(Job::Present(present));
     }
+    fn display(&self) -> Arc<Display> {
+        self.display.clone()
+    }
     fn on_refresh(&self, f: Option<OnRefresh>) {
-        self.refresh.set(f, self.clock.clone());
+        self.refresh.set(f, self.clock.clone(), self.display.clone());
     }
 }
 
@@ -401,9 +409,10 @@ struct Worker {
     shown: u64,
     /// What was logged.
     said: HashSet<String>,
-    start: Instant,
-    /// The refresh from which the next picture may take the place of the last.
-    until: u64,
+    display: Arc<Display>,
+    pacer: PresentPacer,
+    /// When the next picture is shown, once it is ready.
+    due: Option<Instant>,
     /// For the picture that is there.
     released: Option<Call>,
 }
@@ -460,6 +469,13 @@ impl Worker {
             || self.gpu.channels.values().any(|channel| channel.hold.is_some());
         if !is_held && !renderer.has_pending_fences() {
             return None;
+        }
+        // Only the time is waited for.
+        if let Some(due) = self.due
+            && !renderer.has_pending_fences()
+            && self.gpu.channels.values().all(|channel| channel.hold.is_none())
+        {
+            return Some(due.saturating_duration_since(Instant::now()));
         }
         Some(match renderer.is_rasterizer() {
             true if self.moved.elapsed() < POLLS_FAST_FOR => POLL_FAST,
@@ -557,16 +573,29 @@ impl Worker {
         }
     }
 
-    /// Shows the next picture when it is ready and the one before was there long enough.
+    /// Shows the next picture when it is ready and its time has come (`PaceToVblank`, and `Nx2PresentReleaseQueue` for the
+    /// buffer). A picture is free again when the next one is there, as on the console. Lichii frees it at its own deadline.
     fn show(&mut self) -> bool {
-        let refresh = (self.start.elapsed().as_nanos() * 60 / 1_000_000_000) as u64;
         let shared = &mut self.gpu.shared;
         let reached = |fence: &Fence| fence.reached(shared.syncpoints.value(fence.id));
         let ready = |present: &Present| present.fences.iter().all(reached);
-        if refresh < self.until || !self.presents.front().is_some_and(ready) {
+        let Some(present) = self.presents.front().filter(|present| ready(present)) else {
+            return false;
+        };
+        let now = Instant::now();
+        let due = *self.due.get_or_insert_with(|| {
+            let refresh = self.display.refresh_before(now);
+            // A picture that is late is shown now.
+            self.pacer.advance(now, present.interval, refresh).deadline.max(now)
+        });
+        if now < due {
             return false;
         }
+        self.due = None;
         let Some(present) = self.presents.pop_front() else { return false };
+        // The game gets the time when it was due, and not when this thread came to it.
+        let late = now.duration_since(due).as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
+        let shown = self.clock.ticks().saturating_sub(late as u64);
         let translate = |layer: &Layer| {
             let space = shared.spaces.get(self.spaces.get(&layer.space)?)?;
             shared.memory.find(space, layer.address)?.0
@@ -574,11 +603,10 @@ impl Worker {
         nx2_fast_draw::break_(Reason::TickWork, 0);
         shared.renderer.present(&present.layers, &present.fences, &translate);
         self.shown += 1;
-        (present.shown)(self.clock.ticks());
+        (present.shown)(shown);
         if let Some(released) = self.released.replace(present.released) {
             released();
         }
-        self.until = refresh + u64::from(present.refreshes);
         true
     }
 
@@ -810,7 +838,7 @@ mod tests {
             gpu.present(Present {
                 layers: Vec::new(),
                 fences: vec![Fence { id, value: number.min(1) }],
-                refreshes: 1,
+                interval: Duration::from_millis(16),
                 released: Box::new(move || released.send((number, "released")).unwrap_or(())),
                 shown: Box::new(move |_| shown.send((number, "shown")).unwrap_or(())),
             });
@@ -823,6 +851,30 @@ mod tests {
         assert_eq!(order, [(1, "shown"), (0, "released"), (2, "shown"), (1, "released")]);
         drop(gpu);
         assert_eq!(next(), (2, "released"));
+    }
+
+    #[test]
+    fn a_picture_comes_its_own_interval_after_the_last() {
+        let (gpu, _, _, _) = machine();
+        let (send, heard) = channel();
+        let intervals = [0, 80, 0, 160].map(Duration::from_millis);
+        for interval in intervals {
+            let send = send.clone();
+            gpu.present(Present {
+                layers: Vec::new(),
+                fences: Vec::new(),
+                interval,
+                released: Box::new(|| {}),
+                shown: Box::new(move |_| send.send(Instant::now()).unwrap()),
+            });
+        }
+        let next = || heard.recv_timeout(Duration::from_secs(10)).expect("it comes");
+        let shown = intervals.map(|_| next());
+        // The pictures' times count from the refresh before the first one.
+        let least = Duration::from_nanos(16_666_666);
+        assert!(shown[1] - shown[0] >= intervals[1] - least, "{shown:?}");
+        assert!(shown[2] - shown[1] < intervals[1] - least, "{shown:?}");
+        assert!(shown[3] - shown[1] >= intervals[3] - least, "{shown:?}");
     }
 
     #[test]

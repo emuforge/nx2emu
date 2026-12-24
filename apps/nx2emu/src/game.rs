@@ -87,6 +87,8 @@ impl Game {
                 card: Card { cache: Some(cache), ..Card::default() },
                 sound: sound.clone(),
                 times: times.clone(),
+                handheld: false,
+                display: nx2_core::DisplaySettings::default(),
                 on_picture: Arc::new(move || waker.wake()),
             },
         )?;

@@ -24,12 +24,15 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                           [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card-times FROM-TO] [--card NAME] [--validate]
                                           [--cache FOLDER]]
                           [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
+                          [--handheld] [--dock-at SECONDS] [--fps-limit N] [--vsync HZ]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
                                what a player, from 0, holds from a time on, with the bits of the buttons in hex.
                                --times writes when the clock starts and when a picture is handed over.
                                --sound writes a WAV. --threads says at the end what the game's threads wait for.
+                               --handheld starts out of the dock, and --dock-at changes between the two after a time.
+                               --fps-limit holds pictures back, and --vsync is how often the display refreshes (60).
                                --steps writes each draw and launch from picture N on to steps.txt, which is slow,
                                and all programs to the folder programs. --cache keeps what makes the next start faster.
                                --card-times FROM-TO says how long the card took for what between two pictures
@@ -157,12 +160,29 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let mut steps = None;
     let mut card_times = None;
     let mut threads = false;
+    let mut dock_at = None;
     let (mut folder, mut every, mut card, mut inputs) =
         (None, 60, nx2_lichii::Options::default(), None);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
                 machine.strict = true;
+                rest
+            }
+            ["--handheld", rest @ ..] => {
+                machine.handheld = true;
+                rest
+            }
+            ["--dock-at", number, rest @ ..] => {
+                dock_at = Some(number.parse().map_err(|_| USAGE)?);
+                rest
+            }
+            ["--fps-limit", number, rest @ ..] => {
+                machine.display.fps_limit = number.parse().map_err(|_| USAGE)?;
+                rest
+            }
+            ["--vsync", number, rest @ ..] => {
+                machine.display.vsync_hz = number.parse().map_err(|_| USAGE)?;
                 rest
             }
             ["--no-drawing", rest @ ..] => {
@@ -244,7 +264,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
         let log = std::sync::Arc::new(|line: &str| eprintln!("{line}"));
         machine.drawing = Drawing::Card(card, pictures.watcher(), log);
     }
+    let handheld = machine.handheld;
     let mut machine = Machine::load(&title, machine)?;
+    let applet = machine.applet().clone();
     if let Some(file) = inputs {
         let text =
             std::fs::read_to_string(file).map_err(|why| format!("{}: {why}", file.display()))?;
@@ -261,6 +283,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
         while !run.is_finished() {
             if seconds.is_some_and(|limit| start.elapsed() >= Duration::from_secs(limit)) {
                 stop.store(true, Ordering::Relaxed);
+            }
+            if dock_at.is_some_and(|at| start.elapsed() >= Duration::from_secs(at)) {
+                applet.set_docked(handheld);
             }
             std::thread::sleep(Duration::from_millis(5));
         }

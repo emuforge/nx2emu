@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{
-    DeviceRanges, GpuPort, MapFlags, Present, SpaceId, SpaceKind, SparseRegions, SubmitError,
-    Syncpoints, Watcher,
+    DeviceRanges, Display, GpuPort, MapFlags, Present, SpaceId, SpaceKind, SparseRegions,
+    SubmitError, Syncpoints, Watcher,
 };
 use nx2_kernel::ipc::{
     Buffer, Direction, EventId, EventKind, Give, KernelCalls, MemoryId, MemoryKind, Object,
@@ -524,6 +524,7 @@ pub struct FakeGpu {
     /// Others than the counters.
     syncpoints: Option<Arc<dyn Syncpoints>>,
     pub refresher: Mutex<Option<Refresher>>,
+    pub display: Arc<Display>,
     names: Mutex<Table<SpaceKind>>,
     spaces: Mutex<HashMap<SpaceId, FakeSpace>>,
     channels: Mutex<Vec<FakeChannel>>,
@@ -758,6 +759,9 @@ impl GpuPort for FakeGpu {
     }
     fn time(&self) -> u64 {
         0x1234_5678_9abc
+    }
+    fn display(&self) -> Arc<Display> {
+        self.display.clone()
     }
     fn on_refresh(&self, f: Option<Refresher>) {
         *self.refresher.lock().expect("no test failed in it") = f;

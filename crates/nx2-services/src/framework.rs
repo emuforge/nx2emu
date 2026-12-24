@@ -559,6 +559,10 @@ impl Params<'_> {
     pub fn f32(&mut self) -> Result<f32, ResultCode> {
         Ok(f32::from_le_bytes(self.bytes(4)?))
     }
+    /// 64 bits.
+    pub fn u64(&mut self) -> Result<u64, ResultCode> {
+        Ok(u64::from_le_bytes(self.bytes(8)?))
+    }
     /// 64 bits with a sign.
     pub fn i64(&mut self) -> Result<i64, ResultCode> {
         Ok(i64::from_le_bytes(self.bytes(8)?))

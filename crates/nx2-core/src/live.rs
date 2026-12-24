@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nx2_gpu::Frame;
+use nx2_gpu::{Display, DisplaySettings, Frame};
 use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
@@ -23,6 +23,10 @@ pub struct Start {
     pub sound: Arc<dyn SoundOut>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
+    /// It starts out of its dock. [`Live::set_docked`] changes it.
+    pub handheld: bool,
+    /// How often the display refreshes, and the most pictures a second. [`Live::set_display`] changes it.
+    pub display: DisplaySettings,
     /// Called on a thread of the console when there is a new picture. It is short.
     pub on_picture: Arc<dyn Fn() + Send + Sync>,
 }
@@ -32,6 +36,7 @@ pub struct Live {
     shared: Arc<Common>,
     pads: hid::Pads,
     applet: Applet,
+    display: Arc<Display>,
     machine: Option<JoinHandle<()>>,
 }
 
@@ -87,12 +92,15 @@ impl Live {
                 saves: Some(start.saves),
                 sound: Some(start.sound),
                 times: start.times,
+                handheld: start.handheld,
+                display: start.display,
                 cpu: Some(crate::fastest_cpu()),
                 ..Options::default()
             },
         )?;
         let pads = machine.pads().clone();
         let applet = machine.applet().clone();
+        let display = machine.display().clone();
         let of_thread = shared.clone();
         let thread = std::thread::Builder::new().name("machine".into()).spawn(move || {
             let shared = of_thread;
@@ -118,7 +126,7 @@ impl Live {
             }
         });
         let machine = Some(thread.map_err(|why| why.to_string())?);
-        Ok(Self { shared, pads, applet, machine })
+        Ok(Self { shared, pads, applet, display, machine })
     }
 
     fn wish(&self, new: Wish) {
@@ -144,6 +152,11 @@ impl Live {
     /// Puts the console in its dock, or takes it out: the game then draws for a TV or for the console's own screen.
     pub fn set_docked(&self, docked: bool) {
         self.applet.set_docked(docked);
+    }
+
+    /// Sets how often the display refreshes, and the most pictures a second. It counts from the next picture on.
+    pub fn set_display(&self, display: DisplaySettings) {
+        self.display.set(display);
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws
