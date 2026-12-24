@@ -280,7 +280,8 @@ mod tests {
     use super::*;
     use crate::display::DisplaySession;
     use crate::graphics::{Graphics, GraphicsServer};
-    use crate::testing::{AT, Counters, FakeGpu, FakeKernel, Probe};
+    use crate::testing::{AT, Counters, FakeGpu, FakeKernel, Probe, buffer};
+    use nx2_kernel::ipc::Direction;
 
     fn bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -481,10 +482,40 @@ mod tests {
         server.gives(kernel, 423, &bytes(&[1, 0, 0, 0x3000, 0, handle, 0, 0]), &[]);
         server.gives(kernel, 429, &[bytes(&WISH), bytes(&[1, 1])].concat(), &bytes(&[1]));
         display.gives(kernel, 229, &present(1, 0, None), &answer(1, 1));
+        // Two more that a recorder is for: the second takes it over from the first.
+        let times =
+            |display: &mut Probe<DisplaySession>, kernel: &mut FakeKernel, data: [u32; 3]| {
+                let place = [buffer(0x100, 40, Direction::Out, false)];
+                let request = bytes(&[0, 0, 0, 2, 0b101, 0, 3, 0]);
+                display.gives_with(kernel, 53, &request, &place, &bytes(&data));
+                kernel.space.read::<u64>(nx2_types::VAddr(AT + 0x100)).expect("mapped")
+            };
+        let mut recorded = present(1, 0, None);
+        recorded[64] = 3;
+        for picture in [2, 3] {
+            display.gives(kernel, 229, &recorded, &answer(1, picture));
+        }
+        let rest = lock(&gpu.presents).split_off(1);
+        let mut first = Vec::new();
+        for (time, picture) in (77..).zip(rest) {
+            assert_eq!(times(&mut display, kernel, [0, 0, 1]), 0);
+            (picture.shown)(time);
+            first.push(picture.released);
+        }
+        assert_eq!(times(&mut display, kernel, [16, 0, 0]), 78);
+        display.fails(
+            kernel,
+            53,
+            &bytes(&[0, 0, 0, 15, 0, 0, 0, 0]),
+            crate::framework::results::UNKNOWN,
+        );
         drop(display);
         assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (1, 0));
-        let Present { released, .. } = lock(&gpu.presents).pop().expect("one");
+        let Present { released, shown, .. } = lock(&gpu.presents).pop().expect("one");
+        drop(shown);
         released();
-        assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (0, 1));
+        assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (1, 1));
+        first.into_iter().for_each(|released| released());
+        assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (0, 3));
     }
 }
