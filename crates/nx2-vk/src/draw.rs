@@ -600,7 +600,7 @@ impl Draws {
         let pipeline = match self.launches.get(&shader.id) {
             Some(&pipeline) => pipeline,
             None => {
-                let start = Instant::now();
+                let (start, _making) = (Instant::now(), gpu.making.begin());
                 let layouts = [shader.layout];
                 let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
                 // SAFETY: the layout lives as long as the program, which goes last.
@@ -655,7 +655,7 @@ impl Draws {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
         }
-        let start = Instant::now();
+        let (start, _making) = (Instant::now(), gpu.making.begin());
         let layouts: Vec<_> = shaders.iter().flatten().map(|shader| shader.layout).collect();
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
         // SAFETY: the layouts live as long as the programs, which go last.

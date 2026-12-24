@@ -943,3 +943,23 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
         }
     });
 }
+
+#[test]
+fn a_window_does_not_wait_for_a_renderer_that_is_busy() {
+    each_card(&[], |bench| {
+        let pictures = bench.renderer.pictures();
+        let mut state = State::new();
+        state.colour(0, 0, 0xd5, [16, 16, 1], false);
+        bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        bench.renderer.present(&[layer(0, [16, 16], [0; 4], false)], &[], &|_| Some(PAddr(0)));
+        let inner = lock(&bench.renderer.inner);
+        let work = inner.gpu.making.begin();
+        assert!(pictures.read().is_none() && pictures.shared().unwrap().picture.is_none());
+        let (made, making) = pictures.making();
+        assert!(making.is_some() && pictures.failure().is_none());
+        drop(work);
+        assert_eq!(pictures.making(), (made + 1, None));
+        drop(inner);
+        assert!(pictures.read().is_some());
+    });
+}

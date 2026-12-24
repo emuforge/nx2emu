@@ -357,7 +357,7 @@ impl Programs {
         }
         let (kind, set, _) = stages(stage);
         let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
-        let start = Instant::now();
+        let (start, _making) = (Instant::now(), gpu.making.begin());
         let translation = translate(kind, set, &mut notes, &gpu.host);
         crate::count(&mut self.made, start);
         let Notes { asking, answers, program, .. } = notes;
