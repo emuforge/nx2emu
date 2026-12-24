@@ -272,6 +272,23 @@ impl Buffers {
         Ok(words)
     }
 
+    /// Whether the 32 bytes at an address are still those that [`Buffers::words`] gave, by the page's stamp first. A new stamp
+    /// of a page with the same words is noted.
+    pub fn is_still(
+        &mut self,
+        recorder: &mut Recorder,
+        (at, stamp, words): &mut (PAddr, u64, [u32; 8]),
+    ) -> Result<bool, Error> {
+        let range = at.0..at.0 + 32;
+        self.is_back(&range)?;
+        let now = self.stamp(&range);
+        if now == *stamp {
+            return Ok(true);
+        }
+        *stamp = now;
+        Ok(self.words(recorder, *at)? == *words)
+    }
+
     /// A copy of the bytes from `at` on for the commands that are recorded next, which later writes do not change. `size` is
     /// how long the copy is, with zeros behind `bound`. `None` when only the card has some of them.
     pub fn copy(

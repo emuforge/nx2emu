@@ -10,7 +10,7 @@ use std::sync::mpsc::channel;
 
 use nx2_types::{Fence, GpuVa};
 
-use crate::behind::{self, Payload};
+use crate::behind::{self, Patch, Payload};
 use crate::classes::{Class, METHODS};
 use crate::counters::Counters;
 use crate::mme::{self, CODE_WORDS, DATA_WORDS};
@@ -82,6 +82,8 @@ counts! {
     entries "entries",
     /// Words of command lists.
     words "words",
+    /// How often lists were fetched together.
+    fetches "fetches",
     /// Entries that go on with a method that began in the one before.
     carried "carried methods",
     /// Of those, entries that are not behind the one before in memory.
@@ -201,6 +203,9 @@ struct Queued {
     prefetched: bool,
     /// Its words are read from memory, as they may have changed while the channel was stopped.
     fresh: bool,
+    /// The entries before this one were fetched, and what of them is not in memory yet.
+    fetched: usize,
+    patches: Vec<Patch>,
 }
 
 /// A draw that was not handed on yet.
@@ -434,13 +439,39 @@ impl Shared {
         self.read(space, at, &mut bytes).then(|| words(&bytes))
     }
 
-    /// Reads a command list. One that does not wait for the engines is read as it is.
-    fn read_list(&mut self, space: u32, at: u64, count: usize, waits: bool) -> Option<Vec<u32>> {
-        if waits {
-            return self.read_words(space, at, count);
+    /// Has the renderer's bytes of command lists in memory, from the first of `entries` up to one that waits for the engines.
+    /// Those are the lists that the console may fetch ahead. Returns how many, and what is not in memory yet.
+    fn fetch(&mut self, space: u32, entries: &[u64]) -> (usize, Vec<Patch>) {
+        let waits = |&entry: &u64| Entry(entry).waits();
+        let count = entries.iter().skip(1).position(waits).map_or(entries.len(), |at| at + 1);
+        let mut ranges = Vec::with_capacity(count);
+        if let Some(space) = self.spaces.get(&space).filter(|_| self.busy) {
+            for entry in entries[..count].iter().map(|&entry| Entry(entry)) {
+                let (at, size) = (GpuVa(entry.address()), entry.size() as usize * 4);
+                self.memory.parts(space, at, size, |place, part| ranges.push((place, part.len())));
+            }
         }
+        if ranges.is_empty() {
+            return (count, Vec::new());
+        }
+        self.counts.fetches += 1;
+        (count, self.renderer.fetch(&self.memory.physical, ranges))
+    }
+
+    /// Reads a command list that was fetched.
+    fn read_list(&self, space: u32, at: u64, count: usize, patches: &[Patch]) -> Option<Vec<u32>> {
         let mut bytes = vec![0; count * 4];
-        self.read_now(space, at, &mut bytes).then(|| words(&bytes))
+        let is_mapped = self.read_now(space, at, &mut bytes);
+        if let Some(space) = self.spaces.get(&space).filter(|_| !patches.is_empty()) {
+            self.memory.parts(space, GpuVa(at), count * 4, |place, part| {
+                if let Some((_, new)) =
+                    patches.iter().find(|it| (it.0, it.1.len()) == (place, part.len()))
+                {
+                    bytes[part].copy_from_slice(new);
+                }
+            });
+        }
+        is_mapped.then(|| words(&bytes))
     }
 
     /// Writes in order with the renderer's work.
@@ -625,8 +656,17 @@ impl Gpu {
 
     fn push(&mut self, submit: Submit, Work { wait, raise, number, .. }: Work) -> bool {
         let Some(channel) = self.channels.get_mut(&submit.channel) else { return false };
-        let (entry, prefetched, fresh) = (0, false, false);
-        channel.queue.push_back(Queued { submit, wait, raise, number, entry, prefetched, fresh });
+        channel.queue.push_back(Queued {
+            submit,
+            wait,
+            raise,
+            number,
+            entry: 0,
+            prefetched: false,
+            fresh: false,
+            fetched: 0,
+            patches: Vec::new(),
+        });
         true
     }
 
@@ -886,6 +926,11 @@ impl Context<'_> {
             return true;
         }
         let index = queued.entry;
+        let entries = &queued.submit.entries;
+        if index < entries.len() && (index >= queued.fetched || Entry(entries[index]).waits()) {
+            let (count, patches) = self.shared.fetch(channel.space, &entries[index..]);
+            (queued.fetched, queued.patches) = (index + count, patches);
+        }
         let Some(&entry) = queued.submit.entries.get(index) else {
             for (id, count) in std::mem::take(&mut queued.raise) {
                 (0..count).for_each(|_| self.shared.increment(id));
@@ -912,7 +957,7 @@ impl Context<'_> {
         if let Some(words) = copied {
             channel.words.extend_from_slice(words);
         } else if let Some(words) =
-            self.shared.read_list(channel.space, entry.address(), size, entry.waits())
+            self.shared.read_list(channel.space, entry.address(), size, &queued.patches)
         {
             channel.words = words;
         } else {
@@ -1715,6 +1760,7 @@ impl mme::Host for Macro<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use nx2_mem::PhysicalMemory;
@@ -2006,7 +2052,12 @@ mod tests {
     }
 
     /// Looks up a constant buffer of each kind, a mapping and a page kind.
-    struct Looks(Arc<Mutex<Vec<Found>>>);
+    #[derive(Default)]
+    struct Looks {
+        found: Arc<Mutex<Vec<Found>>>,
+        /// Words that are not in memory yet, and where they go.
+        late: HashMap<PAddr, u32>,
+    }
     type Found = (Option<(GpuVa, u32)>, Option<(PAddr, u64)>, u8);
 
     impl Looks {
@@ -2014,7 +2065,7 @@ mod tests {
             let bound = state.constant_buffer(stage, 3);
             assert_eq!(state.constant_buffer(stage, 4), None);
             let at = GpuVa(u64::from(AT) + 0x10);
-            self.0.lock().unwrap().push((bound, state.translate(at), state.page_kind(at)));
+            self.found.lock().unwrap().push((bound, state.translate(at), state.page_kind(at)));
         }
     }
 
@@ -2036,8 +2087,10 @@ mod tests {
         }
         fn wait_for_idle(&mut self) {}
         fn submit(&mut self) {}
-        fn latest(&mut self, _: PAddr, _: &mut [u8]) -> bool {
-            false
+        fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
+            let Some(word) = self.late.get(&at) else { return false };
+            out.copy_from_slice(&word.to_le_bytes());
+            true
         }
         fn flush(&mut self, _: PAddr, _: u64) {}
         fn invalidate(&mut self, _: PAddr, _: u64) {}
@@ -2051,6 +2104,25 @@ mod tests {
         fn read_frame(&mut self) -> Option<crate::Frame> {
             None
         }
+    }
+
+    #[test]
+    fn a_list_behind_one_that_waits_has_what_was_written_before_the_wait() {
+        let mut gpu = gpu();
+        // Memory still has the old words of two lists of one word. Lists that are fetched together ask once.
+        let late = HashMap::from([(PAddr(0x2000), 7), (PAddr(0x3000), 8)]);
+        gpu.shared.renderer = Queue::direct(Box::new(Looks { late, ..Looks::default() }));
+        let first = [bind(), send(0, 0x674, &[0]), vec![1 << 29 | 2 << 16 | 0x80]].concat();
+        put(&gpu, 0x1000, &first);
+        let entry = |at: u32, words: usize| (words as u64) << 42 | u64::from(AT + at);
+        let entries =
+            vec![entry(0x1000, first.len()) | 1 << 63, entry(0x2000, 1), entry(0x3000, 1)];
+        assert!(gpu.submit(Submit { channel: 1, entries, ..Submit::default() }));
+        gpu.shared.busy = true;
+        gpu.run();
+        let registers = &gpu.channels[&1].registers[Class::Threed as usize];
+        assert_eq!((registers[0x80], registers[0x81]), (7, 8));
+        assert_eq!(gpu.shared.counts.fetches, 1);
     }
 
     #[test]
@@ -2126,7 +2198,8 @@ mod tests {
     fn a_renderer_finds_constants_and_memory() {
         let mut gpu = gpu();
         let found = Arc::new(Mutex::new(Vec::new()));
-        gpu.shared.renderer = Queue::direct(Box::new(Looks(found.clone())));
+        gpu.shared.renderer =
+            Queue::direct(Box::new(Looks { found: found.clone(), ..Looks::default() }));
         gpu.shared.spaces.get_mut(&1).unwrap().set_kind(GpuVa(AT.into()), 0x1000, 6);
         let mut qmd = vec![0; 64];
         (qmd[12], qmd[13], qmd[14], qmd[18], qmd[20]) = (4, 1, 1, 0x30, 1 << 3);
@@ -2165,7 +2238,8 @@ mod tests {
     fn a_program_has_its_stages_constants_before_any_are_chosen() {
         let mut gpu = gpu();
         let found = Arc::new(Mutex::new(Vec::new()));
-        gpu.shared.renderer = Queue::direct(Box::new(Looks(found.clone())));
+        gpu.shared.renderer =
+            Queue::direct(Box::new(Looks { found: found.clone(), ..Looks::default() }));
         list(
             &mut gpu,
             1,

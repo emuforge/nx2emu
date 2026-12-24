@@ -3,9 +3,9 @@
 //! The base is Lichii's `video_core/textures/texture.h` with its table of formats.
 
 use ash::vk;
-use nx2_gpu::EngineState;
+use nx2_gpu::{EngineState, ShaderStage};
 use nx2_shader::{TexelKind, TextureKind};
-use nx2_types::GpuVa;
+use nx2_types::{GpuVa, PAddr};
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
@@ -64,16 +64,45 @@ pub fn entry(
     table: Table,
     index: u32,
 ) -> Result<Option<Entry>, Error> {
+    let Some(from) = entry_at(state, buffers, table, index) else { return Ok(None) };
+    buffers.words(recorder, from).map(Some)
+}
+
+/// Where an entry is in memory. `None` when the table does not have it.
+pub fn entry_at(
+    state: &dyn EngineState,
+    buffers: &Buffers,
+    table: Table,
+    index: u32,
+) -> Option<PAddr> {
     let regs = Regs(state.registers());
     if index > regs.get(table as usize + 8) {
-        return Ok(None);
+        return None;
     }
     let at = GpuVa(regs.address(table as usize).0 + u64::from(index) * 32);
-    let Some((from, left)) = state.translate(at) else { return Ok(None) };
-    if left < 32 || !buffers.has(from, 32) {
+    let (from, left) = state.translate(at)?;
+    (left >= 32 && buffers.has(from, 32)).then_some(from)
+}
+
+/// A word of a constant buffer. `None` when it is not in the buffer or not in memory.
+pub fn word(
+    state: &dyn EngineState,
+    recorder: &mut Recorder,
+    buffers: &mut Buffers,
+    (stage, bank, offset): (ShaderStage, u32, u32),
+) -> Result<Option<u32>, Error> {
+    let Some((at, size)) = state.constant_buffer(stage, bank) else { return Ok(None) };
+    if offset.checked_add(4).is_none_or(|end| end > size) {
         return Ok(None);
     }
-    buffers.words(recorder, from).map(Some)
+    let Some((from, left)) = state.translate(GpuVa(at.0 + u64::from(offset))) else {
+        return Ok(None);
+    };
+    if left < 4 || !buffers.has(from, 4) {
+        return Ok(None);
+    }
+    let words = buffers.words(recorder, PAddr(from.0 & !31))?;
+    Ok(Some(words[(from.0 as usize & 31) / 4]))
 }
 
 fn colour(number: u32, component: u32, srgb: bool) -> Option<(vk::Format, vk::Format)> {

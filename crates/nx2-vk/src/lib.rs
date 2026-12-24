@@ -118,6 +118,9 @@ pub struct Images {
     pub largest: Vec<(String, u64)>,
 }
 
+/// More textures or targets than these are not kept of what was found before.
+const MOST_KNOWN: usize = 1 << 14;
+
 /// Counts something that began at `start`.
 fn count(made: &mut (u64, Duration), start: Instant) {
     made.0 += 1;
@@ -143,6 +146,30 @@ struct Telling {
 
 /// An image as a program sees it, and what its texels are.
 type Seen = (targets::Index, View, TexelKind);
+
+/// What a handle names: the tables with their highest indices, both indices, and how the program sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Name {
+    space: u32,
+    tables: [(GpuVa, u32); 2],
+    indices: [u32; 2],
+    kind: TextureKind,
+    compares: bool,
+}
+
+/// What it was found to be, which it is for as long as both entries and the mappings are the same, and no image was dropped.
+struct Known {
+    changes: u64,
+    dropped: u64,
+    /// Where the entries are, the stamps of their pages, and the entries.
+    entries: [(PAddr, u64, textures::Entry); 2],
+    index: targets::Index,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+}
+
+/// The same for a target: the changes, the drops, the image and its shape.
+type KnownSurface = (u64, u64, targets::Index, Shape);
 
 /// An image that a program uses.
 struct ImageUse {
@@ -175,6 +202,9 @@ struct Inner {
     pictures: u64,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
+    /// Textures that were found before, and the same for targets.
+    textures: QuickMap<Name, Known>,
+    surfaces: QuickMap<(u32, Surface, vk::Format), KnownSurface>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
     places: QuickMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
@@ -243,6 +273,8 @@ impl VulkanRenderer {
             pictures: 0,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
+            textures: QuickMap::default(),
+            surfaces: QuickMap::default(),
             places: QuickMap::default(),
             room,
             limits,
@@ -542,6 +574,16 @@ impl Inner {
         format: vk::Format,
         all: impl FnOnce(&Shape) -> bool,
     ) -> Result<Option<targets::Index>, Error> {
+        let mappings = state.mappings();
+        let name = (mappings.space, surface, format);
+        if Regs(state.registers()).samples() == 0
+            && let Some(&(changes, dropped, index, shape)) = self.surfaces.get(&name)
+            && (changes, dropped) == (mappings.changes, self.targets.dropped)
+        {
+            self.targets.used(index);
+            self.refresh(index, all(&shape))?;
+            return Ok(Some(index));
+        }
         let limits = self.gpu.limits;
         let bytes = format::pixel_bytes(format, vk::ImageAspectFlags::COLOR);
         let width = if surface.tiles.pitch != 0 { surface.width / bytes } else { surface.width };
@@ -590,8 +632,15 @@ impl Inner {
         .kept_by(&self.gpu, surface.format);
         let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
         let all = all(&shape);
-        let name = (state.mappings().space, surface.at);
-        let found = self.shaped(shape, place, Some(name), [all, true])?;
+        let place_name = (mappings.space, surface.at);
+        let found = self.shaped(shape, place, Some(place_name), [all, true])?;
+        if let Some(index) = found.filter(|&index| !self.targets.target(index).has_parts()) {
+            if self.surfaces.len() >= MOST_KNOWN {
+                self.surfaces.clear();
+            }
+            let known = (mappings.changes, self.targets.dropped, index, shape);
+            self.surfaces.insert(name, known);
+        }
         if found.is_none() {
             self.say(
                 "graphics card: a target that is mostly without memory is left out".to_owned(),
@@ -1354,15 +1403,8 @@ impl Inner {
         bank: u32,
         offset: u32,
     ) -> Result<Option<u32>, Error> {
-        let Some((at, size)) = state.constant_buffer(stage, bank) else { return Ok(None) };
-        let Some((from, left)) = state.translate(GpuVa(at.0 + u64::from(offset))) else {
-            return Ok(None);
-        };
-        if offset + 4 > size || left < 4 || !self.buffers.has(from, 4) {
-            return Ok(None);
-        }
-        let words = self.buffers.words(&mut self.recorder, PAddr(from.0 & !31))?;
-        Ok(Some(words[(from.0 as usize & 31) / 4]))
+        let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
+        textures::word(state, recorder, buffers, (stage, bank, offset))
     }
 
     /// The memory behind a pointer in a constant buffer, from where the program counts.
@@ -1540,6 +1582,36 @@ impl Inner {
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
         let [texture, sampler] = textures::indices(handle, linked);
+        let mappings = state.mappings();
+        let regs = Regs(state.registers());
+        let name = Name {
+            space: mappings.space,
+            tables: [Table::Textures, Table::Samplers]
+                .map(|table| (regs.address(table as usize), regs.get(table as usize + 8))),
+            indices: [texture, sampler],
+            kind,
+            compares,
+        };
+        // Who is told of each step gets all lines.
+        if self.telling.is_none()
+            && let Some(known) = self.textures.get_mut(&name)
+            && (known.changes, known.dropped) == (mappings.changes, self.targets.dropped)
+        {
+            self.buffers.look();
+            let mut is_same = true;
+            for entry in &mut known.entries {
+                is_same &= self.buffers.is_still(&mut self.recorder, entry)?;
+            }
+            if is_same {
+                let Known { index, view, sampler, .. } = *known;
+                self.targets.used(index);
+                self.refresh(index, false)?;
+                uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
+                let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                return Ok(Ok(Bound::Texture(view, sampler, layout)));
+            }
+            self.textures.remove(&name);
+        }
         let seen = match self.seen(state, texture, kind, [false; 2])? {
             Ok(seen) => seen,
             Err(why) => return Ok(Err(why)),
@@ -1552,8 +1624,10 @@ impl Inner {
         let words = words.unwrap_or_default();
         let through = seen.as_ref().map(|(_, view, texels)| (view, *texels));
         let key = SamplerKey::new(&self.gpu, words, compares, through);
+        let mut found = None;
         let view = match seen {
             Some((index, view, _)) => {
+                found = Some(index);
                 let view = self.targets.target(index).look(&self.recorder, view)?;
                 uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
                 view
@@ -1574,6 +1648,29 @@ impl Inner {
                 sampler
             }
         };
+        // Images with memory in parts can get another place under the same name.
+        if let Some(index) = found.filter(|&index| !self.targets.target(index).has_parts()) {
+            let tables = [(Table::Textures, texture), (Table::Samplers, name.indices[1])];
+            let mut entries = [(PAddr(0), 0, [0; 8]); 2];
+            let mut has_both = true;
+            for (entry, (table, at)) in entries.iter_mut().zip(tables) {
+                match textures::entry_at(state, &self.buffers, table, at) {
+                    Some(from) => {
+                        let words = self.buffers.words(&mut self.recorder, from)?;
+                        *entry = (from, self.buffers.stamp(&(from.0..from.0 + 32)), words);
+                    }
+                    None => has_both = false,
+                }
+            }
+            if has_both {
+                let (changes, dropped) = (mappings.changes, self.targets.dropped);
+                if self.textures.len() >= MOST_KNOWN {
+                    self.textures.clear();
+                }
+                let known = Known { changes, dropped, entries, index, view, sampler };
+                self.textures.insert(name, known);
+            }
+        }
         Ok(Ok(Bound::Texture(view, sampler, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)))
     }
 
