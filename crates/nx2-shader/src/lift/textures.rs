@@ -171,6 +171,57 @@ impl Lift {
         self.write_components(instruction, values)
     }
 
+    /// `TMML`: the level that a sample would take, in steps of 1/256 and 16 bits. The first result is the one that the size
+    /// asks for, with a sign, and the second is one that the texture has. After NAK and Lichii.
+    pub(super) fn texture_level(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        let (kind, count) = match instruction.named(Field::Dimension) {
+            Some("1D") => (TextureKind::D1, 1),
+            Some("2D") => (TextureKind::D2, 2),
+            Some("3D") => (TextureKind::D3, 3),
+            Some("CUBE") => (TextureKind::Cube, 3),
+            _ => return Err(error()),
+        };
+        let components = self.components(instruction);
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
+        if self.stage != Stage::Fragment
+            || instruction.flag(Field::NonDivergent)
+            || components.iter().any(|&component| component > 1)
+        {
+            return Err(error());
+        }
+        let b = instruction.source(Field::B).map(|source| source.value);
+        // Without a handle to hold, B has the second half of the coordinates, if it has anything. After Lichii.
+        let is_halved = bound.is_some() && b != Some(isa::Value::Register(255));
+        let in_a = if is_halved { usize::div_ceil(count, 2) } else { count };
+        let mut arguments = Vec::new();
+        for at in 0..count {
+            let (field, at) = if at < in_a { (Field::A, at) } else { (Field::B, at - in_a) };
+            arguments.push(self.plain(instruction, field, at as u8)?);
+        }
+        let handle = match bound {
+            None => Some(self.plain(instruction, Field::B, 0)?),
+            Some(value @ isa::Value::Uniform(_)) => self.register(value, 0),
+            Some(_) => None,
+        };
+        let texture = self.bound(instruction, bound, handle, environment)?;
+        let texture = self.texture_number(Texture { kind, ..texture });
+        let mut values = Vec::new();
+        for component in components {
+            let is_kept = component == 1;
+            let level = self.emit(Op::TextureLevel { texture, is_kept }, &arguments);
+            let steps = self.with(Op::FloatMul { flush: false }, level, 256.0_f32.to_bits());
+            let steps = self.emit(Op::ToInteger { signed: !is_kept }, &[steps]);
+            values.push(self.with(Op::And, steps, 0xffff));
+        }
+        self.write_components(instruction, values)
+    }
+
     /// The texture that an instruction names. Its handle has to come from a known place in a constant buffer.
     fn bound(
         &self,

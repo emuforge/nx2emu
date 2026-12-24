@@ -302,8 +302,8 @@ struct Gpu {
     /// The device's name.
     name: String,
     is_llvmpipe: bool,
-    /// A driver that was seen to take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)`. See `without_numbers`.
-    mixes_zeros: bool,
+    /// A driver of Mesa's that was seen to have the faults of `said_otherwise`.
+    has_faults: bool,
 }
 
 /// Held while a device is opened or closed: the Vulkan loader (1.4.309) reads its list of instances without a lock.
@@ -404,7 +404,7 @@ impl Gpu {
             && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
             && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
-        let mixes_zeros = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
+        let has_faults = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
         let host = HostProfile {
             subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
@@ -447,7 +447,7 @@ impl Gpu {
         Some(Self {
             name,
             is_llvmpipe,
-            mixes_zeros,
+            has_faults,
             _entry: entry,
             instance,
             device,
@@ -708,22 +708,24 @@ fn one_way_back(spirv: &[u32]) {
     }
 }
 
-/// The same program for a device's compiler that cannot see where 1.0, -1.0 and -0.0 are: each is mixed with a zero that is
-/// computed when the program runs. `None` where it has none of them.
+/// The same program, said so that two faults of Mesa 25.0.7 do not come up. A zero that is computed when the program runs is
+/// mixed into 1.0, -1.0 and -0.0, and each `!` is an exclusive or with a value that is computed too. The module means the
+/// same, so where only this one gives what the evaluator does, the translation is right and the compiler is wrong.
 ///
-/// Mesa 25.0.7 takes `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)` (`nir_opt_algebraic.py`), which gives -0.0 for 0.0, also when the
-/// program only copies the bits. All of Mesa's drivers share this. The two modules mean the same, so where only this one
-/// gives what the evaluator does, the translation is right.
-fn without_numbers(spirv: &[u32]) -> Option<Vec<u32>> {
-    const SHIFT: u32 = 5;
+/// - All of Mesa's drivers take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)` (`nir_opt_algebraic.py`), which gives -0.0 for 0.0, also
+///   when the program only copies the bits.
+/// - The one for Intel's cards reads `a` and `b` of `!(a & b)` where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`), also
+///   when one of them has a new value there.
+fn said_otherwise(spirv: &[u32]) -> Vec<u32> {
     let mut made = spirv[..5].to_vec();
     let mut id = made[3];
     let mut next = || {
         id += 1;
         id - 1
     };
-    let (shift, all, lane, zero) = (next(), next(), next(), next());
-    let (mut hidden, mut place, mut int, mut three) = (Vec::new(), 0, 0, 0);
+    let [shift, nothing, ones] = [5, 0, u32::MAX].map(|value| (next(), value));
+    let [all, lane, zero, yes, full] = [(); 5].map(|()| next());
+    let (mut hidden, mut place, mut int, mut bool, mut three) = (Vec::new(), 0, 0, 0, 0);
     // Inside of the function, and behind its variables.
     let (mut is_inside, mut is_started) = (false, false);
     let mut rest = &spirv[5..];
@@ -731,8 +733,9 @@ fn without_numbers(spirv: &[u32]) -> Option<Vec<u32>> {
         let (words, after) = rest.split_at((first >> 16) as usize);
         rest = after;
         match (first & 0xffff, words) {
-            // The decoration of LocalInvocationId, the types of a word and of three, and a constant.
+            // The decoration of LocalInvocationId, the types that are needed, and a constant.
             (71, &[_, of, 11, 27]) => place = of,
+            (20, &[_, of]) => bool = of,
             (21, &[_, of, 32, 0]) => int = of,
             (23, &[_, of, _, 3]) => three = of,
             (43, &[head, of, constant, value])
@@ -745,25 +748,36 @@ fn without_numbers(spirv: &[u32]) -> Option<Vec<u32>> {
             }
             (54, _) => {
                 is_inside = true;
-                made.extend([4 << 16 | 43, int, shift, SHIFT]);
+                for (constant, value) in [shift, nothing, ones] {
+                    made.extend([4 << 16 | 43, int, constant, value]);
+                }
             }
             // The function's parameters, its first label and its variables.
             (55 | 59 | 248, _) => {}
             _ if is_inside && !is_started => {
                 is_started = true;
+                assert!(place != 0 && bool != 0, "each program reads its lane and compares");
                 made.extend([4 << 16 | 61, three, all, place]);
                 made.extend([5 << 16 | 81, int, lane, all, 0]);
-                made.extend([5 << 16 | 194, int, zero, lane, shift]);
+                made.extend([5 << 16 | 194, int, zero, lane, shift.0]);
+                made.extend([5 << 16 | 170, bool, yes, zero, nothing.0]);
+                made.extend([5 << 16 | 198, int, full, ones.0, zero]);
                 for &(constant, other) in &hidden {
                     made.extend([5 << 16 | 198, int, constant, other, zero]);
                 }
             }
             _ => {}
         }
-        made.extend(words);
+        match (first & 0xffff, words) {
+            (168, &[_, of, result, x]) => made.extend([5 << 16 | 165, of, result, x, yes]),
+            (200, &[_, of, result, x]) if of == int => {
+                made.extend([5 << 16 | 198, of, result, x, full]);
+            }
+            _ => made.extend(words),
+        }
     }
     made[3] = id;
-    (!hidden.is_empty() && place != 0).then_some(made)
+    made
 }
 
 fn first_difference(expected: &[u32], found: &[u32]) -> Option<String> {
@@ -874,7 +888,8 @@ fn compare_all(
     make: impl Fn(&mut Random) -> (String, World) + Sync,
 ) {
     let next = AtomicU32::new(rounds.start);
-    let [unstructured, compared, zeros] = [(); 3].map(|()| AtomicU32::new(0));
+    let [unstructured, compared] = [(); 2].map(|()| AtomicU32::new(0));
+    let faults = Mutex::new(BTreeMap::new());
     let different = Mutex::new(BTreeMap::new());
     let device = Mutex::new(String::new());
     let work = || {
@@ -896,14 +911,11 @@ fn compare_all(
             let Some((gpu, found)) = gpu.as_ref().zip(found) else { continue };
             compared.fetch_add(1, Relaxed);
             if let Some(difference) = first_difference(&expected, &found) {
-                let other = without_numbers(&translation.spirv).filter(|_| gpu.mixes_zeros);
-                let is_mesas = other.is_some_and(|spirv| {
-                    validate(&spirv);
-                    let name = format!("Program {round} from seed {seed}, without numbers");
-                    gpu.run(&translation, &spirv, &world, &name) == expected
-                });
-                if is_mesas {
-                    zeros.fetch_add(1, Relaxed);
+                let spirv = said_otherwise(&translation.spirv);
+                validate(&spirv);
+                let name = format!("Program {round} from seed {seed}, said otherwise");
+                if gpu.has_faults && gpu.run(&translation, &spirv, &world, &name) == expected {
+                    faults.lock().unwrap().insert(round, difference);
                     continue;
                 }
                 keep(seed, round, &text, &world, &translation, [&expected, &found]);
@@ -916,16 +928,20 @@ fn compare_all(
             scope.spawn(work);
         }
     });
-    let [unstructured, compared, zeros] =
-        [unstructured, compared, zeros].map(AtomicU32::into_inner);
+    let [unstructured, compared] = [unstructured, compared].map(AtomicU32::into_inner);
+    let faults = faults.into_inner().unwrap();
     let different = different.into_inner().unwrap();
     eprintln!(
         "{}: {compared} of {} programs from seed {seed} compared, {unstructured} without structure, {} differ, \
-         and {zeros} have another zero by a rule of Mesa's",
+         {} by a fault of Mesa's compiler",
         device.into_inner().unwrap(),
         rounds.len(),
-        different.len()
+        different.len(),
+        faults.len()
     );
+    for (round, difference) in &faults {
+        eprintln!("round {round}, right when it is said otherwise: {difference}");
+    }
     for (round, (difference, _)) in &different {
         eprintln!("round {round}: {difference}");
     }
@@ -1147,7 +1163,10 @@ fn floats() {
             let toward = r.pick(&["RM", "RP", "RZ"]);
             let (name, line) = match r.below(18) {
                 0 => ("FADD", format!("FADD{sat}{ftz} R{to}, {a}, {b}{third}")),
-                1 => ("FMUL", format!("FMUL{sat}{ftz} R{to}, {a}, {b}")),
+                1 => {
+                    let scale = r.pick(&["", "", ".D8", ".D4", ".D2", ".M2", ".M4", ".M8"]);
+                    ("FMUL", format!("FMUL{sat}{ftz}{scale} R{to}, {a}, {b}"))
+                }
                 2 => ("FMUL.DNZ", format!("FMUL.DNZ{sat}{ftz} R{to}, {a}, {b}")),
                 3 => ("FFMA", format!("FFMA{sat}{ftz} R{to}, {a}, {b}, {last}")),
                 4 => ("FFMA.DNZ", format!("FFMA.DNZ{sat}{ftz} R{to}, {a}, {b}, {last}")),
@@ -1156,7 +1175,8 @@ fn floats() {
                 7 => ("FRND", format!("FRND.TO_F32.FROM_F32{round}{ftz} R{to}, {b}")),
                 8 => {
                     let sign = r.pick(&["U", "S"]);
-                    ("F2I", format!("F2I.{sign}.TO_32.FROM_F32{round}{ftz} R{to}, {b}"))
+                    let kind = r.pick(&["U.TO_16", "U.TO_32", "S.TO_32"]);
+                    ("F2I", format!("F2I.{kind}.FROM_F32{round}{ftz} R{to}, {b}"))
                 }
                 9 => ("DIRECTED", format!("FADD.{toward}{ftz} R{to}, {a}, {b}{third}")),
                 10 => ("DIRECTED", format!("FMUL.{toward}{ftz} R{to}, {a}, {b}")),
@@ -1258,6 +1278,49 @@ fn floats() {
 
 /// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
 /// A choice between -1.0 and nothing, as a choice and by a jump. The zero has no sign.
+/// Carries into the upper word, and predicates in a register.
+#[test]
+fn carries_and_predicates() {
+    compare_all(rounds(12), seed(6000), |random| {
+        // An address for random instructions that read, as in `integers`.
+        let output = "IADD3 R2, P0, PT, R1, c[0x0][0x18]";
+        let row = "IADD3 R40, P0, PT, R2, 0x20, RZ, !PT, !PT
+            IADD3.X R41, PT, PT, RZ, R3, RZ, P0, !PT\n";
+        let mut text = START.replace(output, &format!("{row}{output}"));
+        for at in 0..60 {
+            let to = 20 + at % 15;
+            let (a, b, c) = (register(random), any_source(random), register(random));
+            let minus = random.pick(&["", "-"]);
+            let sign = random.pick(&["U32", "S32"]);
+            let (mask, byte) = (random.below(16), random.below(4));
+            let byte = if byte == 0 { String::new() } else { format!(", byte={byte:#x}") };
+            text += &match random.below(6) {
+                0 => format!(
+                    "IMAD.{sign}.X R{to}, PT, {a}, {b}, {minus}{c}, {}\n",
+                    condition(random)
+                ),
+                1 => {
+                    let c = random.pick(&["R4", "R6", "R18", "RZ"]);
+                    format!("IMAD.HI.{sign} R{to}, PT, {a}, {b}, {c}, P0\n")
+                }
+                2 => format!(
+                    "LEA.HI.SX32 R{to}, PT, {a}, {b}, RZ, P0, shift={:#x}\n",
+                    1 + random.below(31)
+                ),
+                3 => format!("R2P {a}, {mask:#x}{byte}\n"),
+                4 => format!("P2R R{to}, {a}, {mask:#x}{byte}\n"),
+                _ => integer_instruction(random, to),
+            };
+            let (x, y) = (4 + random.below(16), 4 + random.below(16));
+            let _ = writeln!(text, "LOP3 R{x}, PT, R{to}, R{y}, RZ, 0x3c, !PT");
+        }
+        text += "P2R R35, RZ, 0xf\n";
+        text += STORE;
+        let world = World::new(program(&text), || random.word());
+        (text, world)
+    });
+}
+
 #[test]
 fn minus_one_or_nothing() {
     let chosen = "SEL R20, RZ, 0xbf800000, P1";
@@ -1273,17 +1336,17 @@ fn minus_one_or_nothing() {
         let first: Vec<u32> = expected.iter().step_by(WORDS).copied().collect();
         assert_eq!(first, [[0; 16], [0xbf80_0000; 16]].concat(), "the evaluator");
         let (Some(gpu), Some(found)) = (&gpu, found) else { continue };
-        let spirv = without_numbers(&translation.spirv).expect("it has -1.0");
+        let spirv = said_otherwise(&translation.spirv);
         validate(&spirv);
-        let other = gpu.run(&translation, &spirv, &world, "Minus one or nothing, without numbers");
-        assert_eq!(other, expected, "{}: without numbers", gpu.name);
+        let other = gpu.run(&translation, &spirv, &world, "Minus one or nothing, said otherwise");
+        assert_eq!(other, expected, "{}: said otherwise", gpu.name);
         let is_right = found == expected;
         eprintln!(
             "{}: -1.0 or nothing is {}",
             gpu.name,
             if is_right { "right" } else { "-1.0 or -0.0" }
         );
-        assert!(is_right || gpu.mixes_zeros, "{}: {found:x?}", gpu.name);
+        assert!(is_right || gpu.has_faults, "{}: {found:x?}", gpu.name);
     }
     eprintln!("{}: minus one or nothing", name_of(gpu.as_ref()));
 }

@@ -131,7 +131,7 @@ fn what_is_not_translated_is_named() {
         "FFMA.RM R0, R0, R0, R0",
         "S2R R0, 0x50",
         "BRX R2, 0x0, PT",
-        "TMML.2D R0, RZ, R2, RZ, mask=0x1",
+        "TXD.2D R0, RZ, PT, R2, RZ, mask=0x1",
     ] {
         let Error::Instruction { offset, name, unknown, .. } =
             refused(&format!("NOP\n{text}\nEXIT PT"))

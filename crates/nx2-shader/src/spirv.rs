@@ -43,6 +43,7 @@ mod op {
     pub const ImageGather: u16 = 96;
     pub const ImageDrefGather: u16 = 97;
     pub const ImageQuerySizeLod: u16 = 103;
+    pub const ImageQueryLod: u16 = 105;
     pub const ImageQueryLevels: u16 = 106;
     pub const Image: u16 = 100;
     pub const TypeArray: u16 = 28;
@@ -380,7 +381,8 @@ impl Writer<'_> {
         let demotes = ops(Box::new(|op| op == Op::Discard));
         let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
         let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
-        let queries = ops(Box::new(|op| matches!(op, Op::TextureSize { .. })));
+        let queries =
+            ops(Box::new(|op| matches!(op, Op::TextureSize { .. } | Op::TextureLevel { .. })));
         // Hosts interpolate all components of a location in one way.
         let mut ways = BTreeMap::new();
         for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
@@ -1078,6 +1080,7 @@ impl Writer<'_> {
             Op::Attribute { place, .. } => self.attribute(place, what),
             Op::Sample { .. } => self.sample(what, &x),
             Op::TextureSize { texture, place } => self.texture_size(texture, place, x[0]),
+            Op::TextureLevel { texture, is_kept } => self.texture_level(texture, is_kept, &x),
             Op::Export(output) => {
                 let (at, kind) = self.output(output);
                 self.only_where(value, x[1], |writer| {
@@ -1313,6 +1316,22 @@ impl Writer<'_> {
             self.emit(op::CompositeExtract, of, &[value, component.into()])
         };
         if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    fn texture_level(&mut self, number: u16, is_kept: bool, x: &[Id]) -> Id {
+        let float = self.float();
+        let (texture, _) = self.load_texture(number);
+        let parts: Vec<Id> = x.iter().map(|&x| self.emit(op::Bitcast, float, &[x])).collect();
+        let place = if let [one] = parts[..] {
+            one
+        } else {
+            let several = self.global(op::TypeVector, &[float, parts.len() as u32]);
+            self.emit(op::CompositeConstruct, several, &parts)
+        };
+        let two = self.global(op::TypeVector, &[float, 2]);
+        let levels = self.emit(op::ImageQueryLod, two, &[texture, place]);
+        let level = self.emit(op::CompositeExtract, float, &[levels, u32::from(!is_kept)]);
+        self.on_ints(op::Bitcast, &[level])
     }
 
     fn texture_size(&mut self, number: u16, place: u8, level: Id) -> Id {

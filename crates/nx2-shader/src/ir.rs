@@ -359,6 +359,12 @@ pub enum Op {
         texture: u16,
         place: u8,
     },
+    /// Which level a sample would take, as a float, from how the coordinates differ in the neighbouring pixels. Arguments: the
+    /// coordinates. With `is_kept`, one that the texture has, and otherwise the one that the size asks for.
+    TextureLevel {
+        texture: u16,
+        is_kept: bool,
+    },
     /// Arguments: the value, and whether it happens.
     Export(Output),
     /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
@@ -413,6 +419,7 @@ impl Op {
                 | Self::Attribute { .. }
                 | Self::Sample { .. }
                 | Self::TextureSize { .. }
+                | Self::TextureLevel { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -609,6 +616,7 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Attribute { .. }
         | Op::Sample { .. }
         | Op::TextureSize { .. }
+        | Op::TextureLevel { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }
