@@ -2787,7 +2787,12 @@ impl RasterizerVulkan {
         if crate::renderer_vulkan::vk_buffer_arena::BufferArena::checks_vertex_reads()
             && !self.mesh_draw
         {
-            pipeline.check_vertex_reads(&self.buffer_cache, &mut self.buffer_cache_runtime);
+            pipeline.check_vertex_reads(
+                &mut self.scheduler,
+                &self.buffer_cache,
+                &mut self.buffer_cache_runtime,
+                channel.maxwell3d,
+            );
         }
         self.scheduler.trace_graphics_pipeline(pipeline.shader_hashes());
         self.trace_draw_hashes = (pipeline.shader_hashes()[1], pipeline.shader_hashes()[5]);

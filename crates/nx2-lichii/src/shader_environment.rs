@@ -1583,7 +1583,7 @@ impl ComputeEnvironment {
 
     fn read_texture_entry(&mut self, handle: u32) -> ShaderResult<TICEntry> {
         let tic = &self.kepler_compute().regs.tic;
-        let linked_tsc = self.kepler_compute().launch_description.linked_tsc() != 0;
+        let linked_tsc = self.kepler_compute().launch_description.linked_tsc();
         self.generic.read_texture_info(tic.address(), tic.limit, linked_tsc, handle)
     }
 }
