@@ -86,7 +86,8 @@ impl Writer<'_> {
             let block = self.id();
             put(&mut self.globals, op::TypeStruct, &[block, four]);
             put(&mut self.decorations, op::Decorate, &[block, 2]);
-            put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, 0]);
+            let start = self.host.push_constants_at;
+            put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, start]);
             self.pushed(block)
         });
         self.render_area = Some(variable);

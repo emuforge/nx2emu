@@ -71,9 +71,10 @@ impl Writer<'_> {
         }
         put(&mut self.globals, op::TypeStruct, &[&[block], &members[..]].concat());
         put(&mut self.decorations, op::Decorate, &[block, 2]);
+        let start = self.host.push_constants_at;
         let offsets = [0, 4 * TEXTURE_WORDS, 4 * (TEXTURE_WORDS + IMAGE_WORDS)];
         for (member, offset) in (0..members.len() as u32).zip(offsets) {
-            put(&mut self.decorations, op::MemberDecorate, &[block, member, 35, offset]);
+            put(&mut self.decorations, op::MemberDecorate, &[block, member, 35, start + offset]);
         }
         let variable = self.pushed(block);
         self.rescaling_words = Some(variable);
