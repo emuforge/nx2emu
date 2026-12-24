@@ -131,7 +131,12 @@ impl Kernel {
         let wake = &*self.wake;
         std::thread::scope(|scope| {
             for (number, cpu) in self.cores.iter_mut().enumerate() {
-                scope.spawn(move || machine::run_core(machine, wake, number, &mut **cpu, stop));
+                std::thread::Builder::new()
+                    .name(format!("core {number}"))
+                    .spawn_scoped(scope, move || {
+                        machine::run_core(machine, wake, number, &mut **cpu, stop);
+                    })
+                    .expect("the system can start a thread");
             }
         });
         machine.lock().expect("no panic under the kernel's lock").stopped.clone()

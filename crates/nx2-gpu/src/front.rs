@@ -46,7 +46,8 @@ impl Refresh {
         *refresh = f;
         let Some(f) = &*refresh else { return };
         let f = Arc::downgrade(f);
-        std::thread::spawn(move || {
+        let refresh = std::thread::Builder::new().name("refresh".to_owned());
+        let thread = refresh.spawn(move || {
             let start = Instant::now();
             for number in 1u32.. {
                 let next = Duration::from_secs(1) * number / 60;
@@ -55,6 +56,7 @@ impl Refresh {
                 f(clock.ticks());
             }
         });
+        thread.expect("the system can start a thread");
     }
 }
 
@@ -109,7 +111,10 @@ impl FrontEnd {
             released: None,
         };
         let (jobs, work) = channel();
-        std::thread::spawn(move || worker.run(&work));
+        std::thread::Builder::new()
+            .name("graphics".to_owned())
+            .spawn(move || worker.run(&work))
+            .expect("the system can start a thread");
         Self { jobs, names: Mutex::default(), counters, clock, refresh: Refresh::default() }
     }
 
