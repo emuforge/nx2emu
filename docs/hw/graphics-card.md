@@ -162,6 +162,21 @@ The driver takes most of the time: far more to make a pipeline than a translatio
 
 `nx2emu-dev replay` prints how long the draws and launches of each picture waited for programs and pipelines (`programs`, in microseconds).
 
+Measured on an Arc A750 with Mesa 25.0.7, whose own cache was off (`MESA_SHADER_CACHE_DISABLE=true`), and a processor with 32 threads. Other programs
+were running at the time. Each is one run.
+
+| | Longest wait of a picture | All waits |
+|---|---|---|
+| Recording of a race, 30 pictures, 493 pipelines: every pipeline made where it is used | 33.5 s | 35.2 s |
+| The same, first start | 18.5 s | 19.5 s |
+| The same, second start | 14 ms | 16 ms |
+| Mario Kart World, the first 85 s, first start | 3.5 s | 18.6 s |
+| The same, second start | 77 ms | 0.16 s |
+
+The 30 pictures of the recording are the same in every case. Most of what is left of its first start is four waits of about 3 s, each for one pipeline that the
+driver takes that long for. Three of these have a program with 150 to 250 KiB of the console's code. The front end waits for bytes from the
+card in between, so that the draws behind are not in the queue yet. Modules that `spirv-opt -O` made smaller by a quarter took as long.
+
 ## Textures that take much
 
 - **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
