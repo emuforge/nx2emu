@@ -564,7 +564,13 @@ impl VulkanRenderer {
         let (draws, dispatches) = rasterizer.frame_dump.counts();
         rasterizer.frame_dump.stop();
         let what = format!("the end, after {draws} draws and {dispatches} launches");
-        (telling.each)(Step { number: telling.number, what, uses: Vec::new(), buffers: Vec::new(), pictures });
+        (telling.each)(Step {
+            number: telling.number,
+            what,
+            uses: Vec::new(),
+            buffers: Vec::new(),
+            pictures,
+        });
     }
 
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.
@@ -829,8 +835,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.flush_all();
     }
 
+    /// For memory that is read by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn flush(&mut self, at: PAddr, size: u64) {
-        self.flush_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.flush_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.flush_region(address, size, CacheType::ALL);
+        }
     }
 
     fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
@@ -946,8 +957,13 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.may_hold_images_or_reports(addr, size)
     }
 
+    /// For memory that was written by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn invalidate(&mut self, at: PAddr, size: u64) {
-        self.invalidate_region(at.0, size, CacheType::ALL);
+        let rasterizer = &mut self.inner().renderer.rasterizer;
+        rasterizer.invalidate_region(at.0, size, CacheType::ALL);
+        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
+            rasterizer.invalidate_region(address, size, CacheType::ALL);
+        }
     }
 
     fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
