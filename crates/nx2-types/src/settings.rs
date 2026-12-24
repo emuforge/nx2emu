@@ -128,7 +128,7 @@ impl Anisotropy {
 pub enum TextureCompression {
     /// Four bytes a pixel, with the exact colours.
     Uncompressed,
-    /// BC1: half a byte a pixel.
+    /// BC1: half a byte a pixel. Where a texture's alpha is below one half, its colour is lost.
     Bc1,
     /// BC3: a byte a pixel.
     #[default]
@@ -136,8 +136,8 @@ pub enum TextureCompression {
 }
 
 impl TextureCompression {
-    /// All, from the best picture to the least memory.
-    pub const ALL: [Self; 3] = [Self::Uncompressed, Self::Bc3, Self::Bc1];
+    /// Those that the app offers. `nx2emu-dev` takes all.
+    pub const ALL: [Self; 2] = [Self::Uncompressed, Self::Bc3];
 }
 
 /// The choices of [`Settings::memory_use`].

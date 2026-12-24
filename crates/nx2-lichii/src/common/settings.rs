@@ -135,6 +135,7 @@ pub struct Values {
     pub gpu_unswizzle_texture_size: GpuUnswizzleSize,
     pub gpu_unswizzle_stream_size: GpuUnswizzle,
     pub gpu_unswizzle_chunk_size: GpuUnswizzleChunk,
+    pub use_asynchronous_shaders: bool,
 }
 
 static DEFAULTS: Values = Values {
@@ -150,6 +151,7 @@ static DEFAULTS: Values = Values {
     gpu_unswizzle_texture_size: GpuUnswizzleSize::Large,
     gpu_unswizzle_stream_size: GpuUnswizzle::Medium,
     gpu_unswizzle_chunk_size: GpuUnswizzleChunk::Medium,
+    use_asynchronous_shaders: true,
 };
 
 /// What the last start chose, or null for [`DEFAULTS`].
@@ -195,6 +197,7 @@ pub fn set_values(settings: &Settings) {
             MemoryUse::Conservative => VramUsageMode::Conservative,
             MemoryUse::Aggressive => VramUsageMode::Aggressive,
         },
+        use_asynchronous_shaders: settings.asynchronous_shaders,
         ..DEFAULTS
     };
     if *values != new {

@@ -43,6 +43,17 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 | `--fps-limit N` | the most pictures a second that the game shows |
 | `--vsync HZ` | how often the display refreshes, 60 by default. A game that counts refreshes runs at another speed with another number |
 
+`boot FILE --frames FOLDER` and `replay TRACE --frames FOLDER` draw, and take the renderer's settings
+([Using nx2emu](using.md#settings)):
+
+| Option | Values, the default first |
+|---|---|
+| `--resolution` | `1`, `1/4`, `1/2`, `3/4`, `5/4`, `3/2`, `2` to `8` |
+| `--anisotropy` | `auto`, `game`, `2`, `4`, `8`, `16` |
+| `--textures` | `bc3`, `bc1`, `exact`. With `bc1` a texture has no colour where its alpha is below one half |
+| `--memory` | `conservative`, `aggressive` |
+| `--wait-for-shaders` | no value: each draw waits for its program |
+
 Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, the graphics
 processor's front end runs the lists and their macros with a renderer that draws and computes nothing
 ([command lists](hw/graphics.md)). Counters, such as how many samples passed, read as 1. What it does not understand is

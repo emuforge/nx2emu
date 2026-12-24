@@ -90,7 +90,7 @@ static SETTINGS: [Setting; 7] = [
         Values::Choice(&["Automatic", "Game", "2x", "4x", "8x", "16x"]),
         0,
     ),
-    card("texture_compression", "Texture compression", Values::Choice(&["Off", "BC3", "BC1"]), 1),
+    card("texture_compression", "Texture compression", Values::Choice(&["Off", "BC3"]), 1),
     card("memory_use", "Graphics memory", Values::Choice(&["Normal", "High"]), 0),
     card("async_shaders", "Don't wait for shaders", Values::Toggle, 1),
 ];

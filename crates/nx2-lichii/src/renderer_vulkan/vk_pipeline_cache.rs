@@ -173,7 +173,6 @@ use crate::vulkan_common::vulkan_wrapper::{self as vkw, VkResult};
 
 /// `Settings::values`, as Lichii has them by default
 mod settings {
-    pub const USE_ASYNCHRONOUS_SHADERS: bool = true;
     pub const USE_VULKAN_DRIVER_PIPELINE_CACHE: bool = true;
     pub const BUILD_ALL_CACHED_SHADERS: bool = false;
     /// `native_async_draws`
@@ -1479,7 +1478,7 @@ impl PipelineCache {
         });
         Self {
             base: ShaderCache::new(Arc::clone(device_memory)),
-            use_asynchronous_shaders: settings::USE_ASYNCHRONOUS_SHADERS,
+            use_asynchronous_shaders: crate::common::settings::values.use_asynchronous_shaders,
             use_vulkan_pipeline_cache,
             vulkan_pipeline_cache_restored: false,
             scheduled_prebuild: None,
