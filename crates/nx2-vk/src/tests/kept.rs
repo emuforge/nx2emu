@@ -1,9 +1,9 @@
 //! Programs that are kept for the next start.
 
-use nx2_gpu::DrawKind;
+use nx2_gpu::{DrawKind, Later, Upcoming};
 
 use super::draws::{
-    COLOURS, CONSTANTS, PROGRAMS, VERTICES, bytes_of, corners, drawing, put_program,
+    COLOURS, CONSTANTS, PROGRAMS, VERTICES, bytes_of, corners, drawing, program, put_program,
 };
 use super::*;
 
@@ -75,5 +75,42 @@ fn programs_of_an_earlier_start_need_no_translation() {
         file.set_len(100).unwrap();
         assert_eq!(start(&[(first, 0.2), (second, 0.4)]), [3, 2]);
         std::fs::remove_dir_all(&folder).unwrap();
+    });
+}
+
+/// What a draw needs is made before it comes, also when its program is only in the command lists yet.
+#[test]
+fn a_draw_that_was_prepared_makes_nothing_new() {
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        let mut header = [0; 32];
+        header[18] = 0xf;
+        let code = program(&pixel(0.4), header);
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.5).concat()));
+        bench.guest.copy_in(PAddr(CONSTANTS + 0x10), &bytes_of(&[0.2, 0.4, 0.6, 0.8]));
+        let kind = DrawKind::Array { first: 0, count: 4 };
+        let draw = Draw { kind, topology: 7, first_instance: 0, instances: 1, inline_indices: &[] };
+        let made = |bench: &Bench| bench.renderer.report().made.map(|(count, _)| count);
+        // The old pixel program is in memory until the new one is written.
+        let mut later = Later::default();
+        later.write(PAddr(PROGRAMS[1]), &code);
+        bench.renderer.prepare(&state, Upcoming::Draw(&draw), &later);
+        assert_eq!(made(bench)[0], 2);
+        bench.renderer.inline_write(PAddr(PROGRAMS[1]), &code);
+        while !bench.renderer.try_draw(&mut state, &draw) {
+            while !bench.renderer.wait(Duration::from_millis(1)) {}
+        }
+        assert_eq!(bench.target(COLOURS, 0, COLOUR)[..4], [102, 102, 153, 204]);
+        assert_eq!(made(bench), [2, 1]);
+        // One that nobody prepared.
+        put_program(&bench.guest, PROGRAMS[1], &pixel(0.2), header);
+        bench.renderer.invalidate(PAddr(PROGRAMS[1]), 0x200);
+        assert!(!bench.renderer.try_draw(&mut state, &draw));
+        assert!(bench.renderer.pictures().making().1.is_some());
+        while !bench.renderer.wait(Duration::from_millis(1)) {}
+        assert!(bench.renderer.pictures().making().1.is_none());
+        assert!(bench.renderer.try_draw(&mut state, &draw));
+        assert_eq!(bench.target(COLOURS, 0, COLOUR)[..4], [51, 102, 153, 204]);
+        assert_eq!(made(bench), [3, 2]);
     });
 }

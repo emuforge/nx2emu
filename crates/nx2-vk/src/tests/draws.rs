@@ -28,12 +28,17 @@ const PIXEL: &str = "
 
 /// Puts a program with its header into memory.
 pub fn put_program(guest: &PhysicalMemory, at: u64, text: &str, header: [u32; 32]) {
+    guest.copy_in(PAddr(at), &program(text, header));
+}
+
+/// A program with its header.
+pub fn program(text: &str, header: [u32; 32]) -> Vec<u8> {
     let mut bytes: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let bits = assemble(line).unwrap_or_else(|error| panic!("{error}")).bits();
         bytes.extend(bits.to_le_bytes());
     }
-    guest.copy_in(PAddr(at), &bytes);
+    bytes
 }
 
 /// The state that a program for the console sets once.

@@ -179,6 +179,8 @@ pub enum Error {
     Call(&'static str, vk::Result),
     /// Only an image has what these bytes should be. They have to be written back first, and then it goes on from the start.
     Drawn(u64, u64),
+    /// The pipeline is not made yet, and the draw did not want to wait for it.
+    Waits,
     /// The card did not finish in time.
     NoAnswer(&'static str, Duration),
     /// There is no memory of the kind that is needed.
@@ -215,6 +217,7 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Self::Waits => write!(f, "a pipeline is not made yet"),
             Self::Call(what, why) => write!(f, "{what} failed: {why}"),
             Self::Drawn(from, to) => write!(f, "only an image has the bytes {from:#x} to {to:#x}"),
             Self::NoAnswer(what, limit) => {
@@ -287,26 +290,42 @@ pub struct MeshLimits {
 #[derive(Default)]
 pub struct Making {
     done: AtomicU64,
-    since: Mutex<Option<Instant>>,
+    /// How many are begun and not ended, and since when there is one.
+    begun: Mutex<(u32, Option<Instant>)>,
 }
 
 impl Making {
+    /// Until [`Making::end`], one is made.
+    pub fn start(&self) {
+        let mut begun = self.begun.lock().unwrap_or_else(PoisonError::into_inner);
+        begun.0 += 1;
+        begun.1.get_or_insert_with(Instant::now);
+    }
+
+    pub fn end(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        let mut begun = self.begun.lock().unwrap_or_else(PoisonError::into_inner);
+        begun.0 -= 1;
+        if begun.0 == 0 {
+            begun.1 = None;
+        }
+    }
+
     /// One is made until the result is dropped.
     pub fn begin(&self) -> impl Drop + '_ {
         struct End<'a>(&'a Making);
         impl Drop for End<'_> {
             fn drop(&mut self) {
-                self.0.done.fetch_add(1, Ordering::Relaxed);
-                *self.0.since.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                self.0.end();
             }
         }
-        *self.since.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.start();
         End(self)
     }
 
     /// How many were made, and for how long the one that is made now is in work.
     pub fn now(&self) -> (u64, Option<Duration>) {
-        let since = *self.since.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, since) = *self.begun.lock().unwrap_or_else(PoisonError::into_inner);
         (self.done.load(Ordering::Relaxed), since.map(|since| since.elapsed()))
     }
 }

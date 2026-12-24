@@ -31,6 +31,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 ## Known gaps and guesses
 
+- A mesh program with textures needs Mesa 25.1 or newer on Intel's cards. With an older one its draw is left out. One such
+  program is known, with one draw in each picture.
+
 The pages in [`docs/hw/`](hw/README.md) name the guesses, each at its place. The larger ones: which address space of the driver
 belongs to which number of the graphics server, what several of the server's constants mean, and memory tagging and
 signed pointers, which are not modelled.

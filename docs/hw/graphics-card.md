@@ -144,6 +144,39 @@ nothing is uploaded, draws share one rendering.
 Guesses: no draw needs to see its own pixels in a target that it reads, an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
+## Programs and pipelines before they are needed
+
+The driver takes most of the time: far more to make a pipeline than a translation takes here.
+
+- **Threads.** Three quarters of the processors, 16 at most, make pipelines. A draw always waits for its own, as what it leaves out could
+  be read much later.
+- **Looking ahead.** When a draw has to wait, the renderer's thread goes through the draws and launches that are still in the queue, translates
+  their programs and has their pipelines made at the same time. It takes the mappings as they are now, and the memory with
+  what the command lists write to it until then. Where that is wrong, a pipeline is made that nobody needs, and the draw waits as before. Draws
+  with a mesh program are not looked at, and nothing looks ahead while a launch waits.
+- **The next start.** `Options::cache` is a folder for one title. `programs` has the translations, with a checksum of the program and
+  the answers that each depends on, and which pipelines there were. All of them are made at the start, in the background.
+  `pipelines` has the driver's own cache. A file from another version of the translator, from another card or with a
+  wrong checksum is begun anew. With two consoles for one title, only the first one keeps something.
+- The app has these folders in `programs/` of its data folder, by the title's number. `nx2emu-dev` has none without `--cache`.
+
+`nx2emu-dev replay` prints how long the draws and launches of each picture waited for programs and pipelines (`programs`, in microseconds).
+
+Measured on an Arc A750 with Mesa 25.0.7, whose own cache was off (`MESA_SHADER_CACHE_DISABLE=true`), and a processor with 32 threads. Other programs
+were running at the time. Each is one run.
+
+| | Longest wait of a picture | All waits |
+|---|---|---|
+| Recording of a race, 30 pictures, 493 pipelines: every pipeline made where it is used | 33.5 s | 35.2 s |
+| The same, first start | 18.5 s | 19.5 s |
+| The same, second start | 14 ms | 16 ms |
+| Mario Kart World, the first 85 s, first start | 3.5 s | 18.6 s |
+| The same, second start | 77 ms | 0.16 s |
+
+The 30 pictures of the recording are the same in every case. Most of what is left of its first start is four waits of about 3 s, each for one pipeline that the
+driver takes that long for. Three of these have a program with 150 to 250 KiB of the console's code. The front end waits for bytes from the
+card in between, so that the draws behind are not in the queue yet. Modules that `spirv-opt -O` made smaller by a quarter took as long.
+
 ## Textures that take much
 
 - **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks

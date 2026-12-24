@@ -139,6 +139,9 @@ impl Replay {
                 let layout = digit.and_then(|digit| digit.to_digit(10));
                 if let Some(layout) = layout {
                     let size = LAYOUTS.get(layout as usize).ok_or("an unknown memory layout")?;
+                    // The first renderer goes before the second comes, as both use the same files.
+                    let none = NullRenderer::new(shared.memory.physical.clone(), drop);
+                    shared.renderer = Queue::direct(Box::new(none));
                     self.gpu = Self::gpu(*size, shared.strict, &mut self.renderer);
                 }
                 1

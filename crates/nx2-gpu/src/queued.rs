@@ -5,12 +5,13 @@
 //! So the renderer sees the state of its call, however far the front end is ahead. Calls that give an answer wait until
 //! everything before them is done.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr};
@@ -19,7 +20,10 @@ use crate::behind::{Behind, Notes, Payload};
 use crate::classes::METHODS;
 use crate::port::Layer;
 use crate::qmd;
-use crate::renderer::{Clear, Copy2d, Dirty, Draw, DrawKind, Frame, Query, QueryKind, Renderer};
+use crate::renderer::{
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, Later, Query, QueryKind,
+    Renderer, Upcoming,
+};
 use crate::space::{Change, Memory, Space};
 use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State};
 
@@ -47,6 +51,21 @@ enum Work {
     /// An action on the launch at an address.
     Signal(u64, u32),
     Copy(Copy2d),
+}
+
+impl Work {
+    fn draw<'a>(&self, bytes: &'a [u8]) -> Option<Draw<'a>> {
+        let Self::Draw { kind, topology, first_instance, instances, indices } = self else {
+            return None;
+        };
+        Some(Draw {
+            kind: *kind,
+            topology: *topology,
+            first_instance: *first_instance,
+            instances: *instances,
+            inline_indices: &bytes[indices.clone()],
+        })
+    }
 }
 
 /// What differs from the state that a mirror has. Ranges are of the words of the [`Chunk`].
@@ -102,12 +121,13 @@ enum Answer {
 /// Calls that go to the thread together, with their data.
 #[derive(Default)]
 struct Chunk {
-    commands: Vec<Command>,
+    commands: VecDeque<Command>,
     words: Vec<u32>,
     bytes: Vec<u8>,
 }
 
 /// An engine's state as it was sent, or as it arrived.
+#[derive(Clone)]
 struct Mirror {
     registers: Vec<u32>,
     constants: Box<Constants>,
@@ -124,6 +144,14 @@ impl Mirror {
             dirty: Dirty::default(),
         }
     }
+}
+
+/// The states that commands change, and those after commands that are still to be done.
+struct Ahead {
+    mirrors: Vec<Mirror>,
+    later: Later,
+    /// How many commands were looked at, of all that ever came.
+    seen: u64,
 }
 
 /// Notes the groups of `now` that are not as in `sent`.
@@ -181,6 +209,9 @@ impl Thread {
             mirrors: Vec::new(),
             answer,
             ending,
+            waiting: VecDeque::new(),
+            done: 0,
+            ahead: None,
         };
         let idle = is_idle.clone();
         let thread = std::thread::Builder::new()
@@ -214,7 +245,7 @@ impl Thread {
     }
 
     fn push(&mut self, command: Command) {
-        self.chunk.commands.push(command);
+        self.chunk.commands.push_back(command);
         let Chunk { commands, words, bytes } = &self.chunk;
         if commands.len() >= TOGETHER
             || words.len() * 4 + bytes.len() >= FULL
@@ -226,7 +257,7 @@ impl Thread {
 
     /// Sends a call and waits for its answer, which comes after everything before it is done.
     fn ask(&mut self, command: Command) -> Option<Answer> {
-        self.chunk.commands.push(command);
+        self.chunk.commands.push_back(command);
         self.send();
         self.answers.recv().ok()
     }
@@ -239,7 +270,7 @@ impl Thread {
             return;
         }
         let since = sent.filter(|sent| sent.0 == id).and_then(|sent| space.since(sent.1));
-        self.chunk.commands.push(match since {
+        self.chunk.commands.push_back(match since {
             Some(changes) => Command::Change(number, changes.to_vec()),
             None => Command::Space(number, Box::new(space.clone())),
         });
@@ -253,7 +284,7 @@ impl Thread {
         if let Some(space) = space {
             self.follow(Some(number), space);
         } else if self.spaces.remove(&Some(number)).is_some() {
-            self.chunk.commands.push(Command::Gone(number));
+            self.chunk.commands.push_back(Command::Gone(number));
         }
     }
 
@@ -322,12 +353,64 @@ struct Worker {
     mirrors: Vec<Mirror>,
     answer: Sender<Answer>,
     ending: Arc<AtomicBool>,
+    /// Chunks that were taken out of the queue to look at them.
+    waiting: VecDeque<Chunk>,
+    /// How many commands were taken.
+    done: u64,
+    ahead: Option<Ahead>,
+}
+
+/// The mirror that a command is for, with what differs. Mirrors are numbered as they come.
+fn follow<'a>(mirrors: &'a mut Vec<Mirror>, it: &Differences, words: &[u32]) -> &'a mut Mirror {
+    while mirrors.len() <= it.mirror {
+        mirrors.push(Mirror::new());
+    }
+    let mirror = &mut mirrors[it.mirror];
+    renew(&words[it.registers.clone()], &mut mirror.registers);
+    for &[index, is_bound, low, high, size] in words[it.constants.clone()].as_chunks::<5>().0 {
+        let at = GpuVa(u64::from(high) << 32 | u64::from(low));
+        let index = index as usize;
+        mirror.constants[index / SLOTS][index % SLOTS] = (is_bound != 0).then_some((at, size));
+    }
+    renew(&words[it.tables.clone()], mirror.tables.as_flattened_mut());
+    mirror.dirty = mirror.dirty | it.dirty;
+    mirror
+}
+
+/// The launch at an address, as far as it is known now.
+fn upcoming(state: &State<'_>, at: u64, later: &Later) -> Option<qmd::Words> {
+    let mut bytes = [0; 256];
+    let (at, _) = state
+        .translate(GpuVa(at))
+        .filter(|&(at, left)| left >= 256 && state.memory.physical.contains(at, 256))?;
+    state.memory.physical.copy_out(at, &mut bytes);
+    later.over(at, &mut bytes);
+    let words = bytes.as_chunks::<4>().0;
+    Some(std::array::from_fn(|index| u32::from_le_bytes(words[index])))
+}
+
+/// What an engine's command is done with.
+fn state<'a>(
+    mirror: &'a mut Mirror,
+    it: &Differences,
+    spaces: &'a BTreeMap<u32, Space>,
+    memory: &'a Memory,
+) -> State<'a> {
+    State {
+        registers: &mirror.registers,
+        dirty: &mut mirror.dirty,
+        bound: if it.is_threed { Bound::Threed(&mirror.constants) } else { Bound::None },
+        root_tables: it.has_tables.then_some(&*mirror.tables),
+        number: it.number,
+        space: spaces.get(&it.number),
+        memory,
+    }
 }
 
 impl Worker {
     fn run(mut self, work: &Receiver<Chunk>, give: &Sender<Chunk>, is_idle: &AtomicBool) {
         loop {
-            let mut chunk = match work.try_recv() {
+            let mut chunk = match self.waiting.pop_front().map_or_else(|| work.try_recv(), Ok) {
                 Ok(chunk) => chunk,
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
@@ -337,10 +420,11 @@ impl Worker {
                     chunk
                 }
             };
-            let Chunk { commands, words, bytes } = &mut chunk;
-            for command in commands.drain(..) {
-                self.take(command, words, bytes);
+            while let Some(command) = chunk.commands.pop_front() {
+                self.done += 1;
+                self.take(command, &chunk, work);
             }
+            let Chunk { words, bytes, .. } = &mut chunk;
             words.clear();
             bytes.clear();
             self.tell();
@@ -361,10 +445,10 @@ impl Worker {
         let _ = self.answer.send(answer);
     }
 
-    fn take(&mut self, command: Command, words: &[u32], bytes: &[u8]) {
+    fn take(&mut self, command: Command, chunk: &Chunk, queue: &Receiver<Chunk>) {
         let renderer = &mut self.renderer;
         match command {
-            Command::Engine(differences, work) => self.engine(differences, work, words, bytes),
+            Command::Engine(differences, work) => self.engine(&differences, &work, chunk, queue),
             Command::Change(number, changes) => {
                 let space = match number {
                     Some(number) => self.spaces.entry(number).or_default(),
@@ -375,7 +459,7 @@ impl Worker {
             Command::Space(Some(number), space) => _ = self.spaces.insert(number, *space),
             Command::Gone(number) => _ = self.spaces.remove(&number),
             Command::Space(None, space) => self.memory.device = Some(*space),
-            Command::InlineWrite(at, data) => renderer.inline_write(at, &bytes[data]),
+            Command::InlineWrite(at, data) => renderer.inline_write(at, &chunk.bytes[data]),
             Command::Query(query) => renderer.query(&query),
             Command::ResetCounter(counter) => renderer.reset_counter(counter),
             Command::Release(number, payload) => {
@@ -424,46 +508,31 @@ impl Worker {
         }
     }
 
-    fn engine(&mut self, it: Differences, work: Work, words: &[u32], bytes: &[u8]) {
+    fn engine(&mut self, it: &Differences, work: &Work, chunk: &Chunk, queue: &Receiver<Chunk>) {
         if self.ending.load(Ordering::Relaxed) {
             if let Work::Copy(_) = work {
                 self.answer(Answer::Done(true));
             }
             return;
         }
-        while self.mirrors.len() <= it.mirror {
-            self.mirrors.push(Mirror::new());
-        }
-        let mirror = &mut self.mirrors[it.mirror];
-        renew(&words[it.registers], &mut mirror.registers);
-        for &[index, is_bound, low, high, size] in words[it.constants].as_chunks::<5>().0 {
-            let at = GpuVa(u64::from(high) << 32 | u64::from(low));
-            let index = index as usize;
-            mirror.constants[index / SLOTS][index % SLOTS] = (is_bound != 0).then_some((at, size));
-        }
-        renew(&words[it.tables], mirror.tables.as_flattened_mut());
-        mirror.dirty = mirror.dirty | it.dirty;
-        let bound = if it.is_threed { Bound::Threed(&mirror.constants) } else { Bound::None };
-        let mut state = State {
-            registers: &mirror.registers,
-            dirty: &mut mirror.dirty,
-            bound,
-            root_tables: it.has_tables.then_some(&*mirror.tables),
-            number: it.number,
-            space: self.spaces.get(&it.number),
-            memory: &self.memory,
-        };
-        match &work {
-            Work::Draw { kind, topology, first_instance, instances, indices } => {
-                let draw = Draw {
-                    kind: *kind,
-                    topology: *topology,
-                    first_instance: *first_instance,
-                    instances: *instances,
-                    inline_indices: &bytes[indices.clone()],
-                };
+        let mirror = follow(&mut self.mirrors, it, &chunk.words);
+        let mut state = state(mirror, it, &self.spaces, &self.memory);
+        if let Some(draw) = work.draw(&chunk.bytes) {
+            if !self.renderer.try_draw(&mut state, &draw) {
+                // Often enough for a front end that goes on while this waits.
+                const OFTEN: Duration = Duration::from_millis(2);
+                self.look_ahead(chunk, queue);
+                while !self.renderer.wait(OFTEN) {
+                    self.look_ahead(chunk, queue);
+                }
+                let mirror = &mut self.mirrors[it.mirror];
+                let mut state = self::state(mirror, it, &self.spaces, &self.memory);
                 self.renderer.draw(&mut state, &draw);
             }
+            return;
+        }
+        match work {
+            Work::Draw { .. } => {}
             Work::Clear(clear) => self.renderer.clear(&mut state, clear),
             Work::Signal(at, argument) => {
                 self.behind.signal(self.renderer.as_mut(), &state, *at, *argument);
@@ -471,6 +540,48 @@ impl Worker {
             Work::Copy(copy) => {
                 let is_done = self.renderer.copy(&mut state, *copy);
                 self.answer(Answer::Done(is_done));
+            }
+        }
+    }
+
+    /// Shows the renderer the draws and launches that are still in the queue, each once. Mappings are taken as they are now, and what the
+    /// card or the guest writes until then is not known.
+    fn look_ahead(&mut self, chunk: &Chunk, queue: &Receiver<Chunk>) {
+        while self.waiting.len() < WAITING
+            && let Ok(chunk) = queue.try_recv()
+        {
+            self.waiting.push_back(chunk);
+        }
+        let ahead = match &mut self.ahead {
+            Some(ahead) if ahead.seen >= self.done => ahead,
+            ahead => ahead.insert(Ahead {
+                mirrors: self.mirrors.clone(),
+                later: Later::default(),
+                seen: self.done,
+            }),
+        };
+        let chunks = std::iter::once(chunk).chain(&self.waiting);
+        let all = chunks.flat_map(|chunk| chunk.commands.iter().map(move |it| (chunk, it)));
+        for (chunk, command) in all.skip((ahead.seen - self.done) as usize) {
+            ahead.seen += 1;
+            match command {
+                Command::Engine(it, work) => {
+                    let mirror = follow(&mut ahead.mirrors, it, &chunk.words);
+                    let mut state = state(mirror, it, &self.spaces, &self.memory);
+                    if let Some(draw) = work.draw(&chunk.bytes) {
+                        self.renderer.prepare(&state, Upcoming::Draw(&draw), &ahead.later);
+                    } else if let Work::Signal(at, _) = work
+                        && let Some(qmd) = upcoming(&state, *at, &ahead.later)
+                    {
+                        state.bound = Bound::Compute(&qmd);
+                        let launch = Dispatch { qmd: &qmd };
+                        self.renderer.prepare(&state, Upcoming::Launch(&launch), &ahead.later);
+                    }
+                }
+                Command::InlineWrite(at, data) => {
+                    ahead.later.write(*at, &chunk.bytes[data.clone()]);
+                }
+                _ => {}
             }
         }
     }
@@ -688,7 +799,7 @@ mod tests {
     use nx2_types::PAGE_SIZE;
 
     use super::*;
-    use crate::renderer::{Dispatch, EngineState, ShaderStage};
+    use crate::renderer::ShaderStage;
 
     const STAGES: [ShaderStage; 4] =
         [ShaderStage::Vertex, ShaderStage::Geometry, ShaderStage::Fragment, ShaderStage::Compute];
@@ -697,6 +808,30 @@ mod tests {
     struct Looks {
         seen: Arc<Mutex<Vec<String>>>,
         calls: u32,
+        /// Draws, and those that were shown before they came.
+        drawn: Vec<String>,
+        prepared: Vec<String>,
+        waits: u32,
+    }
+
+    /// The registers, constant buffers and root tables.
+    fn hash(state: &dyn EngineState) -> u64 {
+        let mut hash = 0_u64;
+        let mut add = |value: u64| {
+            hash = (hash.rotate_left(9) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        };
+        state.registers().iter().for_each(|&word| add(word.into()));
+        for stage in STAGES {
+            for slot in 0..SLOTS as u32 {
+                let (at, size) = state.constant_buffer(stage, slot).unwrap_or_default();
+                add(at.0 << 20 ^ u64::from(size));
+            }
+        }
+        for table in 0..8 {
+            add(u64::from(state.root_table(table).is_some()));
+            state.root_table(table).into_iter().flatten().for_each(|&word| add(word.into()));
+        }
+        hash
     }
 
     impl Looks {
@@ -706,21 +841,10 @@ mod tests {
 
         fn state(&mut self, state: &mut dyn EngineState) -> String {
             self.calls += 1;
-            let mut hash = 0_u64;
+            let mut hash = hash(state);
             let mut add = |value: u64| {
                 hash = (hash.rotate_left(9) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             };
-            state.registers().iter().for_each(|&word| add(word.into()));
-            for stage in STAGES {
-                for slot in 0..SLOTS as u32 {
-                    let (at, size) = state.constant_buffer(stage, slot).unwrap_or_default();
-                    add(at.0 << 20 ^ u64::from(size));
-                }
-            }
-            for table in 0..8 {
-                add(u64::from(state.root_table(table).is_some()));
-                state.root_table(table).into_iter().flatten().for_each(|&word| add(word.into()));
-            }
             for page in 0..64 {
                 let at = GpuVa(page * PAGE_SIZE + page * 8);
                 let (place, left) = state.translate(at).unwrap_or_default();
@@ -735,8 +859,28 @@ mod tests {
 
     impl Renderer for Looks {
         fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
+            self.drawn.push(format!("{draw:?} {:x}", hash(state)));
             let state = self.state(state);
             self.note(format!("{draw:?} {state}"));
+        }
+        fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
+            let DrawKind::Array { first, .. } = draw.kind else { unreachable!("all are arrays") };
+            if first % 97 == 0 {
+                // The front end goes on.
+                std::thread::sleep(Duration::from_millis(5));
+                return false;
+            }
+            self.draw(state, draw);
+            true
+        }
+        fn wait(&mut self, _: Duration) -> bool {
+            self.waits += 1;
+            self.waits.is_multiple_of(3)
+        }
+        fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, _: &Later) {
+            if let Upcoming::Draw(draw) = what {
+                self.prepared.push(format!("{draw:?} {:x}", hash(state)));
+            }
         }
         fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
             let state = self.state(state);
@@ -803,6 +947,17 @@ mod tests {
         }
     }
 
+    impl Drop for Looks {
+        /// Each draw that was shown came as it was shown, in their order.
+        fn drop(&mut self) {
+            let mut drawn = self.drawn.iter();
+            for prepared in &self.prepared {
+                assert!(drawn.any(|drawn| drawn == prepared), "{prepared}");
+            }
+            self.seen.lock().unwrap().push(format!("prepared: {}", !self.prepared.is_empty()));
+        }
+    }
+
     struct Random(u64);
 
     impl Random {
@@ -837,7 +992,13 @@ mod tests {
             let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
             physical.copy_in(PAddr(launch * 256), &bytes);
         }
-        let looks = Looks { seen: seen.clone(), calls: 0 };
+        let looks = Looks {
+            seen: seen.clone(),
+            calls: 0,
+            drawn: Vec::new(),
+            prepared: Vec::new(),
+            waits: 0,
+        };
         let mut queue = make(Box::new(looks), physical.clone());
         let mut memory = Memory { physical, device: None };
         let mut random = Random(seed);
@@ -965,8 +1126,10 @@ mod tests {
     #[test]
     fn a_renderer_on_its_own_thread_sees_what_one_without_sees() {
         for seed in 0..4 {
-            let direct = run(|renderer, _| Queue::direct(renderer), seed);
-            let threaded = run(Queue::with_thread, seed);
+            let mut direct = run(|renderer, _| Queue::direct(renderer), seed);
+            let mut threaded = run(Queue::with_thread, seed);
+            assert_eq!(direct.pop().unwrap(), "prepared: false");
+            assert_eq!(threaded.pop().unwrap(), "prepared: true");
             assert_eq!(direct.len(), threaded.len());
             for (index, (direct, threaded)) in direct.iter().zip(&threaded).enumerate() {
                 assert_eq!(direct, threaded, "seed {seed}, call {index}");
@@ -977,7 +1140,13 @@ mod tests {
     #[test]
     fn nothing_is_drawn_any_more_once_it_ends_and_nobody_waits() {
         let (seen, physical) = (Arc::new(Mutex::new(Vec::new())), PhysicalMemory::new(1 << 20));
-        let looks = Looks { seen: seen.clone(), calls: 0 };
+        let looks = Looks {
+            seen: seen.clone(),
+            calls: 0,
+            drawn: Vec::new(),
+            prepared: Vec::new(),
+            waits: 0,
+        };
         let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
         let memory = Memory { physical, device: None };
         let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));

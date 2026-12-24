@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use nx2_gpu::{EngineState, Mappings, ShaderStage};
+use nx2_gpu::{EngineState, Later, Mappings, ShaderStage};
 use nx2_shader::{
     ComputeSizes, Environment, Resource, Stage, TexelKind, TextureKind, Translation, translate,
 };
@@ -121,6 +121,9 @@ pub struct Scene<'a> {
     pub of_primitives: u128,
     /// What the vertex or mesh program writes, the same way.
     pub written: u128,
+    /// For a draw that comes later: what is written until then. Nothing waits for the card then, and there is no program
+    /// when it takes bytes that nobody knows yet.
+    pub later: Option<&'a Later>,
 }
 
 /// Everything that answering takes.
@@ -148,7 +151,13 @@ impl Asking<'_, '_> {
                 return false;
             }
             let part = &mut out[done..done + size as usize];
-            if let Err(error) = self.buffers.read(self.recorder, from, part) {
+            if let Some(later) = self.scene.later {
+                if self.buffers.latest(self.recorder, from, part).is_none() {
+                    self.error.get_or_insert(Error::Drawn(from.0, from.0 + size));
+                    return false;
+                }
+                later.over(from, part);
+            } else if let Err(error) = self.buffers.read(self.recorder, from, part) {
                 self.error.get_or_insert(error);
                 return false;
             }
@@ -159,7 +168,7 @@ impl Asking<'_, '_> {
     }
 
     fn constant(&mut self, bank: u32, offset: u32) -> Option<u32> {
-        if offset.is_multiple_of(4) {
+        if offset.is_multiple_of(4) && self.scene.later.is_none() {
             let which = (self.stage, bank, offset);
             let word = textures::word(self.scene.state, self.recorder, self.buffers, which);
             return word.unwrap_or_else(|error| {
@@ -174,10 +183,27 @@ impl Asking<'_, '_> {
             .then(|| u32::from_le_bytes(word))
     }
 
+    /// An entry of the table as a later draw finds it.
+    fn entry(&mut self, at: Option<PAddr>) -> Option<textures::Entry> {
+        let (from, mut bytes) = (at?, [0; 32]);
+        if self.buffers.latest(self.recorder, from, &mut bytes).is_none() {
+            self.error.get_or_insert(Error::Drawn(from.0, from.0 + 32));
+            return None;
+        }
+        self.scene.later?.over(from, &mut bytes);
+        let words = bytes.as_chunks::<4>().0;
+        Some(std::array::from_fn(|index| u32::from_le_bytes(words[index])))
+    }
+
     fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
         let [index, _] = textures::indices(handle, self.scene.linked);
         let (state, table) = (self.scene.state, Table::Textures);
-        match textures::entry(state, self.recorder, self.buffers, table, index) {
+        let entry = if self.scene.later.is_some() {
+            Ok(self.entry(textures::entry_at(state, self.buffers, table, index)))
+        } else {
+            textures::entry(state, self.recorder, self.buffers, table, index)
+        };
+        match entry {
             Err(error) => {
                 self.error.get_or_insert(error);
                 None
@@ -410,7 +436,7 @@ impl Programs {
                 program.bytes = bytes;
             }
             program.stamp = stamp(asking.buffers, &parts);
-            (program.parts, program.stale) = (parts, false);
+            (program.parts, program.stale) = (parts, scene.later.is_some());
         }
         let is_mesh = matches!(stage, ShaderStage::Task | ShaderStage::Mesh);
         let mesh = if is_mesh { scene.mesh } else { mesh::Setup::default() };
@@ -424,6 +450,8 @@ impl Programs {
         if let Some(variant) = program.variants.iter().find(|it| fits(&mut asking, it)) {
             return Ok(variant.shader.clone());
         }
+        // What a later draw reads is not watched, so that the next draw has to look again.
+        program.stale |= scene.later.is_some();
         let (start, _making) = (Instant::now(), gpu.making.begin());
         let start_of_code = header(stage) + 16;
         let first = program.extend(&mut asking, at, start_of_code);
