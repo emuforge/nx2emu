@@ -53,6 +53,10 @@ pub struct Shared {
 
 const BUFFERS: usize = 3;
 
+pub const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_DST.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw(),
+);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// Never handed out.
@@ -174,10 +178,7 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     let mut undo = Undo(Vec::new());
     let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
-    let info = vk::BufferCreateInfo::default()
-        .size(size)
-        .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
-        .push_next(&mut external);
+    let info = vk::BufferCreateInfo::default().size(size).usage(USAGE).push_next(&mut external);
     // SAFETY: the structures are complete and live until the call returns. So for all calls below. What is made is
     // destroyed by `undo`, or belongs to the result.
     let buffer = unsafe { device.create_buffer(&info, None) }.named("vkCreateBuffer")?;

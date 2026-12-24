@@ -283,6 +283,31 @@ impl Opening {
     }
 }
 
+/// Whether buffers and semaphores can go to other programs as opaque file descriptors. The card has [`SHARING`].
+fn can_share(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let buffer = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(crate::share::USAGE)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let semaphore = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+    let mut buffers = vk::ExternalBufferProperties::default();
+    let mut semaphores = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: `physical` is of this instance, and the structures live until the calls return.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &buffer, &mut buffers);
+        instance.get_physical_device_external_semaphore_properties(
+            physical,
+            &semaphore,
+            &mut semaphores,
+        );
+    }
+    let buffers = buffers.external_memory_properties.external_memory_features;
+    buffers.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && semaphores
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
 struct Card {
     physical: vk::PhysicalDevice,
     kind: vk::PhysicalDeviceType,
@@ -400,7 +425,8 @@ impl Card {
                 ..HostProfile::default()
             },
             has_budget: has(ext::memory_budget::NAME),
-            shares: SHARING.iter().all(|name| has(name)).then_some(uuids),
+            shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
+                .then_some(uuids),
             missing,
         })
     }
