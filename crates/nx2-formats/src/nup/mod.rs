@@ -96,6 +96,11 @@ const fn edition(id: u64) -> u64 {
     (application(id) + 1) & 0x00ff_ffff_ffff_ffff | 4 << 56
 }
 
+/// Whether two packages of a file belong together: a title, and a program with the number that its Switch 2 program has.
+const fn belong(title: u64, program: u64) -> bool {
+    edition(title) == program
+}
+
 /// The program that is started.
 struct Program {
     package: usize,
@@ -341,7 +346,7 @@ impl Archive {
             let Some((exefs, npdm)) = self.program(self.packages[i].exefs)? else { continue };
             older |= !npdm.switch_2;
             let belongs =
-                first.is_some_and(|f| i == f || npdm.program_id == edition(self.packages[f].id));
+                first.is_some_and(|f| i == f || belong(self.packages[f].id, npdm.program_id));
             if npdm.switch_2 && belongs {
                 base = Some(Program { package: i, exefs, id: npdm.program_id, romfs: None });
                 break;
@@ -351,7 +356,7 @@ impl Archive {
         let known = base.as_ref().map(|base| base.id).or(first.map(|i| self.packages[i].id));
         let matches = |id: u64| {
             known.is_none_or(|known| {
-                known == 0 || known == id || (base.is_none() && edition(known) == id)
+                known == 0 || known == id || (base.is_none() && belong(known, id))
             })
         };
         if let Some(package) = self.update() {
