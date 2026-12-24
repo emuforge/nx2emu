@@ -37,6 +37,7 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 | `--trace svc` | writes each system call and service call. They hold the game's own messages |
 | `--seconds N` | ends after this time |
 | `--no-drawing` | goes on after the first command list, with nothing drawn |
+| `--threads` | writes at the end what each of the game's threads does or waits for, and its callers |
 
 Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, the graphics
 processor's front end runs the lists and their macros with a renderer that draws and computes nothing
