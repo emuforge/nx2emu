@@ -84,8 +84,8 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::FcmeqZero
         | Op::FcmleZero
         | Op::FcmltZero => !bit(word, 20),
-        // Of signed numbers with 32 bits.
-        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22) && !bit(word, 29) && !bit(word, 28),
+        // To numbers with 32 bits.
+        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22) && !bit(word, 28),
         Op::FaddpScalar => bit(word, 29),
         _ => integer::can(op, word),
     }
@@ -127,6 +127,10 @@ fn modified_immediate(word: u32) -> u64 {
 }
 
 impl Block {
+    pub(super) fn fpsr() -> Address {
+        Address { base: RDI, index: None, offset: offset_of!(ThreadContext, fpsr) as i32 }
+    }
+
     /// Byte `at` of Vn in the context.
     pub(super) fn v(n: u32, at: u32) -> Address {
         let offset = offset_of!(ThreadContext, v) as u32 + 16 * n + at;
@@ -576,12 +580,15 @@ impl Block {
                 self.load_vector(0, if bit(word, 30) { 16 } else { 8 }, Self::v(n, 0));
                 self.stop_at_small(true, f);
                 self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
-                // What the host gives for all that does not fit.
-                self.number(RAX, 0x8000_0000_8000_0000);
-                self.xmm_from(1, RAX);
-                self.sse(0x66, false, 0x0f6c, 1, 1);
-                self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
-                self.sse(0, false, 0x0f50, RAX, 1);
+                // The host gives the highest bit alone for all that does not fit a signed number.
+                if !bit(word, 29) {
+                    self.number(RAX, 0x8000_0000_8000_0000);
+                    self.xmm_from(1, RAX);
+                    self.sse(0x66, false, 0x0f6c, 1, 1);
+                    self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
+                }
+                // For unsigned ones, what is negative and what is 2^31 or more has that bit too.
+                self.sse(0, false, 0x0f50, RAX, u8::from(!bit(word, 29)));
                 self.rr(false, 0x85, RAX, RAX);
                 self.give_up(NOT_EQUAL);
             }

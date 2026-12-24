@@ -55,6 +55,8 @@ pub fn can(op: Op, word: u32) -> bool {
         // The host shifts these by a number for each lane, but signed ones of 64 bits.
         Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
         Op::AddLongAcross => scale == 0 && bit(word, 29),
+        // Of vectors, and not from 64 bits, which the host does not have.
+        Op::Qxtn | Op::Qxtun => scale < 2 && !bit(word, 28),
         // Without rounding.
         Op::Shrn => !bit(word, 11),
         // TBL of one register.
@@ -423,6 +425,38 @@ impl Block {
             Op::Xtn => {
                 self.load_vector(0, 16, Self::v(n, 0));
                 self.shuffled(0, Self::narrow_mask(scale, false));
+                return self.set_half(d, bit(word, 30));
+            }
+            Op::Qxtn | Op::Qxtun => {
+                self.clobber();
+                self.load_vector(0, 16, Self::v(n, 0));
+                self.copy(2, 0);
+                let unsigned = bit(word, 29);
+                if op == Op::Qxtn && unsigned {
+                    // The host takes these for signed numbers. PMINUW or PMINUD.
+                    let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
+                    self.constant(1, (most, most));
+                    self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
+                }
+                // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
+                match (scale, unsigned) {
+                    (0, false) => self.packed(0x63, 0, 0),
+                    (0, true) => self.packed(0x67, 0, 0),
+                    (_, false) => self.packed(0x6b, 0, 0),
+                    (_, true) => self.packed_more(0x2b, 0, 0),
+                }
+                // QC, when they are not the same any more.
+                self.copy(1, 0);
+                self.widen(scale, unsigned, 1);
+                self.equal(0, 1, 2);
+                self.packed(0xd7, RAX, 1); // PMOVMSKB
+                self.rr(false, 0x33, RCX, RCX);
+                self.ri(false, 7, RAX, 0xffff);
+                self.opcode(0, false, 0x0f95, 0, 0, RCX, false); // SETNE
+                self.byte(0xc0 | RCX);
+                self.shift(false, 4, RCX, 27);
+                self.rm(0, false, 0x09, RCX, Self::fpsr(), false);
+                self.only(8, 0);
                 return self.set_half(d, bit(word, 30));
             }
             Op::AddpScalar => {
