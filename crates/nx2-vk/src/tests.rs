@@ -13,6 +13,7 @@ use super::*;
 
 mod draws;
 mod holes;
+mod samplers;
 
 const MEMORY: u64 = 16 << 20;
 /// Where graphics addresses start in the tests.

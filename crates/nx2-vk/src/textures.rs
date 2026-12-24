@@ -275,25 +275,139 @@ pub struct SamplerKey {
     pub compares: bool,
     /// The format can be filtered.
     pub filters: bool,
+    /// The least or the most of texels can be taken from the format.
+    pub reduces: bool,
+    /// What the border is seen through, when the sampler has one.
+    pub border: Option<Border>,
 }
 
-/// Makes a sampler. With it, what of the entry is left out.
-pub fn sampler(gpu: &Gpu, key: &SamplerKey) -> Result<(vk::Sampler, Vec<&'static str>), Error> {
-    let words = key.words;
-    let bits = |word: usize, from: u32, count: u32| words[word] >> from & ((1 << count) - 1);
+/// What a border colour depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Border {
+    /// The view's format is sRGB, and the sampler has a colour of its own for that.
+    is_srgb: bool,
+    is_integer: bool,
+    /// The view's format, for cards and formats that need it.
+    format: vk::Format,
+    /// The view's channels, for cards that need them.
+    swizzle: Option<[vk::ComponentSwizzle; 4]>,
+}
+
+/// A field of an entry.
+fn bits(words: &Entry, word: usize, from: u32, count: u32) -> u32 {
+    words[word] >> from & ((1 << count) - 1)
+}
+
+fn wraps(words: &Entry) -> [u32; 3] {
+    [0, 3, 6].map(|from| bits(words, 0, from, 3))
+}
+
+/// Lichii's reading: the fourth way has a part of the border in it only with a filter.
+fn has_border(words: &Entry) -> bool {
+    wraps(words).iter().any(|&wrap| wrap == 3 || wrap == 4 && bits(words, 1, 0, 2) == 2)
+}
+
+impl SamplerKey {
+    /// The sampler of an entry for a view, whose texels are `texels`. Without a view, nothing is seen through it.
+    pub fn new(
+        gpu: &Gpu,
+        words: Entry,
+        compares: bool,
+        seen: Option<(&crate::targets::View, TexelKind)>,
+    ) -> Self {
+        let mut key = Self { words, compares, filters: false, reduces: false, border: None };
+        let Some((view, texels)) = seen else { return key };
+        let is_integer = texels != TexelKind::Float;
+        let can = |feature| !is_integer && gpu.supports(view.format, feature);
+        key.filters = can(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+        // With a comparison there is nothing else than the average.
+        key.reduces = gpu.reduces
+            && !compares
+            && bits(&words, 1, 10, 2) != 0
+            && can(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_MINMAX);
+        key.border = gpu.borders.filter(|_| has_border(&words)).map(|borders| {
+            use vk::Format as F;
+            let needs_format = !borders.without_format
+                || matches!(view.format, F::B5G6R5_UNORM_PACK16 | F::B5G5R5A1_UNORM_PACK16);
+            let own = [
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::A,
+            ];
+            Border {
+                is_srgb: crate::format::is_srgb(view.format) && bits(&words, 0, 13, 1) != 0,
+                is_integer,
+                format: if needs_format { view.format } else { F::UNDEFINED },
+                swizzle: Some(view.swizzle)
+                    .filter(|&all| borders.swizzles && !borders.from_image && all != own),
+            }
+        });
+        key
+    }
+
+    /// The bits of the border's channels.
+    fn colour(&self) -> [u32; 4] {
+        let words = &self.words;
+        let plain = [words[4], words[5], words[6], words[7]];
+        if !self.border.is_some_and(|border| border.is_srgb) {
+            return plain;
+        }
+        let linear = |value: u32| {
+            let value = value as f32 / 255.0;
+            let value =
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) };
+            value.to_bits()
+        };
+        let [r, g, b] = [(2, 24), (3, 12), (3, 20)].map(|(word, from)| bits(words, word, from, 8));
+        [linear(r), linear(g), linear(b), plain[3]]
+    }
+
+    /// Whether it needs a colour that is not one of Vulkan's own.
+    pub fn is_custom(&self) -> bool {
+        let Some(border) = self.border else { return false };
+        fixed_border(self.colour(), border.is_integer).is_none()
+    }
+}
+
+/// One of the border colours that every card has.
+fn fixed_border(colour: [u32; 4], is_integer: bool) -> Option<vk::BorderColor> {
+    use vk::BorderColor as B;
+    let one = if is_integer { 1 } else { 1f32.to_bits() };
+    let [black, opaque, white] = if is_integer {
+        [B::INT_TRANSPARENT_BLACK, B::INT_OPAQUE_BLACK, B::INT_OPAQUE_WHITE]
+    } else {
+        [B::FLOAT_TRANSPARENT_BLACK, B::FLOAT_OPAQUE_BLACK, B::FLOAT_OPAQUE_WHITE]
+    };
+    match colour {
+        [0, 0, 0, 0] => Some(black),
+        [0, 0, 0, a] if a == one => Some(opaque),
+        all if all == [one; 4] => Some(white),
+        _ => None,
+    }
+}
+
+/// Makes a sampler. With it, what of the entry is left out. `is_full` says that there are as many with a border colour of
+/// their own as there can be.
+pub fn sampler(
+    gpu: &Gpu,
+    key: &SamplerKey,
+    is_full: bool,
+) -> Result<(vk::Sampler, Vec<&'static str>), Error> {
+    let words = &key.words;
+    let bits = |word: usize, from: u32, count: u32| bits(words, word, from, count);
     let mut missing = Vec::new();
     let linear = |value: u32| {
         if value == 2 && key.filters { vk::Filter::LINEAR } else { vk::Filter::NEAREST }
     };
     let (mag, min, levels) = (bits(1, 0, 2), bits(1, 4, 2), bits(1, 6, 2));
-    let mut wrap = |value: u32| {
+    let modes = wraps(words).map(|value| {
         use vk::SamplerAddressMode as M;
         match value {
             0 => M::REPEAT,
             1 => M::MIRRORED_REPEAT,
             2 => M::CLAMP_TO_EDGE,
             3 => M::CLAMP_TO_BORDER,
-            // Lichii's reading: the border has a part in it only with a filter.
             4 if mag == 2 => M::CLAMP_TO_BORDER,
             4 => M::CLAMP_TO_EDGE,
             other => {
@@ -303,24 +417,21 @@ pub fn sampler(gpu: &Gpu, key: &SamplerKey) -> Result<(vk::Sampler, Vec<&'static
                 M::MIRROR_CLAMP_TO_EDGE
             }
         }
-    };
-    let modes = [0, 3, 6].map(|from| wrap(bits(0, from, 3)));
-    let border = [4, 5, 6, 7].map(|at| f32::from_bits(words[at]));
-    let has_border = modes.contains(&vk::SamplerAddressMode::CLAMP_TO_BORDER);
-    let colour = match border {
-        [0.0, 0.0, 0.0, 0.0] => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
-        [0.0, 0.0, 0.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_BLACK,
-        [1.0, 1.0, 1.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-        _ => {
-            if has_border {
-                missing.push("a border of another colour than black and white");
-            }
-            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
-        }
-    };
-    if bits(1, 10, 2) != 0 {
-        missing.push("a sampler that takes the least or the most");
+    });
+    let colour = key.colour();
+    let is_integer = key.border.is_some_and(|border| border.is_integer);
+    let mut fixed = fixed_border(colour, is_integer);
+    if fixed.is_none() && has_border(words) && (key.border.is_none() || is_full) {
+        missing.push("a border of another colour than black and white");
     }
+    if key.border.is_none() || is_full {
+        fixed = fixed.or(fixed_border([0; 4], is_integer));
+    }
+    let mut custom = vk::SamplerCustomBorderColorCreateInfoEXT::default()
+        .custom_border_color(vk::ClearColorValue { uint32: colour })
+        .format(key.border.map_or(vk::Format::UNDEFINED, |border| border.format));
+    let mut mapping = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default();
+    let mut reduction = vk::SamplerReductionModeCreateInfo::default();
     let signed = (bits(1, 12, 13) as i32) << 19 >> 19;
     let lod = |value: u32| value as f32 / 256.0;
     let (least, most) = match levels {
@@ -332,7 +443,12 @@ pub fn sampler(gpu: &Gpu, key: &SamplerKey) -> Result<(vk::Sampler, Vec<&'static
     let sideways = (1u32 << bits(0, 20, 3)).min(16) as f32;
     let filters = linear(mag) == vk::Filter::LINEAR && linear(min) == vk::Filter::LINEAR;
     let sideways = if filters { sideways.min(limits.max_sampler_anisotropy) } else { 1.0 };
-    let info = vk::SamplerCreateInfo::default()
+    let custom_colour = if is_integer {
+        vk::BorderColor::INT_CUSTOM_EXT
+    } else {
+        vk::BorderColor::FLOAT_CUSTOM_EXT
+    };
+    let mut info = vk::SamplerCreateInfo::default()
         .mag_filter(linear(mag))
         .min_filter(linear(min))
         .mipmap_mode(if levels == 3 && key.filters {
@@ -353,7 +469,23 @@ pub fn sampler(gpu: &Gpu, key: &SamplerKey) -> Result<(vk::Sampler, Vec<&'static
         .compare_op(vk::CompareOp::from_raw(bits(0, 10, 3) as i32))
         .min_lod(least)
         .max_lod(most.max(least))
-        .border_color(colour);
+        .border_color(fixed.unwrap_or(custom_colour));
+    if fixed.is_none() {
+        info = info.push_next(&mut custom);
+    }
+    if let Some([r, g, b, a]) = key.border.and_then(|border| border.swizzle) {
+        mapping = mapping.components(vk::ComponentMapping { r, g, b, a });
+        info = info.push_next(&mut mapping);
+    }
+    match bits(1, 10, 2) {
+        1 if key.reduces => reduction.reduction_mode = vk::SamplerReductionMode::MIN,
+        2 if key.reduces => reduction.reduction_mode = vk::SamplerReductionMode::MAX,
+        0 => {}
+        _ => missing.push("a sampler that takes the least or the most of these texels"),
+    }
+    if key.reduces {
+        info = info.push_next(&mut reduction);
+    }
     // SAFETY: the features for these modes are on, and the numbers are inside of the limits.
     let sampler = unsafe { gpu.device.create_sampler(&info, None) }.named("vkCreateSampler")?;
     Ok((sampler, missing))

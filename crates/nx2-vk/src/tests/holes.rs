@@ -15,7 +15,7 @@ const BLOCK: u64 = 0x1_0000;
 /// The memory that is mapped there.
 const POOL: u64 = 0x40_0000;
 const POOLED: u32 = 48;
-const TABLES: u64 = 0x24_0000;
+pub const TABLES: u64 = 0x24_0000;
 
 /// The engine's state with a map of blocks beside the plain addresses.
 struct Mapped {
@@ -141,13 +141,13 @@ impl Layout {
     }
 }
 
-fn header_of(bench: &Bench, index: u64, words: [u32; 8]) {
+pub fn header_of(bench: &Bench, index: u64, words: [u32; 8]) {
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     bench.guest.copy_in(PAddr(TABLES + index * 32), &bytes);
     bench.renderer.inner.lock().unwrap().buffers.invalidate(PAddr(TABLES), 0x2000);
 }
 
-fn tables(state: &mut State) {
+pub fn tables(state: &mut State) {
     let high = (VA >> 32) as u32;
     state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
     state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
