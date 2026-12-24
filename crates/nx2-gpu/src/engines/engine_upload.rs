@@ -89,6 +89,11 @@ fn swizzle_bpp_shift(regs: &Registers) -> u32 {
 }
 
 impl State {
+    /// `CanFastLinearBatch`.
+    pub(crate) const fn can_fast_linear_batch(&self, regs: &Registers) -> bool {
+        self.is_linear && regs.line_count == 1
+    }
+
     fn process_exec(&mut self, regs: &Registers, is_linear: bool) {
         self.write_offset = 0;
         self.flushed_offset = 0;

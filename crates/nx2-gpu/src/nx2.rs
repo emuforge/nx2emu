@@ -208,6 +208,18 @@ impl Semaphores {
         }
     }
 
+    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:136-140): the word is changed, and nobody is told.
+    pub(crate) fn reduce(
+        memory: &PhysicalMemory,
+        device_address: DAddr,
+        combine: impl FnOnce(u32) -> u32,
+    ) {
+        let mut word = [0; 4];
+        memory.copy_out(PAddr(device_address), &mut word);
+        let value = combine(u32::from_le_bytes(word));
+        memory.copy_in(PAddr(device_address), &value.to_le_bytes());
+    }
+
     /// A release that combines with the word in memory: what the fences of `ProcessNativeMethod` do for a QMD's
     /// (kepler_compute.cpp:521-536, 562-574).
     pub(crate) fn combine(
