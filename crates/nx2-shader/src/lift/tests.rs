@@ -1,5 +1,5 @@
 use super::lift;
-use crate::eval::{Memory, Place, run};
+use crate::eval::{Memory, Place, Words, run};
 use crate::isa::assemble;
 use crate::{
     ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, TextureKind,
@@ -23,7 +23,7 @@ impl World {
     /// Runs one invocation, and gives what is at 0x1_0000_0000.
     fn run(mut self) -> u32 {
         let program = lift(Stage::Compute, &mut self).unwrap();
-        run(&program, &[Place::default()], &mut self, 1000).unwrap();
+        run(&program, &[Place::default()], &mut self, &mut Words::new(), 1000).unwrap();
         self.memory[&0x1_0000_0000]
     }
 }
@@ -74,6 +74,27 @@ const DONE: &str = "\nSTG.UR64.B32 RZ, UR4, 0x0, R0\nEXIT PT";
 
 fn result(text: &str) -> u32 {
     World::new(&format!("{POINTER}{text}{DONE}")).run()
+}
+
+/// Calls that never return, more of them in a row than any stack of calls has, and a return by a copy of the link.
+#[test]
+fn a_return_goes_where_its_register_says() {
+    let mut text = String::from("MOV R0, 0x1, lanes=0xf\n");
+    for _ in 0..40 {
+        text += "CALL.REL.NOINC 0x0, PT\nIADD3 R0, PT, PT, R0, 0x1, RZ, !PT, !PT\n";
+    }
+    assert_eq!(result(&text), 41);
+
+    // By offset: 0x20 calls 0x60 and returns to 0x30, and that skips the function. The function ends at 0x80.
+    let copied = "MOV R4, 0x30, lanes=0xf
+        CALL.REL.NOINC 0x30, PT
+        IADD3 R0, PT, PT, R0, 0x5, RZ, !PT, !PT
+        BRA 0x40, PT
+        NOP
+        MOV R6, R4, lanes=0xf
+        IADD3 R0, PT, PT, R0, 0x7, RZ, !PT, !PT
+        RET.REL.NODEC R6, -0x90, PT";
+    assert_eq!(result(copied), 12);
 }
 
 /// Results worked out by hand.
@@ -128,10 +149,10 @@ fn an_address_needs_one_pointer() {
 fn what_is_not_translated_is_named() {
     let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
     for text in [
-        "FFMA.RM R0, R0, R0, R0",
+        "FMUL.RM.D2 R0, R0, R0",
         "S2R R0, 0x50",
         "BRX R2, 0x0, PT",
-        "TMML.2D R0, RZ, R2, RZ, mask=0x1",
+        "TXD.2D R0, RZ, PT, R2, RZ, mask=0x1",
     ] {
         let Error::Instruction { offset, name, unknown, .. } =
             refused(&format!("NOP\n{text}\nEXIT PT"))
@@ -290,6 +311,29 @@ fn floats_are_rounded_as_the_instruction_says() {
             let whole = float(format!("I2F.U.TO_F32.FROM_32.{to} R0, R2"));
             assert_eq!(whole, nearest(f64::from(a), to), "{a:#x} {to}");
         }
+    }
+    // Whole numbers, whose product and sum are exact in 128 bits.
+    for _ in 0..8000 {
+        let mut whole = |most: u32| {
+            let word = random(&mut state);
+            let float = ((word >> 8) as f32) * f32::from_bits((127 + (word & 255) % most) << 23);
+            if word & 0x80 != 0 { -float } else { float }
+        };
+        let [a, b, c] = [whole(20), whole(20), whole(70)];
+        let exact = a as i128 * b as i128 + c as i128;
+        let values = [a, b, c].map(f32::to_bits);
+        let values = mov(2, values[0]) + &mov(3, values[1]) + &mov(4, values[2]);
+        let near = exact as f32;
+        let wide = near as i128;
+        let expected = if wide.abs() <= exact.abs() {
+            near
+        } else if exact > 0 {
+            near.next_down()
+        } else {
+            near.next_up()
+        };
+        let fused = f32::from_bits(result(&(values + "FFMA.RZ R0, R2, R3, R4")));
+        assert_eq!(fused, expected, "{a:e} * {b:e} + {c:e}");
     }
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RM R0, R2, -R2")), 0x8000_0000);
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RP R0, R2, -R2")), 0);

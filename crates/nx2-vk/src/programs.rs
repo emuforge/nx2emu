@@ -4,9 +4,11 @@
 //! are written down. A program that was translated is used again when its memory was not written since, or has the same
 //! bytes, and each question has the same answer as then.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{EngineState, Mappings, ShaderStage};
@@ -18,9 +20,14 @@ use nx2_types::{GpuVa, PAGE_SIZE, PAddr};
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
 use crate::record::Recorder;
+use crate::textures::{self, Table, Texture};
 
-/// Bytes in front of a program that say how it is used.
+/// Bytes in front of a program that say how it is used. A compute program has none.
 const HEADER: u64 = 128;
+
+fn header(stage: ShaderStage) -> u64 {
+    if stage == ShaderStage::Compute { 0 } else { HEADER }
+}
 /// The longest program that is looked at. One that is longer is refused by the translator, as its end is missing.
 const LONGEST: u64 = 1 << 20;
 
@@ -53,9 +60,11 @@ pub struct Shader {
     pub layout: vk::DescriptorSetLayout,
     pub inputs: u128,
     pub outputs: u128,
+    pub needs_subgroup32: bool,
 }
 
 struct Variant {
+    sizes: ComputeSizes,
     answers: Vec<(Question, Answer)>,
     /// The shader, or why there is none.
     shader: Result<Arc<Shader>, String>,
@@ -68,6 +77,8 @@ struct Program {
     parts: Vec<Range<u64>>,
     /// Its memory was written since they were read.
     stale: bool,
+    /// The stamp of that memory then.
+    stamp: u64,
     /// The mappings that led there.
     mappings: Mappings,
     variants: Vec<Variant>,
@@ -79,6 +90,10 @@ pub struct Scene<'a> {
     /// What the vertex attributes hold, and the colour targets.
     pub attributes: [TexelKind; 32],
     pub targets: [TexelKind; 8],
+    /// Of a compute launch.
+    pub sizes: ComputeSizes,
+    /// The index of a sampler is that of its texture.
+    pub linked: bool,
 }
 
 /// Everything that answering takes.
@@ -89,6 +104,8 @@ struct Asking<'a, 'b> {
     stage: ShaderStage,
     /// The first error of the card.
     error: Option<Error>,
+    /// What is not supported of a texture that was asked for.
+    why: Option<String>,
 }
 
 impl Asking<'_, '_> {
@@ -122,11 +139,33 @@ impl Asking<'_, '_> {
             .then(|| u32::from_le_bytes(word))
     }
 
+    fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
+        let [index, _] = textures::indices(handle, self.scene.linked);
+        let (state, table) = (self.scene.state, Table::Textures);
+        match textures::entry(state, self.recorder, self.buffers, table, index) {
+            Err(error) => {
+                self.error.get_or_insert(error);
+                None
+            }
+            Ok(None) => None,
+            Ok(Some(entry)) => match Texture::new(&entry) {
+                Ok(texture) => Some((texture.kind, texture.texels)),
+                Err(why) => {
+                    self.why = Some(why);
+                    None
+                }
+            },
+        }
+    }
+
     fn answer(&mut self, question: Question) -> Answer {
         match question {
             Question::Constant(bank, offset) => Answer::Word(self.constant(bank, offset)),
-            // Textures are not looked up yet.
-            Question::Texture(_) | Question::TextureIn(..) => Answer::Texture(None),
+            Question::Texture(handle) => Answer::Texture(self.texture(handle)),
+            Question::TextureIn(bank, offset) => {
+                let handle = self.constant(bank, offset);
+                Answer::Texture(handle.and_then(|handle| self.texture(handle)))
+            }
             Question::IsPointer(bank, offset) => {
                 let halves = [offset, offset + 4].map(|offset| self.constant(bank, offset));
                 let [Some(low), Some(high)] = halves else { return Answer::Truth(false) };
@@ -171,7 +210,7 @@ impl Environment for Notes<'_, '_, '_> {
     }
 
     fn instruction(&mut self, offset: u32) -> Option<u128> {
-        let start = HEADER + u64::from(offset);
+        let start = header(self.asking.stage) + u64::from(offset);
         while (self.program.bytes.len() as u64) < start + 16 {
             // Up to the end of a page, so that nothing is asked for that may not be there.
             let from = self.at.0 + self.program.bytes.len() as u64;
@@ -213,7 +252,7 @@ impl Environment for Notes<'_, '_, '_> {
     }
 
     fn compute(&self) -> ComputeSizes {
-        ComputeSizes::default()
+        self.asking.scene.sizes
     }
 
     fn mesh(&self) -> [u32; 3] {
@@ -240,25 +279,22 @@ impl Environment for Notes<'_, '_, '_> {
 pub struct Programs {
     list: HashMap<(ShaderStage, PAddr, GpuVa), Program>,
     count: u64,
+    /// Where each program goes that is translated, as the console has it and as the card gets it.
+    pub folder: Option<PathBuf>,
+    /// Translations, and the time that they took.
+    pub made: (u64, Duration),
 }
 
 fn stages(stage: ShaderStage) -> (Stage, u32, vk::ShaderStageFlags) {
     match stage {
         ShaderStage::Fragment => (Stage::Fragment, 1, vk::ShaderStageFlags::FRAGMENT),
+        ShaderStage::Compute => (Stage::Compute, 0, vk::ShaderStageFlags::COMPUTE),
         _ => (Stage::Vertex, 0, vk::ShaderStageFlags::VERTEX),
     }
 }
 
 impl Programs {
-    /// Memory was written.
-    pub fn written(&mut self, range: &Range<u64>) {
-        for program in self.list.values_mut() {
-            program.stale |=
-                program.parts.iter().any(|part| part.start < range.end && range.start < part.end);
-        }
-    }
-
-    /// The vertex or pixel program at an address. The inner error says why it cannot be used.
+    /// The program at an address. The inner error says why it cannot be used.
     pub fn get(
         &mut self,
         recorder: &mut Recorder,
@@ -271,22 +307,24 @@ impl Programs {
             return Ok(Err(format!("the {stage:?} program is not in memory")));
         };
         let gpu = recorder.gpu.clone();
-        let mut asking = Asking { scene, recorder, buffers, stage, error: None };
+        let mut asking = Asking { scene, recorder, buffers, stage, error: None, why: None };
         let program = self.list.entry((stage, first, at)).or_insert_with(|| Program {
             bytes: Vec::new(),
             parts: Vec::new(),
             stale: true,
+            stamp: 0,
             mappings: scene.state.mappings(),
             variants: Vec::new(),
         });
         let mappings = scene.state.mappings();
         program.stale |= std::mem::replace(&mut program.mappings, mappings) != mappings;
-        for part in &program.parts {
-            asking.buffers.look(part);
-            program.stale |= asking.buffers.has_changed(part);
-        }
+        asking.buffers.look();
+        let stamp = |buffers: &Buffers, parts: &[Range<u64>]| {
+            parts.iter().map(|part| buffers.stamp(part)).max().unwrap_or(0)
+        };
+        program.stale |= stamp(asking.buffers, &program.parts) != program.stamp;
         if program.stale {
-            let mut bytes = vec![0; program.bytes.len().max(HEADER as usize)];
+            let mut bytes = vec![0; program.bytes.len().max(header(stage) as usize)];
             let mut parts = Vec::new();
             if !asking.read(at, &mut bytes, &mut parts) {
                 program.bytes.clear();
@@ -296,18 +334,22 @@ impl Programs {
                 };
             }
             if bytes != program.bytes {
-                bytes.truncate(HEADER as usize);
+                bytes.truncate(header(stage) as usize);
                 program.variants.clear();
                 program.bytes = bytes;
             }
+            program.stamp = stamp(asking.buffers, &parts);
             (program.parts, program.stale) = (parts, false);
         }
         for variant in &program.variants {
             let same =
                 |(question, answer): &(Question, Answer)| asking.answer(*question) == *answer;
-            if variant.answers.iter().all(same) {
+            if variant.sizes == scene.sizes && variant.answers.iter().all(same) {
                 return Ok(variant.shader.clone());
             }
+        }
+        if let Some(error) = asking.error {
+            return Err(error);
         }
         let mut header = [0; 32];
         for (word, bytes) in header.iter_mut().zip(program.bytes.as_chunks::<4>().0) {
@@ -315,7 +357,9 @@ impl Programs {
         }
         let (kind, set, _) = stages(stage);
         let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
+        let start = Instant::now();
         let translation = translate(kind, set, &mut notes, &gpu.host);
+        crate::count(&mut self.made, start);
         let Notes { asking, answers, program, .. } = notes;
         if let Some(error) = asking.error {
             return Err(error);
@@ -323,12 +367,35 @@ impl Programs {
         let shader = match translation {
             Ok(translation) => {
                 self.count += 1;
+                if let Some(folder) = &self.folder {
+                    let spirv: Vec<u8> =
+                        translation.spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    let file = |end| folder.join(format!("{}.{end}", self.count));
+                    // What cannot be written is missing there.
+                    let _ = std::fs::write(file("spv"), spirv);
+                    let _ = std::fs::write(file("bin"), &program.bytes);
+                }
                 make(&gpu, self.count, stage, translation)?
             }
-            Err(why) => Err(format!("a {stage:?} program cannot be translated: {why}")),
+            Err(why) => {
+                let why = asking
+                    .why
+                    .map_or_else(|| why.to_string(), |why| format!("{why} are not supported"));
+                Err(format!("a {stage:?} program cannot be translated: {why}"))
+            }
         };
-        program.variants.push(Variant { answers, shader: shader.clone() });
+        program.variants.push(Variant { sizes: scene.sizes, answers, shader: shader.clone() });
         Ok(shader)
+    }
+
+    /// For each stage: programs that can run, and those of which no variant can.
+    pub fn counts(&self) -> BTreeMap<String, [u64; 2]> {
+        let mut counts = BTreeMap::new();
+        for ((stage, ..), program) in self.list.iter().filter(|(_, p)| !p.variants.is_empty()) {
+            let fails = program.variants.iter().all(|variant| variant.shader.is_err());
+            counts.entry(format!("{stage:?}")).or_insert([0; 2])[usize::from(fails)] += 1;
+        }
+        counts
     }
 
     /// Destroys everything. The card is done with it.
@@ -352,19 +419,27 @@ fn make(
     translation: Translation,
 ) -> Result<Result<Arc<Shader>, String>, Error> {
     let other = translation.resources.iter().find_map(|resource| match resource {
-        Resource::ConstantBuffer { .. } => None,
-        Resource::StorageBuffer { .. } => Some("storage buffers"),
-        Resource::Texture { .. } => Some("textures"),
-        Resource::Image { .. } => Some("images"),
+        Resource::ConstantBuffer { .. }
+        | Resource::StorageBuffer { .. }
+        | Resource::Texture { count: 1, .. }
+        | Resource::Image { count: 1, .. } => None,
+        Resource::Texture { .. } => Some("arrays of textures"),
+        Resource::Image { .. } => Some("arrays of images"),
     });
     if let Some(what) = other {
         return Ok(Err(format!("a {stage:?} program uses {what}, which are not supported yet")));
     }
-    let bindings: Vec<_> = (0..translation.resources.len() as u32)
-        .map(|binding| {
+    let bindings: Vec<_> = (0..)
+        .zip(&translation.resources)
+        .map(|(binding, resource)| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_type(match resource {
+                    Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
+                    Resource::StorageBuffer { .. } => vk::DescriptorType::STORAGE_BUFFER,
+                    Resource::Image { .. } => vk::DescriptorType::STORAGE_IMAGE,
+                    Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                })
                 .descriptor_count(1)
                 .stage_flags(stages(stage).2)
         })
@@ -380,6 +455,6 @@ fn make(
         // SAFETY: nothing uses it.
         unsafe { gpu.device.destroy_descriptor_set_layout(layout, None) };
     })?;
-    let Translation { resources, inputs, outputs, .. } = translation;
-    Ok(Ok(Arc::new(Shader { id, module, resources, layout, inputs, outputs })))
+    let Translation { resources, inputs, outputs, needs_subgroup32, .. } = translation;
+    Ok(Ok(Arc::new(Shader { id, module, resources, layout, inputs, outputs, needs_subgroup32 })))
 }

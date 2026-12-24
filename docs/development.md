@@ -37,13 +37,12 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 | `--trace svc` | writes each system call and service call. They hold the game's own messages |
 | `--seconds N` | ends after this time |
 | `--no-drawing` | goes on after the first command list, with nothing drawn |
+| `--threads` | writes at the end what each of the game's threads does or waits for, and its callers |
 
-Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, semaphores are
-released and waited for, and syncpoints go up. Drawing, copies, dispatches and the engines' macros are left out, and
-the results of queries are zero. At the end it says how much was left out for each engine class. Something that it does not
-understand is written once.
-What dispatches would write when they are done is a guess: a semaphore in the second page of a
-range of two pages is written to the first page too.
+Without `--no-drawing` the run ends at the first command list, and shows its first 32 words. With it, the graphics
+processor's front end runs the lists and their macros with a renderer that draws and computes nothing
+([command lists](hw/graphics.md)). Counters, such as how many samples passed, read as 1. What it does not understand is
+written once, and `--strict` does not stop there. At the end it says what was done and what channels wait for.
 
 ## The lab (`nx2emu-lab`)
 

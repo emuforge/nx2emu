@@ -21,6 +21,7 @@ use crate::images::{Images, Shape, Wish, long, words};
 use crate::nvdrv::DriverSession;
 use crate::saves::lock;
 use crate::spaces::{Spaces, codes};
+use crate::video::{Decoders, VideoServer};
 
 /// Bytes of an answer that is all zeros.
 pub(crate) const ZEROS: usize = 128;
@@ -39,6 +40,7 @@ pub(crate) struct Graphics {
     pub spaces: Arc<Spaces>,
     syncpoints: Arc<dyn Syncpoints>,
     pages: Arc<Pages>,
+    pub decoders: Decoders,
 }
 
 impl Graphics {
@@ -50,7 +52,8 @@ impl Graphics {
         let refresh = Arc::new(Refresh::default());
         let events = refresh.clone();
         gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
-        Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages }
+        let decoders: Decoders = Arc::new(nx2_video::decoder);
+        Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages, decoders }
     }
 }
 
@@ -277,7 +280,8 @@ impl GraphicsServer {
     fn bind_graphics_memory(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<8>(call)?;
         let part = (words[5], long(&words, 6), long(&words, 3));
-        self.images.bind_part(words[0], &self.graphics.spaces, part)?;
+        let place = (call.memory(), long(&words, 1));
+        self.images.bind_part(words[0], &self.graphics.spaces, part, place)?;
         done()
     }
 
@@ -307,6 +311,38 @@ impl GraphicsServer {
     fn destroy_image(&mut self, call: &mut Call<'_>) -> Answer {
         self.images.remove_pool(call.params().u32()?)?;
         done()
+    }
+    fn video(&mut self, call: &mut Call<'_>) -> Answer {
+        let server = VideoServer {
+            images: self.images.clone(),
+            syncpoints: self.graphics.syncpoints.clone(),
+            decoders: self.graphics.decoders.clone(),
+        };
+        handle(server, call)
+    }
+    fn video_image_size(&mut self, call: &mut Call<'_>) -> Answer {
+        let (wish, [count]) = Self::wish(call)?;
+        let Some(shape) = Shape::video(&wish, count) else {
+            call.journal.missing(format!(
+                "images for a movie: {count} of kind {} with {:#x}",
+                wish[1], wish[2]
+            ))?;
+            return Err(codes::BAD_SIZE.into());
+        };
+        Out::new().u64(shape.bytes(count)?).u64(shape.alignment).reply()
+    }
+    fn create_video_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let (wish, [count, memory]) = Self::wish(call)?;
+        Out::new().u32(self.images.add_video(wish, count, memory)?).reply()
+    }
+    /// How the game's processor reads an image: 10 for NV12, then the places and the rows of both parts.
+    fn describe_video_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let image = self.images.video(call.params().u32()?)?;
+        let pitch = image.shape.pitch;
+        let mut words = [0; 32];
+        (words[0], words[2], words[4]) = (10, image.offset as u32, pitch as u32);
+        (words[6], words[8]) = (image.color() as u32, pitch as u32);
+        words.into_iter().fold(Out::new(), Out::u32).reply()
     }
     /// It marks an image as one of a window, which changes nothing here.
     fn window_image(&mut self, call: &mut Call<'_>) -> Answer {
@@ -470,17 +506,17 @@ impl Interface for GraphicsServer {
         named(814, "Unknown814"),
         named(861, "GetFeatureCpuImageDescriptor861"),
         named(891, "CalculateFeatureImagePoolSize891"),
-        named(901, "VideoInitialize (guessed)"),
-        named(902, "OpenVideoDecoderSession (guessed)"),
-        named(903, "VideoFinalize (guessed)"),
+        guess(901, "VideoInitialize (guessed)", 0, 0, Self::nothing),
+        guess(902, "OpenVideoDecoderSession (guessed)", 0, 0, Self::video),
+        guess(903, "VideoFinalize (guessed)", 0, 0, Self::nothing),
         named(905, "OpenVideoDecoderSessionWithFlag"),
-        named(906, "OpenVideoDecoderSessionWithVersion"),
-        named(911, "CreateDecoderImage"),
-        named(912, "DestroyDecoderImage"),
-        named(961, "GetCpuUserImageDescriptor"),
-        named(991, "CalculateDecoderImagePoolBuffer"),
-        named(1001, "VideoInitialize2 (guessed)"),
-        named(1002, "OpenVideoDecoderSession2 (guessed)"),
+        guess(906, "OpenVideoDecoderSessionWithVersion", 0, 0, Self::video),
+        real(911, "CreateDecoderImage", 72, 4, Self::create_video_image),
+        real(912, "DestroyDecoderImage", 4, 0, Self::destroy_image),
+        real(961, "GetCpuUserImageDescriptor", 4, 128, Self::describe_video_image),
+        real(991, "CalculateDecoderImagePoolBuffer", 68, 16, Self::video_image_size),
+        guess(1001, "VideoInitialize2 (guessed)", 0, 0, Self::nothing),
+        guess(1002, "OpenVideoDecoderSession2 (guessed)", 0, 0, Self::video),
         named(1003, "Unknown1003"),
         named(1011, "Unknown1011"),
         named(1012, "Unknown1012"),
@@ -683,10 +719,12 @@ mod tests {
         let _: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
         server.gives(kernel, 201, &[], &[]);
         // Of images that are not there. The other tests of these are with the images.
-        for command in [112, 314, 315, 423, 426, 427, 428, 429, 430] {
+        for command in [112, 314, 315, 423, 426, 427, 428, 429, 430, 912, 961] {
             server.fails(kernel, command, &[0; 72], codes::NOT_THERE);
         }
         server.fails(kernel, 114, &[0; 20], codes::BAD_SIZE);
+        server.fails(kernel, 911, &[0; 72], codes::BAD_SIZE);
+        server.fails(kernel, 991, &[0; 68], codes::BAD_SIZE);
         server.gives(kernel, 111, &[0; 12], &[1, 0, 0, 0]);
         // One pixel, in blocks of 128 rows.
         server.gives(kernel, 435, &[0; 68], &0x2000_u64.to_le_bytes());
@@ -701,6 +739,10 @@ mod tests {
         server.gives(kernel, 434, &[1, 0, 0, 0], &[]);
         server.gives(kernel, 5, &[], &[]);
         let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
+        for (first, open) in [(901, 902), (1001, 1002), (903, 906)] {
+            server.gives(kernel, first, &[], &[]);
+            let _: Probe<VideoServer> = server.hands(kernel, open, &[]);
+        }
         let ([_, page], _) = attach(&mut server, kernel);
         let words: Vec<u32> =
             (0..8).map(|i| kernel.space.memory().read(PAddr(page.0 + i * 4))).collect();

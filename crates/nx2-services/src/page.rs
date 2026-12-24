@@ -6,7 +6,7 @@ use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
     acc, am, aoc, apm, display, friends, fsp, gpu_session, graphics, hid, lm, nifm, nvdrv, pctl,
-    ports, prepo, set, sm, sound, time,
+    ports, prepo, set, sm, sound, time, video,
 };
 
 const INTRO: &str = "\
@@ -137,6 +137,8 @@ fn write() -> String {
     section::<gpu_session::GpuSession>(p);
     section::<display::DisplaySession>(p);
     section::<graphics::SyncpointSession>(p);
+    section::<video::VideoServer>(p);
+    section::<video::VideoDecoder>(p);
     page.push_str("\n## Services that are only opened\n\n");
     page.push_str("A game can connect to these, and each of their commands is an error:\n");
     let names: Vec<_> = ports::NOT_WRITTEN.iter().map(|n| format!("`{n}`")).collect();
@@ -217,4 +219,5 @@ fn every_table_is_in_order() {
     sorted::<display::DisplaySession>();
     sorted::<pctl::ParentalControl>();
     sorted::<graphics::SyncpointSession>();
+    sorted::<video::VideoDecoder>();
 }

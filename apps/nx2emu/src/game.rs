@@ -1,0 +1,233 @@
+//! The console, as forge-app sees one.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
+use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
+use nx2_core::{Card, Live, SoundOut, Times, hid};
+
+/// A game that runs.
+pub struct Game {
+    live: Option<Live>,
+    program_id: u64,
+    version: String,
+    plugged: [bool; PLAYERS],
+    /// Width for height of the last picture.
+    shape: f64,
+    sharing: Sharing,
+    times: Option<Times>,
+    sound: Arc<Sound>,
+}
+
+/// The app's sound, once it has opened a device.
+#[derive(Default)]
+struct Sound(Mutex<Option<SoundFeed>>);
+
+impl Sound {
+    fn feed<T>(&self, f: impl FnOnce(&SoundFeed) -> T) -> Option<T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(f)
+    }
+}
+
+/// Without a device it is a full queue that nobody plays, and the game goes on by the console's clock.
+impl SoundOut for Sound {
+    fn push(&self, samples: &[i16]) {
+        self.feed(|feed| feed.push(samples));
+    }
+    fn queued(&self) -> usize {
+        self.feed(SoundFeed::queued).unwrap_or(48_000)
+    }
+    fn period(&self) -> usize {
+        self.feed(SoundFeed::period).unwrap_or(512)
+    }
+}
+
+/// Whether the renderer's pictures go to the window without a copy through memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    /// There was no window to ask yet.
+    Unknown,
+    On,
+    Off,
+}
+
+const OFF: &str = "the console is off";
+
+/// What a player holds.
+fn pad(input: &Input) -> hid::Pad {
+    let [left_x, left_y, right_x, right_y, ..] = input.axes;
+    hid::Pad {
+        buttons: input.buttons,
+        left: [left_x, left_y],
+        right: [right_x, right_y],
+        ..hid::Pad::default()
+    }
+}
+
+impl Game {
+    /// Turns the console on with the game at `path`.
+    pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
+        let title = nx2_core::open(path).map_err(|why| why.to_string())?;
+        let waker = start.waker();
+        // For measuring, see `nx2_core::Times`.
+        let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
+        let times = times.transpose()?;
+        let sound = Arc::<Sound>::default();
+        let live = Live::start(
+            &title,
+            nx2_core::Start {
+                saves: start.folder("saves")?,
+                card: Card::default(),
+                sound: sound.clone(),
+                times: times.clone(),
+                on_picture: Arc::new(move || waker.wake()),
+            },
+        )?;
+        let mut plugged = [false; PLAYERS];
+        plugged[0] = true;
+        Ok(Box::new(Self {
+            live: Some(live),
+            program_id: title.program_id,
+            version: title.version.to_string(),
+            plugged,
+            shape: 16.0 / 9.0,
+            sharing: Sharing::Unknown,
+            times,
+            sound,
+        }))
+    }
+
+    fn note_shown(&self) {
+        if let Some(times) = &self.times {
+            times.note("shown");
+        }
+    }
+
+    /// Whether the window can take the renderer's buffers. A window is there from its first picture on.
+    fn shares(&mut self, screen: &Screen<'_>) -> bool {
+        if self.sharing == Sharing::Unknown
+            && let Some(window) = screen.sharing()
+            && let Some(live) = &self.live
+        {
+            let same = live.uuids().is_some_and(|[device, driver]| window.accepts(device, driver));
+            self.sharing = if same { Sharing::On } else { Sharing::Off };
+            let how = if same { "stay on the card" } else { "go through memory" };
+            eprintln!("video: the pictures {how}");
+        }
+        self.sharing == Sharing::On
+    }
+
+    /// Shows the new picture, if there is one, from the renderer's own buffer.
+    fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let shared = self.live.as_ref().ok_or(OFF)?.shared()?;
+        if !shared.buffers.is_empty() {
+            let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
+                id: buffer.id,
+                memory: buffer.memory,
+                allocation: buffer.allocation,
+                size: buffer.size,
+                dedicated: true,
+                ready: buffer.ready,
+                released: buffer.released,
+            });
+            screen.share(buffers.collect())?;
+        }
+        let Some(picture) = shared.picture else { return Ok(()) };
+        self.note_shown();
+        let [width, height] = picture.size;
+        self.shape = f64::from(width) / f64::from(height.max(1));
+        screen.shared(SharedPicture {
+            id: picture.id,
+            size: (width, height),
+            offset: 0,
+            stride: picture.stride,
+        })
+    }
+}
+
+impl Console for Game {
+    fn data(&self) -> Vec<u8> {
+        let mut data = b"nx2 ".to_vec();
+        data.extend(self.program_id.to_le_bytes());
+        data
+    }
+    fn about(&self) -> (&'static str, String) {
+        ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
+    }
+    fn pace(&self) -> Pace {
+        Pace::Own
+    }
+    fn run(&mut self, running: bool) {
+        if let Some(live) = &self.live {
+            live.run(running);
+        }
+    }
+    fn turn_off(&mut self) {
+        self.live = None;
+    }
+    fn axes(&self) -> &'static [Axis] {
+        &crate::AXES
+    }
+    fn plug(&mut self, player: usize, plugged: bool) {
+        // The first player always has one, as a game waits for it.
+        self.plugged[player] = plugged || player == 0;
+    }
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        let live = self.live.as_ref().ok_or(OFF)?;
+        for (player, (input, plugged)) in input.iter().zip(self.plugged).enumerate() {
+            live.pads().set(player, plugged.then(|| pad(input)));
+        }
+        live.ended().map_or(Ok(()), Err)
+    }
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if self.shares(screen) {
+            match self.present_shared(screen) {
+                Ok(()) => return Ok(()),
+                Err(why) => {
+                    eprintln!("video: the pictures go through memory from now on: {why}");
+                    self.sharing = Sharing::Off;
+                }
+            }
+        }
+        let live = self.live.as_ref().ok_or(OFF)?;
+        if let Some(frame) = live.picture() {
+            self.note_shown();
+            self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
+            screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+        }
+        Ok(())
+    }
+    fn square(&self) -> f64 {
+        self.shape
+    }
+    fn sound_feed(&mut self, feed: SoundFeed) {
+        *self.sound.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(feed);
+    }
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+    fn sound_rate(&self) -> f64 {
+        48_000.0
+    }
+    fn frame_rate(&self) -> f64 {
+        60.0
+    }
+    fn set(&mut self, setting: usize, value: i32) {
+        if setting == crate::setting::DOCKED
+            && let Some(live) = &self.live
+        {
+            live.set_docked(value != 0);
+        }
+    }
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        Err("nx2emu does not have save states yet".into())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> Result<(), String> {
+        Err("nx2emu does not have save states yet".into())
+    }
+    fn battery(&self) -> Option<&[u8]> {
+        // Saved games are files in the data folder.
+        None
+    }
+}

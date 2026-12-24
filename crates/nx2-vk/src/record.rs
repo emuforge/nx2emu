@@ -76,7 +76,9 @@ pub struct Buffer {
 /// Something that the card may still use.
 pub enum Garbage {
     Buffer(Buffer),
-    Image(vk::Image, Vec<vk::ImageView>, Part),
+    /// An image with its views and its memory, which can be in many parts.
+    Image(vk::Image, Vec<vk::ImageView>, Vec<Part>),
+    Part(Part),
     /// Its sets go back to it.
     Pool(vk::DescriptorPool),
 }
@@ -110,6 +112,9 @@ pub struct Recorder {
     timeline: vk::Semaphore,
     /// The count that what is recorded now will reach.
     next: u64,
+    /// Counts how often images got memory, and whether the last time is newer than the last submission.
+    binds: vk::Semaphore,
+    bound: (u64, bool),
     current: Option<vk::CommandBuffer>,
     /// The rendering that is open in the commands.
     open: Option<Attachments>,
@@ -125,6 +130,7 @@ pub struct Recorder {
     /// Fences since the last submission.
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
+    pub astc: crate::astc::Decoder,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -152,14 +158,22 @@ impl Recorder {
             .initial_value(0);
         let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
         // SAFETY: timeline semaphores are on.
-        let timeline = match unsafe { gpu.device.create_semaphore(&info, None) } {
-            Ok(timeline) => timeline,
-            Err(why) => {
-                // SAFETY: nothing was made from it.
-                unsafe { gpu.device.destroy_command_pool(pool, None) };
-                return Err(Error::Call("vkCreateSemaphore", why));
+        let mut made = [vk::Semaphore::null(); 2];
+        for semaphore in &mut made {
+            // SAFETY: timeline semaphores are on.
+            match unsafe { gpu.device.create_semaphore(&info, None) } {
+                Ok(new) => *semaphore = new,
+                Err(why) => {
+                    // SAFETY: nothing was made from the pool, and nothing uses the first semaphore, which can be null.
+                    unsafe {
+                        gpu.device.destroy_command_pool(pool, None);
+                        gpu.device.destroy_semaphore(made[0], None);
+                    }
+                    return Err(Error::Call("vkCreateSemaphore", why));
+                }
             }
-        };
+        }
+        let [timeline, binds] = made;
         let writes = Arc::new(Writes { guest, clock, list: Mutex::default() });
         let (sender, batches) = channel::<Batch>();
         let thread = {
@@ -186,6 +200,8 @@ impl Recorder {
             pool,
             timeline,
             next: 1,
+            binds,
+            bound: (0, false),
             current: None,
             open: None,
             pool_of_sets: None,
@@ -198,6 +214,7 @@ impl Recorder {
             writes,
             calls: Vec::new(),
             waiter: Some((sender, thread)),
+            astc: crate::astc::Decoder::default(),
         })
     }
 
@@ -226,7 +243,8 @@ impl Recorder {
                 unsafe { device.destroy_buffer(buffer.handle, None) };
                 self.memory.free(buffer.part);
             }
-            Garbage::Image(image, views, part) => {
+            Garbage::Part(part) => self.memory.free(part),
+            Garbage::Image(image, views, parts) => {
                 // SAFETY: as above.
                 unsafe {
                     for view in views {
@@ -234,7 +252,7 @@ impl Recorder {
                     }
                     device.destroy_image(image, None);
                 }
-                self.memory.free(part);
+                parts.into_iter().for_each(|part| self.memory.free(part));
             }
             Garbage::Pool(pool) => {
                 let flags = vk::DescriptorPoolResetFlags::empty();
@@ -325,19 +343,30 @@ impl Recorder {
         let layouts = [layout];
         let info =
             vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
-        // SAFETY: the pool has room for this many sets with all descriptors that a program can have.
-        let sets = unsafe { self.gpu.device.allocate_descriptor_sets(&info) };
-        Ok(sets.named("vkAllocateDescriptorSets")?[0])
+        // SAFETY: the pool has room for this set, or says that it has not.
+        match unsafe { self.gpu.device.allocate_descriptor_sets(&info) } {
+            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL)
+                if left < SETS =>
+            {
+                self.pool_of_sets = Some((pool, 0));
+                self.set(layout)
+            }
+            sets => Ok(sets.named("vkAllocateDescriptorSets")?[0]),
+        }
     }
 
     fn new_pool(&mut self) -> Result<vk::DescriptorPool, Error> {
         if let Some(pool) = self.idle_pools.pop() {
             return Ok(pool);
         }
-        // A program has at most 18 banks.
-        let sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(SETS * 18)];
+        // More than most programs have. A pool that runs out of one kind is replaced.
+        let sizes = [
+            vk::DescriptorType::UNIFORM_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            vk::DescriptorType::STORAGE_IMAGE,
+        ]
+        .map(|kind| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(SETS * 16));
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
         // SAFETY: a plain call.
         unsafe { self.gpu.device.create_descriptor_pool(&info, None) }
@@ -372,6 +401,15 @@ impl Recorder {
 
     /// Hands in what is recorded.
     pub fn submit(&mut self) -> Result<(), Error> {
+        self.submit_with(None, None)
+    }
+
+    /// The same, for copies that wait for `before` and that `after` is signalled behind.
+    pub fn submit_with(
+        &mut self,
+        before: Option<vk::Semaphore>,
+        after: Option<vk::Semaphore>,
+    ) -> Result<(), Error> {
         if let Some(failure) = self.gpu.failure() {
             return Err(failure.clone());
         }
@@ -382,17 +420,25 @@ impl Recorder {
             // SAFETY: the commands are being recorded, and no rendering is open.
             unsafe { self.gpu.device.end_command_buffer(commands) }.named("vkEndCommandBuffer")?;
             let commands_info = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.timeline)
-                .value(self.next)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let at = |semaphore, stages| {
+                vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stages)
+            };
+            let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+            let mut signals = vec![at(self.timeline, all).value(self.next)];
+            signals.extend(after.map(|after| at(after, all)));
+            let (count, is_new) = self.bound;
+            let binds = is_new.then(|| at(self.binds, all).value(count));
+            let before = before.map(|before| at(before, vk::PipelineStageFlags2::COPY));
+            let waits: Vec<_> = before.into_iter().chain(binds).collect();
             let submit = [vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
                 .command_buffer_infos(&commands_info)
                 .signal_semaphore_infos(&signals)];
             // SAFETY: the queue is used behind the renderer's lock only. What the commands use is kept until `next`.
             unsafe { self.gpu.device.queue_submit2(self.gpu.queue, &submit, vk::Fence::null()) }
                 .named("vkQueueSubmit2")
                 .inspect_err(|error| self.gpu.check(error))?;
+            self.bound.1 = false;
             self.flying.push_back((self.next, commands));
             self.next += 1;
         }
@@ -405,12 +451,61 @@ impl Recorder {
         Ok(())
     }
 
+    /// Gives parts of an image other memory, before the commands that are recorded now. With `after`, all commands before
+    /// this are handed in, and done first: they may still use what goes away.
+    pub fn bind(
+        &mut self,
+        image: vk::Image,
+        blocks: &[vk::SparseImageMemoryBind],
+        tails: &[vk::SparseMemoryBind],
+        after: bool,
+    ) -> Result<(), Error> {
+        if after {
+            self.submit()?;
+        }
+        let blocks = [vk::SparseImageMemoryBindInfo::default().image(image).binds(blocks)];
+        let tails = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(tails)];
+        // Those before this one come first as well.
+        let waits = [self.binds, self.timeline];
+        let wait_values = [self.bound.0, self.next - 1];
+        let count = 1 + usize::from(after);
+        let (signals, signal_values) = ([self.binds], [self.bound.0 + 1]);
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait_values[..count])
+            .signal_semaphore_values(&signal_values);
+        let mut info = vk::BindSparseInfo::default()
+            .wait_semaphores(&waits[..count])
+            .signal_semaphores(&signals)
+            .push_next(&mut values);
+        if blocks[0].bind_count != 0 {
+            info = info.image_binds(&blocks);
+        }
+        if tails[0].bind_count != 0 {
+            info = info.image_opaque_binds(&tails);
+        }
+        // SAFETY: the queue can bind and is used behind the renderer's lock only. The callers give memory of the right type
+        // and size, and keep it until what uses the image is done.
+        unsafe { self.gpu.device.queue_bind_sparse(self.gpu.queue, &[info], vk::Fence::null()) }
+            .named("vkQueueBindSparse")
+            .inspect_err(|error| self.gpu.check(error))?;
+        self.bound = (self.bound.0 + 1, true);
+        Ok(())
+    }
+
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
         wait(&self.gpu, self.timeline, self.next - 1)?;
         self.writes.apply(self.next - 1);
         Ok(())
+    }
+
+    /// Waits for the card and gives back the memory of all that was retired.
+    pub fn release(&mut self) -> Result<(), Error> {
+        // Garbage waits for the submission after it, so there has to be one.
+        self.begun()?;
+        self.finish()?;
+        self.clean()
     }
 
     /// Calls a function once the work so far is done and its writes are in guest memory. It goes out with the next
@@ -492,6 +587,7 @@ impl Recorder {
                 None => self.buffer(
                     taken.max(CHUNK),
                     vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::UNIFORM_BUFFER
                         | vk::BufferUsageFlags::VERTEX_BUFFER
                         | vk::BufferUsageFlags::INDEX_BUFFER,
@@ -513,6 +609,12 @@ impl Recorder {
         // The card reads only what was handed out before, up to `at`.
         fill(chunk.buffer.part.bytes(at..at + size));
         Ok((chunk.buffer.handle, at))
+    }
+
+    /// Bytes of a buffer from [`Recorder::upload`].
+    pub fn uploaded(&self, buffer: vk::Buffer) -> u64 {
+        let all = self.chunk.iter().chain(self.full.iter().map(|(_, chunk)| chunk));
+        all.map(|chunk| &chunk.buffer).find(|it| it.handle == buffer).map_or(0, |it| it.size)
     }
 
     /// Records copies into a new buffer with `copy`, hands everything in, waits, and gives the bytes.
@@ -566,7 +668,7 @@ impl Recorder {
     /// Hands in the rest, waits for it, and ends the thread, so that all fences are called. Whether the card is done, and
     /// everything that was made can be destroyed.
     fn stop(&mut self) -> bool {
-        let finished = self.finish();
+        let finished = self.finish().and_then(|()| wait(&self.gpu, self.binds, self.bound.0));
         if let Some((sender, thread)) = self.waiter.take() {
             drop(sender);
             // A fence that panicked has said so already.
@@ -592,6 +694,9 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
+        for buffer in self.astc.close(&self.gpu) {
+            self.destroy(buffer);
+        }
         let last = self.pool_of_sets.take().map(|(pool, _)| pool);
         for pool in self.idle_pools.drain(..).chain(last) {
             // SAFETY: the card is done with its sets.
@@ -602,6 +707,7 @@ impl Recorder {
         unsafe {
             self.gpu.device.destroy_command_pool(self.pool, None);
             self.gpu.device.destroy_semaphore(self.timeline, None);
+            self.gpu.device.destroy_semaphore(self.binds, None);
         }
         true
     }

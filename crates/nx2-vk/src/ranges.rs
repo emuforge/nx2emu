@@ -72,9 +72,16 @@ impl Ranges {
         out
     }
 
+    /// Whether it has no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether any byte of `range` is in the set.
     pub fn any(&self, range: Range<u64>) -> bool {
-        !self.within(range).is_empty()
+        // The last one that starts before the end has the highest end of these.
+        let last = self.0.range(..range.end).next_back();
+        !range.is_empty() && last.is_some_and(|(_, &end)| end > range.start)
     }
 }
 

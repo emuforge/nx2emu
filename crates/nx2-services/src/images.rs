@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{Layer, SYNCPOINTS, SpaceId, Syncpoints};
 use nx2_mem::AddressSpace;
-use nx2_types::{Fence, GpuVa, PAddr, ResultCode};
+use nx2_types::{Fence, GpuVa, PAddr, ResultCode, VAddr};
+use nx2_video::Picture;
 
 use crate::framework::Call;
 use crate::saves::lock;
@@ -68,6 +69,31 @@ impl Shape {
         Self { width, height, pitch, block_height_log2, bytes_per_pixel, size, alignment }
     }
 
+    /// An image for a movie: linear, and its color, at half the height, begins behind 128 rows or a multiple. The wish has the kind
+    /// and the size less one. Kinds 1 and 4 are NV12. The others have no answer.
+    pub fn video(wish: &Wish, count: u32) -> Option<Self> {
+        const MOST: u32 = 8192;
+        let (width, height) = ((wish[2] & 0xffff) + 1, (wish[2] >> 16) + 1);
+        let pitch = u64::from(width).next_multiple_of(64);
+        let shape = Self {
+            width,
+            height,
+            pitch,
+            block_height_log2: 0,
+            bytes_per_pixel: 1,
+            size: Self::color(pitch, height)
+                + pitch * u64::from(height.div_ceil(2)).next_multiple_of(128),
+            alignment: 0x2000,
+        };
+        let fits = width <= MOST && height <= MOST && count <= 64;
+        (fits && matches!(wish[1], 1 | 4)).then_some(shape)
+    }
+
+    /// Where the color of a movie's image begins.
+    fn color(pitch: u64, height: u32) -> u64 {
+        pitch * u64::from(height).next_multiple_of(128)
+    }
+
     /// Bytes of `count` images, of which there is at least one.
     pub fn bytes(&self, count: u32) -> Result<u64, ResultCode> {
         self.size.checked_mul(count.max(1).into()).ok_or(codes::BAD_SIZE)
@@ -78,6 +104,8 @@ struct Memory {
     size: u64,
     /// Where it is in main memory, once the game said so.
     pieces: Vec<(PAddr, u64)>,
+    /// Where the game has it, if it is the game's own.
+    place: Option<(AddressSpace, VAddr)>,
 }
 
 /// Images that lie one after the other in a piece of memory. Each has a number, and the first has that of the pool.
@@ -86,6 +114,8 @@ struct Pool {
     shape: Shape,
     count: u32,
     memory: u32,
+    /// For the pictures of a movie, and not for the display.
+    video: bool,
 }
 
 #[derive(Default)]
@@ -94,6 +124,18 @@ struct State {
     last_memory: u32,
     pools: BTreeMap<u32, Pool>,
     last_image: u32,
+}
+
+impl State {
+    /// The pool of an image, and where the image lies in its memory.
+    fn find(&self, id: u32, video: bool) -> Result<(&Pool, u64), ResultCode> {
+        let (first, pool) = self.pools.range(..=id).next_back().ok_or(codes::NOT_THERE)?;
+        let index = id - first;
+        if index >= pool.count || pool.video != video {
+            return Err(codes::NOT_THERE);
+        }
+        Ok((pool, u64::from(index) * pool.shape.size))
+    }
 }
 
 /// An image, as the game asked for it, and where it is.
@@ -143,7 +185,7 @@ impl Images {
             return Err(codes::NO_ROOM);
         }
         state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
-        state.memories.insert(state.last_memory, Memory { size, pieces: Vec::new() });
+        state.memories.insert(state.last_memory, Memory { size, pieces: Vec::new(), place: None });
         Ok(state.last_memory)
     }
 
@@ -151,13 +193,18 @@ impl Images {
         lock(&self.0).memories.remove(&id).map(|_| ()).ok_or(codes::NOT_THERE)
     }
 
-    fn bind(&self, id: u32, pieces: Vec<(PAddr, u64)>) -> Result<(), ResultCode> {
+    fn bind(
+        &self,
+        id: u32,
+        pieces: Vec<(PAddr, u64)>,
+        place: Option<(AddressSpace, VAddr)>,
+    ) -> Result<(), ResultCode> {
         let state = &mut *lock(&self.0);
         let memory = state.memories.get_mut(&id).ok_or(codes::NOT_THERE)?;
         if pieces.iter().map(|(_, size)| size).sum::<u64>() < memory.size {
             return Err(codes::BAD_SIZE);
         }
-        memory.pieces = pieces;
+        (memory.pieces, memory.place) = (pieces, place);
         Ok(())
     }
 
@@ -169,7 +216,8 @@ impl Images {
         (first, size): (u64, u64),
     ) -> Result<(), ResultCode> {
         let last = first.checked_add(size).and_then(|end| end.checked_sub(1));
-        self.bind(id, crate::spaces::pieces(caller, first, last.ok_or(codes::BAD_SIZE)?)?)
+        let pieces = crate::spaces::pieces(caller, first, last.ok_or(codes::BAD_SIZE)?)?;
+        self.bind(id, pieces, Some((caller.clone(), VAddr(first))))
     }
 
     /// A part of what the graphics processor was given becomes the memory of `id`.
@@ -178,11 +226,38 @@ impl Images {
         id: u32,
         spaces: &Spaces,
         (handle, offset, size): (u32, u64, u64),
+        (caller, at): (&AddressSpace, u64),
     ) -> Result<(), ResultCode> {
-        self.bind(id, spaces.part(handle, offset, size)?)
+        let pieces = spaces.part(handle, offset, size)?;
+        // The game's address for it comes along. The handle decides, should the two not agree.
+        let there = at.checked_add(size).and_then(|end| end.checked_sub(1));
+        let there = there.and_then(|last| crate::spaces::pieces(caller, at, last).ok());
+        let place = (there.as_ref() == Some(&pieces)).then(|| (caller.clone(), VAddr(at)));
+        self.bind(id, pieces, place)
     }
 
     pub fn add_pool(&self, wish: Wish, count: u32, memory: u32) -> Result<u32, ResultCode> {
+        self.add(wish, Shape::new(&wish), count, memory, false)
+    }
+
+    /// Images for a movie. They have to fit into their memory.
+    pub fn add_video(&self, wish: Wish, count: u32, memory: u32) -> Result<u32, ResultCode> {
+        let shape = Shape::video(&wish, count).ok_or(codes::BAD_SIZE)?;
+        let size = lock(&self.0).memories.get(&memory).ok_or(codes::NOT_THERE)?.size;
+        if shape.bytes(count)? > size {
+            return Err(codes::BAD_SIZE);
+        }
+        self.add(wish, shape, count, memory, true)
+    }
+
+    fn add(
+        &self,
+        wish: Wish,
+        shape: Shape,
+        count: u32,
+        memory: u32,
+        video: bool,
+    ) -> Result<u32, ResultCode> {
         let state = &mut *lock(&self.0);
         if !state.memories.contains_key(&memory) {
             return Err(codes::NOT_THERE);
@@ -194,8 +269,7 @@ impl Images {
             return Err(codes::NO_ROOM);
         }
         let first = std::mem::replace(&mut state.last_image, last) + 1;
-        let shape = Shape::new(&wish);
-        state.pools.insert(first, Pool { wish, shape, count, memory });
+        state.pools.insert(first, Pool { wish, shape, count, memory, video });
         Ok(first)
     }
 
@@ -204,18 +278,64 @@ impl Images {
     }
 
     pub fn image(&self, id: u32) -> Result<Image, ResultCode> {
-        let state = lock(&self.0);
-        let (first, pool) = state.pools.range(..=id).next_back().ok_or(codes::NOT_THERE)?;
-        let index = id - first;
-        if index >= pool.count {
-            return Err(codes::NOT_THERE);
-        }
+        let state = &*lock(&self.0);
+        let (pool, offset) = state.find(id, false)?;
         let memory = state.memories.get(&pool.memory);
         Ok(Image {
             wish: pool.wish,
             shape: pool.shape,
-            offset: u64::from(index) * pool.shape.size,
+            offset,
             pieces: memory.map(|memory| memory.pieces.clone()).unwrap_or_default(),
+        })
+    }
+
+    pub fn video(&self, id: u32) -> Result<VideoImage, ResultCode> {
+        let state = &*lock(&self.0);
+        let (pool, offset) = state.find(id, true)?;
+        let place = state.memories.get(&pool.memory).and_then(|memory| memory.place.clone());
+        Ok(VideoImage { shape: pool.shape, offset, place })
+    }
+}
+
+/// An image for a movie, and where it is.
+pub(crate) struct VideoImage {
+    pub shape: Shape,
+    /// Where it lies in its memory.
+    pub offset: u64,
+    place: Option<(AddressSpace, VAddr)>,
+}
+
+impl VideoImage {
+    /// Where its color lies in its memory.
+    pub fn color(&self) -> u64 {
+        self.offset + Shape::color(self.shape.pitch, self.shape.height)
+    }
+
+    /// The part of a picture that fits.
+    pub fn part(&self, picture: &Picture) -> [u32; 2] {
+        [self.shape.width.min(picture.width), self.shape.height.min(picture.height)]
+    }
+
+    /// Writes that part, as a store of the game would, so that a renderer sees it. Whether the memory was there.
+    pub fn write(&self, picture: &Picture) -> bool {
+        let Some((space, start)) = &self.place else { return false };
+        let [columns, rows] = self.part(picture).map(|n| n as usize);
+        let width = picture.width as usize;
+        let planes = [
+            (self.offset, &picture.luma, width, columns, rows),
+            (
+                self.color(),
+                &picture.color,
+                width.next_multiple_of(2),
+                columns.next_multiple_of(2),
+                rows.div_ceil(2),
+            ),
+        ];
+        planes.into_iter().all(|(at, data, stride, columns, rows)| {
+            data.chunks_exact(stride.max(1)).take(rows).enumerate().all(|(n, row)| {
+                let at = VAddr(start.0 + at + n as u64 * self.shape.pitch);
+                space.copy_in(at, &row[..columns]).is_ok()
+            })
         })
     }
 }
@@ -517,5 +637,26 @@ mod tests {
         assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (1, 1));
         first.into_iter().for_each(|released| released());
         assert_eq!((gpu.counters.taken(), gpu.counters.value(1)), (0, 3));
+    }
+
+    /// A handle's memory gets the pictures of a movie where the game has it, and the handle decides where that is.
+    #[test]
+    fn a_movie_in_memory_of_a_handle() {
+        let Setup { kernel, spaces, .. } = setup();
+        let handle = add_memory(&kernel, &spaces, AT, AT + 0x7fff);
+        let images = Images::default();
+        let memory = images.add_memory(0x4000).expect("there is room");
+        let mut wish = Wish::default();
+        (wish[1], wish[2]) = (1, 1 << 16 | 1);
+        let id = images.add_video(wish, 1, memory).expect("it fits");
+        let picture = Picture { width: 2, height: 2, luma: vec![7; 4], color: vec![8; 2] };
+        assert!(!images.video(id).expect("it is there").write(&picture));
+        for (at, there) in [(AT + 0x1000, true), (AT, false), (0, false), (u64::MAX, false)] {
+            let part = (handle, 0x1000, 0x4000);
+            images.bind_part(memory, &spaces, part, (&kernel.space, at)).expect("it fits");
+            assert_eq!(images.video(id).expect("it is there").write(&picture), there);
+        }
+        assert_eq!(crate::testing::memory(&kernel, 0x1000, 3), [7, 7, 0]);
+        assert_eq!(crate::testing::memory(&kernel, 0, 3), [0; 3]);
     }
 }

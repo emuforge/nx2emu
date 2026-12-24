@@ -1,7 +1,7 @@
 //! Reading textures.
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
-use crate::ir::{Op, Sampling, Texture, Value};
+use crate::ir::{Atomic, Function, Op, Rounding, Sampling, Texture, Value};
 use crate::isa::Instruction;
 use crate::{Environment, Stage, TexelKind, TextureKind};
 
@@ -31,7 +31,7 @@ impl Lift {
     ) -> Result<(), Error> {
         let offset = self.offset;
         let error = || unsupported(offset, instruction);
-        let others = [Field::Half, Field::Clamp, Field::Samples];
+        let others = [Field::Clamp, Field::Samples];
         if others.iter().any(|&field| instruction.flag(field))
             || Self::writes(instruction, Field::PredicateOut)
         {
@@ -98,10 +98,9 @@ impl Lift {
             arguments.push(self.number(0));
         }
         let mut offsets = [0_i8; 3];
-        if has_offsets {
-            let packed = operands.take();
-            // Hosts take only numbers that are known.
-            let packed = self.program.constant(packed).ok_or_else(error)?;
+        let packed = has_offsets.then(|| operands.take());
+        let known = packed.and_then(|packed| self.program.constant(packed));
+        if let Some(packed) = known {
             for (axis, offset) in offsets.iter_mut().enumerate().take(axes) {
                 let above = 32 - offset_bits * (axis as u32 + 1);
                 *offset = ((packed << above) as i32 >> (32 - offset_bits)) as i8;
@@ -113,6 +112,32 @@ impl Lift {
 
         let texture = self.bound(instruction, bound, handle, environment)?;
         let texture = self.texture_number(Texture { kind, depth, ..texture });
+        if let Some(packed) = packed.filter(|_| known.is_none()) {
+            // Hosts take only offsets that are known. Others are added to the coordinates, where the level is known: the
+            // first one for a sample.
+            if !(how == Sampling::Texel || how == Sampling::Level && !has_level) {
+                return Err(error());
+            }
+            let first_level = self.number(0);
+            for (axis, coordinate) in arguments.iter_mut().enumerate().take(axes) {
+                let high = self.with(Op::ShiftLeft, packed, 28 - 4 * axis as u32);
+                let texels = self.with(Op::ShiftRight { signed: true }, high, 28);
+                if how == Sampling::Texel {
+                    *coordinate = self.emit(Op::Add, &[*coordinate, texels]);
+                    continue;
+                }
+                let size = Op::TextureSize { texture, place: axis as u8 };
+                let size = self.emit(size, &[first_level]);
+                let size = self.emit(Op::ToFloat { signed: false }, &[size]);
+                let texels = self.emit(Op::ToFloat { signed: true }, &[texels]);
+                let part = self.emit(
+                    Op::FloatFunction { function: Function::Reciprocal, flush: false },
+                    &[size],
+                );
+                let part = self.emit(Op::FloatMul { flush: false }, &[texels, part]);
+                *coordinate = self.emit(Op::FloatAdd { flush: false }, &[*coordinate, part]);
+            }
+        }
         let components = self.components(instruction);
         if depth && !matches!(how, Sampling::Gather(_)) && components != [0] {
             return Err(error());
@@ -171,6 +196,138 @@ impl Lift {
         self.write_components(instruction, values)
     }
 
+    /// `TMML`: the level that a sample would take, in steps of 1/256 and 16 bits. The first result is the one that the size
+    /// asks for, with a sign, and the second is one that the texture has. After NAK and Lichii.
+    pub(super) fn texture_level(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        let (kind, count) = match instruction.named(Field::Dimension) {
+            Some("1D") => (TextureKind::D1, 1),
+            Some("2D") => (TextureKind::D2, 2),
+            Some("3D") => (TextureKind::D3, 3),
+            Some("CUBE") => (TextureKind::Cube, 3),
+            _ => return Err(error()),
+        };
+        let components = self.components(instruction);
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
+        if self.stage != Stage::Fragment
+            || instruction.flag(Field::NonDivergent)
+            || components.iter().any(|&component| component > 1)
+        {
+            return Err(error());
+        }
+        let b = instruction.source(Field::B).map(|source| source.value);
+        // Without a handle to hold, B has the second half of the coordinates, if it has anything. After Lichii.
+        let is_halved = bound.is_some() && b != Some(isa::Value::Register(255));
+        let in_a = if is_halved { usize::div_ceil(count, 2) } else { count };
+        let mut arguments = Vec::new();
+        for at in 0..count {
+            let (field, at) = if at < in_a { (Field::A, at) } else { (Field::B, at - in_a) };
+            arguments.push(self.plain(instruction, field, at as u8)?);
+        }
+        let handle = match bound {
+            None => Some(self.plain(instruction, Field::B, 0)?),
+            Some(value @ isa::Value::Uniform(_)) => self.register(value, 0),
+            Some(_) => None,
+        };
+        let texture = self.bound(instruction, bound, handle, environment)?;
+        let texture = self.texture_number(Texture { kind, ..texture });
+        let mut values = Vec::new();
+        for component in components {
+            let is_kept = component == 1;
+            let level = self.emit(Op::TextureLevel { texture, is_kept }, &arguments);
+            let steps = self.with(Op::FloatMul { flush: false }, level, 256.0_f32.to_bits());
+            let steps = self.emit(Op::ToInteger { signed: !is_kept }, &[steps]);
+            values.push(self.with(Op::And, steps, 0xffff));
+        }
+        self.write_components(instruction, values)
+    }
+
+    /// `SULD.P`, `SUST.P`, `SUATOM` and `SURED`: whole numbers for the place, the layer behind them, and components in the image's format. The
+    /// fields and the order of the operands are NAK's.
+    pub(super) fn image(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        let kind = match instruction.named(Field::Dimension) {
+            Some("1D") => TextureKind::D1,
+            Some("ARRAY_1D") => TextureKind::D1Array,
+            Some("2D") => TextureKind::D2,
+            Some("ARRAY_2D") => TextureKind::D2Array,
+            Some("3D") => TextureKind::D3,
+            _ => return Err(error()),
+        };
+        if Self::writes(instruction, Field::PredicateOut) {
+            return Err(error());
+        }
+        let (axes, is_array) = kind.axes();
+        let mut arguments = Vec::new();
+        for at in 0..axes + usize::from(is_array) {
+            arguments.push(self.plain(instruction, Field::A, at as u8)?);
+        }
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
+        let handle = match bound {
+            Some(value @ (isa::Value::Register(_) | isa::Value::Uniform(_))) => {
+                self.register(value, 0)
+            }
+            _ => None,
+        };
+        let image = self.bound(instruction, bound, handle, environment)?;
+        let image = Texture { kind, ..image };
+        let known = self.program.images.iter().position(|other| *other == image);
+        let image = known.unwrap_or_else(|| {
+            self.program.images.push(image);
+            self.program.images.len() - 1
+        }) as u16;
+        let guard = self.guard;
+        if matches!(instruction.op(), Code::Suatom | Code::Sured) {
+            let texel = self.program.images[usize::from(image)].texel;
+            let atomic = Self::atomic(instruction).ok_or_else(error)?;
+            let others = [Atomic::Increment, Atomic::Decrement, Atomic::FloatAdd];
+            if instruction.flag(Field::ByteAddressed)
+                || texel == TexelKind::Float
+                || others.contains(&atomic)
+            {
+                return Err(error());
+            }
+            arguments.push(self.plain(instruction, Field::Data, 0)?);
+            arguments.push(guard);
+            let old = self.emit(Op::ImageAtomic { image, atomic }, &arguments);
+            let gives = instruction.op() == Code::Suatom;
+            return if gives { self.write(instruction, &[old]) } else { Ok(()) };
+        }
+        let components = self.components(instruction);
+        if instruction.op() == Code::SuldFormatted {
+            arguments.push(guard);
+            let load = |lift: &mut Self, component| {
+                lift.emit(Op::ImageLoad { image, component }, &arguments)
+            };
+            let values: Vec<Value> =
+                components.into_iter().map(|component| load(self, component)).collect();
+            return self.write(instruction, &values);
+        }
+        // What a store without all components does to the others is not known. For formats that lack them it does not matter.
+        if components.is_empty() || components.iter().zip(0..).any(|(&at, place)| at != place) {
+            return Err(error());
+        }
+        for at in 0..4_u8 {
+            let is_there = usize::from(at) < components.len();
+            let value =
+                if is_there { self.plain(instruction, Field::Data, at)? } else { self.number(0) };
+            arguments.push(value);
+        }
+        arguments.push(guard);
+        self.emit(Op::ImageStore { image }, &arguments);
+        Ok(())
+    }
+
     /// The texture that an instruction names. Its handle has to come from a known place in a constant buffer.
     fn bound(
         &self,
@@ -225,7 +382,8 @@ impl Lift {
         (0..4).filter(|component| mask >> component & 1 != 0).collect()
     }
 
-    /// The first two components go to one place, and the others to another.
+    /// The first two components go to one place, and the others to another. With `F16`, each place is one register with the
+    /// first of its two in the lower half, as in Lichii.
     fn write_components(
         &mut self,
         instruction: &Instruction,
@@ -239,7 +397,21 @@ impl Lift {
         if values.is_empty() || (values.len() > 2) != second.is_some() {
             return Err(unsupported(self.offset, instruction));
         }
-        let more = values.split_off(values.len().min(2));
+        let mut more = values.split_off(values.len().min(2));
+        if instruction.flag(Field::Half) {
+            for part in [&mut values, &mut more] {
+                let halves: Vec<Value> =
+                    part.iter().map(|&value| self.pack(value, Rounding::Even)).collect();
+                if let [low, rest @ ..] = &halves[..] {
+                    let mut word = *low;
+                    if let [high] = rest {
+                        let high = self.with(Op::ShiftLeft, *high, 16);
+                        word = self.emit(Op::Or, &[word, high]);
+                    }
+                    *part = vec![word];
+                }
+            }
+        }
         self.write(instruction, &values)?;
         if let Some(second) = second {
             if second + more.len() > 255 {

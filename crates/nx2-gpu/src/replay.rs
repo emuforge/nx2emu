@@ -38,8 +38,8 @@ pub struct Shown {
     pub ready: bool,
 }
 
-/// The base-2 logarithm of the height of a block of an image that is shown. Recordings do not have it, and
-/// 4 is a guess.
+/// The base-2 logarithm of the height of a block of an image that is shown. The present record does not have it. Lichii
+/// takes the image that was drawn at the address, and 4 when there is none, which is a guess there too.
 const BLOCK_HEIGHT: u32 = 4;
 
 /// Makes a renderer for a memory.

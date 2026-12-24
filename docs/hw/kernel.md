@@ -69,6 +69,9 @@ Something outside of the kernel, such as the graphics processor, signals an even
 event's number for core 0 and wakes that core.
 
 ### Threads that must not be interrupted
+At 0x108 of its storage a thread finds what it adds to the system counter to get the time that it ran. The kernel writes it when the
+thread gets a core. A new thread starts with the FPCR and FPSR of the thread that made it. Both are from Lichii.
+
 A thread counts at 0x100 of its storage (16 bits) how often it asked not to be interrupted. When its core would go to another thread at an interruption
 while the count is not zero, the kernel leaves it the core and writes 1 to the 16 bits at 0x102. The thread calls `SynchronizePreemptionState` when it is
 done: the flag becomes 0 and the core is free for others. If the thread waits meanwhile, its core does nothing. The kernel here only does this
@@ -78,7 +81,8 @@ when another thread is due. The console and Lichii do it at any interruption, so
 
 A thread writes a message into its own storage, or into a buffer, and `SendSyncRequest` gives it to the service of
 the session. The service answers at once. When it cannot, it names an event: the thread waits for that event, and
-then makes the same system call again.
+then makes the same system call again. For long work, such as a large read, it gives a function: one of three threads of the
+host runs it without the kernel's lock, and its result is the answer.
 
 - Both forms are read: the older one with a header in its data, and the shorter one whose command is in the type.
   An answer in the shorter form has one word for the result (row N22).

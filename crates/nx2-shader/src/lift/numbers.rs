@@ -246,6 +246,32 @@ impl Lift {
         self.flushed(result, flush)
     }
 
+    /// A product and a sum, rounded once. What the nearest lacks is found as in Boldo and Muller, "Exact and Approximated Error
+    /// of the FMA". It is not exact where the product's lower half is too small for a float, which is below about 2^-102, or
+    /// where the product alone is too large for one.
+    pub(super) fn fused_rounded(&mut self, terms: [Value; 3], to: Rounding, flush: bool) -> Value {
+        if to == Rounding::Even {
+            return self.emit(Op::FloatFused { flush }, &terms);
+        }
+        let [a, b, c] = terms.map(|term| self.flushed(term, flush));
+        let (fused, add) = (Op::FloatFused { flush: false }, Op::FloatAdd { flush: false });
+        let nearest = self.emit(fused, &[a, b, c]);
+        let high = self.emit(Op::FloatMul { flush: false }, &[a, b]);
+        let minus = self.with(Op::Xor, high, SIGN);
+        let low = self.emit(fused, &[a, b, minus]);
+        let (sum, rest) = self.sum_and_error(c, low);
+        let (sum, more) = self.sum_and_error(high, sum);
+        let minus = self.with(Op::Xor, nearest, SIGN);
+        let error = self.emit(add, &[sum, minus]);
+        let error = self.emit(add, &[error, more]);
+        let error = self.emit(add, &[error, rest]);
+        let factors = self.are_finite([a, b]);
+        let last = self.are_finite([c, c]);
+        let finite = self.emit(Op::Both, &[factors, last]);
+        let result = self.directed(nearest, error, to, finite);
+        self.flushed(result, flush)
+    }
+
     /// A whole number as a float.
     pub(super) fn whole_rounded(&mut self, x: Value, signed: bool, to: Rounding) -> Value {
         if to == Rounding::Even {

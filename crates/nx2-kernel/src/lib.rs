@@ -9,6 +9,7 @@
 mod bell;
 mod blocks;
 mod capabilities;
+mod describe;
 mod events;
 mod handles;
 pub mod ipc;
@@ -26,6 +27,7 @@ mod svc;
 mod tests;
 mod threads;
 mod waits;
+mod work;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -122,6 +124,13 @@ impl Kernel {
         Ok(())
     }
 
+    /// The program's threads: what each does or waits for, and where. For the developer, between two runs.
+    #[must_use]
+    pub fn threads(&self) -> String {
+        let State::Loaded(machine) = &self.state else { return String::new() };
+        machine.lock().expect("no panic under the kernel's lock").describe_threads()
+    }
+
     /// Runs the cores, each on a thread of its own, until the process ends or `stop` is asked for. It returns when
     /// all threads are back: with why the process ended, or with nothing when it can go on.
     pub fn run(&mut self, stop: &AtomicBool) -> Option<Stopped> {
@@ -129,9 +138,16 @@ impl Kernel {
             return Some(Stopped::Crashed("no program is loaded".into()));
         };
         let wake = &*self.wake;
+        let nobody_waits = &AtomicBool::new(false);
         std::thread::scope(|scope| {
             for (number, cpu) in self.cores.iter_mut().enumerate() {
-                scope.spawn(move || machine::run_core(machine, wake, number, &mut **cpu, stop));
+                std::thread::Builder::new()
+                    .name(format!("core {number}"))
+                    .spawn_scoped(scope, move || {
+                        let cpu = &mut **cpu;
+                        machine::run_core(machine, wake, number, cpu, stop, nobody_waits);
+                    })
+                    .expect("the system can start a thread");
             }
         });
         machine.lock().expect("no panic under the kernel's lock").stopped.clone()

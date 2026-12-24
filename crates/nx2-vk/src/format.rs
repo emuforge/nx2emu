@@ -104,6 +104,84 @@ pub fn depth(number: u32) -> &'static [vk::Format] {
     }
 }
 
+/// The same bytes with colours in sRGB.
+pub fn srgb(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match format {
+        F::R8G8B8A8_UNORM => F::R8G8B8A8_SRGB,
+        F::B8G8R8A8_UNORM => F::B8G8R8A8_SRGB,
+        F::BC1_RGBA_UNORM_BLOCK => F::BC1_RGBA_SRGB_BLOCK,
+        F::BC2_UNORM_BLOCK => F::BC2_SRGB_BLOCK,
+        F::BC3_UNORM_BLOCK => F::BC3_SRGB_BLOCK,
+        F::BC7_UNORM_BLOCK => F::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
+/// Whether its colours are in sRGB.
+pub fn is_srgb(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::BC1_RGBA_SRGB_BLOCK
+            | F::BC2_SRGB_BLOCK
+            | F::BC3_SRGB_BLOCK
+            | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// The width and height of a block of an ASTC format.
+fn astc(format: vk::Format) -> Option<[u32; 2]> {
+    use vk::Format as F;
+    Some(match format {
+        F::ASTC_4X4_UNORM_BLOCK => [4, 4],
+        F::ASTC_5X4_UNORM_BLOCK => [5, 4],
+        F::ASTC_5X5_UNORM_BLOCK => [5, 5],
+        F::ASTC_6X5_UNORM_BLOCK => [6, 5],
+        F::ASTC_6X6_UNORM_BLOCK => [6, 6],
+        F::ASTC_8X5_UNORM_BLOCK => [8, 5],
+        F::ASTC_8X6_UNORM_BLOCK => [8, 6],
+        F::ASTC_8X8_UNORM_BLOCK => [8, 8],
+        F::ASTC_10X5_UNORM_BLOCK => [10, 5],
+        F::ASTC_10X6_UNORM_BLOCK => [10, 6],
+        F::ASTC_10X8_UNORM_BLOCK => [10, 8],
+        F::ASTC_10X10_UNORM_BLOCK => [10, 10],
+        F::ASTC_12X10_UNORM_BLOCK => [12, 10],
+        F::ASTC_12X12_UNORM_BLOCK => [12, 12],
+        _ => return None,
+    })
+}
+
+/// The width and height in pixels of a block of a compressed format. 1 for others.
+pub fn block(format: vk::Format) -> [u32; 2] {
+    if (vk::Format::BC1_RGB_UNORM_BLOCK..=vk::Format::BC7_SRGB_BLOCK).contains(&format) {
+        [4, 4]
+    } else {
+        astc(format).unwrap_or([1, 1])
+    }
+}
+
+/// The format that views of an image name. ASTC is decoded.
+pub fn on_card(format: vk::Format) -> vk::Format {
+    if is_decoded(format) { vk::Format::R8G8B8A8_UNORM } else { format }
+}
+
+/// The same for an image that was encoded again, as BC3.
+pub fn encoded(format: vk::Format) -> vk::Format {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => vk::Format::BC3_UNORM_BLOCK,
+        vk::Format::R8G8B8A8_SRGB => vk::Format::BC3_SRGB_BLOCK,
+        other => other,
+    }
+}
+
+/// Whether the card's image has other bytes than the console's.
+pub fn is_decoded(format: vk::Format) -> bool {
+    astc(format).is_some()
+}
+
 /// The aspects of a format.
 pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
@@ -117,13 +195,22 @@ pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     }
 }
 
-/// Bytes of a pixel of `aspect` when it is copied to a buffer.
+/// Bytes of a pixel, or of a block of a compressed format, of `aspect` when it is copied to a buffer.
 pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
     use vk::Format as F;
     if aspect == vk::ImageAspectFlags::STENCIL {
         return 1;
     }
     match format {
+        F::BC1_RGBA_UNORM_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        F::BC2_UNORM_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK => 16,
+        format if is_decoded(format) => 16,
         F::R32G32B32A32_SFLOAT | F::R32G32B32A32_SINT | F::R32G32B32A32_UINT => 16,
         F::R16G16B16A16_UNORM
         | F::R16G16B16A16_SNORM
@@ -134,6 +221,7 @@ pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
         | F::R32G32_SINT
         | F::R32G32_UINT => 8,
         F::R5G6B5_UNORM_PACK16
+        | F::B5G6R5_UNORM_PACK16
         | F::A1R5G5B5_UNORM_PACK16
         | F::R8G8_UNORM
         | F::R8G8_SNORM

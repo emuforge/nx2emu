@@ -1,11 +1,13 @@
 //! `aud:u` and `audren:u`: the sound renderer as a game sees it, and the devices.
 //!
-//! Voices go through their data in time and games are told so, but nothing is mixed: there is no sound yet.
+//! `nx2-audio` mixes it, and a [`SoundOut`] of the front end plays it.
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use nx2_audio::Output;
 use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object, Signal};
+use nx2_mem::AddressSpace;
 use nx2_types::{COUNTER_HZ, Clock, ResultCode};
 
 use crate::framework::{
@@ -44,304 +46,146 @@ fn revision(raw: u32) -> Result<u32, ResultCode> {
 /// What a game asks for when it opens a renderer.
 #[derive(Clone, Copy)]
 struct Shape {
-    rate: u32,
-    samples: u32,
-    mixes: u32,
-    voices: usize,
-    sinks: usize,
-    effects: usize,
+    mixer: nx2_audio::Shape,
     manual: bool,
-    revision: u32,
 }
 
 impl Shape {
     const SIZE: usize = 0x34;
 
     fn read(raw: &[u8; Self::SIZE]) -> Result<Self, ResultCode> {
-        /// Far more than games use, so that a wrong number does not take the host's memory.
-        const MOST: usize = 0x1_0000;
-        let count = |at| Some(word(raw, at) as usize).filter(|n| *n <= MOST);
-        let [Some(voices), Some(sinks), Some(effects)] = [0x10, 0x14, 0x18].map(count) else {
-            return Err(BAD_UPDATE);
-        };
-        Ok(Self {
-            rate: word(raw, 0),
-            samples: word(raw, 4),
-            mixes: word(raw, 8),
-            voices,
-            sinks,
-            effects,
-            manual: raw[0x23] == 1,
-            revision: revision(word(raw, 0x30))?,
-        })
+        let mixer = nx2_audio::Shape::read(raw, revision(word(raw, 0x30))?).ok_or(BAD_UPDATE)?;
+        Ok(Self { mixer, manual: raw[0x23] == 1 })
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Wave {
-    start: u32,
-    end: u32,
-    looped: bool,
-    ends_stream: bool,
-    loops: i32,
-    again: [u32; 2],
-    /// It came with an update, and the voice has not taken it yet.
-    new: bool,
-    /// The voice has it, and is not through with it.
-    valid: bool,
+/// Where the console's sound goes: left and right in turn, 48,000 pairs in a second.
+pub trait SoundOut: Send + Sync {
+    /// Takes sound. It never waits, and only one thread at a time calls it.
+    fn push(&self, samples: &[i16]);
+    /// How many pairs it has that were not played yet.
+    fn queued(&self) -> usize;
+    /// How many pairs it plays at once.
+    fn period(&self) -> usize;
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Play {
-    Started,
-    #[default]
-    Stopped,
-    Stopping,
-    Paused,
+/// The front end's output. It belongs to the renderer that was opened last.
+struct Speaker {
+    out: Arc<dyn SoundOut>,
+    /// The number of that renderer.
+    newest: Mutex<u64>,
 }
 
-#[derive(Clone, Default)]
-struct Voice {
-    used: bool,
-    /// It has not been played since the game made it.
-    fresh: bool,
-    play: Play,
-    rate: u32,
-    pitch: f32,
-    waves: [Wave; 4],
-    waves_given: u32,
-    /// From which data on, and of how much, the game takes back.
-    flush: (usize, u8),
-    /// The count of samples starts again with each loop.
-    counts_loops: bool,
-    now: usize,
-    offset: u32,
-    fraction: f64,
-    loops: i32,
+/// Six channels become two with the factors that Lichii has for a game that says none. Of others, the first two are taken.
+fn stereo(sound: &Output, volume: f32) -> Vec<i16> {
+    let (channels, samples) = (sound.channels, &sound.samples);
+    let pair = |from: &[i16]| match *from {
+        [left, right, center, low, back_left, back_right] => {
+            let [center, low] = [f32::from(center) * 0.596, f32::from(low) * 0.354];
+            let side = |front, back| f32::from(front) + center + low + f32::from(back) * 0.707;
+            [side(left, back_left), side(right, back_right)]
+        }
+        [one] => [f32::from(one); 2],
+        [left, right, ..] => [f32::from(left), f32::from(right)],
+        [] => [0.; 2],
+    };
+    // The conversion cuts what is too loud.
+    samples.chunks_exact(channels.max(1)).flat_map(pair).map(|s| (s * volume) as i16).collect()
+}
+
+/// Ticks of a frame of 5 ms.
+const FRAME: u64 = COUNTER_HZ / 200;
+
+/// When the next frame is due.
+struct Pace {
+    /// Ticks of the console's clock up to which it has played.
+    until: u64,
+    /// Pairs in the output when it was last seen, and when it last had played some.
+    queued: usize,
     played: u64,
-    consumed: u32,
 }
 
-impl Voice {
-    /// Whether data has the samples that it is said to have, as the format needs so many bytes for them.
-    fn fits(format: u8, from: u32, to: u32, size: u64) -> bool {
-        // 14 samples of ADPCM lie in 7 bytes, with one before them.
-        let packed = |n: u32| {
-            let (whole, more) = (u64::from(n / 14), u64::from(n % 14));
-            whole * 8 + if more == 0 { 0 } else { more / 2 + 1 + more % 2 }
-        };
-        let bytes = |n: u32| match format {
-            2 => u64::from(n) * 2,
-            5 => u64::from(n) * 4,
-            6 => packed(n),
-            _ => 0,
-        };
-        let numbers = from <= i32::MAX as u32 && to <= i32::MAX as u32;
-        numbers && bytes(from) <= size && bytes(to) <= size
+impl Pace {
+    fn new(now: u64) -> Self {
+        Self { until: now, queued: 0, played: now }
     }
 
-    /// Takes what an update says. The addresses of data that cannot be right go to `wrong`. Up to the place of the first data both forms are alike, but for longer filters.
-    fn update(&mut self, raw: &[u8], wrong: &mut Vec<u64>) {
-        const LONG: usize = 0x188;
-        let more = if raw.len() == LONG { 0x18 } else { 0 };
-        let data = 0x60 + more;
-        self.used = true;
-        if raw[8] != 0 {
-            *self = Self { used: true, fresh: true, ..Self::default() };
-        }
-        self.play = match raw[0xa] {
-            0 => Play::Started,
-            2 => Play::Paused,
-            _ if self.play == Play::Stopped => Play::Stopped,
-            _ => Play::Stopping,
-        };
-        self.rate = word(raw, 0xc);
-        self.pitch = f32::from_bits(word(raw, 0x1c));
-        self.waves_given = word(raw, 0x3c + more);
-        let first = word(raw, 0x40 + more) as u16;
-        self.flush = (usize::from(first), raw[data + 0xf9]);
-        self.counts_loops = raw[data + 0xfc] & 1 != 0;
-        let format = raw[0xb];
-        for (wave, raw) in self.waves.iter_mut().zip(raw[data..].as_chunks::<0x38>().0) {
-            if raw[0x1a] == 0 {
-                let (start, end) = (word(raw, 0x10), word(raw, 0x14));
-                if !Self::fits(format, start, end, long(raw, 8)) {
-                    wrong.push(long(raw, 0));
-                    continue;
-                }
-                *wave = Wave {
-                    start,
-                    end,
-                    looped: raw[0x18] != 0,
-                    ends_stream: raw[0x19] != 0,
-                    loops: word(raw, 0x1c) as i32,
-                    again: [word(raw, 0x30), word(raw, 0x34)],
-                    new: true,
-                    valid: wave.valid,
-                };
-            }
-        }
+    /// One frame each 5 ms. What a host has missed that was late by more than 20 is not played.
+    fn by_clock(&mut self, now: u64) -> bool {
+        self.until = self.until.max(now.saturating_sub(20 * FRAME));
+        let due = now.saturating_sub(self.until) >= FRAME;
+        self.until += if due { FRAME } else { 0 };
+        due
     }
 
-    /// 5 milliseconds.
-    fn play(&mut self) {
-        if !self.used || self.waves_given == 0 {
-            return;
+    /// Whether to play a frame, and whether the output gets it. The output's clock is the one that counts, so the queue
+    /// is kept at what it plays at once and 10 ms. When it plays nothing, the game still goes on, by the console's clock.
+    fn by_output(&mut self, now: u64, out: &dyn SoundOut) -> (bool, bool) {
+        const PAIRS: usize = 240;
+        let (queued, period) = (out.queued(), out.period());
+        if queued < self.queued {
+            self.played = now;
         }
-        self.fresh = false;
-        let (first, count) = self.flush;
-        self.flush.1 = 0;
-        for n in 0..usize::from(count.min(4)) {
-            let place = (first + n) % 4;
-            if self.now == place {
-                self.now = (place + 1) % 4;
-                self.consumed = self.consumed.wrapping_add(1);
-            }
-            (self.waves[place].new, self.waves[place].valid) = (false, false);
+        self.queued = queued;
+        if queued >= period + 2 * PAIRS {
+            let patience = (4 * period as u64 * COUNTER_HZ / 48_000).max(COUNTER_HZ / 10);
+            return (now.saturating_sub(self.played) > patience && self.by_clock(now), false);
         }
-        match self.play {
-            Play::Stopped | Play::Paused => {}
-            Play::Stopping => {
-                for wave in &mut self.waves {
-                    if wave.valid {
-                        self.now = (self.now + 1) % 4;
-                        self.consumed = self.consumed.wrapping_add(1);
-                    }
-                    (wave.new, wave.valid) = (false, false);
-                }
-                (self.offset, self.fraction, self.played) = (0, 0., 0);
-                self.play = Play::Stopped;
-            }
-            Play::Started => {
-                for wave in &mut self.waves {
-                    wave.valid |= wave.new;
-                    wave.new = false;
-                }
-                self.go_on();
-            }
+        // At most a third faster than the clock, but for what is played at once. While the console stands still, this ends.
+        let most = (period / PAIRS) as u64 + 2;
+        self.until = self.until.max(now.saturating_sub(most * FRAME));
+        let due = now.saturating_sub(self.until) >= FRAME * 3 / 4;
+        if due {
+            self.until += FRAME * 3 / 4;
+            self.queued += PAIRS;
         }
+        (due, due)
     }
-
-    fn go_on(&mut self) {
-        /// The most samples that the console reads for one voice at a time.
-        const MOST: f64 = 0x3f00 as f64;
-        let wanted = self.fraction + f64::from(self.rate) * f64::from(self.pitch) / 200.;
-        let wanted = wanted.clamp(0., MOST);
-        let mut left = wanted as u32;
-        self.fraction = wanted.fract();
-        while left > 0 && self.waves[self.now].valid {
-            let wave = self.waves[self.now];
-            let [mut start, mut end] = [wave.start, wave.end];
-            if self.loops > 0 && wave.again[0] != 0 && wave.again[1] != 0 {
-                [start, end] = wave.again;
-            }
-            let size = end.saturating_sub(start);
-            let taken = size.saturating_sub(self.offset).min(left);
-            left -= taken;
-            self.offset += taken;
-            self.played += u64::from(taken);
-            if self.offset < size {
-                break;
-            }
-            self.offset = 0;
-            if wave.looped {
-                self.loops = self.loops.saturating_add(1);
-                if wave.loops >= 0 && (self.loops > wave.loops || taken == 0) {
-                    self.end(wave);
-                }
-                if taken == 0 {
-                    break;
-                }
-                if self.counts_loops {
-                    self.played = 0;
-                }
-            } else {
-                self.end(wave);
-            }
-        }
-    }
-
-    /// It is through with its data.
-    fn end(&mut self, wave: Wave) {
-        self.waves[self.now].valid = false;
-        self.loops = 0;
-        if wave.ends_stream {
-            self.played = 0;
-        }
-        self.now = (self.now + 1) % 4;
-        self.consumed = self.consumed.wrapping_add(1);
-    }
-
-    fn status(&self) -> [u8; 0x10] {
-        let mut status = [0; 0x10];
-        if self.used && !self.fresh {
-            status[..8].copy_from_slice(&self.played.to_le_bytes());
-            status[8..12].copy_from_slice(&self.consumed.to_le_bytes());
-        }
-        status
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Usage {
-    #[default]
-    Nothing,
-    New,
-    On,
-    Off,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Effect {
-    kind: u8,
-    enabled: bool,
-    usage: Usage,
 }
 
 struct State {
     shape: Shape,
+    mixer: nx2_audio::Renderer,
+    /// The game's memory, where the data of its voices is.
+    memory: AddressSpace,
     active: bool,
     /// Frames that were played.
     frames: u64,
-    /// Ticks of the console's clock up to which it has played.
-    until: u64,
-    voices: Vec<Voice>,
-    effects: Vec<Effect>,
+    pace: Pace,
     /// Address and size of the memory that a game has attached.
     pools: Vec<(u64, u64)>,
 }
 
 impl State {
-    fn new(shape: Shape) -> Self {
+    fn new(shape: Shape, memory: AddressSpace, now: u64) -> Self {
+        /// The host's.
+        const CHANNELS: usize = 2;
+        let nx2_audio::Shape { voices, effects, .. } = shape.mixer;
         Self {
+            mixer: nx2_audio::Renderer::new(shape.mixer, CHANNELS),
             shape,
+            memory,
             active: false,
             frames: 0,
-            until: 0,
-            voices: vec![Voice::default(); shape.voices],
-            effects: vec![Effect::default(); shape.effects],
-            pools: vec![(0, 0); shape.effects + shape.voices * 4],
+            pace: Pace::new(now),
+            pools: vec![(0, 0); effects + voices * 4],
         }
     }
 
-    /// Plays up to a time in ticks, and says whether that was a frame or more.
-    fn play_until(&mut self, now: u64) -> bool {
-        const FRAME: u64 = COUNTER_HZ / 200;
-        /// What a host that was late by more than this has missed is not played.
-        const MOST: u64 = 20;
-        let due = now.saturating_sub(self.until) / FRAME;
-        self.until = if due > MOST { now } else { self.until + due * FRAME };
-        if due == 0 || !self.active {
-            return false;
+    /// The next frame, when it is due. The second is whether the output gets it.
+    fn frame(&mut self, now: u64, out: Option<&dyn SoundOut>) -> Option<(Vec<Output>, bool)> {
+        if !self.active {
+            self.pace = Pace::new(now);
+            return None;
         }
-        for _ in 0..due.min(MOST) {
+        let (due, wanted) = match out {
+            Some(out) => self.pace.by_output(now, out),
+            None => (self.pace.by_clock(now), false),
+        };
+        due.then(|| {
             self.frames += 1;
-            self.voices.iter_mut().for_each(Voice::play);
-        }
-        for effect in self.effects.iter_mut().filter(|effect| effect.kind != 0) {
-            effect.usage = if effect.enabled { Usage::On } else { Usage::Off };
-        }
-        true
+            (self.mixer.frame(&self.memory), wanted)
+        })
     }
 
     /// `RequestUpdate`: a header with the sizes of the parts, then the parts. The answer is built like it.
@@ -363,18 +207,13 @@ impl State {
         let channels = take(sizes[3])?;
         let voices = take(sizes[2])?;
         let effects = take(sizes[4])?;
-        for part in [sizes[8], sizes[5], sizes[6], sizes[7]] {
-            take(part)?;
-        }
-        let Shape { voices: voice_count, revision: number, .. } = self.shape;
-        let voice_size = if number >= 15 { 0x188 } else { 0x170 };
+        let [splitters, mixes, sinks] = [take(sizes[8])?, take(sizes[5])?, take(sizes[6])?];
+        take(sizes[7])?;
+        let number = self.shape.mixer.revision;
         if !rest.is_empty()
             || behavior.len() != 0x10
             || revision(word(behavior, 0)) != Ok(number)
             || pools.len() != self.pools.len() * 0x20
-            || channels.len() != voice_count * 0x70
-            || voices.len() != voice_count * voice_size
-            || effects.len() != self.effects.len() * 0xc0
         {
             return Err(BAD_UPDATE);
         }
@@ -385,43 +224,12 @@ impl State {
             status[0] = Self::pool(pool, raw);
             parts[0].extend_from_slice(&status);
         }
-        let mut wrong = Vec::new();
-        self.voices.iter_mut().for_each(|voice| voice.used = false);
-        for raw in voices.chunks_exact(voice_size) {
-            // Its number says which voice it is. The states are in the order of the update.
-            let voice = self.voices.get_mut(word(raw, 0) as usize);
-            let status = match voice {
-                _ if raw[9] == 0 => [0; 0x10],
-                Some(voice) => {
-                    voice.update(raw, &mut wrong);
-                    voice.status()
-                }
-                None => return Err(BAD_UPDATE),
-            };
-            parts[1].extend_from_slice(&status);
-        }
-        let status_size = if number >= 9 { 0x90 } else { 0x10 };
-        for (effect, raw) in self.effects.iter_mut().zip(effects.as_chunks::<0xc0>().0) {
-            if effect.kind != raw[0] {
-                *effect = Effect { kind: raw[0], ..Effect::default() };
-            }
-            effect.enabled = raw[2] != 0;
-            if effect.kind != 0 && raw[1] != 0 {
-                effect.usage = Usage::New;
-            }
-            let used = match effect.usage {
-                Usage::New => true,
-                Usage::Off => false,
-                Usage::On | Usage::Nothing => self.active,
-            };
-            let mut status = vec![0; status_size];
-            status[0] = if used { 3 } else { 4 };
-            parts[2].extend_from_slice(&status);
-        }
-        parts[3] = vec![0; self.shape.sinks * 0x20];
+        let update = nx2_audio::Update { channels, voices, effects, splitters, mixes, sinks };
+        let status = self.mixer.update(&update, self.active).map_err(|_| BAD_UPDATE)?;
+        (parts[1], parts[2], parts[3]) = (status.voices, status.effects, status.sinks);
         // No times are measured.
         parts[4] = vec![0; 0x10];
-        parts[5] = Self::errors(&wrong);
+        parts[5] = Self::errors(&status.wrong);
         if number >= 5 {
             parts[6].extend_from_slice(&self.frames.to_le_bytes());
             parts[6].extend_from_slice(&[0; 8]);
@@ -481,14 +289,40 @@ struct Playing {
     state: Mutex<State>,
     clock: Arc<dyn Clock>,
     rendered: Arc<dyn Signal>,
+    speaker: Option<Arc<Speaker>>,
+    /// Which renderer this is.
+    number: u64,
+    volume: Arc<Mutex<f32>>,
 }
 
 impl Playing {
+    /// Plays the frames that are due. The game can give an update between two of them.
     fn go_on(&self) {
-        let played = lock(&self.state).play_until(self.clock.ticks());
-        if played {
+        loop {
+            // Held until the sound is in, so that no two renderers push.
+            let newest = self.speaker.as_ref().map(|speaker| (speaker, lock(&speaker.newest)));
+            let out = newest.as_ref().filter(|(_, newest)| **newest == self.number);
+            let out = out.map(|(speaker, _)| &*speaker.out);
+            let frame = lock(&self.state).frame(self.clock.ticks(), out);
+            let Some((sounds, wanted)) = frame else { return };
+            if let Some(out) = out.filter(|_| wanted) {
+                out.push(&self.together(&sounds));
+            }
+            drop(newest);
             self.rendered.signal();
         }
+    }
+
+    /// The sound of all devices. A frame without a device is silent.
+    fn together(&self, sounds: &[Output]) -> Vec<i16> {
+        let volume = *lock(&self.volume);
+        let mut all = vec![0; 480];
+        for sound in sounds {
+            for (all, sample) in all.iter_mut().zip(stereo(sound, volume)) {
+                *all = i16::saturating_add(*all, sample);
+            }
+        }
+        all
     }
 
     /// Goes on in time until the renderer is closed. While the console's clock stands still, so does this.
@@ -511,12 +345,14 @@ pub struct Sound {
     last: Arc<Mutex<Weak<Playing>>>,
     /// Of the one output that has a volume.
     volume: Arc<Mutex<f32>>,
+    speaker: Option<Arc<Speaker>>,
 }
 
 impl Sound {
-    pub(crate) fn new(alone: bool) -> Self {
+    pub(crate) fn new(alone: bool, out: Option<Arc<dyn SoundOut>>) -> Self {
         Self {
             alone,
+            speaker: out.map(|out| Arc::new(Speaker { out, newest: Mutex::new(0) })),
             #[cfg(test)]
             last: Arc::new(Mutex::new(Weak::new())),
             volume: Arc::new(Mutex::new(1.)),
@@ -556,14 +392,24 @@ impl RendererManager {
             return Err(BAD_HANDLE.into());
         };
         call.kernel.keep_memory(memory);
-        call.journal.once("sound: voices are timed, but nothing is mixed yet".to_owned());
+        if self.0.speaker.is_none() {
+            call.journal.once("sound: it is mixed, but not played".to_owned());
+        }
         let rendered = call.kernel.create_event();
         let clock = call.kernel.clock().clone();
-        let mut state = State::new(shape);
-        state.until = clock.ticks();
-        let rendered_signal = call.kernel.signaller(rendered);
-        let playing =
-            Arc::new(Playing { state: Mutex::new(state), clock, rendered: rendered_signal });
+        let state = State::new(shape, call.kernel.memory().clone(), clock.ticks());
+        let playing = Arc::new(Playing {
+            state: Mutex::new(state),
+            clock,
+            rendered: call.kernel.signaller(rendered),
+            number: self.0.speaker.as_ref().map_or(0, |speaker| {
+                let mut newest = lock(&speaker.newest);
+                *newest += 1;
+                *newest
+            }),
+            speaker: self.0.speaker.clone(),
+            volume: self.0.volume.clone(),
+        });
         #[cfg(test)]
         {
             *lock(&self.0.last) = Arc::downgrade(&playing);
@@ -611,13 +457,13 @@ impl Renderer {
         lock(&self.playing.state).shape
     }
     fn rate(&mut self, _: &mut Call<'_>) -> Answer {
-        Out::new().u32(self.shape().rate).reply()
+        Out::new().u32(self.shape().mixer.rate).reply()
     }
     fn samples(&mut self, _: &mut Call<'_>) -> Answer {
-        Out::new().u32(self.shape().samples).reply()
+        Out::new().u32(self.shape().mixer.samples as u32).reply()
     }
     fn mixes(&mut self, _: &mut Call<'_>) -> Answer {
-        Out::new().u32(self.shape().mixes).reply()
+        Out::new().u32(self.shape().mixer.buffers as u32).reply()
     }
     /// 0 while it runs.
     fn state(&mut self, _: &mut Call<'_>) -> Answer {
@@ -852,6 +698,7 @@ mod tests {
         let mut raw = vec![0; 0x188];
         raw[8..12].copy_from_slice(&[new.into(), 1, play, 2]);
         put(&mut raw, 0xc, 48000);
+        put(&mut raw, 0x18, 1);
         put(&mut raw, 0x1c, 1_f32.to_bits());
         put(&mut raw, 0x54, given);
         for n in 0..4 {
@@ -873,12 +720,17 @@ mod tests {
         pool.iter().enumerate().for_each(|(n, value)| put(&mut pools, n * 4, *value));
         let mut effects = vec![0; 0xc0];
         effects[..3].copy_from_slice(&effect);
+        // One channel.
+        (effects[0x2c], effects[0x2e]) = (1, 1);
         let mut behavior = shape(digit)[0x30..].to_vec();
         behavior.resize(0x10, 0);
+        // The final mix, with the effect in it.
+        let mut mixes = vec![0; 0x950];
+        [(4, 1), (0x28, 6), (0x2c, 1)].iter().for_each(|(at, n)| put(&mut mixes, *at, *n));
         let parts: [&[u8]; 7] =
-            [&behavior, &pools, &[0; 0x70], voice, &effects, &[0; 0x20], &[0; 0x150]];
+            [&behavior, &pools, &[0; 0x70], voice, &effects, &mixes, &[0; 0x150]];
         let mut raw = vec![0; 0x40];
-        let sizes = [0x10, 5 * 0x20, voice.len() as u32, 0x70, 0xc0, 0x20, 0x140, 0x10];
+        let sizes = [0x10, 5 * 0x20, voice.len() as u32, 0x70, 0xc0, 0x950, 0x140, 0x10];
         sizes.iter().enumerate().for_each(|(n, size)| put(&mut raw, 4 + n * 4, *size));
         parts.iter().for_each(|part| raw.extend_from_slice(part));
         raw
@@ -894,8 +746,12 @@ mod tests {
     const SIZE: usize = 0x40 + 5 * 0x10 + 0x10 + 0x90 + 0x20 + 0x10 + 0xb0 + 0x10;
 
     fn setup() -> Setup {
+        setup_with(None)
+    }
+
+    fn setup_with(out: Option<Arc<dyn SoundOut>>) -> Setup {
         let mut kernel = FakeKernel::new();
-        let sound = Sound::new(false);
+        let sound = Sound::new(false, out);
         let mut client = Probe::new(AudioClient(sound.clone()));
         let mut manager: Probe<RendererManager> = client.opens(&mut kernel, 2, &[]);
         let size = manager.call(&mut kernel, 1, &shape(b'@')).data;
@@ -981,13 +837,6 @@ mod tests {
 
     #[test]
     fn data_that_is_too_short_is_an_error() {
-        let fits = |format, samples, size| Voice::fits(format, 0, samples, size);
-        for (format, samples, size) in
-            [(2, 100, 200), (5, 100, 400), (6, 28, 16), (6, 29, 18), (6, 30, 18)]
-        {
-            assert_eq!([size, size - 1].map(|size| fits(format, samples, size)), [true, false]);
-        }
-        assert!(!fits(2, u32::MAX, u64::MAX));
         let mut s = setup();
         s.renderer.gives(&mut s.kernel, 5, &[], &[]);
         let mut wrong = voice(0, true, &[(1000, false), (1000, false)], 2);
@@ -1062,18 +911,135 @@ mod tests {
         assert_eq!(kernel.events(), 0);
     }
 
+    #[test]
+    fn six_channels_become_two() {
+        let sound = |channels, samples: &[i16]| Output {
+            name: String::new(),
+            channels,
+            samples: samples.to_vec(),
+        };
+        let six = sound(6, &[1000, 2000, 100, 10, 200, 400, -30000, 0, -30000, 0, 0, 30000]);
+        assert_eq!(stereo(&six, 1.), [1204, 2345, -32768, 3330]);
+        assert_eq!(stereo(&six, 0.5), [602, 1172, -23940, 1665]);
+        assert_eq!(stereo(&sound(2, &[1, -2, 3, 4]), 1.), [1, -2, 3, 4]);
+        assert_eq!(stereo(&sound(1, &[5, 6]), 1.), [5, 5, 6, 6]);
+    }
+
+    #[derive(Default)]
+    struct Device {
+        queue: Mutex<Vec<i16>>,
+        /// Pairs that it was given.
+        given: Mutex<usize>,
+    }
+
+    impl Device {
+        fn plays(&self, pairs: usize) -> usize {
+            let mut queue = lock(&self.queue);
+            let count = queue.len().min(pairs * 2);
+            queue.drain(..count).count() / 2
+        }
+    }
+
+    impl SoundOut for Device {
+        fn push(&self, samples: &[i16]) {
+            *lock(&self.given) += samples.len() / 2;
+            lock(&self.queue).extend_from_slice(samples);
+        }
+        fn queued(&self) -> usize {
+            lock(&self.queue).len() / 2
+        }
+        fn period(&self) -> usize {
+            512
+        }
+    }
+
+    /// A device whose clock is a hundredth slower or faster than the console's always has enough, and never more and more.
+    #[test]
+    fn the_output_sets_the_pace() {
+        for rate in [47_520, 48_480] {
+            let device = Arc::new(Device::default());
+            let s = setup_with(Some(device.clone()));
+            let playing = lock(&s.sound.last).upgrade().expect("it is open");
+            playing.go_on();
+            assert_eq!(device.queued(), 0, "it was not started");
+            lock(&playing.state).active = true;
+            let (mut owed, mut played) = (0, 0);
+            for millisecond in 0..20_000 {
+                s.kernel.ticks_pass(COUNTER_HZ / 1000);
+                playing.go_on();
+                owed += rate;
+                if millisecond > 100 && owed >= 512_000 {
+                    owed -= 512_000;
+                    assert_eq!(device.plays(512), 512, "after {millisecond} ms");
+                    played += 512;
+                }
+                owed = owed.min(512_000);
+                assert!(device.queued() < 512 + 3 * 240);
+            }
+            assert_eq!(*lock(&device.given), played + device.queued());
+            assert!(played > 19 * rate / 1000 * 1000);
+        }
+    }
+
+    #[test]
+    fn a_device_that_stands_still_does_not_stop_the_game() {
+        let device = Arc::new(Device::default());
+        let s = setup_with(Some(device.clone()));
+        let playing = lock(&s.sound.last).upgrade().expect("it is open");
+        lock(&playing.state).active = true;
+        let pass = |count| {
+            for _ in 0..count {
+                s.frames(1);
+            }
+            lock(&playing.state).frames
+        };
+        let before = pass(100);
+        assert!((70..=106).contains(&before), "{before}");
+        assert_eq!(pass(200), before + 200);
+        // It gets no more than it would keep. When it plays again, it gets sound again.
+        assert!(device.queued() < 512 + 3 * 240);
+        let given = *lock(&device.given);
+        device.plays(512);
+        pass(5);
+        assert!(*lock(&device.given) > given);
+        // A console that stands still ends it, too.
+        let now = pass(20);
+        device.plays(10_000);
+        (0..100).for_each(|_| s.frames(0));
+        assert!(lock(&playing.state).frames <= now + 6);
+    }
+
+    /// The renderer that was opened last has the output, and the other one goes on without it.
+    #[test]
+    fn one_renderer_has_the_output() {
+        let device = Arc::new(Device::default());
+        let s = setup_with(Some(device.clone()));
+        let old = lock(&s.sound.last).upgrade().expect("it is open");
+        lock(&old.state).active = true;
+        *lock(&old.speaker.as_ref().expect("there is one").newest) += 1;
+        s.kernel.ticks_pass(3 * FRAME);
+        old.go_on();
+        assert_eq!((lock(&old.state).frames, device.queued()), (3, 0));
+    }
+
     /// With the console's clock that stands still, nothing is played. A renderer that is closed ends its thread.
     #[test]
     fn it_goes_on_alone() {
         let mut kernel = FakeKernel::new();
         let rendered = kernel.create_event();
-        let mut state =
-            State::new(Shape::read(&shape(b'@').try_into().expect("its size")).expect("good"));
-        (state.active, state.until) = (true, kernel.clock().ticks());
+        let mut state = State::new(
+            Shape::read(&shape(b'@').try_into().expect("its size")).expect("good"),
+            kernel.space.clone(),
+            kernel.clock().ticks(),
+        );
+        state.active = true;
         let playing = Arc::new(Playing {
             state: Mutex::new(state),
             clock: kernel.clock().clone(),
             rendered: kernel.signaller(rendered),
+            speaker: None,
+            number: 0,
+            volume: Arc::new(Mutex::new(1.)),
         });
         let weak = Arc::downgrade(&playing);
         let thread = std::thread::spawn(move || Playing::run(&weak));
@@ -1097,7 +1063,7 @@ mod tests {
     #[test]
     fn devices() {
         let kernel = &mut FakeKernel::new();
-        let mut manager = Probe::new(RendererManager(Sound::new(false)));
+        let mut manager = Probe::new(RendererManager(Sound::new(false, None)));
         let _: Probe<AudioDevice> = manager.opens(kernel, 2, &[0; 8]);
         let mut device: Probe<AudioDevice> = manager.opens(kernel, 4, &[0; 16]);
         let names = [buffer(0, 0x300, Write, false)];

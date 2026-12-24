@@ -78,13 +78,6 @@ impl Space {
         }
     }
 
-    /// The first page of a range of two pages of memory, for an address in the second.
-    pub fn first_of_two(&self, at: GpuVa) -> Option<GpuVa> {
-        let (&start, &(end, what)) = self.0.range(..=at.0).next_back()?;
-        let two = end - start == 2 * PAGE && matches!(what, What::Memory { .. });
-        (two && (start + PAGE..end).contains(&at.0)).then(|| GpuVa(at.0 - PAGE))
-    }
-
     /// What is at an address.
     pub fn find(&self, at: GpuVa) -> Option<What> {
         let (&start, &(end, what)) = self.0.range(..=at.0).next_back()?;

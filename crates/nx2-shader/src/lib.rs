@@ -88,6 +88,15 @@ pub trait Environment {
     fn compute(&self) -> ComputeSizes;
     /// The mesh registers: SET_MESH_SHADER_A, SET_MESH_SHADER_B and SET_MESH_INIT_SHADER.
     fn mesh(&self) -> [u32; 3];
+    /// The header without a program that the geometry slot has when a mesh program writes attributes for whole primitives.
+    fn primitive_header(&self) -> Option<[u32; 32]> {
+        None
+    }
+    /// For a pixel program: whether a location is one of a primitive, from a mesh program's
+    /// [`Translation::primitive_outputs`].
+    fn is_of_primitive(&mut self, _location: u32) -> bool {
+        false
+    }
     /// What the vertex attribute at a location holds, by the vertex format that is bound. A host's shader has to have the
     /// same kind as the format.
     fn attribute(&mut self, _location: u32) -> TexelKind {
@@ -135,6 +144,9 @@ pub struct HostProfile {
     pub special_floats_kept: bool,
     /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
     pub storage_alignment: u32,
+    /// Task and mesh programs read their buffers by address, for drivers that lose the descriptor sets of these stages. See
+    /// [`Translation::first_row`]. This needs `bufferDeviceAddress`.
+    pub meshes_by_address: bool,
     /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
     pub cooperative_matrix: Option<[u32; 3]>,
 }
@@ -196,6 +208,13 @@ pub struct Translation {
     pub resources: Vec<Resource>,
     /// Generic outputs, or colour outputs for the fragment stage: a bit for each component, four for each output.
     pub outputs: u128,
+    /// With [`HostProfile::meshes_by_address`], the resources of a task or mesh program are no descriptors. They are rows of a
+    /// table, from this one on, in the order of `resources`. A row has four words: the address that the descriptor would start at,
+    /// in two, the size in bytes, and 0. A constant buffer has at least 16 bytes. The table's address is a multiple of 16, and is
+    /// pushed twice, as words 0 and 1 and as words 2 and 3 of 32 bytes of push constants for both stages.
+    pub first_row: Option<u32>,
+    /// Of a mesh program's outputs, those that a whole primitive has.
+    pub primitive_outputs: u128,
     /// Generic inputs, in the same way.
     pub inputs: u128,
     /// The program is only right in subgroups of 32 invocations.
@@ -246,11 +265,14 @@ pub fn translate(
     environment: &mut dyn Environment,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
-    if !matches!(stage, Stage::Compute | Stage::Vertex | Stage::Fragment) {
+    if matches!(stage, Stage::TessellationControl | Stage::TessellationEvaluation | Stage::Geometry)
+    {
         return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
     }
     let program = lift::lift(stage, environment)?;
     let pointers = pointers::find(&program, environment)?;
     let kinds = spirv::Kinds::of(stage, &program, environment);
-    spirv::write(&program, &pointers, stage, set, &kinds, environment.compute(), host)
+    let layout = spirv::Layout::of(stage, environment)?;
+    let sizes = environment.compute();
+    spirv::write(&program, &pointers, stage, set, &kinds, (sizes, layout), host)
 }

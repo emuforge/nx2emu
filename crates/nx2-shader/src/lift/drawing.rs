@@ -2,7 +2,7 @@
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
 use crate::Stage;
-use crate::ir::{Between, Input, Op, Output, Quad, Value};
+use crate::ir::{Between, Input, Op, Output, Quad, Space, Value};
 use crate::isa::Instruction;
 
 /// Places of attributes, in bytes divided by 4.
@@ -14,11 +14,13 @@ const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
 const INSTANCE: u8 = 190;
 const VERTEX: u8 = 191;
 const FRONT: u8 = 255;
+/// Where a pixel is inside of a point, from 0 to 1.
+const POINT: std::ops::RangeInclusive<u8> = 184..=185;
 
 impl Lift {
-    /// Whether the host can be told to run 32 lanes together, as the console does. Other stages than compute cannot.
+    /// Whether the host can be told to run 32 lanes together, as the console does. The stages that draw cannot.
     pub(super) fn counts_lanes(&self) -> bool {
-        self.stage == Stage::Compute
+        matches!(self.stage, Stage::Compute | Stage::Task | Stage::Mesh)
     }
 
     /// A shuffle among the four pixels of a quad, which is right for groups of any size. Others are not translated.
@@ -76,6 +78,65 @@ impl Lift {
         self.write(instruction, &[value])
     }
 
+    /// `ISBERD` and `ISBEWR`: the buffers between a task program, its mesh programs, and what draws. Addresses are bytes, also
+    /// with `SKEW`. After Lichii.
+    pub(super) fn stage_buffer(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        let error = unsupported(self.offset, instruction);
+        let is_task = self.stage == Stage::Task;
+        let is_write = instruction.op() == Code::Isbewr;
+        let is_output = instruction.flag(Field::Output);
+        let kind = instruction.named(Field::Type);
+        let region = instruction.named(Field::Region);
+        let offset = instruction.value(Field::Offset).unwrap_or_default() as u32;
+        let address = self.plain(instruction, Field::A, 0)?;
+        let address = self.with(Op::Add, address, offset);
+        let (zero, guard) = (self.number(0), self.guard);
+        let is_skewed_read = !is_write && is_output && instruction.flag(Field::Skew);
+        if !(is_task || self.stage == Stage::Mesh) || is_write && !is_output || is_skewed_read {
+            return Err(error);
+        }
+        if region == Some("MAP") && is_write && !is_task {
+            let value = self.plain(instruction, Field::Data, 0)?;
+            let (address, value) = match kind {
+                Some("U8") => {
+                    (self.with(Op::ShiftLeft, address, 2), self.with(Op::And, value, 0xff))
+                }
+                Some("B32") if self.program.op(address) == Op::Const(3) => (self.number(12), value),
+                _ => return Err(error),
+            };
+            let store = Op::Store { space: Space::Map, bytes: 4 };
+            self.emit(store, &[address, zero, guard, value]);
+            return Ok(());
+        }
+        if region != Some("ATTR") || kind != Some("B32") {
+            return Err(error);
+        }
+        let own = if is_task { Space::Payload } else { Space::Lines };
+        if is_write {
+            let value = self.plain(instruction, Field::Data, 0)?;
+            self.emit(Op::Store { space: own, bytes: 4 }, &[address, zero, guard, value]);
+            return Ok(());
+        }
+        let load = |space| Op::Load { space, bytes: 4, signed: false };
+        let value = if is_output {
+            self.emit(load(own), &[address, zero, guard])
+        } else {
+            // The first word is the workgroup's number, and a task program has nothing else.
+            let group = self.emit(Op::Input(Input::Group(0)), &[]);
+            match self.program.op(address) {
+                _ if is_task => group,
+                Op::Const(0) => group,
+                Op::Const(_) => self.emit(load(Space::Payload), &[address, zero, guard]),
+                _ => {
+                    let word = self.emit(load(Space::Payload), &[address, zero, guard]);
+                    let is_first = self.with(Op::Equal, address, 0);
+                    self.emit(Op::Select, &[is_first, group, word])
+                }
+            }
+        };
+        self.write(instruction, &[value])
+    }
+
     /// Reads or writes attributes at a place that the instruction names.
     pub(super) fn attribute(&mut self, instruction: &Instruction) -> Result<(), Error> {
         let error = unsupported(self.offset, instruction);
@@ -98,7 +159,7 @@ impl Lift {
             let constant = instruction.named(Field::Mode) == Some("CONSTANT");
             let between = if GENERIC.contains(&place) {
                 self.between(place - GENERIC.start, constant)?
-            } else if POSITION.contains(&place) || place == FRONT {
+            } else if POSITION.contains(&place) || POINT.contains(&place) || place == FRONT {
                 Between::Flat
             } else {
                 return Err(error);

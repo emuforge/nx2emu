@@ -38,6 +38,11 @@ impl Session for Desk {
         self.closed.fetch_add(1, Ordering::Relaxed);
     }
     fn request(&mut self, request: &Request<'_>, kernel: &mut dyn KernelCalls) -> Outcome {
+        let desks = || Desks {
+            late: self.late.clone(),
+            closed: self.closed.clone(),
+            shared: self.shared.clone(),
+        };
         Outcome::Reply(match request.command {
             // Its number and what came.
             0 => Reply::with(
@@ -46,12 +51,7 @@ impl Session for Desk {
             // A new session with the number that is asked for.
             1 => {
                 let number = u32::from_le_bytes(request.data[..4].try_into().unwrap());
-                let desks = Desks {
-                    late: self.late.clone(),
-                    closed: self.closed.clone(),
-                    shared: self.shared.clone(),
-                };
-                let new = Self::new(number, &desks);
+                let new = Self::new(number, &desks());
                 Reply { sessions: vec![Box::new(new)], ..Reply::ok() }
             }
             // Copies one buffer to the other, turned round.
@@ -153,6 +153,36 @@ impl Session for Desk {
                 let at = self.hold.as_ref().unwrap().1;
                 Reply::with(kernel.memory().memory().read::<u64>(at).to_le_bytes())
             }
+            // An answer from a thread of the host, a moment later: what came, and a new session.
+            12 => {
+                let late = self.late.clone();
+                let data = request.data[..4].to_vec();
+                let new = Self::new(12, &desks());
+                return Outcome::Later(Box::new(move || {
+                    let late = late.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(late * 37 % 150));
+                    Reply { sessions: vec![Box::new(new)], ..Reply::with(data) }
+                }));
+            }
+            // An answer that comes after somebody has asked 14.
+            13 => {
+                let late = self.late.clone();
+                return Outcome::Later(Box::new(move || {
+                    let start = Instant::now();
+                    while late.load(Ordering::Relaxed) == 0 {
+                        if start.elapsed() > Duration::from_secs(20) {
+                            return Reply::error(TIMED_OUT);
+                        }
+                        std::thread::yield_now();
+                    }
+                    Reply::ok()
+                }));
+            }
+            14 => {
+                self.late.store(1, Ordering::Relaxed);
+                Reply::ok()
+            }
+            15 => return Outcome::Later(Box::new(|| panic!("the test wants it"))),
             _ => Reply::error(NOT_IMPLEMENTED),
         })
     }
@@ -402,4 +432,63 @@ fn no_answer_is_lost() {
         assert_eq!(ends_with(Test::with(&program, true, Box::new(desks)), &what), [480]);
         assert_eq!(late.load(Ordering::Relaxed), 480);
     }
+}
+
+/// Requests that a thread of the host answers. Each gets its own answer, with a handle that it closes.
+#[test]
+fn no_later_answer_is_lost() {
+    for seed in 0..12 {
+        let mut random = Random(seed + 600);
+        let mut program = Program::new();
+        let skip = program.hole(B);
+        let entry = thread(&mut program);
+        program.word(0xd53b_d07b).copy(21, 0).connect();
+        let again = program.here();
+        program.disturb(&mut random).send(24, &cmif(12, 0));
+        // The parameter is the thread's number.
+        let store = 0xb900_0000 | 8 << 10 | 27 << 5;
+        let parameter = program.0.iter().rposition(|&word| word == store | 10).unwrap();
+        program.0[parameter] = store | 21;
+        program.answer(1, 8).compare(1, 21);
+        let failed = program.hole(waits::NOT_EQUAL);
+        program.answer(0, 3).svc(0x16);
+        let kept = program.hole(if_not_zero(0));
+        program.add_shared(SHARED, 1);
+        program.fill(failed);
+        program.fill(kept);
+        program.rounds(again, 20);
+        program.fill(skip);
+        program.prepare().start_all(&mut random, |_| entry, 12);
+        save_shared(&mut program, SHARED);
+        program.svc(7);
+        let desks = Desks::default();
+        let late = desks.late.clone();
+        let what = format!("seed {seed}");
+        assert_eq!(ends_with(Test::with(&program, true, Box::new(desks)), &what), [240]);
+        assert_eq!(late.load(Ordering::Relaxed), 240);
+    }
+}
+
+#[test]
+fn others_go_on_while_an_answer_is_made() {
+    let mut program = Program::new();
+    let skip = program.hole(B);
+    // On the same core, and less urgent.
+    let entry = thread(&mut program);
+    program.word(0xd53b_d07b).connect().send(24, &cmif(14, 0)).svc(0xa);
+    program.fill(skip);
+    program.prepare().connect();
+    start(&mut program, entry, 0, 50, 0);
+    program.send(24, &cmif(13, 0)).save(0).answer(1, 6).save(1).svc(7);
+    let got = ends_with(Test::with(&program, true, Box::<Desks>::default()), "later");
+    assert_eq!(got, [0, 0]);
+}
+
+#[test]
+fn a_panic_in_later_work_stops_the_machine() {
+    let mut program = Program::new();
+    program.prepare().connect().send(24, &cmif(15, 0)).svc(7);
+    let mut test = Test::with(&program, true, Box::<Desks>::default());
+    let why = "the work for a service's answer panicked".to_owned();
+    assert_eq!(test.run(), Some(Stopped::Crashed(why)));
 }

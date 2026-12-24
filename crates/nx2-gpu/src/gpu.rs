@@ -7,7 +7,7 @@ use std::ops::{AddAssign, Range, Sub};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use nx2_types::GpuVa;
+use nx2_types::{Fence, GpuVa};
 
 use crate::classes::{Class, METHODS};
 use crate::counters::Counters;
@@ -19,8 +19,8 @@ use crate::renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, IndexFormat, Query, QueryKind,
     Renderer,
 };
-use crate::space::{Memory, Space};
-use crate::state::{Bound, Constants, GROUPS, SLOTS, State, groups};
+use crate::space::{Memory, SYNCPOINT_PAGE, Space};
+use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State, groups};
 use crate::trace::{Submit, words};
 
 /// Who writes the semaphores of the channel's own methods.
@@ -164,6 +164,8 @@ impl fmt::Display for Hold {
 /// Programs of the macro engine, and where they start.
 struct Macros {
     code: Vec<u32>,
+    /// The word of the code that is loaded next.
+    next: usize,
     starts: Vec<u32>,
     /// The compute class uses the 3D class's programs, or starts, until it loads its own.
     own_code: bool,
@@ -173,12 +175,27 @@ struct Macros {
 impl Default for Macros {
     fn default() -> Self {
         let (code, starts) = (vec![0; CODE_WORDS], vec![0; STARTS]);
-        Self { code, starts, own_code: false, own_starts: false }
+        Self { code, next: 0, starts, own_code: false, own_starts: false }
     }
+}
+
+/// Command lists of a console that runs. Their words are in memory.
+#[derive(Default)]
+pub(crate) struct Work {
+    pub channel: u32,
+    pub entries: Vec<u64>,
+    /// They start when all of these are reached.
+    pub wait: Vec<Fence>,
+    /// Syncpoints that go up once they are done, and by how much.
+    pub raise: Vec<(u32, u32)>,
+    pub number: u64,
 }
 
 struct Queued {
     submit: Submit,
+    wait: Vec<Fence>,
+    raise: Vec<(u32, u32)>,
+    number: u64,
     /// The next entry.
     entry: usize,
     prefetched: bool,
@@ -233,6 +250,8 @@ pub struct Channel {
     /// The numbers of vertices or indices may come before the begin, as in the recordings that Lichii makes itself.
     early: Option<Early>,
     constants: Box<Constants>,
+    /// `None` until a list loads one.
+    root_tables: Option<Box<RootTables>>,
     dirty: Dirty,
     /// What the channel waits for.
     pub hold: Option<Hold>,
@@ -277,8 +296,17 @@ fn first_state(registers: &mut [u32]) {
     for (offset, value) in [(0x37c, 1), (0xfac, 1), (0x15b8, 1), (0x13b0, one), (0x13b4, one)] {
         set(offset, value);
     }
+    // The geometry shader chooses the layer.
+    set(0x15cc, 1 << 16);
     set(0xdac, 0x1b02);
     set(0xdb0, 0x1b02);
+    bind_stages(registers);
+}
+
+/// Gives each program the constant buffers of its stage (SET_PIPELINE_BINDING), as programs expect that never set it.
+/// Lichii always takes the stage's.
+fn bind_stages(registers: &mut [u32]) {
+    (2..6).for_each(|pipeline| registers[0x804 + pipeline * 16] = pipeline as u32 - 1);
 }
 
 impl Channel {
@@ -287,6 +315,8 @@ impl Channel {
         // Draws are on until a list switches them off. That it starts so is Lichii's.
         registers[Class::Threed as usize][0x556] = 1;
         first_state(&mut registers[Class::Threed as usize]);
+        // Replaying a register that nobody wrote gives its first value, as in Lichii.
+        let shadow = registers[Class::Threed as usize].clone();
         Self {
             space,
             queue: VecDeque::new(),
@@ -296,7 +326,7 @@ impl Channel {
             parser: Parser::default(),
             bound: [None; 8],
             registers,
-            shadow: vec![0; METHODS],
+            shadow,
             data: vec![0; DATA_WORDS],
             call: None,
             upload: Vec::new(),
@@ -307,6 +337,7 @@ impl Channel {
             pending: None,
             early: None,
             constants: Box::new([[None; SLOTS]; GROUPS]),
+            root_tables: None,
             dirty: Dirty::ALL,
             hold: None,
         }
@@ -353,6 +384,8 @@ pub struct Shared {
     groups: Vec<Dirty>,
     /// The renderer has work that nobody waited for.
     busy: bool,
+    /// And it was told to start it.
+    sent: bool,
 }
 
 impl Shared {
@@ -377,6 +410,10 @@ impl Shared {
             let flush = |place, part: Range<usize>| self.renderer.flush(place, part.len() as u64);
             self.memory.parts(space, GpuVa(at), out.len(), flush);
         }
+        if let Some(page) = space.syncpoints() {
+            let value = |id| self.syncpoints.value(id);
+            return self.memory.read(space, GpuVa(at), out) | fill(page, at, out, value);
+        }
         self.memory.read(space, GpuVa(at), out)
     }
 
@@ -387,7 +424,7 @@ impl Shared {
 
     /// Writes in order with the renderer's work.
     fn write(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
-        self.busy = true;
+        (self.busy, self.sent) = (true, false);
         let put = |place, part: Range<usize>| self.renderer.inline_write(place, &data[part]);
         let mapped = self
             .spaces
@@ -402,6 +439,8 @@ impl Shared {
     fn write_copy(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
         let physical = &self.memory.physical;
         let put = |place, part: Range<usize>| {
+            // What the card is still to write there would land on top.
+            self.renderer.flush(place, part.len() as u64);
             physical.copy_in(place, &data[part.clone()]);
             self.renderer.invalidate(place, part.len() as u64);
         };
@@ -449,7 +488,7 @@ impl Shared {
         who: &str,
     ) {
         self.counts.releases += 1;
-        self.busy = true;
+        (self.busy, self.sent) = (true, false);
         let place = self.spaces.get(&space).and_then(|space| self.memory.find(space, GpuVa(at)));
         match place {
             Some((Some(address), left, _)) if left >= size as u64 * 4 => {
@@ -468,9 +507,21 @@ impl Shared {
         if id >= SYNCPOINTS {
             return self.unknown(format!("syncpoint {id}, which there is not"));
         }
-        self.busy = true;
         let syncpoints = self.syncpoints.clone();
-        self.renderer.fence(Box::new(move || syncpoints.increment(id)));
+        self.fence(Box::new(move || syncpoints.increment(id)));
+    }
+
+    /// Calls `f` when the work before is done.
+    pub(crate) fn fence(&mut self, f: Box<dyn FnOnce() + Send>) {
+        (self.busy, self.sent) = (true, false);
+        self.renderer.fence(f);
+    }
+
+    /// Has the renderer start what it was given.
+    pub(crate) fn submit(&mut self) {
+        if self.busy && !std::mem::replace(&mut self.sent, true) {
+            self.renderer.submit();
+        }
     }
 
     /// Waits until all of the renderer's work is done. Whether there was any.
@@ -485,6 +536,19 @@ impl Shared {
         let _ = wait.recv();
         true
     }
+}
+
+/// Puts the values of syncpoints where a read touches their page. Whether it did.
+fn fill(page: GpuVa, at: u64, out: &mut [u8], value: impl Fn(u32) -> u32) -> bool {
+    let page = page.0..page.0 + SYNCPOINT_PAGE;
+    let mut any = false;
+    for (at, byte) in (at..).zip(out).filter(|(at, _)| page.contains(at)) {
+        let offset = at - page.start;
+        let id = (offset / 4) as u32;
+        let value = if id < SYNCPOINTS { value(id) } else { 0 };
+        (*byte, any) = (value.to_le_bytes()[(offset % 4) as usize], true);
+    }
+    any
 }
 
 /// Channels, and what they work on.
@@ -517,6 +581,7 @@ impl Gpu {
             macros: Default::default(),
             groups: groups(),
             busy: false,
+            sent: false,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -528,9 +593,26 @@ impl Gpu {
 
     /// Queues command lists. `false` when there is no such channel.
     pub fn submit(&mut self, submit: Submit) -> bool {
+        self.push(submit, Work::default())
+    }
+
+    /// The same for a console that runs.
+    pub(crate) fn queue(&mut self, mut work: Work) -> bool {
+        let (channel, entries) = (work.channel.cast_signed(), std::mem::take(&mut work.entries));
+        self.push(Submit { channel, entries, ..Submit::default() }, work)
+    }
+
+    fn push(&mut self, submit: Submit, Work { wait, raise, number, .. }: Work) -> bool {
         let Some(channel) = self.channels.get_mut(&submit.channel) else { return false };
-        channel.queue.push_back(Queued { submit, entry: 0, prefetched: false, fresh: false });
+        let (entry, prefetched, fresh) = (0, false, false);
+        channel.queue.push_back(Queued { submit, wait, raise, number, entry, prefetched, fresh });
         true
+    }
+
+    /// The number of the oldest work of a space that is not done.
+    pub(crate) fn oldest(&self, space: u32) -> Option<u64> {
+        let channels = self.channels.values().filter(|channel| channel.space == space);
+        channels.filter_map(|channel| Some(channel.queue.front()?.number)).min()
     }
 
     /// Runs all channels until each is done or waits for something that no other channel does.
@@ -549,9 +631,7 @@ impl Gpu {
                 break;
             }
         }
-        if self.shared.busy {
-            self.shared.renderer.submit();
-        }
+        self.shared.submit();
     }
 
     /// Puts a part of a recorded state back. The kinds and their contents are Lichii's (`docs/hw/graphics.md`).
@@ -610,6 +690,11 @@ impl Gpu {
                 let condition = &mut to.registers[Class::Threed as usize][0x556];
                 if all[45196 / 4 - 1] != 0 && *condition == 0 {
                     *condition = 1;
+                }
+                // And for the groups of constant buffers, which are all 0 in a recording of Lichii's.
+                let registers = &mut to.registers[Class::Threed as usize];
+                if (0..6).all(|pipeline| registers[0x804 + pipeline * 16] == 0) {
+                    bind_stages(registers);
                 }
             }
             3 => {
@@ -677,7 +762,7 @@ impl Context<'_> {
     fn met(&mut self, hold: Hold) -> bool {
         match hold {
             Hold::Syncpoint { id, value } => {
-                nx2_types::Fence { id, value }.reached(self.shared.syncpoints.value(id))
+                Fence { id, value }.reached(self.shared.syncpoints.value(id))
             }
             Hold::Memory { at, how, payload, wide } => {
                 let mut bytes = [0; 8];
@@ -745,11 +830,17 @@ impl Context<'_> {
     }
 
     fn next_entry(&mut self) -> bool {
+        // What is drawn belongs to the lists before the next.
+        self.hand_on();
         let channel = &mut *self.channel;
         let behind = channel.entry.map(|entry| entry + channel.words.len() as u64 * 4);
         (channel.at, channel.entry) = (0, None);
         channel.words.clear();
         let Some(queued) = channel.queue.front_mut() else { return false };
+        if let Some(Fence { id, value }) = queued.wait.pop() {
+            channel.hold = Some(Hold::Syncpoint { id, value });
+            return true;
+        }
         if queued.entry == 0 && !queued.prefetched {
             self.shared.counts.submits += 1;
         }
@@ -760,6 +851,9 @@ impl Context<'_> {
         }
         let index = queued.entry;
         let Some(&entry) = queued.submit.entries.get(index) else {
+            for (id, count) in std::mem::take(&mut queued.raise) {
+                (0..count).for_each(|_| self.shared.increment(id));
+            }
             channel.queue.pop_front();
             return true;
         };
@@ -823,7 +917,7 @@ impl Context<'_> {
         f: impl FnOnce(&mut dyn Renderer, &mut dyn EngineState) -> R,
     ) -> R {
         let Self { shared, channel } = self;
-        shared.busy = true;
+        (shared.busy, shared.sent) = (true, false);
         let mut all = Dirty::ALL;
         let mut state = State {
             registers: &channel.registers[class as usize],
@@ -834,6 +928,7 @@ impl Context<'_> {
                 _ => Bound::None,
             },
             number: channel.space,
+            root_tables: channel.root_tables.as_deref().filter(|_| class == Class::Threed),
             space: shared.spaces.get(&channel.space),
             memory: &shared.memory,
         };
@@ -855,7 +950,7 @@ impl Context<'_> {
     }
 
     fn wait_for_idle(&mut self) {
-        self.shared.busy = true;
+        (self.shared.busy, self.shared.sent) = (true, false);
         self.shared.renderer.wait_for_idle();
     }
 
@@ -1045,16 +1140,22 @@ impl Context<'_> {
         let ram = self.register(class, 0x156) as usize;
         let at = self.address(class, 0x154, 0x155);
         match method {
+            // An instruction has three words, and the pointer counts instructions.
+            0x45 => {
+                let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
+                macros.next = (value as usize).saturating_mul(3);
+            }
             0x46 | 0x48 => {
-                let pointer = &mut self.channel.registers[class as usize][usize::from(method) - 1];
-                let place = *pointer as usize;
-                *pointer = pointer.wrapping_add(1);
                 let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
                 let to = if method == 0x46 {
                     macros.own_code = true;
-                    macros.code.get_mut(place)
+                    macros.next += 1;
+                    macros.code.get_mut(macros.next - 1)
                 } else {
                     macros.own_starts = true;
+                    let pointer = &mut self.channel.registers[class as usize][0x47];
+                    let place = *pointer as usize;
+                    *pointer = pointer.wrapping_add(1);
                     macros.starts.get_mut(place)
                 };
                 match to {
@@ -1392,8 +1493,13 @@ impl Context<'_> {
                     self.render(class, None, |renderer, state| renderer.clear(state, &clear));
                 }
             }
-            // Counters start again. No call of the renderer says so.
-            0x54c => self.shared.missing("counters that start at zero again"),
+            0x54c => match counter(value & 31) {
+                Some(counter) => {
+                    (self.shared.busy, self.shared.sent) = (true, false);
+                    self.shared.renderer.reset_counter(counter);
+                }
+                None => self.shared.unknown(format!("a reset of counter {:#x}", value & 31)),
+            },
             0x378 => self.wait_for_idle(),
             0xb2 => self.shared.increment(value & 0xfff),
             0x904 | 0x90c | 0x914 | 0x91c | 0x924 => {
@@ -1408,7 +1514,16 @@ impl Context<'_> {
                     self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
                 }
             }
-            0x141 | 0x142 => self.shared.missing("values of root tables"),
+            // The offset is in bytes and goes on with each word (from Lichii).
+            0x142 => {
+                let selector = &mut self.channel.registers[class as usize][0x141];
+                let (table, at) = ((*selector & 7) as usize, (*selector >> 8 & 0xff) as usize);
+                *selector = *selector & !0xff00 | ((at as u32 + 4) & 0xff) << 8;
+                let tables = self.channel.root_tables.get_or_insert_with(|| Box::new([[0; 64]; 8]));
+                if std::mem::replace(&mut tables[table][at / 4], value) != value {
+                    self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
+                }
+            }
             // Asks the front end's own processor for something, and macros then wait for this register. Lichii's guess.
             0x8c4 => self.channel.registers[class as usize][0xd00] = 1,
             0x8e4..=0x8f3 => {
@@ -1511,6 +1626,29 @@ impl Context<'_> {
             self.shared.release(space, at, payload, size, reduction, "a copy's semaphore");
         }
     }
+}
+
+/// The counter that `CLEAR_REPORT_VALUE` means, as reports number it. The header numbers the two in other ways.
+fn counter(number: u32) -> Option<QueryKind> {
+    Some(QueryKind::Primitives(match number {
+        0x01 => return Some(QueryKind::SamplesPassed),
+        0x03 => 0x1e,
+        0x10 => 0x0b,
+        0x11 => 0x0d,
+        0x12 => 0x01,
+        0x13 => 0x03,
+        0x15 => 0x05,
+        0x16 => 0x1b,
+        0x17 => 0x1d,
+        0x18 => 0x1f,
+        0x1a => 0x07,
+        0x1b => 0x09,
+        0x1c => 0x0f,
+        0x1d => 0x11,
+        0x1e => 0x13,
+        0x1f => 0x12,
+        _ => return None,
+    }))
 }
 
 /// What a macro reaches.
@@ -1729,7 +1867,7 @@ mod tests {
             out: [(5, 3), (0, 4)],
             ..IDLE
         };
-        let mut code = vec![6];
+        let mut code = vec![2];
         code.extend(start.words().into_iter().chain(IDLE.words()));
         let load = 5 << 29 | (code.len() as u32) << 16 | 0x45;
         list(
@@ -1911,6 +2049,57 @@ mod tests {
     }
 
     #[test]
+    fn a_register_that_is_replayed_unwritten_keeps_its_first_value() {
+        let mut gpu = gpu();
+        // Mode 3 puts what was tracked in place of the value that comes.
+        list(&mut gpu, 1, &[bind(), send(0, 0x49, &[3]), send(0, 0x15cc / 4, &[0])]);
+        assert_eq!(gpu.channels[&1].registers[Class::Threed as usize][0x15cc / 4], 1 << 16);
+    }
+
+    #[test]
+    fn counters_start_again_and_root_tables_fill_up() {
+        let (mut gpu, calls) = with_calls();
+        // Samples, and primitives that streaming output wrote.
+        list(&mut gpu, 1, &[bind(), send(0, 0x54c, &[1]), send(0, 0x54c, &[0x10])]);
+        let resets: Vec<_> = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(
+            resets[..2],
+            [
+                Call::ResetCounter(QueryKind::SamplesPassed),
+                Call::ResetCounter(QueryKind::Primitives(0x0b)),
+            ]
+        );
+        assert!(gpu.channels[&1].root_tables.is_none());
+        let load = |value| send(0, 0x142, &[value]);
+        list(&mut gpu, 1, &[send(0, 0x141, &[0xf8 << 8 | 3]), load(7), load(8), load(9)]);
+        let table = gpu.channels[&1].root_tables.as_ref().unwrap()[3];
+        assert_eq!((table[62], table[63], table[0]), (7, 8, 9));
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_copy_flushes_both_ranges_and_then_writes() {
+        let (mut gpu, calls) = with_calls();
+        gpu.shared.memory.physical.write(PAddr(0x100), 5u32);
+        list(
+            &mut gpu,
+            1,
+            &[
+                send(4, 0, &[0xc7b5]),
+                send(4, 0x100, &[0, AT + 0x100, 0, AT + 0x200, 0, 0, 4, 1]),
+                send(4, 0xc0, &[3 << 7 | 1]),
+            ],
+        );
+        assert_eq!(gpu.shared.memory.physical.read::<u32>(PAddr(0x200)), 5);
+        let calls = calls.lock().unwrap();
+        let at = |call| calls.iter().position(|it| *it == call).expect("it is called");
+        let flush = |at| Call::Flush { at: PAddr(at), size: 4 };
+        let order = [at(flush(0x100)), at(flush(0x200))];
+        assert!(order[0] < order[1]);
+        assert!(order[1] < at(Call::Invalidate { at: PAddr(0x200), size: 4 }));
+    }
+
+    #[test]
     fn a_renderer_finds_constants_and_memory() {
         let mut gpu = gpu();
         let found = Arc::new(Mutex::new(Vec::new()));
@@ -1947,6 +2136,30 @@ mod tests {
             ]
         );
         assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_program_has_its_stages_constants_before_any_are_chosen() {
+        let mut gpu = gpu();
+        let found = Arc::new(Mutex::new(Vec::new()));
+        gpu.shared.renderer = Box::new(Looks(found.clone()));
+        list(
+            &mut gpu,
+            1,
+            &[
+                bind(),
+                // The slot 3 of the vertex stage, and that of the pixel stage.
+                send(0, 0x8e0, &[0x200, 1, 0x5000]),
+                send(0, 0x904, &[3 << 4 | 1]),
+                send(0, 0x8e0, &[0x100, 1, 0x3000]),
+                send(0, 0x904 + 4 * 8, &[3 << 4 | 1]),
+                send(0, 0x586, &[0]),
+                send(0, 0x35d, &[0, 3]),
+                send(0, 0x585, &[0]),
+            ],
+        );
+        let found = found.lock().unwrap();
+        assert_eq!(found[0].0, Some((GpuVa(0x1_0000_3000), 0x100)));
     }
 
     #[test]

@@ -7,8 +7,8 @@ How `crates/nx2-vk` uses the host's card. What the 3D engine's registers mean is
 
 It needs Vulkan 1.3 with timeline semaphores, synchronization2 and dynamic rendering, one queue for graphics and compute,
 images of 16384 x 16384 and 2048 layers, and 8 colour targets. A card that lacks something is refused, and the message
-names what is missing. Six extensions are needed, too: `VK_EXT_depth_clip_control`, `VK_EXT_extended_dynamic_state3`,
-`VK_EXT_primitive_topology_list_restart`, `VK_EXT_provoking_vertex`, `VK_EXT_vertex_attribute_divisor` and
+names what is missing. Images without a format in shaders and cube arrays are among the features. Seven extensions are needed, too: `VK_EXT_depth_clip_control`, `VK_EXT_extended_dynamic_state3`,
+`VK_EXT_primitive_topology_list_restart`, `VK_EXT_provoking_vertex`, `VK_EXT_robustness2`, `VK_EXT_vertex_attribute_divisor` and
 `VK_EXT_vertex_input_dynamic_state`. `Options::card` takes a part of a name. Without it, a card of its own comes before one inside of the
 processor, and software comes last.
 
@@ -54,7 +54,44 @@ that touches several makes them one.
 - The time in a report is taken when the card is done with the work before it, in nanoseconds. The unit is Lichii's reading.
 
 **Blocks.** Pixels lie in GOBs of 512 bytes, 8 rows of 64 bytes, and these in blocks (`tiles.rs`). From the top, the 9 bits
-of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round.
+of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round. Textures of BC7 and arrays of
+cubes whose header has the hint bit have that older order, as Lichii found.
+
+**ASTC.** Desktop cards cannot read it, so `astc.rs` decodes it to 8 bits a part when an image is loaded. This takes four times the
+memory with blocks of 4 x 4, and more with larger ones. Texels in sRGB are rounded like the others, after Lichii, where the
+specification rounds them in another way, so they can be one step off. Blocks with more range (HDR) are zeros, and are counted. Lichii
+gives them colours between 0 and 1.
+
+**Images with little memory.** The console's virtual textures can be larger than the card, with memory for a few parts. An image with
+16 MB or more without guest memory gets memory on the card only for the parts that have some (sparse residency). The rest reads as
+zeros, and writes there are lost. The limit of 16 MB is a choice. A card without this, such as llvmpipe, makes the whole image or fails.
+
+## One memory as many images
+
+An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
+memory it reads as zeros.
+
+- For each byte, at most one image has something that memory does not have. That image is written to guest memory when something else reads
+  the bytes: another image, a buffer, the front end's copies, or a flush. Then the reader loads them. This waits for the card, and
+  `VulkanRenderer::report` counts it for each image.
+- Drawing to an image makes all others over its bytes out of date.
+- A clear of all of an image drops what others inside of its bytes had.
+- A guest thread that reads memory does not see what only an image has.
+- Depth of 24 bits that the card keeps in 32 is neither loaded nor written back.
+
+## Textures, images and storage buffers
+
+- A texture and its sampler come from the two tables, by the handle in a constant buffer. The program says which kind of view it wants.
+- An entry that is not in the table, one without memory, or one of another kind than the program's reads as zeros, as in Lichii. The report
+  counts these under "seen as empty".
+- An image that a program writes counts as drawn to. It has no sRGB.
+- A storage buffer is as long as the word behind its pointer says, which is how NVN has it. Where that cannot be a size, up to 1 MiB is
+  taken. This is a guess.
+
+## Compute
+
+A launch is read from its QMD (version 3.0): grid, workgroup, shared and local memory, and the program's address. Before and after each
+launch there is a barrier for everything.
 
 ## Draws
 
@@ -73,32 +110,44 @@ nothing is uploaded, draws share one rendering.
 Guesses: an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
+## Textures that take much
+
+- **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
+  that have the guest's and are not all zeros. The rest reads as zeros. A card that does not promise that has one block of zeros
+  for all of them. Where the card cannot have such an image, all of it gets memory, or reads as zeros when it is too large.
+- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. From 64 MiB of pixels on, a second program makes
+  BC3 of them, which takes a quarter and has colours of 5, 6 and 5 bits with two more between. The 64 MiB are a guess. Lichii does
+  the same with all ASTC on cards with less than 20 GiB. The decoder is Lichii's with two corrections, for weights of 4 and 5 bits
+  and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
+  oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
+
 ## Compared with Lichii
 
-`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. Lichii's replays put two filters over
-theirs (FXAA and ScaleForce). `EDEN_NX2_FRAME_DUMP` gives its targets without them, for frames that draw something, but not for the first
-one. These are the pixels that differ in Lichii's three synthetic recordings, of 36,864, by its dump of frames 1 to 3:
+`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. With `--steps PICTURE` it also prints
+what each draw, clear and launch before that picture used, and writes the first colour target after each.
+
+The references are Lichii's replays without the two filters that it puts over pictures (FXAA and ScaleForce).
 
 | Recording | llvmpipe | Arc A750 |
 |---|---|---|
-| `sample` (clears; frame 2 has no dump) | 0, 0 | 0, 0 |
-| `draws` | 0, 0, 0 | 6,108, 4,297, 4,860 |
-| `uploads` | 0, 0, 0 | 7,936, 6,753, 6,945 |
+| `sample`, `draws` and `uploads`, made by Lichii | 4 of 4 pictures each are the same | the same |
+| Loading map of Mario Kart World | not run | 0 of 30 are the same |
 
-On the A750 each difference is one step of 255. In `draws`, Lichii's value is always the lower one, and ours is closer to what
-both have on llvmpipe. Why Lichii's is lower there is not known. The two pictures of `sample` that the processor wrote are the
-same as the formula they were made with.
+- The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
+- In the loading map every picture shows the map in step with Lichii's, and a colour's part differs by 2.5 of 255 on average, most at
+  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels. That this is the whole
+  difference is a guess: there is no reference without BC3 yet.
 
 ## Not there yet
 
 Each of these has a line in the log when it is first needed.
 
-- Textures and storage buffers in programs, compute work, mesh shaders, tessellation, geometry programs, copies on the card, and queries
-  other than payloads and the time.
+- Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
+- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
+  Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
+- A draw that samples a target it draws to.
 - The alpha test, the depth bounds test, logic operations, stipples and alpha to coverage.
-- Loading a target with a stencil or with 24 bits of depth, and one in several pieces of memory.
-- Writing a target back, and carrying content over when memory is used in another shape. A target notices when another one was
-  drawn over its bytes, and a draw when it reads memory where a target was drawn.
 - Targets with several samples in a pixel, and volumes of depths.
 - More than one layer in a picture.
 - The size of points, and the limit of the index buffer.

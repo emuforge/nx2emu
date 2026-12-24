@@ -20,7 +20,7 @@ pub(crate) const CLASSES: [u32; 6] = [0x902d, 0xc797, 0xc7c0, 0xc56f, 0xa140, 0x
 /// How far one command list can raise the channel's syncpoint. The limit is ours: every step is done one by one.
 const MOST_STEPS: u32 = 0x1000;
 /// Entries of a command list that can be handed in at a time.
-const MOST_ENTRIES: usize = 0x1000;
+const MOST_ENTRIES: usize = 0x1_0000;
 
 /// Where the game wants to read of an error: a memory's handle, and the offset in it.
 type Notifier = Arc<Mutex<Option<(u32, u64)>>>;
@@ -100,6 +100,7 @@ impl Channel {
         const DEPTH_BUFFER: u16 = call(b'H', 0xb);
         const NOTIFIER: u16 = call(b'H', 0xc);
         const PRIORITY: u16 = call(b'H', 0xd);
+        const ERROR: u16 = call(b'H', 0x16);
         const LIST: u16 = call(b'H', 0x1a);
         const SUBMIT: u16 = call(b'H', 0x1b);
         const TIME_SLICE: u16 = call(b'H', 0x1d);
@@ -121,6 +122,12 @@ impl Channel {
             FIRST_CALL => data.word(0).map(|value| {
                 journal.once(format!("channel call 'H' 0x20 with {value:#x} is not understood"));
             }),
+            // The kind of the error, then 31 words about it (switchbrew.org, NV services). 0 is none: `nx2-gpu` stops no
+            // channel. A game asks when a fence takes too long.
+            ERROR => {
+                journal.once("a game asks for the error of a channel, and there is none".into());
+                data.put(0, &[0; 32])
+            }
             CLASS => self.class(data),
             NOTIFIER => self.set_notifier(data),
             LIST => self.make_list(data),
@@ -191,10 +198,11 @@ impl Channel {
         if flags & RAISE_BY != 0 {
             steps += given.value.min(MOST_STEPS + 1);
         }
-        let entries = data.list.as_chunks::<8>().0.get(..count).ok_or(codes::BAD_SIZE)?;
-        if count > MOST_ENTRIES || steps > MOST_STEPS {
+        let entries = data.list.as_chunks::<8>().0.get(..count);
+        let Some(entries) = entries.filter(|_| count <= MOST_ENTRIES && steps <= MOST_STEPS) else {
+            journal.once(format!("a command list is refused: {count} entries, {steps} steps"));
             return Err(codes::BAD_SIZE);
-        }
+        };
         let entries: Vec<_> = entries.iter().map(|entry| u64::from_le_bytes(*entry)).collect();
         let (channel, _) = self.bound.filter(|_| self.has_list).ok_or(codes::BAD_STATE)?;
         let syncpoints = self.spaces.gpu.syncpoints();

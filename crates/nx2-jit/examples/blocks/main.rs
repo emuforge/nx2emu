@@ -258,7 +258,7 @@ fn main() {
             let title = nx2_core::open(Path::new(game)).expect("the game opens");
             let options = nx2_core::Options {
                 strict: true,
-                no_drawing: true,
+                drawing: nx2_core::Drawing::Count,
                 cpu: Some(Box::new(|space, clock| Box::new(Seeing::new(space, clock)))),
                 ..Default::default()
             };

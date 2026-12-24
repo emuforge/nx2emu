@@ -3,8 +3,11 @@
 //! It shows whether a translation does what the intermediate form says. It cannot show that an instruction was read
 //! rightly: only the console can.
 
-use crate::ir::{End, Input, Op, Program, Space, Value, Vote, compute};
+use crate::ir::{End, Input, Op, Program, Reduction, Space, Value, Vote, compute};
 use std::collections::BTreeMap;
+
+/// Words of memory that is not global, by the space, the lane that owns it, and the address divided by 4.
+pub type Words = BTreeMap<(Space, Option<usize>, u32), u32>;
 
 /// Invocations that run together.
 pub const LANES: usize = 32;
@@ -29,11 +32,13 @@ pub struct Place {
 }
 
 /// Runs up to [`LANES`] invocations to their end. The lanes that are furthest behind go first, so that lanes meet again
-/// as soon as they can. `steps` is how many blocks may run before the program counts as one that never ends.
+/// as soon as they can. `words` is memory that is not global. What is not in it
+/// is zero here, and on the console anything. `steps` is how many blocks may run before the program counts as one that never ends.
 pub fn run(
     program: &Program,
     places: &[Place],
     memory: &mut dyn Memory,
+    words: &mut Words,
     mut steps: usize,
 ) -> Result<(), String> {
     assert!(places.len() <= LANES, "at most {LANES} lanes");
@@ -43,8 +48,6 @@ pub fn run(
     }
     let mut values = vec![[0_u32; LANES]; program.instructions.len()];
     let mut at: Vec<Option<usize>> = vec![Some(0); places.len()];
-    // Words of shared memory, and of each lane's own. They start as zero here, and on the console with anything.
-    let mut words: BTreeMap<(Option<usize>, u32), u32> = BTreeMap::new();
     while let Some(now) = at.iter().flatten().min().copied() {
         steps = steps.checked_sub(1).ok_or("the program does not end")?;
         let active: Vec<usize> = (0..at.len()).filter(|&lane| at[lane] == Some(now)).collect();
@@ -93,19 +96,20 @@ pub fn run(
                     }
                     Op::Load { space, bytes, signed } => {
                         let owner = (space == Space::Local).then_some(lane);
-                        let word = words.get(&(owner, arguments[0] / 4)).copied().unwrap_or(0);
+                        let word =
+                            words.get(&(space, owner, arguments[0] / 4)).copied().unwrap_or(0);
                         extended(word >> (arguments[0] % 4 * 8), bytes, signed)
                     }
                     Op::Store { space, bytes } => {
                         let owner = (space == Space::Local).then_some(lane);
-                        let word = words.entry((owner, arguments[0] / 4)).or_default();
+                        let word = words.entry((space, owner, arguments[0] / 4)).or_default();
                         let by = arguments[0] % 4 * 8;
                         let mask = extended(!0, bytes, false) << by;
                         *word = *word & !mask | arguments[3] << by & mask;
                         0
                     }
-                    Op::Atomic { atomic, .. } => {
-                        let word = words.entry((None, arguments[0] / 4)).or_default();
+                    Op::Atomic { atomic, space } => {
+                        let word = words.entry((space, None, arguments[0] / 4)).or_default();
                         let compare = arguments.get(4).copied().unwrap_or(0);
                         let new = atomic.apply(*word, arguments[3], compare);
                         std::mem::replace(word, new)
@@ -167,6 +171,26 @@ fn together(
                 }
             };
             active.iter().map(|&lane| (lane, u32::from(result && of(1, lane) != 0))).collect()
+        }
+        Op::SameWord => {
+            let mut words = part(1).map(|lane| of(0, lane));
+            let first = words.next();
+            let result = words.all(|word| Some(word) == first);
+            active.iter().map(|&lane| (lane, u32::from(result && of(1, lane) != 0))).collect()
+        }
+        Op::Reduce(reduction) => {
+            let words = part(1).map(|lane| of(0, lane));
+            let result = match reduction {
+                Reduction::Sum => words.fold(0, u32::wrapping_add),
+                Reduction::Min { signed: false } => words.min().unwrap_or(0),
+                Reduction::Max { signed: false } => words.max().unwrap_or(0),
+                Reduction::Min { signed: true } => words.min_by_key(|&x| x as i32).unwrap_or(0),
+                Reduction::Max { signed: true } => words.max_by_key(|&x| x as i32).unwrap_or(0),
+                Reduction::And => words.fold(!0, |a, b| a & b),
+                Reduction::Or => words.fold(0, |a, b| a | b),
+                Reduction::Xor => words.fold(0, |a, b| a ^ b),
+            };
+            active.iter().map(|&lane| (lane, if of(1, lane) != 0 { result } else { 0 })).collect()
         }
         Op::Ballot => {
             let bits: u32 = part(1).filter(|&lane| of(0, lane) != 0).map(|lane| 1 << lane).sum();

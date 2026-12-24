@@ -123,7 +123,7 @@ pub struct Texture {
 }
 
 /// Where memory is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Space {
     /// The graphics processor's addresses, of 64 bits.
     Global,
@@ -131,6 +131,13 @@ pub enum Space {
     Shared,
     /// Each invocation's own.
     Local,
+    /// What a task program writes, and its mesh workgroups read.
+    Payload,
+    /// The lines with the attributes of a mesh program's vertices and primitives.
+    Lines,
+    /// A mesh program's map, which has a byte for each corner of a primitive. Here it has a word for each byte, and the number
+    /// of primitives in the fourth.
+    Map,
 }
 
 /// What an atomic operation leaves in memory. Its result is what was there before.
@@ -194,6 +201,18 @@ impl Atomic {
             }
         }
     }
+}
+
+/// How the words of several lanes become one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Reduction {
+    Sum,
+    Min { signed: bool },
+    Max { signed: bool },
+    And,
+    Or,
+    Xor,
 }
 
 /// What lanes say together.
@@ -331,6 +350,10 @@ pub enum Op {
     },
     /// Arguments: a truth value, and whether the lane takes part.
     Vote(Vote),
+    /// Whether a word is the same in all lanes that take part. Arguments: the word, and whether this lane does.
+    SameWord,
+    /// A word of all lanes that take part, made into one. Arguments: the word, and whether this lane does.
+    Reduce(Reduction),
     /// A bit for each lane whose first argument holds. The second says whether the lane takes part.
     Ballot,
     /// Another lane's value. Arguments: the value, the lane, and whether this one takes part.
@@ -359,6 +382,28 @@ pub enum Op {
         texture: u16,
         place: u8,
     },
+    /// Which level a sample would take, as a float, from how the coordinates differ in the neighbouring pixels. Arguments: the
+    /// coordinates. With `is_kept`, one that the texture has, and otherwise the one that the size asks for.
+    TextureLevel {
+        texture: u16,
+        is_kept: bool,
+    },
+    /// A component of a texel of an image, by the image's number in the program. Arguments: the coordinates and the layer as
+    /// whole numbers, and whether it happens.
+    ImageLoad {
+        image: u16,
+        component: u8,
+    },
+    /// Arguments: the same, with the four components before the last.
+    ImageStore {
+        image: u16,
+    },
+    /// Changes a texel with one component of 32 bits, and gives what was there. Arguments: as for [`Op::ImageLoad`], with the
+    /// word before the last.
+    ImageAtomic {
+        image: u16,
+        atomic: Atomic,
+    },
     /// Arguments: the value, and whether it happens.
     Export(Output),
     /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
@@ -382,7 +427,8 @@ impl Op {
             | Self::FloatLess { .. }
             | Self::FloatLessEqual { .. }
             | Self::NotANumber
-            | Self::Vote(_) => true,
+            | Self::Vote(_)
+            | Self::SameWord => true,
             _ => false,
         }
     }
@@ -400,6 +446,8 @@ impl Op {
                 | Self::Barrier
                 | Self::Fence { .. }
                 | Self::Vote(_)
+                | Self::SameWord
+                | Self::Reduce(_)
                 | Self::Ballot
                 | Self::Shuffle
         ) && !self.is_drawing()
@@ -413,6 +461,10 @@ impl Op {
                 | Self::Attribute { .. }
                 | Self::Sample { .. }
                 | Self::TextureSize { .. }
+                | Self::TextureLevel { .. }
+                | Self::ImageLoad { .. }
+                | Self::ImageStore { .. }
+                | Self::ImageAtomic { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -424,6 +476,8 @@ impl Op {
         matches!(
             self,
             Self::Store { .. }
+                | Self::ImageStore { .. }
+                | Self::ImageAtomic { .. }
                 | Self::Atomic { .. }
                 | Self::Barrier
                 | Self::Fence { .. }
@@ -434,7 +488,15 @@ impl Op {
 
     /// Whether the result depends on which lanes run together.
     pub fn counts_lanes(self) -> bool {
-        matches!(self, Self::Vote(_) | Self::Ballot | Self::Shuffle | Self::Input(Input::Lane))
+        matches!(
+            self,
+            Self::Vote(_)
+                | Self::SameWord
+                | Self::Reduce(_)
+                | Self::Ballot
+                | Self::Shuffle
+                | Self::Input(Input::Lane)
+        )
     }
 
     /// Whether denormals are flushed, for the operations on floats that can do it.
@@ -507,6 +569,8 @@ pub struct Program {
     pub blocks: Vec<Block>,
     /// The textures that its samples name by number.
     pub textures: Vec<Texture>,
+    /// The images that its loads and stores name by number.
+    pub images: Vec<Texture>,
 }
 
 fn flushed(bits: u32) -> u32 {
@@ -603,12 +667,18 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Barrier
         | Op::Fence { .. }
         | Op::Vote(_)
+        | Op::SameWord
+        | Op::Reduce(_)
         | Op::Ballot
         | Op::Shuffle
         | Op::Quad(_)
         | Op::Attribute { .. }
         | Op::Sample { .. }
         | Op::TextureSize { .. }
+        | Op::TextureLevel { .. }
+        | Op::ImageLoad { .. }
+        | Op::ImageStore { .. }
+        | Op::ImageAtomic { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }
@@ -660,6 +730,8 @@ impl Program {
             Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(1, 0) => Some(arguments[0]),
             Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(0, 0) => Some(arguments[1]),
             Op::Sub | Op::ShiftLeft | Op::ShiftRight { .. } if is(1, 0) => Some(arguments[0]),
+            Op::Mul if is(1, 1) => Some(arguments[0]),
+            Op::Mul if is(0, 1) => Some(arguments[1]),
             Op::And if is(1, !0) => Some(arguments[0]),
             Op::And if is(0, !0) => Some(arguments[1]),
             Op::Both if is(1, 1) => Some(arguments[0]),

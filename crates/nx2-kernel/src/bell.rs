@@ -22,12 +22,6 @@ impl Bell {
         self.changed.notify_one();
     }
 
-    /// Whether there was a ring since the last wait.
-    #[cfg(test)]
-    pub fn rung(&self) -> bool {
-        *self.rung.lock().unwrap()
-    }
-
     /// Waits for a ring, and takes it.
     pub fn wait(&self, time: Duration) {
         let mut rung = self.rung.lock().unwrap_or_else(PoisonError::into_inner);
