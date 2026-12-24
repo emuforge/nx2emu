@@ -1014,6 +1014,10 @@ impl Target {
         Ok(())
     }
 
+    pub fn layout(&self) -> vk::ImageLayout {
+        self.layout
+    }
+
     /// Makes it ready for a use, after all work so far.
     pub fn set_layout(
         &mut self,
@@ -1021,7 +1025,10 @@ impl Target {
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
         // Reads after reads need nothing.
-        if layout == self.layout && layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+        use vk::ImageLayout as L;
+        if layout == self.layout
+            && matches!(layout, L::SHADER_READ_ONLY_OPTIMAL | L::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        {
             return Ok(());
         }
         let aspects = format::aspects(self.shape.format);

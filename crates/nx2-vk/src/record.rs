@@ -88,8 +88,8 @@ pub enum Garbage {
 pub struct Attachments {
     /// The colour targets, null for a place without one.
     pub colours: Vec<vk::ImageView>,
-    /// The depth target, and which aspects it has.
-    pub depth: Option<(vk::ImageView, vk::ImageAspectFlags)>,
+    /// The depth target, which aspects it has, and its layout.
+    pub depth: Option<(vk::ImageView, vk::ImageAspectFlags, vk::ImageLayout)>,
     pub area: vk::Rect2D,
     pub layers: u32,
 }
@@ -302,9 +302,8 @@ impl Recorder {
             .layer_count(wanted.layers)
             .color_attachments(&colours);
         let depth;
-        if let Some((view, aspects)) = wanted.depth {
-            depth =
-                attachment(view).image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        if let Some((view, aspects, layout)) = wanted.depth {
+            depth = attachment(view).image_layout(layout);
             if aspects.contains(vk::ImageAspectFlags::DEPTH) {
                 info = info.depth_attachment(&depth);
             }

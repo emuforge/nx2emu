@@ -1035,12 +1035,6 @@ impl Inner {
         if area.is_empty() || layers == 0 {
             return Ok(());
         }
-        for &(index, _) in &all {
-            if uses.images.iter().any(|it| it.index == index) {
-                return self
-                    .refuse("it reads a texture that it draws to, which is not supported yet");
-            }
-        }
         // What was given out before buffers became one, or before work was handed in, is out of date.
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
@@ -1052,6 +1046,26 @@ impl Inner {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
             }
         };
+        let is_read = |index| uses.images.iter().any(|it| it.index == index);
+        for (index, target) in colours.iter_mut().enumerate() {
+            let blend = &mut fixed.blends[index];
+            // A colour that the program does not give is not written.
+            if outputs >> (index * 4) & 0xf == 0 {
+                blend.mask = vk::ColorComponentFlags::empty();
+            }
+            if target.is_some_and(|(to, ..)| is_read(to)) {
+                if !blend.mask.is_empty() {
+                    return self.refuse("it reads a colour target that it writes");
+                }
+                *target = None;
+            }
+        }
+        // While a program reads the depths, they can be tested, but not written.
+        let writes_depth = fixed.writes_depth();
+        let read_depth = depth.map(|(to, ..)| to).filter(|&to| is_read(to));
+        if read_depth.is_some() && writes_depth {
+            return self.refuse("it reads a depth target that it writes");
+        }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
                 "  vertex program {} at {vertex_at:x?}, pixel program {:?} at {:x?}",
@@ -1072,10 +1086,6 @@ impl Inner {
         let mut to = Attachments { colours: Vec::new(), depth: None, area, layers };
         for (index, target) in colours.iter().enumerate() {
             let blend = &mut fixed.blends[index];
-            // A colour that the program does not give is not written.
-            if outputs >> (index * 4) & 0xf == 0 {
-                blend.mask = vk::ColorComponentFlags::empty();
-            }
             let Some((target, surface, format)) = *target else {
                 key.colours.push(vk::Format::UNDEFINED);
                 to.colours.push(vk::ImageView::null());
@@ -1101,25 +1111,31 @@ impl Inner {
             )?);
         }
         if let Some((target, surface, format)) = depth {
-            self.drawn_to(target);
+            if writes_depth {
+                self.drawn_to(target);
+            }
             let target = self.targets.target(target);
             let view = target.view(&self.recorder, format, surface.first_layer, layers)?;
-            to.depth = Some((view, format::aspects(format)));
+            // The layout for reading stays until something is written, as a change ends the rendering.
+            let reading = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            let layout = if read_depth.is_some() || !writes_depth && target.layout() == reading {
+                reading
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
+            to.depth = Some((view, format::aspects(format), layout));
         }
-        self.arrange(&uses, constants.iter_mut().flatten())?;
+        self.arrange(&uses, constants.iter_mut().flatten(), read_depth)?;
         if std::mem::take(&mut self.stores_wait) {
             self.recorder.full_barrier()?;
         }
         if !self.recorder.is_drawing(&to) {
-            for (index, _) in all {
-                let target = self.targets.target(index);
-                let layout = if format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR
-                {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                };
-                target.set_layout(&mut self.recorder, layout)?;
+            for &(index, ..) in colours.iter().flatten() {
+                let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
+            }
+            if let (Some((index, ..)), Some((.., layout))) = (depth, to.depth) {
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
         }
         self.draws.record(
@@ -1450,31 +1466,34 @@ impl Inner {
         })
     }
 
-    /// Brings the images that programs use into their layouts. Nothing may load or store one after this.
+    /// Brings the images that programs use into their layouts, one of which can be the depth target of the draw. Nothing
+    /// may load or store one after this.
     fn arrange<'a>(
         &mut self,
         uses: &Uses,
         bound: impl Iterator<Item = &'a mut Bound>,
+        depth: Option<targets::Index>,
     ) -> Result<(), Error> {
-        let general = vk::ImageLayout::GENERAL;
         let mut views = Vec::new();
         for (at, it) in uses.images.iter().enumerate() {
             let is_same = |other: &ImageUse| other.index == it.index;
             let layout = if uses.images.iter().any(|other| is_same(other) && other.is_image) {
-                views.push(it.view);
-                general
+                vk::ImageLayout::GENERAL
+            } else if depth == Some(it.index) {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
             } else {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             };
+            views.push((it.view, layout));
             if !uses.images[..at].iter().any(is_same) {
                 self.targets.target(it.index).set_layout(&mut self.recorder, layout)?;
             }
         }
         for bound in bound {
             if let Bound::Texture(view, _, layout) = bound
-                && views.contains(view)
+                && let Some((_, wanted)) = views.iter().find(|(it, _)| it == view)
             {
-                *layout = general;
+                *layout = *wanted;
             }
         }
         Ok(())
@@ -1534,7 +1553,7 @@ impl Inner {
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
         }
-        self.arrange(&uses, bound.iter_mut())?;
+        self.arrange(&uses, bound.iter_mut(), None)?;
         self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);
