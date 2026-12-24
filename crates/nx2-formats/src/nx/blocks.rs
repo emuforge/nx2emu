@@ -1,6 +1,5 @@
 //! The blocks that files are made of: as they are, or as one Zstandard frame each, with a CRC-32C for each 16 KiB.
 
-use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -8,15 +7,15 @@ use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use super::File;
 use crate::bytes::{Fault, Fields, Result, align_up, check};
+use crate::cache::Cache;
 
 /// The bytes that one CRC-32C covers.
 pub(super) const SLICE: u64 = 16 * 1024;
 /// The largest block, and the largest window that a frame may ask for.
 const MAX_BLOCK: u32 = 1 << 20;
 const MAX_BLOCKS: u64 = 4_000_000;
-/// Decoded blocks that are kept, by their bytes and by their number.
+/// The bytes of decoded blocks that are kept.
 const CACHE_BYTES: usize = 64 << 20;
-const CACHE_BLOCKS: usize = 1024;
 
 /// Where a block is.
 #[derive(Clone, Copy)]
@@ -35,38 +34,9 @@ pub(super) struct Blocks {
     /// 24 bytes for each block, then the checksums.
     index: Vec<u8>,
     count: u32,
-    cache: Mutex<Cache>,
+    cache: Mutex<Cache<u32>>,
     /// Decoders that are not at work. There are as many as there were reads at the same time.
     decoders: Mutex<Vec<FrameDecoder>>,
-}
-
-#[derive(Default)]
-struct Cache {
-    /// Blocks with the time of their last use.
-    blocks: HashMap<u32, (Arc<Vec<u8>>, u64)>,
-    bytes: usize,
-    time: u64,
-}
-
-impl Cache {
-    fn get(&mut self, block: u32) -> Option<Arc<Vec<u8>>> {
-        self.time += 1;
-        let (bytes, used) = self.blocks.get_mut(&block)?;
-        *used = self.time;
-        Some(bytes.clone())
-    }
-    fn put(&mut self, block: u32, bytes: Arc<Vec<u8>>) {
-        self.time += 1;
-        self.bytes += bytes.len();
-        if let Some((old, _)) = self.blocks.insert(block, (bytes, self.time)) {
-            self.bytes -= old.len();
-        }
-        while self.bytes > CACHE_BYTES || self.blocks.len() > CACHE_BLOCKS {
-            let oldest = self.blocks.iter().min_by_key(|(_, (_, used))| *used).map(|(id, _)| *id);
-            let Some((old, _)) = oldest.and_then(|id| self.blocks.remove(&id)) else { return };
-            self.bytes -= old.len();
-        }
-    }
 }
 
 impl Blocks {
@@ -80,8 +50,8 @@ impl Blocks {
 
     /// Checks the table of the blocks that lie in `data`.
     pub fn new(file: File, index: Vec<u8>, count: u32, data: std::ops::Range<u64>) -> Result<Self> {
-        let blocks =
-            Self { file, index, count, cache: Mutex::default(), decoders: Mutex::default() };
+        let cache = Mutex::new(Cache::new(CACHE_BYTES));
+        let blocks = Self { file, index, count, cache, decoders: Mutex::default() };
         let wrong = "a block that is wrong";
         let mut end = data.start;
         let mut checks = 0;

@@ -32,7 +32,27 @@ nxformat's own, by fab918 (MIT), as it is in Lichii.
 
 ## `.nup`
 
-Recognised, and not supported yet.
+A header (0x80 bytes, `NUP\x01`), a table of contents with a SHA-256, and the files' bytes at multiples of 16. The table has
+packages (0x40 bytes each), folders (0x18), files (0x50), a list of what is in each folder, and names. The layout and the
+rules below are Lichii's. **No real `.nup` file was read yet:** all tests use files that they make.
+
+- **Packages** are games, updates and add-ons, each with a folder `exefs`, a folder `romfs` or both. The newest update is
+  started. Its files lie over those of the game, so a file that an update takes away is still there.
+- **A game for the first Switch** can hold its Switch 2 program in a second package, or in an update in `program1`,
+  `program/1` or `program/program1`. That one is started. An add-on with `System/AoCUpgradeVersion.txt` or a file with
+  `.Nin_Ounce` in its name is part of the data then.
+- **Files** are stored as they are, or as Zstandard frames over their whole length. Those can only be read from their
+  start, so 256 MiB of decoded parts and up to eight decoders are kept. A jump back in a large packed file decodes it again
+  from its start. A window over 128 MiB is refused.
+- **Checks:** the table when the file is opened. A file's SHA-256 covers all of it and is only checked by `verify`. A packed file
+  with too many or too few bytes is an error when it is read.
+- **Names, icons and control data** are numbered fields. Some files were written with all numbers one too low; which it is
+  is guessed from what is in the fields.
+- **Limits** are ours but for the depth: folders 128 deep, a table of 256 MiB, 64 MiB of names and icons for a package,
+  1,000,000 files and folders in one tree.
+
+**Not done:** Lichii gives the game another texture when a `.zs` file in a bad dump has no header. Ours gives what is in the
+file. Add-ons that are not such an upgrade are not offered to the game.
 
 ## `main.npdm`
 
