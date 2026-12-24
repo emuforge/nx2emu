@@ -106,6 +106,8 @@ impl Machine {
         let time = Arc::new(HostClock::new());
         let clock: Arc<dyn Clock> = time.clone();
         let memory = PhysicalMemory::new(MEMORY_SIZE);
+        let sparse_regions = Arc::<SparseRegions>::default();
+        let device_ranges = Arc::new(DeviceRanges::new(memory.size()));
         let times = options.times;
         let renderer: Option<Box<dyn Renderer>> = match options.drawing {
             Drawing::End => None,
@@ -118,8 +120,6 @@ impl Machine {
                 Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
         };
-        let sparse_regions = Arc::<SparseRegions>::default();
-        let device_ranges = Arc::new(DeviceRanges::new(memory.size()));
         let front = renderer.map(|renderer| {
             let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
             Arc::new(FrontEnd::new(clock.clone(), memory.clone(), renderer, regions, ranges))
