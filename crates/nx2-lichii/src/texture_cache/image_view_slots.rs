@@ -21,12 +21,14 @@ impl<View> Default for ImageViewSlots<View> {
 
 impl<View> Index<ImageViewId> for ImageViewSlots<View> {
     type Output = View;
+    #[inline]
     fn index(&self, id: ImageViewId) -> &View {
         &self.base[id]
     }
 }
 
 impl<View> IndexMut<ImageViewId> for ImageViewSlots<View> {
+    #[inline]
     fn index_mut(&mut self, id: ImageViewId) -> &mut View {
         &mut self.base[id]
     }

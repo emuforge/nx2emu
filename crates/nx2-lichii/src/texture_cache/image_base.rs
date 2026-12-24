@@ -117,8 +117,14 @@ pub struct AliasedImage {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NullImageParams;
 
+/// Every draw reads the fields up to the first ones of `info` for each image that it samples: they lie in one cache line.
 #[derive(Clone, Debug)]
+#[repr(C, align(64))]
 pub struct ImageBase {
+    pub flags: ImageFlagBits,
+    pub last_lru_tick: u64,
+    pub lru_index: usize,
+    pub aliased_images: Vec<AliasedImage>,
     pub info: ImageInfo,
 
     pub guest_size_bytes: u64,
@@ -145,7 +151,6 @@ pub struct ImageBase {
     pub channel: usize,
     pub address_space: usize,
 
-    pub flags: ImageFlagBits,
     /// The host image came from the image pool (EDEN_NX2_IMAGE_POOL) and still holds its previous
     /// user's contents: cleared at the image's first definition (its first refresh, or the join's
     /// clear or copies that write it whole). A refresh whose definition throws keeps it set.
@@ -174,8 +179,6 @@ pub struct ImageBase {
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     pub storage_written_levels: u32,
-    pub lru_index: usize,
-    pub last_lru_tick: u64,
 
     pub mip_level_offsets: [u32; MAX_MIP_LEVELS],
 
@@ -187,10 +190,13 @@ pub struct ImageBase {
     pub slice_offsets: Vec<u32>,
     pub slice_subresources: Vec<SubresourceBase>,
 
-    pub aliased_images: Vec<AliasedImage>,
     pub overlapping_images: Vec<ImageId>,
     pub map_view_id: ImageMapId,
 }
+
+const _: () = assert!(
+    std::mem::offset_of!(ImageBase, info) + std::mem::offset_of!(ImageInfo, resources) <= 64
+);
 
 /// Returns the base layer and mip level offset
 const fn layer_mip_offset(diff: u64, layer_stride: u32) -> (u64, u64) {
