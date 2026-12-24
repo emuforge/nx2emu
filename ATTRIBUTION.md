@@ -34,6 +34,7 @@ report its problems here, and not to them.
 | What | Authors | License | Used for |
 |---|---|---|---|
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s NAK, `sm70_encode.rs` and `ir.rs` at `f725b21c8d5c0e3498ff119969902a69f859c844` | Collabora, Ltd. (2022) and contributors | MIT | how shader instructions are encoded. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's encoder to compare with ours |
+| [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) 3.3.0, `vk_mem_alloc.h` | Advanced Micro Devices, Inc. (2017-2025) | MIT (the notice is in the file) | how the renderer divides the host's graphics memory: what Lichii uses of the library, ported to Rust in `crates/nx2-lichii/src/vulkan_common/vma.rs` |
 | Mesa's simulator of the macro engine, `mme_tu104_sim.c`, by way of Lichii's `macro_turing.h` | the authors of nouveau and Mesa | MIT | what the instructions of macros do (`crates/nx2-gpu/src/mme.rs`) |
 | [open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc) | NVIDIA | MIT (the notice is in each file) | classes and methods of the graphics engines, and the lists of their names in `crates/nx2-gpu/src/classes/` |
 | Arm Architecture Reference Manual, Vulkan and SPIR-V specifications | Arm, Khronos | documents, read for facts | the processor and the host's graphics |
