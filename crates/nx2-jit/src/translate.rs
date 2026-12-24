@@ -3,7 +3,10 @@
 //! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
 //! the guest's flags stay in the host's for as long as nothing overwrites them. See [`host_can`] for what it needs.
 
+mod integer;
 mod vector;
+
+pub use integer::structure_size;
 
 use std::mem::offset_of;
 
@@ -163,6 +166,8 @@ fn accesses_memory(op: Op) -> bool {
             | Op::LdStSimdUnscaled
             | Op::LdStSimdUnsigned
             | Op::PairSimd
+            | Op::Structures
+            | Op::StructureElement
     )
 }
 
@@ -210,6 +215,7 @@ pub fn host_can() -> bool {
     is_x86_feature_detected!("bmi1")
         && is_x86_feature_detected!("bmi2")
         && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("fma")
         && is_x86_feature_detected!("sse4.2")
         && is_x86_feature_detected!("pclmulqdq")
