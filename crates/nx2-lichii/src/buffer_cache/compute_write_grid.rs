@@ -5,11 +5,21 @@
 
 use crate::cache_types::GPUVAddr;
 
+/// `LaunchParams::ConstBufferConfig`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConstBufferConfig {
+    pub address: GPUVAddr,
+    pub size: u32,
+}
+
 /// What the buffer cache reads of the compute engine for the dispatch being made. The C++ asks the
 /// engine it keeps a pointer to; the rasterizer sets it here before each dispatch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ComputeLaunch {
     pub grid_dim: [u32; 3],
+    pub block_dim: [u32; 3],
+    pub const_buffer_enable_mask: u32,
+    pub const_buffer_config: [ConstBufferConfig; 8],
     pub indirect_compute: Option<GPUVAddr>,
     pub indirect_list_slot: Option<u32>,
 }

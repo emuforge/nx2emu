@@ -1,1 +1,2422 @@
-//! `video_core/buffer_cache/buffer_cache` (.h and .cpp) of Lichii.
+//! `video_core/buffer_cache/buffer_cache` (.h) of Lichii: the functions of the buffer cache, in the
+//! order of the C++. The data is in `buffer_cache_base`.
+//!
+//! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//!
+//! One thread owns the cache, so its locks are not here, and the guest memory it reads is copied
+//! out where the C++ takes a pointer. Where a C++ function walks ranges and changes the cache in
+//! the same walk, the ranges are collected first.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use nx2_gpu::EngineState;
+
+use super::buffer_base::NullBufferParams;
+use super::buffer_cache_base::*;
+use super::compute_write_grid::compute_write_grid;
+use super::device_memory_manager::MaxwellDeviceMemoryManager;
+use super::gpu_memory;
+use super::multi_range_refresh::{
+    bind_fresh_multi_range_storage, invalidate_multi_range_segments, multi_range_segments_live,
+    refresh_multi_range_segments,
+};
+use super::nx2;
+use super::nx2_async_readback::{
+    DownloadLanding, G_READ_DOWNLOADS, RasterizerDownloadArea, Source, T_FINISHED_READS_ONLY,
+};
+use super::nx2_fast_draw;
+use super::nx2_owed_words::OwedReader;
+use super::range_sets::RangeSet;
+use super::uniform_cache_history::advance_uniform_cache_history;
+use super::uniform_stream_reuse::{
+    bind_small_uniform_reusing, kept_uniform_holds, kept_uniform_matches, rebind_kept_uniform,
+    stream_uniform_slot_alive, uniform_stream_reuse_enabled,
+};
+use crate::cache_types::{DAddr, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
+use crate::dirty_flags;
+use crate::maxwell_3d::{IndexFormat, Maxwell3D, PrimitiveTopology};
+use crate::renderer_vulkan::vk_buffer_cache::{Buffer, Runtime};
+use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
+use crate::shader_environment::shader_info::{StorageWriteExtent, resolve_storage_write_extent};
+use crate::surface::PixelFormat;
+use crate::texture_cache::types::BufferCopy;
+
+const STAGES: usize = NUM_STAGES as usize;
+
+/// Whether an environment switch is on. `None` when it is not set.
+fn env_switch(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|value| !value.starts_with('0'))
+}
+
+impl Drop for BufferCache {
+    fn drop(&mut self) {
+        G_READ_DOWNLOADS.fetch_sub(self.read_downloads.len() as u32, Ordering::Relaxed);
+    }
+}
+
+/// A copy out of one of several buffers.
+struct Download {
+    buffer_id: BufferId,
+    copy: BufferCopy,
+}
+
+struct ReadCopy {
+    buffer_id: BufferId,
+    copy: BufferCopy,
+    begin: DAddr,
+    speculative: bool,
+}
+
+impl BufferCache {
+    #[must_use]
+    pub fn new(
+        device_memory: Arc<MaxwellDeviceMemoryManager>,
+        runtime: &mut Runtime<'_>,
+    ) -> Self {
+        let mut cache = new_buffer_cache(device_memory);
+        // Ensure the first slot is used for the null buffer
+        let null_buffer = Buffer::new_null(runtime, NullBufferParams);
+        let null_id = cache.slot_buffers.insert(null_buffer);
+        cache.slot_buffers[null_id].id = null_id;
+        cache.inline_buffer_id = NULL_BUFFER_ID;
+        if !runtime.can_report_memory_usage() {
+            cache.minimum_memory = DEFAULT_EXPECTED_MEMORY as u64;
+            cache.critical_memory = DEFAULT_CRITICAL_MEMORY as u64;
+            return cache;
+        }
+
+        let device_local_memory = runtime.get_device_local_memory() as i64;
+        let min_spacing_expected = device_local_memory - (1 << 30);
+        let min_spacing_critical = device_local_memory - (512 << 20);
+        let mem_threshold = device_local_memory.min(TARGET_THRESHOLD);
+        let min_vacancy_expected = (6 * mem_threshold) / 10;
+        let min_vacancy_critical = (2 * mem_threshold) / 10;
+        cache.minimum_memory = (device_local_memory - min_vacancy_expected)
+            .min(min_spacing_expected)
+            .max(DEFAULT_EXPECTED_MEMORY) as u64;
+        cache.critical_memory = (device_local_memory - min_vacancy_critical)
+            .min(min_spacing_critical)
+            .max(DEFAULT_CRITICAL_MEMORY) as u64;
+        cache
+    }
+
+    /// Deletes buffers unused for `idle_frames` frames (when not 0) or else 120 (60 if
+    /// `aggressive_gc`). Unless `aggressive_gc`, buffers holding GPU-written data stay.
+    fn run_garbage_collector(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        aggressive_gc: bool,
+        idle_frames: u64,
+    ) {
+        let ticks_to_destroy = match (idle_frames, aggressive_gc) {
+            (0, true) => 60,
+            (0, false) => 120,
+            _ => idle_frames,
+        };
+        let mut num_iterations = if aggressive_gc { 64 } else { 32 };
+        // Their GPU-written data is downloaded first, all with one wait for the GPU.
+        let mut evicted = Vec::new();
+        let slot_buffers = &self.slot_buffers;
+        let gpu_modified_ranges = &self.gpu_modified_ranges;
+        self.lru_cache.for_each_item_below(
+            self.frame_tick.wrapping_sub(ticks_to_destroy),
+            |buffer_id| {
+                if num_iterations == 0 {
+                    return true;
+                }
+                num_iterations -= 1;
+                // Below the critical threshold, buffers holding GPU-written data stay: evicting one
+                // means downloading it first.
+                let buffer = &slot_buffers[buffer_id];
+                if !aggressive_gc
+                    && gpu_modified_ranges
+                        .intersects(buffer.cpu_addr(), buffer.size_bytes() as u64)
+                {
+                    return false;
+                }
+                evicted.push(buffer_id);
+                false
+            },
+        );
+        self.download_buffers_memory(runtime, &evicted);
+        for buffer_id in evicted {
+            self.delete_buffer(runtime, buffer_id, false);
+        }
+    }
+
+    /// Calculate hits and shots and move hit bits to the right
+    fn advance_uniform_history(&mut self) {
+        let channel_state = &mut channel!(self);
+        let hits: u32 = channel_state.uniform_cache_hits.iter().fold(0, |a, b| a.wrapping_add(*b));
+        let shots: u32 =
+            channel_state.uniform_cache_shots.iter().fold(0, |a, b| a.wrapping_add(*b));
+        advance_uniform_cache_history(&mut channel_state.uniform_cache_hits);
+        advance_uniform_cache_history(&mut channel_state.uniform_cache_shots);
+
+        let skip_preferred = shots == 0 || hits.wrapping_mul(256) < shots.wrapping_mul(251);
+        let new_skip_cache_size = if skip_preferred { DEFAULT_SKIP_CACHE_SIZE } else { 0 };
+        if new_skip_cache_size < channel_state.uniform_buffer_skip_cache_size {
+            self.uniform_keep.clean = [0; STAGES];
+        }
+        channel_state.uniform_buffer_skip_cache_size = new_skip_cache_size;
+    }
+
+    pub fn tick_frame(&mut self, runtime: &mut Runtime<'_>) {
+        // Homebrew console apps don't create or bind any channels, so there may be none.
+        if !self.has_channel() {
+            return;
+        }
+        runtime.tick_frame(&mut self.slot_buffers);
+        self.frame_created_buffers.clear();
+        self.reset_native_uniform_upload_history();
+        if self.frame_tick % 600 == 0 {
+            let keep = &mut self.uniform_keep;
+            if self.ubo_keep_verify {
+                eprintln!(
+                    "Uniform keeps in 600 frames: {} kept, {} streamed, {} verified, {} verify \
+                     mismatches",
+                    keep.kept, keep.streamed_binds, keep.verified, keep.mismatches
+                );
+            }
+            keep.kept = 0;
+            keep.streamed_binds = 0;
+            keep.verified = 0;
+            keep.mismatches = 0;
+        }
+
+        self.advance_uniform_history();
+
+        // If we can obtain the memory info, use it instead of the estimate.
+        if runtime.can_report_memory_usage() {
+            self.total_used_memory = runtime.get_device_memory_usage();
+        }
+        // Switch 2 titles fill the device with textures (their collector watches the budget).
+        // Collect when the buffers themselves are large.
+        if self.buffer_bytes >= 512 << 20 {
+            self.run_garbage_collector(runtime, self.buffer_bytes >= 1 << 30, 0);
+        } else {
+            // Below that, buffers unused for a minute or more (3600 frames) go too. Their contents
+            // are in guest memory, as for any collected buffer; GPU-written ones stay.
+            self.run_garbage_collector(runtime, false, 3600);
+        }
+        self.frame_tick += 1;
+        self.delayed_destruction_ring.tick();
+
+        // Pages draws wrote: their early downloads, now that the frame's work is recorded.
+        self.record_early_downloads(runtime);
+        self.early_bytes_this_frame = 0;
+        // Read downloads no thread waited for (the other ranges the guest read before, early ones).
+        if let Some(front) = self.read_downloads.front() {
+            let _ = runtime.is_free_now(front.tick);
+        }
+        self.write_completed_read_downloads(runtime);
+        for mut buffer in std::mem::take(&mut self.async_buffers_death_ring) {
+            runtime.free_deferred_staging_buffer(&mut buffer);
+        }
+    }
+
+    /// Whether `tick_frame` must run on this frame (high memory, pending downloads/deaths).
+    #[must_use]
+    pub fn needs_full_frame_tick(&self) -> bool {
+        self.has_channel() && (self.buffer_bytes >= 1 << 30 || self.frame_tick % 600 == 0)
+    }
+
+    /// Lightweight per-frame tick: updates per-frame tracking state without freeing buffers.
+    pub fn tick_frame_light(&mut self, runtime: &mut Runtime<'_>) {
+        if !self.has_channel() {
+            return;
+        }
+        self.frame_created_buffers.clear();
+        self.reset_native_uniform_upload_history();
+        self.advance_uniform_history();
+        self.frame_tick += 1;
+        self.write_completed_read_downloads(runtime);
+        for mut buffer in std::mem::take(&mut self.async_buffers_death_ring) {
+            runtime.free_deferred_staging_buffer(&mut buffer);
+        }
+    }
+
+    pub fn unmap_gpu_memory(&mut self, as_id: usize, gpu_addr: GPUVAddr, size: usize) {
+        self.virtual_ranges.unmap(as_id, gpu_addr, size as u64);
+    }
+
+    fn mark_written_by_cpu(&mut self, device_addr: DAddr, size: u64, engine_write: bool) {
+        if engine_write {
+            // Untracking the pages and tracking them again at the upload would change their
+            // protection twice for writes no guest CPU access saw.
+            self.memory_tracker.mark_region_as_written_tracked(device_addr, size);
+        } else {
+            self.memory_tracker.mark_region_as_cpu_modified(device_addr, size);
+        }
+        self.mark_vertex_buffers_stale(device_addr, size);
+    }
+
+    /// `keep_page_gpu_data`: download GPU-written bytes sharing the written pages first (false when
+    /// the memory is going away). `engine_write`: the GPU's own engines wrote it (inline constant
+    /// buffer data, MemoryManager::FlushCaching), not the guest CPU.
+    pub fn write_memory(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+        keep_page_gpu_data: bool,
+        engine_write: bool,
+        already_claimed: bool,
+    ) {
+        self.nx2_note_list_host_write(device_addr, size);
+        self.note_uniform_write(device_addr, size);
+        let page_begin = align_down(device_addr, DEVICE_PAGESIZE);
+        let page_end = align_up(device_addr + size, DEVICE_PAGESIZE);
+        // The written range lies within its pages: when they hold no GPU-written data, both lookups
+        // below find nothing, so one lookup answers them.
+        if keep_page_gpu_data
+            && (!nx2::nx2_may_be_gpu_written(page_begin, page_end - page_begin)
+                || !self.gpu_modified_ranges.intersects(page_begin, page_end - page_begin))
+        {
+            self.mark_written_by_cpu(device_addr, size, engine_write);
+            return;
+        }
+        if !already_claimed && self.is_region_gpu_modified(device_addr, size as usize) {
+            self.clear_replaced_download(device_addr, size);
+            self.gpu_modified_ranges.subtract(device_addr, size);
+        }
+        // The tracker marks whole pages CPU-modified, which drops their GPU-modified state:
+        // GPU-written bytes elsewhere on these pages would never be downloaded, and the page's next
+        // upload would send the stale guest copy over them. Download those bytes first (the CPU's
+        // own were subtracted above, so they aren't overwritten).
+        if keep_page_gpu_data
+            && self.gpu_modified_ranges.intersects(page_begin, page_end - page_begin)
+        {
+            // Switch 2 titles: upload the CPU's bytes into the buffer instead, as
+            // cached_write_memory does, so the page stays GPU-owned and nothing waits for the host
+            // GPU.
+            if self.inlines_page_write(device_addr, size) {
+                self.inline_memory_from_guest(runtime, device_addr, size as usize, already_claimed);
+                return;
+            }
+            self.download_memory(runtime, page_begin, page_end - page_begin);
+        }
+        self.mark_written_by_cpu(device_addr, size, engine_write);
+    }
+
+    /// Whether `write_memory` uploads a write on a page holding GPU-written data into its buffer (a
+    /// buffer registered there) instead of downloading the page first.
+    #[must_use]
+    pub fn inlines_page_write(&self, device_addr: DAddr, size: u64) -> bool {
+        static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+        FORCED.get_or_init(|| env_switch("EDEN_NX2_INLINE_PAGE_WRITES")).unwrap_or(true)
+            && self.is_region_registered(device_addr, size as usize)
+    }
+
+    pub fn cached_write_memory(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) {
+        if !self.is_region_registered(device_addr, size as usize) {
+            return;
+        }
+        let aligned_start = align_down(device_addr, DEVICE_PAGESIZE);
+        let aligned_end = align_up(device_addr + size, DEVICE_PAGESIZE);
+        if !self.is_region_gpu_modified(aligned_start, (aligned_end - aligned_start) as usize) {
+            self.write_memory(runtime, device_addr, size, true, false, false);
+            return;
+        }
+
+        self.nx2_note_list_host_write(device_addr, size);
+        self.note_uniform_write(device_addr, size);
+        let mut tmp_buffer = std::mem::take(&mut self.tmp_buffer);
+        tmp_buffer.resize_destructive(size as usize);
+        self.device_memory.read_block_unsafe(device_addr, &mut tmp_buffer[..size as usize]);
+
+        self.inline_memory_implementation(
+            runtime,
+            device_addr,
+            size as usize,
+            &tmp_buffer[..size as usize],
+        );
+        self.tmp_buffer = tmp_buffer;
+    }
+
+    pub fn on_cpu_write(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> bool {
+        if !self.is_region_registered(device_addr, size as usize) {
+            return false;
+        }
+        if self.memory_tracker.is_region_gpu_modified(device_addr, size) {
+            return true;
+        }
+        self.write_memory(runtime, device_addr, size, true, false, false);
+        false
+    }
+
+    #[must_use]
+    pub fn get_flush_area(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> Option<RasterizerDownloadArea> {
+        let start = align_down(device_addr, DEVICE_PAGESIZE);
+        let end = align_up(device_addr + size, DEVICE_PAGESIZE);
+        let aligned_size = end - start;
+        let mut area = RasterizerDownloadArea {
+            start_address: start,
+            end_address: end,
+            ..RasterizerDownloadArea::default()
+        };
+        let speculative = self.read_run_page_allowed.is_some()
+            && self.read_downloads.iter().any(|download| {
+                download
+                    .speculative_clean_ranges
+                    .as_ref()
+                    .is_some_and(|ranges| ranges.intersects(start, aligned_size))
+            });
+        let speculative_pending =
+            speculative && !self.write_finished_read_downloads(runtime, start, aligned_size);
+        // Preflushable data is downloaded at fences, but only where it is marked
+        // (queue_fence_download): the rest of the range still needs this flush.
+        if !speculative_pending
+            && self.memory_tracker.is_region_preflushable(device_addr, size)
+            && !self.has_gpu_writes_not_downloaded_at_fence(start, aligned_size)
+        {
+            // Fence downloads keep it, once the first read's download is in guest memory.
+            area.in_flight = self
+                .read_downloads
+                .iter()
+                .any(|download| download.write_ranges.intersects(start, aligned_size));
+            area.preemtive = !area.in_flight;
+            // The core keeps this area: a later GPU write to its unmarked pages must arm them
+            // again.
+            self.read_trapped_ranges.subtract(start, aligned_size);
+            return Some(area);
+        }
+        area.preemtive = !self.is_region_gpu_modified(start, aligned_size as usize);
+        self.note_read_back(start, end, !area.preemtive);
+        if !area.preemtive
+            && !self.read_downloads.is_empty()
+            && self.read_downloads_cover(start, aligned_size)
+        {
+            // All of it on its way, for an earlier read or right behind its GPU write: no new
+            // copies. The core took the trap, as below.
+            self.read_trapped_ranges.subtract(start, aligned_size);
+            if !self.write_finished_read_downloads(runtime, start, aligned_size) {
+                area.in_flight = true;
+                return Some(area);
+            }
+            // The host GPU had run them: in guest memory now, nothing is left to wait for.
+            area.preemtive = !self.is_region_gpu_modified(start, aligned_size as usize);
+            if area.preemtive {
+                return Some(area);
+            }
+        }
+        // A preflushable mark persists and downloads later GPU writes at every fence. Native titles
+        // instead keep read traps and flush on demand.
+        if !area.preemtive {
+            self.cpu_read_ranges.add(start, aligned_size);
+            self.download_cpu_read_ranges = true;
+        }
+        // The core consumed this trap before get_flush_area, or keeps this area and has no mark.
+        // Forget it so the next GPU write really rearms the core instead of being skipped by the
+        // deduplication cache.
+        self.read_trapped_ranges.subtract(start, aligned_size);
+        Some(area)
+    }
+
+    /// The ranges `download_memory` takes besides its own: the guest CPU soon reads those it read
+    /// before too.
+    fn take_cpu_read_ranges(&mut self, ranges: &mut Vec<(DAddr, u64)>) {
+        self.download_cpu_read_ranges = false;
+        let gpu_modified_ranges = &self.gpu_modified_ranges;
+        self.cpu_read_ranges.for_each(|lower, upper| {
+            gpu_modified_ranges.for_each_in_range(lower, upper - lower, |start, end| {
+                ranges.push((start, end - start));
+            });
+        });
+    }
+
+    pub fn download_memory(&mut self, runtime: &mut Runtime<'_>, device_addr: DAddr, size: u64) {
+        if self.download_cpu_read_ranges {
+            let mut ranges = vec![(device_addr, size)];
+            self.take_cpu_read_ranges(&mut ranges);
+            self.download_ranges_memory(runtime, &ranges);
+            return;
+        }
+        for buffer_id in self.buffers_in_range(device_addr, size) {
+            let buffer = &self.slot_buffers[buffer_id];
+            let start = device_addr.max(buffer.cpu_addr());
+            let end = (device_addr + size).min(buffer.cpu_addr() + buffer.size_bytes() as u64);
+            if start < end {
+                self.download_buffer_memory_range(runtime, buffer_id, start, end - start);
+            }
+        }
+    }
+
+    /// The part of a range that a buffer holds.
+    fn part_in_buffer(&self, buffer_id: BufferId, addr: DAddr, size: u64) -> Option<(DAddr, DAddr)> {
+        let buffer = &self.slot_buffers[buffer_id];
+        let begin = addr.max(buffer.cpu_addr());
+        let end = (addr + size).min(buffer.cpu_addr() + buffer.size_bytes() as u64);
+        (begin < end).then_some((begin, end))
+    }
+
+    /// Takes the GPU-written bytes of a part of a buffer to be downloaded: they are no longer
+    /// GPU-modified. (start, end) of each.
+    fn take_download_ranges(&mut self, begin: DAddr, size: u64) -> Vec<(DAddr, DAddr)> {
+        let mut runs = Vec::new();
+        self.memory_tracker.for_each_download_range_and_clear(begin, size, |addr, range_size| {
+            runs.push((addr, range_size));
+        });
+        let mut result = Vec::new();
+        for (addr, range_size) in runs {
+            result.extend(self.gpu_modified_ranges.ranges_in(addr, range_size));
+            self.clear_replaced_download(addr, range_size);
+            self.gpu_modified_ranges.subtract(addr, range_size);
+        }
+        result
+    }
+
+    /// Records the copies of `staged` into `staging`, one command for each buffer.
+    fn record_downloads(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        staging: &StagingBufferRef,
+        staged: &mut [Download],
+    ) {
+        staged.sort_by_key(|download| download.buffer_id);
+        for group in staged.chunk_by_mut(|a, b| a.buffer_id == b.buffer_id) {
+            let buffer = &mut self.slot_buffers[group[0].buffer_id];
+            let mut buffer_copies = Vec::with_capacity(group.len());
+            for download in group {
+                download.copy.dst_offset += staging.offset;
+                buffer.mark_usage(runtime, download.copy.src_offset, download.copy.size as u64);
+                buffer_copies.push(download.copy);
+            }
+            runtime.copy_buffer(staging.buffer, buffer.handle(), &buffer_copies, true, false);
+        }
+    }
+
+    /// Once the host GPU ran the copies: the CPU writes collected meanwhile keep their bytes too.
+    fn land_downloads(
+        &self,
+        staging: Option<&StagingBufferRef>,
+        staged: &[Download],
+        mapped: &[Download],
+    ) {
+        let address_of = |download: &Download| {
+            self.slot_buffers[download.buffer_id].cpu_addr() + download.copy.src_offset
+        };
+        let mut landing_begin = !0;
+        let mut landing_end = 0;
+        for download in staged.iter().chain(mapped) {
+            let address = address_of(download);
+            landing_begin = address.min(landing_begin);
+            landing_end = landing_end.max(address + download.copy.size as u64);
+        }
+        let _landing = DownloadLanding::new(landing_begin, landing_end, Source::BufferCache);
+        let cpu_written = self.pending_cpu_write_ranges();
+        if let Some(staging) = staging {
+            let bytes = staging.mapped_span();
+            for download in staged {
+                let at = (download.copy.dst_offset - staging.offset) as usize;
+                self.write_downloaded_memory(
+                    &cpu_written,
+                    address_of(download),
+                    &bytes[at..at + download.copy.size],
+                );
+            }
+        }
+        for download in mapped {
+            let at = download.copy.src_offset as usize;
+            self.write_downloaded_memory(
+                &cpu_written,
+                address_of(download),
+                &self.slot_buffers[download.buffer_id].mapped()[at..at + download.copy.size],
+            );
+        }
+    }
+
+    fn download_ranges_memory(&mut self, runtime: &mut Runtime<'_>, ranges: &[(DAddr, u64)]) {
+        let mut staged = Vec::new();
+        let mut mapped = Vec::new();
+        let mut total_size_bytes = 0;
+        for &(device_addr, size) in ranges {
+            for buffer_id in self.buffers_in_range(device_addr, size) {
+                let Some((begin, end)) = self.part_in_buffer(buffer_id, device_addr, size) else {
+                    continue;
+                };
+                let buffer_addr = self.slot_buffers[buffer_id].cpu_addr();
+                let is_mapped = !self.slot_buffers[buffer_id].mapped().is_empty();
+                for (start, range_end) in self.take_download_ranges(begin, end - begin) {
+                    let copy = BufferCopy {
+                        src_offset: start - buffer_addr,
+                        dst_offset: total_size_bytes,
+                        size: (range_end - start) as usize,
+                    };
+                    if is_mapped {
+                        mapped.push(Download { buffer_id, copy });
+                        continue;
+                    }
+                    staged.push(Download { buffer_id, copy });
+                    total_size_bytes += align_up(range_end - start, 64);
+                }
+            }
+        }
+        if staged.is_empty() && mapped.is_empty() {
+            return;
+        }
+        if staged.is_empty() {
+            runtime.finish_for_host_read();
+            self.land_downloads(None, &staged, &mapped);
+        } else {
+            let staging = runtime.download_staging_buffer(total_size_bytes as usize, false);
+            self.record_downloads(runtime, &staging, &mut staged);
+            runtime.finish_for_host_read();
+            self.land_downloads(Some(&staging), &staged, &mapped);
+        }
+    }
+
+    /// `download_memory` for a guest CPU read: submits the copies without waiting for the host GPU,
+    /// for `finish_read_downloads` to write to guest memory. Their ranges stay GPU-modified until
+    /// then, and another read of them waits for these copies (`get_flush_area`: in_flight).
+    pub fn download_memory_for_read(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) {
+        self.write_completed_read_downloads(runtime);
+        // Early downloads still to record are of older writes: they go first.
+        self.record_early_downloads(runtime);
+        let mut ranges = vec![(device_addr, size)];
+        if self.download_cpu_read_ranges {
+            self.take_cpu_read_ranges(&mut ranges);
+        }
+        let extra = self.adjacent_read_ranges(device_addr, size);
+        self.record_read_download(runtime, &ranges, false, &extra);
+    }
+
+    fn adjacent_read_ranges(&mut self, addr: DAddr, size: u64) -> [(DAddr, u64); 2] {
+        const MAX_RUN_BYTES: u64 = 256 << 10;
+        const NONE: [(DAddr, u64); 2] = [(0, 0); 2];
+        if self.read_run_page_allowed.is_none()
+            || size == 0
+            || !self.is_region_gpu_modified(addr, size as usize)
+        {
+            return NONE;
+        }
+        let begin = align_down(addr, DEVICE_PAGESIZE);
+        let end = align_up(addr + size, DEVICE_PAGESIZE);
+        if end - begin >= MAX_RUN_BYTES {
+            return NONE;
+        }
+        let id = self.page_table[(begin >> CACHING_PAGEBITS) as usize];
+        if !id.is_valid() {
+            return NONE;
+        }
+        let buffer = &self.slot_buffers[id];
+        let buffer_begin = buffer.cpu_addr();
+        let buffer_end = buffer_begin + buffer.size_bytes() as u64;
+        if begin < buffer_begin || end > buffer_end {
+            return NONE;
+        }
+
+        let pending = self.pending_cpu_write_ranges();
+        let gpu_modified_ranges = &self.gpu_modified_ranges;
+        let memory_tracker = &mut self.memory_tracker;
+        let read_run_page_allowed = &self.read_run_page_allowed;
+        let mut eligible = |page: DAddr| {
+            gpu_modified_ranges.intersects(page, DEVICE_PAGESIZE)
+                && memory_tracker.is_region_gpu_modified(page, DEVICE_PAGESIZE)
+                && !memory_tracker.is_region_cpu_modified(page, DEVICE_PAGESIZE)
+                && !memory_tracker.is_region_preflushable(page, DEVICE_PAGESIZE)
+                && !pending.intersects(page, DEVICE_PAGESIZE)
+                && read_run_page_allowed.as_ref().is_some_and(|allowed| allowed(page, DEVICE_PAGESIZE))
+        };
+        let mut run_begin = begin;
+        let mut run_end = end;
+        while run_end - run_begin < MAX_RUN_BYTES
+            && buffer_end - run_end >= DEVICE_PAGESIZE
+            && eligible(run_end)
+        {
+            run_end += DEVICE_PAGESIZE;
+        }
+        while run_end - run_begin < MAX_RUN_BYTES
+            && run_begin - buffer_begin >= DEVICE_PAGESIZE
+            && eligible(run_begin - DEVICE_PAGESIZE)
+        {
+            run_begin -= DEVICE_PAGESIZE;
+        }
+        [(end, run_end - end), (run_begin, begin - run_begin)]
+    }
+
+    /// `record_range` of RecordReadDownload.
+    fn record_read_range(
+        &mut self,
+        copies: &mut Vec<ReadCopy>,
+        total_size_bytes: &mut u64,
+        range_addr: DAddr,
+        range_size: u64,
+        speculative: bool,
+    ) {
+        for buffer_id in self.buffers_in_range(range_addr, range_size) {
+            let Some((begin, end)) = self.part_in_buffer(buffer_id, range_addr, range_size) else {
+                continue;
+            };
+            let buffer_addr = self.slot_buffers[buffer_id].cpu_addr();
+            // The bytes download_ranges_memory takes, but they stay GPU-modified until they are in
+            // guest memory (write_read_downloads).
+            let mut runs = Vec::new();
+            self.memory_tracker.for_each_download_range(begin, end - begin, false, |addr, size| {
+                runs.push((addr, size));
+            });
+            for (run_addr, run_size) in runs {
+                for (start, range_end) in self.gpu_modified_ranges.ranges_in(run_addr, run_size) {
+                    // Skip bytes a required copy already brings. Speculative copies can be
+                    // discarded and cannot stand in for a required copy.
+                    let mut gaps = Vec::new();
+                    let mut next = start;
+                    self.read_download_ranges.for_each_in_range(
+                        start,
+                        range_end - start,
+                        |lower, upper| {
+                            if lower > next {
+                                gaps.push((next, lower));
+                            }
+                            next = next.max(upper);
+                        },
+                    );
+                    if next < range_end {
+                        gaps.push((next, range_end));
+                    }
+                    for (gap_begin, gap_end) in gaps {
+                        copies.push(ReadCopy {
+                            buffer_id,
+                            copy: BufferCopy {
+                                src_offset: gap_begin - buffer_addr,
+                                dst_offset: *total_size_bytes,
+                                size: (gap_end - gap_begin) as usize,
+                            },
+                            begin: gap_begin,
+                            speculative,
+                        });
+                        *total_size_bytes += align_up(gap_end - gap_begin, 64);
+                        if !speculative {
+                            self.read_download_ranges.add(gap_begin, gap_end - gap_begin);
+                        }
+                    }
+                }
+                // The downloads taken at fences are older: they must not land over these.
+                if !speculative {
+                    self.clear_fence_downloads(run_addr, run_size);
+                }
+            }
+        }
+    }
+
+    /// Records a read download of the GPU-modified bytes over `ranges` that no read download brings
+    /// yet. A read's download is submitted at once; an early one goes with the GPU thread's next
+    /// submission.
+    fn record_read_download(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        ranges: &[(DAddr, u64)],
+        early: bool,
+        extra: &[(DAddr, u64)],
+    ) {
+        let mut copies = Vec::new();
+        let mut total_size_bytes = 0;
+        for &(range_addr, range_size) in ranges {
+            self.record_read_range(
+                &mut copies,
+                &mut total_size_bytes,
+                range_addr,
+                range_size,
+                false,
+            );
+        }
+        if copies.is_empty() {
+            return;
+        }
+        let mut download =
+            ReadDownload { early, first_extra_copy: copies.len(), ..ReadDownload::default() };
+        for &(range_addr, range_size) in extra {
+            if range_size != 0 {
+                self.record_read_range(
+                    &mut copies,
+                    &mut total_size_bytes,
+                    range_addr,
+                    range_size,
+                    true,
+                );
+            }
+        }
+        for entry in &copies {
+            download.add_copy_range(entry.begin, entry.copy.size as u64, entry.speculative);
+        }
+        let staging = runtime.download_staging_buffer(total_size_bytes as usize, true);
+        for entry in &mut copies {
+            let buffer = &mut self.slot_buffers[entry.buffer_id];
+            entry.copy.dst_offset += staging.offset;
+            buffer.mark_usage(runtime, entry.copy.src_offset, entry.copy.size as u64);
+            download.copies.push(BufferCopy {
+                src_offset: buffer.cpu_addr() + entry.copy.src_offset,
+                dst_offset: entry.copy.dst_offset,
+                size: entry.copy.size,
+            });
+        }
+        copies.sort_by_key(|entry| entry.buffer_id);
+        for group in copies.chunk_by(|a, b| a.buffer_id == b.buffer_id) {
+            let buffer_copies: Vec<BufferCopy> = group.iter().map(|entry| entry.copy).collect();
+            // Mapped buffers too: the GPU thread's later work may write them before the copy is
+            // read.
+            let handle = self.slot_buffers[group[0].buffer_id].handle();
+            runtime.copy_buffer(staging.buffer, handle, &buffer_copies, true, false);
+        }
+        download.staging = staging;
+        // A read waits for its copies; an early download's go with the next submission.
+        download.tick =
+            if early { runtime.queue_for_host_read() } else { runtime.submit_for_host_read() };
+        if early {
+            self.pending_early_downloads += 1;
+            self.early_bytes_this_frame += total_size_bytes;
+        }
+        self.read_downloads.push_back(download);
+        G_READ_DOWNLOADS.fetch_add(1, Ordering::Release);
+    }
+
+    /// Writes the `download_memory_for_read` copies over [device_addr, device_addr + size), and
+    /// those submitted before them, to guest memory, waiting for the host GPU if it must. Returns
+    /// how long it waited for the host GPU (at least 1 ns if it did), or nothing when no download
+    /// was over the range.
+    pub fn finish_read_downloads(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> Option<u64> {
+        // The newest one over the range: those before it are written first.
+        let finished_only = T_FINISHED_READS_ONLY.get();
+        let tick = self
+            .read_downloads
+            .iter()
+            .filter(|download| {
+                download.write_ranges.intersects(device_addr, size)
+                    && (!finished_only || runtime.is_free(download.tick))
+            })
+            .next_back()?
+            .tick;
+        let mut waited = 0;
+        if !runtime.is_free(tick) {
+            let wait_start = Instant::now();
+            runtime.wait_for_host_read(tick);
+            waited = (wait_start.elapsed().as_nanos() as u64).max(1);
+        }
+        self.write_read_downloads(runtime, tick);
+        Some(waited)
+    }
+
+    /// A GPU write into the buffers over [device_addr, device_addr + size), after the read downloads
+    /// taken so far: they still write their older bytes to guest memory, as synchronous ones would
+    /// have, but a later read takes the range again. `mark_written_buffer` does this for the writes
+    /// it records; the query cache's copies of its results call it themselves.
+    pub fn outdate_read_downloads(&mut self, device_addr: DAddr, size: u64) {
+        // The bytes stay GPU-modified when the downloads land, so a later read downloads them.
+        if self.read_downloads.is_empty() {
+            return;
+        }
+        let range_end = device_addr + size;
+        for download in &mut self.read_downloads {
+            if device_addr >= download.max_end || range_end <= download.min_addr {
+                continue;
+            }
+            download.clean_ranges.subtract(device_addr, size);
+            if let Some(speculative) = &mut download.speculative_clean_ranges {
+                let write_ranges = &mut download.write_ranges;
+                speculative.for_each_in_range(device_addr, size, |lower, upper| {
+                    write_ranges.subtract(lower, upper - lower);
+                });
+                speculative.subtract(device_addr, size);
+            }
+        }
+        self.read_download_ranges.subtract(device_addr, size);
+    }
+
+    /// `write_read_downloads` up to the newest read download over the range, if the host GPU ran
+    /// it. Returns whether it did.
+    fn write_finished_read_downloads(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> bool {
+        let tick = self
+            .read_downloads
+            .iter()
+            .rfind(|download| download.write_ranges.intersects(device_addr, size))
+            .map(|download| download.tick);
+        let Some(tick) = tick.filter(|tick| runtime.is_free_now(*tick)) else {
+            return false;
+        };
+        self.write_read_downloads(runtime, tick);
+        true
+    }
+
+    /// The GPU thread recorded a draw or dispatch. After a dispatch, the downloads of the pages
+    /// written since that the guest reads after each write go right behind it
+    /// (`record_early_downloads`). Those the host GPU has run land in guest memory.
+    pub fn note_work_recorded(&mut self, runtime: &mut Runtime<'_>, dispatch: bool) {
+        if dispatch {
+            // Outside any render pass: the copies go right behind the dispatch.
+            self.record_early_downloads(runtime);
+        }
+        // Early downloads the host GPU ran go to guest memory, where their reads then find them.
+        // Check the cached timeline first; rate-limit vkGetSemaphoreCounterValue calls.
+        if self.pending_early_downloads == 0 {
+            return;
+        }
+        let Some(front_tick) = self.read_downloads.front().map(|download| download.tick) else {
+            return;
+        };
+        let done = if dispatch {
+            runtime.is_free(front_tick) || {
+                self.early_dispatch_checks = self.early_dispatch_checks.wrapping_add(1);
+                self.early_dispatch_checks & 7 == 0 && runtime.is_free_now(front_tick)
+            }
+        } else {
+            self.early_landing_checks = self.early_landing_checks.wrapping_add(1);
+            self.early_landing_checks & 31 == 0
+                && (runtime.is_free(front_tick) || runtime.is_free_now(front_tick))
+        };
+        if done {
+            self.write_completed_read_downloads(runtime);
+        }
+    }
+
+    /// A guest read of the pages [begin, end): learns which pages the guest reads after the GPU
+    /// writes them. `gpu_modified`: the read found GPU writes not yet in guest memory.
+    fn note_read_back(&mut self, begin: DAddr, end: DAddr, gpu_modified: bool) {
+        if !gpu_modified && self.read_back_pages.is_empty() {
+            return;
+        }
+        let pages = &mut self.read_back_pages;
+        for page in (begin..end).step_by(DEVICE_PAGESIZE as usize) {
+            let mut it = pages.partition_point(|entry| entry.page < page);
+            if pages.get(it).is_none_or(|entry| entry.page != page) {
+                // Learned from reads that find GPU writes.
+                if !gpu_modified {
+                    continue;
+                }
+                if pages.len() >= MAX_READ_BACK_PAGES {
+                    // The page whose writes were read longest ago makes room.
+                    let oldest = pages
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, entry)| entry.last_read)
+                        .map_or(0, |(index, _)| index);
+                    pages.remove(oldest);
+                    it = pages.partition_point(|entry| entry.page < page);
+                }
+                pages.insert(it, ReadBackPage { page, written: true, ..ReadBackPage::default() });
+                self.read_back_first = pages[0].page;
+                self.read_back_last = pages[pages.len() - 1].page;
+            }
+            let entry = &mut pages[it];
+            if !entry.written {
+                // Nothing new since its last read.
+                continue;
+            }
+            entry.written = false;
+            entry.unread_writes = 0;
+            entry.reads = (entry.reads + 1).min(EARLY_AFTER_READS);
+            self.read_back_reads += 1;
+            entry.last_read = self.read_back_reads;
+        }
+    }
+
+    /// A query result over [device_addr, device_addr + size) that the query cache writes to guest
+    /// memory later, at a fence or sync point (QueryCacheBase::CounterReport). On a page that gets
+    /// early downloads, a GPU write over it after the report stays GPU-modified when a download
+    /// lands it: the older result lands over it, and a later read downloads it again. True when it
+    /// keeps the result, which `finish_report` then ends.
+    #[must_use]
+    pub fn note_report_pending(&mut self, device_addr: DAddr, size: u64) -> bool {
+        let page = align_down(device_addr, DEVICE_PAGESIZE);
+        if self.read_back_pages.binary_search_by_key(&page, |entry| entry.page).is_err() {
+            return false;
+        }
+        self.pending_reports.push(PendingReport { addr: device_addr, size, rewritten: false });
+        true
+    }
+
+    /// The query cache wrote a result `note_report_pending` kept to guest memory, or dropped it.
+    pub fn finish_report(&mut self, device_addr: DAddr, size: u64) {
+        let found = self
+            .pending_reports
+            .iter()
+            .position(|report| report.addr == device_addr && report.size == size);
+        if let Some(index) = found {
+            self.pending_reports.remove(index);
+        }
+    }
+
+    /// A GPU write: the pages under it that the guest reads after each write get an early download
+    /// once the writing work is recorded.
+    fn note_read_back_write(&mut self, device_addr: DAddr, size: u64) {
+        let end = device_addr + size;
+        for report in &mut self.pending_reports {
+            if report.addr < end && device_addr < report.addr + report.size {
+                report.rewritten = true;
+            }
+        }
+        let first_page = align_down(device_addr, DEVICE_PAGESIZE);
+        let first = self.read_back_pages.partition_point(|entry| entry.page < first_page);
+        for entry in &mut self.read_back_pages[first..] {
+            if entry.page >= end {
+                break;
+            }
+            entry.written = true;
+            if entry.unread_writes < MAX_UNREAD_WRITES {
+                entry.unread_writes += 1;
+            } else {
+                // The guest no longer reads it after its writes.
+                entry.reads = 0;
+            }
+            if entry.reads >= EARLY_AFTER_READS && !self.early_pages.contains(&entry.page) {
+                self.early_pages.push(entry.page);
+            }
+        }
+    }
+
+    /// Records the early downloads of the pages written since their last one.
+    fn record_early_downloads(&mut self, runtime: &mut Runtime<'_>) {
+        if self.early_pages.is_empty() {
+            return;
+        }
+        let pages: Vec<(DAddr, u64)> =
+            self.early_pages.drain(..).map(|page| (page, DEVICE_PAGESIZE)).collect();
+        // Bounded: past it, the reads of these pages flush on demand.
+        if self.pending_early_downloads >= MAX_PENDING_EARLY_DOWNLOADS
+            || self.early_bytes_this_frame >= EARLY_BYTES_PER_FRAME
+        {
+            return;
+        }
+        self.record_read_download(runtime, &pages, true, &[]);
+    }
+}
+
+/// Read downloads in guest memory, and the copies of the GPU's engines.
+impl BufferCache {
+    /// Writes the read downloads up to `tick` to guest memory, oldest first (the host GPU past
+    /// `tick`).
+    fn write_read_downloads(&mut self, _runtime: &mut Runtime<'_>, tick: u64) {
+        let completed =
+            self.read_downloads.iter().take_while(|download| download.tick <= tick).count();
+        // Drop bytes from earlier completed downloads that a later completed download in the same
+        // batch immediately overwrites; clean_ranges stay intact.
+        for i in 0..completed.saturating_sub(1) {
+            for j in i + 1..completed {
+                if self.read_downloads[i].write_ranges.empty() {
+                    break;
+                }
+                let (earlier, later) = (&self.read_downloads[i], &self.read_downloads[j]);
+                if later.write_ranges.empty()
+                    || later.min_addr >= earlier.max_end
+                    || later.max_end <= earlier.min_addr
+                {
+                    continue;
+                }
+                let later_ranges = later.write_ranges.ranges();
+                for (start, end) in later_ranges {
+                    self.read_downloads[i].write_ranges.subtract(start, end - start);
+                }
+            }
+        }
+        while self.read_downloads.front().is_some_and(|download| download.tick <= tick) {
+            let mut download = self.read_downloads.pop_front().expect("there is one");
+            // Guest memory this writes. The guest CPU writes collected from now on store their
+            // bytes once this download is in guest memory.
+            let mut landing_begin = !0;
+            let mut landing_end = 0;
+            for copy in &download.copies {
+                landing_begin = copy.src_offset.min(landing_begin);
+                landing_end = landing_end.max(copy.src_offset + copy.size as u64);
+            }
+            let landing = DownloadLanding::new(landing_begin, landing_end, Source::BufferCache);
+            // CPU writes are collected before they reach guest memory, and stay pending until
+            // applied, which takes them out of write_ranges (claim_cpu_writes): either way they
+            // keep their bytes.
+            let cpu_written = self.pending_cpu_write_ranges();
+            for copy in &download.copies[download.first_extra_copy..] {
+                let end = copy.src_offset + copy.size as u64;
+                let mut start = copy.src_offset;
+                while start < end {
+                    let stop = end.min(align_down(start, DEVICE_PAGESIZE) + DEVICE_PAGESIZE);
+                    if !self.memory_tracker.is_region_gpu_modified(start, stop - start)
+                        || self.memory_tracker.is_region_cpu_modified(start, stop - start)
+                    {
+                        if let Some(speculative) = &mut download.speculative_clean_ranges {
+                            speculative.subtract(start, stop - start);
+                        }
+                        download.write_ranges.subtract(start, stop - start);
+                    }
+                    start = stop;
+                }
+            }
+            let bytes = download.staging.mapped_span();
+            for copy in &download.copies {
+                let at = (copy.dst_offset - download.staging.offset) as usize;
+                let data = &bytes[at..at + copy.size];
+                download.write_ranges.for_each_in_range(
+                    copy.src_offset,
+                    copy.size as u64,
+                    |start, end| {
+                        let from = (start - copy.src_offset) as usize;
+                        let to = (end - copy.src_offset) as usize;
+                        self.write_downloaded_memory(&cpu_written, start, &data[from..to]);
+                    },
+                );
+            }
+            // A query result older than these bytes lands over them later: they stay GPU-modified,
+            // for a later read to download again.
+            for report in self.pending_reports.iter().filter(|report| report.rewritten) {
+                download.clean_ranges.subtract(report.addr, report.size);
+                if let Some(speculative) = &mut download.speculative_clean_ranges {
+                    speculative.subtract(report.addr, report.size);
+                }
+                self.read_download_ranges.subtract(report.addr, report.size);
+            }
+            let clean = download.clean_ranges.ranges();
+            let speculative = download
+                .speculative_clean_ranges
+                .as_ref()
+                .map(RangeSet::ranges)
+                .unwrap_or_default();
+            for &(start, end) in &clean {
+                self.gpu_modified_ranges.subtract(start, end - start);
+                self.read_download_ranges.subtract(start, end - start);
+            }
+            for &(start, end) in &speculative {
+                self.gpu_modified_ranges.subtract(start, end - start);
+            }
+            // As a synchronous download leaves them: pages without GPU-modified bytes left are
+            // clean in the tracker too.
+            for &(start, end) in clean.iter().chain(&speculative) {
+                let last = align_up(end, DEVICE_PAGESIZE);
+                let mut page = align_down(start, DEVICE_PAGESIZE);
+                while page < last {
+                    if !self.gpu_modified_ranges.intersects(page, DEVICE_PAGESIZE) {
+                        self.memory_tracker.unmark_region_as_gpu_modified(page, DEVICE_PAGESIZE);
+                    }
+                    page += DEVICE_PAGESIZE;
+                }
+            }
+            // Freed by tick_frame.
+            if !download.copies.is_empty() {
+                self.async_buffers_death_ring.push_back(download.staging);
+            }
+            if download.early {
+                self.pending_early_downloads -= 1;
+            }
+            G_READ_DOWNLOADS.fetch_sub(1, Ordering::Release);
+            drop(landing);
+        }
+    }
+
+    /// `write_read_downloads` for those the host GPU has completed: nothing waits.
+    fn write_completed_read_downloads(&mut self, runtime: &mut Runtime<'_>) {
+        let max_free_tick = self
+            .read_downloads
+            .iter()
+            .map(|download| download.tick)
+            .take_while(|tick| runtime.is_free(*tick))
+            .last();
+        if let Some(tick) = max_free_tick {
+            self.write_read_downloads(runtime, tick);
+        }
+    }
+
+    /// Whether every GPU-modified byte in the range is in a read download's `clean_ranges`.
+    fn read_downloads_cover(&self, device_addr: DAddr, size: u64) -> bool {
+        let mut covered = true;
+        self.gpu_modified_ranges.for_each_in_range(device_addr, size, |start, end| {
+            let mut next = start;
+            self.read_download_ranges.for_each_in_range(start, end - start, |lower, upper| {
+                covered = covered && lower <= next;
+                next = next.max(upper);
+            });
+            covered = covered && next >= end;
+        });
+        covered
+    }
+
+    /// Cancels pending downloads over the range (fences' and reads'), so none writes them over newer
+    /// bytes. Those bytes reach guest memory later if at all (a GPU copy, a clear, an inline or a
+    /// discarded write), so read downloads already taken land first: their reads get what a
+    /// synchronous flush would have written.
+    pub fn clear_download(&mut self, runtime: &mut Runtime<'_>, device_addr: DAddr, size: u64) {
+        let _ = self.finish_read_downloads(runtime, device_addr, size);
+        self.clear_replaced_download(device_addr, size);
+    }
+
+    /// `clear_download` where guest memory gets the newer bytes before a read can find the range: a
+    /// guest CPU write, a synchronous download landing, or a GPU-side write whose read downloads
+    /// MemoryManager landed first. Read downloads leave the range rather than land, so this never
+    /// waits for the host GPU.
+    pub fn clear_replaced_download(&mut self, device_addr: DAddr, size: u64) {
+        self.clear_fence_downloads(device_addr, size);
+        if self.read_downloads.is_empty() {
+            return;
+        }
+        let range_end = device_addr + size;
+        for download in &mut self.read_downloads {
+            if device_addr >= download.max_end || range_end <= download.min_addr {
+                continue;
+            }
+            download.write_ranges.subtract(device_addr, size);
+            download.clean_ranges.subtract(device_addr, size);
+            if let Some(speculative) = &mut download.speculative_clean_ranges {
+                speculative.subtract(device_addr, size);
+            }
+        }
+        self.read_download_ranges.subtract(device_addr, size);
+    }
+
+    /// `clear_download`, for the downloads taken at fences only.
+    fn clear_fence_downloads(&mut self, device_addr: DAddr, size: u64) {
+        for ranges in self
+            .pending_download_ranges
+            .iter_mut()
+            .chain([&mut self.uncommitted_gpu_modified_ranges])
+            .chain(&mut self.committed_gpu_modified_ranges)
+        {
+            if !ranges.empty() {
+                ranges.subtract(device_addr, size);
+            }
+        }
+    }
+
+    /// `gpu_written_dest`: the destination ranges that took GPU-written bytes, which guest memory
+    /// doesn't hold until they are downloaded.
+    ///
+    /// The C++ ends with `gpu_memory->InvalidateRegion(dest_address, amount, ShaderCache)`, which
+    /// reaches the rasterizer: the caller does that when this returned true.
+    pub fn dma_copy(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        src_address: GPUVAddr,
+        dest_address: GPUVAddr,
+        amount: u64,
+        gpu_written_dest: Option<&mut Vec<(DAddr, usize)>>,
+    ) -> bool {
+        let (Some(cpu_src_address), Some(cpu_dest_address)) = (
+            gpu_memory::gpu_to_cpu_address(gpu_memory, src_address),
+            gpu_memory::gpu_to_cpu_address(gpu_memory, dest_address),
+        ) else {
+            return false;
+        };
+        let source_dirty = self.is_region_registered(cpu_src_address, amount as usize);
+        let dest_dirty = self.is_region_registered(cpu_dest_address, amount as usize);
+        if !source_dirty && !dest_dirty {
+            return false;
+        }
+        // GPU-written list words owed in either range land first (Nx2ListIndirect): the guest copy
+        // below would take the source's placeholders, and a word the copy covers in part keeps its
+        // other bytes.
+        self.nx2_land_owed(runtime, cpu_src_address, amount);
+        self.nx2_land_owed(runtime, cpu_dest_address, amount);
+
+        self.clear_download(runtime, cpu_dest_address, amount);
+        self.mark_vertex_buffers_stale(cpu_dest_address, amount);
+        self.note_uniform_write(cpu_dest_address, amount);
+
+        let mut buffer_a;
+        let mut buffer_b;
+        loop {
+            channel!(self).has_deleted_buffers = false;
+            buffer_a = self.find_buffer(runtime, cpu_src_address, amount as u32, false);
+            buffer_b = self.find_buffer(runtime, cpu_dest_address, amount as u32, false);
+            if !channel!(self).has_deleted_buffers {
+                break;
+            }
+        }
+        for (buffer, address) in [(buffer_a, cpu_src_address), (buffer_b, cpu_dest_address)] {
+            self.synchronize_buffer(
+                runtime,
+                buffer,
+                address,
+                amount as u32,
+                OwedReader::Bind,
+                false,
+            );
+        }
+        let copy = BufferCopy {
+            src_offset: u64::from(self.slot_buffers[buffer_a].offset(cpu_src_address)),
+            dst_offset: u64::from(self.slot_buffers[buffer_b].offset(cpu_dest_address)),
+            size: amount as usize,
+        };
+
+        let mut tmp_intervals = Vec::new();
+        for (base, base_end) in self.gpu_modified_ranges.ranges_in(cpu_src_address, amount) {
+            let size = base_end - base;
+            let new_base_address = cpu_dest_address + (base - cpu_src_address);
+            tmp_intervals.push((new_base_address, size as usize));
+            nx2::nx2_mark_gpu_written(new_base_address, size);
+            self.queue_fence_download(new_base_address, size);
+        }
+        // This subtraction in this order is important for overlapping copies.
+        self.gpu_modified_ranges.subtract(cpu_dest_address, amount);
+        let has_new_downloads = !tmp_intervals.is_empty();
+        for &(address, size) in &tmp_intervals {
+            self.gpu_modified_ranges.add(address, size as u64);
+            self.note_read_back_write(address, size as u64);
+        }
+        // The copy rewrites all of the destination, not only the bytes that came from GPU-written
+        // source data: a command list page's copy taken before it no longer holds the page.
+        self.nx2_note_list_write(buffer_b, cpu_dest_address, amount);
+        self.slot_buffers[buffer_a].mark_usage(runtime, copy.src_offset, amount);
+        self.slot_buffers[buffer_b].mark_usage(runtime, copy.dst_offset, amount);
+        runtime.copy_buffer(
+            self.slot_buffers[buffer_b].handle(),
+            self.slot_buffers[buffer_a].handle(),
+            &[copy],
+            true,
+            false,
+        );
+        if let Some(gpu_written_dest) = gpu_written_dest {
+            *gpu_written_dest = tmp_intervals;
+        }
+        if has_new_downloads {
+            self.memory_tracker.mark_region_as_gpu_modified(cpu_dest_address, amount);
+            self.arm_read_traps(cpu_dest_address, amount);
+            let gpu_page_begin = align_down(cpu_dest_address, DEVICE_PAGESIZE);
+            let gpu_page_end = align_up(cpu_dest_address + amount, DEVICE_PAGESIZE);
+            self.note_uniform_write(gpu_page_begin, gpu_page_end - gpu_page_begin);
+            if GPU_FENCE_BEHAVIOR != GpuFenceBehavior::Default {
+                runtime.finish();
+            }
+        }
+
+        let mut bytes = vec![0; amount as usize];
+        self.device_memory.read_block_unsafe(cpu_src_address, &mut bytes);
+        self.device_memory.write_block_unsafe(cpu_dest_address, &bytes);
+        true
+    }
+
+    pub fn dma_clear(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        dst_address: GPUVAddr,
+        amount: u64,
+        value: u32,
+    ) -> bool {
+        let Some(cpu_dst_address) = gpu_memory::gpu_to_cpu_address(gpu_memory, dst_address) else {
+            return false;
+        };
+        // amount counts words: the range is checked in bytes, as it is cleared.
+        let size = amount * 4;
+        if !self.is_region_registered(cpu_dst_address, size as usize) {
+            return false;
+        }
+
+        self.clear_download(runtime, cpu_dst_address, size);
+        self.gpu_modified_ranges.subtract(cpu_dst_address, size);
+        self.note_uniform_write(cpu_dst_address, size);
+
+        let buffer = self.find_buffer(runtime, cpu_dst_address, size as u32, false);
+        // As dma_copy: the CPU's bytes on these pages reach the buffer first. A command list page
+        // is copied from the buffer whole after the clear (nx2_copy_list_pages).
+        self.synchronize_buffer(
+            runtime,
+            buffer,
+            cpu_dst_address,
+            size as u32,
+            OwedReader::Bind,
+            false,
+        );
+        let dest_buffer = &mut self.slot_buffers[buffer];
+        let offset = dest_buffer.offset(cpu_dst_address);
+        runtime.clear_buffer(dest_buffer.handle(), offset, size as usize, value);
+        dest_buffer.mark_usage(runtime, u64::from(offset), size);
+        self.nx2_note_list_write(buffer, cpu_dst_address, size);
+        true
+    }
+
+    pub fn obtain_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        gpu_addr: GPUVAddr,
+        size: u32,
+        sync_info: ObtainBufferSynchronize,
+        post_op: ObtainBufferOperation,
+    ) -> (BufferId, u32) {
+        match gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) {
+            Some(device_addr) => {
+                self.obtain_cpu_buffer(runtime, device_addr, size, sync_info, post_op)
+            }
+            None => (NULL_BUFFER_ID, 0),
+        }
+    }
+
+    pub fn obtain_cpu_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u32,
+        sync_info: ObtainBufferSynchronize,
+        post_op: ObtainBufferOperation,
+    ) -> (BufferId, u32) {
+        let buffer_id = self.find_buffer(runtime, device_addr, size, false);
+
+        // synchronize op
+        if sync_info == ObtainBufferSynchronize::FullSynchronize {
+            self.synchronize_buffer(
+                runtime,
+                buffer_id,
+                device_addr,
+                size,
+                OwedReader::Bind,
+                false,
+            );
+        }
+
+        let offset = self.slot_buffers[buffer_id].offset(device_addr);
+        match post_op {
+            ObtainBufferOperation::MarkAsWritten => {
+                self.mark_written_buffer(runtime, buffer_id, device_addr, size, false);
+                self.slot_buffers[buffer_id].mark_usage(
+                    runtime,
+                    u64::from(offset),
+                    u64::from(size),
+                );
+            }
+            ObtainBufferOperation::DiscardWrite => {
+                self.clear_download(runtime, device_addr, u64::from(size));
+                self.gpu_modified_ranges.subtract(device_addr, u64::from(size));
+            }
+            ObtainBufferOperation::DoNothing | ObtainBufferOperation::MarkQuery => {}
+        }
+
+        (buffer_id, offset)
+    }
+}
+
+/// `Settings::values.gpu_fence_behavior`
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuFenceBehavior {
+    Default,
+    Balanced,
+    Accurate,
+}
+const GPU_FENCE_BEHAVIOR: GpuFenceBehavior = GpuFenceBehavior::Default;
+
+/// `Settings::values.native_compute_write_mark`
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeComputeWriteMark {
+    Auto,
+    Full,
+}
+const NATIVE_COMPUTE_WRITE_MARK: NativeComputeWriteMark = NativeComputeWriteMark::Auto;
+
+/// `GetNativeMacroEngine().native_turing` and `KeplerCompute::IsNativeMode()`: every program here is
+/// one of the Switch 2.
+const NATIVE: bool = true;
+
+/// The address and size of a bindless constant buffer descriptor.
+const fn decode_bindless_cbuf(raw_desc: u64) -> (GPUVAddr, u64) {
+    ((raw_desc & 0x1fff_ffff_ffff) << 4, ((raw_desc >> 45) & 0x3ffff) << 4)
+}
+
+/// `new_binding` keeps the buffer of the binding before it when the range is the same.
+fn keep_buffer(prev: &Binding, new_binding: &mut Binding) {
+    if prev.buffer_id.is_valid()
+        && prev.buffer_id != NULL_BUFFER_ID
+        && prev.device_addr == new_binding.device_addr
+        && prev.size == new_binding.size
+        && prev.gpu_addr == new_binding.gpu_addr
+    {
+        new_binding.buffer_id = prev.buffer_id;
+    }
+}
+
+/// What the pipelines bind.
+impl BufferCache {
+    pub fn bind_graphics_uniform_buffer(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+        index: u32,
+        gpu_addr: GPUVAddr,
+        size: u32,
+    ) {
+        let bit = 1 << index;
+        let gpu_page = gpu_addr & !0xfff;
+        let Some(page) = self.lookup_gpu_page_device(gpu_memory, gpu_page) else {
+            channel!(self).uniform_buffers[stage][index as usize] = NULL_BINDING;
+            channel!(self).unresolved_uniform_buffers[stage] &= !bit;
+            return;
+        };
+        let device_addr = (page & !0xfff) + (gpu_addr & 0xfff);
+        let channel_state = &mut channel!(self);
+        let current = &mut channel_state.uniform_buffers[stage][index as usize];
+        if current.buffer_id.is_valid() && current.buffer_id != NULL_BUFFER_ID {
+            if current.device_addr == device_addr && current.size == size {
+                channel_state.unresolved_uniform_buffers[stage] &= !bit;
+                return;
+            }
+            if GPU_FENCE_BEHAVIOR != GpuFenceBehavior::Accurate
+                && self.slot_buffers[current.buffer_id].is_in_bounds(device_addr, u64::from(size))
+            {
+                current.device_addr = device_addr;
+                current.size = size;
+                channel_state.unresolved_uniform_buffers[stage] &= !bit;
+                return;
+            }
+        }
+        *current = Binding { device_addr, size, ..Binding::default() };
+        channel_state.unresolved_uniform_buffers[stage] |= bit;
+    }
+
+    pub fn disable_graphics_uniform_buffer(&mut self, stage: usize, index: u32) {
+        let channel_state = &mut channel!(self);
+        channel_state.unresolved_uniform_buffers[stage] &= !(1 << index);
+        channel_state.uniform_buffers[stage][index as usize] = NULL_BINDING;
+    }
+
+    pub fn update_graphics_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        is_indexed: bool,
+        mut skip_storage_update: bool,
+    ) {
+        loop {
+            channel!(self).has_deleted_buffers = false;
+            self.do_update_graphics_buffers(
+                runtime,
+                maxwell3d,
+                gpu_memory,
+                is_indexed,
+                skip_storage_update,
+            );
+            skip_storage_update = false;
+            if !channel!(self).has_deleted_buffers {
+                break;
+            }
+        }
+    }
+
+    pub fn update_compute_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        self.draw_generation += 1;
+        loop {
+            channel!(self).has_deleted_buffers = false;
+            self.do_update_compute_buffers(runtime, gpu_memory);
+            if !channel!(self).has_deleted_buffers {
+                break;
+            }
+        }
+    }
+
+    /// Fast draw verify (`nx2_fast_draw`): a hash of the bindings a delta draw keeps.
+    #[must_use]
+    pub fn kept_graphics_bindings_hash(&self, vertex: bool, storage: bool, texture: bool) -> u64 {
+        fn mix(hash: &mut u64, value: u64) {
+            *hash = (*hash ^ value).wrapping_mul(0x0100_0000_01b3);
+        }
+        fn mix_binding(hash: &mut u64, binding: &Binding) {
+            mix(hash, binding.device_addr);
+            mix(hash, u64::from(binding.size));
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        let channel_state = &channel!(self);
+        if vertex {
+            for binding in &channel_state.vertex_buffers {
+                mix_binding(&mut hash, binding);
+            }
+        }
+        for stage in 0..STAGES {
+            if storage {
+                mix(&mut hash, channel_state.enabled_storage_buffers[stage]);
+                mix(&mut hash, channel_state.written_storage_buffers[stage]);
+                for index in enabled_bits(channel_state.enabled_storage_buffers[stage]) {
+                    let binding = &channel_state.storage_buffers[stage][index as usize];
+                    mix_binding(&mut hash, binding);
+                }
+            }
+            if texture {
+                mix(&mut hash, u64::from(channel_state.enabled_texture_buffers[stage]));
+                for index in enabled_bits(channel_state.enabled_texture_buffers[stage]) {
+                    let binding = &channel_state.texture_buffers[stage][index as usize];
+                    mix_binding(&mut hash, binding);
+                    mix(&mut hash, u64::from(binding.format as u32));
+                }
+            }
+        }
+        hash
+    }
+
+    pub fn bind_host_geometry_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &mut Maxwell3D<'_>,
+        is_indexed: bool,
+    ) {
+        if is_indexed {
+            self.bind_host_index_buffer(runtime, maxwell3d);
+        } else {
+            let draw_state = &maxwell3d.draw_manager.draw_state;
+            if draw_state.topology == PrimitiveTopology::Quads
+                || draw_state.topology == PrimitiveTopology::QuadStrip
+            {
+                runtime.bind_quad_index_buffer(
+                    draw_state.topology,
+                    draw_state.vertex_buffer.first,
+                    draw_state.vertex_buffer.count,
+                );
+            }
+        }
+        self.bind_host_vertex_buffers(runtime, maxwell3d);
+        self.bind_host_transform_feedback_buffers(runtime, maxwell3d);
+        if self.current_draw_indirect.is_some() {
+            self.bind_host_draw_indirect_buffers(runtime);
+        }
+    }
+
+    pub fn bind_host_stage_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+    ) {
+        self.bind_host_graphics_uniform_buffers(runtime, maxwell3d, stage);
+        if channel!(self).enabled_storage_buffers[stage] != 0 {
+            self.bind_host_graphics_storage_buffers(runtime, gpu_memory, stage);
+        }
+        if channel!(self).enabled_texture_buffers[stage] != 0 {
+            self.bind_host_graphics_texture_buffers(runtime, stage);
+        }
+    }
+
+    pub fn bind_host_compute_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+    ) {
+        self.bind_host_compute_uniform_buffers(runtime);
+        if channel!(self).enabled_compute_storage_buffers != 0 {
+            self.bind_host_compute_storage_buffers(runtime, gpu_memory);
+        }
+        if channel!(self).enabled_compute_texture_buffers != 0 {
+            self.bind_host_compute_texture_buffers(runtime);
+        }
+        if self.any_buffer_uploaded {
+            runtime.post_copy_barrier();
+            self.any_buffer_uploaded = false;
+        }
+    }
+
+    pub fn set_uniform_buffers_state(&mut self, mask: &[u32; STAGES], sizes: &UniformBufferSizes) {
+        let channel_state = &mut channel!(self);
+        if channel_state.enabled_uniform_buffer_masks != *mask {
+            channel_state.fast_bound_uniform_buffers = [0; STAGES];
+            channel_state.enabled_uniform_buffer_masks = *mask;
+        }
+        if channel_state.uniform_buffer_sizes.as_ref() != Some(sizes) {
+            channel_state.uniform_buffer_sizes = Some(*sizes);
+        }
+    }
+
+    /// Called before each graphics draw binds its buffers (uniform keeps). `delta`: the constant
+    /// buffer binds and data since the previous call, or `None` when they aren't known (then
+    /// nothing is kept).
+    pub fn begin_graphics_uniforms(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        delta: Option<&nx2_fast_draw::Delta>,
+    ) {
+        self.draw_generation += 1;
+        let keep = &mut self.uniform_keep;
+        let sync_serial = nx2_fast_draw::sync_serial();
+        let host_serial = gpu_memory::map_serial(gpu_memory);
+        let memory_id = Some(gpu_memory::get_id(gpu_memory));
+        let known = delta.filter(|delta| {
+            !delta.no_uniform_keeps
+                && keep.draw_deletions == self.buffer_deletions
+                && keep.sync_serial == sync_serial
+                && keep.host_serial == host_serial
+                && keep.gpu_memory == memory_id
+                && keep.channel_id == self.current_channel_id
+        });
+        keep.draw_deletions = self.buffer_deletions;
+        keep.gpu_memory = memory_id;
+        keep.channel_id = self.current_channel_id;
+        keep.sync_serial = sync_serial;
+        keep.host_serial = host_serial;
+        let Some(delta) = known else {
+            keep.clean = [0; STAGES];
+            return;
+        };
+        let writes = delta.num_device_writes as usize;
+        for stage in 0..STAGES {
+            let mut clean = keep.clean[stage] & !delta.binds[stage];
+            for index in enabled_bits(clean) {
+                let (begin, size) = keep.ranges[stage][index as usize];
+                let end = begin + u64::from(size);
+                // The device memory inline constant data landed on (writes to unmapped addresses
+                // land nowhere).
+                let written = (0..writes)
+                    .any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
+                if written {
+                    clean &= !(1 << index);
+                }
+            }
+            keep.clean[stage] = clean;
+        }
+    }
+
+    fn uniform_range_kept(&self, stage: usize, index: u32, device_addr: DAddr, size: u32) -> bool {
+        let keep = &self.uniform_keep;
+        let (kept_addr, kept_size) = keep.ranges[stage][index as usize];
+        (keep.clean[stage] >> index) & 1 != 0 && kept_addr == device_addr && kept_size >= size
+    }
+
+    /// Whether constant buffer data written to [device_addr, device_addr + size) must reach
+    /// `write_memory`. Pages no buffer was ever uploaded from and the GPU never wrote are
+    /// CPU-modified still, so `write_memory` would change nothing there that the streamed uniform
+    /// buffers reading them need: those read guest memory, and their keeps learn of the write from
+    /// the draw's fast draw delta.
+    #[must_use]
+    pub fn constant_data_reaches_buffers(
+        &self,
+        runtime: &Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> bool {
+        self.memory_tracker.is_region_ever_synchronized(device_addr, size)
+            || nx2::nx2_may_be_gpu_written(device_addr, size)
+            // Guest memory newer than a command list copy of the page (nx2_note_list_host_write).
+            || self.nx2_is_list_page_range(device_addr, size)
+            // Repacked vertex buffers read guest memory again only when marked stale.
+            || runtime.any_vertex_repacked()
+    }
+
+    pub fn set_compute_uniform_buffer_state(
+        &mut self,
+        mask: u32,
+        sizes: &ComputeUniformBufferSizes,
+    ) {
+        let channel_state = &mut channel!(self);
+        channel_state.enabled_compute_uniform_buffer_mask = mask;
+        channel_state.compute_uniform_buffer_sizes = Some(*sizes);
+    }
+
+    pub fn unbind_graphics_storage_buffers(&mut self, runtime: &Runtime<'_>, stage: usize) {
+        self.last_graphics_ssbo_pipeline = None;
+        let channel_state = &mut channel!(self);
+        if channel_state.enabled_storage_buffers[stage] == 0 {
+            return;
+        }
+        if runtime.should_limit_dynamic_storage_buffers() {
+            channel_state.total_graphics_storage_buffers -=
+                channel_state.enabled_storage_buffers[stage].count_ones();
+        }
+        channel_state.enabled_storage_buffers[stage] = 0;
+        channel_state.written_storage_buffers[stage] = 0;
+    }
+
+    /// `indirect_offset` is `u32::MAX` when the pointer is not an entry of a table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_graphics_storage_buffer(
+        &mut self,
+        runtime: &Runtime<'_>,
+        maxwell3d: &Maxwell3D<'_>,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+        ssbo_index: usize,
+        cbuf_index: u32,
+        cbuf_offset: u32,
+        is_written: bool,
+        indirect_offset: u32,
+        is_bindless_cbuf: bool,
+    ) -> bool {
+        if stage >= STAGES || ssbo_index >= NUM_STORAGE_BUFFERS as usize {
+            eprintln!(
+                "Invalid graphics storage buffer binding: stage {stage}, index {ssbo_index}"
+            );
+            return false;
+        }
+        let channel_state = &mut channel!(self);
+        let already_enabled = (channel_state.enabled_storage_buffers[stage] >> ssbo_index) & 1 != 0;
+        if runtime.should_limit_dynamic_storage_buffers() && !already_enabled {
+            let max_bindings = runtime.get_max_dynamic_storage_buffers();
+            if channel_state.total_graphics_storage_buffers >= max_bindings {
+                eprintln!(
+                    "Skipping graphics storage buffer {ssbo_index} due to driver limit \
+                     {max_bindings}"
+                );
+                return false;
+            }
+            channel_state.total_graphics_storage_buffers += 1;
+        }
+        channel_state.enabled_storage_buffers[stage] |= 1 << ssbo_index;
+        channel_state.written_storage_buffers[stage] |= u64::from(is_written) << ssbo_index;
+
+        let cbuf = &maxwell3d.state.shader_stages[stage].const_buffers[cbuf_index as usize];
+        // A root table (bank 17 unbound) holds the pointer and size words directly. Read them from
+        // the same array the buffer cache streams, instead of cbuf.address + offset.
+        let root_words = maxwell3d.root_tables.tables.as_flattened();
+        let min_root_bytes = if is_bindless_cbuf { 8 } else { 16 };
+        let root_table = cbuf_index == 17
+            && !cbuf.enabled
+            && maxwell3d.root_tables.loaded
+            && cbuf_offset % 4 == 0
+            && cbuf_offset as usize + min_root_bytes <= root_words.len() * 4;
+        let root_word = |offset: u32| {
+            let at = offset as usize / 4;
+            u64::from(root_words[at]) | u64::from(root_words[at + 1]) << 32
+        };
+        if is_bindless_cbuf {
+            let raw_desc = if root_table {
+                root_word(cbuf_offset)
+            } else if cbuf.enabled {
+                gpu_memory::read_u64(
+                    gpu_memory,
+                    &self.device_memory,
+                    cbuf.address + u64::from(cbuf_offset),
+                )
+            } else {
+                0
+            };
+            let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
+            let mut next = self.storage_buffer_binding(
+                runtime,
+                gpu_memory,
+                decoded_addr,
+                cbuf_index,
+                is_written,
+                false,
+                false,
+                false,
+                true,
+                Some(decoded_addr),
+                Some(decoded_size),
+            );
+            let slot = &mut channel!(self).storage_buffers[stage][ssbo_index];
+            keep_buffer(slot, &mut next);
+            *slot = next;
+            return next.buffer_id != NULL_BUFFER_ID;
+        }
+        let (root_addr, root_size) = if root_table {
+            (root_word(cbuf_offset), root_word(cbuf_offset + 8))
+        } else {
+            (0, 0)
+        };
+        let mut ssbo_addr =
+            if root_table { root_addr } else { cbuf.address + u64::from(cbuf_offset) };
+        let indirect = indirect_offset != !0;
+        if indirect {
+            // The pointer is an entry of a table the constant buffer points to.
+            let holder = if root_table {
+                // The table pointer itself is the root-table word.
+                root_addr
+            } else {
+                gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr)
+            };
+            if holder == 0 {
+                channel!(self).storage_buffers[stage][ssbo_index] = NULL_BINDING;
+                return false;
+            }
+            ssbo_addr = holder + u64::from(indirect_offset);
+        }
+        // NVN puts each stage's storage buffer descriptors in bank 0 from 0x110 + stage * 0x100, 16
+        // bytes each: an address and a size (Eglantine #871). Reads can run past the 8 MiB
+        // bare-pointer cap inside the size those slots declare.
+        let nvn_slots = 0x110 + stage as u32 * 0x100;
+        let sized = !indirect
+            && !is_written
+            && (root_table
+                || (NATIVE
+                    && cbuf_index == 0
+                    && cbuf_offset >= nvn_slots
+                    && cbuf_offset < nvn_slots + 0x100
+                    && (cbuf_offset - nvn_slots) % 0x10 == 0
+                    && cbuf.enabled
+                    && cbuf.size >= cbuf_offset + 16));
+        let direct_root = root_table && !indirect;
+        let mut next = self.storage_buffer_binding(
+            runtime,
+            gpu_memory,
+            ssbo_addr,
+            cbuf_index,
+            is_written,
+            NATIVE || indirect,
+            indirect,
+            false,
+            sized,
+            direct_root.then_some(root_addr),
+            direct_root.then_some(root_size),
+        );
+        let slot = &mut channel!(self).storage_buffers[stage][ssbo_index];
+        keep_buffer(slot, &mut next);
+        *slot = next;
+        next.buffer_id != NULL_BUFFER_ID
+    }
+
+    pub fn unbind_graphics_texture_buffers(&mut self, stage: usize) {
+        let channel_state = &mut channel!(self);
+        if channel_state.enabled_texture_buffers[stage] == 0 {
+            return;
+        }
+        channel_state.enabled_texture_buffers[stage] = 0;
+        channel_state.written_texture_buffers[stage] = 0;
+        channel_state.image_texture_buffers[stage] = 0;
+        channel_state.enabled_texture_buffers_stage_mask &= !(1 << stage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_graphics_texture_buffer(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+        tbo_index: usize,
+        gpu_addr: GPUVAddr,
+        size: u32,
+        format: PixelFormat,
+        is_written: bool,
+        _is_image: bool,
+    ) {
+        let binding = self.get_texture_buffer_binding(gpu_memory, gpu_addr, size, format);
+        let channel_state = &mut channel!(self);
+        channel_state.enabled_texture_buffers[stage] |= 1 << tbo_index;
+        channel_state.enabled_texture_buffers_stage_mask |= 1 << stage;
+        channel_state.written_texture_buffers[stage] |= u32::from(is_written) << tbo_index;
+        channel_state.texture_buffers[stage][tbo_index] = binding;
+    }
+
+    pub fn unbind_compute_storage_buffers(&mut self, runtime: &Runtime<'_>) {
+        let channel_state = &mut channel!(self);
+        if runtime.should_limit_dynamic_storage_buffers() {
+            channel_state.total_compute_storage_buffers -=
+                channel_state.enabled_compute_storage_buffers.count_ones();
+        }
+        channel_state.enabled_compute_storage_buffers = 0;
+        channel_state.written_compute_storage_buffers = 0;
+        channel_state.native_compute_storage_buffers = 0;
+        channel_state.exact_compute_storage_write_marks = 0;
+        channel_state.image_compute_texture_buffers = 0;
+    }
+
+    /// `write_extent`: how far the program's stores reach past the pointer (native programs).
+    /// `indirect_offset` is `u32::MAX` when the pointer is not an entry of a table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_compute_storage_buffer(
+        &mut self,
+        runtime: &Runtime<'_>,
+        gpu_memory: &dyn EngineState,
+        ssbo_index: usize,
+        cbuf_index: u32,
+        cbuf_offset: u32,
+        is_written: bool,
+        indirect_offset: u32,
+        write_extent: &StorageWriteExtent,
+        is_bindless_cbuf: bool,
+    ) {
+        let channel_state = &mut channel!(self);
+        if ssbo_index >= channel_state.compute_storage_buffers.len() {
+            eprintln!("Storage buffer index {ssbo_index} exceeds maximum storage buffer count");
+            return;
+        }
+        let bit = 1u64 << ssbo_index;
+        if runtime.should_limit_dynamic_storage_buffers()
+            && channel_state.enabled_compute_storage_buffers & bit == 0
+        {
+            let max_bindings = runtime.get_max_dynamic_storage_buffers();
+            if channel_state.total_compute_storage_buffers >= max_bindings {
+                eprintln!(
+                    "Skipping compute storage buffer {ssbo_index} due to driver limit \
+                     {max_bindings}"
+                );
+                return;
+            }
+            channel_state.total_compute_storage_buffers += 1;
+        }
+        channel_state.enabled_compute_storage_buffers |= bit;
+        channel_state.written_compute_storage_buffers |= u64::from(is_written) << ssbo_index;
+
+        let launch_desc = self.compute_launch;
+        if (launch_desc.const_buffer_enable_mask >> cbuf_index) & 1 == 0 {
+            eprintln!("Skipped binding SSBO: cbuf index {cbuf_index} is not enabled");
+            return;
+        }
+
+        let mut ssbo_addr = launch_desc.const_buffer_config[cbuf_index as usize].address
+            + u64::from(cbuf_offset);
+        if is_bindless_cbuf {
+            let raw_desc = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+            let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
+            channel_state.native_compute_storage_buffers &= !bit;
+            if is_written {
+                channel_state.exact_compute_storage_write_marks |= bit;
+            }
+            let mut binding = self.storage_buffer_binding(
+                runtime,
+                gpu_memory,
+                decoded_addr,
+                cbuf_index,
+                is_written,
+                false,
+                false,
+                true,
+                true,
+                Some(decoded_addr),
+                Some(decoded_size),
+            );
+            let channel_state = &mut channel!(self);
+            keep_buffer(&channel_state.compute_storage_buffers[ssbo_index], &mut binding);
+            channel_state.compute_storage_buffers[ssbo_index] = binding;
+            channel_state.compute_storage_write_marks[ssbo_index] = binding.size;
+            return;
+        }
+        let table_pointer = indirect_offset != !0;
+        let mut holder = 0;
+        if table_pointer {
+            holder = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+            ssbo_addr = holder.wrapping_add(u64::from(indirect_offset));
+        }
+        let native_pointer = NATIVE;
+        channel_state.native_compute_storage_buffers = (channel_state
+            .native_compute_storage_buffers
+            & !bit)
+            | u64::from(native_pointer) << ssbo_index;
+        let mut binding = if table_pointer && holder == 0 {
+            NULL_BINDING
+        } else {
+            self.storage_buffer_binding(
+                runtime,
+                gpu_memory,
+                ssbo_addr,
+                cbuf_index,
+                is_written,
+                native_pointer,
+                table_pointer,
+                true,
+                false,
+                None,
+                None,
+            )
+        };
+        keep_buffer(&channel!(self).compute_storage_buffers[ssbo_index], &mut binding);
+        channel!(self).compute_storage_buffers[ssbo_index] = binding;
+
+        // How much of the binding the dispatch marks GPU-written. A native pointer has no size, so
+        // the binding is up to 8 MiB past it, and marking all of it defers the CPU's later writes
+        // to those pages until the next fence and has fences copy the over-marked range back.
+        let mut mark = u64::from(binding.size);
+        let mut exact_mark = !native_pointer;
+        if native_pointer
+            && is_written
+            && binding.size != 0
+            && NATIVE_COMPUTE_WRITE_MARK == NativeComputeWriteMark::Auto
+        {
+            let grid = compute_write_grid(&launch_desc);
+            let extent =
+                resolve_storage_write_extent(write_extent, &launch_desc.block_dim, grid.as_ref());
+            if let Some(extent) = extent {
+                // The extent counts from the pointer, the binding from the pointer aligned down.
+                let pointer = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+                let pad = pointer.saturating_sub(binding.gpu_addr);
+                mark = u64::from(binding.size).min(pad.saturating_add(extent));
+                exact_mark = true;
+            }
+        }
+        let channel_state = &mut channel!(self);
+        if is_written && exact_mark {
+            channel_state.exact_compute_storage_write_marks |= bit;
+        } else {
+            channel_state.exact_compute_storage_write_marks &= !bit;
+        }
+        channel_state.compute_storage_write_marks[ssbo_index] = mark as u32;
+    }
+
+    /// `func(buffer, offset, device_addr, gpu_addr, mark, exact)`
+    pub fn for_each_written_compute_storage_buffer(
+        &self,
+        mut func: impl FnMut(&Buffer, u32, DAddr, GPUVAddr, u32, bool),
+    ) {
+        let channel_state = &channel!(self);
+        for index in enabled_bits(channel_state.written_compute_storage_buffers) {
+            let binding = &channel_state.compute_storage_buffers[index as usize];
+            let mark = channel_state.compute_storage_write_marks[index as usize];
+            if !binding.buffer_id.is_valid()
+                || binding.buffer_id == NULL_BUFFER_ID
+                || binding.size == 0
+                || mark == 0
+            {
+                continue;
+            }
+            let exact = (channel_state.exact_compute_storage_write_marks >> index) & 1 != 0;
+            if let Some(segments) = self.live_segments(binding, &self.compute_segments) {
+                let mut remaining = mark;
+                let mut seg_gpu_addr = binding.gpu_addr;
+                for segment in segments {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let seg_mark = segment.size.min(remaining);
+                    if seg_mark != 0 {
+                        let seg_buffer = &self.slot_buffers[segment.buffer_id];
+                        func(
+                            seg_buffer,
+                            seg_buffer.offset(segment.device_addr),
+                            segment.device_addr,
+                            seg_gpu_addr,
+                            seg_mark,
+                            exact,
+                        );
+                        remaining -= seg_mark;
+                    }
+                    seg_gpu_addr += u64::from(segment.size);
+                }
+                continue;
+            }
+            let buffer = &self.slot_buffers[binding.buffer_id];
+            func(
+                buffer,
+                buffer.offset(binding.device_addr),
+                binding.device_addr,
+                binding.gpu_addr,
+                mark,
+                exact,
+            );
+        }
+    }
+
+    /// The segments of a binding that has several, when all of their buffers are alive.
+    fn live_segments<'a>(
+        &self,
+        binding: &Binding,
+        pool: &'a [MultiRangeSegment],
+    ) -> Option<&'a [MultiRangeSegment]> {
+        if binding.segment_count < 2 {
+            return None;
+        }
+        let first = binding.segment_first as usize;
+        let segments = pool.get(first..first + usize::from(binding.segment_count))?;
+        multi_range_segments_live(segments, |id| self.slot_buffers.contains(id)).then_some(segments)
+    }
+
+    pub fn unbind_compute_texture_buffers(&mut self) {
+        let channel_state = &mut channel!(self);
+        channel_state.enabled_compute_texture_buffers = 0;
+        channel_state.written_compute_texture_buffers = 0;
+        channel_state.image_compute_texture_buffers = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_compute_texture_buffer(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        tbo_index: usize,
+        gpu_addr: GPUVAddr,
+        size: u32,
+        format: PixelFormat,
+        is_written: bool,
+        _is_image: bool,
+    ) {
+        if tbo_index >= NUM_TEXTURE_BUFFERS as usize {
+            eprintln!("Texture buffer index {tbo_index} exceeds maximum texture buffer count");
+            return;
+        }
+        let binding = self.get_texture_buffer_binding(gpu_memory, gpu_addr, size, format);
+        let channel_state = &mut channel!(self);
+        channel_state.enabled_compute_texture_buffers |= 1 << tbo_index;
+        channel_state.written_compute_texture_buffers |= u32::from(is_written) << tbo_index;
+        channel_state.compute_texture_buffers[tbo_index] = binding;
+    }
+}
+
+/// Downloads at fences, and what is asked of a range.
+impl BufferCache {
+    pub fn flush_cached_writes(&mut self) {
+        self.memory_tracker.flush_cached_writes();
+    }
+
+    /// Return true when there are uncommitted buffers to be downloaded
+    #[must_use]
+    pub fn has_uncommitted_flushes(&self) -> bool {
+        !self.uncommitted_gpu_modified_ranges.empty()
+            || !self.committed_gpu_modified_ranges.is_empty()
+    }
+
+    pub fn accumulate_flushes(&mut self) {
+        if self.uncommitted_gpu_modified_ranges.empty() {
+            return;
+        }
+        self.committed_gpu_modified_ranges
+            .push_back(std::mem::take(&mut self.uncommitted_gpu_modified_ranges));
+    }
+
+    /// Return true when the caller should wait for async downloads
+    #[must_use]
+    pub fn should_wait_async_flushes(&self) -> bool {
+        self.async_buffers.front().is_some_and(Option::is_some)
+    }
+
+    pub fn commit_async_flushes_high(&mut self, runtime: &mut Runtime<'_>) {
+        self.accumulate_flushes();
+
+        if self.committed_gpu_modified_ranges.is_empty() {
+            self.async_buffers.push_back(None);
+            return;
+        }
+
+        let mut committed = std::mem::take(&mut self.committed_gpu_modified_ranges);
+        for i in 0..committed.len() {
+            for j in i + 1..committed.len() {
+                for (start, end) in committed[j].ranges() {
+                    committed[i].subtract(start, end - start);
+                }
+            }
+        }
+
+        let mut downloads = Vec::new();
+        let mut total_size_bytes = 0;
+        for (lower, upper) in committed.iter().flat_map(RangeSet::ranges) {
+            for buffer_id in self.buffers_in_range(lower, upper - lower) {
+                // An empty part has nothing to visit.
+                let Some((new_start, new_end)) =
+                    self.part_in_buffer(buffer_id, lower, upper - lower)
+                else {
+                    continue;
+                };
+                let buffer_addr = self.slot_buffers[buffer_id].cpu_addr();
+                let mut runs = Vec::new();
+                self.memory_tracker.for_each_download_range(
+                    new_start,
+                    new_end - new_start,
+                    false,
+                    |addr, size| runs.push((addr, size)),
+                );
+                for (addr, size) in runs {
+                    for (start, end) in self.gpu_modified_ranges.ranges_in(addr, size) {
+                        let copy = BufferCopy {
+                            src_offset: start - buffer_addr,
+                            dst_offset: total_size_bytes,
+                            size: (end - start) as usize,
+                        };
+                        downloads.push(Download { buffer_id, copy });
+                        // Align up to avoid cache conflicts
+                        total_size_bytes += align_up(end - start, 64);
+                    }
+                }
+            }
+        }
+        if downloads.is_empty() {
+            self.async_buffers.push_back(None);
+            return;
+        }
+        let download_staging = runtime.download_staging_buffer(total_size_bytes as usize, true);
+        let mut normalized_copies = Vec::with_capacity(downloads.len());
+        let mut download_ranges = RangeSet::default();
+        runtime.pre_copy_barrier();
+        for Download { buffer_id, mut copy } in downloads {
+            copy.dst_offset += download_staging.offset;
+            let buffer = &mut self.slot_buffers[buffer_id];
+            let orig_device_addr = buffer.cpu_addr() + copy.src_offset;
+            download_ranges.add(orig_device_addr, copy.size as u64);
+            buffer.mark_usage(runtime, copy.src_offset, copy.size as u64);
+            runtime.copy_buffer(download_staging.buffer, buffer.handle(), &[copy], false, false);
+            normalized_copies.push(BufferCopy { src_offset: orig_device_addr, ..copy });
+        }
+        runtime.post_copy_barrier();
+        self.pending_downloads.push_back(normalized_copies);
+        self.pending_download_ranges.push_back(download_ranges);
+        self.async_buffers.push_back(Some(download_staging));
+    }
+
+    /// Commit asynchronous downloads
+    pub fn commit_async_flushes(&mut self, runtime: &mut Runtime<'_>) {
+        self.commit_async_flushes_high(runtime);
+    }
+
+    /// Pop asynchronous downloads
+    pub fn pop_async_flushes(&mut self, runtime: &mut Runtime<'_>) {
+        self.pop_async_buffers(runtime);
+    }
+
+    /// Takes CPU writes about to be applied one by one out of the GPU-written ranges first, so
+    /// applying one doesn't download the GPU's copy over another (`write_memory` keeps the GPU data
+    /// on the pages it writes).
+    pub fn claim_cpu_writes(&mut self, _runtime: &mut Runtime<'_>, ranges: &[(DAddr, usize)]) {
+        for &(device_addr, size) in ranges {
+            if self.is_region_gpu_modified(device_addr, size) {
+                self.clear_replaced_download(device_addr, size as u64);
+                self.gpu_modified_ranges.subtract(device_addr, size as u64);
+            }
+        }
+    }
+
+    /// CPU writes collected but not yet applied (`set_pending_cpu_writes`).
+    #[must_use]
+    pub fn pending_cpu_write_ranges(&self) -> RangeSet {
+        let mut ranges = RangeSet::default();
+        if let Some(pending_cpu_writes) = &self.pending_cpu_writes {
+            pending_cpu_writes(&mut |device_addr, size| ranges.add(device_addr, size as u64));
+        }
+        ranges
+    }
+
+    /// Writes downloaded bytes to guest memory, except over `cpu_written`. Callers take
+    /// `cpu_written` inside a `DownloadLanding` over the bytes and write in it: the CPU writes
+    /// collected after it store their bytes once the landing has ended.
+    pub fn write_downloaded_memory(
+        &self,
+        cpu_written: &RangeSet,
+        device_addr: DAddr,
+        data: &[u8],
+    ) {
+        let size = data.len() as u64;
+        if !cpu_written.intersects(device_addr, size) {
+            self.device_memory.write_block_unsafe(device_addr, data);
+            return;
+        }
+        let mut parts = RangeSet::default();
+        parts.add(device_addr, size);
+        cpu_written.for_each_in_range(device_addr, size, |start, end| {
+            parts.subtract(start, end - start);
+        });
+        parts.for_each(|start, end| {
+            let part = &data[(start - device_addr) as usize..(end - device_addr) as usize];
+            self.device_memory.write_block_unsafe(start, part);
+        });
+    }
+
+    pub fn pop_async_buffers(&mut self, runtime: &mut Runtime<'_>) {
+        // The host GPU is past this fence: the read downloads taken before its copies are complete,
+        // and go to guest memory first. Those taken after took their bytes out of its copies.
+        self.write_completed_read_downloads(runtime);
+        let Some(Some(async_buffer)) = self.async_buffers.pop_front() else {
+            return;
+        };
+        let downloads = self.pending_downloads.pop_front().expect("a fence's downloads");
+        let ranges = self.pending_download_ranges.pop_front().expect("a fence's downloads");
+        let mut landing_begin = !0;
+        let mut landing_end = 0;
+        for copy in &downloads {
+            landing_begin = copy.src_offset.min(landing_begin);
+            landing_end = landing_end.max(copy.src_offset + copy.size as u64);
+        }
+        let _landing = DownloadLanding::new(landing_begin, landing_end, Source::BufferCache);
+        // The CPU keeps writing meanwhile: CPU writes collected since the copy was taken are newer
+        // than it, and nothing has dropped them from `ranges` yet.
+        let cpu_written = self.pending_cpu_write_ranges();
+        let bytes = async_buffer.mapped_span();
+        for copy in &downloads {
+            let at = (copy.dst_offset - async_buffer.offset) as usize;
+            // Only what no write replaced since the copy was taken: the rest is older than guest
+            // memory (CPU writes) or than the GPU's copy (GPU writes, still to be downloaded).
+            for (start, end) in ranges.ranges_in(copy.src_offset, copy.size as u64) {
+                let from = at + (start - copy.src_offset) as usize;
+                let data = &bytes[from..from + (end - start) as usize];
+                self.write_downloaded_memory(&cpu_written, start, data);
+                self.gpu_modified_ranges.subtract(start, end - start);
+            }
+        }
+        self.async_buffers_death_ring.push_back(async_buffer);
+    }
+
+    /// Return true when a CPU region is modified from the GPU
+    #[must_use]
+    pub fn is_region_gpu_modified(&self, addr: DAddr, size: usize) -> bool {
+        self.gpu_modified_ranges.intersects(addr, size as u64)
+    }
+
+    /// Whether every byte the bound compute storage and texture buffers would mark GPU-written for
+    /// this dispatch already holds GPU writes. Call before the bindings are made (and mark).
+    #[must_use]
+    pub fn compute_writes_hold_gpu_data(&self) -> bool {
+        let channel_state = &channel!(self);
+        let storage = enabled_bits(
+            channel_state.enabled_compute_storage_buffers
+                & channel_state.written_compute_storage_buffers,
+        )
+        .all(|index| {
+            let binding = &channel_state.compute_storage_buffers[index as usize];
+            // As much as bind_host_compute_storage_buffers marks written
+            let native = (channel_state.native_compute_storage_buffers >> index) & 1 != 0;
+            let size = if native {
+                binding.size.min(channel_state.compute_storage_write_marks[index as usize])
+            } else {
+                binding.size
+            };
+            self.is_region_fully_gpu_modified(binding.device_addr, size as usize)
+        });
+        storage
+            && enabled_bits(
+                channel_state.enabled_compute_texture_buffers
+                    & channel_state.written_compute_texture_buffers,
+            )
+            .all(|index| {
+                let binding = &channel_state.compute_texture_buffers[index as usize];
+                self.is_region_fully_gpu_modified(binding.device_addr, binding.size as usize)
+            })
+    }
+
+    /// Whether every byte of the range holds GPU writes (a DMA clear or CPU write removes them).
+    #[must_use]
+    pub fn is_region_fully_gpu_modified(&self, addr: DAddr, size: usize) -> bool {
+        let mut covered = 0;
+        self.gpu_modified_ranges.for_each_in_range(addr, size as u64, |lower, upper| {
+            covered += upper - lower;
+        });
+        covered == size as u64
+    }
+
+    /// Return true when a region is registered on the cache
+    #[must_use]
+    pub fn is_region_registered(&self, addr: DAddr, size: usize) -> bool {
+        let end_addr = addr + size as u64;
+        let page_end = end_addr.div_ceil(CACHING_PAGESIZE);
+        let mut page = addr >> CACHING_PAGEBITS;
+        while page < page_end {
+            let buffer_id = self.page_table[page as usize];
+            if !buffer_id.is_valid() {
+                page += 1;
+                continue;
+            }
+            let buffer = &self.slot_buffers[buffer_id];
+            let buf_start_addr = buffer.cpu_addr();
+            let buf_end_addr = buf_start_addr + buffer.size_bytes() as u64;
+            if buf_start_addr < end_addr && addr < buf_end_addr {
+                return true;
+            }
+            page = end_addr.div_ceil(CACHING_PAGESIZE);
+        }
+        false
+    }
+
+    /// Return true when a CPU region is modified from the CPU
+    #[must_use]
+    pub fn is_region_cpu_modified(&mut self, addr: DAddr, size: usize) -> bool {
+        self.memory_tracker.is_region_cpu_modified(addr, size as u64)
+    }
+}

@@ -88,8 +88,13 @@ const fn qualifies(stage: usize, index: u32, size: u32) -> bool {
     size != 0 && size <= MAX_BYTES && stage < NUM_STAGES && (index as usize) < NUM_SLOTS
 }
 
-fn stream_uniform_slot_alive(runtime: &Runtime<'_>, slot: &Slot) -> bool {
-    runtime.is_stream_uniform_alive(&slot.ref_) || slot.tick == runtime.current_tick()
+#[must_use]
+pub fn stream_uniform_slot_alive(
+    runtime: &Runtime<'_>,
+    reference: &StreamUniformRef,
+    tick: u64,
+) -> bool {
+    runtime.is_stream_uniform_alive(reference) || tick == runtime.current_tick()
 }
 
 /// Starts a burst of binds that copy without comparing, after `MISS_STREAK` misses.
@@ -156,7 +161,7 @@ pub fn bind_small_uniform_reusing(
     device_memory.read_block_unsafe(device_addr, scratch);
 
     let same_bytes = slot.size >= size && slot.bytes[..bytes] == *scratch;
-    if same_bytes && stream_uniform_slot_alive(runtime, slot) {
+    if same_bytes && stream_uniform_slot_alive(runtime, &slot.ref_, slot.tick) {
         slot.misses = 0;
         slot.direct_cap = DIRECT_BINDS;
         if slot.device_addr != device_addr {
@@ -203,7 +208,7 @@ pub fn kept_uniform_matches(
     let slot = &reuse.slots[stage][index as usize];
     slot.size >= size
         && slot.device_addr == device_addr
-        && stream_uniform_slot_alive(runtime, slot)
+        && stream_uniform_slot_alive(runtime, &slot.ref_, slot.tick)
 }
 
 /// Uniform keeps: binds the slot's last allocation again without reading guest memory, when that

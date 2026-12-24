@@ -1143,7 +1143,7 @@ impl BufferCache {
     /// Whether `download_memory(device_addr, size)` would download nothing: no deferred CPU read
     /// ranges, and no GPU-modified range on the pages it visits.
     #[must_use]
-    pub fn downloads_nothing(&mut self, device_addr: DAddr, size: u64) -> bool {
+    pub fn downloads_nothing(&self, device_addr: DAddr, size: u64) -> bool {
         if self.download_cpu_read_ranges {
             return false;
         }

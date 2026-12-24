@@ -20,21 +20,25 @@ pub fn multi_range_segments_live(
     segments.iter().all(|segment| segment.buffer_id.is_valid() && is_live(segment.buffer_id))
 }
 
-/// `cache` is what the two functions of the C++ reach by reference.
+/// `segments` gives the segments out of `cache`, which the two other functions reach too: `resolve`
+/// may delete a buffer, which takes it out of the segments.
 pub fn refresh_multi_range_segments<C>(
-    segments: &mut [MultiRangeSegment],
     cache: &mut C,
+    segments: impl for<'a> Fn(&'a mut C) -> &'a mut Vec<MultiRangeSegment>,
     is_live: impl Fn(&C, BufferId) -> bool,
     mut resolve: impl FnMut(&mut C, u64, u32) -> BufferId,
 ) -> bool {
     // Finding a later segment can merge away an earlier one. Retry only a bounded number of times.
     for _pass in 0..16 {
-        for segment in segments.iter_mut() {
+        for index in 0..segments(cache).len() {
+            let segment = segments(cache)[index];
             if !segment.buffer_id.is_valid() || !is_live(cache, segment.buffer_id) {
-                segment.buffer_id = resolve(cache, segment.device_addr, segment.size);
+                let buffer_id = resolve(cache, segment.device_addr, segment.size);
+                segments(cache)[index].buffer_id = buffer_id;
             }
         }
-        if multi_range_segments_live(segments, |id| is_live(cache, id)) {
+        let current = segments(cache).clone();
+        if multi_range_segments_live(&current, |id| is_live(cache, id)) {
             return true;
         }
     }
