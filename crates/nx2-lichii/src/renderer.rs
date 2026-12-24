@@ -564,7 +564,13 @@ impl VulkanRenderer {
         let (draws, dispatches) = rasterizer.frame_dump.counts();
         rasterizer.frame_dump.stop();
         let what = format!("the end, after {draws} draws and {dispatches} launches");
-        (telling.each)(Step { number: telling.number, what, uses: Vec::new(), buffers: Vec::new(), pictures });
+        (telling.each)(Step {
+            number: telling.number,
+            what,
+            uses: Vec::new(),
+            buffers: Vec::new(),
+            pictures,
+        });
     }
 
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.
@@ -671,7 +677,10 @@ impl Renderer for VulkanRenderer {
                 is_drawn.then_some(false),
                 || {
                     let skipped = if is_drawn { "" } else { ", skipped" };
-                    format!("draw {:?}, {} instances{skipped}", draw.kind, draw.instances)
+                    format!(
+                        "draw {:?}, {} instances from {}{skipped}",
+                        draw.kind, draw.instances, draw.first_instance
+                    )
                 },
                 |rasterizer| rasterizer.describe_draw(maxwell3d, gpu_memory, true),
             );

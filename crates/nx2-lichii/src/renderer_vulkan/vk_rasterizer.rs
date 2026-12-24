@@ -25,6 +25,7 @@ use nx2_gpu::engines::maxwell_3d::{
 };
 use nx2_gpu::{EngineState, SparseRegions};
 
+use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::buffer_cache::buffer_cache_base::BufferCache;
 use crate::buffer_cache::buffer_cache_base::{
     Nx2ListRead, ObtainBufferOperation, ObtainBufferSynchronize,
@@ -81,7 +82,6 @@ use crate::texture_cache::texture_cache_base::{RasterizerFlush, TextureCache};
 use crate::texture_cache::types::{
     Extent3D, FramebufferId, ImageViewId, NULL_IMAGE_ID, Offset2D, Region2D,
 };
-use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::texture_cache::util as texture_util;
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
@@ -282,10 +282,7 @@ pub struct LookupCaches<'a> {
 
 /// A pair of corners as the blits take it.
 const fn region_of([start, end]: [vk::Offset2D; 2]) -> Region2D {
-    Region2D {
-        start: Offset2D { x: start.x, y: start.y },
-        end: Offset2D { x: end.x, y: end.y },
-    }
+    Region2D { start: Offset2D { x: start.x, y: start.y }, end: Offset2D { x: end.x, y: end.y } }
 }
 
 /// The texture cache's runtime and the other caches of a [`LookupCaches`].
@@ -1320,6 +1317,8 @@ pub struct RasterizerVulkan {
     pub frame_dump: FrameDump,
     /// The program of the last dispatch and the images that it writes, while steps are told.
     last_launch: (u64, Vec<ImageViewId>),
+    /// `RootTables` at the last draw, for [`Self::finish_step`]. Empty where none is loaded.
+    last_root_tables: Vec<u8>,
     draw_counter_tick: u64,
     render_trace_frame: u64,
     render_trace_draws: u32,
@@ -1634,6 +1633,7 @@ impl RasterizerVulkan {
             draw_counter: 0,
             frame_dump: FrameDump::default(),
             last_launch: (0, Vec::new()),
+            last_root_tables: Vec::new(),
             draw_counter_tick: 0,
             render_trace_frame: 0,
             render_trace_draws: 0,
@@ -1832,14 +1832,15 @@ impl RasterizerVulkan {
             Some(index) => index,
             None => {
                 let make_buffer = |size: u64, memory: MemoryUsage| {
-                    self.memory_allocator.create_buffer(
-                        &vk::BufferCreateInfo::default()
-                            .size(size)
-                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                        memory,
-                    )
-                    .expect("vmaCreateBuffer")
+                    self.memory_allocator
+                        .create_buffer(
+                            &vk::BufferCreateInfo::default()
+                                .size(size)
+                                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                            memory,
+                        )
+                        .expect("vmaCreateBuffer")
                 };
                 let arena = MeshArena {
                     buffer: make_buffer(arena_size, MemoryUsage::DeviceLocal),
@@ -2782,6 +2783,9 @@ impl RasterizerVulkan {
         if self.frame_dump.is_counting {
             self.frame_dump_pass(pipeline.draw_framebuffer_id());
             self.frame_dump.note_draw();
+            let tables = &channel.maxwell3d.root_tables;
+            let words = tables.tables.as_flattened().iter().filter(|_| tables.loaded);
+            self.last_root_tables = words.flat_map(|word| word.to_le_bytes()).collect();
         }
         if render_trace::sample_frame(self.render_trace_frame) && self.render_trace_draws <= 2048 {
             log_info!(
@@ -3219,7 +3223,8 @@ impl RasterizerVulkan {
     /// `FrameDumpBuffers`, with the host's data and the guest's.
     fn frame_dump_buffers(&mut self, compute: bool) {
         const BUFFER_CAP: u32 = 4 << 20;
-        let Self { buffer_cache, device_memory, frame_dump, memory_allocator, scheduler, .. } = self;
+        let Self { buffer_cache, device_memory, frame_dump, memory_allocator, scheduler, .. } =
+            self;
         let mut read = |name: String, binding: &Binding, size: u32, host: Option<&_>, offset| {
             let size = size.min(BUFFER_CAP);
             let device = binding.device_addr;
@@ -3258,6 +3263,14 @@ impl RasterizerVulkan {
                     if is_index { "indices".to_owned() } else { format!("vertex buffer {slot}") };
                 read(name, binding, binding.size, host, offset);
             });
+        }
+        let (host, offset, size) = buffer_cache.root_tables_binding();
+        let tables = std::mem::take(&mut self.last_root_tables);
+        if !compute && size != 0 && !tables.is_empty() {
+            let size = tables.len().min(size as usize);
+            let name = "root tables".to_owned();
+            let tables = tables[..size].to_vec();
+            frame_dump.record_buffer(memory_allocator, scheduler, (host, offset), name, tables);
         }
     }
 
@@ -3309,7 +3322,8 @@ impl RasterizerVulkan {
         let mut lines = Vec::new();
         let pipeline = self.pipeline_cache.bound_graphics_pipeline().filter(|_| is_draw);
         if let Some(pipeline) = pipeline {
-            let hashes = pipeline.shader_hashes().iter().enumerate().filter(|(_, hash)| **hash != 0);
+            let hashes =
+                pipeline.shader_hashes().iter().enumerate().filter(|(_, hash)| **hash != 0);
             let programs: Vec<_> = hashes.map(|(at, hash)| format!("{at}:{hash:016x}")).collect();
             lines.push(format!(
                 "  programs {}{}{}",
@@ -3319,7 +3333,8 @@ impl RasterizerVulkan {
             ));
         }
         let targets = self.texture_cache.get_render_targets();
-        for (slot, id) in targets.color_buffer_ids.iter().enumerate().filter(|(_, id)| id.is_valid())
+        for (slot, id) in
+            targets.color_buffer_ids.iter().enumerate().filter(|(_, id)| id.is_valid())
         {
             let blend = if regs.blend_per_target_enabled != 0 {
                 let blend = &regs.blend_per_target[slot];
@@ -3393,6 +3408,21 @@ impl RasterizerVulkan {
             regs.alpha_test_enabled,
             maxwell3d.draw_manager.draw_state.topology
         ));
+        for (stage, slot) in self.buffer_cache.unbound_uniforms() {
+            let root =
+                if slot == 17 && maxwell3d.root_tables.loaded { ", the root tables" } else { "" };
+            lines.push(format!("  uniforms stage {stage} [{slot}]: nothing bound{root}"));
+        }
+        if maxwell3d.root_tables.loaded {
+            for (number, table) in maxwell3d.root_tables.tables.iter().enumerate() {
+                let words = table.iter().enumerate().filter(|(_, word)| **word != 0);
+                let words: Vec<_> =
+                    words.map(|(at, word)| format!("{:x}={word:x}", at * 4)).collect();
+                if !words.is_empty() {
+                    lines.push(format!("  root table {number}: {}", words.join(" ")));
+                }
+            }
+        }
         lines.push(format!(
             "  indices {:#x} to {:#x}",
             regs.index_buffer.start_address(),
@@ -5175,7 +5205,11 @@ impl RasterizerVulkan {
         let defer = inline_defers();
         let uploaded = self.inline_buffer_half(cpu_addr, memory, defer);
         // Pending query results must not land over the new words later: drop them now.
-        self.query_cache.invalidate_region(&mut self.query_cache_runtime, cpu_addr, copy_size as usize);
+        self.query_cache.invalidate_region(
+            &mut self.query_cache_runtime,
+            cpu_addr,
+            copy_size as usize,
+        );
         if !uploaded && defer {
             // Title 1 makes thousands of small inline writes between draws (~10% of the GPU
             // thread invalidating every cache for each). Guest memory is written; the buffer,

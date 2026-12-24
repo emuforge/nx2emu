@@ -68,6 +68,19 @@ impl Gpu {
         }
     }
 
+    /// `StateAccess::Rebind` (gpu_trace/state.cpp) for each channel: tells the renderer of the constant buffers that a restored
+    /// state has bound.
+    pub(crate) fn rebind(&mut self) {
+        if !self.shared.renderer.is_rasterizer() {
+            return;
+        }
+        for channel in self.channels.values_mut() {
+            let mut context = Context { shared: &mut self.shared, channel };
+            context.bind_channel();
+            context.rebind_constant_buffers();
+        }
+    }
+
     /// `Push` and `ResumePending`: runs all channels until each is done or waits for something that no other channel does.
     /// Whether one did anything.
     pub fn run(&mut self) -> bool {

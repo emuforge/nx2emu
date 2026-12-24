@@ -205,6 +205,7 @@ impl Replay {
                 10
             }
             Record::SnapshotEnd => {
+                self.gpu.rebind();
                 self.restored = true;
                 11
             }
