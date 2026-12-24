@@ -385,11 +385,13 @@ impl Gpu {
             .push_next(&mut driver);
         let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut control);
+        let given;
         // SAFETY: the device is one of this instance, which is of version 1.3.
         let (families, memory) = unsafe {
             instance.get_physical_device_properties2(chosen, &mut properties);
 
             instance.get_physical_device_features2(chosen, &mut features);
+            given = features.features;
             (
                 instance.get_physical_device_queue_family_properties(chosen),
                 instance.get_physical_device_memory_properties(chosen),
@@ -403,12 +405,23 @@ impl Gpu {
             && control.compute_full_subgroups != 0
             && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
             && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+        let formatless_reads = given.shader_storage_image_read_without_format != 0;
+        let wanted = vk::PhysicalDeviceFeatures {
+            fragment_stores_and_atomics: given.fragment_stores_and_atomics,
+            image_cube_array: given.image_cube_array,
+            shader_storage_image_read_without_format: given
+                .shader_storage_image_read_without_format,
+            shader_storage_image_write_without_format: given
+                .shader_storage_image_write_without_format,
+            ..Default::default()
+        };
         let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
         let has_faults = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
         let host = HostProfile {
             subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
             denormals_flushed: controls.shader_denorm_flush_to_zero_float32 != 0,
+            formatless_reads,
             special_floats_kept: controls.shader_signed_zero_inf_nan_preserve_float32 != 0,
             storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
             ..HostProfile::default()
@@ -429,7 +442,8 @@ impl Gpu {
             .shader_demote_to_helper_invocation(true);
         let mut draws =
             vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
-        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let mut info =
+            vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&wanted);
         if version >= vk::API_VERSION_1_3 {
             info = info.push_next(&mut rendering).push_next(&mut demote).push_next(&mut draws);
         }
@@ -1161,7 +1175,7 @@ fn floats() {
             let third = if b.contains('R') { "" } else { ", place=c" };
             let round = r.pick(&["", ".RM", ".RP", ".RZ"]);
             let toward = r.pick(&["RM", "RP", "RZ"]);
-            let (name, line) = match r.below(18) {
+            let (name, line) = match r.below(20) {
                 0 => ("FADD", format!("FADD{sat}{ftz} R{to}, {a}, {b}{third}")),
                 1 => {
                     let scale = r.pick(&["", "", ".D8", ".D4", ".D2", ".M2", ".M4", ".M8"]);
@@ -1179,6 +1193,7 @@ fn floats() {
                     ("F2I", format!("F2I.{kind}.FROM_F32{round}{ftz} R{to}, {b}"))
                 }
                 9 => ("DIRECTED", format!("FADD.{toward}{ftz} R{to}, {a}, {b}{third}")),
+                16 => ("DIRECTED", format!("FFMA.{toward}{ftz} R{to}, {a}, {b}, {last}")),
                 10 => ("DIRECTED", format!("FMUL.{toward}{ftz} R{to}, {a}, {b}")),
                 11 => {
                     let sign = r.pick(&["U", "S"]);
@@ -1186,6 +1201,7 @@ fn floats() {
                     ("I2F", format!("I2F.{sign}.TO_F32.FROM_32.{toward} R{to}, {word}"))
                 }
                 12 => ("HALF", format!("F2F.TO_F16.FROM_F32{round}{ftz} R{to}, {b}")),
+                17 => ("HALF", format!("F2FP{round} R{to}, {}, {}, RZ", register(r), register(r))),
                 13 => ("F2F", format!("F2F.TO_F32.FROM_F16{ftz} R{to}, {}", register(r))),
                 14 | 15 => {
                     let [x, y, z] = [0; 3].map(|_: u32| {
@@ -1276,8 +1292,6 @@ fn floats() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
-/// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
-/// A choice between -1.0 and nothing, as a choice and by a jump. The zero has no sign.
 /// Carries into the upper word, and predicates in a register.
 #[test]
 fn carries_and_predicates() {
@@ -1321,6 +1335,7 @@ fn carries_and_predicates() {
     });
 }
 
+/// A choice between -1.0 and nothing, as a choice and by a jump. The zero has no sign.
 #[test]
 fn minus_one_or_nothing() {
     let chosen = "SEL R20, RZ, 0xbf800000, P1";
@@ -1351,6 +1366,7 @@ fn minus_one_or_nothing() {
     eprintln!("{}: minus one or nothing", name_of(gpu.as_ref()));
 }
 
+/// Two loops in a row, where the second can go round again from inside of an `if`. Nothing in it depends on the lane.
 #[test]
 fn two_loops() {
     let text = "
@@ -1388,7 +1404,17 @@ fn step_together(random: &mut Random, to: u32) -> String {
     let p = r.below(4);
     let c = condition(r);
     let word = 4 * r.below(16);
-    match r.below(12) {
+    match r.below(14) {
+        12 => {
+            let (kind, a) = r.pick(&[("B32", a.as_str()), ("B64", "R4"), ("B64", "RZ")]);
+            let guard = r.pick(&["", "@P1 ", "@!P2 "]);
+            format!("{guard}MATCH.{kind}.ALL R{to}, P{p}, {a}\n")
+        }
+        13 => {
+            let reduction = r.pick(&["SUM", "AND", "OR", "XOR", "MIN", "MAX"]);
+            let sign = r.pick(&["U32", "S32"]);
+            format!("REDUX.{sign}.{reduction} UR5, {a}\nMOV R{to}, UR5, lanes=0xf\n")
+        }
         0 | 1 => {
             let vote = r.pick(&["ALL", "ANY", "EQ"]);
             let guard = r.pick(&["", "@P1 ", "@!P2 "]);
@@ -1584,7 +1610,7 @@ struct Sampled {
 
 impl Gpu {
     /// Makes a texture with two levels, and what is needed to fill it.
-    fn texture(&self, kind: TextureKind, is_depth: bool) -> Sampled {
+    fn texture(&self, kind: TextureKind, is_depth: bool, is_image: bool) -> Sampled {
         let device = &self.device;
         let (format, aspect) = if is_depth {
             (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
@@ -1639,6 +1665,8 @@ impl Gpu {
         } else {
             vk::ImageCreateFlags::empty()
         };
+        let use_as =
+            if is_image { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED };
         // SAFETY: every object is of this device, and `draw` destroys them after their last use.
         unsafe {
             let info = vk::ImageCreateInfo::default()
@@ -1649,7 +1677,7 @@ impl Gpu {
                 .mip_levels(2)
                 .array_layers(layers)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+                .usage(use_as | vk::ImageUsageFlags::TRANSFER_DST);
             let image = device.create_image(&info, None).expect("an image");
             let needs = device.get_image_memory_requirements(image);
             let info = vk::MemoryAllocateInfo::default()
@@ -1799,7 +1827,10 @@ impl Gpu {
                 .iter()
                 .map(|shader| {
                     let texture = |resource: &Resource| match *resource {
-                        Resource::Texture { kind, depth, .. } => Some(self.texture(kind, depth)),
+                        Resource::Texture { kind, depth, .. } => {
+                            Some(self.texture(kind, depth, false))
+                        }
+                        Resource::Image { kind, .. } => Some(self.texture(kind, false, true)),
                         _ => None,
                     };
                     shader.resources.iter().map(texture).collect()
@@ -1832,6 +1863,7 @@ impl Gpu {
                 let kind = |resource: &Resource| match resource {
                     Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
                     Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    Resource::Image { .. } => vk::DescriptorType::STORAGE_IMAGE,
                     other => panic!("{other:?} is not in a draw"),
                 };
                 shader.resources.iter().map(kind).collect()
@@ -2463,6 +2495,31 @@ fn textures() {
                     [[1, 2], [2, 2], [2, 1], [1, 1]].map(|[x, y]| passes(depth_texel(0, x, y, 0)));
                 let first = passes(depth_texel(0, x / 2, y / 2, 0));
                 [first, passes(depth_texel(1, x / 4, y / 4, 1)), 0.0, 0.0, a, b, c, d]
+            },
+        ),
+        (
+            "images: a load from a layer, stores that a load finds, and one that does not happen",
+            "MOV R26, 0x2, lanes=0xf
+            MOV R30, c[0x0][0x4c], lanes=0xf
+            SULD.P.ARRAY_2D R8, PT, R24, R30, mask=0xf
+            FADD R12, R9, 0x3f800000
+            FADD R13, R8, 0x3f800000
+            FADD R14, R11, 0x3f800000
+            FADD R15, R10, 0x3f800000
+            MOV R26, RZ, lanes=0xf
+            SUST.P.ARRAY_2D R24, R12, R30, mask=0xf
+            SULD.P.ARRAY_2D R0, PT, R24, R30, mask=0xf
+            MOV R26, 0x2, lanes=0xf
+            @!PT SUST.P.ARRAY_2D R24, RZ, R30, mask=0xf
+            MOV R31, c[0x0][0x50], lanes=0xf
+            SUST.P.3D R24, R12, R31, mask=0xf
+            SULD.P.3D R4, PT, R24, R31, mask=0x3
+            MOV R26, 0x1, lanes=0xf
+            SULD.P.3D R6, PT, R24, R31, mask=0xc",
+            |x, y| {
+                let of = |z, part| texel(0, x / 2, y / 2, z, part);
+                let [a, b, c, d] = [1, 0, 3, 2].map(|part| of(2, part) + 1.0);
+                [a, b, c, d, a, b, of(1, 2), of(1, 3)]
             },
         ),
         (

@@ -226,6 +226,7 @@ impl Corpus {
             denormals_kept: true,
             denormals_flushed: true,
             special_floats_kept: true,
+            formatless_reads: true,
             storage_alignment: 4,
             ..HostProfile::default()
         };

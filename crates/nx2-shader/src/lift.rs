@@ -1,6 +1,8 @@
 //! Machine code into the intermediate form: blocks from branches, and values from registers.
 
-use crate::ir::{Atomic, Block, End, Function, Input, Op, Program, Rounding, Space, Value, Vote};
+use crate::ir::{
+    Atomic, Block, End, Function, Input, Op, Program, Reduction, Rounding, Space, Value, Vote,
+};
 use crate::isa::{self, Field, Instruction, Op as Code};
 use crate::{Environment, Error, Stage};
 use std::collections::{BTreeMap, BTreeSet};
@@ -914,7 +916,7 @@ impl Lift {
             Code::Fmul | Code::Ffma => {
                 let scaled = instruction.named(Field::Scale).is_some_and(|name| !name.is_empty());
                 let fused = instruction.op() == Code::Ffma;
-                refuse(!nearest && (scaled || fused))?;
+                refuse(!nearest && scaled)?;
                 // With DNZ zero times anything is zero, and denormals count as zero.
                 let zero_wins = instruction.flag(Field::ZeroWins);
                 let flush = flush || zero_wins;
@@ -936,7 +938,7 @@ impl Lift {
                 let zero = self.number(0);
                 let c = if fused { self.float(instruction, Field::C)? } else { zero };
                 let mut value = if fused {
-                    self.emit(Op::FloatFused { flush }, &[a, b, c])
+                    self.fused_rounded([a, b, c], Self::rounding(instruction), flush)
                 } else {
                     self.product_rounded(a, b, Self::rounding(instruction), flush)
                 };
@@ -1069,6 +1071,18 @@ impl Lift {
                     Some("TO_F32") => self.flushed(x, flush),
                     _ => return Err(unsupported()),
                 };
+                self.write(instruction, &[value])?;
+            }
+            Code::F2fp => {
+                // A becomes the upper half and B the lower. How `MERGE_C` places C is not sure.
+                refuse(instruction.flag(Field::Merge) || instruction.flag(Field::High))?;
+                let to = Self::rounding(instruction);
+                let high = self.float(instruction, Field::A)?;
+                let high = self.pack(high, to);
+                let high = self.with(Op::ShiftLeft, high, 16);
+                let low = self.float(instruction, Field::B)?;
+                let low = self.pack(low, to);
+                let value = self.emit(Op::Or, &[high, low]);
                 self.write(instruction, &[value])?;
             }
             Code::Hadd2 | Code::Hmul2 | Code::Hfma2 | Code::Hmnmx2 => self.halves(instruction)?,
@@ -1527,12 +1541,44 @@ impl Lift {
                 self.write_predicate(instruction, Field::PredicateOut, result);
                 self.write(instruction, &[bits])?;
             }
+            Code::Match => {
+                // The predicate, and the lanes that agree or none.
+                refuse(!self.counts_lanes() || instruction.named(Field::Operation) != Some("ALL"))?;
+                let guard = self.guard;
+                let word = self.plain(instruction, Field::A, 0)?;
+                let mut same = self.emit(Op::SameWord, &[word, guard]);
+                if instruction.named(Field::Type) == Some("B64") {
+                    let word = self.plain(instruction, Field::A, 1)?;
+                    let also = self.emit(Op::SameWord, &[word, guard]);
+                    same = self.emit(Op::Both, &[same, also]);
+                }
+                let bits = self.emit(Op::Ballot, &[same, guard]);
+                self.write_predicate(instruction, Field::PredicateOut, same);
+                self.write(instruction, &[bits])?;
+            }
+            Code::Redux => {
+                refuse(!self.counts_lanes())?;
+                let signed = instruction.named(Field::Signed) == Some("S32");
+                let reduction = match instruction.named(Field::Operation) {
+                    Some("SUM") => Reduction::Sum,
+                    Some("MIN") => Reduction::Min { signed },
+                    Some("MAX") => Reduction::Max { signed },
+                    Some("AND") => Reduction::And,
+                    Some("OR") => Reduction::Or,
+                    Some("XOR") => Reduction::Xor,
+                    _ => return Err(unsupported()),
+                };
+                let word = self.plain(instruction, Field::A, 0)?;
+                let value = self.emit(Op::Reduce(reduction), &[word, self.guard]);
+                self.write(instruction, &[value])?;
+            }
             Code::Shfl => self.shuffle(instruction)?,
             Code::Fswzadd => self.swizzled(instruction)?,
             Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
             Code::Tex | Code::Tld | Code::Tld4 => self.texture(instruction, environment)?,
             Code::Txq => self.texture_size(instruction, environment)?,
             Code::Tmml => self.texture_level(instruction, environment)?,
+            Code::SuldFormatted | Code::SustFormatted => self.image(instruction, environment)?,
             Code::Kill if self.stage == Stage::Fragment => {
                 let also = self.predicate(instruction, Field::PredicateIn);
                 let when = self.emit(Op::Both, &[self.guard, also]);

@@ -196,6 +196,18 @@ impl Atomic {
     }
 }
 
+/// How the words of several lanes become one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Reduction {
+    Sum,
+    Min { signed: bool },
+    Max { signed: bool },
+    And,
+    Or,
+    Xor,
+}
+
 /// What lanes say together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
@@ -331,6 +343,10 @@ pub enum Op {
     },
     /// Arguments: a truth value, and whether the lane takes part.
     Vote(Vote),
+    /// Whether a word is the same in all lanes that take part. Arguments: the word, and whether this lane does.
+    SameWord,
+    /// A word of all lanes that take part, made into one. Arguments: the word, and whether this lane does.
+    Reduce(Reduction),
     /// A bit for each lane whose first argument holds. The second says whether the lane takes part.
     Ballot,
     /// Another lane's value. Arguments: the value, the lane, and whether this one takes part.
@@ -364,6 +380,16 @@ pub enum Op {
     TextureLevel {
         texture: u16,
         is_kept: bool,
+    },
+    /// A component of a texel of an image, by the image's number in the program. Arguments: the coordinates and the layer as
+    /// whole numbers, and whether it happens.
+    ImageLoad {
+        image: u16,
+        component: u8,
+    },
+    /// Arguments: the same, with the four components before the last.
+    ImageStore {
+        image: u16,
     },
     /// Arguments: the value, and whether it happens.
     Export(Output),
@@ -406,6 +432,8 @@ impl Op {
                 | Self::Barrier
                 | Self::Fence { .. }
                 | Self::Vote(_)
+                | Self::SameWord
+                | Self::Reduce(_)
                 | Self::Ballot
                 | Self::Shuffle
         ) && !self.is_drawing()
@@ -420,6 +448,8 @@ impl Op {
                 | Self::Sample { .. }
                 | Self::TextureSize { .. }
                 | Self::TextureLevel { .. }
+                | Self::ImageLoad { .. }
+                | Self::ImageStore { .. }
                 | Self::Export(_)
                 | Self::Discard
                 | Self::Input(Input::Quad)
@@ -431,6 +461,7 @@ impl Op {
         matches!(
             self,
             Self::Store { .. }
+                | Self::ImageStore { .. }
                 | Self::Atomic { .. }
                 | Self::Barrier
                 | Self::Fence { .. }
@@ -441,7 +472,15 @@ impl Op {
 
     /// Whether the result depends on which lanes run together.
     pub fn counts_lanes(self) -> bool {
-        matches!(self, Self::Vote(_) | Self::Ballot | Self::Shuffle | Self::Input(Input::Lane))
+        matches!(
+            self,
+            Self::Vote(_)
+                | Self::SameWord
+                | Self::Reduce(_)
+                | Self::Ballot
+                | Self::Shuffle
+                | Self::Input(Input::Lane)
+        )
     }
 
     /// Whether denormals are flushed, for the operations on floats that can do it.
@@ -514,6 +553,8 @@ pub struct Program {
     pub blocks: Vec<Block>,
     /// The textures that its samples name by number.
     pub textures: Vec<Texture>,
+    /// The images that its loads and stores name by number.
+    pub images: Vec<Texture>,
 }
 
 fn flushed(bits: u32) -> u32 {
@@ -610,6 +651,8 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Barrier
         | Op::Fence { .. }
         | Op::Vote(_)
+        | Op::SameWord
+        | Op::Reduce(_)
         | Op::Ballot
         | Op::Shuffle
         | Op::Quad(_)
@@ -617,6 +660,8 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Sample { .. }
         | Op::TextureSize { .. }
         | Op::TextureLevel { .. }
+        | Op::ImageLoad { .. }
+        | Op::ImageStore { .. }
         | Op::Export(_)
         | Op::Discard => unreachable!("{op:?} is not pure"),
     }

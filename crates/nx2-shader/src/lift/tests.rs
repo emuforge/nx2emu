@@ -128,7 +128,7 @@ fn an_address_needs_one_pointer() {
 fn what_is_not_translated_is_named() {
     let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
     for text in [
-        "FFMA.RM R0, R0, R0, R0",
+        "FMUL.RM.D2 R0, R0, R0",
         "S2R R0, 0x50",
         "BRX R2, 0x0, PT",
         "TXD.2D R0, RZ, PT, R2, RZ, mask=0x1",
@@ -290,6 +290,29 @@ fn floats_are_rounded_as_the_instruction_says() {
             let whole = float(format!("I2F.U.TO_F32.FROM_32.{to} R0, R2"));
             assert_eq!(whole, nearest(f64::from(a), to), "{a:#x} {to}");
         }
+    }
+    // Whole numbers, whose product and sum are exact in 128 bits.
+    for _ in 0..8000 {
+        let mut whole = |most: u32| {
+            let word = random(&mut state);
+            let float = ((word >> 8) as f32) * f32::from_bits((127 + (word & 255) % most) << 23);
+            if word & 0x80 != 0 { -float } else { float }
+        };
+        let [a, b, c] = [whole(20), whole(20), whole(70)];
+        let exact = a as i128 * b as i128 + c as i128;
+        let values = [a, b, c].map(f32::to_bits);
+        let values = mov(2, values[0]) + &mov(3, values[1]) + &mov(4, values[2]);
+        let near = exact as f32;
+        let wide = near as i128;
+        let expected = if wide.abs() <= exact.abs() {
+            near
+        } else if exact > 0 {
+            near.next_down()
+        } else {
+            near.next_up()
+        };
+        let fused = f32::from_bits(result(&(values + "FFMA.RZ R0, R2, R3, R4")));
+        assert_eq!(fused, expected, "{a:e} * {b:e} + {c:e}");
     }
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RM R0, R2, -R2")), 0x8000_0000);
     assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RP R0, R2, -R2")), 0);

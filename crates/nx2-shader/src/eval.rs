@@ -3,7 +3,7 @@
 //! It shows whether a translation does what the intermediate form says. It cannot show that an instruction was read
 //! rightly: only the console can.
 
-use crate::ir::{End, Input, Op, Program, Space, Value, Vote, compute};
+use crate::ir::{End, Input, Op, Program, Reduction, Space, Value, Vote, compute};
 use std::collections::BTreeMap;
 
 /// Invocations that run together.
@@ -167,6 +167,26 @@ fn together(
                 }
             };
             active.iter().map(|&lane| (lane, u32::from(result && of(1, lane) != 0))).collect()
+        }
+        Op::SameWord => {
+            let mut words = part(1).map(|lane| of(0, lane));
+            let first = words.next();
+            let result = words.all(|word| Some(word) == first);
+            active.iter().map(|&lane| (lane, u32::from(result && of(1, lane) != 0))).collect()
+        }
+        Op::Reduce(reduction) => {
+            let words = part(1).map(|lane| of(0, lane));
+            let result = match reduction {
+                Reduction::Sum => words.fold(0, u32::wrapping_add),
+                Reduction::Min { signed: false } => words.min().unwrap_or(0),
+                Reduction::Max { signed: false } => words.max().unwrap_or(0),
+                Reduction::Min { signed: true } => words.min_by_key(|&x| x as i32).unwrap_or(0),
+                Reduction::Max { signed: true } => words.max_by_key(|&x| x as i32).unwrap_or(0),
+                Reduction::And => words.fold(!0, |a, b| a & b),
+                Reduction::Or => words.fold(0, |a, b| a | b),
+                Reduction::Xor => words.fold(0, |a, b| a ^ b),
+            };
+            active.iter().map(|&lane| (lane, if of(1, lane) != 0 { result } else { 0 })).collect()
         }
         Op::Ballot => {
             let bits: u32 = part(1).filter(|&lane| of(0, lane) != 0).map(|lane| 1 << lane).sum();

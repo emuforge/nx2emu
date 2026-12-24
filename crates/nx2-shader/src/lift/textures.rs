@@ -222,6 +222,71 @@ impl Lift {
         self.write_components(instruction, values)
     }
 
+    /// `SULD.P` and `SUST.P`: whole numbers for the place, the layer behind them, and components in the image's format. The
+    /// fields and the order of the operands are NAK's.
+    pub(super) fn image(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
+        let offset = self.offset;
+        let error = || unsupported(offset, instruction);
+        let kind = match instruction.named(Field::Dimension) {
+            Some("1D") => TextureKind::D1,
+            Some("ARRAY_1D") => TextureKind::D1Array,
+            Some("2D") => TextureKind::D2,
+            Some("ARRAY_2D") => TextureKind::D2Array,
+            Some("3D") => TextureKind::D3,
+            _ => return Err(error()),
+        };
+        if Self::writes(instruction, Field::PredicateOut) {
+            return Err(error());
+        }
+        let (axes, is_array) = kind.axes();
+        let mut arguments = Vec::new();
+        for at in 0..axes + usize::from(is_array) {
+            arguments.push(self.plain(instruction, Field::A, at as u8)?);
+        }
+        let bound = instruction.source(Field::Handle).map(|source| source.value);
+        let handle = match bound {
+            Some(value @ (isa::Value::Register(_) | isa::Value::Uniform(_))) => {
+                self.register(value, 0)
+            }
+            _ => None,
+        };
+        let image = self.bound(instruction, bound, handle, environment)?;
+        let image = Texture { kind, ..image };
+        let known = self.program.images.iter().position(|other| *other == image);
+        let image = known.unwrap_or_else(|| {
+            self.program.images.push(image);
+            self.program.images.len() - 1
+        }) as u16;
+        let components = self.components(instruction);
+        let guard = self.guard;
+        if instruction.op() == Code::SuldFormatted {
+            arguments.push(guard);
+            let load = |lift: &mut Self, component| {
+                lift.emit(Op::ImageLoad { image, component }, &arguments)
+            };
+            let values: Vec<Value> =
+                components.into_iter().map(|component| load(self, component)).collect();
+            return self.write(instruction, &values);
+        }
+        // What a store without all components does to the others is not known. For formats that lack them it does not matter.
+        if components.is_empty() || components.iter().zip(0..).any(|(&at, place)| at != place) {
+            return Err(error());
+        }
+        for at in 0..4_u8 {
+            let is_there = usize::from(at) < components.len();
+            let value =
+                if is_there { self.plain(instruction, Field::Data, at)? } else { self.number(0) };
+            arguments.push(value);
+        }
+        arguments.push(guard);
+        self.emit(Op::ImageStore { image }, &arguments);
+        Ok(())
+    }
+
     /// The texture that an instruction names. Its handle has to come from a known place in a constant buffer.
     fn bound(
         &self,
