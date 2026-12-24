@@ -496,6 +496,27 @@ mod tests {
         for (n, kind) in (0..).zip(kinds) {
             assert_eq!([seen(2 * n), seen(2 * n + 1)], [(seen(0).0, kind), (seen(1).0, kind)]);
         }
+
+        // One region goes, and is made again: the others keep the memory, and the new one is empty.
+        let second = |at: u64| range(1, at + 2 * PAGE..at + 4 * PAGE);
+        s.done(1);
+        s.does(215, &[second(AT_GPU), words(&[0, 1])].concat());
+        assert!(!s.done(1), "work that was handed in before can still use it");
+        s.work();
+        assert!(s.done(1));
+        let pages = |s: &Setup| [0, 1, 2, 3, 4, 5].map(|n| s.page(0, AT_GPU + n * PAGE));
+        let [first, last] = [pages(&s)[0], pages(&s)[1]];
+        assert!(first.is_some() && last.is_some());
+        assert_eq!(pages(&s), [first, last, None, None, first, last]);
+        s.does(214, &[second(AT_GPU), words(&[0x20c, 1, 1, 1, 1])].concat());
+        s.work();
+        let zeros = Some(SPARSE.0);
+        assert_eq!(pages(&s), [first, last, zeros, zeros, first, last]);
+        // The memory goes, and is free when the work is done.
+        s.does(102, &words(&[memory, 1]));
+        assert_eq!(s.kernel.held().len(), 1);
+        s.work();
+        assert_eq!((pages(&s), s.kernel.held().len()), ([zeros; 6], 0));
     }
 
     /// The spaces finish their work in either order.
