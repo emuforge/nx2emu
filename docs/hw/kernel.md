@@ -81,7 +81,8 @@ when another thread is due. The console and Lichii do it at any interruption, so
 
 A thread writes a message into its own storage, or into a buffer, and `SendSyncRequest` gives it to the service of
 the session. The service answers at once. When it cannot, it names an event: the thread waits for that event, and
-then makes the same system call again.
+then makes the same system call again. For long work, such as a large read, it gives a function: one of three threads of the
+host runs it without the kernel's lock, and its result is the answer.
 
 - Both forms are read: the older one with a header in its data, and the shorter one whose command is in the type.
   An answer in the shorter form has one word for the result (row N22).

@@ -26,6 +26,7 @@ mod svc;
 mod tests;
 mod threads;
 mod waits;
+mod work;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};

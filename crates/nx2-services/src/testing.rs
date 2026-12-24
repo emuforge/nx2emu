@@ -262,6 +262,7 @@ impl<T: Interface> Probe<T> {
         match self.session.request(&request, kernel) {
             Outcome::Reply(reply) => reply,
             Outcome::Pending(_) => panic!("{} {command} waits", T::NAME),
+            Outcome::Later(work) => work(),
             Outcome::Stop(why) => panic!("{why}"),
         }
     }
