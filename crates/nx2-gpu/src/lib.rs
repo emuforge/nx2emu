@@ -13,6 +13,7 @@ mod null;
 mod port;
 pub mod pushbuffer;
 pub mod qmd;
+mod queued;
 mod renderer;
 mod replay;
 pub mod space;
@@ -26,6 +27,7 @@ pub use port::{
     GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SpaceKind, SubmitError, Syncpoints,
     Watcher,
 };
+pub use queued::Queue;
 pub use renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Mappings,
     Query, QueryKind, Renderer, ShaderStage,

@@ -295,7 +295,9 @@ impl Draws {
                 recorder.retire(Garbage::Buffer(joined.buffer));
             }
         }
-        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::VERTEX_BUFFER;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER;
         let buffer = recorder.buffer(size, usage, Purpose::Card)?;
         let handle = buffer.handle;
         self.joined_bytes += size;
@@ -353,14 +355,7 @@ impl Draws {
         };
         let size = u64::from(count) * bytes;
         let is_inline = matches!(draw.kind, DrawKind::Inline { .. });
-        let mut from = PAddr(0);
-        if !is_inline {
-            let at = GpuVa(regs.address(0x17c8).0 + first * bytes);
-            match piece(state, buffers, at, size) {
-                Ok(place) => from = place,
-                Err(why) => return Ok(Err(format!("indices {why} are not supported"))),
-            }
-        }
+        let at = GpuVa(regs.address(0x17c8).0 + first * bytes);
         if let Some(topology) = native
             && format != IndexFormat::U8
             && restart.is_none_or(|restart| restart == last)
@@ -369,7 +364,13 @@ impl Draws {
                 let data = &draw.inline_indices[..size as usize];
                 recorder.upload(size, |out| out.copy_from_slice(data))?
             } else {
-                buffers.sync(recorder, from, size)?
+                match self.whole(recorder, buffers, state, at, size)? {
+                    Ok((buffer, offset, there)) if there == size => (buffer, offset),
+                    Ok(_) => {
+                        return Ok(Err("indices partly without memory are not supported".into()));
+                    }
+                    Err(why) => return Ok(Err(format!("indices {why} are not supported"))),
+                }
             };
             let kind = if bytes == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
             // An index has to be at a multiple of its size, which the console wants, too.
@@ -383,7 +384,19 @@ impl Draws {
         if is_inline {
             data.copy_from_slice(&draw.inline_indices[..size as usize]);
         } else {
-            buffers.read(recorder, from, &mut data)?;
+            let mut done = 0;
+            while done < size {
+                let place = state.translate(GpuVa(at.0 + done)).filter(|&(_, left)| left != 0);
+                let Some((from, left)) = place else {
+                    return Ok(Err("indices without memory are not supported".into()));
+                };
+                let part = left.min(size - done);
+                if !buffers.has(from, part) {
+                    return Ok(Err("indices outside of main memory are not supported".into()));
+                }
+                buffers.read(recorder, from, &mut data[done as usize..(done + part) as usize])?;
+                done += part;
+            }
         }
         let wide = |bytes: &[u8]| {
             let mut word = [0; 4];
