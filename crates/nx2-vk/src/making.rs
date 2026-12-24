@@ -58,6 +58,8 @@ struct Made {
     layout: vk::PipelineLayout,
     /// Somebody makes it, or has.
     is_begun: AtomicBool,
+    /// It is among those that the next start makes at once.
+    is_kept: AtomicBool,
     result: Mutex<Option<Result<vk::Pipeline, vk::Result>>>,
     ready: Condvar,
 }
@@ -145,13 +147,15 @@ impl Makers {
     ) -> Result<Pipeline, Error> {
         let made = match self.list.get(&key) {
             Some(made) => made.clone(),
-            None => {
-                if !is_launch(shaders) {
-                    kept.add(&Record::Pipeline(key.clone()));
-                }
-                self.begin(key, shaders, true)?
-            }
+            None => self.begin(key, shaders, true)?,
         };
+        if !made.is_kept.load(Ordering::Relaxed) {
+            made.is_kept.store(true, Ordering::Relaxed);
+            // The program is enough for a launch.
+            if !is_launch(shaders) {
+                kept.add(&Record::Pipeline(made.key.clone()));
+            }
+        }
         if let Some(result) = *lock(&made.result) {
             return made.done(result);
         }
@@ -168,10 +172,14 @@ impl Makers {
         made.done(result)
     }
 
-    /// Lets the threads make a pipeline that may be wanted later.
-    pub fn soon(&mut self, key: Key, shaders: &Shaders) -> Result<(), Error> {
+    pub fn is_ready(&self, key: &Key) -> bool {
+        self.list.get(key).is_some_and(|made| lock(&made.result).is_some())
+    }
+
+    /// Lets the threads make a pipeline that may be wanted later. `is_kept` says that an earlier start wanted it.
+    pub fn soon(&mut self, key: Key, shaders: &Shaders, is_kept: bool) -> Result<(), Error> {
         if !self.list.contains_key(&key) {
-            self.begin(key, shaders, false)?;
+            self.begin(key, shaders, false)?.is_kept.store(is_kept, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -195,6 +203,7 @@ impl Makers {
             shaders: shaders.clone(),
             layout,
             is_begun: AtomicBool::new(false),
+            is_kept: AtomicBool::new(false),
             result: Mutex::default(),
             ready: Condvar::new(),
         });
@@ -302,6 +311,11 @@ impl Shared {
             kept::save_cache(&self.gpu, self.cache, file);
         }
     }
+}
+
+/// The programs of a key.
+pub fn numbers(shaders: &Shaders) -> [Option<u64>; 3] {
+    shaders.each_ref().map(|shader| shader.as_ref().map(|shader| shader.id))
 }
 
 fn is_launch(shaders: &Shaders) -> bool {

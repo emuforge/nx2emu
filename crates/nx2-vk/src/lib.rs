@@ -43,8 +43,8 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{
-    Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, Frame, Layer, Query, QueryKind, Renderer,
-    ShaderStage,
+    Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, Frame, Later, Layer, Query, QueryKind,
+    Renderer, ShaderStage,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
@@ -143,6 +143,20 @@ pub struct Step {
     pub target: Option<Frame>,
 }
 
+/// What a draw needs before anything is recorded.
+struct Programmed {
+    /// The index of a sampler is that of its texture.
+    linked: bool,
+    surfaces: Vec<Option<(Surface, Colour)>>,
+    stages: [(ShaderStage, Option<GpuVa>); 3],
+    shaders: making::Shaders,
+}
+
+/// Whether depths or stencils are tested.
+fn uses_depth(regs: Regs<'_>) -> bool {
+    regs.get(0x12cc) & 1 != 0 || regs.get(0x1380) & 1 != 0
+}
+
 struct Telling {
     /// How many steps are not told before the first one.
     skip: usize,
@@ -209,6 +223,8 @@ struct Inner {
     pictures: u64,
     /// [`Given::programs`] when a picture was shown last.
     waited: u64,
+    /// A draw waits for its pipeline. Otherwise it ends with [`Error::Waits`].
+    can_wait: bool,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
     /// Textures that were found before, and the same for targets.
@@ -263,7 +279,7 @@ fn kept_programs(
             Ok((kept, records)) => {
                 programs.kept = kept;
                 for (key, shaders) in programs.load(gpu, records)? {
-                    makers.soon(key, &shaders)?;
+                    makers.soon(key, &shaders, true)?;
                 }
             }
             Err(why) => log(&format!("graphics card: {}: {why}", folder.display())),
@@ -307,6 +323,7 @@ impl VulkanRenderer {
             shown: None,
             pictures: 0,
             waited: 0,
+            can_wait: true,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
             textures: QuickMap::default(),
@@ -1056,11 +1073,15 @@ impl Inner {
         self.shaped(shape, Arc::new(Place::new(pieces)), None, [false; 2])
     }
 
-    fn draw(&mut self, state: &dyn EngineState, draw: &Draw<'_>) -> Result<(), Error> {
+    /// What a draw needs before anything is recorded. The inner error says why the draw is left out. `later` is for a draw that
+    /// comes later, see [`Scene::later`].
+    fn programs_of(
+        &mut self,
+        state: &dyn EngineState,
+        draw: &Draw<'_>,
+        later: Option<&Later>,
+    ) -> Result<Result<Programmed, String>, Error> {
         let regs = Regs(state.registers());
-        for what in fixed::missing(regs) {
-            self.say(format!("graphics card: {what} is not supported yet"));
-        }
         let program = |index: usize| {
             let base = 0x2000 + index * 0x40;
             // The second vertex program is always on.
@@ -1075,26 +1096,25 @@ impl Inner {
         ];
         let mut others = OTHERS.iter().filter(|_| !is_mesh);
         if let Some((_, what)) = others.find(|&&(index, _)| program(index).is_some()) {
-            return self.refuse(&format!("{what} is not supported yet"));
+            return Ok(Err(format!("{what} is not supported yet")));
         }
         let (task, first) =
             if is_mesh { mesh::programs(regs) } else { (None, regs.address(0x2054)) };
         if let DrawKind::Mesh { first, count } = draw.kind {
             let Some(most) = self.gpu.meshes.as_ref().map(|(_, limits)| limits.groups) else {
-                return self.refuse("the card cannot run mesh programs");
+                return Ok(Err("the card cannot run mesh programs".to_owned()));
             };
             if count > most {
-                return self.refuse("it has more groups of a mesh program than the card can run");
+                return Ok(Err(
+                    "it has more groups of a mesh program than the card can run".to_owned()
+                ));
             }
             if first != 0 {
-                return self.refuse("a mesh draw that does not start with task 0 is not supported");
+                return Ok(Err(
+                    "a mesh draw that does not start with task 0 is not supported".to_owned()
+                ));
             }
         }
-        if draw.instances == 0 {
-            return Ok(());
-        }
-        self.spread();
-        let given = (self.buffers.merges, self.recorder.number());
         let linked = regs.get(0x1234) & 1 != 0;
 
         let count = (regs.get(0x121c) & 0xf).min(8);
@@ -1113,11 +1133,12 @@ impl Inner {
             mesh: mesh::Setup::default(),
             of_primitives: 0,
             written: 0,
+            later,
         };
         if is_mesh {
             match mesh::setup(&mut self.recorder, &mut self.buffers, state)? {
                 Ok(setup) => scene.mesh = setup,
-                Err(why) => return self.refuse(&why),
+                Err(why) => return Ok(Err(why)),
             }
         }
         for (index, kind) in scene.attributes.iter_mut().enumerate() {
@@ -1145,16 +1166,62 @@ impl Inner {
                     scene.written |= found.outputs;
                     *shader = Some(found);
                 }
-                Err(why) => return self.refuse(&why),
+                Err(why) => return Ok(Err(why)),
             }
         }
-        let [Some(vertex), pixel, _] = &shaders else { return Ok(()) };
+        let pixel = &shaders[1];
         let loses_points = self.gpu.meshes.as_ref().is_some_and(|(_, limits)| limits.loses_points);
         if is_mesh && loses_points && pixel.as_ref().is_some_and(|pixel| pixel.reads_point) {
-            return self
-                .refuse("the card's driver cannot compile a mesh program with this pixel program");
+            return Ok(Err(
+                "the card's driver cannot compile a mesh program with this pixel program"
+                    .to_owned(),
+            ));
         }
 
+        Ok(Ok(Programmed { linked, surfaces, stages, shaders }))
+    }
+
+    /// Lets the pipeline of a draw that comes later be made, as far as it can be known now.
+    fn prepare(
+        &mut self,
+        state: &dyn EngineState,
+        draw: &Draw<'_>,
+        later: &Later,
+    ) -> Result<(), Error> {
+        // The state of a mesh draw is in memory for a good part.
+        if draw.instances == 0 || matches!(draw.kind, DrawKind::Mesh { .. }) {
+            return Ok(());
+        }
+        let Ok(found) = self.programs_of(state, draw, Some(later))? else { return Ok(()) };
+        let regs = Regs(state.registers());
+        let formats = found.surfaces.iter().map(|it| it.map(|(_, format)| format.view));
+        let depth = regs.depth().filter(|_| uses_depth(regs));
+        let key = Key {
+            programs: making::numbers(&found.shaders),
+            colours: formats.map(Option::unwrap_or_default).collect(),
+            depth: depth.and_then(|it| self.gpu.depth_format(it.format)).unwrap_or_default(),
+            class: draw::class_of(draw.topology),
+        };
+        self.makers.soon(key, &found.shaders, false)
+    }
+
+    fn draw(&mut self, state: &dyn EngineState, draw: &Draw<'_>) -> Result<(), Error> {
+        let regs = Regs(state.registers());
+        for what in fixed::missing(regs) {
+            self.say(format!("graphics card: {what} is not supported yet"));
+        }
+        if draw.instances == 0 {
+            return Ok(());
+        }
+        self.spread();
+        let given = (self.buffers.merges, self.recorder.number());
+        let Programmed { linked, surfaces, stages, shaders } =
+            match self.programs_of(state, draw, None)? {
+                Ok(found) => found,
+                Err(why) => return self.refuse(&why),
+            };
+        let [Some(vertex), pixel, _] = &shaders else { return Ok(()) };
+        let is_mesh = matches!(draw.kind, DrawKind::Mesh { .. });
         if draw.topology == 0 && !is_mesh {
             self.say("graphics card: the size of points is not supported yet".to_owned());
         }
@@ -1199,9 +1266,8 @@ impl Inner {
             };
             colours.push(target);
         }
-        let uses_depth = regs.get(0x12cc) & 1 != 0 || regs.get(0x1380) & 1 != 0;
         let mut depth = None;
-        if let Some(surface) = regs.depth().filter(|_| uses_depth) {
+        if let Some(surface) = regs.depth().filter(|_| uses_depth(regs)) {
             match self.gpu.depth_format(surface.format) {
                 Some(format) => {
                     let index = self.target(state, surface, format, |_| false)?;
@@ -1274,11 +1340,12 @@ impl Inner {
         }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
-                "  {:?} program {} at {first:x?}, pixel program {:?} at {:x?}",
+                "  {:?} program {} at {:x?}, pixel program {:?} at {:x?}",
                 stages[0].0,
                 vertex.id,
+                stages[0].1,
                 pixel.as_ref().map(|pixel| pixel.id),
-                program(5)
+                stages[1].1
             ));
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
@@ -1301,7 +1368,7 @@ impl Inner {
             }
         }
         let mut key = Key {
-            programs: shaders.each_ref().map(|shader| shader.as_ref().map(|shader| shader.id)),
+            programs: making::numbers(&shaders),
             colours: Vec::new(),
             depth: depth.map_or(vk::Format::UNDEFINED, |(_, _, format)| format),
             class: draw::class(topology),
@@ -1360,6 +1427,10 @@ impl Inner {
             if let (Some((index, ..)), Some((.., layout))) = (depth, to.depth) {
                 self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
+        }
+        if !self.can_wait && !self.makers.is_ready(&key) {
+            self.makers.soon(key, &shaders, false)?;
+            return Err(Error::Waits);
         }
         let pipeline =
             self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
@@ -1842,8 +1913,17 @@ impl Inner {
         let linked = word(11) >> 30 & 1 != 0;
         let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
         let mesh = mesh::Setup::default();
-        let scene =
-            Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0, written: 0 };
+        let scene = Scene {
+            state,
+            attributes,
+            targets,
+            sizes,
+            linked,
+            mesh,
+            of_primitives: 0,
+            written: 0,
+            later: None,
+        };
         let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
         let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
         let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {
@@ -1919,6 +1999,31 @@ impl Renderer for VulkanRenderer {
         let mut inner = lock(&self.inner);
         inner.run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
         inner.step(|| format!("{:?}, {} instances", draw.kind, draw.instances));
+    }
+
+    fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
+        let mut inner = lock(&self.inner);
+        let mut waits = false;
+        inner.run("a draw", |inner| {
+            inner.can_wait = false;
+            let done = inner.again(|inner| inner.draw(state, draw));
+            inner.can_wait = true;
+            waits = matches!(done, Err(Error::Waits));
+            if waits { Ok(()) } else { done }
+        });
+        if waits {
+            if let Some(telling) = &mut inner.telling {
+                telling.uses.clear();
+            }
+            return false;
+        }
+        inner.step(|| format!("{:?}, {} instances", draw.kind, draw.instances));
+        true
+    }
+
+    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
+        // This is a guess. When the draw comes, it says what is wrong.
+        let _ = lock(&self.inner).prepare(state, draw, later);
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {

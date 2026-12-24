@@ -116,6 +116,14 @@ pub fn class(topology: vk::PrimitiveTopology) -> vk::PrimitiveTopology {
     }
 }
 
+/// The same for a draw's topology.
+pub fn class_of(number: u32) -> vk::PrimitiveTopology {
+    use vk::PrimitiveTopology as T;
+    // What is written anew is a list of triangles but for the loop, see [`rewritten`].
+    let other = if number == 2 { T::LINE_STRIP } else { T::TRIANGLE_LIST };
+    class(topology(number).unwrap_or(other))
+}
+
 /// The topology of a draw. `None` for one that Vulkan has under another name only, see [`rewritten`].
 fn topology(number: u32) -> Option<vk::PrimitiveTopology> {
     use vk::PrimitiveTopology as T;

@@ -179,6 +179,8 @@ pub enum Error {
     Call(&'static str, vk::Result),
     /// Only an image has what these bytes should be. They have to be written back first, and then it goes on from the start.
     Drawn(u64, u64),
+    /// The pipeline is not made yet, and the draw did not want to wait for it.
+    Waits,
     /// The card did not finish in time.
     NoAnswer(&'static str, Duration),
     /// There is no memory of the kind that is needed.
@@ -212,6 +214,7 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Self::Waits => write!(f, "a pipeline is not made yet"),
             Self::Call(what, why) => write!(f, "{what} failed: {why}"),
             Self::Drawn(from, to) => write!(f, "only an image has the bytes {from:#x} to {to:#x}"),
             Self::NoAnswer(what, limit) => {

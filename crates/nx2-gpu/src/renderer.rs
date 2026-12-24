@@ -4,6 +4,8 @@
 //! done the translation, except where the state or a shader holds graphics addresses. Those the renderer looks up with
 //! [`EngineState::translate`].
 
+use std::collections::BTreeMap;
+
 use nx2_types::{Fence, GpuVa, PAddr};
 
 use crate::port::Layer;
@@ -227,10 +229,61 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// What the command lists write to memory between now and a draw that comes later, as far as it is known.
+#[derive(Default)]
+pub struct Later {
+    words: BTreeMap<u64, u32>,
+}
+
+impl Later {
+    /// Notes a write. Only whole words count, as this is for guesses.
+    pub fn write(&mut self, at: PAddr, data: &[u8]) {
+        if at.0.is_multiple_of(4) {
+            let words = data.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word));
+            self.words.extend((at.0..).step_by(4).zip(words));
+        }
+    }
+
+    /// Puts what is written over the bytes that memory has from `at` on.
+    pub fn over(&self, at: PAddr, out: &mut [u8]) {
+        let end = at.0 + out.len() as u64;
+        for (&place, word) in self.words.range(at.0..end) {
+            if let Some(to) =
+                out.get_mut((place - at.0) as usize..).and_then(|out| out.get_mut(..4))
+            {
+                to.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_is_written_later_goes_over_the_bytes_of_now() {
+    let mut later = Later::default();
+    later.write(PAddr(8), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    later.write(PAddr(12), &[10, 11, 12, 13]);
+    later.write(PAddr(17), &[20; 4]);
+    let mut bytes = [0; 14];
+    later.over(PAddr(4), &mut bytes);
+    assert_eq!(bytes, [0, 0, 0, 0, 1, 2, 3, 4, 10, 11, 12, 13, 0, 0]);
+}
+
 /// Draws. Called on the front end's thread only.
 pub trait Renderer: Send {
     /// Draws with the 3D engine's state.
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>);
+    /// The same, but it can come back without having drawn, with `false`: when it had to wait for something that others
+    /// could be prepared beside, see [`Renderer::prepare`]. The draw comes again with [`Renderer::draw`] then.
+    fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
+        self.draw(state, draw);
+        true
+    }
+    /// A draw that probably comes later. A renderer can begin with what takes long. It waits for nothing here, and what it
+    /// draws does not depend on this.
+    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
+        let _ = (state, draw, later);
+    }
     /// Clears with the 3D engine's state.
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear);
     /// Launches compute work with the compute engine's state.
