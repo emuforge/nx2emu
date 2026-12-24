@@ -269,3 +269,38 @@ impl Console for Game {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nx2_core::hid::buttons as bit;
+
+    #[test]
+    fn a_key_presses_the_button_of_its_name() {
+        let names = [
+            ("a", bit::A),
+            ("b", bit::B),
+            ("x", bit::X),
+            ("y", bit::Y),
+            ("left_stick", bit::LEFT_STICK),
+            ("right_stick", bit::RIGHT_STICK),
+            ("l", bit::L),
+            ("r", bit::R),
+            ("zl", bit::ZL),
+            ("zr", bit::ZR),
+            ("plus", bit::PLUS),
+            ("minus", bit::MINUS),
+            ("left", bit::LEFT),
+            ("up", bit::UP),
+            ("right", bit::RIGHT),
+            ("down", bit::DOWN),
+        ];
+        assert_eq!(names.len(), crate::BUTTONS.len());
+        for (place, button) in crate::BUTTONS.iter().enumerate() {
+            let input = Input { buttons: 1 << place, axes: [1, 2, 3, 4], ..Input::default() };
+            let pad = pad(&input);
+            assert!(names.contains(&(button.name, pad.buttons)), "{}", button.name);
+            assert_eq!((pad.left, pad.right), ([1, 2], [3, 4]));
+        }
+    }
+}
