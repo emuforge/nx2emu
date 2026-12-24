@@ -446,7 +446,7 @@ fn convert_texture_pixel_format(entry: &TICEntry) -> TexturePixelFormat {
         entry.a_type(),
         entry.srgb_conversion() != 0,
     );
-    TexturePixelFormat(format.0)
+    TexturePixelFormat(format as u32)
 }
 
 fn read_words<const N: usize>(gpu_memory: *mut MemoryManager<'static>, address: GPUVAddr) -> [u8; N] {

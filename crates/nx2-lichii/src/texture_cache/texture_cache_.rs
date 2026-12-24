@@ -5372,7 +5372,7 @@ impl TextureCache {
         retry: &mut bool,
     ) -> ImageViewId {
         let native = self.gpu_memory().uses_native_tiling();
-        let config = texture_view_header(raw_config, native);
+        let config = texture_view_header(*raw_config, native);
         let info = ImageInfo::from_tic(&config);
         if info.r#type == ImageType::Buffer {
             let view_info = ImageViewInfo::from_tic(&config, 0);
@@ -5488,7 +5488,7 @@ impl TextureCache {
                         && (existing_image.flags & ImageFlagBits::Strong).any();
                     existing_image.gpu_addr == gpu_addr
                         && existing.r#type == info.r#type
-                        && existing.pitch == info.pitch
+                        && existing.pitch() == info.pitch()
                         && is_pitch_linear_same_size(existing, info, strict_size)
                         && is_view_compatible(
                             existing.format,
@@ -6066,7 +6066,7 @@ impl TextureCache {
                 continue;
             }
             if this_is_linear && overlap_is_linear {
-                if info.pitch == overlap.info.pitch && gpu_addr == overlap.gpu_addr {
+                if info.pitch() == overlap.info.pitch() && gpu_addr == overlap.gpu_addr {
                     // Alias linear images with the same pitch
                     self.join_left_aliased_ids.push(overlap_id);
                 }
@@ -6622,7 +6622,7 @@ impl TextureCache {
                 let strict_size = (existing_image.flags & ImageFlagBits::Strong).any();
                 if existing_image.gpu_addr == gpu_addr
                     && existing.r#type == info.r#type
-                    && existing.pitch == info.pitch
+                    && existing.pitch() == info.pitch()
                     && is_pitch_linear_same_size(existing, info, strict_size)
                     && is_view_compatible(existing.format, info.format, false, true)
                 {
@@ -6834,7 +6834,7 @@ impl TextureCache {
             && cached.resources == info.resources
             && cached.size == info.size
             && (if info.r#type == ImageType::Linear {
-                cached.pitch == info.pitch
+                cached.pitch == info.pitch()
             } else {
                 cached.block == info.block
             })
@@ -6946,7 +6946,7 @@ impl TextureCache {
                 r#type: info.r#type,
                 resources: info.resources,
                 size: info.size,
-                pitch: if linear { info.pitch } else { 0 },
+                pitch: if linear { info.pitch() } else { 0 },
                 block: if linear { Extent3D::default() } else { info.block },
                 layer_stride: info.layer_stride,
                 num_samples: info.num_samples,

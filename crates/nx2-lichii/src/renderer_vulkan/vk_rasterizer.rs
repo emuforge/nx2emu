@@ -38,7 +38,7 @@ use crate::buffer_cache::nx2::{
 use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
 use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
-use crate::common::alignment::{align_down, align_up};
+use crate::common::alignment::u64::{align_down, align_up};
 use crate::dirty_flags::{self as common_dirty, Flags};
 use crate::fermi_2d as fermi;
 use crate::framebuffer_config::FramebufferConfig;
@@ -76,7 +76,8 @@ use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
 use crate::texture_cache::image_view_base::ImageViewFlagBits;
 use crate::texture_cache::texture_cache_base::{RasterizerFlush, TextureCache};
-use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID};
+use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID, Offset2D, Region2D};
+use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::texture_cache::util as texture_util;
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
@@ -273,6 +274,14 @@ pub struct LookupCaches<'a> {
     pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
     pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
     pub queries: QueryFlush<'a>,
+}
+
+/// A pair of corners as the blits take it.
+const fn region_of([start, end]: [vk::Offset2D; 2]) -> Region2D {
+    Region2D {
+        start: Offset2D { x: start.x, y: start.y },
+        end: Offset2D { x: end.x, y: end.y },
+    }
 }
 
 /// The texture cache's runtime and the other caches of a [`LookupCaches`].
@@ -1820,6 +1829,7 @@ impl RasterizerVulkan {
                             .sharing_mode(vk::SharingMode::EXCLUSIVE),
                         memory,
                     )
+                    .expect("vmaCreateBuffer")
                 };
                 let arena = MeshArena {
                     buffer: make_buffer(arena_size, MemoryUsage::DeviceLocal),
@@ -2130,7 +2140,7 @@ impl RasterizerVulkan {
         // With extended dynamic state 3 blending, blend registers stay out of the pipeline key except
         // whether attachment 0 selects a dual-source blend factor.
         if maxwell3d.dirty.flags[Dirty::Blending as usize]
-            && FixedPipelineState::attachment0_dual_source_blend(regs)
+            && FixedPipelineState::attachment0_dual_source_blend_of(regs)
                 != (pipeline.key().state.attachment0_dual_source_blend() != 0)
         {
             return full(FullDraw::StateChanged);
@@ -3031,8 +3041,8 @@ impl RasterizerVulkan {
             render_target,
             image_handle,
             sampler,
-            &dst_region,
-            &src_region,
+            &region_of(dst_region),
+            &region_of(src_region),
             &src_size,
         );
     }
@@ -3407,7 +3417,7 @@ impl RasterizerVulkan {
                     slot as u32,
                     color_mask,
                     &regs.clear_color,
-                    &dst_region,
+                    &region_of(dst_region),
                 );
             }
             let zero_bits = clear_words.iter().all(|bits| *bits == 0);
@@ -3473,7 +3483,7 @@ impl RasterizerVulkan {
                 regs.stencil_front_mask as u8,
                 clear_stencil,
                 regs.stencil_front_func_mask,
-                &dst_region,
+                &region_of(dst_region),
             );
             return;
         }
@@ -3507,7 +3517,7 @@ impl RasterizerVulkan {
             |buffer, offset, device_addr, gpu_addr, size, exact_size| {
                 writes.push(ComputeStorageWrite {
                     buffer: buffer.handle(),
-                    buffer_offset: offset,
+                    buffer_offset: u64::from(offset),
                     device_addr,
                     gpu_addr,
                     size,
@@ -4597,7 +4607,7 @@ impl RasterizerVulkan {
         static LINES: AtomicU64 = AtomicU64::new(0);
         self.buffer_cache.for_each_bound_buffer(
             compute,
-            &mut |stage: u32, storage, index, written, binding, bound_size, _, _| {
+            |stage: u32, storage, index, written, binding: &Binding, bound_size, _, _| {
                 if LINES.load(Ordering::Relaxed) > MAX_LINES
                     || !self.gpu.has_pending_cpu_writes(
                         &self.device_memory,
@@ -4837,7 +4847,7 @@ impl RasterizerVulkan {
         let defer = inline_defers();
         let uploaded = self.inline_buffer_half(cpu_addr, memory, defer);
         // Pending query results must not land over the new words later: drop them now.
-        self.query_cache.invalidate_region(&mut self.query_cache_runtime, cpu_addr, copy_size);
+        self.query_cache.invalidate_region(&mut self.query_cache_runtime, cpu_addr, copy_size as usize);
         if !uploaded && defer {
             // Title 1 makes thousands of small inline writes between draws (~10% of the GPU
             // thread invalidating every cache for each). Guest memory is written; the buffer,

@@ -110,11 +110,12 @@ impl VirtualRangeCache {
         }
         {
             let mut deferred = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = deferred.unmaps.len();
             match deferred.unmaps.last_mut() {
                 Some(last) if last.as_id == as_id && last.gpu_addr + last.size == gpu_addr => {
                     last.size += size;
                 }
-                _ if deferred.unmaps.len() >= Self::MAX_DEFERRED => {
+                _ if count >= Self::MAX_DEFERRED => {
                     deferred.unmaps.clear();
                     deferred.overflow = true;
                 }

@@ -419,7 +419,7 @@ fn uses_sparse_layers(
     gpu_addr: GPUVAddr,
 ) -> bool {
     if !device.can_use_unbacked_sparse_images()
-        || !device.is_sparse_residency_image2d_supported()
+        || !device.is_sparse_residency_image_2d_supported()
         || info.r#type != ImageType::E2D
         || info.resources.layers <= 1
         || info.num_samples != 1
@@ -474,7 +474,7 @@ fn sparse_tiles_mode_of(device: &Device) -> SparseTilesMode {
     let force_aliased = *FORCE_ALIASED.get_or_init(|| {
         getenv("EDEN_NX2_SPARSE_ALIASED").and_then(|value| value.bytes().next()).unwrap_or(0)
     });
-    if !device.is_sparse_residency_image2d_supported() {
+    if !device.is_sparse_residency_image_2d_supported() {
         return SparseTilesMode::None;
     }
     let aliased = device.is_sparse_residency_aliased_supported() && force_aliased != b'0';
@@ -502,7 +502,7 @@ fn uses_sparse_tiles(
         || info.resources.layers != 1
         || info.num_samples != 1
         || info.size.depth != 1
-        || info.block().width != 0
+        || info.block.width != 0
         || default_block_width(info.format) != 1
         || default_block_height(info.format) != 1
         || get_format_type(info.format) != SurfaceType::ColorTexture
@@ -2018,8 +2018,8 @@ impl TextureCacheRuntime {
         }
 
         let max_wg_size = device.get_max_compute_work_group_size();
-        if device.is_storage_buffer8_bit_access_supported()
-            && device.is_storage_buffer16_bit_access_supported()
+        if device.is_storage_buffer_8bit_access_supported()
+            && device.is_storage_buffer_16bit_access_supported()
             && device.get_max_compute_work_group_invocations() >= 128
             && max_wg_size[0] >= 16
             && max_wg_size[1] >= 8
@@ -2097,7 +2097,7 @@ impl TextureCacheRuntime {
         staging_buffer_pool: &mut StagingBufferPool,
         r#ref: &mut StagingBufferRef,
     ) {
-        staging_buffer_pool.free_deferred(scheduler, r#ref);
+        staging_buffer_pool.free_deferred(r#ref);
     }
 
     /// Images that did not fit the device memory budget so far (see `MemoryAllocator`).
@@ -4034,7 +4034,7 @@ impl TextureCacheRuntime {
     #[must_use]
     pub fn get_max_scaled_extent(&self) -> u32 {
         self.device
-            .get_max_image_dimension2_d()
+            .get_max_image_dimension_2d()
             .min(self.device.get_max_framebuffer_width())
             .min(self.device.get_max_framebuffer_height())
     }
@@ -4959,7 +4959,7 @@ impl TextureCacheRuntime {
                     &$output,
                     &copies,
                 );
-                staging_buffer_pool.free_deferred(scheduler, &mut $output);
+                staging_buffer_pool.free_deferred(&mut $output);
             };
         }
 
@@ -5269,7 +5269,7 @@ impl TextureCacheRuntime {
                 cmdbuf.clear_depth_stencil_image(
                     handle,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &zero,
+                    zero,
                     &[range],
                 );
             } else {
@@ -5277,7 +5277,7 @@ impl TextureCacheRuntime {
                 cmdbuf.clear_color_image(
                     handle,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &zero,
+                    zero,
                     &[range],
                 );
             }
@@ -5404,13 +5404,13 @@ impl TextureCacheRuntime {
             );
             if aspect_mask.contains(vk::ImageAspectFlags::COLOR) {
                 let zero_color = vk::ClearColorValue::default();
-                cmdbuf.clear_color_image(vk_image, vk::ImageLayout::GENERAL, &zero_color, &[range]);
+                cmdbuf.clear_color_image(vk_image, vk::ImageLayout::GENERAL, zero_color, &[range]);
             } else {
                 let zero_ds = vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 };
                 cmdbuf.clear_depth_stencil_image(
                     vk_image,
                     vk::ImageLayout::GENERAL,
-                    &zero_ds,
+                    zero_ds,
                     &[range],
                 );
             }
@@ -7748,7 +7748,7 @@ impl Image {
             cmdbuf.clear_color_image(
                 vk_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue::default(),
+                vk::ClearColorValue::default(),
                 &[RANGE],
             );
             cmdbuf.pipeline_barrier(
@@ -8534,7 +8534,7 @@ impl ImageView {
                 format,
                 &mut swizzle,
                 device.must_emulate_bgr565(),
-                !device.is_ext4444_formats_supported(),
+                !device.is_ext_4444_formats_supported(),
             );
             if aspect_mask.intersects(depth_stencil_aspect()) {
                 swizzle = swizzle.map(convert_green_red);
@@ -8706,7 +8706,7 @@ impl ImageView {
             cmdbuf.clear_color_image(
                 array_handle,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue::default(),
+                vk::ClearColorValue::default(),
                 &[ARRAY_RANGE],
             );
             barrier.src_access_mask = vk::AccessFlags::TRANSFER_WRITE;
