@@ -678,6 +678,25 @@ impl Context<'_> {
         });
     }
 
+    /// The part of `StateAccess::Rebind` for one channel.
+    pub(crate) fn rebind_constant_buffers(&mut self) {
+        let stages = self.channel.engines.maxwell_3d.state.shader_stages;
+        self.with_renderer(Class::Threed, |renderer, state| {
+            for (stage, info) in stages.iter().enumerate() {
+                for (slot, buffer) in info.const_buffers.iter().enumerate() {
+                    let (slot, ConstBufferInfo { address, size, enabled }) = (slot as u32, *buffer);
+                    if enabled {
+                        renderer.bind_graphics_uniform_buffer(state, stage, slot, address, size);
+                    } else {
+                        renderer.disable_graphics_uniform_buffer(state, stage, slot);
+                    }
+                }
+            }
+        });
+        self.channel.engines.maxwell_3d.dirty.flags.fill(true);
+        nx2_fast_draw::break_(Reason::TickWork, 0);
+    }
+
     /// `ProcessCBMultiData`.
     fn process_cb_multi_data(&mut self, words: &[u32]) {
         // Write the input value to the current const buffer at the current position.

@@ -1318,6 +1318,8 @@ pub struct RasterizerVulkan {
     pub frame_dump: FrameDump,
     /// The program of the last dispatch and the images that it writes, while steps are told.
     last_launch: (u64, Vec<ImageViewId>),
+    /// `RootTables` at the last draw, for [`Self::finish_step`]. Empty where none is loaded.
+    last_root_tables: Vec<u8>,
     draw_counter_tick: u64,
     render_trace_frame: u64,
     render_trace_draws: u32,
@@ -1632,6 +1634,7 @@ impl RasterizerVulkan {
             draw_counter: 0,
             frame_dump: FrameDump::default(),
             last_launch: (0, Vec::new()),
+            last_root_tables: Vec::new(),
             draw_counter_tick: 0,
             render_trace_frame: 0,
             render_trace_draws: 0,
@@ -2781,6 +2784,9 @@ impl RasterizerVulkan {
         if self.frame_dump.is_counting {
             self.frame_dump_pass(pipeline.draw_framebuffer_id());
             self.frame_dump.note_draw();
+            let tables = &channel.maxwell3d.root_tables;
+            let words = tables.tables.as_flattened().iter().filter(|_| tables.loaded);
+            self.last_root_tables = words.flat_map(|word| word.to_le_bytes()).collect();
         }
         if render_trace::sample_frame(self.render_trace_frame) && self.render_trace_draws <= 2048 {
             log_info!(
@@ -3274,6 +3280,14 @@ impl RasterizerVulkan {
                 read(name, binding, binding.size, host, offset);
             });
         }
+        let (host, offset, size) = buffer_cache.root_tables_binding();
+        let tables = std::mem::take(&mut self.last_root_tables);
+        if !compute && size != 0 && !tables.is_empty() {
+            let size = tables.len().min(size as usize);
+            let name = "root tables".to_owned();
+            let tables = tables[..size].to_vec();
+            frame_dump.record_buffer(memory_allocator, scheduler, (host, offset), name, tables);
+        }
     }
 
     fn describe_view(&self, id: ImageViewId) -> String {
@@ -3410,6 +3424,21 @@ impl RasterizerVulkan {
             regs.alpha_test_enabled,
             maxwell3d.draw_manager.draw_state.topology
         ));
+        for (stage, slot) in self.buffer_cache.unbound_uniforms() {
+            let root =
+                if slot == 17 && maxwell3d.root_tables.loaded { ", the root tables" } else { "" };
+            lines.push(format!("  uniforms stage {stage} [{slot}]: nothing bound{root}"));
+        }
+        if maxwell3d.root_tables.loaded {
+            for (number, table) in maxwell3d.root_tables.tables.iter().enumerate() {
+                let words = table.iter().enumerate().filter(|(_, word)| **word != 0);
+                let words: Vec<_> =
+                    words.map(|(at, word)| format!("{:x}={word:x}", at * 4)).collect();
+                if !words.is_empty() {
+                    lines.push(format!("  root table {number}: {}", words.join(" ")));
+                }
+            }
+        }
         lines.push(format!(
             "  indices {:#x} to {:#x}",
             regs.index_buffer.start_address(),
