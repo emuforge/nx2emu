@@ -1283,15 +1283,15 @@ mod tests {
 
     #[test]
     fn what_is_not_understood_is_counted_by_name_and_stops_a_strict_run() {
-        let wrong = [bind(), send(0, 0x3df, &[0, 0]), send(5, 0x100, &[0]), send(0, 0, &[0x1234])];
+        let wrong = [bind(), send(0, 0x3d8, &[0, 0]), send(5, 0x100, &[0]), send(0, 0, &[0x1234])];
         let mut gpu = gpu();
         list(&mut gpu, 1, &wrong);
         let unknown: Vec<_> = gpu.shared.unknown.into_iter().collect();
         assert_eq!(
             unknown,
             [
-                ("Threed method 0x3df without a name".to_owned(), 1),
-                ("Threed method 0x3e0 without a name".to_owned(), 1),
+                ("Threed method 0x3d8 without a name".to_owned(), 1),
+                ("Threed method 0x3d9 without a name".to_owned(), 1),
                 ("methods on subchannel 5 without a class".to_owned(), 1),
                 ("the class 0x1234".to_owned(), 1),
             ]
@@ -1299,7 +1299,7 @@ mod tests {
         let mut gpu = self::gpu();
         gpu.shared.strict = true;
         list(&mut gpu, 1, &wrong);
-        assert_eq!(gpu.shared.stopped.as_deref(), Some("Threed method 0x3df without a name"));
+        assert_eq!(gpu.shared.stopped.as_deref(), Some("Threed method 0x3d8 without a name"));
         assert_eq!(gpu.shared.unknown.len(), 1);
     }
 
