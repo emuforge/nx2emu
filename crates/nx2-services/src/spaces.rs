@@ -3,14 +3,13 @@
 //! The session gives an address space a number (33), and the driver makes one (`AllocAsEx`). No value that ties the two
 //! together is known, so the first number goes with the first space, and so on. That is a guess.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{GpuPort, MapFlags, SpaceId};
 use nx2_kernel::ipc::Signal;
-use nx2_mem::AddressSpace;
+use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::{GpuVa, PAddr, ResultCode, VAddr};
 
 use crate::saves::lock;
@@ -39,33 +38,72 @@ struct Memory {
     /// Where it was in main memory when the game named it. A page that the game maps there later is not a part of it.
     pieces: Vec<(PAddr, u64)>,
     size: u64,
-    /// Every space that it was ever mapped in. One that no longer has it can still have work that uses it.
-    spaces: BTreeSet<u32>,
+    /// Every space that it was ever mapped in. One that no longer has it, or that is gone, can still have work that uses it.
+    spaces: Vec<SpaceId>,
+    hold: Hold,
+}
+
+/// While it is there, nobody else gets the pages.
+pub(crate) type Hold = Arc<dyn Send + Sync>;
+
+/// A part of a memory in a space.
+#[derive(Clone, Copy)]
+struct Map {
+    end: u64,
+    memory: u32,
+    /// Where the part starts in the memory.
+    offset: u64,
 }
 
 #[derive(Default)]
 struct Space {
     id: Option<SpaceId>,
-    /// What is mapped, by first address: the end, and the memory's handle.
-    maps: BTreeMap<u64, (u64, u32)>,
+    /// What is mapped, by first address.
+    maps: BTreeMap<u64, Map>,
+    /// Ranges that read as zero where nothing is mapped: first address and end.
+    regions: BTreeMap<u64, u64>,
 }
 
 impl Space {
+    /// The regions that have a part of the range.
+    fn regions(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        let all = self.regions.iter().map(|(start, end)| *start..*end);
+        all.filter(|region| region.start < range.end && range.start < region.end).collect()
+    }
+
+    /// Empties a range for the graphics processor. What is in a region reads as zero from then on.
+    fn empty(&self, gpu: &dyn GpuPort, range: &Range<u64>) {
+        let id = self.id.expect("only a space with one has something mapped");
+        let unmap = |from: u64, to: u64, sparse| {
+            if from < to {
+                gpu.unmap(id, GpuVa(from), to - from, sparse);
+            }
+        };
+        let mut at = range.start;
+        for region in self.regions(range) {
+            unmap(at, region.start, false);
+            at = region.end.min(range.end);
+            unmap(region.start.max(range.start), at, true);
+        }
+        unmap(at, range.end, false);
+    }
+
     /// Takes a range out of what is mapped.
     fn cut(&mut self, range: &Range<u64>) {
         let before = self.maps.range(..range.start).next_back().map(|(start, _)| *start);
         let inside = self.maps.range(range.clone()).map(|(start, _)| *start);
         for start in before.into_iter().chain(inside).collect::<Vec<_>>() {
-            let (end, memory) = self.maps[&start];
-            if end <= range.start {
+            let map = self.maps[&start];
+            if map.end <= range.start {
                 continue;
             }
             self.maps.remove(&start);
             if start < range.start {
-                self.maps.insert(start, (range.start, memory));
+                self.maps.insert(start, Map { end: range.start, ..map });
             }
-            if end > range.end {
-                self.maps.insert(range.end, (end, memory));
+            if map.end > range.end {
+                let offset = map.offset + (range.end - start);
+                self.maps.insert(range.end, Map { offset, ..map });
             }
         }
     }
@@ -85,6 +123,50 @@ impl State {
     fn space(&mut self, number: u32) -> Result<(SpaceId, &mut Space), ResultCode> {
         let space = self.spaces.get_mut(&number).ok_or(codes::NOT_THERE)?;
         Ok((space.id.ok_or(codes::NOT_THERE)?, space))
+    }
+}
+
+/// Where memory of a game is in main memory, from its first to its last address.
+pub(crate) fn pieces(
+    caller: &AddressSpace,
+    first: u64,
+    last: u64,
+) -> Result<Vec<(PAddr, u64)>, ResultCode> {
+    let mut pieces: Vec<(PAddr, u64)> = Vec::new();
+    for at in pages(first, last)?.step_by(PAGE as usize) {
+        let page = caller.translate(VAddr(at)).ok_or(codes::NOT_MAPPED)?;
+        match pieces.last_mut() {
+            Some((start, length)) if start.0 + *length == page.0 => *length += PAGE,
+            _ => pieces.push((page, PAGE)),
+        }
+    }
+    Ok(pieces)
+}
+
+/// The part of the pieces from `skip` on, `left` bytes long.
+fn parts(pieces: &[(PAddr, u64)], mut skip: u64, mut left: u64) -> Vec<(PAddr, u64)> {
+    let mut parts = Vec::new();
+    for (start, length) in pieces {
+        let part = length.saturating_sub(skip).min(left);
+        if part != 0 {
+            parts.push((start.add(skip), part));
+        }
+        skip = skip.saturating_sub(*length);
+        left -= part;
+    }
+    parts
+}
+
+/// The end of a memory: when the last space is done with it, its pages are free, and then the game hears of it.
+struct Last {
+    done: Arc<dyn Signal>,
+    hold: Option<Hold>,
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        self.hold = None;
+        self.done.signal();
     }
 }
 
@@ -142,29 +224,15 @@ impl Spaces {
         self.gpu.destroy_space(id);
     }
 
-    /// Gives a handle to memory of the caller, from its first to its last address.
-    pub fn add_memory(
-        &self,
-        caller: &AddressSpace,
-        first: u64,
-        last: u64,
-    ) -> Result<u32, ResultCode> {
-        let range = pages(first, last)?;
-        let size = range.end - range.start;
-        let mut pieces: Vec<(PAddr, u64)> = Vec::new();
-        for at in range.step_by(PAGE as usize) {
-            let page = caller.translate(VAddr(at)).ok_or(codes::NOT_MAPPED)?;
-            match pieces.last_mut() {
-                Some((start, length)) if start.0 + *length == page.0 => *length += PAGE,
-                _ => pieces.push((page, PAGE)),
-            }
-        }
+    /// Gives a handle to memory of a game.
+    pub fn add_memory(&self, pieces: Vec<(PAddr, u64)>, hold: Hold) -> Result<u32, ResultCode> {
+        let size = pieces.iter().map(|(_, length)| length).sum();
         let state = &mut *lock(&self.state);
         if state.memories.len() >= MOST_MEMORIES {
             return Err(codes::NO_ROOM);
         }
         state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
-        let memory = Memory { pieces, size, spaces: BTreeSet::new() };
+        let memory = Memory { pieces, size, spaces: Vec::new(), hold };
         state.memories.insert(state.last_memory, memory);
         Ok(state.last_memory)
     }
@@ -173,29 +241,20 @@ impl Spaces {
     pub fn remove_memory(&self, handle: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
         let state = &mut *lock(&self.state);
         let memory = state.memories.remove(&handle).ok_or(codes::NOT_THERE)?;
-        let mut left = Vec::new();
-        for number in memory.spaces {
-            let Ok((id, space)) = state.space(number) else { continue };
-            space.maps.retain(|start, (end, of)| {
-                if *of == handle {
-                    self.gpu.unmap(id, GpuVa(*start), *end - *start, false);
-                }
-                *of != handle
-            });
-            left.push(id);
-        }
-        if left.is_empty() {
-            done.signal();
-        }
-        let count = Arc::new(AtomicUsize::new(left.len()));
-        for id in left {
-            let (count, done) = (count.clone(), done.clone());
-            let ready = move || {
-                if count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    done.signal();
-                }
+        for id in &memory.spaces {
+            let Some(space) = state.spaces.values_mut().find(|space| space.id == Some(*id)) else {
+                continue;
             };
-            self.gpu.after(id, Box::new(ready));
+            let maps = std::mem::take(&mut space.maps);
+            let (gone, kept) = maps.into_iter().partition(|(_, map)| map.memory == handle);
+            space.maps = kept;
+            let gone: BTreeMap<u64, Map> = gone;
+            gone.iter().for_each(|(start, map)| space.empty(&*self.gpu, &(*start..map.end)));
+        }
+        let last = Arc::new(Last { done, hold: Some(memory.hold) });
+        for id in memory.spaces {
+            let last = last.clone();
+            self.gpu.after(id, Box::new(move || drop(last)));
         }
         Ok(())
     }
@@ -206,12 +265,12 @@ impl Spaces {
         space: u32,
         (first, last): (u64, u64),
         handle: u32,
-        offset: u64,
+        (offset, kind): (u64, u8),
     ) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let size = range.end - range.start;
         let state = &mut *lock(&self.state);
-        state.space(space)?;
+        let (id, _) = state.space(space)?;
         let memory = state.memories.get_mut(&handle).ok_or(codes::NOT_THERE)?;
         if !offset.is_multiple_of(PAGE) {
             return Err(codes::BAD_ADDRESS);
@@ -219,42 +278,138 @@ impl Spaces {
         if offset.checked_add(size).is_none_or(|end| end > memory.size) {
             return Err(codes::BAD_SIZE);
         }
-        memory.spaces.insert(space);
-        let mut parts = Vec::new();
-        let (mut skip, mut left) = (offset, size);
-        for (start, length) in &memory.pieces {
-            let part = length.saturating_sub(skip).min(left);
-            if part != 0 {
-                parts.push((start.add(skip), part));
-            }
-            skip = skip.saturating_sub(*length);
-            left -= part;
+        if !memory.spaces.contains(&id) {
+            memory.spaces.push(id);
         }
-        let (id, space) = state.space(space)?;
+        let parts = parts(&memory.pieces, offset, size);
+        let (_, space) = state.space(space)?;
         space.cut(&range);
-        space.maps.insert(range.start, (range.end, handle));
+        space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
         let mut at = GpuVa(range.start);
         for (start, length) in parts {
-            self.gpu.map(id, at, start, length, MapFlags::default());
+            self.gpu.map(id, at, start, length, MapFlags { kind, sparse: false });
             at = at.add(length);
         }
         Ok(())
     }
 
-    /// Takes a range away, and signals when no work that was handed in before can use it any more.
-    pub fn unmap(
-        &self,
-        space: u32,
-        (first, last): (u64, u64),
-        done: Arc<dyn Signal>,
-    ) -> Result<(), ResultCode> {
+    /// Takes away what is mapped in a range.
+    pub fn unmap(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
+        let range = graphics_pages(first, last)?;
+        let state = &mut *lock(&self.state);
+        let (_, space) = state.space(space)?;
+        space.cut(&range);
+        space.empty(&*self.gpu, &range);
+        Ok(())
+    }
+
+    /// Signals when no work that was handed in before can use what was mapped then.
+    pub fn settle(&self, space: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
+        let (id, _) = lock(&self.state).space(space)?;
+        self.gpu.after(id, Box::new(move || done.signal()));
+        Ok(())
+    }
+
+    /// Makes a region, which reads as zero where nothing is mapped. It replaces those that it touches.
+    pub fn add_region(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let state = &mut *lock(&self.state);
         let (id, space) = state.space(space)?;
+        for old in space.regions(&range) {
+            space.regions.remove(&old.start);
+            space.cut(&old);
+            space.empty(&*self.gpu, &old);
+        }
         space.cut(&range);
-        self.gpu.unmap(id, GpuVa(range.start), range.end - range.start, false);
-        self.gpu.after(id, Box::new(move || done.signal()));
+        space.regions.insert(range.start, range.end);
+        let flags = MapFlags { sparse: true, ..MapFlags::default() };
+        self.gpu.map(id, GpuVa(range.start), PAddr(0), range.end - range.start, flags);
         Ok(())
+    }
+
+    /// Takes a region away, and all that is mapped in it.
+    pub fn remove_region(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
+        let range = graphics_pages(first, last)?;
+        let state = &mut *lock(&self.state);
+        let (_, space) = state.space(space)?;
+        if space.regions.get(&range.start) != Some(&range.end) {
+            return Err(codes::NOT_THERE);
+        }
+        space.regions.remove(&range.start);
+        space.cut(&range);
+        space.empty(&*self.gpu, &range);
+        Ok(())
+    }
+
+    /// Where a part of the memory is.
+    pub fn part(
+        &self,
+        handle: u32,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<(PAddr, u64)>, ResultCode> {
+        if size == 0 || !self.has(handle, offset, size) {
+            return Err(if self.has(handle, 0, 0) { codes::BAD_SIZE } else { codes::NOT_THERE });
+        }
+        let state = lock(&self.state);
+        let memory = state.memories.get(&handle).ok_or(codes::NOT_THERE)?;
+        Ok(parts(&memory.pieces, offset, size))
+    }
+
+    /// Where a part of some pieces of memory is mapped in one go, in one space or in any. The first such place.
+    pub fn find(
+        &self,
+        number: Option<u32>,
+        pieces: &[(PAddr, u64)],
+        offset: u64,
+        size: u64,
+    ) -> Option<(SpaceId, GpuVa, Hold)> {
+        let wanted = parts(pieces, offset, size);
+        let (first, _) = *wanted.first()?;
+        if wanted.iter().map(|(_, length)| length).sum::<u64>() != size {
+            return None;
+        }
+        let state = lock(&self.state);
+        let spaces = state.spaces.iter().filter(|(n, _)| number.is_none_or(|wanted| wanted == **n));
+        for (id, space) in spaces.filter_map(|(_, space)| Some((space.id?, space))) {
+            for (start, map) in &space.maps {
+                let Some(memory) = state.memories.get(&map.memory) else { continue };
+                // Where the first byte is in that memory.
+                let mut at = 0;
+                for (piece, length) in &memory.pieces {
+                    let inside = first.0.wrapping_sub(piece.0);
+                    if inside < *length && at + inside >= map.offset {
+                        let place = start + (at + inside - map.offset);
+                        if place + size <= map.end
+                            && parts(&memory.pieces, at + inside, size) == wanted
+                        {
+                            return Some((id, GpuVa(place), memory.hold.clone()));
+                        }
+                    }
+                    at += length;
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the memory has the range.
+    pub fn has(&self, handle: u32, offset: u64, size: u64) -> bool {
+        let state = lock(&self.state);
+        let end = offset.checked_add(size);
+        state.memories.get(&handle).is_some_and(|m| end.is_some_and(|end| end <= m.size))
+    }
+
+    /// Writes words that lie in one page, if the memory is still there.
+    pub fn write(&self, main: &PhysicalMemory, handle: u32, offset: u64, words: &[u32]) {
+        let state = lock(&self.state);
+        let Some(memory) = state.memories.get(&handle) else { return };
+        for (n, word) in (0..).zip(words) {
+            let at = parts(&memory.pieces, offset + n * 4, 4);
+            if let [(at, 4)] = at[..] {
+                main.write(at, *word);
+            }
+        }
     }
 
     /// Changes the page kind of a range.

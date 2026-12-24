@@ -206,8 +206,10 @@ impl Journal {
 
     /// Adds a line that was not there before. Of very many different ones, only the first.
     pub(crate) fn once(&self, what: String) {
-        let seen = &mut self.pages().missing;
-        if seen.len() < Self::KEPT && seen.insert(what.clone()) {
+        let mut pages = self.pages();
+        let new = pages.missing.len() < Self::KEPT && pages.missing.insert(what.clone());
+        drop(pages);
+        if new {
             self.say(what);
         }
     }
@@ -610,6 +612,13 @@ impl<K: PartialEq> Events<K> {
         (event, true)
     }
 
+    /// Closes those with such a key.
+    pub fn close_some(&mut self, kernel: &mut dyn KernelCalls, mine: impl Fn(&K) -> bool) {
+        for (_, event) in self.0.extract_if(.., |(key, _)| mine(key)) {
+            kernel.close_event(event);
+        }
+    }
+
     /// Closes all of them.
     pub fn close(&mut self, kernel: &mut dyn KernelCalls) {
         for (_, event) in self.0.drain(..) {
@@ -624,6 +633,15 @@ mod tests {
 
     use super::*;
     use crate::testing::{FakeKernel, Probe, buffer, memory};
+
+    #[test]
+    fn a_line_comes_once() {
+        let journal = Journal::new(true);
+        for line in ["a", "b", "a"] {
+            journal.once(line.into());
+        }
+        assert_eq!(journal.take_lines(), ["a", "b"]);
+    }
 
     struct Sample;
 

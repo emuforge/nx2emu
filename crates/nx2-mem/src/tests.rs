@@ -49,6 +49,16 @@ macro_rules! tests {
             }
 
             #[test]
+            fn a_fault_says_when_only_its_top_byte_is_wrong() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
+                let told = |address| space.tagged(space.read::<u8>(address).unwrap_err());
+                assert_eq!(told(BASE.add(0x12 | 0xb4 << 56)), Some(BASE.add(0x12)));
+                assert_eq!(told(BASE.add(0x1000 | 0xb4 << 56)), None);
+                assert_eq!(told(BASE.add(0x1000)), None);
+            }
+
+            #[test]
             fn mappings_do_not_overlap_and_only_whole_ones_go_away() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x3000, Permission::RW).unwrap();

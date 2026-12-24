@@ -17,9 +17,10 @@ use crate::framework::{
     results,
 };
 use crate::gpu_session::GpuSession;
+use crate::images::{Images, Shape, Wish, long, words};
 use crate::nvdrv::DriverSession;
 use crate::saves::lock;
-use crate::spaces::Spaces;
+use crate::spaces::{Spaces, codes};
 
 /// Bytes of an answer that is all zeros.
 pub(crate) const ZEROS: usize = 128;
@@ -209,6 +210,7 @@ impl Page {
 /// The graphics server.
 pub struct GraphicsServer {
     graphics: Graphics,
+    images: Arc<Images>,
     attached: Option<Attached>,
     registered: bool,
 }
@@ -222,7 +224,7 @@ struct Attached {
 
 impl GraphicsServer {
     pub(crate) fn new(graphics: Graphics) -> Self {
-        Self { graphics, attached: None, registered: false }
+        Self { graphics, images: Arc::default(), attached: None, registered: false }
     }
 
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
@@ -243,7 +245,7 @@ impl GraphicsServer {
         handle(DriverSession::new(self.graphics.spaces.clone()), call)
     }
     fn display(&mut self, call: &mut Call<'_>) -> Answer {
-        handle(DisplaySession::new(self.graphics.refresh.clone()), call)
+        handle(DisplaySession::new(self.graphics.clone(), self.images.clone()), call)
     }
     fn processor(&mut self, call: &mut Call<'_>) -> Answer {
         handle(GpuSession::new(self.graphics.spaces.clone()), call)
@@ -254,6 +256,86 @@ impl GraphicsServer {
             slots: BTreeMap::new(),
         };
         handle(session, call)
+    }
+
+    fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
+        // What the first word is for is not known.
+        let words = words::<3>(call)?;
+        Out::new().u32(self.images.add_memory(long(&words, 1))?).reply()
+    }
+    fn destroy_memory(&mut self, call: &mut Call<'_>) -> Answer {
+        self.images.remove_memory(call.params().u32()?)?;
+        done()
+    }
+    /// The memory's number, then an address of the caller and a size.
+    fn bind_memory(&mut self, call: &mut Call<'_>) -> Answer {
+        let words = words::<5>(call)?;
+        self.images.bind_own(words[0], call.memory(), (long(&words, 1), long(&words, 3)))?;
+        done()
+    }
+    /// The same, and then a handle of the processor session's 101 and the offset in it, which say it all.
+    fn bind_graphics_memory(&mut self, call: &mut Call<'_>) -> Answer {
+        let words = words::<8>(call)?;
+        let part = (words[5], long(&words, 6), long(&words, 3));
+        self.images.bind_part(words[0], &self.graphics.spaces, part)?;
+        done()
+    }
+
+    /// The description of an image, how many there are, and what comes after that.
+    fn wish<const N: usize>(call: &Call<'_>) -> Result<(Wish, [u32; N]), ResultCode> {
+        let mut params = call.params();
+        let mut wish = Wish::default();
+        let mut rest = [0; N];
+        for word in wish.iter_mut().chain(&mut rest) {
+            *word = params.u32()?;
+        }
+        Ok((wish, rest))
+    }
+    fn image_size(&mut self, call: &mut Call<'_>) -> Answer {
+        let (wish, [count]) = Self::wish(call)?;
+        Out::new().u64(Shape::new(&wish).bytes(count)?).reply()
+    }
+    fn requirements(&mut self, call: &mut Call<'_>) -> Answer {
+        let (wish, [count]) = Self::wish(call)?;
+        let shape = Shape::new(&wish);
+        Out::new().u64(shape.bytes(count)?).u64(shape.alignment).reply()
+    }
+    fn create_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let (wish, [count, memory]) = Self::wish(call)?;
+        Out::new().u32(self.images.add_pool(wish, count, memory)?).reply()
+    }
+    fn destroy_image(&mut self, call: &mut Call<'_>) -> Answer {
+        self.images.remove_pool(call.params().u32()?)?;
+        done()
+    }
+    /// It marks an image as one of a window, which changes nothing here.
+    fn window_image(&mut self, call: &mut Call<'_>) -> Answer {
+        self.images.image(call.params().u32()?)?;
+        done()
+    }
+
+    /// Where the image is mapped, its place in its memory, and its description. The game maps the memory itself.
+    fn describe(&self, id: u32, address: u64) -> Answer {
+        let image = self.images.image(id)?;
+        let mut words = [0; 32];
+        words[0] = 1;
+        words[1..3].copy_from_slice(&image.wish[1..3]);
+        words[4] = image.shape.block_height_log2;
+        words[5] = (image.shape.pitch / 64) as u32;
+        words[8..10].fill(1);
+        words[11] = u32::try_from(image.shape.size).map_err(|_| codes::BAD_SIZE)?;
+        let out = Out::new().u64(address).u64(image.offset);
+        words.into_iter().fold(out, Out::u32).u32(0).reply()
+    }
+    fn query_image(&mut self, call: &mut Call<'_>) -> Answer {
+        self.describe(call.params().u32()?, 0)
+    }
+    /// The image, a word that is not known, and the number of an address space.
+    fn map_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let [id, _, space] = words(call)?;
+        let image = self.images.image(id)?;
+        let at = image.address(&self.graphics.spaces, Some(space)).ok_or(codes::NOT_MAPPED)?.1;
+        self.describe(id, at.0)
     }
 
     fn attach(&mut self, call: &mut Call<'_>) -> Answer {
@@ -313,10 +395,10 @@ impl Interface for GraphicsServer {
         guess(5, "Unknown5", 0, 0, Self::nothing),
         fixed(11, "RegisterClientHandle", 0, 0, Self::register),
         guess(101, "Unknown101", 0, 0, Self::nothing),
-        named(111, "CreateNativeMemory"),
-        named(112, "DestroyNativeMemory"),
+        real(111, "CreateNativeMemory", 12, 4, Self::create_memory),
+        real(112, "DestroyNativeMemory", 4, 0, Self::destroy_memory),
         named(113, "Unknown113"),
-        named(114, "BindNativeMemory"),
+        real(114, "BindNativeMemory", 20, 0, Self::bind_memory),
         fixed(115, "QueryGrantedFeatures", 8, 8, Self::features),
         named(120, "Unknown120"),
         named(121, "Unknown121"),
@@ -341,24 +423,24 @@ impl Interface for GraphicsServer {
         guess(305, "OpenViSession", 8, 0, Self::display),
         named(311, "CreateFeatureImagePool311"),
         named(312, "DestroyFeatureImagePool312"),
-        named(314, "DestroyNativeWindowAliasImagePool"),
-        named(315, "CreateNativeWindowAliasImagePool"),
+        fixed(314, "DestroyNativeWindowAliasImagePool", 4, 0, Self::window_image),
+        fixed(315, "CreateNativeWindowAliasImagePool", 4, 0, Self::window_image),
         named(321, "CreateFeatureImagePool321"),
         named(361, "GetFeatureCpuImageDescriptor361"),
         named(391, "CalculateFeatureImagePoolSize391"),
         fixed(401, "CheckPermission401", 0, 0, Self::nothing),
         fixed(402, "CheckPermission402", 0, 0, Self::nothing),
         fixed(403, "CheckPermission403", 0, 0, Self::nothing),
-        named(423, "BindNativeGpuMemory"),
+        real(423, "BindNativeGpuMemory", 32, 0, Self::bind_graphics_memory),
         named(424, "Unknown424"),
         named(425, "Unknown425"),
-        named(426, "MapNativeImage"),
-        named(427, "UnmapNativeImage"),
-        named(428, "QueryNativeImage"),
-        named(429, "CreateNativeImage"),
-        named(430, "DestroyNativeImage"),
+        guess(426, "MapNativeImage", 12, 148, Self::map_image),
+        fixed(427, "UnmapNativeImage", 4, 0, Self::window_image),
+        guess(428, "QueryNativeImage", 4, 148, Self::query_image),
+        real(429, "CreateNativeImage", 72, 4, Self::create_image),
+        real(430, "DestroyNativeImage", 4, 0, Self::destroy_image),
         fixed(434, "AttachGpuAddressSpace", 4, 0, Self::nothing),
-        named(435, "CalculateNativeImageSize"),
+        real(435, "CalculateNativeImageSize", 68, 8, Self::image_size),
         named(436, "Unknown436"),
         named(461, "Unknown461"),
         named(462, "Unknown462"),
@@ -419,7 +501,7 @@ impl Interface for GraphicsServer {
         fixed(1501, "CheckPermission1501", 0, 0, Self::nothing),
         fixed(1502, "CheckPermission1502", 0, 0, Self::nothing),
         fixed(1503, "CheckPermission1503", 0, 0, Self::nothing),
-        named(1510, "CalculateRequirements"),
+        real(1510, "CalculateRequirements", 68, 16, Self::requirements),
         fixed(1601, "CheckPermission1601", 0, 0, Self::nothing),
         named(1602, "Unknown1602"),
         named(1603, "Unknown1603"),
@@ -601,6 +683,16 @@ mod tests {
         server.fails(kernel, 11, &[], results::UNKNOWN);
         let _: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
         server.gives(kernel, 201, &[], &[]);
+        // Of images that are not there. The other tests of these are with the images.
+        for command in [112, 314, 315, 423, 426, 427, 428, 429, 430] {
+            server.fails(kernel, command, &[0; 72], codes::NOT_THERE);
+        }
+        server.fails(kernel, 114, &[0; 20], codes::BAD_SIZE);
+        server.gives(kernel, 111, &[0; 12], &[1, 0, 0, 0]);
+        // One pixel, in blocks of 128 rows.
+        server.gives(kernel, 435, &[0; 68], &0x2000_u64.to_le_bytes());
+        let sizes = [0x2000_u64, 0x2000].map(u64::to_le_bytes).concat();
+        server.gives(kernel, 1510, &[0; 68], &sizes);
         server.gives(kernel, 115, b"features", b"features");
         for command in PERMISSIONS {
             server.gives(kernel, command, &[], &[]);

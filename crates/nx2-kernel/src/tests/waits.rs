@@ -450,3 +450,32 @@ fn an_owner_is_as_urgent_as_those_that_wait() {
     assert_eq!(got[..2], [30, 1]);
     assert!(got[2..] == [2, 50] || got[2..] == [50, 2], "{got:?}");
 }
+
+/// A thread that asked not to be interrupted keeps its core from a more urgent one, until it says that it is done.
+#[test]
+fn a_thread_that_must_not_be_interrupted_keeps_its_core() {
+    // STRH and LDRH of the count and the flag in the thread's storage, which X25 has.
+    let (count, flag) = (0x7900_0000 | 0x80 << 10 | 25 << 5, 0x7940_0000 | 0x81 << 10 | 25 << 5);
+    let mut program = Program::new();
+    let skip = program.hole(B);
+    let entry = program.here();
+    program.ask(0xb, &[1_000_000]).put(9, SHARED).put(10, 1).store_word(10, 9).svc(0xa);
+    program.fill(skip);
+    program.word(0xd53b_d060 | 25).put(24, 1).word(count | 24);
+    program.ask(8, &[0, entry, 0, 0, 30, 0]).copy(0, 1).svc(9);
+    // Until the flag is there, or for too long.
+    program.put(23, 50_000_000);
+    let again = program.here();
+    program.word(flag | 22);
+    let seen = program.hole(if_not_zero(22));
+    program.subtract(23, 23, 1).branch(0xb500_0000 | 23, again);
+    program.fill(seen);
+    program.save(22).put(23, 1_000_000);
+    let again = program.here();
+    program.subtract(23, 23, 1).branch(0xb500_0000 | 23, again);
+    save_shared(&mut program, SHARED);
+    program.word(count | 31).svc(0x36);
+    save_shared(&mut program, SHARED);
+    program.word(flag | 22).save(22);
+    assert_eq!(ends(&mut program, "pinned"), [1, 0, 1, 0]);
+}

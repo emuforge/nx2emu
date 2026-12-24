@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod no_gpu;
+mod spaces;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use nx2_services::Console;
 use nx2_types::{COUNTER_HZ, Clock};
 
 pub use nx2_formats::{OpenError, Title, open, verify};
-pub use nx2_kernel::{Stopped, Trace};
+pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 
 /// How a machine is started.
 #[derive(Default)]
@@ -27,6 +28,8 @@ pub struct Options {
     pub trace: Option<Trace>,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
+    /// Makes the processor's cores. Without it, they are the interpreter.
+    pub cpu: Option<CpuFactory>,
 }
 
 /// A console with a game in it.
@@ -56,7 +59,8 @@ impl Machine {
         let temporary = options.saves.is_none().then(|| Temporary(std::env::temp_dir().join(name)));
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
         let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
-        let gpu = no_gpu::NoGpu::new(clock.clone());
+        let memory = PhysicalMemory::new(MEMORY_SIZE);
+        let gpu = no_gpu::NoGpu::new(clock.clone(), memory.clone());
         let wanted = gpu.wanted.clone();
         let services = Console::new(nx2_services::Config {
             gpu: Arc::new(gpu),
@@ -68,8 +72,10 @@ impl Machine {
             strict: options.strict,
         });
         let mut kernel = Kernel::new(Config {
-            memory: PhysicalMemory::new(MEMORY_SIZE),
-            cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
+            memory,
+            cpu: options.cpu.unwrap_or_else(|| {
+                Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock)))
+            }),
             services: Box::new(services),
             clock,
             strict: options.strict,

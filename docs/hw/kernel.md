@@ -68,6 +68,12 @@ before the look or after the wait has begun, and none is lost.
 Something outside of the kernel, such as the graphics processor, signals an event without that lock. It leaves the
 event's number for core 0 and wakes that core.
 
+### Threads that must not be interrupted
+A thread counts at 0x100 of its storage (16 bits) how often it asked not to be interrupted. When its core would go to another thread at an interruption
+while the count is not zero, the kernel leaves it the core and writes 1 to the 16 bits at 0x102. The thread calls `SynchronizePreemptionState` when it is
+done: the flag becomes 0 and the core is free for others. If the thread waits meanwhile, its core does nothing. The kernel here only does this
+when another thread is due. The console and Lichii do it at any interruption, so the program makes the call more often there.
+
 ## Messages
 
 A thread writes a message into its own storage, or into a buffer, and `SendSyncRequest` gives it to the service of
@@ -92,7 +98,7 @@ then makes the same system call again.
 - **Memory:** `SetHeapSize`, `SetMemoryPermission`, `SetMemoryAttribute`, `SetGpuMemoryAttribute`, `MapMemory`,
   `UnmapMemory`, `MapPhysicalMemory`, `UnmapPhysicalMemory`, `QueryMemory`, `MapSharedMemory`, `UnmapSharedMemory`,
   `CreateTransferMemory`.
-- **Threads:** `CreateThread`, `StartThread`, `ExitThread`, `SleepThread`, priorities, core masks, `GetThreadId`,
+- **Threads:** `SynchronizePreemptionState`, `CreateThread`, `StartThread`, `ExitThread`, `SleepThread`, priorities, core masks, `GetThreadId`,
   `GetCurrentProcessorNumber`, `GetSystemTick`.
 - **Waiting:** `ArbitrateLock`, `ArbitrateUnlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`,
   `WaitForAddress`, `SignalToAddress`, `WaitSynchronization`, `CancelSynchronization`, `CreateEvent`, `SignalEvent`,
