@@ -58,12 +58,19 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
 - Tests have instructions with results worked out by hand, published values for CRC, AES and SHA, and comparisons with
   the host's arithmetic.
 - `cargo run --release -p nx2-cpu --example speed` measures the interpreter with a small loop.
-
 - **Order between threads:** 26 small programs (`crates/nx2-jit/tests/litmus`) run on two to four threads. Which results
-  are allowed is read from Arm's own model, `aarch64.cat` in herdtools7. The interpreter shows none that is not allowed
-  in 25 of them, and is stricter than Arm: a load never overtakes a store. **The 26th is a known difference:** STXR
-  works after another thread has stored the same value that was there. On an Arm processor it fails. A program sees
-  this only when it relies on STXR to notice a value that has changed and changed back.
+  are allowed is read from Arm's own model, `aarch64.cat` in herdtools7. In 25 of them the interpreter shows none that
+  is not allowed (20,000 rounds each). A load never overtakes a store in it, which is stricter than Arm.
+  **The 26th is a known difference:** STXR works after another thread has stored the same value that was there, and on
+  an Arm processor it fails.
+- **The same programs on an Apple M2**, up to 2,000,000 rounds each, showed no result that the table forbids, and STXR
+  failed every time in the 26th. Of the surprising results that are allowed, it showed those of store buffering (2% to
+  10% of the rounds), and never those of plain message passing, load buffering or IRIW. So nothing shows yet that the
+  test would see these.
+- **Blocks for a recompiler:** `cargo run --release -p nx2-jit --example probe` runs 2,000 made blocks in the interpreter
+  and in a first translator with Cranelift, and compares registers, flags, memory and exits. The `blocks` example counts
+  what a game's start runs and records its most frequent blocks as further input. Such a file has the game's code, and
+  never goes into the repository. Blocks that end with a memory fault are not compared yet, nor are vector registers.
 
 ### One instruction at a time, against something else
 
