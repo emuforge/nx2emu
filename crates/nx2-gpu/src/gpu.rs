@@ -7,7 +7,7 @@ use std::ops::{AddAssign, Range, Sub};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use nx2_types::GpuVa;
+use nx2_types::{Fence, GpuVa};
 
 use crate::classes::{Class, METHODS};
 use crate::counters::Counters;
@@ -19,7 +19,7 @@ use crate::renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, IndexFormat, Query, QueryKind,
     Renderer,
 };
-use crate::space::{Memory, Space};
+use crate::space::{Memory, SYNCPOINT_PAGE, Space};
 use crate::state::{Bound, Constants, GROUPS, SLOTS, State, groups};
 use crate::trace::{Submit, words};
 
@@ -177,8 +177,23 @@ impl Default for Macros {
     }
 }
 
+/// Command lists of a console that runs. Their words are in memory.
+#[derive(Default)]
+pub(crate) struct Work {
+    pub channel: u32,
+    pub entries: Vec<u64>,
+    /// They start when all of these are reached.
+    pub wait: Vec<Fence>,
+    /// Syncpoints that go up once they are done, and by how much.
+    pub raise: Vec<(u32, u32)>,
+    pub number: u64,
+}
+
 struct Queued {
     submit: Submit,
+    wait: Vec<Fence>,
+    raise: Vec<(u32, u32)>,
+    number: u64,
     /// The next entry.
     entry: usize,
     prefetched: bool,
@@ -309,6 +324,8 @@ pub struct Shared {
     groups: Vec<Dirty>,
     /// The renderer has work that nobody waited for.
     busy: bool,
+    /// And it was told to start it.
+    sent: bool,
 }
 
 impl Shared {
@@ -333,6 +350,10 @@ impl Shared {
             let flush = |place, part: Range<usize>| self.renderer.flush(place, part.len() as u64);
             self.memory.parts(space, GpuVa(at), out.len(), flush);
         }
+        if let Some(page) = space.syncpoints() {
+            let value = |id| self.syncpoints.value(id);
+            return self.memory.read(space, GpuVa(at), out) | fill(page, at, out, value);
+        }
         self.memory.read(space, GpuVa(at), out)
     }
 
@@ -343,7 +364,7 @@ impl Shared {
 
     /// Writes in order with the renderer's work.
     fn write(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
-        self.busy = true;
+        (self.busy, self.sent) = (true, false);
         let put = |place, part: Range<usize>| self.renderer.inline_write(place, &data[part]);
         let mapped = self
             .spaces
@@ -405,7 +426,7 @@ impl Shared {
         who: &str,
     ) {
         self.counts.releases += 1;
-        self.busy = true;
+        (self.busy, self.sent) = (true, false);
         let place = self.spaces.get(&space).and_then(|space| self.memory.find(space, GpuVa(at)));
         match place {
             Some((Some(address), left, _)) if left >= size as u64 * 4 => {
@@ -424,9 +445,21 @@ impl Shared {
         if id >= SYNCPOINTS {
             return self.unknown(format!("syncpoint {id}, which there is not"));
         }
-        self.busy = true;
         let syncpoints = self.syncpoints.clone();
-        self.renderer.fence(Box::new(move || syncpoints.increment(id)));
+        self.fence(Box::new(move || syncpoints.increment(id)));
+    }
+
+    /// Calls `f` when the work before is done.
+    pub(crate) fn fence(&mut self, f: Box<dyn FnOnce() + Send>) {
+        (self.busy, self.sent) = (true, false);
+        self.renderer.fence(f);
+    }
+
+    /// Has the renderer start what it was given.
+    pub(crate) fn submit(&mut self) {
+        if self.busy && !std::mem::replace(&mut self.sent, true) {
+            self.renderer.submit();
+        }
     }
 
     /// Waits until all of the renderer's work is done. Whether there was any.
@@ -441,6 +474,19 @@ impl Shared {
         let _ = wait.recv();
         true
     }
+}
+
+/// Puts the values of syncpoints where a read touches their page. Whether it did.
+fn fill(page: GpuVa, at: u64, out: &mut [u8], value: impl Fn(u32) -> u32) -> bool {
+    let page = page.0..page.0 + SYNCPOINT_PAGE;
+    let mut any = false;
+    for (at, byte) in (at..).zip(out).filter(|(at, _)| page.contains(at)) {
+        let offset = at - page.start;
+        let id = (offset / 4) as u32;
+        let value = if id < SYNCPOINTS { value(id) } else { 0 };
+        (*byte, any) = (value.to_le_bytes()[(offset % 4) as usize], true);
+    }
+    any
 }
 
 /// Channels, and what they work on.
@@ -473,6 +519,7 @@ impl Gpu {
             macros: Default::default(),
             groups: groups(),
             busy: false,
+            sent: false,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -484,9 +531,26 @@ impl Gpu {
 
     /// Queues command lists. `false` when there is no such channel.
     pub fn submit(&mut self, submit: Submit) -> bool {
+        self.push(submit, Work::default())
+    }
+
+    /// The same for a console that runs.
+    pub(crate) fn queue(&mut self, mut work: Work) -> bool {
+        let (channel, entries) = (work.channel.cast_signed(), std::mem::take(&mut work.entries));
+        self.push(Submit { channel, entries, ..Submit::default() }, work)
+    }
+
+    fn push(&mut self, submit: Submit, Work { wait, raise, number, .. }: Work) -> bool {
         let Some(channel) = self.channels.get_mut(&submit.channel) else { return false };
-        channel.queue.push_back(Queued { submit, entry: 0, prefetched: false, fresh: false });
+        let (entry, prefetched, fresh) = (0, false, false);
+        channel.queue.push_back(Queued { submit, wait, raise, number, entry, prefetched, fresh });
         true
+    }
+
+    /// The number of the oldest work of a space that is not done.
+    pub(crate) fn oldest(&self, space: u32) -> Option<u64> {
+        let channels = self.channels.values().filter(|channel| channel.space == space);
+        channels.filter_map(|channel| Some(channel.queue.front()?.number)).min()
     }
 
     /// Runs all channels until each is done or waits for something that no other channel does.
@@ -505,9 +569,7 @@ impl Gpu {
                 break;
             }
         }
-        if self.shared.busy {
-            self.shared.renderer.submit();
-        }
+        self.shared.submit();
     }
 
     /// Puts a part of a recorded state back. The kinds and their contents are Lichii's (`docs/hw/graphics.md`).
@@ -633,7 +695,7 @@ impl Context<'_> {
     fn met(&mut self, hold: Hold) -> bool {
         match hold {
             Hold::Syncpoint { id, value } => {
-                nx2_types::Fence { id, value }.reached(self.shared.syncpoints.value(id))
+                Fence { id, value }.reached(self.shared.syncpoints.value(id))
             }
             Hold::Memory { at, how, payload, wide } => {
                 let mut bytes = [0; 8];
@@ -701,11 +763,17 @@ impl Context<'_> {
     }
 
     fn next_entry(&mut self) -> bool {
+        // What is drawn belongs to the lists before the next.
+        self.hand_on();
         let channel = &mut *self.channel;
         let behind = channel.entry.map(|entry| entry + channel.words.len() as u64 * 4);
         (channel.at, channel.entry) = (0, None);
         channel.words.clear();
         let Some(queued) = channel.queue.front_mut() else { return false };
+        if let Some(Fence { id, value }) = queued.wait.pop() {
+            channel.hold = Some(Hold::Syncpoint { id, value });
+            return true;
+        }
         if queued.entry == 0 && !queued.prefetched {
             self.shared.counts.submits += 1;
         }
@@ -716,6 +784,9 @@ impl Context<'_> {
         }
         let index = queued.entry;
         let Some(&entry) = queued.submit.entries.get(index) else {
+            for (id, count) in std::mem::take(&mut queued.raise) {
+                (0..count).for_each(|_| self.shared.increment(id));
+            }
             channel.queue.pop_front();
             return true;
         };
@@ -779,7 +850,7 @@ impl Context<'_> {
         f: impl FnOnce(&mut dyn Renderer, &mut dyn EngineState) -> R,
     ) -> R {
         let Self { shared, channel } = self;
-        shared.busy = true;
+        (shared.busy, shared.sent) = (true, false);
         let mut all = Dirty::ALL;
         let mut state = State {
             registers: &channel.registers[class as usize],
@@ -810,7 +881,7 @@ impl Context<'_> {
     }
 
     fn wait_for_idle(&mut self) {
-        self.shared.busy = true;
+        (self.shared.busy, self.shared.sent) = (true, false);
         self.shared.renderer.wait_for_idle();
     }
 

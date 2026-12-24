@@ -96,3 +96,40 @@ impl Syncpoints for Counters {
         self.state().calls.remove(&call).is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn a_fence_is_heard_once_and_after_the_watcher() {
+        let counters = Counters::default();
+        let id = counters.allocate().unwrap();
+        assert_ne!(id, 0);
+        let (seen, heard) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let watched = seen.clone();
+        counters.watch(Some(Arc::new(move |_, value| watched.store(value, Ordering::Relaxed))));
+        let call = |value| {
+            let (seen, heard) = (seen.clone(), heard.clone());
+            counters.on_reached(
+                Fence { id, value },
+                Box::new(move || {
+                    assert!(seen.load(Ordering::Relaxed) >= value);
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+        };
+        let (first, second, third) = (call(0), call(2), call(2));
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        assert!(!counters.cancel(first) && counters.cancel(third));
+        counters.increment(id);
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        counters.increment(id);
+        counters.increment(id);
+        assert_eq!((heard.load(Ordering::Relaxed), counters.value(id)), (2, 3));
+        assert!(!counters.cancel(second));
+    }
+}

@@ -6,6 +6,7 @@
 
 pub mod classes;
 mod counters;
+mod front;
 pub mod gpu;
 pub mod mme;
 mod null;
@@ -19,6 +20,7 @@ mod state;
 pub mod trace;
 
 pub use counters::Counters;
+pub use front::{FrontEnd, Refresh};
 pub use null::{Call, NullRenderer};
 pub use port::{
     GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SpaceKind, SubmitError, Syncpoints,
