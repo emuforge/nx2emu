@@ -11,3 +11,4 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 - [Saves](saves.md): how they are kept, and what a commit does
 - [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked
 - [The kernel](kernel.md): memory, threads and system calls
+- [The graphics card](graphics-card.md): how the host's card is used, targets and clears, and memory by address
