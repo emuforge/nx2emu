@@ -13,6 +13,7 @@ use super::*;
 
 mod astc;
 mod astc_model;
+mod copies;
 mod draws;
 mod holes;
 mod samplers;
