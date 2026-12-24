@@ -8,7 +8,6 @@ use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
 use crate::gpu::Error;
-use crate::memory::Purpose;
 use crate::record::{Buffer, Garbage, Recorder};
 use crate::sparse::Place;
 use crate::targets::Piece;
@@ -178,9 +177,7 @@ impl Blocks {
                 copies.push((PAddr(at), from, copy));
             }
         }
-        use vk::BufferUsageFlags as U;
-        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
-        let own = recorder.buffer(size.next_multiple_of(PIECE), usage, Purpose::Card)?;
+        let own = recorder.scratch(size.next_multiple_of(PIECE))?;
         let written = written();
         Ok(Some(Self {
             buffer: own.handle,
@@ -203,19 +200,17 @@ impl Blocks {
         bytes: u64,
         copy: impl FnOnce(&mut Recorder, vk::Buffer) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        use vk::BufferUsageFlags as U;
         let gpu = recorder.gpu.clone();
         let mut program = std::mem::take(&mut recorder.tiler);
         let made = program.make(&gpu, PROGRAM);
         recorder.tiler = program;
         made?;
-        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
-        let rows = recorder.buffer(bytes, usage, Purpose::Card)?;
+        let rows = recorder.scratch(bytes)?;
         let handle = rows.handle;
-        recorder.retire(Garbage::Buffer(rows));
+        recorder.retire(Garbage::Scratch(rows));
         let pieces = match self.own {
             Some((own, pieces)) => {
-                recorder.retire(Garbage::Buffer(own));
+                recorder.retire(Garbage::Scratch(own));
                 pieces
             }
             None => Vec::new(),

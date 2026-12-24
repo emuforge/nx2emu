@@ -9,7 +9,6 @@ use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu};
-use crate::memory::Purpose;
 use crate::record::{Garbage, Recorder};
 use crate::sparse::Place;
 use crate::tiles::{Rect, Tiles};
@@ -243,13 +242,10 @@ impl Part<'_> {
 
 /// A buffer for the commands that are recorded now.
 fn plain_buffer(recorder: &mut Recorder, size: u64) -> Result<vk::Buffer, Error> {
-    let usage = vk::BufferUsageFlags::TRANSFER_SRC
-        | vk::BufferUsageFlags::TRANSFER_DST
-        | vk::BufferUsageFlags::STORAGE_BUFFER;
-    let buffer = recorder.buffer(size, usage, Purpose::Card)?;
+    let buffer = recorder.scratch(size)?;
     let handle = buffer.handle;
     recorder.commands()?;
-    recorder.retire(Garbage::Buffer(buffer));
+    recorder.retire(Garbage::Scratch(buffer));
     Ok(handle)
 }
 

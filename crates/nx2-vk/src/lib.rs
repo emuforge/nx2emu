@@ -395,6 +395,9 @@ impl Inner {
     /// Drops images that were not used for some time when the card's memory gets scarce, or when it `is_full`. The base is
     /// Lichii's `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
     fn collect(&mut self, is_full: bool) -> Result<(), Error> {
+        if is_full {
+            self.recorder.drop_spare();
+        }
         let taken = self.recorder.memory.taken;
         let (age, limit) = match self.limits {
             _ if is_full => (1, self.limits[0].min(taken / 4 * 3)),
