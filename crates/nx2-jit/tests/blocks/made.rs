@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext, decode, patterns};
-use nx2_jit::{Jit, unsure_flags};
+use nx2_jit::{Counts, Jit, unsure_flags};
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAGE_SIZE, PAddr, VAddr};
 
@@ -444,6 +444,7 @@ struct Pair {
     space: AddressSpace,
     interpreter: Interpreter,
     jit: Box<dyn Cpu>,
+    counts: Arc<Counts>,
 }
 
 impl Pair {
@@ -454,12 +455,13 @@ impl Pair {
             interpreter: Interpreter::new(space.clone(), Arc::new(Still)),
             jit: jit.core(&space, Arc::new(Still)),
             space,
+            counts: jit.counts(),
         }
     }
 
     /// Runs the first `count` instructions in both, and names what is not the same.
     fn differences(&mut self, block: &Block, count: usize) -> Vec<&'static str> {
-        let run = |cpu: &mut dyn Cpu| {
+        let run = |cpu: &mut dyn Cpu, budget: u64| {
             fill(&self.space, &block.pages);
             // So that a shorter one is a block too.
             let end = VAddr(block.before.pc + 4 * count as u64);
@@ -468,13 +470,19 @@ impl Pair {
             }
             cpu.invalidate(VAddr(block.before.pc), 4 * count as u64 + 4);
             let mut t = block.before.clone();
-            // With the BRK, as generated code only starts a block that it may do to its end.
-            let exit = cpu.run(&mut t, count as u64 + 1);
+            let exit = cpu.run(&mut t, budget);
             (exit, t, content(&self.space))
         };
-        let (exit, expected, memory) = run(&mut self.interpreter);
-        let (other_exit, t, other_memory) = run(&mut *self.jit);
+        // With the BRK, as generated code only starts a block that it may do to its end. Behind a jump it can stop early.
+        let budget = count as u64 + 1;
+        let before = self.counts.instructions();
+        let (other_exit, t, other_memory) = run(&mut *self.jit, budget);
+        let done = self.counts.instructions() - before;
+        let early = other_exit == Exit::Preempted;
+        let (exit, expected, memory) =
+            run(&mut self.interpreter, if early { done } else { budget });
         [
+            ("the count", !early || (1..=budget).contains(&done) && done + 63 >= budget),
             ("the exit", exit == other_exit),
             ("PC", t.pc == expected.pc),
             ("X", t.x == expected.x),
