@@ -40,6 +40,7 @@ mod prepo;
 mod saves;
 mod set;
 mod sm;
+mod sound;
 mod spaces;
 #[cfg(test)]
 mod testing;
@@ -165,11 +166,20 @@ impl Console {
         let pads = hid::Pads::new();
         graphics.refresh.add((crate::framework::token(), u32::MAX), Arc::new(pads.clone()));
         let controllers = pads.clone();
+        let sound = sound::Sound::new(graphics.refresh.clone());
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         ports
             .register("hid", move |_| hid::Controllers(controllers.clone()))
             .expect("each name is registered once");
+        let client = sound.clone();
+        ports
+            .register("aud:u", move |_| sound::AudioClient(client.clone()))
+            .expect("each name is registered once");
+        ports
+            .register("audren:u", move |_| sound::RendererManager(sound.clone()))
+            .expect("each name is registered once");
+        ports.register("hwopus", |_| sound::OpusDecoders).expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
             ports,
