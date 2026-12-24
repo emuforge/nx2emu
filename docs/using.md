@@ -9,7 +9,7 @@ nx2emu opens `.nx` and `.nup` files. The file is only read. No firmware, key fil
 
 Until the game's first picture the window shows the game's name, the seconds since the start, and how many programs were
 compiled for the graphics card. The game waits for each program that it uses for the first time. When one takes more than two
-seconds, the window says so in place of the last picture. The graphics driver keeps its part of this work on disk, where it
+seconds, a line under the last picture says so. The graphics driver keeps its part of this work on disk, where it
 has a cache.
 
 | Option | Effect |
