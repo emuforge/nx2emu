@@ -522,24 +522,29 @@ impl Context<'_> {
         let id = self.channel.id;
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
         let (mut target, mut is_cached, mut is_written) = (0, false, false);
+        let place = runs.whole(size * 4);
+        let mut is_newer = false;
         for (place, part) in runs {
             let size = part.len() as u64;
             target = split.writes.list_target(place, size).max(target);
             is_written |= split.view.may_be_gpu_written(place, size);
-            is_cached |= split.view.may_be_newer_for_lists(place, size)
-                || split.view.may_hold_images(place, size)
-                || split.view.may_hold_reports(place, size);
+            is_newer |= split.view.may_be_newer_for_lists(place, size);
+            is_cached |=
+                split.view.may_hold_images(place, size) || split.view.may_hold_reports(place, size);
         }
         let ran = split.ring.ran(target);
-        if is_cached
-            && ran
-            && is_new
-            && let Some(words) = self.take_list_words(at, size)
-        {
-            return FrontList::Words(words);
+        if is_newer && !is_cached && ran {
+            let words = place.and_then(|place| split.kept_list(place, size));
+            let words = words.or_else(|| match is_new {
+                true => self.take_list_words(at, size),
+                false => None,
+            });
+            if let Some(words) = words {
+                return FrontList::Words(words);
+            }
         }
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
-        if is_cached || !ran {
+        if is_newer || is_cached || !ran {
             let slot = ListSlot::default();
             let read =
                 ListRead { channel: id, at, size, is_copied, slot: slot.clone(), tick: None };

@@ -27,11 +27,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub(crate) use back::{BackState, ListSlot};
+use back::{LIST_PAGE, ListPages};
 pub(crate) use elsewhere::Elsewhere;
 pub(crate) use front::{ChannelFront, FrontList};
 
 use crate::gpu::{Context, Counts, Gpu};
-use crate::memory_manager::{GPUVAddr, MemoryManager};
+use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::nx2::Semaphores;
 use crate::port::Syncpoints;
 use crate::queued::Queue;
@@ -101,6 +102,7 @@ pub(crate) struct Split {
     pub writes: Writes,
     /// What the front may ask of the renderer's caches itself.
     pub view: Arc<dyn View>,
+    pages: ListPages,
     notes: Arc<Mutex<Notes>>,
     /// The front's.
     pub waits: Waits,
@@ -128,7 +130,8 @@ impl Split {
         let Some(view) = renderer.view() else { return Err(renderer) };
         let notes = Arc::<Mutex<Notes>>::default();
         let gpu = Gpu::back(memory, syncpoints, renderer, semaphores);
-        let state = BackState::new(gpu, notes.clone(), ending);
+        let pages = ListPages::default();
+        let state = BackState::new(gpu, view.clone(), pages.clone(), notes.clone(), ending);
         let (ring, back) = ring::ring();
         let thread = std::thread::Builder::new()
             .name("draws".to_owned())
@@ -139,6 +142,7 @@ impl Split {
             _thread: Joined(Some(thread)),
             writes: Writes::default(),
             view,
+            pages,
             notes,
             waits: Waits::default(),
             back_waits: Waits::default(),
@@ -148,6 +152,17 @@ impl Split {
     /// The back does `f` with the channel that the entries before were for.
     pub fn defer(&mut self, f: impl FnOnce(&mut Context<'_>) + Send + 'static) {
         self.ring.defer(move |back| _ = back.context(f));
+    }
+
+    /// `count` words at `place` in a page that the card wrote, as the back read it. `None` when it did not, or when the page was
+    /// written again.
+    fn kept_list(&self, place: DAddr, count: usize) -> Option<Vec<u32>> {
+        let page = place & !(LIST_PAGE - 1);
+        let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept =
+            pages.get(&page).filter(|kept| kept.writes == self.view.list_page_writes(page))?;
+        let from = (place - page).checked_sub(kept.begin.into())? as usize;
+        Some(crate::trace::words(kept.bytes.get(from..from + count * 4)?))
     }
 
     /// Notes what the entry before writes. The mappings are those of its channel.

@@ -3965,6 +3965,7 @@ impl BufferCache {
             let entry = self.nx2_list_pages.entry(page_addr).or_default();
             entry.writes += 1;
             nx2::nx2_set_command_list_page_synced(page_addr, false);
+            nx2::nx2_note_command_list_page_write(page_addr);
             if !collect && !entry.draw_written {
                 entry.draw_written = true;
                 eprintln!(
@@ -4105,6 +4106,21 @@ impl BufferCache {
         Nx2ListRead::Copied
     }
 
+    /// The bytes that the current copy of a page has, once the host GPU made it, and where in the
+    /// page they begin.
+    pub fn nx2_list_page_copy(&self, runtime: &Runtime<'_>, page: DAddr) -> Option<(u32, Vec<u8>)> {
+        let entry = self.nx2_list_pages.get(&page)?;
+        let copy = entry.copy.as_ref()?;
+        if entry.copy_writes != entry.writes
+            || entry.synced_writes == entry.writes
+            || !runtime.is_free(entry.copy_tick)
+        {
+            return None;
+        }
+        let part = entry.copy_begin as usize..entry.copy_end as usize;
+        Some((entry.copy_begin, copy.mapped_span()[part].to_vec()))
+    }
+
     /// The front flushed the page: guest memory holds it.
     pub fn nx2_note_list_synced(&mut self, page: DAddr) {
         let entry = self.nx2_list_pages.entry(page).or_default();
@@ -4140,8 +4156,9 @@ impl BufferCache {
             return;
         }
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
-            if let Some(entry) = self.nx2_list_pages.get_mut(&(page << nx2::NX2_WRITTEN_PAGE_BITS))
-            {
+            let page = page << nx2::NX2_WRITTEN_PAGE_BITS;
+            nx2::nx2_note_command_list_page_write(page);
+            if let Some(entry) = self.nx2_list_pages.get_mut(&page) {
                 let synced = entry.synced_writes == entry.writes;
                 entry.writes += 1;
                 if synced {

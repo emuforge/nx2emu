@@ -64,6 +64,19 @@ pub fn nx2_mark_command_list_page(device_address: u64) {
     }
 }
 
+/// Goes up with each write to the command list pages that share an entry, by the GPU or the guest.
+static COMMAND_LIST_PAGE_WRITES: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+pub fn nx2_note_command_list_page_write(device_address: u64) {
+    nx2_command_list_page_writes(device_address).fetch_add(1, Ordering::Release);
+}
+
+/// While this stays the same, what was read of the page is current.
+#[must_use]
+pub fn nx2_command_list_page_writes(device_address: u64) -> &'static AtomicU64 {
+    &COMMAND_LIST_PAGE_WRITES[(device_address >> NX2_WRITTEN_PAGE_BITS) as usize % 4096]
+}
+
 /// Notes whether guest memory holds the lists of a page.
 pub fn nx2_set_command_list_page_synced(device_address: u64, is_synced: bool) {
     let page = device_address >> NX2_WRITTEN_PAGE_BITS;

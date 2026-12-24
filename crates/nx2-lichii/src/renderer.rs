@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -31,8 +31,8 @@ use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::{
-    nx2_is_gpu_written, nx2_mark_command_list_page, nx2_may_be_gpu_written,
-    nx2_may_list_page_be_newer,
+    nx2_command_list_page_writes, nx2_is_gpu_written, nx2_mark_command_list_page,
+    nx2_may_be_gpu_written, nx2_may_list_page_be_newer,
 };
 use crate::cache_types::{DAddr, GPUVAddr};
 use crate::common::settings;
@@ -665,6 +665,10 @@ impl View for CacheView {
         nx2_may_list_page_be_newer(addr, size)
     }
 
+    fn list_page_writes(&self, page: DAddr) -> u64 {
+        nx2_command_list_page_writes(page).load(Ordering::Acquire)
+    }
+
     fn acquire_list_slot(&self) -> Option<u32> {
         self.slots.as_ref()?.acquire()
     }
@@ -957,6 +961,10 @@ impl Renderer for VulkanRenderer {
             past_sync,
             pending_tick,
         )
+    }
+
+    fn gpu_written_command_list_page(&mut self, page: DAddr) -> Option<(u32, Vec<u8>)> {
+        self.inner().renderer.rasterizer.gpu_written_command_list_page(page)
     }
 
     fn is_gpu_tick_done(&mut self, tick: u64) -> bool {

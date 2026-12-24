@@ -224,6 +224,7 @@ impl Nx2ListSlots {
         src_offset: u64,
         count: u32,
         slot: u32,
+        is_wide: bool,
     ) {
         if src == vk::Buffer::null() || slot >= SLOT_COUNT || count == 0 || count > SLOT_WORDS {
             return;
@@ -234,9 +235,10 @@ impl Nx2ListSlots {
         self.copies.clear();
         self.copies.push(buffer_copy(src_offset, base, u64::from(count) * 4));
         if count == SLOT_WORDS {
-            // The grid as a dispatch takes it: height and depth are 16 bits. The upper halves of
-            // their words in the slot stay 0 from the fill (prepare).
-            self.copies.push(buffer_copy(src_offset, dispatch, 4));
+            // The grid as a dispatch takes it: height and depth are 16 bits, and the width where
+            // the device takes no more. The upper halves of their words in the slot stay 0 from
+            // the fill (prepare).
+            self.copies.push(buffer_copy(src_offset, dispatch, if is_wide { 4 } else { 2 }));
             self.copies.push(buffer_copy(src_offset + 4, dispatch + 4, 2));
             self.copies.push(buffer_copy(src_offset + 8, dispatch + 8, 2));
         }

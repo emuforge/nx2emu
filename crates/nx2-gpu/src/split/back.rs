@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,14 +13,31 @@ use super::ring::{Back, Batch, Entry, Next};
 use crate::classes::Class;
 use crate::gpu::{Context, Gpu};
 use crate::gpu_written_lists::ListWords;
-use crate::memory_manager::GPUVAddr;
+use crate::memory_manager::{DAddr, GPUVAddr};
 use crate::nx2_fast_draw::{self, Reason};
+use crate::renderer::View;
 
 /// How long the back sleeps at most while the card has work that somebody waits for: only asking tells that it is done.
 const LOOK_AGAIN: Duration = Duration::from_micros(50);
 
 /// The words of a list, once they are known. `None` in it is that the copy from when the list was handed in is right.
 pub(crate) type ListSlot = Arc<Mutex<Option<Option<ListWords>>>>;
+
+/// What the back read of pages that the card writes lists into, by their places, for the next lists in them.
+pub(crate) type ListPages = Arc<Mutex<HashMap<DAddr, ListPage>>>;
+
+pub(crate) struct ListPage {
+    /// [`crate::renderer::View::list_page_writes`] when it was read.
+    pub writes: u64,
+    /// Where in the page `bytes` begin.
+    pub begin: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// A page of lists.
+pub(super) const LIST_PAGE: u64 = 0x1000;
+/// Pages are forgotten when there are more.
+const LIST_PAGES: usize = 512;
 
 /// A command list that the front waits for.
 pub(crate) struct ListRead {
@@ -40,14 +58,22 @@ pub(crate) struct BackState {
     /// The channel that entries are for.
     current: i32,
     lists: Vec<ListRead>,
+    pages: ListPages,
+    view: Arc<dyn View>,
     notes: Arc<Mutex<Notes>>,
     /// Methods are left out once it is set.
     ending: Arc<AtomicBool>,
 }
 
 impl BackState {
-    pub fn new(gpu: Gpu, notes: Arc<Mutex<Notes>>, ending: Arc<AtomicBool>) -> Self {
-        Self { gpu, current: 0, lists: Vec::new(), notes, ending }
+    pub fn new(
+        gpu: Gpu,
+        view: Arc<dyn View>,
+        pages: ListPages,
+        notes: Arc<Mutex<Notes>>,
+        ending: Arc<AtomicBool>,
+    ) -> Self {
+        Self { gpu, current: 0, lists: Vec::new(), pages, view, notes, ending }
     }
 
     pub fn run(mut self, mut ring: Back<Self>) {
@@ -163,9 +189,34 @@ impl BackState {
             Some(answer) => answer,
             None => Some(ListWords::Unmapped),
         };
+        if let Some(place) = self.place_of(read.channel, at) {
+            self.keep_page(place & !(LIST_PAGE - 1));
+        }
         *read.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
         self.gpu.shared.semaphores.wake();
         true
+    }
+
+    fn place_of(&mut self, channel: i32, at: GPUVAddr) -> Option<DAddr> {
+        self.context_of(channel, |context| context.gpu_memory().gpu_to_cpu_address(at))?
+    }
+
+    /// Lets the front read a page that the card wrote.
+    fn keep_page(&mut self, page: DAddr) {
+        let writes = self.view.list_page_writes(page);
+        let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        if pages.get(&page).is_some_and(|known| known.writes == writes) {
+            return;
+        }
+        match self.gpu.shared.renderer.gpu_written_command_list_page(page) {
+            Some((begin, bytes)) => {
+                if pages.len() >= LIST_PAGES {
+                    pages.clear();
+                }
+                pages.insert(page, ListPage { writes, begin, bytes });
+            }
+            None => _ = pages.remove(&page),
+        }
     }
 
     /// Lets the front have the counts, and what was not understood.

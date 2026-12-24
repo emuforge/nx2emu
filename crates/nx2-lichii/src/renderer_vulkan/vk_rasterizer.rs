@@ -38,6 +38,7 @@ use crate::buffer_cache::nx2::{
     G_NX2_HAS_COMMAND_LIST_PAGES, nx2_is_command_list_page, nx2_may_be_gpu_written,
 };
 use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
+use crate::buffer_cache::nx2_list_indirect::placeholder_word;
 use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::alignment::u64::{align_down, align_up};
@@ -4238,6 +4239,11 @@ impl RasterizerVulkan {
         }
     }
 
+    /// The current copy of a command list page, for a front that reads several lists of it.
+    pub fn gpu_written_command_list_page(&mut self, page: DAddr) -> Option<(u32, Vec<u8>)> {
+        buffers!(self, nx2_list_page_copy(page))
+    }
+
     pub fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
         if self.scheduler.is_free(tick) {
             return true;
@@ -4253,11 +4259,10 @@ impl RasterizerVulkan {
     #[must_use]
     pub fn nx2_list_slots_supported(&self) -> bool {
         // A direct dispatch skips a grid over the device's limits; an indirect one must not get one.
-        // The slot's height and depth are 16 bits, and a width over 31 bits is no culling result.
+        // The slot's height and depth are 16 bits, and so is the width where the device takes no
+        // more (takes_wide_grids). Lichii has no slots there.
         let max_dim = self.device.get_max_compute_work_group_count();
-        // MoltenVK reports 2^30 groups here, its placeholder for a limit Metal does not define.
-        let min_width: u32 = if self.device.is_molten_vk() { 0x4000_0000 } else { 0x7fff_ffff };
-        let fits = max_dim[0] >= min_width && max_dim[1] >= 0xffff && max_dim[2] >= 0xffff;
+        let fits = max_dim.iter().all(|&dim| dim >= 0xffff);
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !fits && !LOGGED.swap(true, Ordering::Relaxed) {
             log_warning!(
@@ -4268,6 +4273,11 @@ impl RasterizerVulkan {
             );
         }
         fits
+    }
+
+    /// Whether the width of a launch may have all of its bits. A width over 31 bits is no culling result.
+    fn takes_wide_grids(&self) -> bool {
+        self.device.get_max_compute_work_group_count()[0] >= 0x7fff_ffff
     }
 
     /// Who holds the slots, for the thread that takes them.
@@ -4307,6 +4317,7 @@ impl RasterizerVulkan {
             u64::from(bytes),
         );
         let handle = self.buffer_cache.get_buffer(buffer).handle();
+        let is_wide = self.takes_wide_grids();
         self.buffer_cache_runtime.nx2_slots().snapshot(
             &self.memory_allocator,
             &mut self.scheduler,
@@ -4315,6 +4326,7 @@ impl RasterizerVulkan {
             u64::from(offset),
             count,
             slot,
+            is_wide,
         );
     }
 
@@ -4342,6 +4354,14 @@ impl RasterizerVulkan {
     /// Writes one GPU-written list word into guest memory if its placeholder is still there, and
     /// tells the caches (the slots' land callback).
     fn nx2_land_owed_word(&mut self, device_addr: DAddr, value: u32, real: u32) -> bool {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if placeholder_word(value) == 0
+            && real > 0xffff
+            && !self.takes_wide_grids()
+            && !SAID.swap(true, Ordering::Relaxed)
+        {
+            log_warning!("A launch of {real} groups from a list: the device made fewer");
+        }
         if !land_owed_word(&self.device_memory, device_addr, value, real) {
             return false;
         }

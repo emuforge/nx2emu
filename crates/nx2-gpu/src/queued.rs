@@ -854,6 +854,10 @@ impl Queue {
         })
     }
 
+    pub(crate) fn gpu_written_command_list_page(&mut self, page: DAddr) -> Option<(u32, Vec<u8>)> {
+        self.here()?.gpu_written_command_list_page(page)
+    }
+
     pub(crate) fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
         self.here().is_none_or(|renderer| renderer.is_gpu_tick_done(tick))
     }

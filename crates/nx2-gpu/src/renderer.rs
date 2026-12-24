@@ -405,6 +405,11 @@ pub trait View: Send + Sync {
     fn may_be_newer_for_lists(&self, addr: DAddr, size: u64) -> bool {
         self.may_be_gpu_written(addr, size)
     }
+    /// Goes up with each write to a page that [`Renderer::gpu_written_command_list_page`] gave.
+    fn list_page_writes(&self, page: DAddr) -> u64 {
+        let _ = page;
+        0
+    }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {
         None
@@ -670,6 +675,12 @@ pub trait Renderer: Send {
     ) -> GpuWrittenList {
         let _ = (addr, out, past_sync, pending_tick);
         GpuWrittenList::Unknown
+    }
+    /// The bytes of a page that the card wrote lists into, as [`Self::read_gpu_written_command_list`] reads them, and where in it
+    /// they begin. `None` while they are not there.
+    fn gpu_written_command_list_page(&mut self, page: DAddr) -> Option<(u32, Vec<u8>)> {
+        let _ = page;
+        None
     }
     /// `IsGpuTickDone`.
     fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
