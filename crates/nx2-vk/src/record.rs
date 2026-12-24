@@ -94,23 +94,44 @@ pub struct Attachments {
     pub layers: u32,
 }
 
-/// What the card was given, for reports.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Given {
+macro_rules! counts {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// What the card was given, for reports.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Given {
+            $($(#[$doc])* pub $name: u64,)*
+        }
+
+        impl std::ops::Sub for Given {
+            type Output = Self;
+            fn sub(self, before: Self) -> Self {
+                Self { $($name: self.$name - before.$name,)* }
+            }
+        }
+    };
+}
+
+counts! {
+    /// Draws.
+    draws,
+    /// Launches of compute programs.
+    launches,
     /// Renderings that were begun by draws.
-    pub renderings: u64,
+    renderings,
     /// Barriers.
-    pub barriers: u64,
+    barriers,
     /// Descriptor sets.
-    pub sets: u64,
+    sets,
     /// Uploads.
-    pub uploads: u64,
+    uploads,
     /// The bytes of these.
-    pub uploaded: u64,
+    uploaded,
     /// Submissions.
-    pub submissions: u64,
+    submissions,
     /// How often the processor waited for a submission.
-    pub waits: u64,
+    waits,
+    /// Microseconds that these took.
+    waited,
 }
 
 /// Descriptor sets in a pool.
@@ -520,8 +541,10 @@ impl Recorder {
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
-        self.given.waits += 1;
+        let start = std::time::Instant::now();
         wait(&self.gpu, self.timeline, self.next - 1)?;
+        self.given.waits += 1;
+        self.given.waited += start.elapsed().as_micros() as u64;
         self.writes.apply(self.next - 1);
         Ok(())
     }

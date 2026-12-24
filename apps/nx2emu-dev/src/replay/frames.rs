@@ -9,7 +9,7 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Messages, Options, Report, Step, VulkanRenderer};
+use nx2_vk::{Given, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -28,6 +28,8 @@ struct Pictures {
     files: Sender<(PathBuf, Frame)>,
     count: usize,
     start: Instant,
+    /// What the card had been given at the last picture.
+    given: Given,
     report: Arc<Mutex<Report>>,
     folder: PathBuf,
     /// The picture whose steps are told, and the folder for them.
@@ -73,6 +75,8 @@ impl Watcher for Pictures {
             }
             None => println!("picture {number}: after {at:.3} s, nothing is shown"),
         }
+        let given = renderer.report().given;
+        println!("  {:?}", given - std::mem::replace(&mut self.given, given));
         self.count += 1;
         self.next(renderer, self.count);
     }
@@ -112,8 +116,15 @@ pub fn frames(
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
             let (files, folder, report) = (files.clone(), folder.clone(), counts.clone());
-            let pictures =
-                Pictures { files, count: 0, start: Instant::now(), report, folder, steps };
+            let pictures = Pictures {
+                files,
+                count: 0,
+                start: Instant::now(),
+                report,
+                folder,
+                steps,
+                given: Given::default(),
+            };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
     );

@@ -275,7 +275,8 @@ impl VulkanRenderer {
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
         let made = [inner.programs.made, inner.draws.made];
-        let given = inner.recorder.given;
+        let (draws, launches) = (inner.report.draws, inner.report.launches);
+        let given = Given { draws, launches, ..inner.recorder.given };
         Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
     }
 
