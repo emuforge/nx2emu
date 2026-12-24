@@ -41,7 +41,7 @@ and Lichii compares without going around.
 - Compute launches wait for what they depend on and write their releases (`qmd.rs`). What the actions do to the
   counter, the third release, and that a release with bit 19 never makes a value smaller are Lichii's findings.
 - Reports of counters, such as how many samples passed, come from the renderer. The null renderer writes 1, so that what
-  depends on them is drawn. No call says yet when a counter starts at zero again.
+  depends on them is drawn. `CLEAR_REPORT_VALUE` numbers the counters in another way than reports do.
 - Falcon method `0x2310` puts 1 into scratch register `0x3400`, which macros wait for (from Lichii).
 
 A method that the class's header has no name for, and every use that is not understood, is counted by its name and
@@ -82,6 +82,19 @@ behind all lists before it that could run, and a list that still waits sees the 
 
 `space.rs` keeps mappings as ranges with a page kind. A sparse range reads as zero, and writes to it go nowhere. In
 a recording, a mapping leads to an address of the device, and a second map leads from there to memory.
+
+The page kinds as NVIDIA's `manuals/turing/tu104/dev_mmu.ref.txt` (open-gpu-doc) names them, `NV_MMU_PTE_KIND_*`. There
+is no such file for the console's own chip or for Ampere, so that they mean the same there is a guess.
+What a kind is, is read from its name.
+
+| Kind | Name | What it is |
+|---|---|---|
+| 0x6 | `GENERIC_MEMORY` | plain, no compression |
+| 0x8 | `GENERIC_MEMORY_COMPRESSIBLE` | the card may compress it |
+| 0x9 | `GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` | the same without the second stage of compression (PLC) |
+| 0xb | `Z16_COMPRESSIBLE_DISABLE_PLC` | depth of 16 bits, compressible |
+| 0xc | `S8Z24_COMPRESSIBLE_DISABLE_PLC` | depth of 24 bits with stencil, compressible |
+| 0xd | `ZF32_X24S8_COMPRESSIBLE_DISABLE_PLC` | depth as a 32-bit float with stencil, compressible |
 
 ## Recordings
 
@@ -126,6 +139,6 @@ A file without its End is cut off, and the reader says so.
 - Some semaphores are written to address 0, where nothing is mapped, and are left out. A list was seen to have as many
   of them, each with the value 1, as its submission raises its syncpoint by. So they are probably the driver's raises, at
   an address of the syncpoint that a call should have given it. That is a guess. The port raises the syncpoint.
-- Values of root tables, conditions on compute launches, and draws whose size transform feedback or `DRAW_ZERO_INDEX` gives.
+- Conditions on compute launches, and draws whose size transform feedback or `DRAW_ZERO_INDEX` gives.
 - Interrupts, faults, and entries with a condition.
 - Uploads to images, and copies of images when the renderer does not do them.
