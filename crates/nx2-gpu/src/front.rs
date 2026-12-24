@@ -2,6 +2,8 @@
 //! does all of the work.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(target_os = "linux")]
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +18,7 @@ use crate::counters::Counters;
 use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
 use crate::gpu::{Gpu, Shared, Work};
+use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
@@ -382,13 +385,16 @@ enum Then {
 fn unmap_device(shared: &mut Shared, device: u64, size: u64) {
     // A renderer with a thread of its own still has work that sees the memory.
     shared.catch_up();
-    shared.renderer.invalidate_region(device, size, CacheType::ALL);
+    // Another one keeps what it has by places in memory, and these are none.
+    if shared.renderer.is_rasterizer() {
+        shared.renderer.invalidate_region(device, size, CacheType::ALL);
+    }
     shared.memory.ranges.unmap(device, size);
 }
 
 struct Worker {
     gpu: Gpu,
-    /// When a channel last did something.
+    /// When a channel last did something, or a job came while one was held (`last_progress`).
     moved: Instant,
     clock: Arc<dyn Clock>,
     spaces: HashMap<SpaceId, u32>,
@@ -408,13 +414,27 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, jobs: &Receiver<Job>) {
+        // The waits below are short, and the default timer slack adds up to 50 us (gpu_thread.cpp:70-71).
+        #[cfg(target_os = "linux")]
+        if self.gpu.shared.renderer.is_rasterizer()
+            && let Err(error) = rustix::thread::set_current_timer_slack(NonZeroU64::new(1))
+        {
+            log::error(format_args!("The timer slack of the graphics thread stays: {error}"));
+        }
         loop {
-            let job = match self.look_again() {
+            let look_again = self.look_again();
+            let job = match look_again {
                 Some(after) => jobs.recv_timeout(after),
                 None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match job {
-                Ok(job) => self.take(job),
+                Ok(job) => {
+                    // `resumed || popped`, while something is held.
+                    if look_again.is_some() {
+                        self.moved = Instant::now();
+                    }
+                    self.take(job);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }

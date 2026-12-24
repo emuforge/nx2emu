@@ -14,5 +14,8 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", default-features = false, features = ["std", "thread"] }
+
 [lints]
 workspace = true
