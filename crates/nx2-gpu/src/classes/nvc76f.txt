@@ -1,0 +1,39 @@
+# Methods of NVIDIA's class C76F: number, step of an array (0: none), name. From open-gpu-doc, clc76f.h.
+# Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+# Permission is hereby granted, free of charge, to any person obtaining a
+# copy of this software and associated documentation files (the "Software"),
+# to deal in the Software without restriction, including without limitation
+# the rights to use, copy, modify, merge, publish, distribute, sublicense,
+# and/or sell copies of the Software, and to permit persons to whom the
+# Software is furnished to do so, subject to the following conditions:
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+# THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+# DEALINGS IN THE SOFTWARE.
+000 0 SET_OBJECT
+001 0 ILLEGAL
+002 0 NOP
+004 0 SEMAPHOREA
+005 0 SEMAPHOREB
+006 0 SEMAPHOREC
+007 0 SEMAPHORED
+008 0 NON_STALL_INTERRUPT
+009 0 FB_FLUSH
+00a 0 MEM_OP_A
+00b 0 MEM_OP_B
+00c 0 MEM_OP_C
+00d 0 MEM_OP_D
+014 0 SET_REFERENCE
+017 0 SEM_ADDR_LO
+018 0 SEM_ADDR_HI
+019 0 SEM_PAYLOAD_LO
+01a 0 SEM_PAYLOAD_HI
+01b 0 SEM_EXECUTE
+01e 0 WFI
+020 0 YIELD
+021 0 CLEAR_FAULTED
