@@ -155,6 +155,12 @@ impl Machine {
         self.front.as_ref().map(|front| front.report())
     }
 
+    /// The game's threads: what each does or waits for, and where. For the developer, between two runs.
+    #[must_use]
+    pub fn threads(&self) -> String {
+        self.kernel.threads()
+    }
+
     /// The controllers and the touch screen.
     #[must_use]
     pub fn pads(&self) -> &hid::Pads {
