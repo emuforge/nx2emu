@@ -1,5 +1,8 @@
 //! Sessions: requests go from a thread's message to a service, and the answers back.
 
+use std::collections::HashMap;
+use std::sync::PoisonError;
+
 use nx2_types::{Id, ResultCode, Table, VAddr};
 
 use crate::handles::{CURRENT_PROCESS, Target};
@@ -11,8 +14,9 @@ use crate::machine::Machine;
 use crate::message::{self, Answer, Kind, Message};
 use crate::process::PROCESS_NUMBER;
 use crate::results::*;
-use crate::threads::On;
+use crate::threads::{On, ThreadId};
 use crate::waits::Caller;
+use crate::work::{Late, Workers};
 use crate::{Stopped, memories};
 
 /// How long a port's name can be, with the 0 at its end.
@@ -36,6 +40,26 @@ pub type ClientId = Id<Client>;
 pub struct Sessions {
     clients: Table<Client>,
     connections: Table<Connection>,
+    workers: Workers,
+    /// What the threads wait for that asked for something long.
+    late: HashMap<ThreadId, Waiting>,
+}
+
+/// A request that is answered later.
+struct Waiting {
+    connection: Id<Connection>,
+    message: Message,
+    event: EventId,
+    reply: Late,
+}
+
+/// What came of a request.
+enum Asked {
+    Answer(Answer),
+    /// It comes with this event.
+    Later(EventId, Late),
+    /// The thread waits and asks again, or the machine stops.
+    Nothing,
 }
 
 /// Is in the place of the services while they are asked.
@@ -130,6 +154,36 @@ impl Machine {
             check(at.is_aligned(nx2_types::PAGE_SIZE), INVALID_ADDRESS)?;
             check(size > 0 && size.is_multiple_of(nx2_types::PAGE_SIZE), INVALID_SIZE)?;
         }
+        let (message, answer) = match self.sessions.late.remove(&caller.id) {
+            Some(waiting) => {
+                let answer = self.late_answer(&waiting);
+                (waiting.message, answer)
+            }
+            None => match self.ask(caller, handle, (at, size))? {
+                Some(answered) => answered,
+                None => return Ok(None),
+            },
+        };
+        let written = message::write(&message, &answer);
+        check(written.len() as u64 * 4 <= size, INVALID_SIZE)?;
+        let space = &self.process.memory.space;
+        space.copy_in(at, bytemuck::cast_slice(&written)).map_err(|_| INVALID_CURRENT_MEMORY)?;
+        for &handle in &message.moved {
+            // It is the service's now.
+            if let Some(target) = self.process.handles.close(handle) {
+                self.forget(target);
+            }
+        }
+        Ok(Some(()))
+    }
+
+    /// Reads a message, and asks for its answer. Nothing when there is none now.
+    fn ask(
+        &mut self,
+        caller: Caller,
+        handle: u32,
+        (at, size): (VAddr, u64),
+    ) -> Result<Option<(Message, Answer)>> {
         let Some(Target::Session(client)) = self.process.handles.get(handle) else {
             return Err(INVALID_HANDLE);
         };
@@ -153,21 +207,32 @@ impl Machine {
             }
             Kind::Control => self.control(connection, &message),
             Kind::Request => match self.request(caller, connection, &message) {
-                Some(answer) => answer,
-                None => return Ok(None),
+                Asked::Answer(answer) => answer,
+                Asked::Later(event, reply) => {
+                    let waiting = Waiting { connection, message, event, reply };
+                    self.sessions.late.insert(caller.id, waiting);
+                    return Ok(None);
+                }
+                Asked::Nothing => return Ok(None),
             },
         };
-        let written = message::write(&message, &answer);
-        check(written.len() as u64 * 4 <= size, INVALID_SIZE)?;
-        let space = &self.process.memory.space;
-        space.copy_in(at, bytemuck::cast_slice(&written)).map_err(|_| INVALID_CURRENT_MEMORY)?;
-        for &handle in &message.moved {
-            // It is the service's now.
-            if let Some(target) = self.process.handles.close(handle) {
-                self.forget(target);
-            }
-        }
-        Ok(Some(()))
+        Ok(Some((message, answer)))
+    }
+
+    /// The answer that a thread waited for.
+    fn late_answer(&mut self, waiting: &Waiting) -> Answer {
+        self.forget_event(waiting.event, true);
+        let reply = waiting.reply.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(reply) = reply else {
+            self.stop(Stopped::Crashed("the work for a service's answer panicked".into()));
+            return Answer::default();
+        };
+        let in_domain = waiting.message.object.is_some();
+        self.give(waiting.connection, in_domain, reply).unwrap_or_else(|code| Answer {
+            result: code.0,
+            objects: in_domain.then(Vec::new),
+            ..Answer::default()
+        })
     }
 
     /// A message for the session itself.
@@ -218,8 +283,8 @@ impl Machine {
         }
     }
 
-    /// Asks the service. Nothing when the thread waits, or when the machine stops.
-    fn request(&mut self, caller: Caller, id: Id<Connection>, message: &Message) -> Option<Answer> {
+    /// Asks the service.
+    fn request(&mut self, caller: Caller, id: Id<Connection>, message: &Message) -> Asked {
         let in_domain = message.object.is_some();
         let error = |code: ResultCode| Answer {
             result: code.0,
@@ -234,14 +299,15 @@ impl Machine {
         let copied: Vec<_> = message.copied.iter().map(|&handle| self.object(handle)).collect();
         let moved: Vec<_> = message.moved.iter().map(|&handle| self.object(handle)).collect();
         let objects: Vec<_> = message.objects.iter().map(|&n| self.member(id, n)).collect();
-        let connection = self.sessions.connections.get_mut(id)?;
-        let Some(mut session) = connection.objects.get_mut(place).and_then(Option::take) else {
+        let connection = self.sessions.connections.get_mut(id);
+        let object = connection.and_then(|it| it.objects.get_mut(place)).and_then(Option::take);
+        let Some(mut session) = object else {
             self.unknown(format!("object {number}, which is not in the domain"));
-            return Some(error(NO_OBJECT));
+            return Asked::Answer(error(NO_OBJECT));
         };
         if let Some(message::Object::Close(_)) = message.object {
             session.close(self);
-            return Some(error(ResultCode(0)));
+            return Asked::Answer(error(ResultCode(0)));
         }
         let request = Request {
             protocol: message.protocol,
@@ -259,20 +325,32 @@ impl Machine {
             connection.objects[place] = Some(session);
         }
         match outcome {
-            Outcome::Reply(reply) => Some(self.give(id, in_domain, reply).unwrap_or_else(error)),
+            Outcome::Reply(reply) => {
+                Asked::Answer(self.give(id, in_domain, reply).unwrap_or_else(error))
+            }
             Outcome::Pending(event) => {
-                // The thread makes the same call again when it goes on.
-                let context = self.threads.get_mut(caller.id).context.as_mut();
-                context.expect("it is off its core").pc -= 4;
-                if !self.events.is_signalled(event) {
-                    self.threads.wait(caller.core, caller.now, On::Answer(event), None);
-                }
-                None
+                self.call_again(caller, event);
+                Asked::Nothing
+            }
+            Outcome::Later(work) => {
+                let event = self.events.create(true);
+                let reply = self.sessions.workers.start(work, self.events.signaller(event));
+                self.call_again(caller, event);
+                Asked::Later(event, reply)
             }
             Outcome::Stop(why) => {
                 self.stop(Stopped::Unknown(why));
-                None
+                Asked::Nothing
             }
+        }
+    }
+
+    /// Lets a thread make its call again when an event is signalled.
+    fn call_again(&mut self, caller: Caller, event: EventId) {
+        let context = self.threads.get_mut(caller.id).context.as_mut();
+        context.expect("it is off its core").pc -= 4;
+        if !self.events.is_signalled(event) {
+            self.threads.wait(caller.core, caller.now, On::Answer(event), None);
         }
     }
 
@@ -291,6 +369,7 @@ impl Machine {
         let end = match outcome {
             Outcome::Reply(reply) => format!("{:#x}", reply.result.0),
             Outcome::Pending(_) => "it waits".into(),
+            Outcome::Later(_) => "it comes later".into(),
             Outcome::Stop(_) => "nothing answers it".into(),
         };
         let thread = self.threads.get(caller.id).number;
