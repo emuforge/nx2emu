@@ -95,6 +95,10 @@ pub struct Targets {
     picture: u64,
 }
 
+/// From how many bytes of pixels in the first level on, ASTC becomes BC3. The number is a guess: the colours of smaller images
+/// stay exact.
+const ENCODED: u64 = 64 << 20;
+
 /// A number for a target in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Index(usize);
@@ -173,6 +177,19 @@ impl Shape {
     pub fn bytes(&self) -> Range<u64> {
         let more = if self.volume { 0 } else { u64::from(self.layers) - 1 };
         self.at.0..self.at.0 + self.step() * more + self.layer()
+    }
+
+    /// The format that the image has on the card. ASTC is decoded, and becomes BC3 where the pixels would take much: Lichii
+    /// does that with all ASTC of this console on cards with less than 20 GiB.
+    pub fn on_card(&self) -> vk::Format {
+        let format = format::on_card(self.format);
+        if self.is_encoded() { format::encoded(format) } else { format }
+    }
+
+    /// Whether decoded pixels are made smaller again.
+    pub fn is_encoded(&self) -> bool {
+        let pixels = u64::from(self.width) * u64::from(self.height) * u64::from(self.layers);
+        format::is_decoded(self.format) && !self.volume && pixels * 4 >= ENCODED
     }
 
     /// Whether an image of this shape can stand for one of `other`.
@@ -480,7 +497,7 @@ fn usage(gpu: &Gpu, format: vk::Format) -> vk::ImageUsageFlags {
 impl Shape {
     /// Calls `make` with what an image of this shape is made with.
     fn made<T>(&self, gpu: &Gpu, make: impl FnOnce(vk::ImageCreateInfo<'_>) -> T) -> T {
-        let format = format::on_card(self.format);
+        let format = self.on_card();
         let srgb = format::srgb(format);
         let formats = [format, srgb.unwrap_or(format)];
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
@@ -539,7 +556,7 @@ impl Target {
         place: Arc<Place>,
     ) -> Result<Option<Self>, Error> {
         let gpu = recorder.gpu.clone();
-        if !sparse::fits(&gpu, &shape, usage(&gpu, format::on_card(shape.format))) {
+        if !sparse::fits(&gpu, &shape, usage(&gpu, shape.on_card())) {
             return Ok(None);
         }
         let made = shape.made(&gpu, |info| {
@@ -691,9 +708,9 @@ impl Target {
                 // In strips, as there is a limit for the pixels that are made at once.
                 let [width, _, _] = self.shape.level(level);
                 let [_, tall] = format::block(self.shape.format);
-                let strip = (astc::MOST / (u64::from(width) * 4 * u64::from(tall) * 8)) as u32 * 8;
-                for top in (0..rows).step_by(strip.max(8) as usize) {
-                    let rect = Rect { x: 0..row, y: top..(top + strip.max(8)).min(rows) };
+                let strip = astc::most_rows(width, tall * 8) / tall;
+                for top in (0..rows).step_by(strip as usize) {
+                    let rect = Rect { x: 0..row, y: top..(top + strip).min(rows) };
                     let bytes = rect.x.len() * rect.y.len();
                     let (buffer, offset) = recorder.upload(bytes as u64, |to| {
                         tiles.take(from, 0, to, [row, rows, slice], rect.clone());
@@ -703,7 +720,7 @@ impl Target {
                         copy.image_subresource.base_array_layer = 0;
                         copy.image_offset.z = layer as i32;
                     }
-                    sparse::decode(recorder, self.image, self.shape.format, (buffer, copy))?;
+                    sparse::decode(recorder, self.image, &self.shape, (buffer, copy))?;
                 }
                 continue;
             }
@@ -926,6 +943,8 @@ impl Target {
             .base_array_layer(wanted.first_layer)
             .layer_count(wanted.layers);
         let [r, g, b, a] = wanted.swizzle;
+        let is_encoded = self.shape.is_encoded();
+        let format = if is_encoded { format::encoded(wanted.format) } else { wanted.format };
         // The image can be drawn to in more formats than this one.
         let mut usage = vk::ImageUsageFlags::empty();
         for (feature, more) in [
@@ -937,7 +956,7 @@ impl Target {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             ),
         ] {
-            let both = [format::on_card(self.shape.format), wanted.format];
+            let both = [self.shape.on_card(), format];
             if both.into_iter().all(|format| recorder.gpu.supports(format, feature)) {
                 usage |= more;
             }
@@ -946,7 +965,7 @@ impl Target {
         let info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(wanted.kind)
-            .format(wanted.format)
+            .format(format)
             .components(vk::ComponentMapping { r, g, b, a })
             .subresource_range(range)
             .push_next(&mut usage);
@@ -966,8 +985,8 @@ impl Target {
         aspect: vk::ImageAspectFlags,
     ) -> Result<Vec<u8>, Error> {
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-        let Shape { format, width, height, volume, .. } = self.shape;
-        let format = format::on_card(format);
+        let Shape { width, height, volume, .. } = self.shape;
+        let format = self.shape.on_card();
         read_image(recorder, self.image, (format, aspect), [width, height], layer, volume)
     }
 }

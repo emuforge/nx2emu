@@ -694,8 +694,8 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
-        if let Some(pixels) = self.astc.close(&self.gpu) {
-            self.destroy(pixels);
+        for buffer in self.astc.close(&self.gpu) {
+            self.destroy(buffer);
         }
         let last = self.pool_of_sets.take().map(|(pool, _)| pool);
         for pool in self.idle_pools.drain(..).chain(last) {

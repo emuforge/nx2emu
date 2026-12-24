@@ -224,12 +224,73 @@ fn an_image_with_holes_can_have_blocks_too() {
                 there.map_or([0; 4], |to| colours[((to + at % BLOCK - POOL) / 16) as usize]);
             let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
             let pixel = seen(bench, &mut state, header, NEAREST, place);
-            assert_eq!(pixel, wanted, "step {step}: {x}, {y}");
+            // BC3 has 5, 6 and 5 bits for a colour, and 8 for the rest.
+            let off = [0, 1, 2, 3].map(|part| pixel[part].abs_diff(wanted[part]));
+            let most = [5, 3, 5, 0];
+            assert!(
+                (0..4).all(|i| off[i] <= most[i]),
+                "step {step}: {x}, {y}: {pixel:?} {wanted:?}"
+            );
         }
         let used = bench.renderer.memory_use().used;
         assert!(there_count > 30);
         assert!(bench.renderer.inner.lock().unwrap().targets.sparse_bytes() != 0);
-        // The buffer for pixels has 64 MiB. All of the image would have 1 GiB.
-        assert!(used < 256 << 20, "{used:#x} bytes");
+        // The buffers for pixels and blocks have 80 MiB, and the A750 needs 12 more. llvmpipe takes 1 MiB for each block.
+        assert!(used < 288 << 20, "{used:#x} bytes");
+    });
+}
+
+#[test]
+fn a_large_image_is_bc3_and_close_to_its_pixels() {
+    // 4 x 4 pixels for each of 1024 x 1026 blocks, all of whose memory is the same 512 KiB again and again. The size and
+    // the last strip are not multiples of what is decoded at once.
+    let size = [4094u32, 4101];
+    let (row, rows) = (1024 * 16, 1026);
+    let tiles = Tiles { height: 4, ..Tiles::default() };
+    each_card(&[], |bench| {
+        let mut state =
+            Mapped { state: drawing(&bench.guest), blocks: BTreeMap::new(), changes: 0 };
+        tables(&mut state.state);
+        let mut random = Random(99);
+        let made: Vec<_> = (0..BLOCK / 16 * 8).map(|_| block(&mut random)).collect();
+        let memory: Vec<u8> = made.iter().flat_map(|(bits, _)| bits.to_le_bytes()).collect();
+        bench.guest.copy_in(PAddr(POOL), &memory);
+        for number in 0..0x120 {
+            state.map(number, Some(POOL + number * 5 % 8 * BLOCK));
+        }
+        let header = header(0x40, HOLES, size, 4, 1);
+        for step in 0..60 {
+            // The last pixels too.
+            let [x, y] =
+                size.map(
+                    |size| if step % 5 == 0 { size - 1 - step / 5 % 4 } else { random.next(size) },
+                );
+            let at = crate::tiles::tests::place(
+                x as usize / 4 * 16,
+                y as usize / 4,
+                0,
+                row,
+                rows,
+                tiles,
+            ) as u64;
+            let to = state.blocks[&(at / BLOCK)] + at % BLOCK - POOL;
+            let pixels = &made[(to / 16) as usize].1;
+            let wanted = pixels[(y % 4 * 4 + x % 4) as usize];
+            let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
+            let pixel = seen(bench, &mut state, header, NEAREST, place);
+            for part in 0..4 {
+                // Both ends are moved in by a sixteenth, with a third of the way between colours and a seventh between alphas.
+                let range = pixels.iter().map(|p| p[part]).max().unwrap()
+                    - pixels.iter().map(|p| p[part]).min().unwrap();
+                let most = if part == 3 { range / 14 + 2 } else { range / 4 + 6 };
+                assert!(
+                    pixel[part].abs_diff(wanted[part]) <= most,
+                    "step {step}: {x}, {y}, part {part}: {pixel:?} {wanted:?}, {range}"
+                );
+            }
+        }
+        let used = bench.renderer.inner.lock().unwrap().recorder.memory.taken;
+        // 16 MiB for the image. Its pixels would have 64.
+        assert!(used < 112 << 20, "{used:#x}");
     });
 }
