@@ -260,18 +260,10 @@ impl MemoryManager {
         result
     }
 
-    /// Checks if a gpu region is mapped entirely. A sparse part counts as mapped only within small pages in C++; it has
-    /// no memory, so it does not here.
+    /// Checks if a gpu region is mapped entirely. Reserved (sparse) parts count, as in the small pages of C++: a range has
+    /// no page size here.
     pub fn is_fully_mapped_range(&self, gpu_addr: GPUVAddr, size: usize) -> bool {
-        if !is_within_range(gpu_addr, size) {
-            return false;
-        }
-        let mut result = true;
-        self.lock().operation(gpu_addr, size, |address, _, _| {
-            result = address.is_some();
-            result
-        });
-        result
+        is_within_range(gpu_addr, size) && self.lock().space.covers(GpuVa(gpu_addr), size as u64)
     }
 
     /// Whether [gpu_addr, gpu_addr + size) maps only to unbacked-zero device pages or unmapped
