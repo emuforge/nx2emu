@@ -24,6 +24,7 @@ mod programs;
 mod ranges;
 mod record;
 mod regs;
+mod sent;
 mod share;
 mod sparse;
 mod targets;
@@ -99,6 +100,8 @@ pub struct Report {
     pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
     pub dropped: u64,
+    /// How often the guest read a page that the card wrote: when a copy of it was there, and when it had to wait for all work.
+    pub read_back: [u64; 2],
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
@@ -230,7 +233,7 @@ impl ReadBack for Reader {
     fn read_back(&self, page: PAddr) {
         let Some(inner) = self.0.upgrade() else { return };
         lock(&inner).run("reading back for the guest", |inner| {
-            inner.buffers.download_near(&mut inner.recorder, &(page.0..page.0 + PAGE_SIZE))
+            inner.buffers.read_back(&mut inner.recorder, &(page.0..page.0 + PAGE_SIZE))
         });
     }
 }
@@ -331,7 +334,15 @@ impl VulkanRenderer {
         let given = Given { draws, launches, ..inner.recorder.given };
         let by = inner.recorder.waited_by.iter();
         let waits = by.map(|(place, &count)| (place.to_string(), count)).collect();
-        Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
+        let read_back = inner.buffers.found;
+        Report {
+            programs: inner.programs.counts(),
+            made,
+            given,
+            waits,
+            read_back,
+            ..inner.report.clone()
+        }
     }
 
     /// The card's memory that images have now.
@@ -1868,6 +1879,7 @@ const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 impl Renderer for VulkanRenderer {
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
         let mut inner = lock(&self.inner);
+        inner.run("a draw", |inner| inner.recorder.keep_busy());
         inner.run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
         inner.step(|| format!("{:?}, {} instances", draw.kind, draw.instances));
     }
@@ -1889,6 +1901,7 @@ impl Renderer for VulkanRenderer {
 
     fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
         let mut inner = lock(&self.inner);
+        inner.run("a launch", |inner| inner.recorder.keep_busy());
         inner.run("a launch", |inner| inner.again(|inner| inner.dispatch(state, dispatch.qmd)));
         inner.step(|| "a launch".to_owned());
     }
@@ -1959,8 +1972,11 @@ impl Renderer for VulkanRenderer {
 
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
         lock(&self.inner).run("a fence", |inner| {
+            // The fence comes also when these copies cannot be made.
+            let sent = inner.buffers.send_back(&mut inner.recorder);
             inner.recorder.call_after(done);
-            inner.recorder.submit()
+            inner.recorder.submit()?;
+            sent
         });
     }
 

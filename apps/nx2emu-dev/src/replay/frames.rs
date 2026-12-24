@@ -173,6 +173,10 @@ pub fn print_images(images: &Images) {
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("images dropped to have room: {}", report.dropped);
+    let [found, waited] = report.read_back;
+    println!(
+        "pages that the guest read back: {found} from a copy, {waited} after a wait for all work"
+    );
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
     println!("{:?}", report.given);

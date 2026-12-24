@@ -688,7 +688,7 @@ fn memory_is_the_same_for_the_guest_and_the_card_in_the_order_of_the_calls() {
                 let range = start as usize..(start + size) as usize;
                 let (at, address) = (BASE + u64::from(start), guest.add(u64::from(start)));
                 let clash = open.iter().any(|o| o.start < start + size && start < o.end);
-                let what = random.next(8);
+                let what = random.next(10);
                 if clash && matches!(what, 0 | 1 | 6) {
                     settle(&mut bench.renderer);
                     open.clear();
@@ -736,6 +736,8 @@ fn memory_is_the_same_for_the_guest_and_the_card_in_the_order_of_the_calls() {
                         renderer.invalidate(PAddr(at), u64::from(size));
                         model[range].copy_from_slice(&data);
                     }
+                    // Nobody waits for these.
+                    8 | 9 => renderer.fence(Box::new(|| {})),
                     _ => {
                         renderer.flush(PAddr(at), u64::from(size));
                         bench.guest.copy_out(PAddr(at), &mut data);
@@ -776,6 +778,28 @@ fn an_older_payload_does_not_come_after_newer_bytes_that_were_brought_back() {
             settle(&mut bench.renderer);
             assert_eq!(space.read::<u32>(VAddr(0x10_0100)), Ok(value));
         }
+    });
+}
+
+#[test]
+fn a_page_that_the_guest_reads_again_comes_back_with_the_fence() {
+    each_card(&[], |bench| {
+        let space = AddressSpace::new(bench.guest.clone(), 32);
+        space.map(VAddr(0x10_0000), PAddr(0), 4 * PAGE_SIZE, Permission::RW).unwrap();
+        for value in 1..20u32 {
+            bench.renderer.fill(PAddr(0x40), 2 * PAGE_SIZE, value);
+            settle(&mut bench.renderer);
+            // Work after the fence does not matter, as long as it is elsewhere.
+            bench.renderer.fill(PAddr(0x10_0000), PAGE_SIZE, value);
+            for at in [0x40, PAGE_SIZE + 0x100, 2 * PAGE_SIZE + 0x3c] {
+                assert_eq!(space.read::<u32>(VAddr(0x10_0000 + at)), Ok(value));
+            }
+            assert_eq!(space.read::<u32>(VAddr(0x10_003c)), Ok(0));
+        }
+        // Only the first time it had to wait. The other pages came with the first.
+        let inner = lock(&bench.renderer.inner);
+        assert_eq!(inner.buffers.found, [18, 1]);
+        assert_eq!(inner.recorder.given.waits, 1);
     });
 }
 

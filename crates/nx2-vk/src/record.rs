@@ -195,6 +195,8 @@ pub struct Recorder {
     pub mover: crate::astc::Program,
     /// What puts pixels in blocks, and takes them out.
     pub tiler: crate::astc::Program,
+    /// How many draws and launches there were since the last submission.
+    steps: u32,
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waited_by: BTreeMap<&'static Location<'static>, (u64, Duration)>,
@@ -287,6 +289,7 @@ impl Recorder {
             astc: crate::astc::Decoder::default(),
             mover: crate::astc::Program::default(),
             tiler: crate::astc::Program::default(),
+            steps: 0,
             given: Given::default(),
             waited_by: BTreeMap::new(),
         })
@@ -505,6 +508,21 @@ impl Recorder {
         Ok(commands)
     }
 
+    /// Hands in what is recorded when it is much and the card has nothing to do, so that both work at the same time. Call it
+    /// for each draw and launch, where nothing that was given out before is used any more.
+    pub fn keep_busy(&mut self) -> Result<(), Error> {
+        /// From how many on. It is a guess: a submission takes time itself, and commands after it set their state anew.
+        const MUCH: u32 = 128;
+        self.steps += 1;
+        if self.steps < MUCH || self.current.is_none() {
+            return Ok(());
+        }
+        // SAFETY: the semaphore is alive.
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
+            .named("vkGetSemaphoreCounterValue")?;
+        if done + 1 >= self.next { self.submit() } else { Ok(()) }
+    }
+
     /// Hands in what is recorded.
     pub fn submit(&mut self) -> Result<(), Error> {
         self.submit_with(None, None)
@@ -525,6 +543,7 @@ impl Recorder {
             self.is_early = is_early;
         }
         if let Some(commands) = self.current.take() {
+            self.steps = 0;
             let early = self.early.take();
             if let Some(early) = early {
                 self.full_barrier_in(early);
@@ -618,13 +637,36 @@ impl Recorder {
         self.submit()?;
         let start = std::time::Instant::now();
         wait(&self.gpu, self.timeline, self.next - 1)?;
+        self.note_wait(start);
+        self.writes.apply(self.next - 1);
+        Ok(())
+    }
+
+    /// Waits until the card has done a submission by its number, the next one included.
+    #[track_caller]
+    pub fn wait_for(&mut self, count: u64) -> Result<(), Error> {
+        if count >= self.next {
+            return self.finish();
+        }
+        // SAFETY: the semaphore is alive.
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
+            .named("vkGetSemaphoreCounterValue")?;
+        if done < count {
+            let start = std::time::Instant::now();
+            wait(&self.gpu, self.timeline, count)?;
+            self.note_wait(start);
+        }
+        self.writes.apply(count);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn note_wait(&mut self, start: std::time::Instant) {
         self.given.waits += 1;
         let time = start.elapsed();
         self.given.waited += time.as_micros() as u64;
         let by = self.waited_by.entry(Location::caller()).or_default();
         *by = (by.0 + 1, by.1 + time);
-        self.writes.apply(self.next - 1);
-        Ok(())
     }
 
     /// Waits for the card and gives back the memory of all that was retired.

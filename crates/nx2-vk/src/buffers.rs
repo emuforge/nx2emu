@@ -4,6 +4,9 @@
 //! page a buffer knows whether it has the guest's bytes. `on_card` has the bytes that only the card has, and an upload
 //! leaves those alone.
 //!
+//! What the card wrote gets to guest memory when somebody reads it there. The guest's threads mostly read the same pages in
+//! each picture. For those the card makes a copy with each fence, so that the threads wait for what they need only.
+//!
 //! The order in [`Buffers::sync`] matters: a page is watched first and copied then, so that a write of the guest during
 //! the copy is seen the next time.
 
@@ -18,6 +21,7 @@ use crate::gpu::Error;
 use crate::memory::Purpose;
 use crate::ranges::Ranges;
 use crate::record::{Buffer, Garbage, Recorder, Write, Writes};
+use crate::sent::Sent;
 
 /// Buffers start and end at multiples of this, so that neighbours do not make many small ones.
 const STEP: u64 = 64 << 10;
@@ -54,9 +58,20 @@ pub struct Buffers {
     clock: u64,
     /// What [`Buffers::words`] read, with the page's stamp.
     words: QuickMap<u64, (u64, [u32; 8])>,
+    /// Pages that the guest's threads read after the card wrote them. They most likely do so again.
+    hot: Vec<bool>,
+    /// What the card wrote to such pages since the last [`Buffers::send_back`].
+    to_send: Vec<Range<u64>>,
+    /// Copies of that, each with the submission that makes it.
+    sent: Sent<(Buffer, u64)>,
+    /// How often [`Buffers::read_back`] found all that it needed in them, and how often it did not.
+    pub found: [u64; 2],
     /// How often buffers became one. What was given out before is out of date then.
     pub merges: u64,
 }
+
+/// How far from a page that somebody reads the rest is brought back with it.
+const NEAR: u64 = 128 << 10;
 
 fn pages(range: &Range<u64>) -> Range<u64> {
     range.start & !(PAGE_SIZE - 1)..range.end.next_multiple_of(PAGE_SIZE)
@@ -77,6 +92,7 @@ impl Buffers {
         let watched = vec![false; guest.size().div_ceil(PAGE_SIZE) as usize];
         let (entries, on_card) = (BTreeMap::new(), Ranges::default());
         let stamps = vec![0; watched.len()];
+        let hot = vec![false; watched.len()];
         Self {
             guest,
             entries,
@@ -87,6 +103,10 @@ impl Buffers {
             stamps,
             clock: 0,
             words: QuickMap::default(),
+            hot,
+            to_send: Vec::new(),
+            sent: Sent::default(),
+            found: [0; 2],
             merges: 0,
         }
     }
@@ -547,6 +567,13 @@ impl Buffers {
     /// The commands recorded so far wrote these bytes, and guest memory does not have them.
     pub fn written(&mut self, at: PAddr, size: u64) {
         let range = at.0..at.0 + size;
+        self.sent.cut(&range);
+        let whole = pages(&range);
+        if self.hot[(whole.start / PAGE_SIZE) as usize..(whole.end / PAGE_SIZE) as usize]
+            .contains(&true)
+        {
+            self.to_send.push(range.clone());
+        }
         self.on_card.add(range.clone());
         self.change(range.clone());
         self.guest.tracker().mark_gpu_written(addresses(&range));
@@ -629,29 +656,11 @@ impl Buffers {
         recorder.write_after(at, data, time)
     }
 
-    /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
-    #[track_caller]
-    pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
-        self.download_all(recorder, &[range])
-    }
-
-    /// The same for several ranges, with one wait.
-    #[track_caller]
-    pub fn download_all(
-        &mut self,
-        recorder: &mut Recorder,
-        ranges: &[Range<u64>],
-    ) -> Result<(), Error> {
-        let mut parts: Vec<_> =
-            ranges.iter().flat_map(|range| self.on_card.within(range.clone())).collect();
-        parts.sort_unstable_by_key(|part| part.start);
-        parts.dedup();
-        if parts.is_empty() {
-            return Ok(());
-        }
+    /// Copies of these parts, which the card has, to one buffer, each with the address of its first byte, and their size.
+    fn copies_of(&self, parts: &[Range<u64>]) -> (Vec<(vk::Buffer, vk::BufferCopy, u64)>, u64) {
         let mut copies = Vec::new();
         let mut size = 0;
-        for part in &parts {
+        for part in parts {
             for start in self.touching(part) {
                 let entry = &self.entries[&start];
                 let part = part.start.max(start)..part.end.min(entry.end(start));
@@ -665,6 +674,125 @@ impl Buffers {
                 size += length;
             }
         }
+        (copies, size)
+    }
+
+    /// Has the card copy what it wrote to pages that the guest reads, for when that comes. Call it where the guest gets to
+    /// know that the work so far is done.
+    pub fn send_back(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
+        /// More bytes than these are not copied at once, and more copies are not kept.
+        const MOST: u64 = 16 << 20;
+        const COPIES: usize = 64;
+        for (buffer, _) in self.sent.done.drain(..) {
+            recorder.retire(Garbage::Buffer(buffer));
+        }
+        let mut all = Ranges::default();
+        for range in std::mem::take(&mut self.to_send) {
+            for page in pages(&range).step_by(PAGE_SIZE as usize) {
+                if self.hot[(page / PAGE_SIZE) as usize] {
+                    all.add(page.max(range.start)..(page + PAGE_SIZE).min(range.end));
+                }
+            }
+        }
+        let parts: Vec<_> = all.all().flat_map(|range| self.on_card.within(range)).collect();
+        let (copies, size) = self.copies_of(&parts);
+        if size == 0 || size > MOST {
+            return Ok(());
+        }
+        let buffer =
+            recorder.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Purpose::ReadBack)?;
+        recorder.full_barrier()?;
+        let commands = recorder.commands()?;
+        for (from, copy, _) in &copies {
+            // SAFETY: the buffers live until the commands are done, and the ranges are inside of them.
+            unsafe {
+                recorder.gpu.device.cmd_copy_buffer(commands, *from, buffer.handle, &[*copy]);
+            }
+        }
+        recorder.barrier(
+            (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
+            (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
+        )?;
+        let number = recorder.number();
+        for part in &parts {
+            self.set_used(part, number);
+        }
+        let of = copies.iter().map(|(_, copy, at)| *at..at + copy.size);
+        self.sent.add((buffer, number), of);
+        while self.sent.len() > COPIES {
+            self.sent.drop_oldest();
+        }
+        Ok(())
+    }
+
+    /// Commands that are recorded now use the pages of a range.
+    fn set_used(&mut self, range: &Range<u64>, number: u64) {
+        for start in self.touching(range) {
+            let entry = self.entries.get_mut(&start).expect("it was found above");
+            let from = range.start.max(start) - start;
+            let to = range.end.min(entry.end(start)) - start;
+            entry.used[(from / PAGE_SIZE) as usize..to.div_ceil(PAGE_SIZE) as usize].fill(number);
+        }
+    }
+
+    /// Puts what [`Buffers::send_back`] copied of a range in guest memory. It waits for that copy only.
+    #[track_caller]
+    fn take(&mut self, recorder: &mut Recorder, range: &Range<u64>) -> Result<(), Error> {
+        for (part, number, offset) in self.sent.within(range) {
+            for new in self.on_card.within(part.clone()) {
+                let Some((buffer, count)) = self.sent.copy(number) else { continue };
+                recorder.wait_for(*count)?;
+                let from = offset + new.start - part.start;
+                let bytes = buffer.part.bytes(from..from + new.end - new.start);
+                self.guest.copy_in(PAddr(new.start), bytes);
+                self.on_card.remove(new);
+            }
+            self.sent.cut(&part);
+        }
+        Ok(())
+    }
+
+    /// Brings a page that the guest is about to read to guest memory, with what is near.
+    #[track_caller]
+    pub fn read_back(&mut self, recorder: &mut Recorder, page: &Range<u64>) -> Result<(), Error> {
+        let near = page.start.saturating_sub(NEAR)..(page.end + NEAR).min(self.guest.size());
+        for part in self.on_card.within(near.clone()) {
+            let pages = part.start / PAGE_SIZE..part.end.div_ceil(PAGE_SIZE);
+            self.hot[pages.start as usize..pages.end as usize].fill(true);
+        }
+        let was = self.on_card.any(page.clone());
+        self.take(recorder, &near)?;
+        let is_found = !self.on_card.any(page.clone());
+        if was {
+            self.found[usize::from(!is_found)] += 1;
+        }
+        if is_found { Ok(()) } else { self.download_all(recorder, &[near]) }
+    }
+
+    /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
+    #[track_caller]
+    pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
+        self.download_all(recorder, &[range])
+    }
+
+    /// The same for several ranges, with one wait.
+    #[track_caller]
+    pub fn download_all(
+        &mut self,
+        recorder: &mut Recorder,
+        ranges: &[Range<u64>],
+    ) -> Result<(), Error> {
+        for range in ranges {
+            self.take(recorder, range)?;
+        }
+        let mut parts: Vec<_> =
+            ranges.iter().flat_map(|range| self.on_card.within(range.clone())).collect();
+        parts.sort_unstable_by_key(|part| part.start);
+        parts.dedup();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let (copies, size) = self.copies_of(&parts);
         recorder.full_barrier()?;
         let bytes = recorder.read_back(size, |device, commands, to| {
             for (from, copy, _) in &copies {
@@ -688,7 +816,6 @@ impl Buffers {
         recorder: &mut Recorder,
         range: &Range<u64>,
     ) -> Result<(), Error> {
-        const NEAR: u64 = 128 << 10;
         if !self.on_card.any(range.clone()) {
             return Ok(());
         }
@@ -722,7 +849,11 @@ impl Buffers {
 
     /// Everything, to be destroyed.
     pub fn close(&mut self) -> Vec<Garbage> {
-        let entries = std::mem::take(&mut self.entries);
-        entries.into_values().map(|entry| Garbage::Buffer(entry.buffer)).collect()
+        while self.sent.len() != 0 {
+            self.sent.drop_oldest();
+        }
+        let sent = std::mem::take(&mut self.sent.done).into_iter().map(|(buffer, _)| buffer);
+        let entries = std::mem::take(&mut self.entries).into_values().map(|entry| entry.buffer);
+        entries.chain(sent).map(Garbage::Buffer).collect()
     }
 }
