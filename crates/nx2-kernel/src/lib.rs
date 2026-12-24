@@ -9,6 +9,7 @@
 mod bell;
 mod blocks;
 mod capabilities;
+mod describe;
 mod events;
 mod handles;
 pub mod ipc;
@@ -121,6 +122,13 @@ impl Kernel {
         let machine = Machine::new(config, process, threads, Arc::new(mail));
         self.state = State::Loaded(Box::new(Mutex::new(machine)));
         Ok(())
+    }
+
+    /// The program's threads: what each does or waits for, and where. For the developer, between two runs.
+    #[must_use]
+    pub fn threads(&self) -> String {
+        let State::Loaded(machine) = &self.state else { return String::new() };
+        machine.lock().expect("no panic under the kernel's lock").describe_threads()
     }
 
     /// Runs the cores, each on a thread of its own, until the process ends or `stop` is asked for. It returns when

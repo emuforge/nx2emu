@@ -48,6 +48,14 @@ impl Events {
         self.all.get(&id).is_some_and(|event| event.signalled.load(Ordering::Acquire))
     }
 
+    /// For the developer.
+    pub fn describe(&self, id: EventId) -> String {
+        let Some(event) = self.all.get(&id) else { return "an event that is gone".into() };
+        let whose = if event.kept { "a service's" } else { "the program's" };
+        let signalled = if self.is_signalled(id) { ", signalled" } else { "" };
+        format!("{whose} {id:?}{signalled}")
+    }
+
     pub fn signaller(&self, id: EventId) -> Arc<dyn Signal> {
         let signalled = self.all.get(&id).map(|event| event.signalled.clone()).unwrap_or_default();
         Arc::new(Signaller { event: id, signalled, mail: self.mail.clone() })

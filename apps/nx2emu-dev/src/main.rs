@@ -20,13 +20,13 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
                           [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
-                          [--inputs FILE] [--times FILE] [--sound FILE]
+                          [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
                                what a player, from 0, holds from a time on, with the bits of the buttons in hex.
                                --times writes when the clock starts and when a picture is handed over.
-                               --sound writes a WAV
+                               --sound writes a WAV. --threads says at the end what the game's threads wait for
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
@@ -93,6 +93,7 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
     let mut counts = None;
     let mut sound = None;
+    let mut threads = false;
     let (mut folder, mut every, mut card, mut inputs) =
         (None, 60, nx2_vk::Options::default(), None);
     while !options.is_empty() {
@@ -149,6 +150,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 machine.trace = Some(Box::new(|line| println!("{line}")));
                 rest
             }
+            ["--threads", rest @ ..] => {
+                threads = true;
+                rest
+            }
             ["--seconds", number, rest @ ..] => {
                 seconds = Some(number.parse().map_err(|_| USAGE)?);
                 rest
@@ -197,6 +202,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     }
     if let Some(left_out) = machine.left_out() {
         eprintln!("{left_out}");
+    }
+    if threads {
+        eprint!("{}", machine.threads());
     }
     drop(machine);
     if let Some(sound) = sound {
