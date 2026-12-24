@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use crate::renderer_vulkan::fixed_pipeline_state::{
-    FixedPipelineState, NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES, VertexAttribute,
-};
+use nx2_gpu::engines::maxwell_3d::regs::{NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES};
+
+use crate::renderer_vulkan::fixed_pipeline_state::{FixedPipelineState, VertexAttribute};
 use crate::renderer_vulkan::vk_graphics_pipeline::{GraphicsPipeline, GraphicsPipelineCacheKey};
 
 /// Only successful native mesh pipelines can lend vertex input to equivalent draws.

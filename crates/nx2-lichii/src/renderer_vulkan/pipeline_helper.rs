@@ -75,11 +75,11 @@ pub struct ConfigureContext<'a, 'c> {
     pub channel: &'a mut ChannelInfo<'c>,
 }
 
-impl ConfigureContext<'_, '_> {
+impl<'c> ConfigureContext<'_, 'c> {
     /// `gpu_memory` of the bound channel
     #[must_use]
-    pub fn gpu_memory(&self) -> Arc<MemoryManager> {
-        self.texture_cache.gpu_memory()
+    pub fn gpu_memory(&self) -> &'c MemoryManager {
+        self.channel.gpu_memory
     }
 }
 
@@ -139,6 +139,12 @@ macro_rules! texture_runtime {
             render_pass_cache: &mut *$context.render_pass_cache,
             descriptor_pool: &mut *$context.descriptor_pool,
             compute_pass_descriptor_queue: &mut *$context.compute_pass_descriptor_queue,
+            flush: Some(&mut $crate::renderer_vulkan::vk_rasterizer::CachesFlush {
+                buffer_cache: &mut *$context.buffer_cache,
+                buffer_cache_runtime: &mut *$context.buffer_cache_runtime,
+                guest_descriptor_queue: &mut *$context.guest_descriptor_queue,
+                queries: $context.channel.queries.as_mut(),
+            }),
         }
     };
 }

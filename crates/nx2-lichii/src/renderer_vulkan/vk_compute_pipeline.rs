@@ -717,7 +717,7 @@ impl ComputePipeline {
         let info = &shared.info;
         *shadow = None;
         let gpu_memory = context.gpu_memory();
-        context.guest_descriptor_queue.acquire(
+        context.guest_descriptor_queue.acquire_descriptor_buffer(
             context.scheduler,
             self.num_descriptor_entries,
             shared.uses_descriptor_buffer,
@@ -731,7 +731,7 @@ impl ComputePipeline {
             debug_assert!(desc.count == 1);
             context.buffer_cache.bind_compute_storage_buffer(
                 &buffer_runtime!(context),
-                &gpu_memory,
+                gpu_memory,
                 ssbo_index,
                 desc.cbuf_index,
                 desc.cbuf_offset,
@@ -757,7 +757,7 @@ impl ComputePipeline {
                 HandleReader {
                     info,
                     kepler_compute: &*context.channel.kepler_compute,
-                    gpu_memory: &gpu_memory,
+                    gpu_memory,
                     buffer_cache: RefCell::new(&mut *context.buffer_cache),
                     storage_alignment,
                 }
@@ -876,10 +876,10 @@ impl ComputePipeline {
             for _ in 0..count {
                 let image_view = context.texture_cache.get_image_view(views[index].id);
                 context.buffer_cache.bind_compute_texture_buffer(
-                    &gpu_memory,
+                    gpu_memory,
                     index,
                     image_view.gpu_addr,
-                    image_view.buffer_size,
+                    image_view.buffer_size(),
                     format.unwrap_or(image_view.format),
                     is_written,
                     is_image,
@@ -908,8 +908,8 @@ impl ComputePipeline {
             }
         }
 
-        buffers!(context, update_compute_buffers(&gpu_memory));
-        buffers!(context, bind_host_compute_buffers(&gpu_memory));
+        buffers!(context, update_compute_buffers(gpu_memory));
+        buffers!(context, bind_host_compute_buffers(gpu_memory));
         if context.buffer_cache.any_buffer_uploaded {
             buffer_runtime!(context).post_copy_barrier();
             context.buffer_cache.any_buffer_uploaded = false;
@@ -921,7 +921,7 @@ impl ComputePipeline {
 
         // The dispatch records its bindings now, so the views it binds are stamped for this tick; a
         // batch a later call abandons releases them when the queue is next acquired.
-        let now = context.buffer_cache_runtime.arena().now();
+        let now = context.buffer_cache_runtime.arena().now(context.scheduler);
         context.guest_descriptor_queue.restamp_texel_views(now);
         Ok(self.finish_configure(
             context,
@@ -948,7 +948,7 @@ impl ComputePipeline {
         if grid.iter().zip(max_dim).any(|(&dim, max)| dim == 0 || dim > max) {
             return Err(runtime_error!("Invalid packed R16 surface dispatch dimensions"));
         }
-        let gpu_memory = &*context.gpu_memory();
+        let gpu_memory = context.gpu_memory();
         let texture_cache = &mut *context.texture_cache;
         {
             let slot_images = &texture_cache.slot_images;
@@ -1122,6 +1122,7 @@ impl ComputePipeline {
         let mut descriptor_buffer_chunk = 0;
         if shared.uses_descriptor_buffer {
             let alloc = context.descriptor_buffer_ring.allocate(
+                context.memory_allocator,
                 context.scheduler,
                 context.state_tracker,
                 self.descriptor_buffer_layout.size,
@@ -1170,11 +1171,11 @@ impl ComputePipeline {
             let mut allocator =
                 shared.descriptor_allocator.lock().unwrap_or_else(PoisonError::into_inner);
             if allocator.is_none() {
-                *allocator = Some(context.descriptor_pool.allocator(
+                *allocator = Some(context.descriptor_pool.allocator_info(
                     &shared.device,
                     context.scheduler,
                     shared.descriptor_set_layout,
-                    std::slice::from_ref(info),
+                    info,
                     update_after_bind,
                 ));
             }
