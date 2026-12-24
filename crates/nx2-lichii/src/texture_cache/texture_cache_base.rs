@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use ash::vk;
 
@@ -157,9 +156,20 @@ pub struct AsyncDecodeContext {
 
 pub type TextureCacheGPUMap = HashMap<u64, Vec<ImageId>>;
 
+/// The flags of `maxwell3d->dirty` that deleting or scaling an image sets. It happens where the rasterizer has no engine at
+/// hand (`TickFrame`, unmapped memory), so the channel keeps them until the cache next has its engine
+/// (`apply_dirty_render_targets`). Only the texture cache reads these flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderTargetsDirty {
+    pub render_targets: bool,
+    pub color_buffers: [bool; NUM_RT],
+    pub zeta_buffer: bool,
+}
+
 pub struct TextureCacheChannelInfo {
     // ChannelInfo
     pub gpu_memory: Arc<MemoryManager>,
+    pub dirty: RenderTargetsDirty,
 
     pub graphics_image_table: DescriptorTable<TICEntry, ImageViewId>,
     pub graphics_sampler_table: DescriptorTable<TSCEntry, SamplerId>,
@@ -178,6 +188,7 @@ impl TextureCacheChannelInfo {
     pub fn new(gpu_memory: Arc<MemoryManager>) -> Self {
         Self {
             gpu_memory,
+            dirty: RenderTargetsDirty::default(),
             graphics_image_table: DescriptorTable::default(),
             graphics_sampler_table: DescriptorTable::default(),
             compute_image_table: DescriptorTable::default(),
@@ -1123,9 +1134,6 @@ pub struct TextureCache {
 
     pub(super) swizzle_data_buffer: ScratchBuffer<u8>,
     pub(super) unswizzle_data_buffer: ScratchBuffer<u8>,
-    pub(super) host_oom_retry_frame: u64,
-    pub(super) host_oom_failures: u64,
-    pub(super) host_oom_log_time: Option<Instant>,
     pub(super) unswizzle_worker: UnswizzleWorker,
 
     pub(super) read_trapped_ranges: ReadTrapTracker,
