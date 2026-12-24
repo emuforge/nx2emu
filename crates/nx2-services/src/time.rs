@@ -450,7 +450,8 @@ impl TimeZones {
     }
     fn load(&mut self, call: &mut Call<'_>) -> Answer {
         let name: [u8; 0x24] = call.params().bytes(1)?;
-        if name != ZONE {
+        // A game leaves what it had there behind the zero.
+        if !name.starts_with(b"UTC\0") {
             return Err(NO_SUCH_ZONE.into());
         }
         call.write(0, &rules())?;
@@ -650,7 +651,9 @@ mod tests {
         let date = b"\xd0\x07\x0c\x1f\x17\x3b\x3a\0";
         // With the rules that the game keeps.
         let kept = [buffer(0x1000, 0x4000, Write, false)];
-        zones.gives_with(kernel, 4, &ZONE, &kept, &[]);
+        let mut asked = ZONE;
+        asked[4..].fill(0xa5);
+        zones.gives_with(kernel, 4, &asked, &kept, &[]);
         assert_eq!(memory(kernel, 0x1000, 0x4000), rules());
         let kept = buffer(0x1000, 0x4000, In, false);
         let answer = zones.full(kernel, 100, &time, &[kept], &[]).data;
@@ -658,6 +661,7 @@ mod tests {
         zones.gives_with(kernel, 201, date, &[buffer(0, 16, Write, true), kept], &[1, 0, 0, 0]);
         assert_eq!(memory(kernel, 0, 8), time);
         zones.fails(kernel, 4, &[b'A'; 0x24], NO_SUCH_ZONE);
+        zones.fails(kernel, 4, &[b"UTC+1", &[0; 0x1f][..]].concat(), NO_SUCH_ZONE);
         let out = [buffer(0, 16, Write, true)];
         zones.gives_with(kernel, 202, date, &out, &[1, 0, 0, 0]);
         assert_eq!(memory(kernel, 0, 8), time);

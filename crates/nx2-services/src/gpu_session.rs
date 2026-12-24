@@ -77,9 +77,9 @@ impl GpuSession {
     /// The caller's memory from its first to its last address. What comes after them is not known.
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<4>(call)?;
+        // Two bytes, with something else behind them.
         let rest = call.request.data[16..].as_chunks::<4>().0;
-        let rest: Vec<_> = rest.iter().map(|word| u32::from_le_bytes(*word)).collect();
-        if !matches!(rest[..], [] | [0, 1]) {
+        if !matches!(rest, [] | [[0, ..], [1, ..]]) {
             let what = "graphics processor session 101: words 4 on are not understood";
             call.journal.once(format!("{what}: {rest:x?}"));
         }
@@ -104,8 +104,8 @@ impl GpuSession {
     fn map(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<16>(call)?;
         let ready = self.job(words[15], call)?;
-        // The last is a byte, with something else behind it.
-        let rest = [words[8], words[12], words[13], words[14] & 0xff];
+        // Bytes, with something else behind them.
+        let rest = [words[8], words[12], words[13], words[14]].map(|word| word as u8);
         if rest != [0, 0, 1, 1] {
             let what = "graphics processor session 211: words 8 and 12 to 14 are not understood";
             call.journal.once(format!("{what}: {rest:x?}"));
@@ -283,7 +283,7 @@ mod tests {
     }
 
     fn map((space, memory): (u32, u32), at: Range<u64>, offset: u64, job: u32) -> Vec<u8> {
-        // Values that a game sent, with what it left behind two of the bytes.
+        // Values that a game sent, with what it left behind some of the bytes.
         let rest = words(&[memory, offset as u32, 0, 0, 1, 0x4943_4606, 6, 0, 1, 0x4943_4601, job]);
         [range(space, at), rest].concat()
     }
