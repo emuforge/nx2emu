@@ -67,7 +67,9 @@ type Part = (vk::Buffer, u64, u64);
 pub enum Bound {
     Uniform(Part),
     Storage(Part),
-    Texture(vk::ImageView, vk::Sampler),
+    /// The layout is the one of its image while the program runs.
+    Texture(vk::ImageView, vk::Sampler, vk::ImageLayout),
+    Image(vk::ImageView),
 }
 
 /// What the open rendering has.
@@ -416,6 +418,23 @@ impl Draws {
         let bound = u64::from(bound).min(size);
         let from = match piece(state, buffers, at, bound) {
             Ok(from) => from,
+            Err(_) if state.translate(at).is_some_and(|(_, left)| left < bound) => {
+                // Its pieces, one behind the other.
+                let mut bytes = vec![0; size as usize];
+                let mut done = 0;
+                while done < bound {
+                    let place = state.translate(GpuVa(at.0 + done));
+                    let Some((from, left)) = place.filter(|&(_, left)| left != 0) else { break };
+                    let part = left.min(bound - done);
+                    if !buffers.has(from, part) {
+                        break;
+                    }
+                    buffers.read(recorder, from, &mut bytes[done as usize..][..part as usize])?;
+                    done += part;
+                }
+                let (buffer, offset) = recorder.upload(size, |out| out.copy_from_slice(&bytes))?;
+                return Ok(Ok((buffer, offset, size)));
+            }
             Err(why) => return Ok(Err(format!("a constant buffer {why} is not supported"))),
         };
         buffers.look(&(from.0..from.0 + bound));
@@ -716,10 +735,14 @@ fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {
             match bound {
                 Bound::Uniform(it) => (T::UNIFORM_BUFFER, ([part(it)], [none])),
                 Bound::Storage(it) => (T::STORAGE_BUFFER, ([part(it)], [none])),
-                Bound::Texture(image_view, sampler) => {
-                    let image_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                Bound::Texture(image_view, sampler, image_layout) => {
                     let info = vk::DescriptorImageInfo { sampler, image_view, image_layout };
                     (T::COMBINED_IMAGE_SAMPLER, ([vk::DescriptorBufferInfo::default()], [info]))
+                }
+                Bound::Image(image_view) => {
+                    let image_layout = vk::ImageLayout::GENERAL;
+                    let info = vk::DescriptorImageInfo { image_view, image_layout, ..none };
+                    (T::STORAGE_IMAGE, ([vk::DescriptorBufferInfo::default()], [info]))
                 }
             }
         })
@@ -732,7 +755,7 @@ fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {
                 .dst_set(set)
                 .dst_binding(binding)
                 .descriptor_type(*kind);
-            if *kind == T::COMBINED_IMAGE_SAMPLER {
+            if matches!(*kind, T::COMBINED_IMAGE_SAMPLER | T::STORAGE_IMAGE) {
                 write.image_info(image)
             } else {
                 write.buffer_info(part)

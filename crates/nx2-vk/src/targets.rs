@@ -359,6 +359,7 @@ impl Target {
         let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
         for (feature, more) in [
             (F::SAMPLED_IMAGE, U::SAMPLED),
+            (F::STORAGE_IMAGE, U::STORAGE),
             (F::COLOR_ATTACHMENT, U::COLOR_ATTACHMENT),
             (F::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT),
         ] {
@@ -450,11 +451,6 @@ impl Target {
         (self.only_here, self.stale) = (false, true);
     }
 
-    /// Whether a view is one of it.
-    pub fn has_view(&self, view: vk::ImageView) -> bool {
-        self.views.iter().any(|(_, known)| *known == view)
-    }
-
     /// All of it is about to be written, so that nothing has to be loaded.
     pub fn forget(&mut self) {
         self.stale = false;
@@ -465,14 +461,13 @@ impl Target {
     fn planes(&self) -> Option<Vec<(vk::ImageAspectFlags, u32)>> {
         use vk::ImageAspectFlags as A;
         let aspects = format::aspects(self.shape.format);
-        Some(match self.shape.format {
+        // A depth of 24 bits that the card keeps in 32 has other bytes.
+        self.shape.is_exact.then(|| match self.shape.format {
             vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
                 vec![(A::DEPTH, 4), (A::STENCIL, 1)]
             }
             _ => vec![(aspects, 0)],
         })
-        // A depth of 24 bits that the card keeps in 32 has other bytes.
-        .filter(|_| self.shape.is_exact)
     }
 
     /// Each level of each layer or slice: level, layer, and where the layer starts in memory.
@@ -697,6 +692,7 @@ impl Target {
         let mut usage = vk::ImageUsageFlags::empty();
         for (feature, more) in [
             (vk::FormatFeatureFlags::SAMPLED_IMAGE, vk::ImageUsageFlags::SAMPLED),
+            (vk::FormatFeatureFlags::STORAGE_IMAGE, vk::ImageUsageFlags::STORAGE),
             (vk::FormatFeatureFlags::COLOR_ATTACHMENT, vk::ImageUsageFlags::COLOR_ATTACHMENT),
             (
                 vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT,

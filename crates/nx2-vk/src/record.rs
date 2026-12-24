@@ -346,6 +346,7 @@ impl Recorder {
             vk::DescriptorType::UNIFORM_BUFFER,
             vk::DescriptorType::STORAGE_BUFFER,
             vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            vk::DescriptorType::STORAGE_IMAGE,
         ]
         .map(|kind| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(SETS * 16));
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);

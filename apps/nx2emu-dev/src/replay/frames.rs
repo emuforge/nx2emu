@@ -122,7 +122,11 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
 fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("programs that run, and that do not: {:?}", report.programs);
-    for (title, counts) in [("left out", &report.left_out), ("written back", &report.stored)] {
+    for (title, counts) in [
+        ("left out", &report.left_out),
+        ("seen as empty", &report.empty),
+        ("written back", &report.stored),
+    ] {
         println!("{title}: {}", counts.values().sum::<u64>());
         let mut counts: Vec<_> = counts.iter().collect();
         counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));

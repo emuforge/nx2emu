@@ -20,11 +20,12 @@ static OPENING: Mutex<()> = Mutex::new(());
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 /// The extensions that the renderer cannot do without.
-const EXTENSIONS: [&CStr; 6] = [
+const EXTENSIONS: [&CStr; 7] = [
     ext::depth_clip_control::NAME,
     ext::extended_dynamic_state3::NAME,
     ext::primitive_topology_list_restart::NAME,
     ext::provoking_vertex::NAME,
+    ext::robustness2::NAME,
     ext::vertex_attribute_divisor::NAME,
     ext::vertex_input_dynamic_state::NAME,
 ];
@@ -42,12 +43,14 @@ struct Features {
     provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     input: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
+    robust: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
 }
 
 impl Features {
     /// Each feature that the renderer needs, by its name.
-    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 33] {
-        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input } = self;
+    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 36] {
+        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input, robust } =
+            self;
         [
             (&mut core.depth_bias_clamp, "depthBiasClamp"),
             (&mut core.depth_clamp, "depthClamp"),
@@ -59,6 +62,14 @@ impl Features {
             (&mut core.independent_blend, "independentBlend"),
             (&mut core.robust_buffer_access, "robustBufferAccess"),
             (&mut core.sampler_anisotropy, "samplerAnisotropy"),
+            (
+                &mut core.shader_storage_image_read_without_format,
+                "shaderStorageImageReadWithoutFormat",
+            ),
+            (
+                &mut core.shader_storage_image_write_without_format,
+                "shaderStorageImageWriteWithoutFormat",
+            ),
             (&mut core.texture_compression_bc, "textureCompressionBC"),
             (&mut core.vertex_pipeline_stores_and_atomics, "vertexPipelineStoresAndAtomics"),
             (&mut v12.sampler_mirror_clamp_to_edge, "samplerMirrorClampToEdge"),
@@ -94,6 +105,7 @@ impl Features {
                 "vertexAttributeInstanceRateZeroDivisor",
             ),
             (&mut input.vertex_input_dynamic_state, "vertexInputDynamicState"),
+            (&mut robust.null_descriptor, "nullDescriptor"),
         ]
     }
 }
@@ -325,7 +337,8 @@ impl Card {
                 .push_next(&mut all.restart)
                 .push_next(&mut all.provoking)
                 .push_next(&mut all.divisor)
-                .push_next(&mut all.input);
+                .push_next(&mut all.input)
+                .push_next(&mut all.robust);
             // SAFETY: as above. The card has the extensions whose structures are in the chain.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
             all.core = features.features;
@@ -368,6 +381,8 @@ impl Card {
             host: HostProfile {
                 subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
                     && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+                // The renderer needs the feature.
+                formatless_reads: true,
                 denormals_kept: floats.shader_denorm_preserve_float32 != 0,
                 denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
                 special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
@@ -540,7 +555,8 @@ impl Gpu {
             .push_next(&mut on.restart)
             .push_next(&mut on.provoking)
             .push_next(&mut on.divisor)
-            .push_next(&mut on.input);
+            .push_next(&mut on.input)
+            .push_next(&mut on.robust);
         // SAFETY: the card has the queue family, the features and the extensions, as was checked above.
         let device = unsafe { instance.create_device(card.physical, &info, None) }
             .named("vkCreateDevice")?;

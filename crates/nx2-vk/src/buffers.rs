@@ -192,6 +192,7 @@ impl Buffers {
     ) -> Result<(vk::Buffer, u64), Error> {
         let touching = self.touching(range);
         if let [start] = touching[..]
+            && start <= range.start
             && let entry = &self.entries[&start]
             && entry.end(start) >= range.end
         {
