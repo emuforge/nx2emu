@@ -8,7 +8,9 @@ use std::thread::JoinHandle;
 use nx2_gpu::Frame;
 use nx2_vk::{Pictures, Shared, VulkanRenderer};
 
-use crate::{Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid};
+use crate::{
+    Applet, Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid,
+};
 
 /// How a console is started.
 pub struct Start {
@@ -28,6 +30,7 @@ pub struct Start {
 pub struct Live {
     shared: Arc<Common>,
     pads: hid::Pads,
+    applet: Applet,
     machine: Option<JoinHandle<()>>,
 }
 
@@ -88,6 +91,7 @@ impl Live {
             },
         )?;
         let pads = machine.pads().clone();
+        let applet = machine.applet().clone();
         let of_thread = shared.clone();
         let thread = std::thread::Builder::new().name("machine".into()).spawn(move || {
             let shared = of_thread;
@@ -113,7 +117,7 @@ impl Live {
             }
         });
         let machine = Some(thread.map_err(|why| why.to_string())?);
-        Ok(Self { shared, pads, machine })
+        Ok(Self { shared, pads, applet, machine })
     }
 
     fn wish(&self, new: Wish) {
@@ -134,6 +138,11 @@ impl Live {
     #[must_use]
     pub fn pads(&self) -> &hid::Pads {
         &self.pads
+    }
+
+    /// Puts the console in its dock, or takes it out: the game then draws for a TV or for the console's own screen.
+    pub fn set_docked(&self, docked: bool) {
+        self.applet.set_docked(docked);
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws

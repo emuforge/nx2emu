@@ -4,7 +4,7 @@
 
 mod game;
 
-use forge_app::standalone::{Axis, Button, Core, Emulator, Opens};
+use forge_app::standalone::{Axis, Button, Core, Emulator, Opens, Setting, Values};
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -39,6 +39,22 @@ pub static AXES: [Axis; 4] = [
     Axis { names: ["right_stick_down", "right_stick_up"], pad: "right_y", keys: i16::MAX },
 ];
 
+/// The settings, by their places.
+pub(crate) mod setting {
+    pub const DOCKED: usize = 0;
+}
+
+static SETTINGS: [Setting; 1] = [Setting {
+    name: "docked",
+    label: "Console in its dock",
+    values: Values::Toggle,
+    default: 1,
+    at_reset: false,
+    on_controls: false,
+    excludes: "",
+    per_game: true,
+}];
+
 const HELP: &str = "\
 Games are .nx and .nup files. Saved games are in the data folder (saves/), for all titles.
 Gamepad: by position, so A is on the right and B is below.";
@@ -51,7 +67,7 @@ pub static EMULATOR: Emulator = Emulator {
     files: &["nx", "nup"],
     buttons: &BUTTONS,
     own_screen: true,
-    settings: &[],
+    settings: &SETTINGS,
     help: HELP,
     load: |_, _| Err("a game is opened by its path".into()),
 };
