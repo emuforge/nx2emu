@@ -234,9 +234,10 @@ impl MasterSemaphore {
         };
         if !device.has_timeline_semaphore() {
             let fence_ci = vk::FenceCreateInfo::default();
-            lock(&this.shared.free_queue).extend((0..FENCE_RESERVE_SIZE).map(|_| {
-                device.get_logical().create_fence(&fence_ci).expect("vkCreateFence")
-            }));
+            lock(&this.shared.free_queue).extend(
+                (0..FENCE_RESERVE_SIZE)
+                    .map(|_| device.get_logical().create_fence(&fence_ci).expect("vkCreateFence")),
+            );
             let shared = Arc::clone(&this.shared);
             this.wait_thread = Some(
                 std::thread::Builder::new()
@@ -549,8 +550,7 @@ impl MasterSemaphore {
     ) -> vk::Result {
         let timeline_semaphore = **self.semaphore;
         let has_upload = upload_cmdbuf != vk::CommandBuffer::null();
-        let num_signal_semaphores =
-            if signal_semaphore != vk::Semaphore::null() { 2 } else { 1 };
+        let num_signal_semaphores = if signal_semaphore != vk::Semaphore::null() { 2 } else { 1 };
         let num_wait_semaphores = usize::from(wait_semaphore != vk::Semaphore::null());
 
         if self.device.has_synchronization2() {
@@ -645,8 +645,8 @@ impl MasterSemaphore {
             let wait_masks = [WAIT_STAGE_MASK];
             let signal_semaphores = [signal_semaphore];
             let cmdbuffers = [upload_cmdbuf, *cmdbuf];
-            let mut submit_info = vk::SubmitInfo::default()
-                .command_buffers(&cmdbuffers[usize::from(!has_upload)..]);
+            let mut submit_info =
+                vk::SubmitInfo::default().command_buffers(&cmdbuffers[usize::from(!has_upload)..]);
             if has_wait {
                 submit_info =
                     submit_info.wait_semaphores(&wait_semaphores).wait_dst_stage_mask(&wait_masks);
