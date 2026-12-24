@@ -320,7 +320,10 @@ impl Worker {
                 self.afters.push(After { space, last, then: Then::Call(f) });
             }
             Job::Present(present) => self.presents.push_back(present),
-            Job::Report(to) => _ = to.send(self.report()),
+            Job::Report(to) => {
+                shared.catch_up();
+                _ = to.send(self.report());
+            }
         }
     }
 
