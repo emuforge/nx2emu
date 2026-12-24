@@ -389,6 +389,7 @@ impl Spaces {
             // `ApplyGpuOnlyRequest`: the texture cache reads an image's memory in full
             // when it uploads it, which makes the game's pages behind it resident on the host, while
             // unwritten blocks read as zero for free.
+            self.sparse.say_left_out(id, &range, request);
             return Ok(());
         }
         let parts = state.give(id, handle, offset, range.end - range.start)?;

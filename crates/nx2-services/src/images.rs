@@ -523,7 +523,7 @@ mod tests {
             (vec![layer(0x1000_4800, [0, 0, 32, 16], true)], vec![]),
         ];
         assert_eq!(shown, expected);
-        assert_eq!(presents.iter().map(|p| p.refreshes).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(presents.iter().map(|p| p.refreshes).collect::<Vec<_>>(), [1, 2]);
 
         // Queried and mapped: the second image.
         let mut words = [0; 37];
