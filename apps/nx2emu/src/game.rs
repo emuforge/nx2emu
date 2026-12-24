@@ -141,16 +141,16 @@ impl Game {
         }
     }
 
-    /// The game has a new picture of this size. Says whether the notice should have it.
-    fn came(&mut self, width: u32, height: u32) -> bool {
+    /// The game has a new picture of this size, with its pixels when [`Notice::wants`] them.
+    fn came(&mut self, width: u32, height: u32, pixels: Option<Vec<u8>>) {
         self.note_shown();
         self.shape = f64::from(width) / f64::from(height.max(1));
-        self.notice.picture()
+        self.notice.picture(pixels.map(|pixels| ((width, height), pixels)));
     }
 
     /// Shows the new picture, if there is one, from the renderer's own buffer.
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        let shared = self.live.as_ref().ok_or(OFF)?.shared()?;
+        let shared = self.live.as_ref().ok_or(OFF)?.shared(self.notice.wants())?;
         if !shared.buffers.is_empty() {
             let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
                 id: buffer.id,
@@ -168,11 +168,7 @@ impl Game {
             return Ok(());
         };
         let [width, height] = picture.size;
-        if self.came(width, height)
-            && let Some(frame) = self.live.as_ref().and_then(Live::picture)
-        {
-            self.notice.keep((frame.width, frame.height), frame.rgba);
-        }
+        self.came(width, height, shared.pixels.map(|frame| frame.rgba));
         screen.shared(SharedPicture {
             id: picture.id,
             size: (width, height),
@@ -234,11 +230,9 @@ impl Console for Game {
         }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
-            let size = (frame.width, frame.height);
-            screen.pixels(size.0, size.1).copy_from_slice(&frame.rgba);
-            if self.came(size.0, size.1) {
-                self.notice.keep(size, frame.rgba);
-            }
+            screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+            let pixels = self.notice.wants().then_some(frame.rgba);
+            self.came(frame.width, frame.height, pixels);
         } else {
             self.notify(screen);
         }

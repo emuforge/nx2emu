@@ -984,7 +984,7 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
         if pictures.uuids().is_none() {
             return;
         }
-        assert!(pictures.shared().unwrap().picture.is_none());
+        assert!(pictures.shared(false).unwrap().picture.is_none());
         let (mut before, mut ids) = (None, HashSet::new());
         for number in 0..8u32 {
             // From the sixth on they are larger, and need other buffers.
@@ -994,7 +994,7 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
             state.values([(number as f32 / 255.0).to_bits(), 0, 0, 0]);
             bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
             bench.renderer.present(&[layer(0, size, [0; 4], false)], &[], &|_| Some(PAddr(0)));
-            let Shared { buffers, picture } = pictures.shared().unwrap();
+            let Shared { buffers, picture, .. } = pictures.shared(false).unwrap();
             assert_eq!(buffers.len(), if number == 0 || number == 5 { 3 } else { 0 });
             if !buffers.is_empty() {
                 // The window drops all it had.
@@ -1004,7 +1004,7 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
             let picture = picture.unwrap();
             assert!(ids.contains(&picture.id) && before != Some(picture.id));
             assert_eq!((picture.size, picture.stride), (size, (size[0] * 4).next_multiple_of(256)));
-            assert!(pictures.shared().unwrap().picture.is_none());
+            assert!(pictures.shared(false).unwrap().picture.is_none());
             let bytes = show(bench, picture, before.replace(picture.id));
             for row in bytes.chunks(picture.stride as usize) {
                 let pixels = row.as_chunks::<4>().0[..size[0] as usize].iter();
@@ -1024,12 +1024,16 @@ fn a_window_does_not_wait_for_a_renderer_that_is_busy() {
         bench.renderer.present(&[layer(0, [16, 16], [0; 4], false)], &[], &|_| Some(PAddr(0)));
         let inner = lock(&bench.renderer.inner);
         let work = inner.gpu.making.begin();
-        assert!(pictures.read().is_none() && pictures.shared().unwrap().picture.is_none());
+        assert!(pictures.read().is_none() && pictures.shared(false).unwrap().picture.is_none());
         let (made, making) = pictures.making();
         assert!(making.is_some() && pictures.failure().is_none());
         drop(work);
         assert_eq!(pictures.making(), (made + 1, None));
         drop(inner);
-        assert!(pictures.read().is_some());
+        let read = pictures.read().unwrap();
+        if pictures.uuids().is_some() {
+            assert_eq!(pictures.shared(true).unwrap().pixels.unwrap().rgba, read.rgba);
+            assert!(pictures.shared(true).unwrap().pixels.is_none(), "it is the same picture");
+        }
     });
 }

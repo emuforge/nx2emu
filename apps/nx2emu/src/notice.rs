@@ -25,7 +25,7 @@ pub struct Notice {
     /// When the console was turned on, and when the game's last picture came.
     start: Instant,
     last: Option<Instant>,
-    /// The game's last picture, if [`Notice::picture`] asked for it: its size and its pixels.
+    /// The game's last picture, if [`Notice::wants`] asked for it: its size and its pixels.
     under: Option<((u32, u32), Vec<u8>)>,
     /// When it was drawn last, while it is there, and what it said.
     drawn: Option<(Instant, String)>,
@@ -40,20 +40,22 @@ impl Notice {
         Self { title, start, last: None, under: None, drawn: None, pixels: Vec::new() }
     }
 
-    /// The game has a new picture. Says whether [`Notice::keep`] should have it.
-    pub fn picture(&mut self) -> bool {
-        self.picture_at(Instant::now())
+    /// Whether the next picture of the game should come with its size and pixels.
+    pub fn wants(&self) -> bool {
+        self.wants_at(Instant::now())
     }
 
-    fn picture_at(&mut self, now: Instant) -> bool {
-        let before = self.last.replace(now);
-        (self.under, self.drawn) = (None, None);
-        before.is_none_or(|before| now.duration_since(before) > SLOW)
+    fn wants_at(&self, now: Instant) -> bool {
+        self.last.is_none_or(|last| now.duration_since(last) > SLOW)
     }
 
-    /// Takes the game's last picture.
-    pub fn keep(&mut self, size: (u32, u32), pixels: Vec<u8>) {
-        self.under = Some((size, pixels));
+    /// The game has a new picture.
+    pub fn picture(&mut self, it: Option<((u32, u32), Vec<u8>)>) {
+        self.picture_at(Instant::now(), it);
+    }
+
+    fn picture_at(&mut self, now: Instant, it: Option<((u32, u32), Vec<u8>)>) {
+        (self.last, self.under, self.drawn) = (Some(now), it, None);
     }
 
     /// Gives a picture and its size when there is another one to show. `made` programs were made for the card, and one is
@@ -127,14 +129,16 @@ mod tests {
         assert!(notice.look_at(at(910), 1, None).is_some());
         assert!(notice.look_at(at(920), 2, None).is_none(), "not that often");
         assert!(notice.look_at(at(2000), 2, None).is_some(), "the time goes on");
-        assert!(notice.picture_at(at(5000)), "the first can be needed");
-        assert!(!notice.picture_at(at(5100)));
+        assert!(notice.wants_at(at(5000)), "the first can be needed");
+        notice.picture_at(at(5000), None);
+        assert!(!notice.wants_at(at(5100)));
+        notice.picture_at(at(5100), None);
         assert!(notice.look_at(at(6000), 2, work).is_none(), "a short wait");
         assert!(notice.look_at(at(9000), 2, None).is_none(), "the game shows nothing new");
         assert_eq!(notice.look_at(at(9000), 2, work).unwrap().0, SIZE);
         assert!(notice.look_at(at(9500), 3, None).is_some(), "between two programs");
-        assert!(notice.picture_at(at(9600)), "it is slow now");
-        notice.keep((320, 180), vec![7; 320 * 180 * 4]);
+        assert!(notice.wants_at(at(9600)), "it is slow now");
+        notice.picture_at(at(9600), Some(((320, 180), vec![7; 320 * 180 * 4])));
         let (size, pixels) = notice.look_at(at(12_000), 4, work).unwrap();
         assert_eq!((size, pixels[0], pixels.len()), ((320, 180), 7, 320 * 180 * 4));
         assert_eq!(pixels[pixels.len() - 4..], BACK);

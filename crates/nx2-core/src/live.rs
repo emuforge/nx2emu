@@ -153,10 +153,10 @@ impl Live {
         self.shared.pictures.get()?.uuids()
     }
 
-    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`].
-    pub fn shared(&self) -> Result<Shared, String> {
+    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`], and its pixels when asked for.
+    pub fn shared(&self, pixels: bool) -> Result<Shared, String> {
         match self.shared.pictures.get() {
-            Some(pictures) => pictures.shared().map_err(|why| why.to_string()),
+            Some(pictures) => pictures.shared(pixels).map_err(|why| why.to_string()),
             None => Ok(Shared::default()),
         }
     }

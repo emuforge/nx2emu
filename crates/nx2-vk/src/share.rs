@@ -50,6 +50,8 @@ pub struct Shared {
     pub buffers: Vec<SharedBuffer>,
     /// The new picture, or `None` when it is still the same.
     pub picture: Option<SharedPicture>,
+    /// The new picture's pixels, when they were asked for.
+    pub pixels: Option<nx2_gpu::Frame>,
 }
 
 const BUFFERS: usize = 3;
@@ -294,10 +296,19 @@ impl Pictures {
     }
 
     /// The newest picture in a buffer, with the buffers when they are new. The window does what the module says. While the
-    /// renderer is busy there is nothing new.
-    pub fn shared(&self) -> Result<Shared, Error> {
+    /// renderer is busy there is nothing new. `pixels` asks for the new picture's pixels too, which waits for the card. After
+    /// this call the renderer can be busy again, for longer than anyone waits for [`Pictures::read`].
+    pub fn shared(&self, pixels: bool) -> Result<Shared, Error> {
         let Some(inner) = self.inner.upgrade() else { return Ok(Shared::default()) };
-        lock_soon(&inner).map_or_else(|| Ok(Shared::default()), |mut inner| inner.share())
+        let Some(mut inner) = lock_soon(&inner) else { return Ok(Shared::default()) };
+        let mut shared = inner.share()?;
+        if pixels && shared.picture.is_some() {
+            inner.run("reading the picture back", |inner| {
+                shared.pixels = inner.read_frame()?;
+                Ok(())
+            });
+        }
+        Ok(shared)
     }
 
     /// The newest picture through the processor's memory. `None` without one, or while the renderer is busy.
@@ -377,6 +388,6 @@ impl Inner {
             }
         }
         let buffers = std::mem::take(&mut shares.unsent);
-        Ok(Shared { buffers, picture: Some(SharedPicture { id, size, stride }) })
+        Ok(Shared { buffers, picture: Some(SharedPicture { id, size, stride }), pixels: None })
     }
 }
