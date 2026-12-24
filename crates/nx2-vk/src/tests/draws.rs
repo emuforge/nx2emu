@@ -19,7 +19,7 @@ const VERTEX: &str = "
     ALD R0, RZ, 0x80, RZ, more=0x3
     AST RZ, 0x70, RZ, R0, more=0x3
     EXIT PT";
-const PIXEL: &str = "
+pub const PIXEL: &str = "
     FADD R0, RZ, c[0x3][0x10]
     FADD R1, RZ, c[0x3][0x14]
     FADD R2, RZ, c[0x3][0x18]

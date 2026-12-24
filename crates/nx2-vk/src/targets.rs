@@ -506,6 +506,18 @@ impl Targets {
         self.owned += u64::from(is_new);
     }
 
+    /// The image that [`Targets::sparse`] would give another place, when it has or gets memory at several of its places.
+    pub fn moved(&self, shape: &Shape, name: (u32, GpuVa), place: &Arc<Place>) -> Option<Index> {
+        let is_it = |target: &Target| {
+            target.sparse.as_ref().is_some_and(|sparse| sparse.name == name)
+                && target.shape.has(shape)
+        };
+        let known = self.known_sparse.get(&(*shape, name)).copied();
+        let index = known.or_else(|| self.list.iter().position(is_it))?;
+        let old = &self.list[index].place;
+        (!Arc::ptr_eq(old, place) && (old.repeats || place.repeats)).then_some(Index(index))
+    }
+
     /// Whether [`Targets::sparse`] has one already.
     pub fn is_sparse(&self, shape: &Shape, name: (u32, GpuVa)) -> bool {
         if !self.names.contains(&name) {
@@ -1142,6 +1154,11 @@ impl Target {
     /// The card is about to write to it. Where it is in the guest's memory it has some of the card's after the next load.
     pub fn write(&mut self) -> bool {
         self.sparse.as_mut().is_some_and(|sparse| sparse.write(&self.place))
+    }
+
+    /// Some of its blocks share their memory.
+    pub fn has_same(&self) -> bool {
+        self.sparse.as_ref().is_some_and(Sparse::has_same)
     }
 
     /// It has memory only in parts.

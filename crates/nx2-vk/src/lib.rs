@@ -761,8 +761,16 @@ impl Inner {
     ) -> Result<Option<targets::Index>, Error> {
         let mut index = None;
         if let Some(name) = name
-            && (place.missing() >= sparse::LEAST || self.targets.is_sparse(&shape, name))
+            && (place.missing() >= sparse::LEAST
+                || place.repeats
+                || self.targets.is_sparse(&shape, name))
         {
+            // Blocks that share memory lose what they have when that changes.
+            if let Some(moved) = self.targets.moved(&shape, name, &place)
+                && self.targets.is_only_here(moved)
+            {
+                self.store(moved)?;
+            }
             index = self.targets.sparse(&mut self.recorder, shape, name, place.clone())?;
             if index.is_none() && place.missing() > self.room / 8 {
                 return Ok(None);
@@ -1396,7 +1404,12 @@ impl Inner {
         if std::mem::take(&mut self.stores_wait) {
             self.recorder.full_barrier()?;
         }
-        if !self.recorder.is_drawing(&to) {
+        // Draws to blocks that share their memory wait for each other, which a layout does.
+        let mut has_same = false;
+        for &(index, ..) in colours.iter().flatten() {
+            has_same |= self.targets.target(index).has_same();
+        }
+        if has_same || !self.recorder.is_drawing(&to) {
             for &(index, ..) in colours.iter().flatten() {
                 let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
                 self.targets.target(index).set_layout(&mut self.recorder, layout)?;

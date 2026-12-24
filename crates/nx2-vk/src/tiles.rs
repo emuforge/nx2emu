@@ -24,7 +24,7 @@ pub struct Tiles {
 }
 
 /// A rectangle of a slice: columns in bytes, and rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub x: Range<u32>,
     pub y: Range<u32>,

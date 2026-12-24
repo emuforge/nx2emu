@@ -4,10 +4,15 @@
 //! base is Lichii's `SparseLayers` and `SparseTiles` (`renderer_vulkan/vk_texture_cache.cpp`, `texture_cache/util.cpp`).
 //! Here one kind of image does both, as every block of every layer can get its own memory.
 //!
+//! A block of memory can be at several places of an image: a map that goes on at the other side is mapped 2 x 2 times, so that
+//! a draw over its edge needs no second one. Such blocks share the card's memory, too. The first of them has it, and only that
+//! one is loaded and stored.
+//!
 //! Where the guest has no memory, programs read zeros. A card that is not strict does not promise that for a block without
 //! memory, so there all such blocks share one that is filled with zeros.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use ash::vk;
@@ -34,6 +39,8 @@ pub struct Place {
     longest: u64,
     /// The memory, in order.
     memory: Vec<Range<u64>>,
+    /// Some of it is at several places of the image.
+    pub repeats: bool,
 }
 
 impl PartialEq for Place {
@@ -49,14 +56,16 @@ impl Place {
             pieces.iter().filter_map(|piece| Some([piece.at?, piece.size, piece.start])).collect();
         sorted.sort_unstable();
         let mut memory: Vec<Range<u64>> = Vec::new();
+        let mut repeats = false;
         for &[at, size, _] in &sorted {
+            repeats |= memory.last().is_some_and(|last| at < last.end);
             match memory.last_mut() {
                 Some(last) if at <= last.end => last.end = last.end.max(at + size),
                 _ => memory.push(at..at + size),
             }
         }
         let longest = sorted.iter().map(|piece| piece[1]).max().unwrap_or(0);
-        Self { pieces, sorted, longest, memory }
+        Self { pieces, sorted, longest, memory, repeats }
     }
 
     /// The memory that it is in, each byte once and in order.
@@ -244,6 +253,12 @@ pub struct Sparse {
     parts: QuickMap<Block, Part>,
     /// Bytes of these.
     pub bytes: u64,
+    /// For a block whose memory is at an earlier place of the image, too, the block there. Only that one is in the other lists.
+    first: QuickMap<Block, Block>,
+    /// The others, by the first one.
+    others: QuickMap<Block, Vec<Block>>,
+    /// The memory was at other places before, so that nothing that is bound counts any more.
+    is_moved: bool,
     /// The bytes of the image that memory may have newer.
     dirty: Ranges,
     /// Blocks got none of the card's memory, as there was no room.
@@ -527,18 +542,90 @@ impl Sparse {
         for &[_, size, start] in &place.sorted {
             dirty.add(start..start + size);
         }
-        Some(Self {
+        let mut sparse = Self {
             name,
             grid,
             parts: QuickMap::default(),
             bytes: 0,
+            first: QuickMap::default(),
+            others: QuickMap::default(),
+            is_moved: false,
             dirty,
             lacks: false,
             empty: BTreeSet::new(),
             moves: Vec::new(),
             is_written: false,
             zeros: None,
-        })
+        };
+        sparse.find_same(shape, place);
+        Some(sparse)
+    }
+
+    /// Finds the blocks that are the same memory.
+    fn find_same(&mut self, shape: &Shape, place: &Place) {
+        self.first.clear();
+        self.others.clear();
+        if !place.repeats {
+            return;
+        }
+        let mut known: HashMap<_, Block> = HashMap::new();
+        for block in self.grid.all(shape).into_iter().filter(|block| block.level < self.grid.tail) {
+            let Some((layer, level, rect)) = self.grid.content(shape, block).pop() else {
+                continue;
+            };
+            let (runs, Level { start, tiles, .. }) = Self::runs(shape, layer, level, &rect);
+            // The runs are whole blocks of the guest, of which this one can have a part.
+            let inside = [rect.x.start % 64, rect.y.start % (8 << tiles.height)];
+            let pieces =
+                runs.into_iter().flat_map(|run| place.pieces(start + run.start..start + run.end));
+            // All of it has memory, and the same bytes are the same pixels: levels can have other blocks.
+            let memory: Option<Vec<_>> = pieces.map(|it| Some([it.at?, it.size])).collect();
+            let Some(memory) = memory else { continue };
+            let size = Rect { x: 0..rect.x.end - rect.x.start, y: 0..rect.y.end - rect.y.start };
+            match known.entry((level, inside, size, memory)) {
+                Entry::Occupied(first) => {
+                    self.first.insert(block, *first.get());
+                    self.others.entry(*first.get()).or_default().push(block);
+                }
+                Entry::Vacant(entry) => _ = entry.insert(block),
+            }
+        }
+    }
+
+    /// Whether some blocks share their memory. Between two draws to such an image there has to be a barrier: the A750 keeps
+    /// 4 x 4 pixels by their place in the image until then.
+    pub fn has_same(&self) -> bool {
+        !self.first.is_empty()
+    }
+
+    /// All blocks that have the memory of one that is the first.
+    fn with_others(&self, block: Block) -> impl Iterator<Item = Block> + '_ {
+        std::iter::once(block).chain(self.others.get(&block).into_iter().flatten().copied())
+    }
+
+    /// Takes all memory back when blocks share it in another way than before. What was drawn is in guest memory then.
+    fn start_again(
+        &mut self,
+        recorder: &mut Recorder,
+        image: vk::Image,
+        shape: &Shape,
+        place: &Place,
+    ) -> Result<(), Error> {
+        let zeros = self.zeros.as_ref().map(|part| (part.memory, part.offset));
+        let to = zeros.unwrap_or((vk::DeviceMemory::null(), 0));
+        let mut binds = Binds::default();
+        for block in self.parts.keys().flat_map(|&block| self.with_others(block)) {
+            binds.add((&self.grid, shape), block, to, zeros.is_some());
+        }
+        let result = recorder.bind(image, binds.blocks, binds.tails, true);
+        for (_, part) in std::mem::take(&mut self.parts) {
+            recorder.retire(Garbage::Part(part));
+        }
+        self.bytes = 0;
+        self.empty.clear();
+        self.find_same(shape, place);
+        self.is_moved = false;
+        result
     }
 
     /// Gives all blocks the one of zeros, on a card that needs it. The image is in no layout yet, and is ready to be
@@ -637,6 +724,12 @@ impl Sparse {
         for bytes in from.differs(to) {
             self.dirty.add(bytes);
         }
+        if from.repeats || to.repeats {
+            self.is_moved = true;
+            for &[_, size, start] in &to.sorted {
+                self.dirty.add(start..start + size);
+            }
+        }
     }
 
     /// The card is about to write to it. Gives whether something has to be loaded for that.
@@ -695,9 +788,15 @@ impl Sparse {
         room: Room,
         make_ready: impl FnOnce(&mut Recorder) -> Result<(), Error>,
     ) -> Result<Loaded, Error> {
+        if self.is_moved {
+            self.start_again(recorder, image, shape, place)?;
+        }
         let mut blocks = BTreeSet::new();
         for bytes in self.dirty.within(0..u64::MAX) {
             self.blocks_of(shape, &bytes, &mut blocks);
+        }
+        if self.has_same() {
+            blocks = blocks.iter().map(|it| *self.first.get(it).unwrap_or(it)).collect();
         }
         let mut fresh = Fresh::default();
         let refused =
@@ -975,8 +1074,10 @@ impl Sparse {
             return Ok(());
         }
         let mut binds = Binds::default();
-        for (block, part) in &fresh.parts {
-            binds.add((&self.grid, shape), *block, (part.memory, part.offset), false);
+        for (&first, part) in &fresh.parts {
+            for block in self.with_others(first) {
+                binds.add((&self.grid, shape), block, (part.memory, part.offset), false);
+            }
         }
         // They count as the image's first, so that they are kept whatever comes of it.
         self.bytes += std::mem::take(&mut fresh.bytes);
@@ -1001,7 +1102,9 @@ impl Sparse {
         let mut bytes = 0;
         for block in std::mem::take(&mut self.empty) {
             if let Some(part) = self.parts.remove(&block) {
-                binds.add((&self.grid, shape), block, to, zeros.is_some());
+                for block in self.with_others(block) {
+                    binds.add((&self.grid, shape), block, to, zeros.is_some());
+                }
                 bytes += self.grid.bytes(block);
                 old.push(part);
             }
