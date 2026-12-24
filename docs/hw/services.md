@@ -716,6 +716,39 @@ None: 5 OperateRange, 6 OperateRangeWithBuffer.
 
 Nothing is answered yet.
 
+## hid
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateAppletResource | 8 | 0 | works |
+| 11 | ActivateTouchScreen | 8 | 0 | works |
+| 66 | StartSixAxisSensor | 16 | 0 | fixed |
+| 100 | SetSupportedNpadStyleSet | 16 | 0 | works |
+| 101 | GetSupportedNpadStyleSet | 8 | 4 | works |
+| 102 | SetSupportedNpadIdType | 8 | 0 | works |
+| 103 | ActivateNpad | 8 | 0 | works |
+| 106 | AcquireNpadStyleSetUpdateEventHandle | 24 | 0 | works |
+| 109 | ActivateNpadWithRevision | 16 | 0 | works |
+| 120 | SetNpadJoyHoldType | 16 | 0 | works |
+| 121 | GetNpadJoyHoldType | 8 | 8 | works |
+| 203 | CreateActiveVibrationDeviceList | 0 | 0 | works |
+| 214 | SendVibrationValuesInMode | 16 | 0 | fixed |
+| 1004 | SetTouchScreenResolution | 16 | 0 | fixed |
+
+None: 1 ActivateDebugPad, 21 ActivateMouse, 26 ActivateDebugMouse, 31 ActivateKeyboard, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 60 ActivateSixAxisSensor, 61 DeactivateSixAxisSensor, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 67 StopSixAxisSensor, 68 IsSixAxisSensorFusionEnabled, 69 EnableSixAxisSensorFusion, 70 SetSixAxisSensorFusionParameters, 71 GetSixAxisSensorFusionParameters, 72 ResetSixAxisSensorFusionParameters, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 79 SetGyroscopeZeroDriftMode, 80 GetGyroscopeZeroDriftMode, 81 ResetGyroscopeZeroDriftMode, 82 IsSixAxisSensorAtRest, 83 IsFirmwareUpdateAvailableForSixAxisSensor, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 91 ActivateGesture, 92 SetGestureOutputRanges, 104 DeactivateNpad, 107 DisconnectNpad, 108 GetPlayerLedPattern, 122 SetNpadJoyAssignmentModeSingleByDefault, 123 SetNpadJoyAssignmentModeSingle, 124 SetNpadJoyAssignmentModeDual, 125 MergeSingleJoyAsDualJoy, 126 StartLrAssignmentMode, 127 StopLrAssignmentMode, 128 SetNpadHandheldActivationMode, 129 GetNpadHandheldActivationMode, 130 SwapNpadAssignment, 131 IsUnintendedHomeButtonInputProtectionEnabled, 132 EnableUnintendedHomeButtonInputProtection, 133 SetNpadJoyAssignmentModeSingleWithDestination, 134 SetNpadAnalogStickUseCenterClamp, 135 SetNpadCaptureButtonAssignment, 136 ClearNpadCaptureButtonAssignment, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 200 GetVibrationDeviceInfo, 201 SendVibrationValue, 202 GetActualVibrationValue, 204 PermitVibration, 205 IsVibrationPermitted, 206 SendVibrationValues, 207 SendVibrationGcErmCommand, 208 GetActualVibrationGcErmCommand, 209 BeginPermitVibrationSession, 210 EndPermitVibrationSession, 211 IsVibrationDeviceMounted, 212 SendVibrationValueInBool, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 320 EnableNpadImu, 321 DisableNpadImu, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1000 SetNpadCommunicationMode, 1001 GetNpadCommunicationMode, 1002 SetTouchScreenConfiguration, 1003 IsFirmwareUpdateNeededForNotification, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
+
+## IAppletResource
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSharedMemoryHandle | 0 | 0 | works |
+
+## IActiveVibrationDeviceList
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ActivateVibrationDevice | 4 | 0 | fixed |
+
 ## graphics server
 
 In the shorter form of messages (TIPC).
@@ -862,6 +895,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

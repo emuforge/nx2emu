@@ -26,6 +26,7 @@ mod friends;
 mod fsp;
 mod gpu_session;
 mod graphics;
+pub mod hid;
 mod images;
 mod language;
 mod lm;
@@ -135,6 +136,7 @@ pub struct Console {
     ports: ports::Ports,
     journal: Journal,
     applet: Applet,
+    pads: hid::Pads,
     #[cfg(test)]
     shared: am::Shared,
 }
@@ -160,12 +162,19 @@ impl Console {
             systems: fsp::Systems::default(),
         };
         let graphics = graphics::Graphics::new(config.gpu);
+        let pads = hid::Pads::new();
+        graphics.refresh.add((crate::framework::token(), u32::MAX), Arc::new(pads.clone()));
+        let controllers = pads.clone();
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
+        ports
+            .register("hid", move |_| hid::Controllers(controllers.clone()))
+            .expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
             ports,
             applet,
+            pads,
             #[cfg(test)]
             shared,
         }
@@ -175,6 +184,12 @@ impl Console {
     #[must_use]
     pub fn journal(&self) -> &Journal {
         &self.journal
+    }
+
+    /// The controllers, for the front end.
+    #[must_use]
+    pub fn pads(&self) -> &hid::Pads {
+        &self.pads
     }
 
     /// The game's place on the screen, for the front end.
