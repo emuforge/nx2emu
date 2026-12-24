@@ -133,6 +133,12 @@ impl Shared {
         unsafe { copy_in(at, data) }
     }
 
+    pub fn is_same(&self, offset: u64, data: &[u8]) -> bool {
+        let at = self.at(offset, data.len());
+        // SAFETY: `at` has as many bytes as `data`.
+        unsafe { is_same(at, data) }
+    }
+
     pub fn fill(&self, offset: u64, size: u64, byte: u8) {
         let at = self.at(offset, usize::try_from(size).expect("a size of the host"));
         // SAFETY: there are `size` bytes at `at`, and the direction flag is clear, as it always is between functions.
@@ -226,42 +232,115 @@ unsafe fn store_word(at: *mut u8, value: u64) {
     }
 }
 
-/// How many bytes come before `at` is a multiple of eight, and how many whole words follow.
-fn parts(at: *const u8, size: usize) -> (usize, usize) {
-    let head = ((at as usize).wrapping_neg() % 8).min(size);
-    (head, (size - head) / 8)
+/// How a range of guest memory is gone through, so that none of its words is torn: single bytes up to a word, a word up to
+/// a pair of them, pairs, a word, and single bytes. The processor reads and writes an aligned pair in one go.
+struct Parts {
+    head: usize,
+    first_word: usize,
+    pairs: usize,
+    last_word: usize,
+    tail: usize,
 }
 
-/// Copies words that are aligned in guest memory, so that none of them is torn, and single bytes around them.
-///
+#[inline(always)]
+fn parts(at: *const u8, size: usize) -> Parts {
+    let head = ((at as usize).wrapping_neg() % 8).min(size);
+    let words = (size - head) / 8;
+    let first_word = usize::from((at as usize + head) % 16 != 0 && words != 0);
+    let pairs = (words - first_word) / 2;
+    let last_word = words - first_word - 2 * pairs;
+    Parts { head, first_word, pairs, last_word, tail: size - head - 8 * words }
+}
+
 /// # Safety
 /// `at` has as many bytes of guest memory as `out`.
+#[inline(always)]
 unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
-    let (head, words) = parts(at, out.len());
-    let to = out.as_mut_ptr();
-    // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
-    unsafe {
-        copy_bytes(at, to, head);
-        copy_words(at.add(head), to.add(head), words);
-        let done = head + 8 * words;
-        copy_bytes(at.add(done), to.add(done), out.len() - done);
-    }
+    // SAFETY: the caller's.
+    unsafe { copy::<true>(at, out.as_mut_ptr(), out.len()) }
 }
 
 /// The other way round.
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `data`.
+#[inline(always)]
 unsafe fn copy_in(at: *mut u8, data: &[u8]) {
-    let (head, words) = parts(at, data.len());
-    let from = data.as_ptr();
-    // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
+    // SAFETY: the caller's.
+    unsafe { copy::<false>(data.as_ptr(), at, data.len()) }
+}
+
+/// # Safety
+/// `size` bytes can be read at `from` and written at `to`. The guest's side is `from` with `OUT`, or else `to`.
+#[inline(always)]
+unsafe fn copy<const OUT: bool>(mut from: *const u8, mut to: *mut u8, size: usize) {
+    let parts = parts(if OUT { from } else { to }, size);
+    // SAFETY: the parts are inside of both, one after another.
     unsafe {
-        copy_bytes(from, at, head);
-        copy_words(from.add(head), at.add(head), words);
-        let done = head + 8 * words;
-        copy_bytes(from.add(done), at.add(done), data.len() - done);
+        let mut next = |bytes: usize| {
+            let place = (from, to);
+            (from, to) = (from.add(bytes), to.add(bytes));
+            place
+        };
+        let (from, to) = next(parts.head);
+        copy_bytes(from, to, parts.head);
+        let (from, to) = next(8 * parts.first_word);
+        copy_word(from, to, parts.first_word);
+        let (from, to) = next(16 * parts.pairs);
+        copy_pairs::<OUT>(from, to, parts.pairs);
+        let (from, to) = next(8 * parts.last_word);
+        copy_word(from, to, parts.last_word);
+        let (from, to) = next(parts.tail);
+        copy_bytes(from, to, parts.tail);
     }
+}
+
+/// Whether guest memory has these bytes.
+///
+/// # Safety
+/// `at` has as many bytes of guest memory as `data`.
+#[inline(always)]
+unsafe fn is_same(at: *const u8, data: &[u8]) -> bool {
+    let parts = parts(at, data.len());
+    let (mut at, mut data) = (at, data.as_ptr());
+    // SAFETY: the parts are inside of both, one after another.
+    unsafe {
+        for _ in 0..parts.head {
+            if load_byte(at) != data.read() {
+                return false;
+            }
+            (at, data) = (at.add(1), data.add(1));
+        }
+        if parts.first_word != 0 {
+            if load_word(at) != data.cast::<u64>().read_unaligned() {
+                return false;
+            }
+            (at, data) = (at.add(8), data.add(8));
+        }
+        if !are_pairs_same(at, data, parts.pairs) {
+            return false;
+        }
+        (at, data) = (at.add(16 * parts.pairs), data.add(16 * parts.pairs));
+        if parts.last_word != 0 {
+            if load_word(at) != data.cast::<u64>().read_unaligned() {
+                return false;
+            }
+            (at, data) = (at.add(8), data.add(8));
+        }
+        (0..parts.tail).all(|n| load_byte(at.add(n)) == data.add(n).read())
+    }
+}
+
+/// # Safety
+/// `at` has a byte of guest memory.
+#[inline(always)]
+unsafe fn load_byte(at: *const u8) -> u8 {
+    let value;
+    // SAFETY: the caller's.
+    unsafe {
+        asm!("mov {v}, [{at}]", v = out(reg_byte) value, at = in(reg) at, options(nostack, preserves_flags));
+    }
+    value
 }
 
 /// # Safety
@@ -277,22 +356,81 @@ unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
 }
 
 /// # Safety
-/// `count` words can be read at `from` and written at `to`.
+/// `count`, 0 or 1, words can be read at `from` and written at `to`.
 #[inline(always)]
-unsafe fn copy_words(from: *const u8, to: *mut u8, count: usize) {
-    if count > 16 {
-        // SAFETY: the caller's. It copies word by word, and the direction flag is clear.
-        unsafe {
-            asm!("rep movsq", inout("rcx") count => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
-        }
-        return;
-    }
-    for n in 0..count {
+unsafe fn copy_word(from: *const u8, to: *mut u8, count: usize) {
+    if count != 0 {
         // SAFETY: the caller's.
         unsafe {
-            asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
+            asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from, to = in(reg) to, options(nostack, preserves_flags));
         }
     }
+}
+
+/// From this many pairs on, the processor's own copy is faster.
+const LONG: usize = 128;
+
+/// # Safety
+/// `count` pairs of words can be read at `from` and written at `to`. The guest's side is aligned: `from` with `OUT`, or
+/// else `to`.
+#[inline(always)]
+unsafe fn copy_pairs<const OUT: bool>(from: *const u8, to: *mut u8, count: usize) {
+    if count == 0 {
+        return;
+    }
+    // SAFETY: the caller's. The first copies word by word, as the direction flag is clear.
+    unsafe {
+        if count >= LONG {
+            asm!("rep movsq", inout("rcx") 2 * count => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
+        } else if OUT {
+            asm!(
+                "2:",
+                "movdqa {v}, [{from} + {n}]",
+                "movdqu [{to} + {n}], {v}",
+                "add {n}, 16",
+                "jnz 2b",
+                v = out(xmm_reg) _, from = in(reg) from.add(16 * count), to = in(reg) to.add(16 * count),
+                n = inout(reg) -(16 * count as isize) => _, options(nostack),
+            );
+        } else {
+            asm!(
+                "2:",
+                "movdqu {v}, [{from} + {n}]",
+                "movdqa [{to} + {n}], {v}",
+                "add {n}, 16",
+                "jnz 2b",
+                v = out(xmm_reg) _, from = in(reg) from.add(16 * count), to = in(reg) to.add(16 * count),
+                n = inout(reg) -(16 * count as isize) => _, options(nostack),
+            );
+        }
+    }
+}
+
+/// # Safety
+/// `at`, which is aligned, has `count` pairs of words of guest memory, and `data` as many.
+#[inline(always)]
+unsafe fn are_pairs_same(at: *const u8, data: *const u8, count: usize) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let differs: u32;
+    // SAFETY: the caller's.
+    unsafe {
+        asm!(
+            "2:",
+            "movdqu {v}, [{data} + {n}]",
+            "pcmpeqb {v}, [{at} + {n}]",
+            "pmovmskb {differs:e}, {v}",
+            "xor {differs:e}, 0xffff",
+            "jnz 3f",
+            "add {n}, 16",
+            "jnz 2b",
+            "3:",
+            v = out(xmm_reg) _, differs = out(reg) differs, at = in(reg) at.add(16 * count), data = in(reg) data.add(16 * count),
+            n = inout(reg) -(16 * count as isize) => _, options(nostack, readonly),
+        );
+    }
+    differs == 0
 }
 
 /// Types that are atomic, and valid when all their bytes are zero.
