@@ -157,8 +157,8 @@ mod tests {
                 *pending_tick.unwrap() = tick;
                 return GpuWrittenList::Pending;
             }
-            for (out, word) in out.chunks_exact_mut(4).zip(words) {
-                out.copy_from_slice(&word.to_le_bytes());
+            for (out, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *out = word.to_le_bytes();
             }
             GpuWrittenList::Copied
         }
