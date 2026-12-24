@@ -119,7 +119,11 @@ impl Gpu {
     /// `on_cpu_write` saw the write that `next_written` gave: a write into GPU-written memory is collected.
     pub fn noted_written(&self, range: (DAddr, u64), collect: bool) {
         let mut writes = self.writes();
-        writes.written.retain(|written| *written != range);
+        if writes.written.last() == Some(&range) {
+            writes.written.pop();
+        } else {
+            writes.written.retain(|written| *written != range);
+        }
         if collect {
             writes.pending.push(range);
         }
