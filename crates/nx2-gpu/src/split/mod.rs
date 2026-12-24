@@ -19,9 +19,11 @@ mod ring;
 mod writes;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub(crate) use back::{BackState, ListSlot};
 pub(crate) use elsewhere::Elsewhere;
@@ -43,6 +45,28 @@ pub(crate) struct Notes {
     pub counts: Counts,
     pub unknown: BTreeMap<String, u64>,
     pub missing: BTreeMap<String, u64>,
+    /// The back's.
+    pub waits: Waits,
+}
+
+/// How often a thread slept, and how long, by what it waited for.
+#[derive(Clone, Default)]
+pub(crate) struct Waits(BTreeMap<&'static str, (u64, Duration)>);
+
+impl Waits {
+    pub fn add(&mut self, what: &'static str, time: Duration) {
+        let (count, sum) = self.0.entry(what).or_default();
+        *count += 1;
+        *sum += time;
+    }
+}
+
+impl fmt::Display for Waits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|(what, (count, time))| {
+            write!(f, "\n{:.1} ms in {count} waits: {what}", time.as_secs_f64() * 1e3)
+        })
+    }
 }
 
 /// Waits for a thread when it goes.
@@ -77,6 +101,9 @@ pub(crate) struct Split {
     /// What the front may ask of the renderer's caches itself.
     pub view: Arc<dyn View>,
     notes: Arc<Mutex<Notes>>,
+    /// The front's.
+    pub waits: Waits,
+    pub back_waits: Waits,
 }
 
 impl Drop for Split {
@@ -106,7 +133,15 @@ impl Split {
             .name("draws".to_owned())
             .spawn(move || state.run(back))
             .expect("the system can start a thread");
-        Ok(Self { ring, _thread: Joined(Some(thread)), writes: Writes::default(), view, notes })
+        Ok(Self {
+            ring,
+            _thread: Joined(Some(thread)),
+            writes: Writes::default(),
+            view,
+            notes,
+            waits: Waits::default(),
+            back_waits: Waits::default(),
+        })
     }
 
     /// The back does `f` with the channel that the entries before were for.
@@ -137,7 +172,12 @@ impl Split {
     }
 
     pub fn take_notes(&mut self) -> Notes {
-        std::mem::take(&mut self.notes.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.back_waits.clone_from(&notes.waits);
+        let waits = std::mem::take(&mut notes.waits);
+        let taken = std::mem::take(&mut *notes);
+        notes.waits = waits;
+        taken
     }
 }
 

@@ -17,7 +17,7 @@ use crate::cache_types::CacheType;
 use crate::counters::Counters;
 use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
-use crate::gpu::{Gpu, Shared, Work};
+use crate::gpu::{Gpu, Hold, Shared, Work};
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
@@ -454,10 +454,13 @@ impl Worker {
         }
         loop {
             let look_again = self.look_again();
+            let start = Instant::now();
+            self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
             let job = match look_again {
                 Some(after) => jobs.recv_timeout(after),
                 None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
+            self.woke_up(start.elapsed());
             match job {
                 Ok(job) => {
                     // `resumed || popped`, while something is held.
@@ -488,6 +491,25 @@ impl Worker {
         // Whoever waits for an image gets it back.
         self.released.into_iter().for_each(|released| released());
         self.presents.into_iter().for_each(|present| (present.released)());
+    }
+
+    /// Counts the sleep before, by what the channels wait for.
+    fn woke_up(&mut self, time: Duration) {
+        let Some(split) = &mut self.gpu.shared.split else { return };
+        split.ring.set_sleeping(false);
+        let holds = || self.gpu.channels.values().filter_map(|channel| channel.hold);
+        let what = if holds().any(|hold| matches!(hold, Hold::List { .. })) {
+            "a list"
+        } else if holds().any(|hold| matches!(hold, Hold::Memory { .. })) {
+            "a value in memory"
+        } else if holds().next().is_some() {
+            "a syncpoint"
+        } else if !self.presents.is_empty() {
+            "a picture"
+        } else {
+            "work"
+        };
+        split.waits.add(what, time);
     }
 
     /// When to go on without a job, if at all.
@@ -644,6 +666,10 @@ impl Worker {
             if let Some(hold) = channel.hold {
                 text += &format!("\nchannel {id} {hold}, {} submits left", channel.waiting());
             }
+        }
+        if let Some(split) = &shared.split {
+            text += &format!("\nthe front slept for:{}", split.waits);
+            text += &format!("\nthe back slept:{}", split.back_waits);
         }
         if let Some(present) = self.presents.front() {
             text += &format!("\n{} pictures wait for {:?}", self.presents.len(), present.fences);

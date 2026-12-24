@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Notes;
 use super::ring::{Back, Batch, Entry, Next};
@@ -53,7 +53,19 @@ impl BackState {
     pub fn run(mut self, mut ring: Back<Self>) {
         loop {
             let has_waits = !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
-            match ring.next(has_waits.then_some(LOOK_AGAIN)) {
+            let start = Instant::now();
+            let next = ring.next(has_waits.then_some(LOOK_AGAIN));
+            let time = start.elapsed();
+            if time > Duration::from_micros(2) {
+                let what = match (ring.front_sleeps(), has_waits) {
+                    (true, true) => "both sleep, and the card has work somebody waits for",
+                    (true, false) => "both sleep",
+                    (false, true) => "the front works, and the card has work somebody waits for",
+                    (false, false) => "the front works",
+                };
+                self.notes.lock().unwrap_or_else(PoisonError::into_inner).waits.add(what, time);
+            }
+            match next {
                 Next::Batch(mut batch) => {
                     self.take(&mut batch);
                     ring.done(batch);

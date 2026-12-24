@@ -13,6 +13,7 @@
 // - `draw.begin` of the next instances is sent each time (`FrontSkipsLoopWrite`, `AddInstances`).
 
 use std::sync::PoisonError;
+use std::time::Instant;
 
 use super::back::ListRead;
 use super::{ListSlot, Split, Wrote};
@@ -451,13 +452,20 @@ impl Context<'_> {
         for (place, part) in runs.clone() {
             target = split.writes.target(place, part.len() as u64).max(target);
         }
-        split.ring.wait_until(target);
+        let start = Instant::now();
+        if split.ring.wait_until(target) {
+            split.waits.add("memory for a macro", start.elapsed());
+        }
         let is_cached = runs.into_iter().any(|(place, part)| {
             let size = part.len() as u64;
             split.view.may_be_gpu_written(place, size) || split.view.may_hold_reports(place, size)
         });
         if is_cached {
+            let start = Instant::now();
             let words = self.on_back(target, move |context| context.read_for_macro(source, count));
+            if let Some(split) = self.shared.split() {
+                split.waits.add("memory for a macro, which the caches have", start.elapsed());
+            }
             return words.unwrap_or_else(|| vec![0; count]);
         }
         let mut bytes = vec![0; size];

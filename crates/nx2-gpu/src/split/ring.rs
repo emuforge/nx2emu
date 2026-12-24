@@ -69,6 +69,8 @@ struct Common<T> {
     consumed: AtomicU64,
     /// The back has nothing to do.
     is_idle: AtomicBool,
+    /// The front sleeps until there is something to do.
+    front_sleeps: AtomicBool,
     /// The back's thread has ended.
     is_gone: AtomicBool,
     /// The position that the front sleeps for, or `u64::MAX`.
@@ -84,6 +86,7 @@ impl<T> Default for Common<T> {
             has_urgent: AtomicBool::new(false),
             consumed: AtomicU64::new(0),
             is_idle: AtomicBool::new(false),
+            front_sleeps: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
             target: AtomicU64::new(u64::MAX),
             lock: Mutex::new(()),
@@ -140,6 +143,10 @@ impl<T> Front<T> {
     /// `Position`: once the back [ran](Self::ran) this, it did all that was sent so far.
     pub const fn position(&self) -> u64 {
         self.position
+    }
+
+    pub fn set_sleeping(&self, is_asleep: bool) {
+        self.common.front_sleeps.store(is_asleep, Ordering::Relaxed);
     }
 
     /// How far the back is.
@@ -271,6 +278,10 @@ pub(crate) enum Next<T> {
 }
 
 impl<T> Back<T> {
+    pub fn front_sleeps(&self) -> bool {
+        self.common.front_sleeps.load(Ordering::Relaxed)
+    }
+
     /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
     pub fn next(&mut self, wait: Option<Duration>) -> Next<T> {
         if let Ok(batch) = self.batches.try_recv() {
