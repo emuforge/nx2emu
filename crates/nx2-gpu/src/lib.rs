@@ -25,8 +25,8 @@ pub use port::{
     Watcher,
 };
 pub use renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Query,
-    QueryKind, Renderer, ShaderStage,
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Mappings,
+    Query, QueryKind, Renderer, ShaderStage,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
 pub use trace::{Record, TraceError, TraceReader};
