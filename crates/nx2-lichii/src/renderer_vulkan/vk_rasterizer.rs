@@ -4603,10 +4603,13 @@ impl RasterizerVulkan {
     /// may read them.
     pub fn note_cpu_writes(&mut self) {
         self.note_landed_words();
+        let mut pages = Vec::new();
         while let Some(range) = self.gpu.next_written(&self.device_memory) {
             let collect = self.on_cpu_write(range.0, range.1);
             self.gpu.noted_written(range, collect);
+            pages.push(range.0);
         }
+        self.device_memory.watch_cached(&pages);
     }
 
     /// The rest of `invalidate_inline_data` for the words that `CachesFlush::land_owed_words` landed.

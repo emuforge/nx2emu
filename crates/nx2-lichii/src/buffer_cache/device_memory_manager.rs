@@ -147,20 +147,25 @@ impl MaxwellDeviceMemoryManager {
         }
     }
 
-    /// Calls `f` with each watched page the guest wrote, by every device address that it has. The page is watched again
-    /// first while a cache still counts on one of them.
+    /// Calls `f` with each watched page the guest wrote, by every device address that it has. The page is not watched until
+    /// `watch_cached`, or until a cache tracks it anew.
     pub fn take_all_written(&self, mut f: impl FnMut(DAddr)) {
         let tracker = self.memory.physical.tracker();
-        tracker.take_all_written(|page| {
-            let mut is_cached = false;
-            self.apply_op_on_paddr(page, |address| {
-                is_cached |= self.is_range_cached(address, DEVICE_PAGESIZE as usize);
-            });
-            if is_cached {
-                tracker.watch(range(page, DEVICE_PAGESIZE));
-            }
-            self.apply_op_on_paddr(page, &mut f);
-        });
+        tracker.take_all_written(|page| self.apply_op_on_paddr(page, &mut f));
+    }
+
+    /// Watches those of the taken pages again that a cache still counts on after it was told of the writes. Most are not
+    /// tracked any more, as their contents have to be uploaded anew.
+    pub fn watch_cached(&self, pages: &[DAddr]) {
+        let is_cached = |page: &&DAddr| self.is_range_cached(**page, DEVICE_PAGESIZE as usize);
+        let mut places: Vec<PAddr> =
+            pages.iter().filter(is_cached).filter_map(|page| self.get_pointer(*page)).collect();
+        places.sort_unstable();
+        places.dedup();
+        for run in places.chunk_by(|a, b| a.0 + DEVICE_PAGESIZE == b.0) {
+            let size = run.len() as u64 * DEVICE_PAGESIZE;
+            self.memory.physical.tracker().watch(range(run[0], size));
+        }
     }
 }
 
