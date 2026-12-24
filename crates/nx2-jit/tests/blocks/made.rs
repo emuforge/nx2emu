@@ -369,10 +369,15 @@ pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
         other.jit.invalidate(VAddr(program.before.pc), PAGE_SIZE);
         let (mut t, mut expected) = (program.before.clone(), program.before.clone());
         for part in [3, 20, 77, 400, 1000] {
-            let exit = one.interpreter.run(&mut expected, part);
+            let before = jit.counts().instructions();
             let other_exit = other.jit.run(&mut t, part);
+            let done = jit.counts().instructions() - before;
+            // It can stop where the next block does not fit.
+            let early = other_exit == Exit::Preempted;
+            let exit = one.interpreter.run(&mut expected, if early { done } else { part });
             let ended = exit != Exit::Preempted;
             let same = [
+                ("the count", !early || (1..=part).contains(&done) && done + 63 >= part),
                 ("the exit", exit == other_exit),
                 ("PC", t.pc == expected.pc),
                 ("X", t.x == expected.x),
@@ -392,7 +397,7 @@ pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
                 *sums.wrong.entry(what).or_default() += 1;
                 break;
             }
-            sums.instructions += part as usize;
+            sums.instructions += done as usize;
             if ended {
                 *sums
                     .checked

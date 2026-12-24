@@ -205,6 +205,7 @@ impl Core {
 
     fn run_blocks(&mut self, t: &mut ThreadContext, budget: &mut u64) -> Exit {
         let mut link = None;
+        let all = *budget;
         while *budget > 0 && !self.halt.take() {
             // What comes after a link or a lookup that found nothing can be for the interpreter.
             let word = self.word(t.pc);
@@ -219,6 +220,8 @@ impl Core {
                     }
                     Back::Exit(exit) => return exit,
                     Back::Late if *budget >= LONGEST as u64 => continue,
+                    // Up to 63 instructions early: the interpreter would take much longer for them.
+                    Back::Late if *budget < all => break,
                     Back::Late => count = *budget,
                     // The interpreter tells the tracker, or gives the guest's fault.
                     Back::Fault => {}

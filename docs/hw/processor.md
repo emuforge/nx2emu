@@ -103,8 +103,8 @@ are the safety against it: an operation goes in only together with them.
 
 **Where it differs from the interpreter:**
 
-- The budget ends at the same instruction. A request to halt is only seen between runs of generated code, so up to
-  65,536 instructions later. The interpreter looks at each instruction.
+- A run can end up to 63 instructions before its budget, where the next block does not fit. A request to halt is only
+  seen between runs of generated code, so up to 65,536 instructions later. The interpreter looks at each instruction.
 - When a store of several registers crosses into a page that does not allow it, the first ones can be written already. The
   fault and the registers are the same.
 - When FPCR wants small numbers to be zero, four flags of FPSR can differ: a result that became zero is also inexact, a

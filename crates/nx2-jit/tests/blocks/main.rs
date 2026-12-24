@@ -207,17 +207,19 @@ fn no_address_leaves_the_address_space() {
     }
 }
 
+/// It can stop up to a block early, and has done something.
 #[test]
-fn the_budget_ends_at_the_same_instruction() {
+fn the_budget_is_never_exceeded() {
     // add x0, x0, #1; add x1, x1, #1; cbnz x0, #-8
     let space = space_with(&[0x9100_0400, 0x9100_0421, 0xb5ff_ffc0]);
     let mut cpu = jit().core(&space, Arc::new(Still));
     for budget in 0..200 {
         let mut t = at(CODE);
         assert_eq!(cpu.run(&mut t, budget), Exit::Preempted);
-        let done = (budget / 3, budget % 3);
-        assert_eq!(t.x[..2], [done.0 + u64::from(done.1 > 0), done.0 + u64::from(done.1 > 1)]);
-        assert_eq!(t.pc, CODE + 4 * done.1);
+        // Each round is three instructions, and x1 counts at the second one.
+        let done = t.x[0] + 2 * t.x[1] - u64::from(t.pc == CODE + 8);
+        assert!(done <= budget && done + 3 > budget, "{done} of {budget}");
+        assert_eq!(t.pc, CODE + 4 * (done % 3));
     }
 }
 
