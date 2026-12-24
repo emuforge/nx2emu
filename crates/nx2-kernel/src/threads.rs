@@ -576,6 +576,11 @@ impl Threads {
         }
     }
 
+    /// Whether no thread waits for a core.
+    pub fn nobody_waits(&self) -> bool {
+        self.queues.iter().all(|queue| queue.is_empty())
+    }
+
     /// The thread that the core runs now, or nothing.
     pub fn schedule(&mut self, core: usize, now: u64) -> Option<ThreadId> {
         self.end_waits(now);
