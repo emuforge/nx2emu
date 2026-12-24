@@ -271,6 +271,21 @@ fn halves_are_rounded_once() {
 }
 
 #[test]
+fn a_part_of_a_register_becomes_a_float() {
+    let values = "MOV R2, 0x80017ffe, lanes=0xf\n".to_owned();
+    for (text, expected) in [
+        ("I2F.U.TO_F32.FROM_16 R0, R2", 32766.0),
+        ("I2F.U.TO_F32.FROM_16 R0, R2.P1", 32769.0),
+        ("I2F.S.TO_F32.FROM_16 R0, R2.P1", -32767.0),
+        ("I2F.U.TO_F32.FROM_8 R0, R2", 254.0),
+        ("I2F.U.TO_F32.FROM_8 R0, R2.P1", 127.0),
+        ("I2F.S.TO_F32.FROM_8 R0, R2.P3", -128.0),
+    ] {
+        assert_eq!(f32::from_bits(result(&(values.clone() + text))), expected, "{text}");
+    }
+}
+
+#[test]
 fn floats_are_rounded_as_the_instruction_says() {
     let mov = |register: u32, value: u32| format!("MOV R{register}, {value:#x}, lanes=0xf\n");
     let nearest = |number: f64, to: &str| {
