@@ -725,7 +725,7 @@ Nothing is answered yet.
 |---:|---|---:|---:|---|
 | 0 | CreateAppletResource | 8 | 0 | works |
 | 11 | ActivateTouchScreen | 8 | 0 | works |
-| 66 | StartSixAxisSensor | 16 | 0 | fixed |
+| 66 | StartSixAxisSensor | 16 | 0 | works |
 | 100 | SetSupportedNpadStyleSet | 16 | 0 | works |
 | 101 | GetSupportedNpadStyleSet | 8 | 4 | works |
 | 102 | SetSupportedNpadIdType | 8 | 0 | works |
