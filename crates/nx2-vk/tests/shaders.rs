@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 const LANES: usize = 32;
 /// Words that each lane reads and writes.
 const WORDS: usize = 16;
+/// Bytes of shared memory: a row for each lane, and one more.
+const SHARED: u32 = (LANES as u32 + 1) * 64;
 const INPUT: u64 = 0x12_3456_7000;
 const OUTPUT: u64 = 0x12_ffff_f000;
 
@@ -125,7 +127,7 @@ impl Environment for World {
         bank == 0 && matches!(offset, 0x10 | 0x18)
     }
     fn compute(&self) -> ComputeSizes {
-        ComputeSizes { workgroup: [LANES as u32, 1, 1], shared: 0, local: 0 }
+        ComputeSizes { workgroup: [LANES as u32, 1, 1], shared: SHARED, local: 0x100 }
     }
     fn mesh(&self) -> [u32; 3] {
         [0; 3]
@@ -145,15 +147,19 @@ impl Memory for World {
         Some(if bytes == 4 { word } else { word & ((1 << (8 * bytes)) - 1) })
     }
     fn store(&mut self, address: u64, bytes: u8, value: u32) -> bool {
-        let Some(offset) = address.checked_sub(OUTPUT) else { return false };
-        let Some(word) = self.output.get_mut(offset as usize / 4) else { return false };
+        let (buffer, offset) = match address.checked_sub(OUTPUT) {
+            Some(offset) => (&mut self.output, offset),
+            None if address >= INPUT => (&mut self.input, address - INPUT),
+            None => return false,
+        };
+        let Some(word) = buffer.get_mut(offset as usize / 4) else { return false };
         let mask = if bytes == 4 { !0 } else { ((1 << (8 * bytes)) - 1) << (offset % 4 * 8) };
         *word = *word & !mask | value << (offset % 4 * 8) & mask;
         true
     }
 }
 
-/// Text with labels: `name:` on a line of its own, and `%name` where an instruction goes there.
+/// Text with labels: `name:` on a line of its own, `%name` where an instruction goes there, and `$name` for its offset.
 fn program(text: &str) -> Vec<u128> {
     let mut labels = BTreeMap::new();
     let mut lines = Vec::new();
@@ -170,6 +176,11 @@ fn program(text: &str) -> Vec<u128> {
             let distance = (labels[&line[start + 1..end]] - at as i64 - 1) * 16;
             let sign = if distance < 0 { "-" } else { "" };
             line.replace_range(start..end, &format!("{sign}{:#x}", distance.unsigned_abs()));
+        }
+        if let Some(start) = line.find('$') {
+            let end = line[start..].find([',', ' ']).map_or(line.len(), |end| start + end);
+            let offset = labels[&line[start + 1..end]] * 16;
+            line.replace_range(start..end, &format!("{offset:#x}"));
         }
         assemble(&line).unwrap_or_else(|error| panic!("{error}")).bits()
     };
@@ -299,7 +310,7 @@ impl Gpu {
         // SAFETY: the loader is the system's Vulkan library.
         let entry = unsafe { ash::Entry::load() }.ok();
         let found = entry.and_then(|entry| {
-            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+            let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             let info = vk::InstanceCreateInfo::default().application_info(&application);
             // SAFETY: `info` and what it points to live for the call.
             let instance = unsafe { entry.create_instance(&info, None) }.ok()?;
@@ -330,10 +341,16 @@ impl Gpu {
         chosen: vk::PhysicalDevice,
     ) -> Option<Self> {
         let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut controls);
-        // SAFETY: the device is one of this instance, which is of version 1.2.
+        let mut groups = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut controls)
+            .push_next(&mut groups);
+        let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut control);
+        // SAFETY: the device is one of this instance, which is of version 1.3.
         let (families, memory) = unsafe {
             instance.get_physical_device_properties2(chosen, &mut properties);
+            instance.get_physical_device_features2(chosen, &mut features);
             (
                 instance.get_physical_device_queue_family_properties(chosen),
                 instance.get_physical_device_memory_properties(chosen),
@@ -341,7 +358,13 @@ impl Gpu {
         };
         let limits = properties.properties.limits;
         let name = properties.properties.device_name_as_c_str().unwrap_or_default().to_owned();
+        let subgroup32 = properties.properties.api_version >= vk::API_VERSION_1_3
+            && control.subgroup_size_control != 0
+            && control.compute_full_subgroups != 0
+            && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
+            && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let host = HostProfile {
+            subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
             denormals_flushed: controls.shader_denorm_flush_to_zero_float32 != 0,
             special_floats_kept: controls.shader_signed_zero_inf_nan_preserve_float32 != 0,
@@ -355,7 +378,13 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+            .subgroup_size_control(true)
+            .compute_full_subgroups(true);
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        if subgroup32 {
+            info = info.push_next(&mut control);
+        }
         // SAFETY: the family is one of the device's, and `info` lives for the call.
         let device = unsafe { instance.create_device(chosen, &info, None) }.ok()?;
         let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
@@ -393,7 +422,7 @@ impl Gpu {
     }
 
     /// Runs one workgroup, and gives what the output has after it.
-    fn run(&self, translation: &Translation, world: &World) -> Vec<u32> {
+    fn run(&self, translation: &Translation, world: &World, name: &str) -> Vec<u32> {
         let mut bank = world.bank.clone();
         bank.resize(0x1_0000 / 4, 0);
         let uniform = vk::BufferUsageFlags::UNIFORM_BUFFER;
@@ -432,10 +461,17 @@ impl Gpu {
             let layouts = [device.create_descriptor_set_layout(&info, None).expect("a layout")];
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
             let layout = device.create_pipeline_layout(&info, None).expect("a pipeline layout");
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(32);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
+            if translation.needs_subgroup32 {
+                stage = stage
+                    .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                    .push_next(&mut size);
+            }
             let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
             let pipelines = device.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
             let pipeline = pipelines.expect("a pipeline")[0];
@@ -488,8 +524,7 @@ impl Gpu {
             );
             device.end_command_buffer(list).expect("commands end");
             let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
-            device.queue_submit(self.queue, &submit, vk::Fence::null()).expect("a submission");
-            device.queue_wait_idle(self.queue).expect("the program ends");
+            self.submit(&submit, name);
 
             let from =
                 device.map_memory(output.memory, 0, output.size, vk::MemoryMapFlags::empty());
@@ -509,6 +544,36 @@ impl Gpu {
             }
         }
         words
+    }
+}
+
+/// How long a program may take. A software device compiles in this time too.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Gpu {
+    /// Runs commands to their end. One that has none stops the whole test, as nothing can be freed while it runs.
+    ///
+    /// # Safety
+    /// The commands have to be ready, and what they use has to live.
+    unsafe fn submit(&self, submit: &[vk::SubmitInfo<'_>], name: &str) {
+        // SAFETY: the fence is of this device, and is destroyed when nothing waits for it any more.
+        unsafe {
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None);
+            let fence = fence.expect("a fence");
+            self.device.queue_submit(self.queue, submit, fence).expect("a submission");
+            let ended = self.device.wait_for_fences(&[fence], true, PATIENCE.as_nanos() as u64);
+            if ended == Err(vk::Result::TIMEOUT) {
+                let text = format!(
+                    "\n{name} did not end in {PATIENCE:?} on this device. The compiler of llvmpipe is known to hang \
+                     now and then, and then the same program passes when it runs again.\n"
+                );
+                // Straight to the process's own output: the test harness's would be lost here.
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+                std::process::exit(1);
+            }
+            ended.expect("the program ends");
+            self.device.destroy_fence(fence, None);
+        }
     }
 }
 
@@ -536,13 +601,14 @@ fn seed(standard: u64) -> u64 {
 }
 
 /// Translates, validates, and runs on both sides. `None` for the device's words where there is no device.
-fn both(gpu: Option<&Gpu>, world: &World) -> (Translation, Vec<u32>, Option<Vec<u32>>) {
+fn both(gpu: Option<&Gpu>, world: &World, name: &str) -> (Translation, Vec<u32>, Option<Vec<u32>>) {
     let host = gpu.map_or(HostProfile::default(), |gpu| gpu.host);
     let translation = translate(Stage::Compute, &mut world.clone(), &host).expect("a translation");
     validate(&translation.spirv);
     one_way_back(&translation.spirv);
     let expected = evaluate(world);
-    let found = gpu.map(|gpu| gpu.run(&translation, world));
+    let fits = |gpu: &&Gpu| !translation.needs_subgroup32 || gpu.host.subgroup32;
+    let found = gpu.filter(fits).map(|gpu| gpu.run(&translation, world, name));
     (translation, expected, found)
 }
 
@@ -691,7 +757,8 @@ fn compare_all(
                 break;
             }
             let (text, world) = make(&mut Random(seed + u64::from(round)));
-            let (translation, expected, found) = both(gpu.as_ref(), &world);
+            let (translation, expected, found) =
+                both(gpu.as_ref(), &world, &format!("Program {round} from seed {seed}"));
             assert!(
                 expected.iter().any(|&word| word != 0xdead_beef),
                 "nothing was written\n{text}"
@@ -934,7 +1001,8 @@ fn floats() {
             ]);
             let third = if b.contains('R') { "" } else { ", place=c" };
             let round = r.pick(&["", ".RM", ".RP", ".RZ"]);
-            let (name, line) = match r.below(12) {
+            let toward = r.pick(&["RM", "RP", "RZ"]);
+            let (name, line) = match r.below(18) {
                 0 => ("FADD", format!("FADD{sat}{ftz} R{to}, {a}, {b}{third}")),
                 1 => ("FMUL", format!("FMUL{sat}{ftz} R{to}, {a}, {b}")),
                 2 => ("FMUL.DNZ", format!("FMUL.DNZ{sat}{ftz} R{to}, {a}, {b}")),
@@ -950,6 +1018,28 @@ fn floats() {
                     let sign = r.pick(&["U", "S"]);
                     ("F2I", format!("F2I.{sign}.TO_32.FROM_F32{round}{ftz} R{to}, {b}"))
                 }
+                9 => ("DIRECTED", format!("FADD.{toward}{ftz} R{to}, {a}, {b}{third}")),
+                10 => ("DIRECTED", format!("FMUL.{toward}{ftz} R{to}, {a}, {b}")),
+                11 => {
+                    let sign = r.pick(&["U", "S"]);
+                    let word = register(r);
+                    ("I2F", format!("I2F.{sign}.TO_F32.FROM_32.{toward} R{to}, {word}"))
+                }
+                12 => ("HALF", format!("F2F.TO_F16.FROM_F32{round}{ftz} R{to}, {b}")),
+                13 => ("F2F", format!("F2F.TO_F32.FROM_F16{ftz} R{to}, {}", register(r))),
+                14 | 15 => {
+                    let [x, y, z] = [0; 3].map(|_: u32| {
+                        let part = r.pick(&["", ".H0_H0", ".H1_H1"]);
+                        format!("{}{}{part}", r.pick(&["", "-"]), register(r))
+                    });
+                    let line = match r.below(4) {
+                        0 => format!("HADD2{sat}{ftz} R{to}, {x}, {y}"),
+                        1 => format!("HMUL2{sat}{ftz} R{to}, {x}, {y}"),
+                        2 => format!("HFMA2{sat}{ftz} R{to}, {x}, {y}, {z}"),
+                        _ => format!("HADD2.F32_OUT{ftz} R{to}, {x}, {y}"),
+                    };
+                    (if line.contains("F32_OUT") { "FADD" } else { "HALF" }, line)
+                }
                 _ => {
                     let name = r.pick(&["COS", "SIN", "EX2", "LG2", "RCP", "RSQ", "SQRT"]);
                     (name, format!("MUFU.{name} R{to}, {b}"))
@@ -961,7 +1051,7 @@ fn floats() {
         }
         text += STORE;
         let world = World::new(program(&text), || r.float());
-        let (_, expected, found) = both(gpu.as_ref(), &world);
+        let (_, expected, found) = both(gpu.as_ref(), &world, &format!("Float program {round}"));
         let Some(found) = found else { continue };
         let split = evaluate_with(&world, split_fused);
         for (at, (&a, &b)) in expected.iter().zip(&found).enumerate() {
@@ -970,7 +1060,8 @@ fn floats() {
             twice += u32::from(a != b && b == split[at] && !x.is_nan());
             let same = a == b
                 || b == split[at]
-                || (*name != "F2I" && ((x.is_nan() && y.is_nan()) || (x == 0.0 && y == 0.0)));
+                || (!matches!(*name, "F2I" | "HALF")
+                    && ((x.is_nan() && y.is_nan()) || (x == 0.0 && y == 0.0)));
             // The distance in steps from one float to the next.
             let steps = if same {
                 0
@@ -1037,4 +1128,154 @@ fn two_loops() {
         STG.A64.UR64.B128 R2, URZ, 0x10, R24
         EXIT PT";
     compare_all(0..1, 0, |_| (text.into(), World::new(program(text), || 0)));
+}
+
+/// One step of a program where lanes work together. `at` is the step's number, and R1 is where the lane's row starts.
+fn step_together(random: &mut Random, to: u32) -> String {
+    let r = random;
+    let (a, b) = (register(r), register(r));
+    let p = r.below(4);
+    let c = condition(r);
+    let word = 4 * r.below(16);
+    match r.below(12) {
+        0 | 1 => {
+            let vote = r.pick(&["ALL", "ANY", "EQ"]);
+            let guard = r.pick(&["", "@P1 ", "@!P2 "]);
+            format!("{guard}VOTE.{vote} R{to}, P{p}, {c}\n")
+        }
+        2 | 3 => {
+            let kind = r.pick(&["IDX", "UP", "DOWN", "BFLY"]);
+            let limit = r.pick(&[0x1f_u32, 0x3, 0x1c03, 0x1807, 0x100f, 0]);
+            if r.below(2) == 0 {
+                format!("SHFL.{kind} R{to}, P{p}, {a}, {:#x}, {limit:#x}\n", r.below(32))
+            } else {
+                format!("SHFL.{kind} R{to}, P{p}, {a}, {b}, {limit:#x}\n")
+            }
+        }
+        4 => format!("S2R R{to}, {:#x}\n", r.pick(&[0x0, 0x20, 0x38, 0x39, 0x3a, 0x3b, 0x3c])),
+        5 | 6 => {
+            // Each writes to its own row, and then reads another's.
+            let store = r.pick(&["B32", "U8", "U16"]);
+            let load = r.pick(&["B32", "U8", "S8", "U16", "S16"]);
+            let more = if store == "B32" { 0 } else { r.below(2) * 2 };
+            let at = if load == "B32" { word } else { word + 2 * r.below(2) };
+            format!(
+                "STS.{store} R1, {:#x}, {a}\nBAR.SYNC\nLOP3 R40, PT, R1, {:#x}, RZ, 0x3c, !PT
+                LDS.{load} R{to}, R40, {at:#x}\nBAR.SYNC\n",
+                word + more,
+                r.below(32) * 64,
+            )
+        }
+        7 => {
+            // All change one word, in an order that does not matter. The row behind the last lane's is for that.
+            let place = LANES as u32 * 64 + word;
+            let (kind, what) = match r.below(3) {
+                0 => (r.pick(&["ADD", "AND", "OR", "XOR"]), a),
+                1 => (r.pick(&["MIN.S32", "MAX.S32", "MIN", "MAX"]), a),
+                _ => (r.pick(&["INC", "DEC"]), "R41".to_string()),
+            };
+            let (name, sign) = kind.split_once('.').unwrap_or((kind, "U32"));
+            format!(
+                "MOV R41, {:#x}, lanes=0xf\nATOMS.{sign}.{name} RZ, RZ, {place:#x}, {what}\nBAR.SYNC
+                LDS.B32 R{to}, RZ, {place:#x}\nBAR.SYNC\n",
+                r.pick(&[0_u32, 1, 5, 40]),
+            )
+        }
+        8 => {
+            let name = r.pick(&["ADD", "EXCH", "INC", "DEC", "MIN", "XOR"]);
+            format!("ATOMS.U32.{name} R{to}, R1, {word:#x}, {a}\n")
+        }
+        9 => format!("ATOMS.CAS.U32 R{to}, R1, {word:#x}, {a}, {b}\n"),
+        10 => {
+            let name = r.pick(&["U32.ADD", "U32.EXCH", "U32.INC", "S32.MAX", "U32.OR"]);
+            format!(
+                "ATOMG.E.{name} R{to}, PT, R2, {word:#x}, {a}\nATOMG.CAS.E.U32 R42, PT, R2, {word:#x}, {a}, {b}
+                RED.E.U32.ADD R2, {word:#x}, R42\nLDG.A64.UR64.B32 R42, PT, R2, URZ, {word:#x}, PT\nIADD3 R{to}, PT, PT, R{to}, R42, RZ, !PT, !PT\n",
+            )
+        }
+        _ => format!(
+            "STL.B32 RZ, {word:#x}, {a}\nSTL.U8 RZ, {:#x}, {b}\nLDL.B32 R{to}, RZ, {word:#x}\n",
+            word + 1
+        ),
+    }
+}
+
+#[test]
+fn lanes_together() {
+    compare_all(rounds(12), 4000, |random| {
+        let mut text = START.to_string();
+        // Shared memory holds anything at the start.
+        for word in 0..16 {
+            let _ = writeln!(text, "STS.B32 R1, {:#x}, R{}", word * 4, 4 + word);
+            let _ = writeln!(text, "STS.B32 RZ, {:#x}, RZ", LANES * 64 + word * 4);
+        }
+        text += "BAR.SYNC\n";
+        for at in 0..32 {
+            if at % 6 == 0 {
+                let (p, a, b) = (random.below(4), register(random), register(random));
+                let _ = writeln!(text, "ISETP.U32.AND.LT P{p}, PT, {a}, {b}, PT, PT");
+            }
+            let step = step_together(random, 20 + at % 16);
+            // Some lanes only: they vote among themselves, and meet the others again.
+            if step.contains("VOTE") && random.below(2) == 0 {
+                let c = condition(random);
+                let _ = writeln!(text, "@{c} BRA %SKIP{at}, PT\n{step}\nSKIP{at}:");
+            } else {
+                text += &step;
+            }
+        }
+        text += STORE;
+        (text.clone(), World::new(program(&text), || random.word()))
+    });
+}
+
+/// Functions that call each other, and a table of targets in the constant buffer.
+#[test]
+fn calls_and_tables() {
+    compare_all(rounds(12), 5000, |random| {
+        let mut text = String::from("ENTRY:\n");
+        // An address for random instructions that read, as in `integers`.
+        let output = "IADD3 R2, P0, PT, R1, c[0x0][0x18]";
+        let row = "IADD3 R40, P0, PT, R2, 0x20, RZ, !PT, !PT
+            IADD3.X R41, PT, PT, RZ, R3, RZ, P0, !PT\n";
+        text += &START.replace(output, &format!("{row}{output}"));
+        let count = 2 + random.below(5);
+        for at in 0..6 {
+            let guard = random.pick(&["", "@P0 ", "@!P1 "]);
+            let (a, b) = (register(random), register(random));
+            let to = 20 + random.below(16);
+            let which = random.below(2);
+            let _ = writeln!(
+                text,
+                "ISETP.U32.AND.LT P{}, PT, {a}, {b}, PT, PT
+                MOV R44, $BACK{at}, lanes=0xf
+                {guard}CALL.REL.NOINC %F{which}, PT
+                BACK{at}:
+                IADD3 R{to}, PT, PT, R{to}, R20, RZ, !PT, !PT
+                IMNMX.U32 R46, {a}, {:#x}, PT
+                SHF.L.U32 R46, R46, 0x2, RZ
+                LDC.B32 R46, R46, c[0x0][0x80]
+                {}BRX R46, %T{at}0, PT",
+                random.below(2),
+                count - 1,
+                random.pick(&["", "", "@P1 "]),
+            );
+            for case in 0..count {
+                let _ = writeln!(text, "T{at}{case}:\n{}", integer_instruction(random, to));
+                // Every case has the same length.
+                let _ = writeln!(text, "BRA %JOIN{at}, PT");
+            }
+            let _ = writeln!(text, "JOIN{at}:");
+        }
+        text += STORE;
+        text += "F0:\nIADD3 R20, PT, PT, R20, R4, 0x7, !PT, !PT\nRET.REL.NODEC R44, %ENTRY, PT
+            F1:\nMOV R45, $INNER, lanes=0xf\n@P2 CALL.REL.NOINC %F2, PT\nINNER:
+            LOP3 R21, PT, R21, R5, R20, 0x96, !PT\nRET.REL.NODEC R44, %ENTRY, PT
+            F2:\nIMAD.U32 R20, PT, R20, 0x41c64e6d, R6, P0\nRET.REL.NODEC R45, %ENTRY, PT\n";
+        let mut world = World::new(program(&text), || random.word());
+        for case in 0..16 {
+            world.bank[0x20 + case] = 32 * (case as u32 % count);
+        }
+        (text, world)
+    });
 }

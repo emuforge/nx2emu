@@ -50,6 +50,94 @@ pub enum Input {
     Local(u8),
     /// The workgroup's number, on an axis.
     Group(u8),
+    /// The place in the group of 32 that runs together.
+    Lane,
+    /// A convergence barrier's contents. No value here has them, so a program may only pass them on.
+    Convergence,
+}
+
+/// Where memory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Space {
+    /// The graphics processor's addresses, of 64 bits.
+    Global,
+    /// Shared by a workgroup.
+    Shared,
+    /// Each invocation's own.
+    Local,
+}
+
+/// What an atomic operation leaves in memory. Its result is what was there before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Atomic {
+    Add,
+    Min {
+        signed: bool,
+    },
+    Max {
+        signed: bool,
+    },
+    And,
+    Or,
+    Xor,
+    Exchange,
+    /// One more, and from the value on, zero.
+    Increment,
+    /// One less, and from zero or from above the value, the value.
+    Decrement,
+    /// A sum of floats, rounded to the nearest.
+    FloatAdd,
+    /// The value where memory holds what is compared.
+    CompareExchange,
+}
+
+impl Atomic {
+    /// What memory gets.
+    pub fn apply(self, old: u32, value: u32, compare: u32) -> u32 {
+        let pair = [old, value];
+        match self {
+            Self::Add => old.wrapping_add(value),
+            Self::Min { signed } => compute(Op::Min { signed }, &pair),
+            Self::Max { signed } => compute(Op::Max { signed }, &pair),
+            Self::And => old & value,
+            Self::Or => old | value,
+            Self::Xor => old ^ value,
+            Self::Exchange => value,
+            Self::Increment => {
+                if old >= value {
+                    0
+                } else {
+                    old + 1
+                }
+            }
+            Self::Decrement => {
+                if old == 0 || old > value {
+                    value
+                } else {
+                    old - 1
+                }
+            }
+            Self::FloatAdd => compute(Op::FloatAdd { flush: false }, &pair),
+            Self::CompareExchange => {
+                if old == compare {
+                    value
+                } else {
+                    old
+                }
+            }
+        }
+    }
+}
+
+/// What lanes say together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Vote {
+    All,
+    Any,
+    /// All say the same.
+    Same,
 }
 
 /// What an instruction does. `flush` means that denormal floats are zero, as sources and as the result.
@@ -155,13 +243,32 @@ pub enum Op {
     },
     /// Reads 1, 2 or 4 bytes. Arguments: address low, address high, and whether it happens. Zero where it does not.
     Load {
+        space: Space,
         bytes: u8,
         signed: bool,
     },
     /// The same for a write, with the value as the fourth argument.
     Store {
+        space: Space,
         bytes: u8,
     },
+    /// The same for a word that is read and written at once, with what is compared as the fifth.
+    Atomic {
+        space: Space,
+        atomic: Atomic,
+    },
+    /// Everybody in the workgroup waits here, and then sees what the others have written.
+    Barrier,
+    /// What was written before it can be seen before what is written after it.
+    Fence {
+        workgroup: bool,
+    },
+    /// Arguments: a truth value, and whether the lane takes part.
+    Vote(Vote),
+    /// A bit for each lane whose first argument holds. The second says whether the lane takes part.
+    Ballot,
+    /// Another lane's value. Arguments: the value, the lane, and whether this one takes part.
+    Shuffle,
 }
 
 impl Op {
@@ -180,7 +287,8 @@ impl Op {
             | Self::FloatEqual { .. }
             | Self::FloatLess { .. }
             | Self::FloatLessEqual { .. }
-            | Self::NotANumber => true,
+            | Self::NotANumber
+            | Self::Vote(_) => true,
             _ => false,
         }
     }
@@ -194,7 +302,26 @@ impl Op {
                 | Self::LoadConstant { .. }
                 | Self::Load { .. }
                 | Self::Store { .. }
+                | Self::Atomic { .. }
+                | Self::Barrier
+                | Self::Fence { .. }
+                | Self::Vote(_)
+                | Self::Ballot
+                | Self::Shuffle
         )
+    }
+
+    /// Whether it does something that other invocations can see, or waits for them.
+    pub fn has_effect(self) -> bool {
+        matches!(
+            self,
+            Self::Store { .. } | Self::Atomic { .. } | Self::Barrier | Self::Fence { .. }
+        )
+    }
+
+    /// Whether the result depends on which lanes run together.
+    pub fn counts_lanes(self) -> bool {
+        matches!(self, Self::Vote(_) | Self::Ballot | Self::Shuffle | Self::Input(Input::Lane))
     }
 
     /// Whether denormals are flushed, for the operations on floats that can do it.
@@ -356,7 +483,13 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Input(_)
         | Op::LoadConstant { .. }
         | Op::Load { .. }
-        | Op::Store { .. } => unreachable!("{op:?} is not pure"),
+        | Op::Store { .. }
+        | Op::Atomic { .. }
+        | Op::Barrier
+        | Op::Fence { .. }
+        | Op::Vote(_)
+        | Op::Ballot
+        | Op::Shuffle => unreachable!("{op:?} is not pure"),
     }
 }
 
@@ -478,7 +611,7 @@ impl Program {
             let stores = block
                 .instructions
                 .iter()
-                .filter(|value| matches!(instructions[value.index()].op, Op::Store { .. }));
+                .filter(|value| instructions[value.index()].op.has_effect());
             work.extend(stores);
         }
         while let Some(value) = work.pop() {

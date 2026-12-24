@@ -4,7 +4,7 @@
 //! does not keep which block dominates which, and every driver turns variables into values again.
 
 use crate::eval::edge;
-use crate::ir::{End, Function, Input, Op, Program, Rounding, Value};
+use crate::ir::{Atomic, End, Function, Input, Op, Program, Rounding, Space, Value, Vote};
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
 use crate::{ComputeSizes, Error, HostProfile, Resource, Translation};
@@ -77,8 +77,19 @@ mod op {
     pub const Not: u16 = 200;
     pub const BitReverse: u16 = 204;
     pub const BitCount: u16 = 205;
+    pub const ControlBarrier: u16 = 224;
+    pub const MemoryBarrier: u16 = 225;
+    pub const AtomicLoad: u16 = 227;
+    pub const AtomicExchange: u16 = 229;
+    pub const AtomicCompareExchange: u16 = 230;
+    pub const AtomicIAdd: u16 = 234;
+    pub const AtomicSMin: u16 = 236;
+    pub const AtomicUMin: u16 = 237;
+    pub const AtomicSMax: u16 = 238;
+    pub const AtomicUMax: u16 = 239;
     pub const AtomicAnd: u16 = 240;
     pub const AtomicOr: u16 = 241;
+    pub const AtomicXor: u16 = 242;
     pub const Phi: u16 = 245;
     pub const LoopMerge: u16 = 246;
     pub const SelectionMerge: u16 = 247;
@@ -88,11 +99,18 @@ mod op {
     pub const Switch: u16 = 251;
     pub const Return: u16 = 253;
     pub const Unreachable: u16 = 255;
+    pub const GroupNonUniformAll: u16 = 334;
+    pub const GroupNonUniformAny: u16 = 335;
+    pub const GroupNonUniformAllEqual: u16 = 336;
+    pub const GroupNonUniformBallot: u16 = 339;
+    pub const GroupNonUniformShuffle: u16 = 345;
 }
 
 /// Storage classes.
 const INPUT: u32 = 1;
 const UNIFORM: u32 = 2;
+const WORKGROUP: u32 = 4;
+const PRIVATE: u32 = 6;
 const FUNCTION: u32 = 7;
 const STORAGE: u32 = 12;
 
@@ -124,6 +142,7 @@ struct Writer<'a> {
     program: &'a Program,
     pointers: &'a BTreeMap<Value, Pointer>,
     host: &'a HostProfile,
+    sizes: ComputeSizes,
     next: Id,
     head: Vec<u32>,
     modes: Vec<u32>,
@@ -138,6 +157,8 @@ struct Writer<'a> {
     resources: Vec<Resource>,
     banks: BTreeMap<u8, Id>,
     buffers: BTreeMap<Pointer, Id>,
+    /// Shared memory's and local memory's words, by their storage class.
+    words: BTreeMap<u32, Id>,
     /// Where values are that other blocks use.
     variables: BTreeMap<Value, Id>,
     /// What the block that is written has so far.
@@ -161,6 +182,7 @@ pub fn write(
         program,
         pointers,
         host,
+        sizes,
         next: 1,
         head: Vec::new(),
         modes: Vec::new(),
@@ -175,13 +197,14 @@ pub fn write(
         banks: BTreeMap::new(),
         buffers: BTreeMap::new(),
         variables: BTreeMap::new(),
+        words: BTreeMap::new(),
         here: HashMap::new(),
         label: 0,
         constructs: Vec::new(),
         leaving: 0,
         flush_by_hand: false,
     };
-    writer.module(sizes)
+    writer.module()
 }
 
 impl Writer<'_> {
@@ -255,7 +278,7 @@ impl Writer<'_> {
         self.plain(op::Branch, &[to]);
     }
 
-    fn module(mut self, sizes: ComputeSizes) -> Result<Translation, Error> {
+    fn module(mut self) -> Result<Translation, Error> {
         self.extended = self.id();
         self.main = self.id();
         let flushes: BTreeSet<bool> = self
@@ -265,7 +288,17 @@ impl Writer<'_> {
             .flat_map(|block| &block.instructions)
             .filter_map(|&value| self.program.op(value).flushes())
             .collect();
-        self.declare(&flushes, sizes);
+        let ops = |mut is: Box<dyn FnMut(Op) -> bool>| {
+            let blocks = self.program.blocks.iter();
+            blocks.flat_map(|block| &block.instructions).any(|&value| is(self.program.op(value)))
+        };
+        let counts_lanes = ops(Box::new(Op::counts_lanes));
+        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Fence { .. })));
+        if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
+            let text = "the program looks into a convergence barrier";
+            return Err(Error::Other(text.into()));
+        }
+        self.declare(&flushes, counts_lanes);
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
@@ -281,11 +314,20 @@ impl Writer<'_> {
                 return Err(Error::Other("a way through the program has no end".into()));
             }
         } else {
+            if counts_lanes {
+                let text = "lanes work together in control flow without structure";
+                return Err(Error::Other(text.into()));
+            }
             unstructured_blocks = self.program.blocks.len() as u32;
             self.dispatch()?;
         }
         self.plain(op::FunctionEnd, &[]);
 
+        if fences {
+            for &variable in self.buffers.values() {
+                put(&mut self.decorations, op::Decorate, &[variable, 23]);
+            }
+        }
         let mut entry = vec![5, self.main];
         entry.extend(text("main"));
         entry.extend(self.inputs.values());
@@ -298,14 +340,19 @@ impl Writer<'_> {
             spirv,
             resources: self.resources,
             unstructured_blocks,
+            needs_subgroup32: counts_lanes,
             ..Translation::default()
         })
     }
 
     /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
     /// host has no such mode, flushing is done by hand.
-    fn declare(&mut self, flushes: &BTreeSet<bool>, sizes: ComputeSizes) {
+    fn declare(&mut self, flushes: &BTreeSet<bool>, counts_lanes: bool) {
         let mut capabilities = vec![1];
+        if counts_lanes {
+            // Groups: their numbers, votes, ballots and shuffles.
+            capabilities.extend([61, 62, 64, 65]);
+        }
         let mut modes: Vec<Vec<u32>> = Vec::new();
         let only_flushes = flushes.contains(&true) && !flushes.contains(&false);
         if only_flushes && self.host.denormals_flushed {
@@ -332,7 +379,7 @@ impl Writer<'_> {
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
         put(&mut self.head, op::MemoryModel, &[0, 1]);
-        let [x, y, z] = sizes.workgroup.map(|size| size.max(1));
+        let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
         modes.push(vec![17, x, y, z]);
         for mode in modes {
             let mut words = vec![self.main];
@@ -652,7 +699,7 @@ impl Writer<'_> {
                 continue;
             }
             let id = self.instruction(value);
-            if matches!(program.op(value), Op::Store { .. }) {
+            if matches!(program.op(value), Op::Store { .. } | Op::Barrier | Op::Fence { .. }) {
                 continue;
             }
             self.here.insert(value, id);
@@ -814,13 +861,12 @@ impl Writer<'_> {
                 self.on_ints(op::Bitcast, &[id])
             }
             Op::ToInteger { signed } => self.as_integer(signed, x[0]),
-            Op::Input(input) => {
-                let (built_in, axis) = match input {
-                    Input::Local(axis) => (27, axis),
-                    Input::Group(axis) => (26, axis),
-                };
-                self.input(built_in, axis)
-            }
+            Op::Input(input) => match input {
+                Input::Local(axis) => self.input(27, Some(axis)),
+                Input::Group(axis) => self.input(26, Some(axis)),
+                Input::Lane => self.input(41, None),
+                Input::Convergence => unreachable!("such a program is refused"),
+            },
             Op::LoadConstant { bank } => {
                 let known = match program.op(program.arguments(value)[0]) {
                     Op::Const(offset) => Some(offset),
@@ -828,8 +874,49 @@ impl Writer<'_> {
                 };
                 self.load_constant(bank, x[0], known)
             }
-            Op::Load { bytes, signed } => self.load(value, bytes, signed, &x),
-            Op::Store { bytes } => self.store(value, bytes, &x),
+            Op::Load { space, bytes, signed } => self.load(value, space, bytes, signed, &x),
+            Op::Store { space, bytes } => self.store(value, space, bytes, &x),
+            Op::Atomic { space, atomic } => self.atomic(value, space, atomic, &x),
+            Op::Barrier => {
+                // Both sides of it: acquire and release, for buffers and shared memory.
+                let (workgroup, how) = (self.number(2), self.number(0x148));
+                self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+                0
+            }
+            Op::Fence { workgroup } => {
+                let (scope, how) = (self.number(if workgroup { 2 } else { 1 }), self.number(0x948));
+                self.plain(op::MemoryBarrier, &[scope, how]);
+                0
+            }
+            Op::Vote(vote) => {
+                let code = match vote {
+                    Vote::All => op::GroupNonUniformAll,
+                    Vote::Any => op::GroupNonUniformAny,
+                    Vote::Same => op::GroupNonUniformAllEqual,
+                };
+                let truth = self.truth();
+                let no = self.global(op::ConstantFalse, &[truth]);
+                self.when(value, x[1], truth, no, |writer| {
+                    let group = writer.number(3);
+                    writer.emit(code, truth, &[group, x[0]])
+                })
+            }
+            Op::Ballot => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[1], int, zero, |writer| {
+                    let group = writer.number(3);
+                    let vector = writer.global(op::TypeVector, &[int, 4]);
+                    let bits = writer.emit(op::GroupNonUniformBallot, vector, &[group, x[0]]);
+                    writer.on_ints(op::CompositeExtract, &[bits, 0])
+                })
+            }
+            Op::Shuffle => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[2], int, zero, |writer| {
+                    let group = writer.number(3);
+                    writer.on_ints(op::GroupNonUniformShuffle, &[group, x[0], x[1]])
+                })
+            }
             _ => unreachable!("{what:?} was handled before"),
         }
     }
@@ -891,9 +978,34 @@ impl Writer<'_> {
         self.on_ints(op::Select, &[nan, zero, value])
     }
 
-    fn input(&mut self, built_in: u32, axis: u8) -> Id {
+    /// What the last argument, whether it happens, guards. It has no branch where it always happens.
+    fn when(
+        &mut self,
+        value: Value,
+        condition: Id,
+        kind: Id,
+        otherwise: Id,
+        what: impl FnOnce(&mut Self) -> Id,
+    ) -> Id {
+        let last = self.program.arguments(value).last();
+        if last.is_some_and(|&last| self.program.op(last) == Op::Bool(true)) {
+            return what(self);
+        }
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[condition, then, merge]);
+        self.start(then);
+        let result = what(self);
+        let end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        self.emit(op::Phi, kind, &[otherwise, before, result, end])
+    }
+
+    /// An input, of three numbers where an axis is given.
+    fn input(&mut self, built_in: u32, axis: Option<u8>) -> Id {
         let int = self.int();
-        let vector = self.global(op::TypeVector, &[int, 3]);
+        let vector = if axis.is_some() { self.global(op::TypeVector, &[int, 3]) } else { int };
         let variable = if let Some(&variable) = self.inputs.get(&built_in) {
             variable
         } else {
@@ -905,7 +1017,10 @@ impl Writer<'_> {
             variable
         };
         let all = self.emit(op::Load, vector, &[variable]);
-        self.on_ints(op::CompositeExtract, &[all, axis.into()])
+        match axis {
+            Some(axis) => self.on_ints(op::CompositeExtract, &[all, axis.into()]),
+            None => all,
+        }
     }
 
     /// A variable for the next resource, with its descriptor set and binding.
@@ -1008,13 +1123,52 @@ impl Writer<'_> {
         (self.emit(op::AccessChain, kind, &[variable, zero, word]), before)
     }
 
-    fn load(&mut self, value: Value, bytes: u8, signed: bool, x: &[Id]) -> Id {
+    /// The same for each kind of memory.
+    fn word(&mut self, access: Value, space: Space, low: Id, written: bool) -> (Id, Id) {
+        let Some(class) = class(space) else { return self.place(access, low, written) };
+        let int = self.int();
+        let variable = if let Some(&variable) = self.words.get(&class) {
+            variable
+        } else {
+            let count = self.number(self.words_in(space));
+            let array = self.global(op::TypeArray, &[int, count]);
+            let kind = self.pointer(class, array);
+            let variable = self.id();
+            put(&mut self.globals, op::Variable, &[kind, variable, class]);
+            self.words.insert(class, variable);
+            variable
+        };
+        let (two, three, eight) = (self.number(2), self.number(3), self.number(8));
+        let word = self.on_ints(op::ShiftRightLogical, &[low, two]);
+        let byte = self.on_ints(op::BitwiseAnd, &[low, three]);
+        let before = self.on_ints(op::IMul, &[byte, eight]);
+        let kind = self.pointer(class, int);
+        (self.emit(op::AccessChain, kind, &[variable, word]), before)
+    }
+
+    fn words_in(&self, space: Space) -> u32 {
+        let bytes = if space == Space::Shared { self.sizes.shared } else { self.sizes.local };
+        bytes.div_ceil(4).max(1)
+    }
+
+    /// Whether an access happens. Behind the end of shared and of local memory nothing does.
+    fn reaches(&mut self, space: Space, low: Id, when: Id) -> Id {
+        if space == Space::Global {
+            return when;
+        }
+        let end = self.number(self.words_in(space).saturating_mul(4));
+        let inside = self.on_truths(op::ULessThan, &[low, end]);
+        self.on_truths(op::LogicalAnd, &[inside, when])
+    }
+
+    fn load(&mut self, value: Value, space: Space, bytes: u8, signed: bool, x: &[Id]) -> Id {
         let (int, zero) = (self.int(), self.number(0));
+        let when = self.reaches(space, x[0], x[2]);
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[x[2], then, merge]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
-        let (at, by) = self.place(value, x[0], false);
+        let (at, by) = self.word(value, space, x[0], false);
         let mut loaded = self.emit(op::Load, int, &[at]);
         if bytes < 4 {
             let rest = self.number(32 - 8 * u32::from(bytes));
@@ -1028,27 +1182,129 @@ impl Writer<'_> {
         self.emit(op::Phi, int, &[zero, before, loaded, then])
     }
 
-    fn store(&mut self, value: Value, bytes: u8, x: &[Id]) -> Id {
+    fn store(&mut self, value: Value, space: Space, bytes: u8, x: &[Id]) -> Id {
+        let when = self.reaches(space, x[0], x[2]);
         let (then, merge) = (self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[x[2], then, merge]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
         self.start(then);
-        let (at, by) = self.place(value, x[0], true);
+        let (at, by) = self.word(value, space, x[0], true);
         if bytes == 4 {
             self.plain(op::Store, &[at, x[3]]);
         } else {
-            // Another invocation can write the word's other bytes at the same time, so each step leaves them alone.
             let mask = self.number((1 << (8 * u32::from(bytes))) - 1);
-            let (scope, relaxed) = (self.number(1), self.number(0));
             let bits = self.on_ints(op::BitwiseAnd, &[x[3], mask]);
             let bits = self.on_ints(op::ShiftLeftLogical, &[bits, by]);
             let hole = self.on_ints(op::ShiftLeftLogical, &[mask, by]);
             let hole = self.on_ints(op::Not, &[hole]);
-            self.on_ints(op::AtomicAnd, &[at, scope, relaxed, hole]);
-            self.on_ints(op::AtomicOr, &[at, scope, relaxed, bits]);
+            if space == Space::Local {
+                let int = self.int();
+                let old = self.emit(op::Load, int, &[at]);
+                let old = self.on_ints(op::BitwiseAnd, &[old, hole]);
+                let new = self.on_ints(op::BitwiseOr, &[old, bits]);
+                self.plain(op::Store, &[at, new]);
+            } else {
+                // Another invocation can write the word's other bytes at the same time, so each step leaves them alone.
+                let (scope, relaxed) = (self.scope(space), self.number(0));
+                self.on_ints(op::AtomicAnd, &[at, scope, relaxed, hole]);
+                self.on_ints(op::AtomicOr, &[at, scope, relaxed, bits]);
+            }
         }
         self.branch(merge);
         self.start(merge);
         0
+    }
+
+    /// Who an atomic operation is for: the device, or the workgroup.
+    fn scope(&mut self, space: Space) -> Id {
+        self.number(if space == Space::Shared { 2 } else { 1 })
+    }
+
+    fn atomic(&mut self, value: Value, space: Space, atomic: Atomic, x: &[Id]) -> Id {
+        let (int, zero) = (self.int(), self.number(0));
+        let when = self.reaches(space, x[0], x[2]);
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        let (at, _) = self.word(value, space, x[0], true);
+        let scope = self.scope(space);
+        let code = match atomic {
+            Atomic::Add => op::AtomicIAdd,
+            Atomic::Min { signed: false } => op::AtomicUMin,
+            Atomic::Min { signed: true } => op::AtomicSMin,
+            Atomic::Max { signed: false } => op::AtomicUMax,
+            Atomic::Max { signed: true } => op::AtomicSMax,
+            Atomic::And => op::AtomicAnd,
+            Atomic::Or => op::AtomicOr,
+            Atomic::Xor => op::AtomicXor,
+            Atomic::Exchange => op::AtomicExchange,
+            Atomic::CompareExchange | Atomic::Increment | Atomic::Decrement | Atomic::FloatAdd => 0,
+        };
+        let old = if code != 0 {
+            self.on_ints(code, &[at, scope, zero, x[3]])
+        } else if atomic == Atomic::CompareExchange {
+            self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, x[3], x[4]])
+        } else {
+            self.until_kept(at, scope, |writer, old| writer.changed(atomic, old, x[3]))
+        };
+        let end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        self.emit(op::Phi, int, &[zero, before, old, end])
+    }
+
+    /// What an operation that Vulkan does not have leaves in memory.
+    fn changed(&mut self, atomic: Atomic, old: Id, by: Id) -> Id {
+        let (zero, one) = (self.number(0), self.number(1));
+        match atomic {
+            Atomic::Increment => {
+                let more = self.on_ints(op::IAdd, &[old, one]);
+                let below = self.on_truths(op::ULessThan, &[old, by]);
+                self.on_ints(op::Select, &[below, more, zero])
+            }
+            Atomic::Decrement => {
+                let less = self.on_ints(op::ISub, &[old, one]);
+                // Zero less one is above everything.
+                let inside = self.on_truths(op::ULessThan, &[less, by]);
+                self.on_ints(op::Select, &[inside, less, by])
+            }
+            _ => {
+                let float = self.float();
+                let [a, b] = [old, by].map(|bits| self.emit(op::Bitcast, float, &[bits]));
+                let sum = self.emit(op::FAdd, float, &[a, b]);
+                self.exact(sum);
+                self.on_ints(op::Bitcast, &[sum])
+            }
+        }
+    }
+
+    /// Tries until nobody else has changed the word in between. Gives what was there before.
+    fn until_kept(&mut self, at: Id, scope: Id, new: impl FnOnce(&mut Self, Id) -> Id) -> Id {
+        let zero = self.number(0);
+        let [head, inside, again, merge] = [(); 4].map(|()| self.id());
+        self.branch(head);
+        self.start(head);
+        self.plain(op::LoopMerge, &[merge, again, 0]);
+        self.branch(inside);
+        self.start(inside);
+        let old = self.on_ints(op::AtomicLoad, &[at, scope, zero]);
+        let new = new(self, old);
+        let found = self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, new, old]);
+        let kept = self.on_truths(op::IEqual, &[found, old]);
+        self.branch(again);
+        self.start(again);
+        self.plain(op::BranchConditional, &[kept, merge, head]);
+        self.start(merge);
+        old
+    }
+}
+
+/// The storage class of memory that is not global.
+fn class(space: Space) -> Option<u32> {
+    match space {
+        Space::Global => None,
+        Space::Shared => Some(WORKGROUP),
+        Space::Local => Some(PRIVATE),
     }
 }

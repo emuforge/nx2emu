@@ -3,7 +3,8 @@
 //! It shows whether a translation does what the intermediate form says. It cannot show that an instruction was read
 //! rightly: only the console can.
 
-use crate::ir::{End, Input, Op, Program, Value, compute};
+use crate::ir::{End, Input, Op, Program, Space, Value, Vote, compute};
+use std::collections::BTreeMap;
 
 /// Invocations that run together.
 pub const LANES: usize = 32;
@@ -38,6 +39,8 @@ pub fn run(
     assert!(places.len() <= LANES, "at most {LANES} lanes");
     let mut values = vec![[0_u32; LANES]; program.instructions.len()];
     let mut at: Vec<Option<usize>> = vec![Some(0); places.len()];
+    // Words of shared memory, and of each lane's own. They start as zero here, and on the console with anything.
+    let mut words: BTreeMap<(Option<usize>, u32), u32> = BTreeMap::new();
     while let Some(now) = at.iter().flatten().min().copied() {
         steps = steps.checked_sub(1).ok_or("the program does not end")?;
         let active: Vec<usize> = (0..at.len()).filter(|&lane| at[lane] == Some(now)).collect();
@@ -47,8 +50,11 @@ pub fn run(
             if matches!(instruction.op, Op::Phi { .. }) {
                 continue;
             }
+            if together(program, value, &active, at.iter().flatten().count(), &mut values)? {
+                continue;
+            }
             for &lane in &active {
-                let mut arguments = [0; 4];
+                let mut arguments = [0; 5];
                 for (to, from) in arguments.iter_mut().zip(&instruction.arguments) {
                     *to = values[from.index()][lane];
                 }
@@ -58,19 +64,47 @@ pub fn run(
                     Op::Input(Input::Local(axis)) => places[lane].local[usize::from(axis)],
                     Op::Input(Input::Group(axis)) => places[lane].group[usize::from(axis)],
                     Op::LoadConstant { bank } => memory.constant(bank, arguments[0] & !3),
-                    Op::Load { .. } if arguments[2] == 0 => 0,
-                    Op::Load { bytes, signed } => {
+                    Op::Input(Input::Lane) => lane as u32,
+                    Op::Load { .. } | Op::Store { .. } | Op::Atomic { .. } if arguments[2] == 0 => {
+                        0
+                    }
+                    Op::Load { space: Space::Global, bytes, signed } => {
                         let loaded = memory
                             .load(address(), bytes)
                             .ok_or_else(|| format!("no memory to read at {:#x}", address()))?;
-                        let by = 32 - 8 * u32::from(bytes);
-                        if signed { ((loaded << by) as i32 >> by) as u32 } else { loaded }
+                        extended(loaded, bytes, signed)
                     }
-                    Op::Store { bytes } => {
-                        if arguments[2] != 0 && !memory.store(address(), bytes, arguments[3]) {
+                    Op::Store { space: Space::Global, bytes } => {
+                        if !memory.store(address(), bytes, arguments[3]) {
                             return Err(format!("no memory to write at {:#x}", address()));
                         }
                         0
+                    }
+                    Op::Atomic { space: Space::Global, atomic } => {
+                        let old = memory.load(address(), 4);
+                        let compare = arguments.get(4).copied().unwrap_or(0);
+                        let new = old.map(|old| atomic.apply(old, arguments[3], compare));
+                        old.filter(|_| memory.store(address(), 4, new.unwrap_or(0)))
+                            .ok_or_else(|| format!("no memory to change at {:#x}", address()))?
+                    }
+                    Op::Load { space, bytes, signed } => {
+                        let owner = (space == Space::Local).then_some(lane);
+                        let word = words.get(&(owner, arguments[0] / 4)).copied().unwrap_or(0);
+                        extended(word >> (arguments[0] % 4 * 8), bytes, signed)
+                    }
+                    Op::Store { space, bytes } => {
+                        let owner = (space == Space::Local).then_some(lane);
+                        let word = words.entry((owner, arguments[0] / 4)).or_default();
+                        let by = arguments[0] % 4 * 8;
+                        let mask = extended(!0, bytes, false) << by;
+                        *word = *word & !mask | arguments[3] << by & mask;
+                        0
+                    }
+                    Op::Atomic { atomic, .. } => {
+                        let word = words.entry((None, arguments[0] / 4)).or_default();
+                        let compare = arguments.get(4).copied().unwrap_or(0);
+                        let new = atomic.apply(*word, arguments[3], compare);
+                        std::mem::replace(word, new)
                     }
                     op => compute(op, arguments),
                 };
@@ -95,6 +129,61 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// The lowest bytes as a word.
+fn extended(value: u32, bytes: u8, signed: bool) -> u32 {
+    let by = 32 - 8 * u32::from(bytes);
+    if signed { ((value << by) as i32 >> by) as u32 } else { value << by >> by }
+}
+
+/// What the lanes do with each other. False for an instruction that each does alone.
+fn together(
+    program: &Program,
+    value: Value,
+    active: &[usize],
+    running: usize,
+    values: &mut [[u32; LANES]],
+) -> Result<bool, String> {
+    let instruction = &program.instructions[value.index()];
+    let of = |at: usize, lane: usize| values[instruction.arguments[at].index()][lane];
+    let part = |at: usize| active.iter().copied().filter(move |&lane| of(at, lane) != 0);
+    let result: Vec<(usize, u32)> = match instruction.op {
+        Op::Fence { .. } => Vec::new(),
+        Op::Barrier if active.len() == running => Vec::new(),
+        Op::Barrier => return Err("a lane waits for others that are elsewhere".into()),
+        Op::Vote(vote) => {
+            let mut said = part(1).map(|lane| of(0, lane) != 0);
+            let result = match vote {
+                Vote::All => said.all(|yes| yes),
+                Vote::Any => said.any(|yes| yes),
+                Vote::Same => {
+                    let first = said.next();
+                    said.all(|yes| Some(yes) == first)
+                }
+            };
+            active.iter().map(|&lane| (lane, u32::from(result && of(1, lane) != 0))).collect()
+        }
+        Op::Ballot => {
+            let bits: u32 = part(1).filter(|&lane| of(0, lane) != 0).map(|lane| 1 << lane).sum();
+            active.iter().map(|&lane| (lane, if of(1, lane) != 0 { bits } else { 0 })).collect()
+        }
+        Op::Shuffle => {
+            let from = |lane| of(1, lane) as usize % LANES;
+            if let Some(lane) = part(2).find(|&lane| !part(2).any(|other| other == from(lane))) {
+                return Err(format!("lane {lane} reads lane {}, which takes no part", from(lane)));
+            }
+            active
+                .iter()
+                .map(|&lane| (lane, if of(2, lane) != 0 { of(0, from(lane)) } else { 0 }))
+                .collect()
+        }
+        _ => return Ok(false),
+    };
+    for (lane, result) in result {
+        values[value.index()][lane] = result;
+    }
+    Ok(true)
 }
 
 /// The phis of `to` with the value that each gets from `from`. All of them happen at once.
