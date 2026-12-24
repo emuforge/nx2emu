@@ -15,10 +15,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nx2_mem::Pod;
+
 use crate::buffer_cache::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
 use crate::buffer_cache::nx2_async_readback::{DownloadLanding, RasterizerDownloadArea, Source};
 use crate::buffer_cache::nx2_fast_draw;
-use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
+use crate::cache_types::{
+    CacheType, DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr,
+};
 use crate::common::alignment::u64::align_up;
 use crate::common::scratch_buffer::ScratchBuffer;
 use crate::common::settings::{self, GpuUnswizzle, GpuUnswizzleChunk, GpuUnswizzleSize};
@@ -2538,20 +2542,13 @@ impl TextureCache {
     }
 
     /// `std::memcmp` of what lies at a device address that stands for a host pointer with an entry read before.
-    fn host_holds(gpu_memory: &MemoryManager, host: Option<DAddr>, expected: &[u8]) -> bool {
-        let Some(host) = host else { return false };
-        let mut bytes = [0; 32];
-        let bytes = &mut bytes[..expected.len()];
-        gpu_memory.memory().read_block_unsafe(host, bytes);
-        bytes == expected
-    }
-
-    fn descriptor_bytes(raw: [u64; 4]) -> [u8; 32] {
-        let mut bytes = [0; 32];
-        for (chunk, word) in bytes.chunks_exact_mut(8).zip(raw) {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        bytes
+    /// Whether the value is in guest memory, in one page.
+    fn host_holds<T: Pod + PartialEq>(
+        memory: &MaxwellDeviceMemoryManager,
+        host: Option<DAddr>,
+        expected: &T,
+    ) -> bool {
+        host.is_some_and(|host| memory.read_in_page::<T>(host) == *expected)
     }
 
     /// Whether the memo's ids are still what the draw's handles resolve to.
@@ -2575,22 +2572,15 @@ impl TextureCache {
         {
             return false;
         }
+        let memory = gpu_memory.memory();
         // The bytes the ids came from are what they were: the handle words, then the texture and
         // sampler descriptors they select. Also verify per-slot TIC eviction hasn't cleared the view.
         memo.entries.iter().zip(handle_addresses).all(|(entry, &handle_address)| {
             entry.handle_address == handle_address
-                && Self::host_holds(&gpu_memory, entry.handle_host, &entry.raw.to_le_bytes())
+                && Self::host_holds(memory, entry.handle_host, &entry.raw)
                 && image_table.bound_ids.get(entry.tic_index as usize) == Some(&entry.view)
-                && Self::host_holds(
-                    &gpu_memory,
-                    entry.tic_host,
-                    &Self::descriptor_bytes(entry.tic.raw),
-                )
-                && Self::host_holds(
-                    &gpu_memory,
-                    entry.tsc_host,
-                    &Self::descriptor_bytes(entry.tsc.raw),
-                )
+                && Self::host_holds(memory, entry.tic_host, &entry.tic.raw)
+                && Self::host_holds(memory, entry.tsc_host, &entry.tsc.raw)
         })
     }
 
@@ -2672,12 +2662,19 @@ impl TextureCache {
         }
         let via_header_index = Self::via_header_index(maxwell3d);
         let native_tiling = gpu_memory.uses_native_tiling();
+        let memory = gpu_memory.memory();
         // The descriptors are read through one host page each (see DescriptorTable::Read).
-        let host_of = |address: GPUVAddr, size: u64| {
-            if (address & (DEVICE_PAGESIZE - 1)) + size > DEVICE_PAGESIZE {
+        let mut pages = [(u64::MAX, None); 3];
+        let mut host_of = |kind: usize, address: GPUVAddr, size: u64| {
+            let (page, offset) = (address >> DEVICE_PAGEBITS, address & DEVICE_PAGEMASK);
+            if offset + size > DEVICE_PAGESIZE {
                 return None;
             }
-            gpu_memory.get_pointer(address)
+            // A draw's handles mostly lie in one page, and so do their descriptors.
+            if pages[kind].0 != page {
+                pages[kind] = (page, gpu_memory.get_pointer(address - offset));
+            }
+            pages[kind].1.map(|host| host + offset)
         };
         for ((read, view), &sampler) in reads.iter().zip(views).zip(samplers) {
             let (view_index, sampler_index) = texture_pair(read.raw, via_header_index);
@@ -2706,9 +2703,10 @@ impl TextureCache {
             }
             let entry = SampledTextureMemoEntry {
                 handle_address: read.address,
-                handle_host: host_of(read.address, 4),
-                tic_host: host_of(image_table.current_gpu_addr + u64::from(tic_index) * 32, 32),
+                handle_host: host_of(0, read.address, 4),
+                tic_host: host_of(1, image_table.current_gpu_addr + u64::from(tic_index) * 32, 32),
                 tsc_host: host_of(
+                    2,
                     sampler_table.current_gpu_addr + u64::from(sampler_index) * 32,
                     32,
                 ),
@@ -2720,17 +2718,9 @@ impl TextureCache {
                 view: view.id,
                 sampler,
             };
-            if !Self::host_holds(&gpu_memory, entry.handle_host, &entry.raw.to_le_bytes())
-                || !Self::host_holds(
-                    &gpu_memory,
-                    entry.tic_host,
-                    &Self::descriptor_bytes(entry.tic.raw),
-                )
-                || !Self::host_holds(
-                    &gpu_memory,
-                    entry.tsc_host,
-                    &Self::descriptor_bytes(entry.tsc.raw),
-                )
+            if !Self::host_holds(memory, entry.handle_host, &entry.raw)
+                || !Self::host_holds(memory, entry.tic_host, &entry.tic.raw)
+                || !Self::host_holds(memory, entry.tsc_host, &entry.tsc.raw)
             {
                 memo.entries.clear();
                 return;
@@ -4496,9 +4486,14 @@ impl TextureCache {
 
     /// Return true when a CPU region is modified from the GPU
     pub fn is_region_gpu_modified(&mut self, addr: DAddr, size: u64) -> bool {
-        self.images_in_region(addr, size as usize)
-            .into_iter()
-            .any(|id| (self.slot_images[id].flags & ImageFlagBits::GpuModified).any())
+        Self::pages(addr, size as usize)
+            .filter_map(|page| self.page_table.get(&page))
+            .flatten()
+            .map(|&map_id| &self.slot_map_views[map_id])
+            .any(|map| {
+                map.overlaps(addr, size as usize)
+                    && (self.slot_images[map.image_id].flags & ImageFlagBits::GpuModified).any()
+            })
             || self.writeback_pending_over(addr, size)
     }
 

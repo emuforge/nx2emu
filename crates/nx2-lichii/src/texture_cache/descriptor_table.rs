@@ -250,12 +250,10 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         let page_offset = gpu_addr & DEVICE_PAGEMASK;
         let one_page = page_offset + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE;
         let host = if one_page { self.resolve_page(gpu_memory, gpu_addr) } else { None };
-        let mut bytes = [0; DESCRIPTOR_SIZE];
-        match host {
-            Some(host) => gpu_memory.memory().read_block_unsafe(host, &mut bytes),
-            None => gpu_memory.read_block_unsafe(gpu_addr, &mut bytes),
-        }
-        let value: T = from_bytes(&bytes);
+        let value = match host {
+            Some(host) => T::from_raw(gpu_memory.memory().read_in_page(host)),
+            None => from_bytes(&gpu_memory.read(gpu_addr)),
+        };
         let bit = 1u64 << (index & 63);
         let word = &mut self.read_descriptors[index as usize >> 6];
         if *word & bit != 0 {

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering, fence};
 
 use nx2_gpu::device_ranges::{DEVICE_SPACE, DeviceMemory, DeviceRanges};
-use nx2_mem::PhysicalMemory;
+use nx2_mem::{PhysicalMemory, Pod};
 use nx2_types::PAddr;
 
 use super::nx2_fast_draw;
@@ -82,6 +82,13 @@ impl MaxwellDeviceMemoryManager {
     /// Bytes without memory read as zero.
     pub fn read_block_unsafe(&self, address: DAddr, dest: &mut [u8]) {
         self.memory.read_block_unsafe(address, dest);
+    }
+
+    /// A value that lies in one page.
+    #[must_use]
+    #[inline]
+    pub fn read_in_page<T: Pod>(&self, address: DAddr) -> T {
+        self.memory.read_in_page(address)
     }
 
     /// Bytes without memory are lost. `MemoryManager::write_block_unsafe` gives a sparse region's block some first.
