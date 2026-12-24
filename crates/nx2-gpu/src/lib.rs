@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod classes;
+mod counters;
 pub mod gpu;
 pub mod mme;
 mod null;
@@ -14,16 +15,18 @@ pub mod qmd;
 mod renderer;
 mod replay;
 pub mod space;
+mod state;
 pub mod trace;
 
+pub use counters::Counters;
 pub use null::{Call, NullRenderer};
 pub use port::{
     GpuPort, Layer, MapFlags, Present, SYNCPOINTS, SpaceId, SpaceKind, SubmitError, Syncpoints,
     Watcher,
 };
 pub use renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Query,
-    QueryKind, Renderer, ShaderStage,
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Mappings,
+    Query, QueryKind, Renderer, ShaderStage,
 };
-pub use replay::{Replay, Shown};
+pub use replay::{MakeRenderer, Replay, Shown};
 pub use trace::{Record, TraceError, TraceReader};

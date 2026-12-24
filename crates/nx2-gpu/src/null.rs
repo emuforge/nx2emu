@@ -54,16 +54,18 @@ pub enum Call {
     },
 }
 
-/// Hands each [`Call`] to a function. Payloads are written and fences are reached at once.
+/// Hands each [`Call`] to a function. Payloads are written and fences are reached at once. Counters read 1, so that what
+/// is drawn only when something passed is there, and times only count up.
 pub struct NullRenderer<F> {
     memory: nx2_mem::PhysicalMemory,
     record: F,
+    clock: u64,
 }
 
 impl<F: FnMut(Call) + Send> NullRenderer<F> {
     /// One that writes payloads and inline data to `memory` and gives each call to `record`.
     pub fn new(memory: nx2_mem::PhysicalMemory, record: F) -> Self {
-        Self { memory, record }
+        Self { memory, record, clock: 0 }
     }
 }
 
@@ -101,9 +103,16 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
         (self.record)(Call::InlineWrite { at, size: data.len() });
     }
     fn query(&mut self, query: &Query) {
-        if query.kind == QueryKind::Payload {
-            let payload = query.payload.to_le_bytes();
-            self.memory.copy_in(query.address, &payload[..usize::from(query.size).min(8)]);
+        self.clock += 1;
+        let value = match query.kind {
+            QueryKind::Payload => query.payload,
+            QueryKind::Timestamp => self.clock,
+            QueryKind::SamplesPassed | QueryKind::Primitives(_) => 1,
+        };
+        let size = usize::from(query.size).min(8);
+        self.memory.copy_in(query.address, &value.to_le_bytes()[..size]);
+        if query.timestamp {
+            self.memory.copy_in(query.address.add(8), &self.clock.to_le_bytes());
         }
         (self.record)(Call::Query(*query));
     }

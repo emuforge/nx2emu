@@ -12,7 +12,7 @@
 
 use super::{Buffer, Drawn, Gpu, set, validate};
 use ash::vk;
-use nx2_shader::{Resource, Stage, Translation, translate};
+use nx2_shader::{Resource, Stage, TexelKind, Translation, translate};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::Path;
@@ -211,6 +211,7 @@ impl Machine {
             code: code.iter().map(|&bytes| u128::from_le_bytes(bytes)).collect(),
             header: header.try_into().unwrap(),
             bank: vec![0; 64],
+            second: TexelKind::Float,
         }
     }
 }
@@ -615,7 +616,8 @@ fn the_draws_of_lichiis_sample() {
     let mut wrong = 0;
     for ((number, steps), ours) in numbers.iter().zip(&frames).zip(&pictures) {
         let theirs = picture(&of.join(format!("frame-{number:04}.png")));
-        let ours: Vec<[u8; 3]> = ours.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        let ours: Vec<[u8; 3]> =
+            ours.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
         assert_eq!(ours.len(), theirs.len());
         // On an Arc A750 Lichii's own colours are off by one also where a colour needs no rounding.
         let rounding = u8::from(!gpu.is_llvmpipe);

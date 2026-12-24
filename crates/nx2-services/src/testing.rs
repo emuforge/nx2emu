@@ -91,6 +91,9 @@ impl FakeKernel {
     pub fn seconds_pass(&self, seconds: u64) {
         self.time.0.fetch_add(seconds * COUNTER_HZ, Ordering::Relaxed);
     }
+    pub fn ticks_pass(&self, ticks: u64) {
+        self.time.0.fetch_add(ticks, Ordering::Relaxed);
+    }
     /// Calls `look` at each signal of the event.
     pub fn on_signal(&self, event: EventId, look: Look) {
         *self.flags[&event].1.lock().expect("no test failed in it") = Some(look);

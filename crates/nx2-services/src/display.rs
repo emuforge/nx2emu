@@ -83,13 +83,16 @@ impl DisplaySession {
     fn present(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<23>(call)?;
         let image = self.images.image(words[3])?;
-        let Some((layer, hold)) = image.layer(&self.graphics.spaces, words[5]) else {
+        const FLIP: u32 = 1 << 18;
+        let Some((mut layer, hold)) = image.layer(&self.graphics.spaces, words[5]) else {
             call.journal.once(format!("image {} is shown and has no graphics address", words[3]));
             return Err(codes::NOT_MAPPED.into());
         };
-        for (what, value) in
-            [("flags", words[6]), ("a wish for the times of its steps", words[16] & 0xf)]
-        {
+        layer.flip_y = words[6] & FLIP != 0;
+        for (what, value) in [
+            ("other flags than to be flipped", words[6] & !FLIP),
+            ("a wish for the times of its steps", words[16] & 0xf),
+        ] {
             if value != 0 {
                 call.journal.once(format!("a present has {what}, which does nothing yet"));
             }

@@ -145,6 +145,7 @@ pub struct Threads {
     lists: BTreeMap<(List, u64, i32, i64), ThreadId>,
     /// Those that wait for objects or for an answer, in the order in which they came.
     waiting: Vec<ThreadId>,
+    /// Cores that have nothing to do and were not woken yet.
     waits: [bool; CORES],
     wake: Bells,
     /// What brings each core back. The loader sets them when the cores are made.
@@ -229,7 +230,7 @@ impl Threads {
         let (core, priority, cores) = (thread.core, thread.priority, thread.cores);
         self.queues[core].insert((priority, order), id);
         match self.running[core] {
-            None => self.wake[core].ring(),
+            None => self.wake_core(core),
             Some(other) => {
                 if self.get(other).priority > priority {
                     self.halts[core].request();
@@ -241,10 +242,16 @@ impl Threads {
     }
 
     /// Lets one of these cores look for a thread, if one has nothing to do.
-    fn wake_idle(&self, cores: u64) {
+    fn wake_idle(&mut self, cores: u64) {
         if let Some(idle) = (0..CORES).find(|&n| self.waits[n] && cores >> n & 1 == 1) {
-            self.wake[idle].ring();
+            self.wake_core(idle);
         }
+    }
+
+    /// Wakes a core for one thread. The next thread wakes another one.
+    fn wake_core(&mut self, core: usize) {
+        self.waits[core] = false;
+        self.wake[core].ring();
     }
 
     fn leave_queue(&mut self, id: ThreadId) {
@@ -601,11 +608,14 @@ impl Threads {
             self.migrate(id, core);
         }
         let (_, id) = self.queues[core].pop_first()?;
-        // The next one can run on a core that has nothing to do.
-        if let Some((_, &next)) = self.queues[core].first_key_value() {
-            self.wake_idle(self.get(next).cores);
+        self.start(core, id, now);
+        // One that is left can run on a core that has nothing to do.
+        let other =
+            (0..CORES).find(|&n| self.waits[n] && self.waiting_elsewhere(n, i32::MAX).is_some());
+        if let Some(other) = other {
+            self.wake_core(other);
         }
-        Some(self.start(core, id, now))
+        Some(id)
     }
 
     fn start(&mut self, core: usize, id: ThreadId, now: u64) -> ThreadId {
@@ -649,5 +659,68 @@ impl Threads {
     pub fn halt_all(&self) {
         self.wake.iter().for_each(Bell::ring);
         self.halts.iter().for_each(Halt::request);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Threads that become ready one right after another each wake a core of their own.
+    #[test]
+    fn as_many_cores_wake_as_threads_are_ready() {
+        let bells = Bells::default();
+        let mut threads = Threads::new(bells.clone());
+        threads.halts = (0..CORES).map(|_| Halt::default()).collect();
+        let mut create = |priority| {
+            let id = threads.create(ThreadContext::default(), priority, 0, VAddr(0));
+            threads.get_mut(id).cores = 0b1111;
+            id
+        };
+        let ids = [create(20), create(30), create(30), create(30)];
+        for core in 0..CORES {
+            assert_eq!(threads.schedule(core, 0), None);
+            threads.begin_wait(core, 0);
+        }
+        threads.make_ready(ids[0], false);
+        threads.end_wait(0, 0);
+        assert_eq!(threads.schedule(0, 0), Some(ids[0]));
+        for id in &ids[1..] {
+            threads.make_ready(*id, false);
+        }
+        let rung: Vec<_> = bells.iter().map(Bell::rung).collect();
+        assert_eq!(rung, [true, true, true, true, false, false]);
+        for (core, id) in (1..).zip(&ids[1..]) {
+            threads.end_wait(core, 0);
+            assert_eq!(threads.schedule(core, 0), Some(*id));
+        }
+    }
+
+    /// A core that was woken for one thread and gets a more urgent one on the way sees to it that another core wakes.
+    #[test]
+    fn a_thread_that_is_left_behind_wakes_the_next_core() {
+        let bells = Bells::default();
+        let mut threads = Threads::new(bells.clone());
+        threads.halts = (0..CORES).map(|_| Halt::default()).collect();
+        let mut create = |priority, core, cores| {
+            let id = threads.create(ThreadContext::default(), priority, core, VAddr(0));
+            threads.get_mut(id).cores = cores;
+            id
+        };
+        let (busy, left) = (create(20, 0, 1), create(30, 0, 0b111));
+        let urgent = create(10, 1, 0b10);
+        threads.make_ready(busy, false);
+        assert_eq!(threads.schedule(0, 0), Some(busy));
+        for core in 1..CORES {
+            threads.begin_wait(core, 0);
+        }
+        threads.make_ready(left, false);
+        threads.make_ready(urgent, false);
+        assert!(bells[1].rung() && !bells[2].rung());
+        threads.end_wait(1, 0);
+        assert_eq!(threads.schedule(1, 0), Some(urgent));
+        assert!(bells[2].rung());
+        threads.end_wait(2, 0);
+        assert_eq!(threads.schedule(2, 0), Some(left));
     }
 }

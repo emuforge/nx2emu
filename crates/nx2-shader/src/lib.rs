@@ -42,6 +42,20 @@ pub enum TextureKind {
     Buffer,
 }
 
+impl TextureKind {
+    /// How many coordinates it has, and whether there is a layer too.
+    fn axes(self) -> (usize, bool) {
+        match self {
+            Self::D1 | Self::Buffer => (1, false),
+            Self::D1Array => (1, true),
+            Self::D2 => (2, false),
+            Self::D2Array => (2, true),
+            Self::D3 | Self::Cube => (3, false),
+            Self::CubeArray => (3, true),
+        }
+    }
+}
+
 /// What a texture's texels are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
@@ -225,7 +239,7 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-/// Translates a program.
+/// Translates a program. All its bindings are in the descriptor set `set`, so each stage of a pipeline needs its own.
 pub fn translate(
     stage: Stage,
     set: u32,
