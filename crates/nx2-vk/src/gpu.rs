@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ash::{ext, vk};
+use nx2_shader::HostProfile;
 
 use crate::format;
 
@@ -17,6 +18,77 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 static OPENING: Mutex<()> = Mutex::new(());
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// The extensions that the renderer cannot do without.
+const EXTENSIONS: [&CStr; 6] = [
+    ext::depth_clip_control::NAME,
+    ext::extended_dynamic_state3::NAME,
+    ext::primitive_topology_list_restart::NAME,
+    ext::provoking_vertex::NAME,
+    ext::vertex_attribute_divisor::NAME,
+    ext::vertex_input_dynamic_state::NAME,
+];
+
+/// Features that are looked for, and then turned on.
+#[derive(Default)]
+struct Features {
+    core: vk::PhysicalDeviceFeatures,
+    v11: vk::PhysicalDeviceVulkan11Features<'static>,
+    v12: vk::PhysicalDeviceVulkan12Features<'static>,
+    v13: vk::PhysicalDeviceVulkan13Features<'static>,
+    clip: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
+    dynamic: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
+    restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
+    provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
+    input: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
+}
+
+impl Features {
+    /// Each feature that the renderer needs, by its name.
+    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 25] {
+        let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input } = self;
+        [
+            (&mut core.depth_bias_clamp, "depthBiasClamp"),
+            (&mut core.depth_clamp, "depthClamp"),
+            (&mut core.dual_src_blend, "dualSrcBlend"),
+            (&mut core.fill_mode_non_solid, "fillModeNonSolid"),
+            (&mut core.full_draw_index_uint32, "fullDrawIndexUint32"),
+            (&mut core.independent_blend, "independentBlend"),
+            (&mut core.robust_buffer_access, "robustBufferAccess"),
+            (&mut v11.shader_draw_parameters, "shaderDrawParameters"),
+            (&mut v12.timeline_semaphore, "timelineSemaphore"),
+            (&mut v13.dynamic_rendering, "dynamicRendering"),
+            (&mut v13.shader_demote_to_helper_invocation, "shaderDemoteToHelperInvocation"),
+            (&mut v13.synchronization2, "synchronization2"),
+            (&mut clip.depth_clip_control, "depthClipControl"),
+            (&mut dynamic.extended_dynamic_state3_color_blend_enable, "dynamic blending"),
+            (&mut dynamic.extended_dynamic_state3_color_blend_equation, "dynamic blend equations"),
+            (&mut dynamic.extended_dynamic_state3_color_write_mask, "dynamic colour masks"),
+            (&mut dynamic.extended_dynamic_state3_depth_clamp_enable, "dynamic depth clamping"),
+            (
+                &mut dynamic.extended_dynamic_state3_depth_clip_negative_one_to_one,
+                "dynamic depth ranges",
+            ),
+            (&mut dynamic.extended_dynamic_state3_polygon_mode, "dynamic polygon modes"),
+            (
+                &mut dynamic.extended_dynamic_state3_provoking_vertex_mode,
+                "dynamic provoking vertices",
+            ),
+            (&mut restart.primitive_topology_list_restart, "primitiveTopologyListRestart"),
+            (&mut provoking.provoking_vertex_last, "provokingVertexLast"),
+            (
+                &mut divisor.vertex_attribute_instance_rate_divisor,
+                "vertexAttributeInstanceRateDivisor",
+            ),
+            (
+                &mut divisor.vertex_attribute_instance_rate_zero_divisor,
+                "vertexAttributeInstanceRateZeroDivisor",
+            ),
+            (&mut input.vertex_input_dynamic_state, "vertexInputDynamicState"),
+        ]
+    }
+}
 
 /// How the renderer is started.
 #[derive(Clone, Debug, Default)]
@@ -121,6 +193,10 @@ pub struct Gpu {
     pub limits: vk::PhysicalDeviceLimits,
     /// The largest buffer.
     pub max_buffer: u64,
+    /// What shaders are translated for.
+    pub host: HostProfile,
+    pub dynamic: ext::extended_dynamic_state3::Device,
+    pub input: ext::vertex_input_dynamic_state::Device,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -187,6 +263,7 @@ struct Card {
     family: Option<u32>,
     limits: vk::PhysicalDeviceLimits,
     max_buffer: u64,
+    host: HostProfile,
     has_budget: bool,
     missing: Vec<String>,
 }
@@ -194,13 +271,14 @@ struct Card {
 impl Card {
     fn look(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
+        let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: `physical` is of this instance, and the instance is of Vulkan 1.3 (as are the calls below).
         let version = unsafe { instance.get_physical_device_properties(physical) }.api_version;
         let new = version >= vk::API_VERSION_1_3;
         if new {
-            properties = properties.push_next(&mut maintenance);
+            properties = properties.push_next(&mut maintenance).push_next(&mut floats);
         }
         // SAFETY: as above. The chain has only structures that this version knows.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
@@ -214,26 +292,35 @@ impl Card {
             ));
         }
 
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut extensions = Vec::new();
         if new {
-            let mut features =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut v12).push_next(&mut v13);
-            // SAFETY: as above.
-            unsafe { instance.get_physical_device_features2(physical, &mut features) };
-            for (has, feature) in [
-                (v12.timeline_semaphore, "timelineSemaphore"),
-                (v13.synchronization2, "synchronization2"),
-                (v13.dynamic_rendering, "dynamicRendering"),
-            ] {
-                if has == vk::FALSE {
-                    missing.push(feature.to_owned());
-                }
-            }
             // SAFETY: as above.
             extensions = unsafe { instance.enumerate_device_extension_properties(physical) }
                 .named("vkEnumerateDeviceExtensionProperties")?;
+        }
+        let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+        let lacks = EXTENSIONS.iter().filter(|name| new && !has(name));
+        missing.extend(lacks.map(|name| name.to_string_lossy().into_owned()));
+        if missing.is_empty() {
+            let mut all = Features::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut all.v11)
+                .push_next(&mut all.v12)
+                .push_next(&mut all.v13)
+                .push_next(&mut all.clip)
+                .push_next(&mut all.dynamic)
+                .push_next(&mut all.restart)
+                .push_next(&mut all.provoking)
+                .push_next(&mut all.divisor)
+                .push_next(&mut all.input);
+            // SAFETY: as above. The card has the extensions whose structures are in the chain.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            all.core = features.features;
+            for (has, feature) in all.needed() {
+                if *has == vk::FALSE {
+                    missing.push(feature.to_owned());
+                }
+            }
         }
 
         // What the console's 3D class allows.
@@ -265,9 +352,14 @@ impl Card {
             family: family.map(|family| family as u32),
             limits,
             max_buffer: maintenance.max_buffer_size,
-            has_budget: extensions
-                .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ext::memory_budget::NAME)),
+            host: HostProfile {
+                denormals_kept: floats.shader_denorm_preserve_float32 != 0,
+                denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
+                special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
+                storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
+                ..HostProfile::default()
+            },
+            has_budget: has(ext::memory_budget::NAME),
             missing,
         })
     }
@@ -342,6 +434,9 @@ impl Gpu {
                     )
                 };
                 Ok(Self {
+                    dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
+                    input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
+                    host: card.host,
                     device,
                     queue,
                     family,
@@ -412,18 +507,26 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        let names: Vec<_> =
-            card.has_budget.then_some(ext::memory_budget::NAME.as_ptr()).into_iter().collect();
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
-            .synchronization2(true)
-            .dynamic_rendering(true);
+        let budget = card.has_budget.then_some(ext::memory_budget::NAME);
+        let names: Vec<_> = EXTENSIONS.into_iter().chain(budget).map(CStr::as_ptr).collect();
+        let mut on = Features::default();
+        for (feature, _) in on.needed() {
+            *feature = vk::TRUE;
+        }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&names)
-            .push_next(&mut v12)
-            .push_next(&mut v13);
-        // SAFETY: the card has the queue family, the features and the extension, as was checked above.
+            .enabled_features(&on.core)
+            .push_next(&mut on.v11)
+            .push_next(&mut on.v12)
+            .push_next(&mut on.v13)
+            .push_next(&mut on.clip)
+            .push_next(&mut on.dynamic)
+            .push_next(&mut on.restart)
+            .push_next(&mut on.provoking)
+            .push_next(&mut on.divisor)
+            .push_next(&mut on.input);
+        // SAFETY: the card has the queue family, the features and the extensions, as was checked above.
         let device = unsafe { instance.create_device(card.physical, &info, None) }
             .named("vkCreateDevice")?;
         Ok((card, device, family))
@@ -435,6 +538,14 @@ impl Gpu {
         unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
             .optimal_tiling_features
             .contains(features)
+    }
+
+    /// Whether vertices can be read in `format`.
+    pub fn has_attribute(&self, format: vk::Format) -> bool {
+        // SAFETY: `physical` is of this instance.
+        unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
+            .buffer_features
+            .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
     }
 
     /// The first format for a depth target that this card has.
