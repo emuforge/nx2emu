@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 nx2-core = { path = "../../crates/nx2-core" }
+nx2-gpu = { path = "../../crates/nx2-gpu" }
 
 [lints]
 workspace = true
