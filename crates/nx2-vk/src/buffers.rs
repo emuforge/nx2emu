@@ -203,6 +203,16 @@ impl Buffers {
         Some(is_pending)
     }
 
+    /// Where [`Buffers::latest`] would not find the bytes in guest memory.
+    pub fn newer(&self, recorder: &Recorder) -> Vec<Range<u64>> {
+        let mut all = self.on_card.clone();
+        self.drawn.iter().for_each(|range| all.add(range.clone()));
+        for write in &*recorder.writes.lock() {
+            all.add(write.at.0..write.at.0 + write.data.len() as u64);
+        }
+        all.all().collect()
+    }
+
     /// What guest memory has now, whatever the card may have, for telling about a step.
     pub fn peek(&self, at: PAddr, out: &mut [u8]) {
         self.guest.copy_out(at, out);

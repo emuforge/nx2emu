@@ -4,6 +4,8 @@
 //! done the translation, except where the state or a shader holds graphics addresses. Those the renderer looks up with
 //! [`EngineState::translate`].
 
+use std::ops::Range;
+
 use nx2_types::{Fence, GpuVa, PAddr};
 
 use crate::port::Layer;
@@ -260,6 +262,9 @@ pub trait Renderer: Send {
     /// Gives the bytes from `at` on as the next commands would see them, without waiting for the card, and lets those come
     /// after all work so far. `false` when only waiting can tell.
     fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool;
+    /// The physical addresses where guest memory does not have what the work so far wrote or will write, in order and apart
+    /// from each other. Everywhere else memory can be read as it is.
+    fn newer(&mut self) -> Vec<Range<u64>>;
     /// Guest memory of the range was written, not by the processor: copies of it are out of date.
     fn invalidate(&mut self, at: PAddr, size: u64);
     /// Shows a picture. `fences` are reached. `translate` looks up the layers' addresses.

@@ -73,8 +73,8 @@ memory it reads as zeros.
 
 - For each byte, at most one image has something that memory does not have. That image is written to memory when something else reads
   the bytes: another image, a buffer, a copy, or a flush. Then the reader loads them. Between images, buffers and copies this stays on the
-  card. It waits for the card for a guest that reads, for depth and stencil, and for images that have memory only in parts.
-  `VulkanRenderer::report` counts it for each image.
+  card. It waits for the card for a guest that reads, for an image in rows, for depth with stencil, for pixels whose size is not a
+  power of two, and for memory in pieces that do not start at a multiple of 16 bytes. `VulkanRenderer::report` counts it for each image.
 - Drawing to an image makes all others over its bytes out of date.
 - A clear of all of an image drops what others inside of its bytes had.
 - A guest thread that reads memory does not see what only an image has.

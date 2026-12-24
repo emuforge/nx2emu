@@ -409,6 +409,9 @@ impl<R: Renderer> Renderer for Watch<R> {
     fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
         self.rest.latest(at, out)
     }
+    fn newer(&mut self) -> Vec<std::ops::Range<u64>> {
+        self.rest.newer()
+    }
     fn flush(&mut self, at: PAddr, size: u64) {
         self.rest.flush(at, size);
     }

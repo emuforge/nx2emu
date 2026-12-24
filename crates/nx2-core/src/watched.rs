@@ -5,6 +5,7 @@ use nx2_gpu::{
 };
 use nx2_types::{Fence, PAddr};
 use nx2_vk::VulkanRenderer;
+use std::ops::Range;
 
 use crate::Times;
 
@@ -77,6 +78,9 @@ impl Renderer for Watched {
     }
     fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
         self.renderer.latest(at, out)
+    }
+    fn newer(&mut self) -> Vec<Range<u64>> {
+        self.renderer.newer()
     }
     fn flush(&mut self, at: PAddr, size: u64) {
         self.renderer.flush(at, size);
