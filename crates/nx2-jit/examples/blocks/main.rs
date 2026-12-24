@@ -9,7 +9,7 @@
 //! only, and never goes into the repository. What is printed is only counts, by the names in the decoder's table.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -35,6 +35,8 @@ impl Clock for Still {
 struct Counts {
     operations: HashMap<Op, u64>,
     blocks: HashMap<u64, u64>,
+    /// The addresses of all instructions that ran.
+    places: HashSet<u64>,
 }
 
 /// What one thread of the host has seen.
@@ -70,6 +72,7 @@ fn counts() -> Counts {
         let counts = std::mem::take(&mut lock(&seen).counts);
         counts.operations.iter().for_each(|(&op, n)| *all.operations.entry(op).or_default() += n);
         counts.blocks.iter().for_each(|(&at, n)| *all.blocks.entry(at).or_default() += n);
+        all.places.extend(counts.places);
     }
     all
 }
@@ -93,6 +96,7 @@ fn see(space: &AddressSpace, t: &ThreadContext, word: u32) {
         if let Some(op) = op {
             *seen.counts.operations.entry(op).or_default() += 1;
         }
+        seen.counts.places.insert(t.pc);
         if seen.next != t.pc || seen.length == LONGEST {
             seen.length = 0;
             let times = seen.counts.blocks.entry(t.pc).or_default();
@@ -181,7 +185,8 @@ fn main() {
             let mut operations: Vec<_> = counts.operations.into_iter().collect();
             operations.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
             let all: u64 = operations.iter().map(|&(_, n)| n).sum();
-            println!("{all} instructions, {} blocks", counts.blocks.len());
+            let (places, blocks) = (counts.places.len(), counts.blocks.len());
+            println!("{all} instructions at {places} addresses, in {blocks} blocks");
             let mut sum = 0;
             for (op, n) in operations {
                 sum += n;
