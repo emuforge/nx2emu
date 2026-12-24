@@ -1,7 +1,9 @@
 //! A guest thread's registers.
 
-/// The state of a guest thread between two runs. Plain data.
+/// The state of a guest thread between two runs. Plain data. Generated code reaches what is first with shorter
+/// instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct ThreadContext {
     /// X0 to X30.
     pub x: [u64; 31],

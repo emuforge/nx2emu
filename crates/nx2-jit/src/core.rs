@@ -127,8 +127,8 @@ impl Core {
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
     pub fn run_code(&self, t: &mut ThreadContext, budget: &mut u64, link: Option<u32>) -> Back {
         let pc = t.pc;
-        // Generated code takes it for a signed number.
-        let given = (*budget).min(i64::MAX as u64);
+        // Generated code takes it for a signed number of 32 bits.
+        let given = (*budget).min(i32::MAX as u64);
         self.table.budget().store(given, Relaxed);
         self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);

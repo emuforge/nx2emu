@@ -10,7 +10,7 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext};
 
 use super::{
-    Address, Block, CC_ALWAYS, Cold, Flags, HeldVector, POOL, RAX, RCX, RDI, RDX, Reg, VECTORS,
+    Address, Block, CC_ALWAYS, Cold, Flags, HeldVector, POOL, RAX, RCX, RDX, Reg, VECTORS,
     WORD_NUMBERS, WORD_OUTSIDE, bit, bits, integer, sign_extend,
 };
 
@@ -136,13 +136,12 @@ fn modified_immediate(word: u32) -> u64 {
 
 impl Block {
     pub(super) fn fpsr() -> Address {
-        Address { base: RDI, index: None, offset: offset_of!(ThreadContext, fpsr) as i32 }
+        Self::context(offset_of!(ThreadContext, fpsr))
     }
 
     /// Vn in the context.
     pub(super) fn v(n: u32) -> Address {
-        let offset = offset_of!(ThreadContext, v) as u32 + 16 * n;
-        Address { base: RDI, index: None, offset: offset as i32 }
+        Self::context(offset_of!(ThreadContext, v) + 16 * n as usize)
     }
 
     /// An SSE instruction with two registers.
@@ -328,7 +327,7 @@ impl Block {
     /// The interpreter does this instruction when the host's condition holds.
     fn give_up(&mut self, condition: u8) {
         self.code.extend([0x0f, 0x80 | condition, 0, 0, 0, 0]);
-        self.given_up.push(self.code.len());
+        self.given_up.push(self.here());
     }
 
     /// Goes to the interpreter when the number in XMM0 is NaN, infinite or the smallest normal one. The host says nothing of a
@@ -366,8 +365,9 @@ impl Block {
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
     fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
-        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x87 | to << 3]);
-        self.code.extend((8 * word as i32).to_le_bytes());
+        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x47 | to << 3]);
+        let offset = Self::table(word).offset;
+        self.byte(i8::try_from(offset).expect("the numbers are near") as u8);
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.
@@ -420,7 +420,7 @@ impl Block {
         self.in_arithmetic = false;
         if !self.given_up.is_empty() {
             let from = std::mem::take(&mut self.given_up);
-            let back = self.code.len();
+            let back = self.here();
             self.cold.push(Cold { from, back, before: self.before, after: self.held, op, word });
         }
     }
@@ -452,10 +452,7 @@ impl Block {
     /// What is seldom needed: the instructions that were given up.
     pub(super) fn cold_code(&mut self) {
         for cold in std::mem::take(&mut self.cold) {
-            let start = self.code.len();
-            for at in cold.from {
-                self.code[at - 4..at].copy_from_slice(&((start - at) as i32).to_le_bytes());
-            }
+            cold.from.iter().for_each(|&from| self.arrive(from));
             let word = cold.word;
             let operands = [0, 5, 10, 16].map(|field| bits(word, field, 5));
             let (before, after) = (cold.before, cold.after);
@@ -481,7 +478,7 @@ impl Block {
             self.held = after;
             self.reload(bits(word, 0, 5));
             self.byte(0xe9);
-            let distance = cold.back as i64 - (self.code.len() as i64 + 4);
+            let distance = cold.back - (self.here() + 4);
             self.code.extend((distance as i32).to_le_bytes());
         }
     }

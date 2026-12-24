@@ -26,14 +26,14 @@ use nx2_mem::AddressSpace;
 use nx2_types::Clock;
 
 /// Room for generated code. When it is full, it starts again.
-const CODE_SIZE: usize = 256 << 20;
+const CODE_SIZE: usize = 512 << 20;
 
 /// How cores are made.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Run each block in the interpreter too, and panic at the first difference. Only one core runs at a time then.
     pub check: bool,
-    /// Bytes for generated code.
+    /// Bytes for generated code, from 128 KB to 2 GB.
     pub code_size: usize,
 }
 

@@ -298,16 +298,17 @@ fn unmapped_code_and_changed_permissions_are_seen() {
     assert_eq!(run(), Exit::Breakpoint(2));
 }
 
-/// Four cores jump through a page of short blocks, with room for only a part of them.
+/// Four cores go through four pages of code, with room for only a part of what is made of it.
 #[test]
 fn full_memory_starts_again() {
-    // add x0, x0, #1; b.al #4 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
-    let mut code: Vec<u32> = [0x9100_0400, 0x5400_002e].repeat(500);
-    code.extend([0xd100_0421, 0xb5ff_e0c1 & !31 | 1, 0xd420_0000]);
-    let back = (-1001_i32 as u32 & 0x7_ffff) << 5;
-    code[1001] = 0xb500_0001 | back;
-    let space = space_with(&code);
-    let options = Options { code_size: 0x8000, ..Default::default() };
+    // add x0, x0, #1; fadd d0, d0, d1 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
+    let mut code: Vec<u32> = [0x9100_0400, 0x1e61_2800].repeat(2000);
+    let back = (-4001_i32 as u32 & 0x7_ffff) << 5;
+    code.extend([0xd100_0421, 0xb500_0001 | back, 0xd420_0000]);
+    let space = AddressSpace::new(PhysicalMemory::new(0x4000), 39);
+    space.map(VAddr(CODE), PAddr(0), 0x4000, Permission::RX).unwrap();
+    write(&space, 0, &code);
+    let options = Options { code_size: 0x2_0000, ..Default::default() };
     let jit = Jit::new(options).expect("as above");
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -316,11 +317,11 @@ fn full_memory_starts_again() {
                 let mut t = at(CODE);
                 t.x[1] = 20;
                 assert_eq!(cpu.run(&mut t, u64::MAX), Exit::Breakpoint(0));
-                assert_eq!(t.x[0], 20 * 500);
+                assert_eq!(t.x[0], 20 * 2000);
             });
         }
     });
-    assert!(jit.counts().blocks() > 1000, "it never got full: {}", jit.counts().blocks());
+    assert!(jit.counts().blocks() > 200, "it never got full: {}", jit.counts().blocks());
 }
 
 #[test]

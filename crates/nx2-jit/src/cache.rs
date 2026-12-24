@@ -1,12 +1,13 @@
 //! The generated code of an address space, for all of its cores.
 //!
-//! Everything changes under one lock. Without it, cores only run code, and read their own table and the links' slots,
-//! each of which is one number that is changed at once. So a block is taken away by taking away the ways to it: a core
-//! that is in it comes to its end, or to that of a loop's body, and finds it no more.
+//! Everything changes under one lock. Without it, cores only run code, and read their own table. A jump from block to block
+//! is changed while they run it: its distance is one aligned number, which the host reads at once. So a block is taken
+//! away by taking away the ways to it: a core that is in it comes to its end, or to that of a loop's body, and finds it no
+//! more.
 
 use std::collections::HashMap;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -17,15 +18,14 @@ use nx2_types::PAGE_SIZE;
 use nx2_cpu::ThreadContext;
 
 use crate::Counts;
-use crate::trace::{JUMPS, Trace};
+use crate::trace::Trace;
 use crate::translate::{
-    self, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC, WORD_BUDGET,
-    WORD_COUNTS, WORD_MXCSR, WORD_NUMBERS, WORD_OUTSIDE, WORD_SPACE, WORD_STACK, WORDS,
+    self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC,
+    WORD_BUDGET, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_OUTSIDE, WORD_SPACE,
+    WORD_STACK, WORDS,
 };
 
-/// A block has one for each conditional jump, and one at its end.
-const LINKS: usize = 1 << 21;
-/// For a block with everything that belongs to it. Checked when one is added.
+/// For each of the two parts of a block. Checked when one is added.
 const LONGEST_CODE: usize = 0x8000;
 
 /// The numbers of the pages that these are in, each once.
@@ -39,7 +39,7 @@ fn pages_of(parts: &[(u64, u64)]) -> Vec<u64> {
 
 /// What the cache keeps of a core.
 pub struct Table {
-    /// See [`WORDS`].
+    /// See [`WORD_BUDGET`] and [`WORD_ENTRIES`].
     entries: Box<[AtomicU64]>,
     /// Whether the core is in generated code, or still needs to know what its code was.
     inside: AtomicBool,
@@ -49,7 +49,7 @@ impl Table {
     fn new() -> Self {
         let entries = (0..WORDS).map(|_| AtomicU64::new(0)).collect();
         let table = Self { entries, inside: AtomicBool::new(false) };
-        table.clear(0);
+        table.clear(WORD_ENTRIES);
         for (word, number) in table.entries[WORD_NUMBERS..].iter().zip(NUMBERS) {
             word.store(number, Relaxed);
         }
@@ -58,12 +58,12 @@ impl Table {
 
     /// Where the entry for an address is. Generated code does the same.
     fn index(pc: u64) -> usize {
-        (pc as usize >> 2 & (ENTRIES - 1)) * 2
+        WORD_ENTRIES + (pc as usize >> 2 & (ENTRIES - 1)) * 2
     }
 
     /// An empty entry has the address 0, which belongs to the first one only. So that one gets the address of another.
     fn clear(&self, index: usize) {
-        self.entries[index].store(if index == 0 { 4 } else { 0 }, SeqCst);
+        self.entries[index].store(if index == WORD_ENTRIES { 4 } else { 0 }, SeqCst);
     }
 
     /// The code for an address. The core is inside from then on.
@@ -125,19 +125,26 @@ struct Made {
     places: Box<[Place]>,
 }
 
+/// A jump from a block to another one: the host's addresses of its distance, and of where it goes while that block is not
+/// known.
+#[derive(Clone, Copy)]
+struct Link {
+    at: usize,
+    stub: usize,
+}
+
 #[derive(Default)]
 struct State {
-    /// The first blocks go here, and the next one there.
-    start: usize,
-    used: usize,
+    /// The first blocks go here, and the next one there: first their code, and then what is seldom needed.
+    start: [usize; 2],
+    used: [usize; 2],
     /// By their addresses.
     blocks: HashMap<u64, Block>,
     /// The blocks that depend on something in a page, by the page's number.
     pages: HashMap<u64, Vec<u64>>,
     /// The code of all blocks since the start, also of those that were taken away, in the order of their code.
     made: Vec<Made>,
-    /// Where each link goes while its block is not known.
-    stubs: Vec<usize>,
+    links: Vec<Link>,
     /// The links that go to the block at an address.
     to: HashMap<u64, Vec<u32>>,
     tables: Vec<Arc<Table>>,
@@ -145,7 +152,7 @@ struct State {
     full: bool,
 }
 
-/// Memory for the links' slots and the code behind them, and what is in it.
+/// Memory for generated code, and what is in it.
 pub struct Cache {
     memory: *mut u8,
     size: usize,
@@ -153,6 +160,8 @@ pub struct Cache {
     pub back: usize,
     /// Where blocks call the interpreter's arithmetic.
     outside: usize,
+    /// Where they go when a lookup finds nothing.
+    miss: usize,
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
@@ -160,7 +169,7 @@ pub struct Cache {
     pub turn: Mutex<()>,
 }
 
-// SAFETY: code is only written under the lock, to where no core runs. The slots are atomic.
+// SAFETY: code is only written under the lock, to where no core runs, and the distance of a jump is atomic.
 unsafe impl Send for Cache {}
 // SAFETY: as above.
 unsafe impl Sync for Cache {}
@@ -175,25 +184,28 @@ impl Drop for Cache {
 impl Cache {
     /// `size` bytes for code. `blocks` counts those that are made.
     pub fn new(size: usize, blocks: Arc<AtomicU64>) -> Self {
-        let size = size + 8 * LINKS;
+        // Jumps reach 2 GB.
+        assert!((4 * LONGEST_CODE..1 << 31).contains(&size));
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
         // SAFETY: it is a new mapping, which replaces none.
         let memory = unsafe { libc::mmap(std::ptr::null_mut(), size, all, flags, -1, 0) };
         assert!(memory != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-        let (entry, back, outside) = translate::entry();
+        let shared = translate::shared();
+        let start = memory as usize;
         let cache = Self {
             memory: memory.cast(),
             size,
-            back: memory as usize + 8 * LINKS + back,
-            outside: memory as usize + 8 * LINKS + outside,
+            back: start + shared.back,
+            outside: start + shared.outside,
+            miss: start + shared.miss,
             state: Mutex::default(),
             blocks,
             turn: Mutex::default(),
         };
         let mut state = cache.lock();
-        state.used = 8 * LINKS;
-        cache.put(&mut state, &entry);
+        state.used = [0, cache.half()];
+        cache.put(&mut state, 0, &shared.code);
         state.start = state.used;
         drop(state);
         cache
@@ -201,7 +213,12 @@ impl Cache {
 
     pub fn code(&self) -> std::ops::Range<usize> {
         let start = self.memory as usize;
-        start + 8 * LINKS..start + self.size
+        start..start + self.size
+    }
+
+    /// Where what is seldom needed starts.
+    fn half(&self) -> usize {
+        (self.size / 2).next_multiple_of(16)
     }
 
     pub fn table(&self) -> Arc<Table> {
@@ -219,22 +236,32 @@ impl Cache {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn put(&self, state: &mut State, code: &[u8]) -> usize {
-        assert!(code.len() <= LONGEST_CODE && state.used + code.len() <= self.size);
+    /// Whether there is room for another block.
+    fn has_room(&self, state: &State) -> bool {
+        let [near, far] = state.used;
+        near + LONGEST_CODE <= self.half() && far + LONGEST_CODE <= self.size
+    }
+
+    /// Adds code to one of the two parts.
+    fn put(&self, state: &mut State, part: usize, code: &[u8]) -> usize {
+        assert!(code.len() <= LONGEST_CODE && self.has_room(state));
         // SAFETY: there is room behind what is used, and no core runs there.
         let at = unsafe {
-            let at = self.memory.add(state.used);
+            let at = self.memory.add(state.used[part]);
             at.copy_from_nonoverlapping(code.as_ptr(), code.len());
             at
         };
-        state.used = (state.used + code.len()).next_multiple_of(16);
+        state.used[part] = (state.used[part] + code.len()).next_multiple_of(16);
         at as usize
     }
 
-    fn slot(&self, link: u32) -> &AtomicU64 {
-        assert!((link as usize) < LINKS);
-        // SAFETY: the slots are at the start of the memory, which lives as long as `self`.
-        unsafe { &*self.memory.cast::<AtomicU64>().add(link as usize) }
+    /// Lets a jump go to `target`.
+    fn lead(&self, link: Link, target: usize) {
+        assert!(self.code().contains(&link.at) && link.at.is_multiple_of(4));
+        let distance = target as i64 - (link.at as i64 + 4);
+        // SAFETY: it is aligned and in the memory, which lives as long as `self`. Everybody changes it as an atomic number.
+        let at = unsafe { &*(link.at as *const AtomicU32) };
+        at.store(distance as i32 as u32, SeqCst);
     }
 
     /// The code for the block at `pc`. It is made from `trace` when it is not there. The core of `table` can still be inside,
@@ -255,7 +282,7 @@ impl Cache {
                 state = self.wait(state);
             }
         }
-        if state.used + LONGEST_CODE > self.size || state.stubs.len() + JUMPS + 1 > LINKS {
+        if !self.has_room(&state) {
             link = None;
             table.leave();
             state = self.start_again(state);
@@ -263,7 +290,7 @@ impl Cache {
         let known = state.blocks.get(&pc).map(|block| block.code);
         let code = known.unwrap_or_else(|| self.make(&mut state, pc, &trace()));
         if let Some(link) = link {
-            self.slot(link).store(code as u64, SeqCst);
+            self.lead(state.links[link as usize], code);
             state.to.entry(pc).or_default().push(link);
         }
         let index = Table::index(pc);
@@ -274,18 +301,24 @@ impl Cache {
     }
 
     fn make(&self, state: &mut State, pc: u64, trace: &Trace) -> usize {
-        let first = state.stubs.len();
-        let slots = 8 * first as i64 - state.used as i64;
-        let made = translate::translate(trace, first as u32, slots);
-        let code = self.put(state, &made.code);
-        for (link, &stub) in (first..).zip(&made.stubs) {
-            let stub = code + stub as usize;
-            self.slot(link as u32).store(stub as u64, SeqCst);
-            state.stubs.push(stub);
+        let first = state.links.len();
+        let start = self.memory as i64 + state.used[0] as i64;
+        let around = Around {
+            far: state.used[1] as i64 - state.used[0] as i64,
+            miss: self.miss as i64 - start,
+        };
+        let made = translate::translate(trace, first as u32, around);
+        let code = self.put(state, 0, &made.code);
+        self.put(state, 1, &made.far);
+        let at = |position: i64| (start + position) as usize;
+        for link in made.links {
+            let link = Link { at: at(link.at), stub: at(link.stub) };
+            self.lead(link, link.stub);
+            state.links.push(link);
         }
         let again = made.again.map(|(link, head)| {
             let link = first as u32 + link;
-            self.slot(link).store((code + head as usize) as u64, SeqCst);
+            self.lead(state.links[link as usize], at(head));
             link
         });
         let steps = trace.steps.iter().map(|step| step.pc.wrapping_sub(pc) as i32).collect();
@@ -314,7 +347,7 @@ impl Cache {
         }
         state.used = state.start;
         state.made.clear();
-        state.stubs.clear();
+        state.links.clear();
         state.to.clear();
         state.full = false;
         state
@@ -328,7 +361,8 @@ impl Cache {
             }
         }
         for link in state.to.remove(&pc).unwrap_or_default().into_iter().chain(block.again) {
-            self.slot(link).store(state.stubs[link as usize] as u64, SeqCst);
+            let link = state.links[link as usize];
+            self.lead(link, link.stub);
         }
         let index = Table::index(pc);
         for table in &state.tables {
@@ -386,7 +420,8 @@ impl Cache {
         type Entry = extern "C" fn(*mut ThreadContext, *mut u8, *const AtomicU64, usize) -> u64;
         // SAFETY: the first code in the memory was made for this type. The caller answers for the rest.
         let entry: Entry = unsafe { std::mem::transmute(self.code().start) };
-        entry(t, view, table.entries.as_ptr(), code)
+        let t = (&raw mut *t).wrapping_byte_add(AHEAD);
+        entry(t, view, table.entries.as_ptr().wrapping_byte_add(AHEAD), code)
     }
 }
 

@@ -38,7 +38,6 @@ const POOL_NUMBERS: [i32; POOL.len()] = [
     libc::REG_R10,
     libc::REG_R11,
     libc::REG_RBX,
-    libc::REG_RBP,
     libc::REG_R12,
     libc::REG_R13,
     libc::REG_R14,
