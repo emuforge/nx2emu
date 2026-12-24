@@ -45,10 +45,12 @@ mod spaces;
 #[cfg(test)]
 mod testing;
 mod time;
+mod video;
 
 pub use applet::Applet;
 pub use framework::{Journal, Unanswered};
 pub use language::LANGUAGES;
+pub use sound::SoundOut;
 
 /// What the services are made of.
 pub struct Config {
@@ -64,6 +66,8 @@ pub struct Config {
     pub control: FileTree,
     /// The folder for saves. It is made when the game first needs it.
     pub saves: std::path::PathBuf,
+    /// Where the sound goes. Without it, it is only mixed.
+    pub sound: Option<Arc<dyn SoundOut>>,
     /// Stop at the first command that is unknown.
     pub strict: bool,
 }
@@ -165,7 +169,7 @@ impl Console {
         let graphics = graphics::Graphics::new(config.gpu);
         let pads = hid::Pads::new(true);
         let controllers = pads.clone();
-        let sound = sound::Sound::new(true);
+        let sound = sound::Sound::new(true, config.sound);
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };
         register(&ports, &shared, config.program_id).expect("each name is registered once");
         ports
@@ -287,7 +291,16 @@ fn test_console_in(saves: std::path::PathBuf) -> Console {
         FileTree([("a/b.bin".to_owned(), file(b"inside")), ("c".to_owned(), file(b"top"))].into());
     let romfs_image = Some(file(b"an image"));
     let program_id = 0x1234;
-    Console::new(Config { gpu, program_id, romfs, romfs_image, control, saves, strict: false })
+    Console::new(Config {
+        gpu,
+        program_id,
+        romfs,
+        romfs_image,
+        control,
+        saves,
+        sound: None,
+        strict: false,
+    })
 }
 
 #[cfg(test)]

@@ -130,6 +130,16 @@ impl Space {
         })
     }
 
+    /// How many bytes from `at` on lead nowhere, up to the next range that has a target.
+    #[must_use]
+    pub fn gap(&self, at: GpuVa) -> u64 {
+        if self.find(at).is_some_and(|found| found.target.is_some()) {
+            return 0;
+        }
+        let next = self.ranges.range(at.0..).find(|(_, range)| range.target.is_some());
+        next.map_or(u64::MAX, |(&start, _)| start) - at.0
+    }
+
     /// Whether all of a range has memory or is sparse.
     #[must_use]
     pub fn covers(&self, at: GpuVa, size: u64) -> bool {
@@ -180,6 +190,25 @@ impl Memory {
         };
         let left = left.min(self.physical.size().checked_sub(physical)?);
         (left > 0).then_some((Some(PAddr(physical)), left, found.kind))
+    }
+
+    /// How many bytes from `at` on have no memory. 0 when there is some at `at`.
+    #[must_use]
+    pub fn gap(&self, space: &Space, at: GpuVa) -> u64 {
+        if self.find(space, at).is_some_and(|(place, ..)| place.is_some()) {
+            return 0;
+        }
+        match (space.find(at), &self.device) {
+            (Some(Found { target: Some(target), left, .. }), Some(device)) => {
+                // Without a gap in the device either, its place is behind the end of memory.
+                match device.gap(GpuVa(target)) {
+                    0 => device.find(GpuVa(target)).map_or(left, |found| found.left.min(left)),
+                    gap => gap.min(left),
+                }
+            }
+            (Some(Found { target: Some(_), left, .. }), None) => left,
+            _ => space.gap(at),
+        }
     }
 
     /// Reads. Sparse parts give zero. `false` when a part is not mapped, which gives zero too.
@@ -331,5 +360,32 @@ mod tests {
         assert_eq!((&out[..4], &out[0x1004..]), (&[1, 2, 3, 4][..], &[5, 6, 7, 8][..]));
         assert!(out[4..0x1004].iter().all(|byte| *byte == 0));
         assert!(!memory.read(&space, GpuVa(0x3ffc), &mut [0; 8]));
+    }
+
+    #[test]
+    fn a_gap_goes_on_to_the_next_memory() {
+        let physical = PhysicalMemory::new(0x1_0000);
+        let mut device = Space::default();
+        device.map(GpuVa(0x70_0000), 0x3000, 0x1000, 0);
+        device.map(GpuVa(0x70_3000), 0xf000, 0x2000, 0);
+        let mut space = Space::default();
+        space.map_sparse(GpuVa(0x1000), 0x1000);
+        // The first page of it has no device memory, nor have the third and the fourth, and the last one is behind the end
+        // of memory.
+        space.map(GpuVa(0x40_0000), 0x6f_f000, 0x6000, 0);
+        let mut memory = Memory { physical, device: Some(device) };
+        for at in (0..0x40_8000).step_by(0x800) {
+            let at = GpuVa(at);
+            let gap = memory.gap(&space, at);
+            let has = |more: u64| matches!(memory.find(&space, at.add(more)), Some((Some(_), ..)));
+            assert_eq!(gap == 0, has(0), "{at:?}");
+            for more in (0..gap.min(0x9000)).step_by(0x800) {
+                assert!(!has(more), "{at:?} and {more:#x} more");
+            }
+        }
+        assert_eq!(memory.gap(&space, GpuVa(0x800)), 0x40_0000 - 0x800);
+        assert_eq!(memory.gap(&space, GpuVa(0x40_6000)), u64::MAX - 0x40_6000);
+        memory.device = None;
+        assert_eq!(memory.gap(&space, GpuVa(0x40_1000)), 0x5000);
     }
 }

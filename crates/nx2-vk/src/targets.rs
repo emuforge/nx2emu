@@ -4,15 +4,17 @@
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ash::vk;
-use nx2_types::PAddr;
+use nx2_types::{GpuVa, PAddr};
 
 use crate::buffers::Buffers;
 use crate::format;
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
+use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::Tiles;
 
 /// What makes two targets the same.
@@ -50,24 +52,6 @@ pub struct Piece {
     pub size: u64,
 }
 
-impl Piece {
-    fn bytes(&self) -> Option<Range<u64>> {
-        self.at.map(|at| at..at + self.size)
-    }
-    fn place(&self) -> Range<usize> {
-        self.start as usize..(self.start + self.size) as usize
-    }
-}
-
-/// Whether an image with the pieces `all` has those of one that starts at the same place.
-fn starts_with(all: &[Piece], some: &[Piece]) -> bool {
-    all.len() >= some.len()
-        && all.iter().zip(some).enumerate().all(|(index, (a, b))| {
-            let is_last = index + 1 == some.len();
-            a.at == b.at && (a.size == b.size || is_last && a.size >= b.size)
-        })
-}
-
 /// The part of an image that a view shows, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct View {
@@ -85,9 +69,11 @@ pub struct View {
 pub struct Target {
     pub shape: Shape,
     /// Where its bytes are.
-    pieces: Vec<Piece>,
+    pub place: Arc<Place>,
     pub image: vk::Image,
-    part: Part,
+    parts: Vec<Part>,
+    /// It has memory only in parts.
+    pub sparse: Option<Sparse>,
     views: Vec<(View, vk::ImageView)>,
     layout: vk::ImageLayout,
     /// When it was last drawn to, as a count.
@@ -111,13 +97,13 @@ pub struct Index(usize);
 
 impl Shape {
     /// The width, height and slices of a level.
-    fn level(&self, level: u32) -> [u32; 3] {
+    pub fn level(&self, level: u32) -> [u32; 3] {
         let slices = if self.volume { self.layers } else { 1 };
         [self.width, self.height, slices].map(|size| (size >> level).max(1))
     }
 
     /// The bytes of a row of a level without what is between rows, how many rows there are, and the blocks.
-    fn rows(&self, level: u32) -> (u32, u32, Tiles) {
+    pub fn rows(&self, level: u32) -> (u32, u32, Tiles) {
         // In memory a depth of 24 bits with its stencil has 4 bytes, and one of 32 bits 8.
         let bytes = match self.format {
             vk::Format::D32_SFLOAT_S8_UINT => 8,
@@ -140,7 +126,7 @@ impl Shape {
     }
 
     /// Bytes of a level of one layer, or of the volume.
-    fn level_bytes(&self, level: u32) -> u64 {
+    pub fn level_bytes(&self, level: u32) -> u64 {
         let (row, rows, tiles) = self.rows(level);
         tiles.size(row, rows, self.level(level)[2])
     }
@@ -206,16 +192,19 @@ impl Targets {
         &mut self,
         recorder: &mut Recorder,
         shape: Shape,
-        pieces: Vec<Piece>,
+        place: Arc<Place>,
     ) -> Result<Index, Error> {
         self.count += 1;
-        let is_it =
-            |target: &Target| target.shape.has(&shape) && starts_with(&target.pieces, &pieces);
+        let is_it = |target: &Target| {
+            target.shape.has(&shape)
+                && target.sparse.is_none()
+                && (Arc::ptr_eq(&target.place, &place) || target.place.starts_with(&place))
+        };
         let known = self.list.iter().position(is_it);
         let index = match known {
             Some(index) => index,
             None => {
-                self.list.push(Target::new(recorder, shape, pieces)?);
+                self.list.push(Target::new(recorder, shape, place)?);
                 self.list.len() - 1
             }
         };
@@ -223,28 +212,89 @@ impl Targets {
         Ok(Index(index))
     }
 
+    /// The image of this shape that has memory only in parts, by its address space and address there. `None` when the card
+    /// cannot do that.
+    pub fn sparse(
+        &mut self,
+        recorder: &mut Recorder,
+        shape: Shape,
+        name: (u32, GpuVa),
+        place: Arc<Place>,
+    ) -> Result<Option<Index>, Error> {
+        self.count += 1;
+        let is_it = |target: &Target| {
+            target.sparse.as_ref().is_some_and(|sparse| sparse.name == name)
+                && target.shape.has(&shape)
+        };
+        let index = match self.list.iter().position(is_it) {
+            Some(index) => index,
+            None => {
+                let Some(target) = Target::new_sparse(recorder, shape, name, place.clone())? else {
+                    return Ok(None);
+                };
+                self.list.push(target);
+                self.list.len() - 1
+            }
+        };
+        let target = &mut self.list[index];
+        target.drawn = self.count;
+        target.move_to(place);
+        Ok(Some(Index(index)))
+    }
+
+    /// Whether [`Targets::sparse`] has one already.
+    pub fn is_sparse(&self, shape: &Shape, name: (u32, GpuVa)) -> bool {
+        let has_name = |target: &&Target| target.sparse.as_ref().is_some_and(|it| it.name == name);
+        self.list.iter().filter(has_name).any(|target| target.shape.has(shape))
+    }
+
+    /// The images other than `index` that have something of its memory that memory does not have.
+    pub fn newer_than(&self, index: Index) -> Vec<Index> {
+        let place = &self.list[index.0].place;
+        (0..self.list.len())
+            .filter(|&i| i != index.0 && self.list[i].only_here && self.list[i].place.meets(place))
+            .map(Index)
+            .collect()
+    }
+
+    /// The memory of images that have it only in parts.
+    pub fn sparse_bytes(&self) -> u64 {
+        self.list.iter().filter_map(|target| target.sparse.as_ref()).map(|it| it.bytes).sum()
+    }
+
+    /// Takes the card's memory from where the guest's is gone. Work is handed in for that.
+    pub fn trim(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
+        for target in &mut self.list {
+            if let Some(sparse) = &mut target.sparse {
+                sparse.trim(recorder, target.image, &target.shape)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The images that have something in this range that memory does not have.
     pub fn newer(&self, range: &Range<u64>) -> Vec<Index> {
         (0..self.list.len())
-            .filter(|&i| self.list[i].only_here && self.list[i].touches(range))
+            .filter(|&i| self.list[i].only_here && self.list[i].place.touches(range))
             .map(Index)
             .collect()
     }
 
     /// The bytes that memory does not have.
     pub fn only_here(&self) -> Vec<Range<u64>> {
-        self.list.iter().filter(|t| t.only_here).flat_map(Target::ranges).collect()
+        let all = self.list.iter().filter(|t| t.only_here);
+        all.flat_map(|target| target.place.memory().iter().cloned()).collect()
     }
 
     /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
     /// something that memory does not have.
     pub fn draw_to(&mut self, index: Index) {
-        let ranges = self.list[index.0].ranges();
+        let place = self.list[index.0].place.clone();
         for (at, target) in self.list.iter_mut().enumerate() {
             if at == index.0 {
                 target.only_here = true;
-            } else if ranges.iter().any(|range| target.touches(range)) {
-                target.stale = true;
+            } else if target.place.meets(&place) {
+                place.memory().iter().for_each(|range| target.written(range));
             }
         }
     }
@@ -259,7 +309,7 @@ impl Targets {
         let colour =
             |target: &Target| format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR;
         (0..self.list.len())
-            .filter(|&i| self.list[i].pieces[0].at == Some(at.0) && colour(&self.list[i]))
+            .filter(|&i| self.list[i].place.start() == Some(at.0) && colour(&self.list[i]))
             .filter(|&i| format::block(self.list[i].shape.format) == 1)
             .max_by_key(|&i| self.list[i].drawn)
             .map(Index)
@@ -267,9 +317,7 @@ impl Targets {
 
     /// Memory of the range was written, and not by drawing.
     pub fn written(&mut self, range: &Range<u64>) {
-        for target in self.list.iter_mut().filter(|target| target.touches(range)) {
-            target.stale = true;
-        }
+        self.list.iter_mut().for_each(|target| target.written(range));
     }
 
     /// One layer of the target at an address, for the tests.
@@ -311,7 +359,7 @@ pub fn image(
     // SAFETY: the part has the size, place and type that the image needs, and is bound this one time.
     let bound = unsafe { recorder.gpu.device.bind_image_memory(image, part.memory, part.offset) };
     if let Err(why) = bound {
-        recorder.retire(Garbage::Image(image, Vec::new(), part));
+        recorder.retire(Garbage::Image(image, Vec::new(), vec![part]));
         return Err(Error::Call("vkBindImageMemory", why));
     }
     Ok((image, part))
@@ -352,72 +400,143 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
         .layer_count(vk::REMAINING_ARRAY_LAYERS)
 }
 
-impl Target {
-    fn new(recorder: &mut Recorder, shape: Shape, pieces: Vec<Piece>) -> Result<Self, Error> {
-        use vk::FormatFeatureFlags as F;
-        use vk::ImageUsageFlags as U;
-        let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
-        for (feature, more) in [
-            (F::SAMPLED_IMAGE, U::SAMPLED),
-            (F::STORAGE_IMAGE, U::STORAGE),
-            (F::COLOR_ATTACHMENT, U::COLOR_ATTACHMENT),
-            (F::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT),
-        ] {
-            if recorder.gpu.supports(shape.format, feature) {
-                usage |= more;
-            }
+/// What an image of a format can be used for on the card.
+fn usage(gpu: &Gpu, format: vk::Format) -> vk::ImageUsageFlags {
+    use vk::FormatFeatureFlags as F;
+    use vk::ImageUsageFlags as U;
+    let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
+    for (feature, more) in [
+        (F::SAMPLED_IMAGE, U::SAMPLED),
+        (F::STORAGE_IMAGE, U::STORAGE),
+        (F::COLOR_ATTACHMENT, U::COLOR_ATTACHMENT),
+        (F::DEPTH_STENCIL_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT),
+    ] {
+        if gpu.supports(format, feature) {
+            usage |= more;
         }
-        let srgb = format::srgb(shape.format);
-        let formats = [shape.format, srgb.unwrap_or(shape.format)];
+    }
+    usage
+}
+
+impl Shape {
+    /// Calls `make` with what an image of this shape is made with.
+    fn made<T>(&self, gpu: &Gpu, make: impl FnOnce(vk::ImageCreateInfo<'_>) -> T) -> T {
+        let srgb = format::srgb(self.format);
+        let formats = [self.format, srgb.unwrap_or(self.format)];
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
         let mut flags = vk::ImageCreateFlags::empty();
-        if shape.volume {
+        if self.volume {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
-        } else if shape.width == shape.height && shape.layers >= 6 {
+        } else if self.width == self.height && self.layers >= 6 {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
-        let (kind, depth, layers) = if shape.volume {
-            (vk::ImageType::TYPE_3D, shape.layers, 1)
+        let (kind, depth, layers) = if self.volume {
+            (vk::ImageType::TYPE_3D, self.layers, 1)
         } else {
-            (vk::ImageType::TYPE_2D, 1, shape.layers)
+            (vk::ImageType::TYPE_2D, 1, self.layers)
         };
         let mut info = vk::ImageCreateInfo::default()
             .image_type(kind)
-            .format(shape.format)
-            .extent(vk::Extent3D { width: shape.width, height: shape.height, depth })
-            .mip_levels(shape.levels)
+            .format(self.format)
+            .extent(vk::Extent3D { width: self.width, height: self.height, depth })
+            .mip_levels(self.levels)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage);
+            .usage(usage(gpu, self.format));
         if srgb.is_some() {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
             info = info.push_next(&mut list);
         }
-        let (image, part) = image(recorder, &info.flags(flags))?;
-        let layout = vk::ImageLayout::UNDEFINED;
-        let views = Vec::new();
+        make(info.flags(flags))
+    }
+}
+
+impl Target {
+    fn new(recorder: &mut Recorder, shape: Shape, place: Arc<Place>) -> Result<Self, Error> {
+        let gpu = recorder.gpu.clone();
+        let (image, part) = shape.made(&gpu, |info| image(recorder, &info))?;
         Ok(Self {
             shape,
-            pieces,
+            place,
             image,
-            part,
-            views,
-            layout,
+            parts: vec![part],
+            sparse: None,
+            views: Vec::new(),
+            layout: vk::ImageLayout::UNDEFINED,
             drawn: 0,
             stale: true,
             only_here: false,
         })
     }
 
-    fn touches(&self, range: &Range<u64>) -> bool {
-        let is_in = |bytes: Range<u64>| bytes.start < range.end && range.start < bytes.end;
-        self.pieces.iter().filter_map(Piece::bytes).any(is_in)
+    /// One that has memory only in parts. `None` when the card cannot do that.
+    fn new_sparse(
+        recorder: &mut Recorder,
+        shape: Shape,
+        name: (u32, GpuVa),
+        place: Arc<Place>,
+    ) -> Result<Option<Self>, Error> {
+        let gpu = recorder.gpu.clone();
+        if !sparse::fits(&gpu, &shape, usage(&gpu, shape.format)) {
+            return Ok(None);
+        }
+        let made = shape.made(&gpu, |info| {
+            let flags = info.flags | sparse::FLAGS;
+            sparse::image(&gpu, &info.flags(flags))
+        });
+        let Some(image) = made else { return Ok(None) };
+        let Some(sparse) = Sparse::new(&gpu, image, &shape, name, &place) else {
+            recorder.retire(Garbage::Image(image, Vec::new(), Vec::new()));
+            return Ok(None);
+        };
+        let mut target = Self {
+            shape,
+            place,
+            image,
+            parts: Vec::new(),
+            sparse: Some(sparse),
+            views: Vec::new(),
+            layout: vk::ImageLayout::UNDEFINED,
+            drawn: 0,
+            stale: true,
+            only_here: false,
+        };
+        if gpu.sparse.is_some_and(|sparse| !sparse.is_strict)
+            && let Some(sparse) = &mut target.sparse
+        {
+            if let Err(error) = sparse.fill(recorder, image, &shape) {
+                recorder.retire(target.into_garbage());
+                return Err(error);
+            }
+            target.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        }
+        Ok(Some(target))
     }
 
-    /// The memory that it is in.
-    pub fn ranges(&self) -> Vec<Range<u64>> {
-        self.pieces.iter().filter_map(Piece::bytes).collect()
+    /// Its bytes are at `place` from now on.
+    fn move_to(&mut self, place: Arc<Place>) {
+        if let Some(sparse) = &mut self.sparse
+            && !Arc::ptr_eq(&self.place, &place)
+        {
+            sparse.moved(&self.place, &place);
+            self.place = place;
+        }
+    }
+
+    /// Memory of the range was written, and not from here.
+    fn written(&mut self, range: &Range<u64>) {
+        if self.place.touches(range) {
+            match &mut self.sparse {
+                Some(sparse) => sparse.written(&self.place, range),
+                None => self.stale = true,
+            }
+        }
+    }
+
+    /// The card is about to write to it. Where it is in the guest's memory it has some of the card's after the next load.
+    pub fn write(&mut self) -> bool {
+        self.sparse.as_mut().is_some_and(|sparse| sparse.write(&self.place))
     }
 
     /// Its bytes from memory.
@@ -428,27 +547,28 @@ impl Target {
     ) -> Result<Vec<u8>, Error> {
         let bytes = self.shape.bytes();
         let mut memory = vec![0; (bytes.end - bytes.start) as usize];
-        for piece in &self.pieces {
-            if let Some(at) = piece.at {
-                buffers.read(recorder, PAddr(at), &mut memory[piece.place()])?;
-            }
-        }
+        self.place.read(recorder, buffers, 0, &mut memory)?;
         Ok(memory)
     }
 
     /// Whether memory has newer bytes than the image.
     pub fn is_stale(&self) -> bool {
-        self.stale
+        self.sparse.as_ref().map_or(self.stale, Sparse::is_stale)
     }
 
     /// Memory has just got what is in it.
     pub fn is_current(&mut self) {
         self.stale = false;
+        if let Some(sparse) = &mut self.sparse {
+            sparse.is_current();
+        }
     }
 
     /// Something else is about to write all of its bytes.
     pub fn drop_content(&mut self) {
         (self.only_here, self.stale) = (false, true);
+        let place = self.place.clone();
+        place.memory().iter().for_each(|range| self.written(range));
     }
 
     /// All of it is about to be written, so that nothing has to be loaded.
@@ -527,8 +647,30 @@ impl Target {
         Ok(true)
     }
 
+    /// The same for one that has memory only in parts: only what may be newer.
+    pub fn load_parts(
+        &mut self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+        room: Room,
+    ) -> Result<Loaded, Error> {
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        self.set_layout(recorder, layout)?;
+        let Some(sparse) = &mut self.sparse else { return Ok(Loaded::default()) };
+        sparse.load((recorder, buffers), self.image, &self.shape, &self.place, room)
+    }
+
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
     pub fn store(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
+        if let Some(sparse) = &self.sparse {
+            let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            let aspects = vk::ImageAspectFlags::COLOR;
+            change_layout(recorder, self.image, aspects, self.layout, layout)?;
+            self.layout = layout;
+            sparse.store((recorder, buffers), self.image, &self.shape, &self.place)?;
+            self.only_here = false;
+            return Ok(true);
+        }
         let Some(planes) = self.planes() else { return Ok(false) };
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
@@ -549,11 +691,7 @@ impl Target {
             }
             tiles.put_rows(&pixels, &mut memory[start as usize..], row, rows, slice);
         }
-        for piece in &self.pieces {
-            if let Some(at) = piece.at {
-                buffers.write(recorder, PAddr(at), &memory[piece.place()])?;
-            }
-        }
+        self.place.write(recorder, buffers, 0, &memory)?;
         self.only_here = false;
         Ok(true)
     }
@@ -615,7 +753,12 @@ impl Target {
 
     fn into_garbage(self) -> Garbage {
         let views = self.views.into_iter().map(|(_, view)| view).collect();
-        Garbage::Image(self.image, views, self.part)
+        let sparse = self.sparse.map(Sparse::into_parts);
+        Garbage::Image(
+            self.image,
+            views,
+            self.parts.into_iter().chain(sparse.into_iter().flatten()).collect(),
+        )
     }
 
     /// Fills all of it with zeros.

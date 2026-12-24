@@ -6,6 +6,8 @@ use nx2_gpu::{
 use nx2_types::{Fence, PAddr};
 use nx2_vk::VulkanRenderer;
 
+use crate::Times;
+
 /// Told about a renderer. All calls come on the front end's thread.
 pub trait Watcher: Send {
     /// Before anything is drawn.
@@ -20,14 +22,19 @@ pub trait Watcher: Send {
 pub struct Watched {
     renderer: VulkanRenderer,
     watcher: Box<dyn Watcher>,
+    times: Option<Times>,
 }
 
 impl Watched {
     /// Looks at `renderer`.
     #[must_use]
-    pub fn new(renderer: VulkanRenderer, mut watcher: Box<dyn Watcher>) -> Self {
+    pub fn new(
+        renderer: VulkanRenderer,
+        mut watcher: Box<dyn Watcher>,
+        times: Option<Times>,
+    ) -> Self {
         watcher.started(&renderer);
-        Self { renderer, watcher }
+        Self { renderer, watcher, times }
     }
 }
 
@@ -80,6 +87,9 @@ impl Renderer for Watched {
         fences: &[Fence],
         translate: &dyn Fn(&Layer) -> Option<PAddr>,
     ) {
+        if let Some(times) = &self.times {
+            times.note("game");
+        }
         self.renderer.present(layers, fences, translate);
         self.watcher.shown(&mut self.renderer);
     }

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{EngineState, Mappings, ShaderStage};
@@ -275,6 +276,8 @@ impl Environment for Notes<'_, '_, '_> {
 pub struct Programs {
     list: HashMap<(ShaderStage, PAddr, GpuVa), Program>,
     count: u64,
+    /// Translations, and the time that they took.
+    pub made: (u64, Duration),
 }
 
 fn stages(stage: ShaderStage) -> (Stage, u32, vk::ShaderStageFlags) {
@@ -354,7 +357,9 @@ impl Programs {
         }
         let (kind, set, _) = stages(stage);
         let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
+        let start = Instant::now();
         let translation = translate(kind, set, &mut notes, &gpu.host);
+        crate::count(&mut self.made, start);
         let Notes { asking, answers, program, .. } = notes;
         if let Some(error) = asking.error {
             return Err(error);

@@ -440,6 +440,25 @@ fn a_thread_reads_how_long_it_ran_without_a_call() {
 }
 
 #[test]
+fn the_developer_sees_what_threads_wait_for() {
+    let mut program = Program::new();
+    let skip = program.0.len();
+    program.word(0);
+    // WaitForAddress for 0 at BSS + 0x80, with one frame: its caller is 0x1234, and there is none before.
+    let entry = program.here();
+    program.set(29, BSS + 0x90).set(0, 0).set(1, 0x1234).word(0xa900_07a0).set(30, 0);
+    program.call(0x34, &[BSS + 0x80, 2, 0, u64::MAX]);
+    program.0[skip] = 0x1400_0000 | (program.0.len() - skip) as u32;
+    start(&mut program, entry, 0, 30, 0);
+    let mut test = Test::new(program.svc(7), true);
+    assert_eq!(test.run(), Some(Stopped::Exited));
+    let text = test.kernel.threads();
+    let waits = format!("t2 priority 30 core 0, ran 0 ms: waits for the address {:#x}", BSS + 0x80);
+    assert!(text.contains(&waits), "{text}");
+    assert!(text.lines().any(|line| line.ends_with(" < 0x1234")), "{text}");
+}
+
+#[test]
 fn a_new_thread_rounds_as_the_one_that_made_it() {
     let mut program = Program::new();
     let skip = program.0.len();

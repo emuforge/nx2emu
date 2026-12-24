@@ -12,6 +12,7 @@ use nx2_types::{COUNTER_HZ, GpuVa, VAddr};
 use super::*;
 
 mod draws;
+mod holes;
 
 const MEMORY: u64 = 16 << 20;
 /// Where graphics addresses start in the tests.
@@ -873,4 +874,62 @@ fn the_validation_layer_is_heard() {
     assert!(recorder.close([Garbage::Buffer(buffer)]));
     let messages = messages.take();
     assert!(messages.iter().any(|message| message.contains("hazard")), "{messages:?}");
+}
+
+/// Plays the window: waits on `ready`, reads the picture's rows, and gives the buffer shown before it back.
+fn show(bench: &Bench, picture: SharedPicture, before: Option<u32>) -> Vec<u8> {
+    let mut inner = lock(&bench.renderer.inner);
+    let Inner { recorder, shares, .. } = &mut *inner;
+    let (buffer, ready, _) = shares.of(picture.id);
+    recorder.full_barrier().unwrap();
+    recorder.submit_with(Some(ready), None).unwrap();
+    if let Some(before) = before {
+        recorder.full_barrier().unwrap();
+        recorder.submit_with(None, Some(shares.of(before).2)).unwrap();
+    }
+    let size = u64::from(picture.stride) * u64::from(picture.size[1]);
+    let copy = [vk::BufferCopy::default().size(size)];
+    recorder
+        .read_back(size, |device, commands, to| {
+            // SAFETY: both buffers have room and live until the commands are done.
+            unsafe { device.cmd_copy_buffer(commands, buffer, to, &copy) };
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
+    each_card(&[], |bench| {
+        let pictures = bench.renderer.pictures();
+        if pictures.uuids().is_none() {
+            return;
+        }
+        assert!(pictures.shared().unwrap().picture.is_none());
+        let (mut before, mut ids) = (None, HashSet::new());
+        for number in 0..8u32 {
+            // From the sixth on they are larger, and need other buffers.
+            let size = if number < 5 { [70, 4] } else { [80, 9] };
+            let mut state = State::new();
+            state.colour(0, 0, 0xd5, [size[0], size[1], 1], false);
+            state.values([(number as f32 / 255.0).to_bits(), 0, 0, 0]);
+            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+            bench.renderer.present(&[layer(0, size, [0; 4], false)], &[], &|_| Some(PAddr(0)));
+            let Shared { buffers, picture } = pictures.shared().unwrap();
+            assert_eq!(buffers.len(), if number == 0 || number == 5 { 3 } else { 0 });
+            if !buffers.is_empty() {
+                // The window drops all it had.
+                before = None;
+                ids = buffers.iter().map(|buffer| buffer.id).collect();
+            }
+            let picture = picture.unwrap();
+            assert!(ids.contains(&picture.id) && before != Some(picture.id));
+            assert_eq!((picture.size, picture.stride), (size, (size[0] * 4).next_multiple_of(256)));
+            assert!(pictures.shared().unwrap().picture.is_none());
+            let bytes = show(bench, picture, before.replace(picture.id));
+            for row in bytes.chunks(picture.stride as usize) {
+                let pixels = row.as_chunks::<4>().0[..size[0] as usize].iter();
+                assert!(pixels.into_iter().all(|pixel| pixel[0] == number as u8));
+            }
+        }
+    });
 }

@@ -4,6 +4,7 @@
 
 mod pictures;
 mod replay;
+mod wav;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -19,11 +20,13 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
                           [--no-drawing | --frames FOLDER [--every N] [--card NAME] [--validate]]
-                          [--inputs FILE]
+                          [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
-                               what a player, from 0, holds from a time on, with the bits of the buttons in hex
+                               what a player, from 0, holds from a time on, with the bits of the buttons in hex.
+                               --times writes when the clock starts and when a picture is handed over.
+                               --sound writes a WAV. --threads says at the end what the game's threads wait for
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
@@ -89,6 +92,8 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut machine, mut seconds) = (Options::default(), None);
     let mut counts = None;
+    let mut sound = None;
+    let mut threads = false;
     let (mut folder, mut every, mut card, mut inputs) =
         (None, 60, nx2_vk::Options::default(), None);
     while !options.is_empty() {
@@ -107,6 +112,16 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             }
             ["--inputs", name, rest @ ..] => {
                 inputs = Some(Path::new(*name));
+                rest
+            }
+            ["--sound", name, rest @ ..] => {
+                let wav = std::sync::Arc::new(wav::Wav::new(Path::new(*name))?);
+                sound = Some(wav.clone());
+                machine.sound = Some(wav);
+                rest
+            }
+            ["--times", name, rest @ ..] => {
+                machine.times = Some(nx2_core::Times::new(Path::new(*name))?);
                 rest
             }
             ["--every", number, rest @ ..] => {
@@ -133,6 +148,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             }
             ["--trace", "svc", rest @ ..] => {
                 machine.trace = Some(Box::new(|line| println!("{line}")));
+                rest
+            }
+            ["--threads", rest @ ..] => {
+                threads = true;
                 rest
             }
             ["--seconds", number, rest @ ..] => {
@@ -184,7 +203,13 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     if let Some(left_out) = machine.left_out() {
         eprintln!("{left_out}");
     }
+    if threads {
+        eprint!("{}", machine.threads());
+    }
     drop(machine);
+    if let Some(sound) = sound {
+        sound.finish()?;
+    }
     pictures.map_or(Ok(()), Pictures::finish)
 }
 

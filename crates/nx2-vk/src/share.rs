@@ -53,6 +53,10 @@ pub struct Shared {
 
 const BUFFERS: usize = 3;
 
+pub const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_DST.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw(),
+);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// Never handed out.
@@ -67,7 +71,6 @@ struct Slot {
     id: u32,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    allocation: u64,
     size: u64,
     ready: vk::Semaphore,
     released: vk::Semaphore,
@@ -106,6 +109,13 @@ impl Shares {
     pub fn close(self, gpu: &Gpu) {
         let old = self.retired.into_iter().map(|(slot, _)| slot);
         self.slots.into_iter().chain(old).for_each(|slot| slot.destroy(gpu));
+    }
+
+    /// The buffer with a number, its `ready` and its `released`.
+    #[cfg(test)]
+    pub fn of(&self, id: u32) -> (vk::Buffer, vk::Semaphore, vk::Semaphore) {
+        let slot = self.slots.iter().find(|slot| slot.id == id).expect("one of the buffers");
+        (slot.buffer, slot.ready, slot.released)
     }
 
     /// Buffers of at least `size` bytes.
@@ -167,10 +177,7 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     let mut undo = Undo(Vec::new());
     let opaque = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(opaque);
-    let info = vk::BufferCreateInfo::default()
-        .size(size)
-        .usage(vk::BufferUsageFlags::TRANSFER_DST)
-        .push_next(&mut external);
+    let info = vk::BufferCreateInfo::default().size(size).usage(USAGE).push_next(&mut external);
     // SAFETY: the structures are complete and live until the call returns. So for all calls below. What is made is
     // destroyed by `undo`, or belongs to the result.
     let buffer = unsafe { device.create_buffer(&info, None) }.named("vkCreateBuffer")?;
@@ -223,17 +230,7 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     std::mem::take(&mut undo.0);
     let allocation = needs.size;
     Ok((
-        Slot {
-            id,
-            buffer,
-            memory,
-            allocation,
-            size,
-            ready,
-            released,
-            turn: Turn::Fresh,
-            handed: 0,
-        },
+        Slot { id, buffer, memory, size, ready, released, turn: Turn::Fresh, handed: 0 },
         SharedBuffer {
             id,
             memory: shared,

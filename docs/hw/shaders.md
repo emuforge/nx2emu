@@ -185,6 +185,7 @@ generation. NAK is at commit `f725b21c` of Mesa.
 | `ConstantBuffer { bank, size }` | Uniform buffer, an array of `uvec4` | The stage's bank, `size` bytes of it. With a computed offset, the size is 64 KiB, and the end of a smaller bank needs `robustBufferAccess` or a copy |
 | `StorageBuffer { bank, offset, written }` | Storage buffer of words | The memory at the 64-bit pointer in that bank, from its address rounded down to `HostProfile::storage_alignment` |
 | `Texture { bank, offset, .. }` | Combined image and sampler | What the handle at that place names |
+| `Image { bank, offset, .. }` | Storage image | The same, without a sampler. A program with atomics needs a view with the format `R32_UINT` or `R32_SINT` |
 
 **Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
 decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
@@ -198,11 +199,54 @@ have to match the formats of the pipeline.
 
 **`HostProfile`.** What is used today is `subgroup32`, the three float controls and `storage_alignment`. The others may stay at their defaults.
 
+**Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
+
+- `SET_MESH_CONTROL` (word 0x453, bit 0) says that a draw has them. Slot 1 has the task program and slot 3 the mesh program, or slot 1 the mesh program when slot 3 is off.
+- `Environment::mesh` gives words 0x454 to 0x456. `primitive_header` gives the 32 words that the geometry slot points to when it is on. There is no program behind them.
+- A draw of `n` vertices is `vkCmdDrawMeshTasksEXT(n, 1, 1)`. The pipeline has no vertex input and no input assembly.
+- `Translation::primitive_outputs` are those of `outputs` that belong to a whole primitive. The pixel program of the pipeline has to answer `is_of_primitive` with true for
+  their locations, and this belongs to its key.
+- With `needs_subgroup32` the stage needs a required subgroup size of 32, as a compute stage does. The device says in `requiredSubgroupSizeStages` whether it can.
+
+- **On Intel, Mesa before 25.1 cannot do it.** Task and mesh programs there take the address of a descriptor set from a wrong register, and read 0 from every buffer, also in
+  GLSL. The compiler replaces `load_uniform` in `brw_compile_mesh.cpp`, and the address comes as `load_push_constant`. Seen with 25.0.7 on an Arc A750, and right with 26.1.6.
+
 **Left to the pipeline's state,** as the program's position is handed on unchanged:
 
 - The console can have depths from -w to w, where Vulkan has 0 to w. `VK_EXT_depth_clip_control` is one way, and both test devices have it.
 - The direction of y, through a viewport with a negative height, and with it which side is the front.
 - The alpha test, and a fixed point size.
+- The place inside of a point is `PointCoord`, whose y is 0 at the top, as with bit 2 of `SET_POINT_SPRITE_SELECT` (0x581) set. Without it y counts from the bottom.
+
+## Task and mesh programs
+
+What is known is from Lichii. The registers are in NVIDIA's class C797.
+
+A task program writes a buffer that its mesh workgroups read, and a mesh program writes one that the rasterizer reads. Both use `ISBERD` and `ISBEWR`, whose
+address is a register and an offset in bytes. `SKEW` changes nothing that is known.
+
+| Access | In a task program | In a mesh program |
+|---|---|---|
+| `ISBERD.B32.ATTR` | The workgroup's number | At 0 the workgroup's number, elsewhere the task program's buffer |
+| `ISBERD.B32.ATTR.O` | Its own buffer | Its own lines |
+| `ISBEWR.B32.ATTR.O` | Its own buffer. Word 1 is the number of mesh workgroups | Its own lines |
+| `ISBEWR.B32.MAP.O` at 3 | | The number of primitives |
+| `ISBEWR.U8.MAP.O` from 4 on | | The vertices of each primitive, a byte each |
+
+Vertices are in groups of 32. A group has a line of 32 words for each attribute that the header's output map has, in the order of the map, and the word in a line is
+the vertex. Behind all vertices, primitives have the same with the other header.
+
+| Register | Bits | What |
+|---|---|---|
+| `SET_MESH_SHADER_A` 0x454 | 0 to 3 | 0 points, 1 lines, 4 triangles |
+| | 4 to 12 | Vertices of a workgroup, at most |
+| | 13 to 22 | Primitives of a workgroup, at most |
+| `SET_MESH_SHADER_B` 0x455 | 20 to 25 | Lanes of a mesh workgroup |
+| `SET_MESH_INIT_SHADER` 0x456 | 0 to 5 | Lanes of a task workgroup |
+| | 12 to 20, 22 to 30 | Lines of 128 bytes in the task program's buffer, and those that are handed on. The larger one counts here |
+
+In Vulkan, the program becomes a function. `main` calls it, waits for all lanes, and copies what they left to the outputs. So a lane that ends early takes part in the
+copy. A primitive with a vertex that is not there is culled, as in Lichii. A location that both headers have belongs to the primitive.
 
 ## The test on a device
 
@@ -214,11 +258,15 @@ the limit is the Vulkan specification's. Programs that count lanes are compared 
 Vertex and pixel shaders, and textures, are drawn to small images. The evaluator does not run them: the test works out
 each pixel by itself. That shows what the host does with a translation. It does not show that instructions were read rightly.
 
+Task and mesh programs are run by the evaluator. The test draws what it leaves with a plain rasterizer, and compares each pixel (`tests/shaders/mesh.rs`).
+
 For that there is Lichii's synthetic trace of draws (`tests/shaders/lichii.rs`). Its authors wrote a vertex and a pixel shader for it. The test draws the
 trace's 1,200 rectangles with our translations and compares four pictures with Lichii's replays. It proves `ALD` and `AST` with several components, `FMUL` and
 `FADD` with a constant, `MOV`, `EXIT`, the position, one attribute, and the first colour. It says nothing about `IPA`, textures, depth, `KILL` or branches. Lichii's
 replays go through its filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
 neighbours. The trace is not in the repository, and without it the test says that it was skipped.
+
+**Mesa's compiler for Intel crashes** on a pipeline with a mesh program and a pixel program that reads `PointCoord`, in 25.0.7 and 26.1.6. With a vertex program it does not.
 
 **Two faults of Mesa's compilers are not avoided.** Seen in Mesa 25.0.7, and shown in both cases by a second module that means the same.
 
@@ -233,6 +281,8 @@ When a random program differs on such a driver, the test runs it again, said oth
 the program is counted as a fault of the compiler and not as different.
 
 llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros. The test counts those there, and lets them through on no other driver.
+
+llvmpipe draws nothing when a mesh program writes its position by components, also from GLSL. So the position is written as a whole.
 
 On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and
 the test counts those and does not compare them. The cause is not known. The same modules are right on an Arc A750.
@@ -249,19 +299,21 @@ Guesses:
 - Registers that a program reads before it writes them are 0.
 - `FMUL` scales the first factor, as in Lichii. The product could also be scaled last. The two differ only at the ends of what a float can hold.
 - `FFMA` that does not round to the nearest can be one float off where the product is below about 2^-102, or too large for a float by itself.
+- `UP2UR` puts the predicates into its register operand as `P2R` does. Lichii has it only with `URZ` there.
+- Atomics on an image declare the format `R32ui` or `R32i`, by the kind of the bound texture. A texture of another size of texel would need a view of its own.
 - `SUST.P` with fewer than four components writes 0 to the others. For formats that lack them it makes no difference.
 
 ## Missing
 
-- Tessellation, geometry, task and mesh stages.
-- Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC`, `PIXLD`,
-  and the coordinates inside of points.
+- Tessellation and geometry stages.
+- Of task and mesh programs: more than 256 vertices or primitives, clip distances, the regions `PATCH` and `PRIM`, bytes of attributes, and reading its own lines with `SKEW`.
+- Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC` and `PIXLD`.
 - What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
-- Of textures: buffers, several samples, results of 16 bits, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers, a handle that is put together
+- Of textures: buffers, several samples, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers, a handle that is put together
   from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have.
-- Of images: raw access (`SULD.D`, `SUST.D`), atomics, and stores that leave out a component before one that they have.
+- Of images: raw access (`SULD.D`, `SUST.D`), atomics with byte addresses, with floats, or that compare, `INC` and `DEC`, and stores that leave out a component before one that they have.
 - 64-bit floats. The A750 has none, so they need integer instructions.
-- The scale of `FMUL` with a rounding other than to the nearest, `F2I` to 16 bits with a sign, `F2FP.MERGE_C` and `UP2UR`.
+- The scale of `FMUL` with a rounding other than to the nearest, `F2I` to 16 bits with a sign, and `F2FP.MERGE_C`.
 - Atomics of 64 bits and of pairs of halves, `MATCH.ANY`, and `BRA.DIV` and `BRA.CONV`.
 - A global address that can come from several pointers, and a constant buffer that a uniform register names.
 - The ray tracing instructions.

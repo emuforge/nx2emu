@@ -50,6 +50,15 @@ struct Features {
 }
 
 impl Features {
+    /// What images need that have memory only in parts.
+    fn sparse(core: &mut vk::PhysicalDeviceFeatures) -> [&mut vk::Bool32; 3] {
+        [
+            &mut core.sparse_binding,
+            &mut core.sparse_residency_image2_d,
+            &mut core.sparse_residency_aliased,
+        ]
+    }
+
     /// Each feature that the renderer needs, by its name.
     fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 36] {
         let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input, robust } =
@@ -208,6 +217,15 @@ impl Messages {
     }
 }
 
+/// What a card can do for images that have memory only in parts.
+#[derive(Clone, Copy, Debug)]
+pub struct SparseLimits {
+    /// Where an image has no memory, reads give zeros and writes go nowhere.
+    pub is_strict: bool,
+    /// Bytes of all such images together, those without memory included.
+    pub space: u64,
+}
+
 /// The card, open for use.
 pub struct Gpu {
     pub device: ash::Device,
@@ -225,6 +243,8 @@ pub struct Gpu {
     pub input: ext::vertex_input_dynamic_state::Device,
     /// For pictures that others show, when the card can.
     pub outside: Option<crate::share::Outside>,
+    /// For images that have memory only in parts, when the card can.
+    pub sparse: Option<SparseLimits>,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -283,6 +303,31 @@ impl Opening {
     }
 }
 
+/// Whether buffers and semaphores can go to other programs as opaque file descriptors. The card has [`SHARING`].
+fn can_share(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let buffer = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(crate::share::USAGE)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let semaphore = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+    let mut buffers = vk::ExternalBufferProperties::default();
+    let mut semaphores = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: `physical` is of this instance, and the structures live until the calls return.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &buffer, &mut buffers);
+        instance.get_physical_device_external_semaphore_properties(
+            physical,
+            &semaphore,
+            &mut semaphores,
+        );
+    }
+    let buffers = buffers.external_memory_properties.external_memory_features;
+    buffers.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && semaphores
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
 struct Card {
     physical: vk::PhysicalDevice,
     kind: vk::PhysicalDeviceType,
@@ -295,6 +340,7 @@ struct Card {
     has_budget: bool,
     /// The UUIDs of the device and the driver, when it can share.
     shares: Option<[[u8; 16]; 2]>,
+    sparse: Option<SparseLimits>,
     missing: Vec<String>,
 }
 
@@ -336,6 +382,7 @@ impl Card {
         let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
         let lacks = EXTENSIONS.iter().filter(|name| new && !has(name));
         missing.extend(lacks.map(|name| name.to_string_lossy().into_owned()));
+        let mut parts = false;
         if missing.is_empty() {
             let mut all = Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -352,6 +399,7 @@ impl Card {
             // SAFETY: as above. The card has the extensions whose structures are in the chain.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
             all.core = features.features;
+            parts = Features::sparse(&mut all.core).iter().all(|has| **has != vk::FALSE);
             for (has, feature) in all.needed() {
                 if *has == vk::FALSE {
                     missing.push(feature.to_owned());
@@ -380,6 +428,12 @@ impl Card {
         if family.is_none() {
             missing.push("a queue for graphics and compute".to_owned());
         }
+        let binds =
+            |family: usize| families[family].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+        let sparse = (parts && family.is_some_and(binds)).then_some(SparseLimits {
+            is_strict: base.sparse_properties.residency_non_resident_strict != vk::FALSE,
+            space: limits.sparse_address_space_size,
+        });
         Ok(Self {
             physical,
             kind: base.device_type,
@@ -400,7 +454,9 @@ impl Card {
                 ..HostProfile::default()
             },
             has_budget: has(ext::memory_budget::NAME),
-            shares: SHARING.iter().all(|name| has(name)).then_some(uuids),
+            shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
+                .then_some(uuids),
+            sparse,
             missing,
         })
     }
@@ -481,6 +537,7 @@ impl Gpu {
                 });
                 Ok(Self {
                     outside,
+                    sparse: card.sparse,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     host: card.host,
@@ -562,6 +619,9 @@ impl Gpu {
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
         }
+        if card.sparse.is_some() {
+            Features::sparse(&mut on.core).into_iter().for_each(|feature| *feature = vk::TRUE);
+        }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&names)
@@ -588,6 +648,22 @@ impl Gpu {
         unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
             .optimal_tiling_features
             .contains(features)
+    }
+
+    /// Whether an image with this format and these uses can have memory only in parts.
+    pub fn can_be_sparse(&self, format: vk::Format, usage: vk::ImageUsageFlags) -> bool {
+        let info = vk::PhysicalDeviceSparseImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(usage)
+            .tiling(vk::ImageTiling::OPTIMAL);
+        // SAFETY: `physical` is of this instance.
+        let count = unsafe {
+            self.instance
+                .get_physical_device_sparse_image_format_properties2_len(self.physical, &info)
+        };
+        self.sparse.is_some() && count != 0
     }
 
     /// Whether vertices can be read in `format`.

@@ -23,6 +23,9 @@
 //! vectors compare RESULTS [EXAMPLES]
 //! ```
 //!
+//! `words FILE WORDS [CASES [SEED]]` is `make` for the instructions of the file WORDS, which `blocks words` writes, and
+//! `recompiler RESULTS [EXAMPLES]` is `compare` for the recompiler.
+//!
 //! CASES is the number for each pattern of the decoder's table. A results file has the instruction, the seed of its state,
 //! and what changed. One instruction runs from [`CODE`], with one page of memory at [`DATA`]. X18 is 0 and X28 is [`STATE`]
 //! in every case, and no instruction changes them: macOS keeps the first for itself, and the native code needs the second.
@@ -292,20 +295,25 @@ impl Clock for NoClock {
 
 struct Ours {
     space: AddressSpace,
-    cpu: Interpreter,
+    cpu: Box<dyn Cpu>,
 }
 
 impl Ours {
     fn new() -> Self {
+        Self::with(|space| Box::new(Interpreter::new(space.clone(), Arc::new(NoClock))))
+    }
+
+    fn with(cpu: impl FnOnce(&AddressSpace) -> Box<dyn Cpu>) -> Self {
         let space = AddressSpace::new(PhysicalMemory::new(2 * PAGE as u64), 39);
         let page = PAGE as u64;
         space.map(VAddr(CODE), PAddr(0), page, Permission::RX).expect("the code's page");
         space.map(VAddr(DATA), PAddr(page), page, Permission::RW).expect("the data's page");
-        Self { cpu: Interpreter::new(space.clone(), Arc::new(NoClock)), space }
+        Self { cpu: cpu(&space), space }
     }
 
     fn run(&mut self, word: u32, before: &State) -> (State, Exit) {
         self.space.memory().write(PAddr(0), word);
+        self.cpu.invalidate(VAddr(CODE), 4);
         self.space.memory().copy_in(PAddr(PAGE as u64), &before.memory);
         let mut t = ThreadContext {
             x: before.x,
@@ -331,7 +339,11 @@ impl Ours {
 
     /// A case for a pattern that ends without a fault and leaves the registers alone that are not its own.
     fn case(&mut self, random: &mut Random, op: Op, mask: u32, value: u32) -> Option<Case> {
-        let mut word = random.next() as u32 & !mask | value;
+        let word = random.next() as u32 & !mask | value;
+        self.case_of(random, op, word)
+    }
+
+    fn case_of(&mut self, random: &mut Random, op: Op, mut word: u32) -> Option<Case> {
         if matches!(op, Op::LdrLit | Op::LdrLitSimd) {
             let words = (DATA - CODE) / 4 + random.below(PAGE as u64 / 4 - 4);
             word = word & !(0x7_ffff << 5) | (words as u32) << 5;
@@ -451,9 +463,8 @@ fn read_file(path: &str) -> (String, Vec<(Case, State)>) {
     (source, records)
 }
 
-/// Prints where the interpreter differs, by operation, with some examples of each.
-fn compare(records: &[(Case, State)], examples: usize) {
-    let mut ours = Ours::new();
+/// Prints where `ours` differs, by operation, with some examples of each.
+fn compare(mut ours: Ours, records: &[(Case, State)], examples: usize) {
     let mut found: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
     let mut runs: BTreeMap<String, usize> = BTreeMap::new();
     let mut different = 0;
@@ -540,6 +551,38 @@ fn main() {
             std::fs::write(text(1), out).expect("the file is written");
             println!("{} cases", cases.len());
         }
+        // Cases for each word of a file.
+        Some("words") => {
+            let mut ours = Ours::new();
+            let mut out = header("our interpreter");
+            let bytes = std::fs::read(text(2)).expect("the words");
+            let count = number(3, 8) as usize;
+            let mut random = Random(number(4, 1));
+            let (mut all, mut left) = (0, BTreeMap::<String, usize>::new());
+            for word in bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)) {
+                let op = decode(word);
+                let mut found = 0;
+                if let Some(op) = op.filter(|op| !matches!(op, Op::Svc | Op::Brk)) {
+                    for _ in 0..8 * count {
+                        if found == count {
+                            break;
+                        }
+                        let Some(case) = ours.case_of(&mut random, op, word) else { continue };
+                        if case.word == word || matches!(op, Op::LdrLit | Op::LdrLitSimd) {
+                            let after = ours.run(case.word, &case.before()).0;
+                            write_record(&mut out, &case, &after);
+                            found += 1;
+                        }
+                    }
+                }
+                all += found;
+                if found == 0 {
+                    *left.entry(format!("{op:?}")).or_default() += 1;
+                }
+            }
+            std::fs::write(text(1), out).expect("the file is written");
+            println!("{all} cases; words without one: {left:?}");
+        }
         Some("inputs") => {
             let mut out = Vec::new();
             for (case, _) in read_file(text(1)).1 {
@@ -561,7 +604,16 @@ fn main() {
         Some("compare") => {
             let (source, records) = read_file(text(1));
             println!("Compared with {source}");
-            compare(&records, number(2, 1) as usize);
+            compare(Ours::new(), &records, number(2, 1) as usize);
+        }
+        Some("recompiler") => {
+            let (source, records) = read_file(text(1));
+            println!("The recompiler compared with {source}");
+            let jit =
+                nx2_jit::Jit::new(nx2_jit::Options::default()).expect("a host that it is for");
+            let ours = Ours::with(|space| jit.core(space, Arc::new(NoClock)));
+            compare(ours, &records, number(2, 1) as usize);
+            println!("{}", jit.counts());
         }
         #[cfg(target_arch = "aarch64")]
         Some("run") => {
@@ -585,7 +637,9 @@ fn main() {
             std::fs::write(text(1), lines).expect("the file is written");
         }
         _ => {
-            panic!("run and litmus (on Arm), make, inputs, pack or compare: see the top of main.rs")
+            panic!(
+                "run and litmus (on Arm), make, words, inputs, pack, compare or recompiler: see the top of main.rs"
+            )
         }
     }
 }

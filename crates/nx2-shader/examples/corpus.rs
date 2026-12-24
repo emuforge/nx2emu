@@ -69,6 +69,15 @@ const fn stage_of(stage: Stage) -> ShaderStage {
     }
 }
 
+/// The header in the geometry slot, if that is on.
+fn primitive_header(engine: &dyn EngineState, memory: &PhysicalMemory) -> Option<[u32; 32]> {
+    let registers = engine.registers();
+    let at = u64::from(registers[0x845] & 0xff) << 32 | u64::from(registers[0x846]);
+    let header: [u8; 128] = (registers[0x840] & 1 == 1).then(|| bytes(engine, memory, at))??;
+    let words = header.as_chunks().0;
+    Some(std::array::from_fn(|at| u32::from_le_bytes(words[at])))
+}
+
 impl Environment for State<'_> {
     fn header(&self) -> &[u32; 32] {
         &self.header
@@ -121,6 +130,16 @@ impl Environment for State<'_> {
     fn mesh(&self) -> [u32; 3] {
         let registers = self.engine.registers();
         [registers[0x454], registers[0x455], registers[0x456]]
+    }
+    fn primitive_header(&self) -> Option<[u32; 32]> {
+        primitive_header(self.engine, self.memory)
+    }
+    fn is_of_primitive(&mut self, location: u32) -> bool {
+        // SET_MESH_CONTROL. The header's output map starts at byte 54.
+        let is_mesh = self.engine.registers()[0x453] & 1 == 1;
+        let header = primitive_header(self.engine, self.memory).filter(|_| is_mesh);
+        let bytes: Vec<u8> = header.iter().flatten().flat_map(|word| word.to_le_bytes()).collect();
+        bytes.get(54 + location as usize / 2).is_some_and(|two| two >> (location % 2 * 4) & 15 != 0)
     }
     fn attribute(&mut self, location: u32) -> TexelKind {
         // SET_VERTEX_ATTRIBUTE_A, NUMERICAL_TYPE.
@@ -189,7 +208,7 @@ fn reason(error: &Error) -> String {
 fn validate(spirv: &[u32]) -> Result<(), String> {
     let bytes: Vec<u8> = spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut command = Command::new("spirv-val");
-    command.args(["--target-env", "vulkan1.1", "-"]).stdin(Stdio::piped()).stderr(Stdio::piped());
+    command.args(["--target-env", "vulkan1.3", "-"]).stdin(Stdio::piped()).stderr(Stdio::piped());
     let Ok(mut child) = command.stdout(Stdio::null()).spawn() else { return Ok(()) };
     child.stdin.take().map(|mut to| to.write_all(&bytes)).transpose().map_err(|e| e.to_string())?;
     let output = child.wait_with_output().map_err(|why| why.to_string())?;
@@ -294,12 +313,12 @@ impl<R: Renderer> Renderer for Watch<R> {
             u64::from(registers[0x805 + slot * 16]) << 32 | u64::from(registers[0x806 + slot * 16])
         };
         // SET_PIPELINE_SHADER has whether a slot is on. The vertex slot always is. With SET_MESH_CONTROL it holds the task
-        // program, or the mesh program when the next slot is off, and the geometry slot has only a header. After Lichii.
+        // program, or the mesh program when slot 3 is off, and the geometry slot has only a header. After Lichii.
         let is_on = |slot: usize| registers[0x800 + slot * 16] & 1 == 1;
         let mut programs = Vec::new();
         if registers[0x453] & 1 == 1 {
-            if is_on(2) {
-                programs.extend([(Stage::Task, 1), (Stage::Mesh, 2)]);
+            if is_on(3) {
+                programs.extend([(Stage::Task, 1), (Stage::Mesh, 3)]);
             } else {
                 programs.push((Stage::Mesh, 1));
             }
