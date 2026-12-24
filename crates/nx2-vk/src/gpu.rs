@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -153,6 +154,9 @@ pub struct Options {
     /// Textures that the card cannot read keep the exact colours of their pixels, whatever memory that takes. For comparing
     /// pictures.
     pub exact_textures: bool,
+    /// A folder for what makes the next start faster: translated programs, and the driver's pipelines. It is made when it is
+    /// not there, and can be deleted. One for each title is best, as all pipelines in it are made when the renderer starts.
+    pub cache: Option<PathBuf>,
 }
 
 /// What went wrong.

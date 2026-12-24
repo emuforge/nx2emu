@@ -146,6 +146,8 @@ counts! {
     waits,
     /// Microseconds that these took.
     waited,
+    /// Microseconds that draws and launches waited for programs and pipelines.
+    programs,
 }
 
 /// Descriptor sets in a pool.

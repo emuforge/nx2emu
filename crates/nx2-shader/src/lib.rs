@@ -32,6 +32,9 @@ pub enum Stage {
     Compute,
 }
 
+/// A number of the sources of this crate. Translations of another version can be different.
+pub const SOURCES: &str = env!("NX2_SHADER_SOURCES");
+
 /// What kind of texture a handle names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]

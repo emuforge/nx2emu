@@ -1536,6 +1536,7 @@ dependencies = [
  "nx2-types",
  "png",
  "ruzstd",
+ "sha2",
 ]
 
 [[package]]

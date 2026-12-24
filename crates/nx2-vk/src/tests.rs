@@ -16,6 +16,7 @@ mod astc_model;
 mod copies;
 mod draws;
 mod holes;
+mod kept;
 mod meshes;
 mod samplers;
 

@@ -4,7 +4,7 @@
 //! are written down. A program that was translated is used again when its memory was not written since, or has the same
 //! bytes, and each question has the same answer as then.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +19,8 @@ use nx2_types::{GpuVa, PAGE_SIZE, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
+use crate::kept::{Entry, Kept, Record, Sum, sum};
+use crate::making::{Key, Shaders};
 use crate::mesh;
 use crate::record::Recorder;
 use crate::textures::{self, Table, Texture};
@@ -34,7 +36,7 @@ const LONGEST: u64 = 1 << 20;
 
 /// What a translation asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Question {
+pub enum Question {
     Constant(u32, u32),
     Texture(u32),
     TextureIn(u32, u32),
@@ -45,7 +47,7 @@ enum Question {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Answer {
+pub enum Answer {
     Word(Option<u32>),
     Texture(Option<(TextureKind, TexelKind)>),
     Truth(bool),
@@ -80,6 +82,14 @@ struct Variant {
     shader: Result<Arc<Shader>, String>,
 }
 
+/// Programs with the same bytes are one, wherever they are.
+struct Content {
+    /// How many bytes were looked at, and their checksum.
+    size: usize,
+    sum: Sum,
+    variants: Vec<Arc<Variant>>,
+}
+
 struct Program {
     /// Its header and what was read behind it.
     bytes: Vec<u8>,
@@ -91,7 +101,7 @@ struct Program {
     stamp: u64,
     /// The mappings that led there.
     mappings: Mappings,
-    variants: Vec<Variant>,
+    variants: Vec<Arc<Variant>>,
 }
 
 /// What a program sees of the state at a draw.
@@ -207,7 +217,25 @@ struct Notes<'a, 'b, 'c> {
     at: GpuVa,
     program: &'c mut Program,
     header: [u32; 32],
+    /// How many bytes of the program were looked at.
+    size: usize,
     answers: Vec<(Question, Answer)>,
+}
+
+impl Program {
+    /// Reads on up to a number of bytes. Whether they are there.
+    fn extend(&mut self, asking: &mut Asking<'_, '_>, at: GpuVa, size: u64) -> bool {
+        while (self.bytes.len() as u64) < size {
+            // Up to the end of a page, so that nothing is asked for that may not be there.
+            let from = at.0 + self.bytes.len() as u64;
+            let mut more = vec![0; (PAGE_SIZE - from % PAGE_SIZE) as usize];
+            if size > LONGEST || !asking.read(GpuVa(from), &mut more, &mut self.parts) {
+                return false;
+            }
+            self.bytes.extend(more);
+        }
+        true
+    }
 }
 
 impl Notes<'_, '_, '_> {
@@ -228,17 +256,10 @@ impl Environment for Notes<'_, '_, '_> {
 
     fn instruction(&mut self, offset: u32) -> Option<u128> {
         let start = header(self.asking.stage) + u64::from(offset);
-        while (self.program.bytes.len() as u64) < start + 16 {
-            // Up to the end of a page, so that nothing is asked for that may not be there.
-            let from = self.at.0 + self.program.bytes.len() as u64;
-            let size = PAGE_SIZE - from % PAGE_SIZE;
-            let mut more = vec![0; size as usize];
-            if start > LONGEST || !self.asking.read(GpuVa(from), &mut more, &mut self.program.parts)
-            {
-                return None;
-            }
-            self.program.bytes.extend(more);
+        if !self.program.extend(&mut self.asking, self.at, start + 16) {
+            return None;
         }
+        self.size = self.size.max(start as usize + 16);
         let bytes = &self.program.bytes[start as usize..][..16];
         Some(u128::from_le_bytes(bytes.try_into().ok()?))
     }
@@ -303,7 +324,12 @@ impl Environment for Notes<'_, '_, '_> {
 #[derive(Default)]
 pub struct Programs {
     list: QuickMap<(ShaderStage, PAddr, GpuVa), Program>,
+    /// By the checksum of the header and the first instruction.
+    known: HashMap<(ShaderStage, Sum), Vec<Content>>,
+    /// Each once.
+    shaders: Vec<Arc<Shader>>,
     count: u64,
+    pub kept: Kept,
     /// Where each program goes that is translated, as the console has it and as the card gets it.
     pub folder: Option<PathBuf>,
     /// Translations, and the time that they took.
@@ -370,11 +396,29 @@ impl Programs {
         }
         let is_mesh = matches!(stage, ShaderStage::Task | ShaderStage::Mesh);
         let mesh = if is_mesh { scene.mesh } else { mesh::Setup::default() };
-        for variant in &program.variants {
-            let same =
+        let fits = |asking: &mut Asking<'_, '_>, variant: &Variant| {
+            let mut same =
                 |(question, answer): &(Question, Answer)| asking.answer(*question) == *answer;
-            let fits = variant.sizes == scene.sizes && variant.mesh == mesh;
-            if fits && variant.answers.iter().all(same) {
+            variant.sizes == scene.sizes
+                && variant.mesh == mesh
+                && variant.answers.iter().all(&mut same)
+        };
+        if let Some(variant) = program.variants.iter().find(|it| fits(&mut asking, it)) {
+            return Ok(variant.shader.clone());
+        }
+        let (start, _making) = (Instant::now(), gpu.making.begin());
+        let start_of_code = header(stage) + 16;
+        let first = program.extend(&mut asking, at, start_of_code);
+        let first = first.then(|| (stage, sum(&program.bytes[..start_of_code as usize])));
+        let contents = first.and_then(|first| self.known.get(&first));
+        for content in contents.into_iter().flatten() {
+            if program.extend(&mut asking, at, content.size as u64)
+                && sum(&program.bytes[..content.size]) == content.sum
+                && let Some(variant) = content.variants.iter().find(|it| fits(&mut asking, it))
+            {
+                program.stamp = stamp(asking.buffers, &program.parts);
+                program.variants.push(variant.clone());
+                asking.recorder.given.programs += start.elapsed().as_micros() as u64;
                 return Ok(variant.shader.clone());
             }
         }
@@ -386,15 +430,14 @@ impl Programs {
             *word = u32::from_le_bytes(*bytes);
         }
         let (kind, set, _) = stages(stage);
-        let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
-        let (start, _making) = (Instant::now(), gpu.making.begin());
+        let mut notes = Notes { asking, at, program, header, size: 0, answers: Vec::new() };
         let host = match &gpu.meshes {
             Some((_, limits)) if is_mesh => &limits.host,
             _ => &gpu.host,
         };
         let translation = translate(kind, set, &mut notes, host);
         crate::count(&mut self.made, start);
-        let Notes { asking, answers, program, .. } = notes;
+        let Notes { asking, answers, program, size, .. } = notes;
         if let Some(error) = asking.error {
             return Err(error);
         }
@@ -409,6 +452,20 @@ impl Programs {
                     let _ = std::fs::write(file("spv"), spirv);
                     let _ = std::fs::write(file("bin"), &program.bytes);
                 }
+                let sum = sum(&program.bytes[..size]);
+                if let (true, Some((_, first))) = (self.kept.is_open(), first) {
+                    self.kept.add(&Record::Program(Entry {
+                        id: self.count,
+                        stage,
+                        first,
+                        size: size as u32,
+                        sum,
+                        sizes: scene.sizes,
+                        mesh,
+                        answers: answers.clone(),
+                        translation: translation.clone(),
+                    }));
+                }
                 make(&gpu, self.count, stage, translation)?
             }
             Err(why) => {
@@ -418,13 +475,53 @@ impl Programs {
                 Err(format!("a {stage:?} program cannot be translated: {why}"))
             }
         };
-        program.variants.push(Variant {
-            sizes: scene.sizes,
-            mesh,
-            answers,
-            shader: shader.clone(),
-        });
+        self.shaders.extend(shader.as_ref().ok().cloned());
+        let variant =
+            Arc::new(Variant { sizes: scene.sizes, mesh, answers, shader: shader.clone() });
+        program.variants.push(variant.clone());
+        if let Some(first) = first {
+            let sum = sum(&program.bytes[..size]);
+            Self::know(self.known.entry(first).or_default(), size, sum, variant);
+        }
+        asking.recorder.given.programs += start.elapsed().as_micros() as u64;
         Ok(shader)
+    }
+
+    fn know(contents: &mut Vec<Content>, size: usize, sum: Sum, variant: Arc<Variant>) {
+        match contents.iter_mut().find(|it| it.size == size && it.sum == sum) {
+            Some(content) => content.variants.push(variant),
+            None => contents.push(Content { size, sum, variants: vec![variant] }),
+        }
+    }
+
+    /// Takes over what an earlier start kept, and gives the programs of each pipeline. They are the same as then.
+    pub fn load(&mut self, gpu: &Gpu, records: Vec<Record>) -> Result<Vec<(Key, Shaders)>, Error> {
+        let mut by_id: HashMap<u64, Arc<Shader>> = HashMap::new();
+        let mut pipelines = Vec::new();
+        for record in records {
+            match record {
+                Record::Program(it) => {
+                    self.count = self.count.max(it.id);
+                    let Ok(shader) = make(gpu, it.id, it.stage, it.translation)? else { continue };
+                    self.shaders.push(shader.clone());
+                    if it.stage == ShaderStage::Compute {
+                        pipelines.push((Key::launch(&shader), [Some(shader.clone()), None, None]));
+                    }
+                    by_id.insert(it.id, shader.clone());
+                    let (sizes, mesh, answers) = (it.sizes, it.mesh, it.answers);
+                    let variant = Arc::new(Variant { sizes, mesh, answers, shader: Ok(shader) });
+                    let contents = self.known.entry((it.stage, it.first)).or_default();
+                    Self::know(contents, it.size as usize, it.sum, variant);
+                }
+                Record::Pipeline(key) => {
+                    let shaders = key.programs.map(|id| id.and_then(|id| by_id.get(&id).cloned()));
+                    if shaders.each_ref().map(|it| it.as_ref().map(|it| it.id)) == key.programs {
+                        pipelines.push((key, shaders));
+                    }
+                }
+            }
+        }
+        Ok(pipelines)
     }
 
     /// For each stage: programs that can run, and those of which no variant can.
@@ -439,8 +536,9 @@ impl Programs {
 
     /// Destroys everything. The card is done with it.
     pub fn close(&mut self, gpu: &Gpu) {
-        let variants = self.list.drain().flat_map(|(_, program)| program.variants);
-        for shader in variants.filter_map(|variant| variant.shader.ok()) {
+        self.list.clear();
+        self.known.clear();
+        for shader in self.shaders.drain(..) {
             // SAFETY: the caller's word, and each is in the list once.
             unsafe {
                 gpu.device.destroy_shader_module(shader.module, None);

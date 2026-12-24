@@ -17,6 +17,8 @@ mod draw;
 mod fixed;
 mod format;
 mod gpu;
+mod kept;
+mod making;
 mod memory;
 mod mesh;
 mod moves;
@@ -55,10 +57,12 @@ pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 use buffers::Buffers;
 use clear::{Area, Pipelines};
 use copies::Copies;
-use draw::{Bound, Draws, Key};
+use draw::{Bound, Draws};
 use fixed::Fixed;
 use format::Colour;
 use gpu::Gpu;
+use kept::Kept;
+use making::{Key, Makers};
 use memory::Part;
 use programs::{Programs, Scene, Shader};
 use record::{Attachments, Garbage, Recorder};
@@ -103,6 +107,8 @@ pub struct Report {
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
     pub made: [(u64, Duration); 2],
+    /// The picture that waited longest for programs and pipelines, from 0, and how long. That is [`Given::programs`].
+    pub longest: (u64, Duration),
     /// What the card was given.
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
@@ -169,10 +175,13 @@ struct Inner {
     pipelines: Pipelines,
     copies: Copies,
     programs: Programs,
+    makers: Makers,
     draws: Draws,
     shown: Option<Shown>,
     /// How many were shown.
     pictures: u64,
+    /// [`Given::programs`] when a picture was shown last.
+    waited: u64,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
@@ -209,6 +218,30 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The programs of earlier starts, whose pipelines are made at once, and the threads for that.
+fn kept_programs(
+    gpu: &Arc<Gpu>,
+    folder: Option<&Path>,
+    log: &Log,
+) -> Result<(Makers, Programs), Error> {
+    let mut makers = Makers::new(gpu, folder.map(|folder| folder.join("pipelines")))?;
+    let mut programs = Programs::default();
+    if let Some(folder) = folder {
+        let opened = std::fs::create_dir_all(folder)
+            .and_then(|()| Kept::open(&folder.join("programs"), gpu));
+        match opened {
+            Ok((kept, records)) => {
+                programs.kept = kept;
+                for (key, shaders) in programs.load(gpu, records)? {
+                    makers.soon(key, &shaders)?;
+                }
+            }
+            Err(why) => log(&format!("graphics card: {}: {why}", folder.display())),
+        }
+    }
+    Ok((makers, programs))
+}
+
 /// Draws with Vulkan.
 ///
 /// The functions that [`Renderer::fence`] gets are called on a thread of the renderer. Only dropping the renderer waits for
@@ -227,6 +260,7 @@ impl VulkanRenderer {
         log: Log,
     ) -> Result<Self, Error> {
         let gpu = Arc::new(Gpu::open(options)?);
+        let (makers, programs) = kept_programs(&gpu, options.cache.as_deref(), &log)?;
         // Half of the card, as all else has to fit too.
         let size = gpu.memory_use().size;
         let (room, limits) = (size / 2, [size / 2, size / 4 * 3]);
@@ -237,10 +271,12 @@ impl VulkanRenderer {
             targets: Targets::default(),
             pipelines: Pipelines::default(),
             copies: Copies::default(),
-            programs: Programs::default(),
+            programs,
+            makers,
             draws: Draws::default(),
             shown: None,
             pictures: 0,
+            waited: 0,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
             places: QuickMap::default(),
@@ -294,7 +330,7 @@ impl VulkanRenderer {
     #[must_use]
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
-        let made = [inner.programs.made, inner.draws.made];
+        let made = [inner.programs.made, inner.makers.made()];
         let (draws, launches) = (inner.report.draws, inner.report.launches);
         let given = Given { draws, launches, ..inner.recorder.given };
         let by = inner.recorder.waited_by.iter();
@@ -516,7 +552,7 @@ impl Inner {
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
             self.copies.close(&self.gpu);
-            self.draws.close(&self.gpu);
+            self.makers.close();
             for (_, sampler) in self.samplers.drain() {
                 // SAFETY: the card is done with it, and it is in the list once.
                 unsafe { self.gpu.device.destroy_sampler(sampler, None) };
@@ -844,6 +880,11 @@ impl Inner {
             crop => crop,
         };
         self.shown = self.shown_of(index, corners, layer.flip_y)?;
+        let waited = self.recorder.given.programs;
+        let wait = Duration::from_micros(waited - std::mem::replace(&mut self.waited, waited));
+        if wait > self.report.longest.1 {
+            self.report.longest = (self.pictures, wait);
+        }
         self.pictures += u64::from(self.shown.is_some());
         self.recorder.submit()
     }
@@ -1044,7 +1085,7 @@ impl Inner {
             (ShaderStage::Fragment, program(5)),
             (ShaderStage::Task, task),
         ];
-        let mut shaders: draw::Shaders = Default::default();
+        let mut shaders: making::Shaders = Default::default();
         for (shader, (stage, at)) in shaders.iter_mut().zip(stages) {
             let Some(at) = at else { continue };
             let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
@@ -1269,9 +1310,11 @@ impl Inner {
                 self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
         }
+        let pipeline =
+            self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
         self.draws.record(
             &mut self.recorder,
-            key,
+            pipeline,
             &shaders,
             constants,
             &to,
@@ -1722,7 +1765,10 @@ impl Inner {
             return Err(Error::Drawn(0, 0));
         }
         self.arrange(&uses, bound.iter_mut(), None)?;
-        self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
+        let (key, shaders) = (Key::launch(&shader), [Some(shader.clone()), None, None]);
+        let pipeline =
+            self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
+        self.draws.launch(&mut self.recorder, &shader, pipeline, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);
         Ok(())
