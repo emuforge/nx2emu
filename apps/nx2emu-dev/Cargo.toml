@@ -12,6 +12,6 @@ publish.workspace = true
 nx2-core = { path = "../../crates/nx2-core" }
 nx2-gpu = { path = "../../crates/nx2-gpu" }
 nx2-jit = { path = "../../crates/nx2-jit" }
-
-[lints]
-workspace = true
+nx2-types = { path = "../../crates/nx2-types" }
+nx2-vk = { path = "../../crates/nx2-vk" }
+png = "0.18.1"

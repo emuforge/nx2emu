@@ -163,8 +163,7 @@ impl Console {
             systems: fsp::Systems::default(),
         };
         let graphics = graphics::Graphics::new(config.gpu);
-        let pads = hid::Pads::new();
-        graphics.refresh.add((crate::framework::token(), u32::MAX), Arc::new(pads.clone()));
+        let pads = hid::Pads::new(true);
         let controllers = pads.clone();
         let sound = sound::Sound::new(true);
         let shared = am::Shared { files, graphics, applet: applet.clone(), control, profile };

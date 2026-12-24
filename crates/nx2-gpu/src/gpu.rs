@@ -1,17 +1,26 @@
 //! Runs command lists: channels and their waits, the registers of the engines, and what the engines write to memory
-//! themselves. Drawing, compute launches and copies of images are counted, and nothing does them yet.
+//! themselves. Draws, clears, compute launches and copies go to a [`Renderer`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::ops::{AddAssign, Sub};
+use std::ops::{AddAssign, Range, Sub};
+use std::sync::Arc;
+use std::sync::mpsc::channel;
 
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::GpuVa;
 
 use crate::classes::{Class, METHODS};
+use crate::counters::Counters;
 use crate::mme::{self, CODE_WORDS, DATA_WORDS};
+use crate::port::{SYNCPOINTS, Syncpoints};
 use crate::pushbuffer::{Entry, Method, Parser, Step};
 use crate::qmd::{self, Launches, Release, reduce};
+use crate::renderer::{
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, IndexFormat, Query, QueryKind,
+    Renderer,
+};
 use crate::space::{Memory, Space};
+use crate::state::{Bound, Constants, GROUPS, SLOTS, State, groups};
 use crate::trace::{Submit, words};
 
 /// Who writes the semaphores of the channel's own methods.
@@ -101,7 +110,7 @@ counts! {
     empty "empty launches",
     /// Copies of the copy class.
     copies "copies",
-    /// Of those, copies that were done: from linear memory to linear memory.
+    /// Of those, copies that were done.
     linear "of them done",
     /// Blits of the 2D class.
     blits "blits",
@@ -177,6 +186,23 @@ struct Queued {
     fresh: bool,
 }
 
+/// A draw that was not handed on yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pending {
+    kind: DrawKind,
+    topology: u32,
+    first_instance: u32,
+    instances: u32,
+}
+
+/// What was set last before a begin.
+#[derive(Clone, Copy)]
+enum Early {
+    Nothing,
+    Array,
+    Indexed,
+}
+
 /// One channel.
 pub struct Channel {
     space: u32,
@@ -194,10 +220,65 @@ pub struct Channel {
     data: Vec<u32>,
     call: Option<(u16, Vec<u32>)>,
     upload: Vec<u8>,
-    /// The draw between a begin and an end has vertices.
+    /// Something was drawn since the last begin.
     drawn: bool,
+    /// Between a begin and an end.
+    begun: bool,
+    /// Which instance the list goes round for.
+    instance: u32,
+    /// Indices out of the list, as 32 bits each.
+    inline: Vec<u8>,
+    /// A draw that the next instance can still join.
+    pending: Option<Pending>,
+    /// The numbers of vertices or indices may come before the begin, as in the recordings that Lichii makes itself.
+    early: Option<Early>,
+    constants: Box<Constants>,
+    dirty: Dirty,
     /// What the channel waits for.
     pub hold: Option<Hold>,
+}
+
+/// What programs expect of the 3D engine's registers before they write them. The values are Lichii's
+/// (`Maxwell3D::InitializeRegisterDefaults`).
+fn first_state(registers: &mut [u32]) {
+    let mut set = |offset: usize, value: u32| registers[offset / 4] = value;
+    let one = 1.0f32.to_bits();
+    for viewport in 0..16 {
+        // The depth range from 0 to 1, and a swizzle that keeps x, y, z and w.
+        set(0xc0c + viewport * 0x10, one);
+        set(0xa18 + viewport * 0x20, 0x6420);
+    }
+    // Blending: add, one, zero, for colour and alpha.
+    let blend = [(4, 1), (8, 2), (0xc, 1), (0x10, 1), (0x14, 2)];
+    for (offset, value) in blend {
+        set(0x133c + offset, value);
+        (0..8).for_each(|target| set(0x1e00 + target * 0x20 + offset, value));
+    }
+    set(0x1358, 1);
+    (0..8).for_each(|target| set(0x1e18 + target * 0x20, 1));
+    // The stencil test: keep, always, and all bits.
+    for side in [0x1384, 0x1598] {
+        for (offset, value) in [(0, 1), (4, 1), (8, 1), (0xc, 0x207)] {
+            set(side + offset, value);
+        }
+    }
+    for mask in [0x1398, 0x139c, 0xf58, 0xf5c] {
+        set(mask, u32::MAX);
+    }
+    set(0x1594, 1);
+    set(0x130c, 0x207);
+    // Front faces are clockwise, and the back is what culling takes away.
+    set(0x191c, 0x900);
+    set(0x1920, 0x405);
+    set(0x1518, one);
+    (0..8).for_each(|target| set(0x1a00 + target * 4, 0x1111));
+    // Attributes are constant.
+    (0..32).for_each(|attribute| set(0x1160 + attribute * 4, 1 << 6));
+    for (offset, value) in [(0x37c, 1), (0xfac, 1), (0x15b8, 1), (0x13b0, one), (0x13b4, one)] {
+        set(offset, value);
+    }
+    set(0xdac, 0x1b02);
+    set(0xdb0, 0x1b02);
 }
 
 impl Channel {
@@ -205,6 +286,7 @@ impl Channel {
         let mut registers = std::array::from_fn(|_| vec![0; METHODS]);
         // Draws are on until a list switches them off. That it starts so is Lichii's.
         registers[Class::Threed as usize][0x556] = 1;
+        first_state(&mut registers[Class::Threed as usize]);
         Self {
             space,
             queue: VecDeque::new(),
@@ -219,13 +301,22 @@ impl Channel {
             call: None,
             upload: Vec::new(),
             drawn: false,
+            begun: false,
+            instance: 0,
+            inline: Vec::new(),
+            pending: None,
+            early: None,
+            constants: Box::new([[None; SLOTS]; GROUPS]),
+            dirty: Dirty::ALL,
             hold: None,
         }
     }
 
-    /// Binds a subchannel to a class.
-    pub fn bind(&mut self, subchannel: usize, class: Class) {
-        self.bound[subchannel] = Some(class);
+    /// For the recordings that Lichii makes itself: subchannel 0 has the 3D class without being bound, and the numbers of
+    /// vertices come before the begin of a draw.
+    pub fn as_generated(&mut self) {
+        self.bound[0] = Some(Class::Threed);
+        self.early = Some(Early::Nothing);
     }
 
     /// Submits that are not done.
@@ -241,8 +332,10 @@ pub struct Shared {
     pub memory: Memory,
     /// Address spaces by their number.
     pub spaces: BTreeMap<u32, Space>,
-    /// The values of the syncpoints.
-    pub syncpoints: Vec<u32>,
+    /// The syncpoints.
+    pub syncpoints: Arc<dyn Syncpoints>,
+    /// What draws.
+    pub renderer: Box<dyn Renderer>,
     /// Compute launches.
     pub launches: Launches,
     /// How much was done.
@@ -256,8 +349,10 @@ pub struct Shared {
     /// What it stopped at.
     pub stopped: Option<String>,
     macros: [Macros; 2],
-    /// Counts up with each time that is written. It is no real time.
-    clock: u64,
+    /// Which registers of the 3D class are in which group.
+    groups: Vec<Dirty>,
+    /// The renderer has work that nobody waited for.
+    busy: bool,
 }
 
 impl Shared {
@@ -275,8 +370,13 @@ impl Shared {
         }
     }
 
+    /// Reads memory once the renderer's work before is in it.
     fn read(&mut self, space: u32, at: u64, out: &mut [u8]) -> bool {
         let Some(space) = self.spaces.get(&space) else { return false };
+        if self.busy {
+            let flush = |place, part: Range<usize>| self.renderer.flush(place, part.len() as u64);
+            self.memory.parts(space, GpuVa(at), out.len(), flush);
+        }
         self.memory.read(space, GpuVa(at), out)
     }
 
@@ -285,20 +385,41 @@ impl Shared {
         self.read(space, at, &mut bytes).then(|| words(&bytes))
     }
 
+    /// Writes in order with the renderer's work.
     fn write(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
-        let physical = self.memory.physical.clone();
-        let put = |place: PAddr, part: std::ops::Range<usize>| physical.copy_in(place, &data[part]);
+        self.busy = true;
+        let put = |place, part: Range<usize>| self.renderer.inline_write(place, &data[part]);
         let mapped = self
             .spaces
             .get(&space)
             .is_some_and(|space| self.memory.parts(space, GpuVa(at), data.len(), put));
         if !mapped {
-            let place = if at == 0 { "to address 0" } else { "where nothing is mapped" };
-            self.unknown(format!("{who} writes {place}"));
+            self.unmapped(at, who);
         }
     }
 
-    /// Writes a payload of one, two or four words. Four are the payload and the time.
+    /// Writes for a copy that the renderer left to the front end.
+    fn write_copy(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
+        let physical = &self.memory.physical;
+        let put = |place, part: Range<usize>| {
+            physical.copy_in(place, &data[part.clone()]);
+            self.renderer.invalidate(place, part.len() as u64);
+        };
+        let mapped = self
+            .spaces
+            .get(&space)
+            .is_some_and(|space| self.memory.parts(space, GpuVa(at), data.len(), put));
+        if !mapped {
+            self.unmapped(at, who);
+        }
+    }
+
+    fn unmapped(&mut self, at: u64, who: &str) {
+        let place = if at == 0 { "to address 0" } else { "where nothing is mapped" };
+        self.unknown(format!("{who} writes {place}"));
+    }
+
+    /// Writes a payload of one, two or four words once the work before it is done. Four are the payload and the time.
     fn release(
         &mut self,
         space: u32,
@@ -308,7 +429,6 @@ impl Shared {
         reduction: Option<(u32, bool)>,
         who: &str,
     ) {
-        self.counts.releases += 1;
         let wide = size == 2;
         let mut payload = payload;
         if let Some((way, signed)) = reduction {
@@ -316,19 +436,54 @@ impl Shared {
             self.read(space, at, &mut old[..if wide { 8 } else { 4 }]);
             payload = reduce(way, signed, u64::from_le_bytes(old), payload, wide);
         }
-        self.clock += 1;
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&payload.to_le_bytes());
-        bytes[8..].copy_from_slice(&self.clock.to_le_bytes());
-        self.write(space, at, &bytes[..size * 4], who);
+        self.query(space, at, QueryKind::Payload, payload, size, who);
+    }
+
+    fn query(
+        &mut self,
+        space: u32,
+        at: u64,
+        kind: QueryKind,
+        payload: u64,
+        size: usize,
+        who: &str,
+    ) {
+        self.counts.releases += 1;
+        self.busy = true;
+        let place = self.spaces.get(&space).and_then(|space| self.memory.find(space, GpuVa(at)));
+        match place {
+            Some((Some(address), left, _)) if left >= size as u64 * 4 => {
+                let (timestamp, size) = (size == 4, if size == 1 { 4 } else { 8 });
+                self.renderer.query(&Query { kind, address, payload, timestamp, size });
+            }
+            // Writes to a sparse range go nowhere.
+            Some((None, ..)) => {}
+            Some(_) => self.unknown(format!("{who} lies across two mappings")),
+            None => self.unmapped(at, who),
+        }
     }
 
     fn increment(&mut self, id: u32) {
         self.counts.increments += 1;
-        match self.syncpoints.get_mut(id as usize) {
-            Some(value) => *value = value.wrapping_add(1),
-            None => self.unknown(format!("syncpoint {id}, which there is not")),
+        if id >= SYNCPOINTS {
+            return self.unknown(format!("syncpoint {id}, which there is not"));
         }
+        self.busy = true;
+        let syncpoints = self.syncpoints.clone();
+        self.renderer.fence(Box::new(move || syncpoints.increment(id)));
+    }
+
+    /// Waits until all of the renderer's work is done. Whether there was any.
+    pub fn finish(&mut self) -> bool {
+        if !std::mem::take(&mut self.busy) {
+            return false;
+        }
+        let (done, wait) = channel();
+        self.renderer.fence(Box::new(move || _ = done.send(())));
+        self.renderer.submit();
+        // An error means that the renderer has dropped the call, and nothing more will come.
+        let _ = wait.recv();
+        true
     }
 }
 
@@ -343,11 +498,16 @@ pub struct Gpu {
 impl Gpu {
     /// One without channels.
     #[must_use]
-    pub fn new(memory: Memory, syncpoints: usize) -> Self {
+    pub fn new(
+        memory: Memory,
+        syncpoints: Arc<dyn Syncpoints>,
+        renderer: Box<dyn Renderer>,
+    ) -> Self {
         let shared = Shared {
             memory,
             spaces: BTreeMap::new(),
-            syncpoints: vec![0; syncpoints],
+            syncpoints,
+            renderer,
             launches: Launches::default(),
             counts: Counts::default(),
             unknown: BTreeMap::new(),
@@ -355,7 +515,8 @@ impl Gpu {
             strict: false,
             stopped: None,
             macros: Default::default(),
-            clock: 0,
+            groups: groups(),
+            busy: false,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -374,12 +535,22 @@ impl Gpu {
 
     /// Runs all channels until each is done or waits for something that no other channel does.
     pub fn run(&mut self) {
-        let mut moved = true;
-        while moved && self.shared.stopped.is_none() {
-            moved = false;
+        loop {
+            let mut moved = false;
             for channel in self.channels.values_mut() {
                 moved |= Context { shared: &mut self.shared, channel }.run();
             }
+            if self.shared.stopped.is_some() {
+                break;
+            }
+            // What a channel waits for can be in the renderer's work.
+            let held = || self.channels.values().any(|channel| channel.hold.is_some());
+            if !moved && !(held() && self.shared.finish()) {
+                break;
+            }
+        }
+        if self.shared.busy {
+            self.shared.renderer.submit();
         }
     }
 
@@ -425,6 +596,21 @@ impl Gpu {
                 to.registers[Class::Threed as usize][..count].copy_from_slice(&all[..count]);
                 to.shadow[..count].copy_from_slice(&all[count..2 * count]);
                 to.data.copy_from_slice(&all[2 * count + (2160 + 2072) / 4..][..DATA_WORDS]);
+                // For each of 5 groups 18 buffers of 16 bytes, and then their hashes or the like, which are not used.
+                let groups = all[2 * count..][..2160 / 4].as_chunks::<108>().0;
+                for (group, all) in groups.iter().enumerate() {
+                    for (slot, all) in all[..72].as_chunks::<4>().0.iter().enumerate() {
+                        let at = u64::from(all[1]) << 32 | u64::from(all[0]);
+                        to.constants[group][slot] =
+                            (all[3] & 0xff != 0).then_some((GpuVa(at), all[2]));
+                    }
+                }
+                to.dirty = Dirty::ALL;
+                // Lichii has zero for a condition that was never set, and draws all the same.
+                let condition = &mut to.registers[Class::Threed as usize][0x556];
+                if all[45196 / 4 - 1] != 0 && *condition == 0 {
+                    *condition = 1;
+                }
             }
             3 => {
                 size(29928)?;
@@ -470,8 +656,8 @@ impl Gpu {
                 }
             }
             9 => {
-                self.shared.syncpoints =
-                    all.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
+                let values: Vec<_> = all.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
+                self.shared.syncpoints = Arc::new(Counters::new(&values));
             }
             // Places where Lichii writes a semaphore a second time. Nothing says that the console does.
             10 => self.shared.missing("semaphore regions of the snapshot"),
@@ -491,8 +677,7 @@ impl Context<'_> {
     fn met(&mut self, hold: Hold) -> bool {
         match hold {
             Hold::Syncpoint { id, value } => {
-                let now = self.shared.syncpoints.get(id as usize);
-                now.is_none_or(|now| now.wrapping_sub(value).cast_signed() >= 0)
+                nx2_types::Fence { id, value }.reached(self.shared.syncpoints.value(id))
             }
             Hold::Memory { at, how, payload, wide } => {
                 let mut bytes = [0; 8];
@@ -542,6 +727,7 @@ impl Context<'_> {
             }
             moved = true;
         }
+        self.hand_on();
         moved
     }
 
@@ -629,8 +815,53 @@ impl Context<'_> {
         self.channel.data = data;
     }
 
+    /// Calls the renderer with the state of an engine.
+    fn render<R>(
+        &mut self,
+        class: Class,
+        qmd: Option<&qmd::Words>,
+        f: impl FnOnce(&mut dyn Renderer, &mut dyn EngineState) -> R,
+    ) -> R {
+        let Self { shared, channel } = self;
+        shared.busy = true;
+        let mut all = Dirty::ALL;
+        let mut state = State {
+            registers: &channel.registers[class as usize],
+            dirty: if class == Class::Threed { &mut channel.dirty } else { &mut all },
+            bound: match (class, qmd) {
+                (Class::Threed, _) => Bound::Threed(&channel.constants),
+                (_, Some(qmd)) => Bound::Compute(qmd),
+                _ => Bound::None,
+            },
+            number: channel.space,
+            space: shared.spaces.get(&channel.space),
+            memory: &shared.memory,
+        };
+        f(shared.renderer.as_mut(), &mut state)
+    }
+
+    /// Hands on the draw that was kept for further instances.
+    fn hand_on(&mut self) {
+        let Some(Pending { kind, topology, first_instance, instances }) =
+            self.channel.pending.take()
+        else {
+            return;
+        };
+        let indices = std::mem::take(&mut self.channel.inline);
+        let inline_indices =
+            if matches!(kind, DrawKind::Inline { .. }) { &indices[..] } else { &[] };
+        let draw = Draw { kind, topology, first_instance, instances, inline_indices };
+        self.render(Class::Threed, None, |renderer, state| renderer.draw(state, &draw));
+    }
+
+    fn wait_for_idle(&mut self) {
+        self.shared.busy = true;
+        self.shared.renderer.wait_for_idle();
+    }
+
     /// The channel's own methods.
     fn host(&mut self, m: Method) {
+        self.hand_on();
         let registers = &mut self.channel.registers[Class::Channel as usize];
         registers[usize::from(m.method)] = m.value;
         let register = |method: usize| u64::from(registers[method]);
@@ -688,7 +919,8 @@ impl Context<'_> {
                 self.acquire(Hold::Syncpoint { id: m.value >> 8, value });
             }
             // Registers for the ones above, and orders that matter only when work is not done at once.
-            2 | 4..=6 | 8..=0xd | 0x14 | 0x17..=0x1a | 0x1c | 0x1e | 0x20 => {}
+            2 | 4..=6 | 8..=0xd | 0x14 | 0x17..=0x1a | 0x1c | 0x20 => {}
+            0x1e => self.wait_for_idle(),
             other => {
                 let name = Class::Channel.names().get(other).unwrap_or("without a name");
                 self.shared.unknown(format!("the channel's method {other:#x} {name}"));
@@ -742,6 +974,12 @@ impl Context<'_> {
         data: &mut [u32],
     ) {
         let index = usize::from(method);
+        // A draw is kept while only the numbers of the next one follow.
+        if class != Class::Threed
+            || !matches!(method, 0x35d | 0x35e | 0x5f7 | 0x5f8 | 0x585 | 0x586)
+        {
+            self.hand_on();
+        }
         if class == Class::Threed {
             match self.channel.registers[class as usize][0x49] {
                 0 | 1 => self.channel.shadow[index] = value,
@@ -749,7 +987,10 @@ impl Context<'_> {
                 _ => {}
             }
         }
-        self.channel.registers[class as usize][index] = value;
+        let register = &mut self.channel.registers[class as usize][index];
+        if std::mem::replace(register, value) != value && class == Class::Threed {
+            self.channel.dirty = self.channel.dirty | self.shared.groups[index];
+        }
         match class {
             Class::Threed | Class::Compute => {
                 if !self.common(class, method, value, fifo, data) {
@@ -763,7 +1004,12 @@ impl Context<'_> {
             Class::Copy if method == 0xc0 => self.copy(value),
             Class::Twod if method == 0x237 => {
                 self.shared.counts.blits += 1;
-                self.shared.missing("2D blits");
+                let blit = |renderer: &mut dyn Renderer, state: &mut dyn EngineState| {
+                    renderer.copy(state, Copy2d::Blit)
+                };
+                if !self.render(class, None, blit) {
+                    self.shared.missing("2D blits that the renderer does not do");
+                }
             }
             _ => self.named(class, method),
         }
@@ -817,6 +1063,8 @@ impl Context<'_> {
                 }
             }
             0x5a | 0x6c3 => self.report(class, method, value),
+            // The barriers of textures and of pixel shaders have an order too. That they wait for all is on the safe side.
+            0x44 | 0x4a2 | 0x4ce => self.wait_for_idle(),
             0x157 | 0x158 => {
                 let count = value as usize;
                 if count > DATA_WORDS {
@@ -890,14 +1138,19 @@ impl Context<'_> {
         if let Some(high) = high.filter(|_| wide == 1 || size == 2) {
             payload |= u64::from(self.register(class, high)) << 32;
         }
-        if report != 0 {
-            // A guess that shows the most: something passed, so what depends on it is drawn.
-            self.shared.missing("reports of counters (1 is written)");
-            payload = 1;
-        }
         let reduction = (reduction == 1).then_some((way, format == 1));
         let who = if class == Class::Threed { "a 3D semaphore" } else { "a compute semaphore" };
-        self.shared.release(self.channel.space, at, payload, size, reduction, who);
+        let space = self.channel.space;
+        let kind = match report {
+            0 => return self.shared.release(space, at, payload, size, reduction, who),
+            0x02 | 0x15 | 0x17 => QueryKind::SamplesPassed,
+            0x14 => QueryKind::Timestamp,
+            other => QueryKind::Primitives(other),
+        };
+        if reduction.is_some() {
+            self.shared.unknown(format!("report {report:#x} with a reduction"));
+        }
+        self.shared.query(space, at, kind, payload, size, who);
     }
 
     /// Uploads out of the list. `false` when the method is none of theirs.
@@ -955,46 +1208,207 @@ impl Context<'_> {
         true
     }
 
-    fn picture(&mut self) {
+    /// Whether draws and clears are on.
+    fn on(&mut self) -> bool {
         let class = Class::Threed;
-        let (condition, always) = (self.register(class, 0x556), self.register(class, 0x651) & 3);
-        match (always, condition & 7) {
-            (2, _) | (0, 0) => self.shared.counts.off += 1,
-            (0, 2..) => self.shared.counts.conditional += 1,
-            _ => {}
+        let (mode, always) = (self.register(class, 0x556) & 7, self.register(class, 0x651) & 3);
+        let on = match (always, mode) {
+            (1, _) | (0, 1) => true,
+            (2.., _) | (_, 0) => false,
+            _ => {
+                self.shared.counts.conditional += 1;
+                let mut words = [0; 24];
+                let at = self.address(class, 0x554, 0x555);
+                if !self.shared.read(self.channel.space, at, &mut words) {
+                    self.shared.unknown("a condition where nothing is mapped".into());
+                }
+                let (first, second) = (&words[..8], &words[16..]);
+                // What has to be zero is from Lichii.
+                match mode {
+                    2 => first[..4] != [0; 4] && first[4..] != [0; 4],
+                    3 => first == second,
+                    4 => first != second,
+                    _ => {
+                        self.shared.unknown(format!("SET_RENDER_ENABLE_C with {mode}"));
+                        true
+                    }
+                }
+            }
+        };
+        self.shared.counts.off += u64::from(!on);
+        on
+    }
+
+    /// A draw of the instance that the list goes round for, or of as many as it says itself.
+    fn draw(&mut self, kind: DrawKind, topology: u32, instances: Option<u32>) {
+        let class = Class::Threed;
+        let next = instances.is_none() && self.channel.instance > 0;
+        self.channel.drawn = true;
+        self.shared.counts.draws += 1;
+        self.shared.counts.repeats += u64::from(next);
+        let kind = match kind {
+            DrawKind::Array { first, count } if self.register(class, 0x453) & 1 == 1 => {
+                self.shared.counts.meshes += 1;
+                DrawKind::Mesh { first, count }
+            }
+            other => other,
+        };
+        let first_instance = self.register(class, 0x50e).wrapping_add(self.channel.instance);
+        if let Some(pending) = &mut self.channel.pending
+            && next
+            && (pending.kind, pending.topology) == (kind, topology)
+            && !matches!(kind, DrawKind::Inline { .. })
+            && pending.first_instance.wrapping_add(pending.instances) == first_instance
+        {
+            pending.instances += 1;
+            return;
+        }
+        self.hand_on();
+        if self.on() {
+            let instances = instances.unwrap_or(1);
+            self.channel.pending = Some(Pending { kind, topology, first_instance, instances });
         }
     }
 
-    fn draw(&mut self, next: bool) {
-        self.shared.counts.draws += 1;
-        self.shared.counts.repeats += u64::from(next);
-        self.shared.counts.meshes += u64::from(self.register(Class::Threed, 0x453) & 1);
-        self.picture();
+    fn indexed(&mut self, first: u32, count: u32, format: u32) -> DrawKind {
+        let format = match format {
+            0 => IndexFormat::U8,
+            1 => IndexFormat::U16,
+            2 => IndexFormat::U32,
+            other => {
+                self.shared.unknown(format!("indices of the size {other}"));
+                IndexFormat::U32
+            }
+        };
+        let base_vertex = self.register(Class::Threed, 0x50d).cast_signed();
+        DrawKind::Indexed { first, count, base_vertex, format }
+    }
+
+    /// Goes to the first or the next instance, as a begin or a draw says it.
+    fn instance(&mut self, how: u32) {
+        match how {
+            0 => self.channel.instance = 0,
+            1 => self.channel.instance += 1,
+            2 => {}
+            other => self.shared.unknown(format!("instance {other} of a draw")),
+        }
     }
 
     fn threed(&mut self, method: u16, value: u32) {
         let class = Class::Threed;
+        let topology = self.register(class, 0x586) & 0xffff;
+        let format = self.register(class, 0x5f6) & 3;
         match method {
-            0x35e | 0x5f8 => self.channel.drawn |= value != 0,
-            0x4c1 | 0x57a | 0x57c => self.channel.drawn = true,
-            0x586 => self.channel.drawn = false,
-            0x585 if std::mem::take(&mut self.channel.drawn) => {
-                self.draw(self.register(class, 0x586) >> 26 & 3 == 1);
+            0x35e | 0x5f8 if !self.channel.begun => {
+                if let Some(early) = &mut self.channel.early {
+                    *early = if method == 0x35e { Early::Array } else { Early::Indexed };
+                } else if value != 0 {
+                    self.shared
+                        .unknown("a number of vertices outside of a begin and an end".into());
+                }
             }
-            0x585 => self.shared.counts.hollow += 1,
-            0x9b | 0x9d if value != 0 => self.draw(false),
-            0x485 | 0x5f9..=0x5fb => self.draw(false),
-            0x486 | 0x5fc..=0x5fe => self.draw(true),
+            0x35e if value != 0 => {
+                let kind = DrawKind::Array { first: self.register(class, 0x35d), count: value };
+                self.draw(kind, topology, None);
+            }
+            0x5f8 if value != 0 => {
+                let kind = self.indexed(self.register(class, 0x5f7), value, format);
+                self.draw(kind, topology, None);
+            }
+            0x35e | 0x5f8 => {}
+            0x4c1 => {
+                let indices = value.to_le_bytes().map(u32::from);
+                self.channel.inline.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+            }
+            0x57c => {
+                let indices = [value & 0xffff, value >> 16];
+                self.channel.inline.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+            }
+            0x57a => self.channel.inline.extend(value.to_le_bytes()),
+            0x586 => {
+                (self.channel.drawn, self.channel.begun) = (false, true);
+                self.instance(value >> 26 & 3);
+            }
+            0x585 => {
+                self.channel.begun = false;
+                if !self.channel.inline.is_empty() {
+                    let count = self.channel.inline.len() as u32 / 4;
+                    let kind = DrawKind::Inline { format: IndexFormat::U32, count };
+                    self.draw(kind, topology, None);
+                    self.hand_on();
+                    self.channel.inline.clear();
+                }
+                let early = self.channel.early.unwrap_or(Early::Nothing);
+                match early {
+                    _ if self.channel.drawn => {}
+                    Early::Array => {
+                        let first = self.register(class, 0x35d);
+                        let count = self.register(class, 0x35e);
+                        self.draw(DrawKind::Array { first, count }, topology, None);
+                    }
+                    Early::Indexed => {
+                        let first = self.register(class, 0x5f7);
+                        let kind = self.indexed(first, self.register(class, 0x5f8), format);
+                        self.draw(kind, topology, None);
+                    }
+                    Early::Nothing => self.shared.counts.hollow += 1,
+                }
+            }
+            0x9b | 0x9d if value != 0 => {
+                let control = self.register(class, 0x98);
+                self.instance(control >> 5 & 3);
+                let first = self.register(class, usize::from(method) - 1);
+                let kind = match method {
+                    0x9b => self.indexed(first, value, format),
+                    _ => DrawKind::Array { first, count: value },
+                };
+                let instances = if control >> 9 & 1 == 1 { self.register(class, 0x99) } else { 1 };
+                if instances != 0 {
+                    self.draw(kind, control & 15, Some(instances));
+                }
+            }
+            0x485 | 0x486 | 0x5f9..=0x5fe => {
+                let next = method == 0x486 || method >= 0x5fc;
+                self.instance(u32::from(next));
+                let (first, count) = (value & 0xffff, value >> 16 & 0xfff);
+                let kind = match method {
+                    0x485 | 0x486 => DrawKind::Array { first, count },
+                    0x5f9 | 0x5fc => self.indexed(first, count, 2),
+                    0x5fa | 0x5fd => self.indexed(first, count, 1),
+                    _ => self.indexed(first, count, 0),
+                };
+                if count != 0 {
+                    self.draw(kind, value >> 28, None);
+                }
+            }
             0xc1 | 0x48f => {
-                self.draw(false);
-                self.named(class, method);
+                let name = class.names().get(method).unwrap_or_default();
+                self.shared.missing(&format!("draws with {name}"));
             }
             0x674 => {
                 self.shared.counts.clears += 1;
-                self.picture();
+                if self.on() {
+                    let clear = Clear { flags: value, layers: 1 };
+                    self.render(class, None, |renderer, state| renderer.clear(state, &clear));
+                }
             }
-            // Not in the class's header, and from Lichii.
-            0xb2 => self.shared.increment(value & 0xffff),
+            // Counters start again. No call of the renderer says so.
+            0x54c => self.shared.missing("counters that start at zero again"),
+            0x378 => self.wait_for_idle(),
+            0xb2 => self.shared.increment(value & 0xfff),
+            0x904 | 0x90c | 0x914 | 0x91c | 0x924 => {
+                let buffer = (
+                    GpuVa(self.address(class, 0x8e1, 0x8e2)),
+                    self.register(class, 0x8e0) & 0x1_ffff,
+                );
+                let group = usize::from(method - 0x904) / 8;
+                let slot = (value >> 4 & 31) as usize;
+                let buffer = (value & 1 == 1).then_some(buffer);
+                if std::mem::replace(&mut self.channel.constants[group][slot], buffer) != buffer {
+                    self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
+                }
+            }
+            0x141 | 0x142 => self.shared.missing("values of root tables"),
             // Asks the front end's own processor for something, and macros then wait for this register. Lichii's guess.
             0x8c4 => self.channel.registers[class as usize][0xd00] = 1,
             0x8e4..=0x8f3 => {
@@ -1042,12 +1456,18 @@ impl Context<'_> {
         if value & 3 != 0 {
             self.shared.counts.copies += 1;
             let linear = value >> 7 & 3 == 3 && value >> 10 & 1 == 0;
+            let copy = |renderer: &mut dyn Renderer, state: &mut dyn EngineState| {
+                renderer.copy(state, Copy2d::Copy)
+            };
+            let done = self.render(class, None, copy);
             let lines = if value >> 9 & 1 == 1 { self.register(class, 0x107) } else { 1 };
             let from = self.address(class, 0x100, 0x101);
             let to = self.address(class, 0x102, 0x103);
             let pitch = [self.register(class, 0x104), self.register(class, 0x105)]
                 .map(|pitch| i64::from(pitch.cast_signed()));
-            if linear {
+            if done {
+                self.shared.counts.linear += 1;
+            } else if linear {
                 self.shared.counts.linear += 1;
                 let mut bytes = vec![0; self.register(class, 0x106) as usize];
                 for line in 0..i64::from(lines) {
@@ -1058,7 +1478,7 @@ impl Context<'_> {
                     ) {
                         self.shared.unknown("a copy reads where nothing is mapped".into());
                     }
-                    self.shared.write(
+                    self.shared.write_copy(
                         space,
                         to.wrapping_add_signed(line * pitch[1]),
                         &bytes,
@@ -1066,7 +1486,7 @@ impl Context<'_> {
                     );
                 }
             } else {
-                self.shared.missing("copies of images, and fills");
+                self.shared.missing("copies of images, and fills, that the renderer does not do");
             }
         }
         let kind = value >> 3 & 3;
@@ -1129,13 +1549,15 @@ impl qmd::Host for Compute<'_, '_> {
         let words = self.context.shared.read_words(self.context.channel.space, address, 64)?;
         words.try_into().ok()
     }
-    fn launch(&mut self, _: &qmd::Words, work: bool) {
+    fn launch(&mut self, words: &qmd::Words, work: bool) {
         if !work {
             self.context.shared.counts.empty += 1;
             return;
         }
         self.context.shared.counts.dispatches += 1;
-        self.context.shared.missing("compute launches (their writes to memory are not there)");
+        self.context.render(Class::Compute, Some(words), |renderer, state| {
+            renderer.dispatch(state, &Dispatch { qmd: words });
+        });
     }
     fn release(&mut self, it: Release) {
         let size = if it.long { 4 } else { 1 };
@@ -1156,24 +1578,37 @@ impl qmd::Host for Compute<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use nx2_mem::PhysicalMemory;
+    use nx2_types::PAddr;
 
     use super::*;
     use crate::mme::tests::{IDLE, Make};
+    use crate::null::{Call, NullRenderer};
 
     /// Graphics addresses are 0x10_0000 above memory.
     const AT: u32 = 0x10_0000;
 
-    fn gpu() -> Gpu {
+    fn with_calls() -> (Gpu, Arc<Mutex<Vec<Call>>>) {
         let physical = PhysicalMemory::new(0x10_0000);
-        let mut gpu = Gpu::new(Memory { physical, device: None }, 192);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let null =
+            NullRenderer::new(physical.clone(), move |call| record.lock().unwrap().push(call));
+        let memory = Memory { physical, device: None };
+        let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), Box::new(null));
         let mut space = Space::default();
         space.map(GpuVa(AT.into()), 0, 0x10_0000, 0);
         gpu.shared.spaces.insert(1, space);
         for channel in 1..=2 {
             gpu.open(channel, 1);
         }
-        gpu
+        (gpu, calls)
+    }
+
+    fn gpu() -> Gpu {
+        with_calls().0
     }
 
     /// A header that counts up, and its values.
@@ -1250,7 +1685,7 @@ mod tests {
             assert_eq!(gpu.shared.counts.clears, clears / 2);
             list(&mut gpu, 2, &[send(0, 0x1d, &[7 << 8 | 1])]);
         }
-        assert_eq!((gpu.shared.syncpoints[7], gpu.shared.counts.clears), (2, 1));
+        assert_eq!((gpu.shared.syncpoints.value(7), gpu.shared.counts.clears), (2, 1));
     }
 
     #[test]
@@ -1338,6 +1773,178 @@ mod tests {
         assert_eq!(
             [0x3000, 0x3004, 0x3020, 0x4000].map(|at| word(&gpu, at)),
             [0x0403_0201, 5, 0x1413_1211, 3]
+        );
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    /// The draws among the calls, and what counts as changed in each.
+    fn draws(calls: &Mutex<Vec<Call>>) -> Vec<(DrawKind, u32, u32, u32, Dirty)> {
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        let draw = |call| match call {
+            Call::Draw { kind, topology, first_instance, instances, dirty, .. } => {
+                Some((kind, topology, first_instance, instances, dirty))
+            }
+            _ => None,
+        };
+        calls.into_iter().filter_map(draw).collect()
+    }
+
+    #[test]
+    fn each_way_to_draw_reaches_the_renderer() {
+        let (mut gpu, calls) = with_calls();
+        let array = |first, count| DrawKind::Array { first, count };
+        let indexed =
+            |first, count, format| DrawKind::Indexed { first, count, base_vertex: -2, format };
+        let base = send(0, 0x50d, &[-2_i32 as u32, 10]);
+        let begin = |how: u32| send(0, 0x586, &[how << 26 | 5]);
+        let end = || send(0, 0x585, &[0]);
+        list(
+            &mut gpu,
+            1,
+            &[
+                bind(),
+                base,
+                begin(0),
+                send(0, 0x35d, &[3, 6]),
+                end(),
+                send(0, 0x5f6, &[1]),
+                begin(0),
+                send(0, 0x5f7, &[4, 9]),
+                end(),
+                begin(0),
+                send(0, 0x57c, &[2 << 16 | 1]),
+                send(0, 0x57a, &[3]),
+                end(),
+                // Three instances of lines, at once.
+                send(0, 0x98, &[1 << 9 | 1, 3]),
+                send(0, 0x9c, &[7, 8]),
+                // A small draw of indices of 8 bits.
+                send(0, 0x5fb, &[4 << 28 | 3 << 16 | 2]),
+            ],
+        );
+        let drawn: Vec<_> = draws(&calls).into_iter().map(|it| (it.0, it.1, it.2, it.3)).collect();
+        assert_eq!(
+            drawn,
+            [
+                (array(3, 6), 5, 10, 1),
+                (indexed(4, 9, IndexFormat::U16), 5, 10, 1),
+                (DrawKind::Inline { format: IndexFormat::U32, count: 3 }, 5, 10, 1),
+                (array(7, 8), 1, 10, 3),
+                (indexed(2, 3, IndexFormat::U8), 4, 10, 1),
+            ]
+        );
+        list(&mut gpu, 1, &[send(0, 0x453, &[1]), begin(0), send(0, 0x35d, &[0, 2]), end()]);
+        assert_eq!(draws(&calls)[0].0, DrawKind::Mesh { first: 0, count: 2 });
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn the_same_draw_for_the_next_instances_is_one_call() {
+        let (mut gpu, calls) = with_calls();
+        let draw = |how: u32| {
+            [send(0, 0x586, &[how << 26]), send(0, 0x35d, &[0, 3]), send(0, 0x585, &[0])].concat()
+        };
+        // Then a change of the culling between two instances, and a new first instance.
+        let change = send(0, 0x646, &[1]);
+        list(&mut gpu, 1, &[bind(), draw(0), draw(1), draw(1), change, draw(1), draw(0)]);
+        let instances: Vec<_> = draws(&calls).iter().map(|it| (it.2, it.3, it.4)).collect();
+        assert_eq!(instances, [(0, 3, Dirty::ALL), (3, 1, Dirty::RASTERIZER), (0, 1, Dirty(0)),]);
+        assert_eq!((gpu.shared.counts.draws, gpu.shared.counts.repeats), (5, 3));
+    }
+
+    #[test]
+    fn a_condition_in_memory_switches_draws_and_clears_off() {
+        let (mut gpu, calls) = with_calls();
+        let clear = || send(0, 0x674, &[0x3c]);
+        let equal = send(0, 0x554, &[0, AT + 0x100, 3]);
+        list(&mut gpu, 1, &[bind(), equal, clear()]);
+        gpu.shared.memory.physical.write(PAddr(0x110), 1u32);
+        list(&mut gpu, 1, &[clear(), send(0, 0x556, &[4]), clear(), send(0, 0x651, &[2]), clear()]);
+        let clears = |call: &&Call| matches!(call, Call::Clear { .. });
+        assert_eq!(calls.lock().unwrap().iter().filter(clears).count(), 2);
+        assert_eq!((gpu.shared.counts.clears, gpu.shared.counts.off), (4, 2));
+    }
+
+    /// Looks up a constant buffer of each kind, a mapping and a page kind.
+    struct Looks(Arc<Mutex<Vec<Found>>>);
+    type Found = (Option<(GpuVa, u32)>, Option<(PAddr, u64)>, u8);
+
+    impl Looks {
+        fn look(&self, state: &dyn EngineState, stage: crate::ShaderStage) {
+            let bound = state.constant_buffer(stage, 3);
+            assert_eq!(state.constant_buffer(stage, 4), None);
+            let at = GpuVa(u64::from(AT) + 0x10);
+            self.0.lock().unwrap().push((bound, state.translate(at), state.page_kind(at)));
+        }
+    }
+
+    impl Renderer for Looks {
+        fn draw(&mut self, state: &mut dyn EngineState, _: &Draw<'_>) {
+            self.look(state, crate::ShaderStage::Fragment);
+        }
+        fn clear(&mut self, _: &mut dyn EngineState, _: &Clear) {}
+        fn dispatch(&mut self, state: &mut dyn EngineState, _: &Dispatch<'_>) {
+            self.look(state, crate::ShaderStage::Compute);
+        }
+        fn copy(&mut self, _: &mut dyn EngineState, _: Copy2d) -> bool {
+            true
+        }
+        fn inline_write(&mut self, _: PAddr, _: &[u8]) {}
+        fn query(&mut self, _: &Query) {}
+        fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
+            done();
+        }
+        fn wait_for_idle(&mut self) {}
+        fn submit(&mut self) {}
+        fn flush(&mut self, _: PAddr, _: u64) {}
+        fn invalidate(&mut self, _: PAddr, _: u64) {}
+        fn present(
+            &mut self,
+            _: &[crate::Layer],
+            _: &[nx2_types::Fence],
+            _: &dyn Fn(&crate::Layer) -> Option<PAddr>,
+        ) {
+        }
+        fn read_frame(&mut self) -> Option<crate::Frame> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_renderer_finds_constants_and_memory() {
+        let mut gpu = gpu();
+        let found = Arc::new(Mutex::new(Vec::new()));
+        gpu.shared.renderer = Box::new(Looks(found.clone()));
+        gpu.shared.spaces.get_mut(&1).unwrap().set_kind(GpuVa(AT.into()), 0x1000, 6);
+        let mut qmd = vec![0; 64];
+        (qmd[12], qmd[13], qmd[14], qmd[18], qmd[20]) = (4, 1, 1, 0x30, 1 << 3);
+        (qmd[38], qmd[39]) = (0x4000, 0x20 << 19 | 1);
+        // The launch is written by hand, since this renderer writes nothing.
+        put(&gpu, 0x1000, &qmd);
+        list(
+            &mut gpu,
+            1,
+            &[
+                bind(),
+                // The pixel stage uses the group 2, whose slot 3 has a buffer.
+                send(0, 0x804 + 5 * 16, &[2]),
+                send(0, 0x8e0, &[0x100, 1, 0x3000]),
+                send(0, 0x904 + 2 * 8, &[3 << 4 | 1]),
+                send(0, 0x586, &[0]),
+                send(0, 0x35d, &[0, 3]),
+                send(0, 0x585, &[0]),
+                send(1, 0, &[0xc7c0]),
+                send(1, 0xad, &[(AT + 0x1000) >> 8]),
+                send(1, 0xb0, &[3]),
+            ],
+        );
+        let memory = Some((PAddr(0x10), 0xff0));
+        assert_eq!(
+            *found.lock().unwrap(),
+            [
+                (Some((GpuVa(0x1_0000_3000), 0x100)), memory, 6),
+                (Some((GpuVa(0x1_0000_4000), 0x200)), memory, 6),
+            ]
         );
         assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
     }

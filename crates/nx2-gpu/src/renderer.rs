@@ -64,6 +64,15 @@ impl std::ops::BitOr for Dirty {
     }
 }
 
+/// An address space, and how often its mappings changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Mappings {
+    /// The number of the address space. Channels can have different ones.
+    pub space: u32,
+    /// Goes up with each change.
+    pub changes: u64,
+}
+
 /// An engine's registers at the time of a call.
 pub trait EngineState {
     /// All registers of the class, by method number divided by 4. The meaning is in NVIDIA's class headers.
@@ -79,9 +88,8 @@ pub trait EngineState {
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)>;
     /// The kind of the page that `at` is in.
     fn page_kind(&self, at: GpuVa) -> u8;
-    /// Goes up with each change of the address space's mappings. While it is the same, what [`EngineState::translate`] gave
-    /// is still true.
-    fn mapping_changes(&self) -> u64;
+    /// Which mappings hold now. While this is the same, what [`EngineState::translate`] gave is still true.
+    fn mappings(&self) -> Mappings;
 }
 
 /// The size of an index.

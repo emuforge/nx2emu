@@ -1,15 +1,22 @@
 //! Images that are drawn to, by the address of their first byte.
 //!
-//! Not done yet: what guest memory holds is not loaded into a new target, a target is not written back to guest memory,
-//! and memory that is used as two different targets does not carry its content over. The renderer logs each.
+//! A target is loaded from guest memory when it is new, and again when something else than a draw or a clear has written its
+//! bytes.
+//!
+//! Not done yet: a target is not written back to guest memory, and memory that is used as two different targets does not
+//! carry its content over. The renderer logs each.
+
+use std::ops::Range;
 
 use ash::vk;
 use nx2_types::PAddr;
 
+use crate::buffers::Buffers;
 use crate::format;
 use crate::gpu::{Error, Named};
 use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
+use crate::tiles::Tiles;
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +33,8 @@ pub struct Shape {
     pub layers: u32,
     /// It is a volume.
     pub volume: bool,
+    /// How its pixels lie in memory.
+    pub tiles: Tiles,
 }
 
 /// The part of an image that a view shows.
@@ -45,6 +54,10 @@ pub struct Target {
     layout: vk::ImageLayout,
     /// When it was last drawn to, as a count.
     pub drawn: u64,
+    /// Its bytes in memory are newer than the image.
+    stale: bool,
+    /// The image has pixels that memory does not have.
+    pub only_here: bool,
 }
 
 /// All targets.
@@ -61,22 +74,40 @@ pub struct Index(usize);
 /// What happened when a target was looked up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// It was there, and nothing else was drawn over its bytes since.
-    Known,
-    /// It is new, and black.
-    New,
+    /// Nothing else was drawn over its bytes since it was last used.
+    Alone,
     /// Another target was drawn to over some of its bytes since it was last used, or before it was made. Its own pixels
     /// are not what the console has there.
     Alias,
 }
 
 impl Shape {
-    /// The bytes it takes at least. The gaps between blocks are not counted, so an overlap behind the first layer can be
-    /// missed.
-    fn bytes(&self) -> std::ops::Range<u64> {
-        let pixel = u64::from(format::pixel_bytes(self.format, vk::ImageAspectFlags::COLOR));
-        let pixels = u64::from(self.width) * u64::from(self.height) * u64::from(self.layers);
-        self.at.0..self.at.0 + pixels * pixel
+    /// The bytes of a row, without what is between rows.
+    fn row(&self) -> u32 {
+        // In memory a depth of 24 bits with its stencil has 4 bytes, and one of 32 bits 8.
+        let bytes = match self.format {
+            vk::Format::D32_SFLOAT_S8_UINT => 8,
+            vk::Format::S8_UINT => 1,
+            format => format::pixel_bytes(format, vk::ImageAspectFlags::COLOR),
+        };
+        self.width * bytes
+    }
+
+    /// Bytes of one layer, or of the volume.
+    fn layer(&self) -> u64 {
+        let slices = if self.volume { self.layers } else { 1 };
+        self.tiles.size(self.row(), self.height, slices)
+    }
+
+    /// Bytes from one layer to the next.
+    fn step(&self) -> u64 {
+        if self.tiles.layer == 0 { self.layer() } else { self.tiles.layer }
+    }
+
+    /// The bytes it takes in memory.
+    pub fn bytes(&self) -> Range<u64> {
+        let more = if self.volume { 0 } else { u64::from(self.layers) - 1 };
+        self.at.0..self.at.0 + self.step() * more + self.layer()
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -86,7 +117,7 @@ impl Shape {
 }
 
 impl Targets {
-    /// The target of this shape. It counts as drawn to.
+    /// The target of this shape. It counts as drawn to. A new one has nothing yet.
     pub fn get(&mut self, recorder: &mut Recorder, shape: Shape) -> Result<(Index, Found), Error> {
         self.count += 1;
         if let Some(index) = self.list.iter().position(|target| target.shape == shape) {
@@ -94,16 +125,15 @@ impl Targets {
             let newer = |target: &Target| {
                 target.shape != shape && target.drawn > last && target.shape.overlaps(&shape)
             };
-            let found = if self.list.iter().any(newer) { Found::Alias } else { Found::Known };
+            let found = if self.list.iter().any(newer) { Found::Alias } else { Found::Alone };
             return Ok((Index(index), found));
         }
         let alias = self.list.iter().any(|target| target.shape.overlaps(&shape));
         let mut target = Target::new(recorder, shape)?;
         target.drawn = self.count;
         self.list.push(target);
-        let index = self.list.len() - 1;
-        self.list[index].blacken(recorder)?;
-        Ok((Index(index), if alias { Found::Alias } else { Found::New }))
+        let found = if alias { Found::Alias } else { Found::Alone };
+        Ok((Index(self.list.len() - 1), found))
     }
 
     /// The target.
@@ -121,12 +151,17 @@ impl Targets {
             .map(Index)
     }
 
-    /// Whether a target has bytes in the range, as far as [`Shape::bytes`] knows.
-    pub fn touches(&self, at: PAddr, size: u64) -> bool {
-        self.list.iter().any(|target| {
-            let bytes = target.shape.bytes();
-            bytes.start < at.0 + size && at.0 < bytes.end
-        })
+    /// Whether the range has bytes that are newer in a target than in memory.
+    pub fn has_newer(&self, at: PAddr, size: u64) -> bool {
+        let range = at.0..at.0 + size;
+        self.list.iter().any(|target| target.only_here && target.touches(&range))
+    }
+
+    /// Memory of the range was written, and not by drawing.
+    pub fn written(&mut self, range: &Range<u64>) {
+        for target in self.list.iter_mut().filter(|target| target.touches(range)) {
+            target.stale = true;
+        }
     }
 
     /// One layer of the target at an address, for the tests.
@@ -245,7 +280,69 @@ impl Target {
         }
         let (image, part) = image(recorder, &info.flags(flags))?;
         let layout = vk::ImageLayout::UNDEFINED;
-        Ok(Self { shape, image, part, views: Vec::new(), layout, drawn: 0 })
+        let views = Vec::new();
+        Ok(Self { shape, image, part, views, layout, drawn: 0, stale: true, only_here: false })
+    }
+
+    fn touches(&self, range: &Range<u64>) -> bool {
+        let bytes = self.shape.bytes();
+        bytes.start < range.end && range.start < bytes.end
+    }
+
+    /// Whether memory has newer bytes than the image.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// All of it is about to be written, so that nothing has to be loaded.
+    pub fn forget(&mut self) {
+        self.stale = false;
+        self.layout = vk::ImageLayout::UNDEFINED;
+    }
+
+    /// Loads it from memory. It gives `false`, and the image is black when it was new, for a format whose bytes the card
+    /// has in another order.
+    pub fn load(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
+        let Shape { format, width, height, layers, volume, tiles, .. } = self.shape;
+        let aspects = format::aspects(format);
+        self.stale = false;
+        let is_plain = aspects == vk::ImageAspectFlags::COLOR
+            || matches!(format, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT);
+        if !is_plain {
+            if self.layout == vk::ImageLayout::UNDEFINED {
+                self.blacken(recorder)?;
+            }
+            return Ok(false);
+        }
+        self.only_here = false;
+        let (row, bytes) = (self.shape.row(), self.shape.bytes());
+        let mut memory = vec![0; (bytes.end - bytes.start) as usize];
+        buffers.read(recorder, self.shape.at, &mut memory)?;
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        self.set_layout(recorder, layout)?;
+        for layer in 0..layers {
+            let start = if volume { 0 } else { (self.shape.step() * u64::from(layer)) as usize };
+            let from = &memory[start..start + self.shape.layer() as usize];
+            let slice = if volume { layer } else { 0 };
+            let size = u64::from(row) * u64::from(height);
+            let (buffer, offset) =
+                recorder.upload(size, |to| tiles.rows(from, to, row, height, slice))?;
+            let part = vk::ImageSubresourceLayers::default()
+                .aspect_mask(aspects)
+                .base_array_layer(if volume { 0 } else { layer })
+                .layer_count(1);
+            let copy = [vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(part)
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: slice as i32 })
+                .image_extent(vk::Extent3D { width, height, depth: 1 })];
+            let commands = recorder.commands()?;
+            let device = &recorder.gpu.device;
+            // SAFETY: the buffer and the image live until the commands are done, the image is in `layout`, and the buffer
+            // has all rows of this layer from `offset` on.
+            unsafe { device.cmd_copy_buffer_to_image(commands, buffer, self.image, layout, &copy) };
+        }
+        Ok(true)
     }
 
     fn into_garbage(self) -> Garbage {
