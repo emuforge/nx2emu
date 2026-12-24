@@ -1,5 +1,7 @@
 //! `replay`: runs a recording of graphics work and says what was in it.
 
+mod frames;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -7,12 +9,16 @@ use std::path::Path;
 
 use std::sync::{Arc, Mutex};
 
+pub use frames::frames;
 use nx2_gpu::{Call, NullRenderer, Record, Replay, TraceReader};
 
-pub fn replay(file: &Path, strict: bool) -> Result<(), String> {
+fn open(file: &Path) -> Result<TraceReader<BufReader<File>>, String> {
     let open = File::open(file).map_err(|why| format!("{}: {why}", file.display()))?;
-    let mut trace =
-        TraceReader::new(BufReader::with_capacity(1 << 20, open)).map_err(|why| why.to_string())?;
+    TraceReader::new(BufReader::with_capacity(1 << 20, open)).map_err(|why| why.to_string())
+}
+
+pub fn replay(file: &Path, strict: bool) -> Result<(), String> {
+    let mut trace = open(file)?;
     println!("version {}", trace.version());
     // Nothing is drawn. The calls are counted.
     let calls = Arc::new(Mutex::new(BTreeMap::new()));

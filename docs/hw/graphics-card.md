@@ -75,7 +75,7 @@ reading.
 
 ## Compared with Lichii
 
-`cargo run -p nx2-vk --example replay -- TRACE FOLDER [CARD]` writes the pictures of a recording. Lichii's replays put two filters over
+`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. Lichii's replays put two filters over
 theirs (FXAA and ScaleForce). `EDEN_NX2_FRAME_DUMP` gives its targets without them, for frames that draw something, but not for the first
 one. These are the pixels that differ in Lichii's three synthetic recordings, of 36,864, by its dump of frames 1 to 3:
 

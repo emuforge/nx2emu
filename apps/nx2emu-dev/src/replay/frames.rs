@@ -1,17 +1,11 @@
-//! Runs a recording on a card, with the validation layer, and writes each picture that is shown as a PNG.
-//!
-//! `cargo run -p nx2-vk --example replay -- TRACE FOLDER [CARD]`. It prints the renderer's log and the layer's messages.
+//! Draws a recording on a card and writes each picture that is shown as a PNG.
 
-use std::error::Error;
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use nx2_gpu::{
-    Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, Renderer, Replay, TraceReader,
-};
+use nx2_gpu::{Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock, Fence, PAddr};
 use nx2_vk::{Messages, Options, VulkanRenderer};
 
@@ -81,44 +75,45 @@ impl Renderer for Pictures {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let ([trace, folder] | [trace, folder, _]) = &arguments[..] else {
-        return Err("replay TRACE FOLDER [CARD]".into());
-    };
-    let options = Options { card: arguments.get(2).cloned(), validation: true };
-    let mut trace = TraceReader::new(BufReader::new(File::open(trace)?))?;
+/// Runs the recording, with the validation layer where there is one. The renderer's log and the layer's messages are printed.
+pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> Result<(), String> {
+    let mut trace = super::open(file)?;
+    let options = Options { card: card.map(str::to_owned), validation: true };
     let frames = Arc::<Mutex<Vec<Option<Frame>>>>::default();
     let messages = Arc::<Mutex<Vec<Arc<Messages>>>>::default();
     let (pictures, heard) = (frames.clone(), messages.clone());
     let mut replay = Replay::with_renderer(
-        false,
+        strict,
         Box::new(move |memory| {
             let log = Arc::new(|line: &str| println!("{line}"));
             let clock = Arc::new(Watch(Instant::now()));
             let renderer = VulkanRenderer::new(memory.clone(), &options, clock, log)
                 .unwrap_or_else(|why| panic!("{why}"));
-            println!("on {}", renderer.card());
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
             Box::new(Pictures { renderer, frames: pictures.clone() })
         }),
     );
     let result = replay.run(&mut trace, |_| {});
+    super::list("not understood", &replay.gpu.shared.unknown);
     drop(replay);
-    let messages = messages.lock().map_err(|why| why.to_string())?;
-    for line in messages.iter().flat_map(|messages| messages.take()) {
+    for line in messages.lock().map_err(|why| why.to_string())?.iter().flat_map(|all| all.take()) {
         println!("validation: {line}");
     }
-    std::fs::create_dir_all(folder)?;
+    std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     for (number, frame) in frames.lock().map_err(|why| why.to_string())?.iter().enumerate() {
-        let Some(frame) = frame else {
-            println!("picture {number}: nothing is shown");
-            continue;
-        };
-        let file = File::create(Path::new(folder).join(format!("frame-{number:04}.png")))?;
-        let mut picture = png::Encoder::new(file, frame.width, frame.height);
-        picture.set_color(png::ColorType::Rgba);
-        picture.write_header()?.write_image_data(&frame.rgba)?;
+        match frame {
+            Some(frame) => save(&folder.join(format!("frame-{number:04}.png")), frame)?,
+            None => println!("picture {number}: nothing is shown"),
+        }
     }
-    Ok(result?)
+    result
+}
+
+fn save(path: &Path, frame: &Frame) -> Result<(), String> {
+    let say = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+    let file = File::create(path).map_err(|why| say(&why))?;
+    let mut picture = png::Encoder::new(file, frame.width, frame.height);
+    picture.set_color(png::ColorType::Rgba);
+    let mut picture = picture.write_header().map_err(|why| say(&why))?;
+    picture.write_image_data(&frame.rgba).map_err(|why| say(&why))
 }
