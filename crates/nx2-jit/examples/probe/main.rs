@@ -427,7 +427,7 @@ fn main() {
         ["compare", count, ref files @ ..] => {
             let mut sets = vec![("made here", made(count.parse().expect("a number of blocks")))];
             sets.extend(files.iter().map(|file| ("recorded", read_file(file))));
-            ["cranelift", "cranelift-none", "own"].map(check_faults);
+            ["cranelift", "cranelift-none", "own"].iter().for_each(|who| check_faults(who));
             for (name, blocks) in &sets {
                 for who in ["cranelift", "cranelift-none", "own"] {
                     compare(&format!("{name}, {who}"), blocks, &mut translator(who));
