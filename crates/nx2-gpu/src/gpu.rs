@@ -296,6 +296,8 @@ fn first_state(registers: &mut [u32]) {
     for (offset, value) in [(0x37c, 1), (0xfac, 1), (0x15b8, 1), (0x13b0, one), (0x13b4, one)] {
         set(offset, value);
     }
+    // The geometry shader chooses the layer.
+    set(0x15cc, 1 << 16);
     set(0xdac, 0x1b02);
     set(0xdb0, 0x1b02);
 }
@@ -306,6 +308,8 @@ impl Channel {
         // Draws are on until a list switches them off. That it starts so is Lichii's.
         registers[Class::Threed as usize][0x556] = 1;
         first_state(&mut registers[Class::Threed as usize]);
+        // Replaying a register that nobody wrote gives its first value, as in Lichii.
+        let shadow = registers[Class::Threed as usize].clone();
         Self {
             space,
             queue: VecDeque::new(),
@@ -315,7 +319,7 @@ impl Channel {
             parser: Parser::default(),
             bound: [None; 8],
             registers,
-            shadow: vec![0; METHODS],
+            shadow,
             data: vec![0; DATA_WORDS],
             call: None,
             upload: Vec::new(),
@@ -2030,6 +2034,14 @@ mod tests {
         fn read_frame(&mut self) -> Option<crate::Frame> {
             None
         }
+    }
+
+    #[test]
+    fn a_register_that_is_replayed_unwritten_keeps_its_first_value() {
+        let mut gpu = gpu();
+        // Mode 3 puts what was tracked in place of the value that comes.
+        list(&mut gpu, 1, &[bind(), send(0, 0x49, &[3]), send(0, 0x15cc / 4, &[0])]);
+        assert_eq!(gpu.channels[&1].registers[Class::Threed as usize][0x15cc / 4], 1 << 16);
     }
 
     #[test]
