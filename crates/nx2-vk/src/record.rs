@@ -325,19 +325,29 @@ impl Recorder {
         let layouts = [layout];
         let info =
             vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
-        // SAFETY: the pool has room for this many sets with all descriptors that a program can have.
-        let sets = unsafe { self.gpu.device.allocate_descriptor_sets(&info) };
-        Ok(sets.named("vkAllocateDescriptorSets")?[0])
+        // SAFETY: the pool has room for this set, or says that it has not.
+        match unsafe { self.gpu.device.allocate_descriptor_sets(&info) } {
+            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL)
+                if left < SETS =>
+            {
+                self.pool_of_sets = Some((pool, 0));
+                self.set(layout)
+            }
+            sets => Ok(sets.named("vkAllocateDescriptorSets")?[0]),
+        }
     }
 
     fn new_pool(&mut self) -> Result<vk::DescriptorPool, Error> {
         if let Some(pool) = self.idle_pools.pop() {
             return Ok(pool);
         }
-        // A program has at most 18 banks.
-        let sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(SETS * 18)];
+        // More than most programs have. A pool that runs out of one kind is replaced.
+        let sizes = [
+            vk::DescriptorType::UNIFORM_BUFFER,
+            vk::DescriptorType::STORAGE_BUFFER,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        ]
+        .map(|kind| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(SETS * 16));
         let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS).pool_sizes(&sizes);
         // SAFETY: a plain call.
         unsafe { self.gpu.device.create_descriptor_pool(&info, None) }

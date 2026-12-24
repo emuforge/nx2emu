@@ -452,9 +452,7 @@ fn clears_write_the_pixels_channels_and_layers_that_the_registers_name() {
 fn depth_and_stencil_are_cleared_apart_and_by_the_stencil_mask() {
     let (size, layers) = ([19u32, 31], 3);
     let (depth, stencil) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
-    let line =
-        "graphics card: a target with a stencil or 24 bits of depth does not get guest memory yet";
-    each_card(&[line], |bench| {
+    each_card(&[], |bench| {
         println!("24-bit depth: {}", bench.has(vk::Format::D24_UNORM_S8_UINT));
         for (at, number, has_depth, has_stencil) in [
             (0u64, 0x0a, true, false),
@@ -619,41 +617,6 @@ fn what_is_not_supported_is_said_once_and_shows_no_old_picture() {
             bench.renderer.query(&payload(MEMORY - 4, 1));
         }
         assert_eq!(bench.said.lock().unwrap().len(), lines.len());
-    });
-}
-
-#[test]
-fn a_target_knows_when_another_was_drawn_over_its_bytes() {
-    each_card(&[], |bench| {
-        let shape = |at, format, height| Shape {
-            at: PAddr(at),
-            format,
-            width: 64,
-            height,
-            layers: 1,
-            volume: false,
-            tiles: Tiles::default(),
-        };
-        // The second starts inside of the first, and the third right behind it.
-        let first = shape(0, vk::Format::R8G8B8A8_UNORM, 64);
-        let second = shape(0x1000, vk::Format::R16G16B16A16_SFLOAT, 24);
-        let third = shape(0x4000, vk::Format::R8G8B8A8_UNORM, 64);
-        let mut inner = lock(&bench.renderer.inner);
-        let Inner { targets, recorder, .. } = &mut *inner;
-        for (step, (shape, expected)) in [
-            (first, Found::Alone),
-            (third, Found::Alone),
-            (second, Found::Alias),
-            (third, Found::Alone),
-            (first, Found::Alias),
-            (first, Found::Alone),
-            (second, Found::Alias),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(targets.get(recorder, shape).unwrap().1, expected, "step {step}");
-        }
     });
 }
 

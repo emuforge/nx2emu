@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use nx2_gpu::{Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock, Fence, PAddr};
-use nx2_vk::{Messages, Options, VulkanRenderer};
+use nx2_vk::{Messages, Options, Report, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -24,6 +24,13 @@ impl Clock for Watch {
 struct Pictures {
     renderer: VulkanRenderer,
     frames: Arc<Mutex<Vec<Option<Frame>>>>,
+    report: Arc<Mutex<Report>>,
+}
+
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = self.renderer.report();
+    }
 }
 
 impl Renderer for Pictures {
@@ -81,7 +88,8 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
     let options = Options { card: card.map(str::to_owned), validation: true };
     let frames = Arc::<Mutex<Vec<Option<Frame>>>>::default();
     let messages = Arc::<Mutex<Vec<Arc<Messages>>>>::default();
-    let (pictures, heard) = (frames.clone(), messages.clone());
+    let report = Arc::<Mutex<Report>>::default();
+    let (pictures, heard, counts) = (frames.clone(), messages.clone(), report.clone());
     let mut replay = Replay::with_renderer(
         strict,
         Box::new(move |memory| {
@@ -90,12 +98,14 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
             let renderer = VulkanRenderer::new(memory.clone(), &options, clock, log)
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
-            Box::new(Pictures { renderer, frames: pictures.clone() })
+            Box::new(Pictures { renderer, frames: pictures.clone(), report: counts.clone() })
         }),
     );
     let result = replay.run(&mut trace, |_| {});
     super::list("not understood", &replay.gpu.shared.unknown);
     drop(replay);
+    let report = report.lock().map_err(|why| why.to_string())?;
+    print(&report);
     for line in messages.lock().map_err(|why| why.to_string())?.iter().flat_map(|all| all.take()) {
         println!("validation: {line}");
     }
@@ -107,6 +117,17 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
         }
     }
     result
+}
+
+fn print(report: &Report) {
+    println!("draws: {}, launches: {}", report.draws, report.launches);
+    println!("programs that run, and that do not: {:?}", report.programs);
+    for (title, counts) in [("left out", &report.left_out), ("written back", &report.stored)] {
+        println!("{title}: {}", counts.values().sum::<u64>());
+        let mut counts: Vec<_> = counts.iter().collect();
+        counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        counts.into_iter().for_each(|(what, count)| println!("  {count} times {what}"));
+    }
 }
 
 fn save(path: &Path, frame: &Frame) -> Result<(), String> {

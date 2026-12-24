@@ -22,9 +22,11 @@ mod regs;
 mod targets;
 #[cfg(test)]
 mod tests;
+mod textures;
 mod tiles;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ash::vk;
@@ -33,22 +35,23 @@ use nx2_gpu::{
     ShaderStage,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
-use nx2_shader::TexelKind;
-use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr};
+use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
+use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
 
 use buffers::Buffers;
 use clear::{Area, Pipelines};
-use draw::{Draws, Key};
+use draw::{Bound, Draws, Key};
 use fixed::Fixed;
 use format::Colour;
 use gpu::Gpu;
 use memory::Part;
-use programs::{Programs, Scene};
+use programs::{Programs, Scene, Shader};
 use record::{Attachments, Garbage, Recorder};
 use regs::{ClearFlags, Rect, Regs, Surface};
-use targets::{Found, Shape, Targets};
+use targets::{Piece, Shape, Targets, View};
+use textures::{Format, SamplerKey, Table, Texture};
 use tiles::Tiles;
 
 /// Gets a line for each thing that is not supported or went wrong, once for each. It is called with the renderer's lock
@@ -63,6 +66,21 @@ struct Shown {
     height: u32,
 }
 
+/// What was drawn, and what was not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Draws that went to the card.
+    pub draws: u64,
+    /// Compute launches that did.
+    pub launches: u64,
+    /// Why others did not, and how many.
+    pub left_out: BTreeMap<String, u64>,
+    /// How often an image went to guest memory because something else reads its bytes, by the image.
+    pub stored: BTreeMap<String, u64>,
+    /// For each stage: programs that can run, and those that cannot.
+    pub programs: BTreeMap<String, [u64; 2]>,
+}
+
 struct Inner {
     gpu: Arc<Gpu>,
     recorder: Recorder,
@@ -72,6 +90,10 @@ struct Inner {
     programs: Programs,
     draws: Draws,
     shown: Option<Shown>,
+    samplers: HashMap<SamplerKey, vk::Sampler>,
+    /// Commands of the open rendering wrote buffers.
+    stores_wait: bool,
+    report: Report,
     log: Log,
     said: HashSet<String>,
 }
@@ -119,6 +141,9 @@ impl VulkanRenderer {
             programs: Programs::default(),
             draws: Draws::default(),
             shown: None,
+            samplers: HashMap::new(),
+            stores_wait: false,
+            report: Report::default(),
             log,
             said: HashSet::new(),
         };
@@ -149,6 +174,13 @@ impl VulkanRenderer {
     #[must_use]
     pub fn messages(&self) -> Arc<Messages> {
         lock(&self.inner).gpu.messages.clone()
+    }
+
+    /// What was drawn so far, and what was not.
+    #[must_use]
+    pub fn report(&self) -> Report {
+        let inner = lock(&self.inner);
+        Report { programs: inner.programs.counts(), ..inner.report.clone() }
     }
 
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.
@@ -195,14 +227,46 @@ impl Inner {
             self.gpu.check(&error);
             self.say(format!("graphics card: {what}: {error}"));
         }
-        for range in self.buffers.uses() {
-            if self.targets.has_newer(PAddr(range.start), range.end - range.start) {
-                self.say(
-                    "graphics card: memory is read where a target was drawn, and does not have the drawing"
-                        .to_owned(),
-                );
+    }
+
+    /// Runs a part of the work. When it reads what only an image has, that is written back, and it starts again.
+    fn again(&mut self, mut work: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        loop {
+            match work(self) {
+                Err(Error::Drawn(from, to)) => self.bring_back(&(from..to))?,
+                other => return other,
             }
         }
+    }
+
+    /// Writes the images that have something of a range to guest memory.
+    fn bring_back(&mut self, range: &Range<u64>) -> Result<(), Error> {
+        for index in self.targets.newer(range) {
+            self.store(index)?;
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, index: targets::Index) -> Result<(), Error> {
+        self.spread();
+        let target = self.targets.target(index);
+        let shape = target.shape;
+        target.only_here = false;
+        self.buffers.drawn = self.targets.only_here();
+        let target = self.targets.target(index);
+        let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
+        let name = format!(
+            "{:?} of {} x {} at {:#x}",
+            shape.format, shape.width, shape.height, shape.at.0
+        );
+        if is_stored {
+            *self.report.stored.entry(name).or_default() += 1;
+            self.spread();
+            self.targets.target(index).is_current();
+        } else {
+            self.say(format!("graphics card: {name} is not written to guest memory yet"));
+        }
+        Ok(())
     }
 
     fn is_memory(&mut self, what: &str, at: PAddr, size: u64) -> bool {
@@ -220,6 +284,10 @@ impl Inner {
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
             self.draws.close(&self.gpu);
+            for (_, sampler) in self.samplers.drain() {
+                // SAFETY: the card is done with it, and it is in the list once.
+                unsafe { self.gpu.device.destroy_sampler(sampler, None) };
+            }
             self.programs.close(&self.gpu);
         }
     }
@@ -270,7 +338,7 @@ impl Inner {
         if width == 0 || surface.height == 0 {
             return Ok(None);
         }
-        let Some((at, left)) = state.translate(surface.at) else {
+        let Some((at, _)) = state.translate(surface.at) else {
             self.say("graphics card: a target without memory is left out".to_owned());
             return Ok(None);
         };
@@ -281,54 +349,98 @@ impl Inner {
             height: surface.height,
             layers: surface.layers,
             volume: surface.volume,
+            levels: 1,
             tiles: surface.tiles,
-        };
+            low_stencil: surface.format == 0x14,
+            is_exact: true,
+        }
+        .kept_by(&self.gpu, surface.format);
+        let Some(pieces) = self.pieces(state, surface.at, &shape) else { return Ok(None) };
+        let all = all(&shape);
+        Ok(Some(self.shaped(shape, pieces, all)?))
+    }
+
+    /// Where the bytes of an image from a graphics address on are. `None`, with a line in the log, when some are outside of
+    /// main memory.
+    fn pieces(&mut self, state: &dyn EngineState, at: GpuVa, shape: &Shape) -> Option<Vec<Piece>> {
         let bytes = shape.bytes();
         let size = bytes.end - bytes.start;
-        if left < size {
-            self.say("graphics card: a target in several pieces of memory is left out".to_owned());
-            return Ok(None);
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut start = 0;
+        while start < size {
+            let here = at.0 + start;
+            let (place, left) = match state.translate(GpuVa(here)) {
+                Some((place, left)) => (Some(place.0), left),
+                None => (None, PAGE_SIZE - here % PAGE_SIZE),
+            };
+            let left = left.min(size - start);
+            if let Some(place) = place
+                && !self.is_memory("an image", PAddr(place), left)
+            {
+                return None;
+            }
+            match pieces.last_mut() {
+                Some(last) if last.at.map(|at| at + last.size) == place => last.size += left,
+                _ => pieces.push(Piece { start, at: place, size: left }),
+            }
+            start += left;
         }
-        if !self.is_memory("a target", at, size) {
-            return Ok(None);
-        }
-        let all = all(&shape);
-        Ok(Some(self.shaped(shape, all)?))
+        Some(pieces)
     }
 
     /// The target with a shape, up to date unless the next commands write `all` of it.
-    fn shaped(&mut self, shape: Shape, all: bool) -> Result<targets::Index, Error> {
-        let (index, found) = self.targets.get(&mut self.recorder, shape)?;
-        match found {
-            Found::Alone => {}
-            Found::Alias => self.say(
-                "graphics card: memory is used as targets of different shapes, and its content is not carried over"
-                    .to_owned(),
-            ),
-        }
+    fn shaped(
+        &mut self,
+        shape: Shape,
+        pieces: Vec<Piece>,
+        all: bool,
+    ) -> Result<targets::Index, Error> {
+        let index = self.targets.get(&mut self.recorder, shape, pieces)?;
         self.refresh(index, all)?;
         Ok(index)
     }
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
-        self.buffers.look(&self.targets.target(index).shape.bytes());
+        let ranges = self.targets.target(index).ranges();
+        ranges.iter().for_each(|range| self.buffers.look(range));
         self.spread();
+        let mut others: Vec<_> =
+            ranges.iter().flat_map(|range| self.targets.newer(range)).collect();
+        others.retain(|other| *other != index);
+        others.sort_unstable();
+        others.dedup();
+        for other in others {
+            let target = self.targets.target(other);
+            let is_in = |there: Range<u64>| {
+                ranges.iter().any(|range| range.start <= there.start && there.end <= range.end)
+            };
+            if all && target.ranges().into_iter().all(is_in) {
+                // Nobody can see it any more.
+                target.drop_content();
+            } else {
+                self.store(other)?;
+            }
+        }
+        self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         if !target.is_stale() {
             return Ok(());
         }
-        let (was_drawn, shape) = (target.only_here, target.shape);
+        let was_drawn = target.only_here;
         if all {
             target.forget();
-            self.buffers.watch(&shape.bytes());
+            ranges.iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
+        target.only_here = false;
+        self.buffers.drawn = self.targets.only_here();
+        let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
         if !is_loaded {
-            self.buffers.watch(&shape.bytes());
+            ranges.iter().for_each(|range| self.buffers.watch(range));
             self.say(
-                "graphics card: a target with a stencil or 24 bits of depth does not get guest memory yet"
+                "graphics card: a depth of 24 bits that the card keeps in 32 does not get guest memory yet"
                     .to_owned(),
             );
         } else if was_drawn {
@@ -338,6 +450,12 @@ impl Inner {
             );
         }
         Ok(())
+    }
+
+    /// The next commands draw to an image that is up to date.
+    fn drawn_to(&mut self, index: targets::Index) {
+        self.targets.draw_to(index);
+        self.buffers.drawn = self.targets.only_here();
     }
 
     /// The part of a target that a clear writes, or `None` when that is nothing.
@@ -360,7 +478,8 @@ impl Inner {
         let Some(index) = self.target(state, surface, format.image, all)? else { return Ok(()) };
         let target = self.targets.target(index);
         let Some(area) = Self::area(regs, surface, target.shape, clear) else { return Ok(()) };
-        target.only_here = true;
+        self.drawn_to(index);
+        let target = self.targets.target(index);
         let (channels, bits) = (flags.channels(), regs.clear_colour());
         clear::colour(&mut self.recorder, &mut self.pipelines, target, format, area, channels, bits)
     }
@@ -393,7 +512,8 @@ impl Inner {
         let Some(index) = self.target(state, surface, format, all)? else { return Ok(()) };
         let target = self.targets.target(index);
         let Some(area) = Self::area(regs, surface, target.shape, clear) else { return Ok(()) };
-        target.only_here = true;
+        self.drawn_to(index);
+        let target = self.targets.target(index);
         let depth = flags.depth().then(|| regs.clear_depth());
         let stencil = flags.stencil().then(|| regs.clear_stencil());
         clear::depth(&mut self.recorder, &mut self.pipelines, target, area, depth, stencil)
@@ -510,12 +630,24 @@ impl Inner {
             return Ok(None);
         }
         let tiles = Tiles { height: layer.block_height_log2, ..Tiles::default() };
-        let shape = Shape { at, format, width, height, layers: 1, volume: false, tiles };
+        let shape = Shape {
+            at,
+            format,
+            width,
+            height,
+            layers: 1,
+            volume: false,
+            levels: 1,
+            tiles,
+            low_stencil: false,
+            is_exact: true,
+        };
         let bytes = shape.bytes();
         if !self.is_memory("a picture", at, bytes.end - bytes.start) {
             return Ok(None);
         }
-        Ok(Some(self.shaped(shape, false)?))
+        let pieces = vec![Piece { start: 0, at: Some(at.0), size: bytes.end - bytes.start }];
+        Ok(Some(self.shaped(shape, pieces, false)?))
     }
 
     fn draw(&mut self, state: &dyn EngineState, draw: &Draw<'_>) -> Result<(), Error> {
@@ -525,24 +657,24 @@ impl Inner {
         }
         let program = |index: usize| {
             let base = 0x2000 + index * 0x40;
-            (regs.get(base) & 1 != 0).then(|| regs.address(base + 0x14))
+            // The second vertex program is always on.
+            (index == 1 || regs.get(base) & 1 != 0).then(|| regs.address(base + 0x14))
         };
         // The first vertex program, tessellation and geometry.
         if [0, 2, 3, 4].into_iter().any(|index| program(index).is_some()) {
-            self.say(
-                "graphics card: draws with tessellation, geometry or two vertex programs are left out"
-                    .to_owned(),
-            );
-            return Ok(());
+            return self
+                .refuse("tessellation, geometry and two vertex programs are not supported yet");
         }
-        let Some(vertex) = program(1) else {
-            self.say("graphics card: a draw without a vertex program is left out".to_owned());
-            return Ok(());
-        };
+        let Some(vertex) = program(1) else { return Ok(()) };
+        if matches!(draw.kind, DrawKind::Mesh { .. }) {
+            return self.refuse("mesh shaders are not supported yet");
+        }
         if draw.instances == 0 {
             return Ok(());
         }
         self.spread();
+        let merges = self.buffers.merges;
+        let linked = regs.get(0x1234) & 1 != 0;
 
         let count = (regs.get(0x121c) & 0xf).min(8);
         let surfaces: Vec<Option<(Surface, Colour)>> = (0..count)
@@ -551,8 +683,13 @@ impl Inner {
                 Some((surface, self.colour_format(surface.format)?))
             })
             .collect();
-        let mut scene =
-            Scene { state, attributes: [TexelKind::Float; 32], targets: [TexelKind::Float; 8] };
+        let mut scene = Scene {
+            state,
+            attributes: [TexelKind::Float; 32],
+            targets: [TexelKind::Float; 8],
+            sizes: ComputeSizes::default(),
+            linked: regs.get(0x1234) & 1 != 0,
+        };
         for (index, kind) in scene.attributes.iter_mut().enumerate() {
             *kind = draw::kind_of_attribute(regs.get(0x1160 + index * 4));
         }
@@ -599,9 +736,10 @@ impl Inner {
             Err(why) => return self.refuse(&why),
         };
         let mut constants = [Vec::new(), Vec::new()];
+        let mut written = Vec::new();
         for ((bound, shader), (stage, _)) in constants.iter_mut().zip(&shaders).zip(stages) {
             let Some(shader) = shader else { continue };
-            match self.draws.constants(recorder, buffers, state, stage, shader)? {
+            match self.bindings(state, stage, shader, linked, &mut written)? {
                 Ok(found) => *bound = found,
                 Err(why) => return self.refuse(&why),
             }
@@ -651,6 +789,21 @@ impl Inner {
         if area.is_empty() || layers == 0 {
             return Ok(());
         }
+        for &(index, _) in &all {
+            let view = |bound: &Bound| match bound {
+                Bound::Texture(view, _) => Some(*view),
+                _ => None,
+            };
+            let target = self.targets.target(index);
+            if constants.iter().flatten().filter_map(view).any(|view| target.has_view(view)) {
+                return self
+                    .refuse("it reads a texture that it draws to, which is not supported yet");
+            }
+        }
+        // What was given out before buffers became one is out of date.
+        if self.buffers.merges != merges {
+            return Err(Error::Drawn(0, 0));
+        }
         let area = area.vulkan();
         let mut fixed = match Fixed::new(regs, topology, restart, clip.vulkan(), colours.len()) {
             Ok(fixed) => fixed,
@@ -685,8 +838,8 @@ impl Inner {
                     self.say(format!("graphics card: the card cannot blend to {view:?}"));
                 }
             }
+            self.drawn_to(target);
             let target = self.targets.target(target);
-            target.only_here = true;
             key.colours.push(format.view);
             to.colours.push(target.view(
                 &self.recorder,
@@ -696,10 +849,13 @@ impl Inner {
             )?);
         }
         if let Some((target, surface, format)) = depth {
+            self.drawn_to(target);
             let target = self.targets.target(target);
-            target.only_here = true;
             let view = target.view(&self.recorder, format, surface.first_layer, layers)?;
             to.depth = Some((view, format::aspects(format)));
+        }
+        if std::mem::take(&mut self.stores_wait) {
+            self.recorder.full_barrier()?;
         }
         if !self.recorder.is_drawing(&to) {
             for (index, _) in all {
@@ -723,12 +879,291 @@ impl Inner {
             vertices,
             indices,
             draw,
-        )
+        )?;
+        self.report.draws += 1;
+        self.stores_wait = !written.is_empty();
+        for (at, size) in written {
+            self.buffers.written(at, size);
+        }
+        Ok(())
+    }
+
+    /// What a program's resources are at this point. What it can write goes to `written`.
+    fn bindings(
+        &mut self,
+        state: &dyn EngineState,
+        stage: ShaderStage,
+        shader: &Shader,
+        linked: bool,
+        written: &mut Vec<(PAddr, u64)>,
+    ) -> Result<Result<Vec<Bound>, String>, Error> {
+        let mut all = Vec::with_capacity(shader.resources.len());
+        for resource in &shader.resources {
+            let found = match *resource {
+                Resource::ConstantBuffer { bank, size } => {
+                    let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
+                    let part =
+                        self.draws.constant(recorder, buffers, state, stage, (bank, size))?;
+                    part.map(Bound::Uniform)
+                }
+                Resource::StorageBuffer { bank, offset, written: is_written } => {
+                    let place = self.storage(state, stage, bank, offset)?;
+                    match place {
+                        Ok((at, size)) => {
+                            let part = self.buffers.sync(&mut self.recorder, at, size)?;
+                            if is_written {
+                                written.push((at, size));
+                            }
+                            Ok(Bound::Storage((part.0, part.1, size)))
+                        }
+                        Err(why) => Err(why),
+                    }
+                }
+                Resource::Texture { bank, offset, kind, depth, .. } => {
+                    match self.word(state, stage, bank, offset)? {
+                        Some(handle) => self.texture(state, handle, linked, kind, depth)?,
+                        None => Err("a texture without a handle".to_owned()),
+                    }
+                }
+                Resource::Image { .. } => Err("images are not supported yet".to_owned()),
+            };
+            match found {
+                Ok(bound) => all.push(bound),
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        Ok(Ok(all))
+    }
+
+    /// A word of a constant buffer.
+    fn word(
+        &mut self,
+        state: &dyn EngineState,
+        stage: ShaderStage,
+        bank: u32,
+        offset: u32,
+    ) -> Result<Option<u32>, Error> {
+        let Some((at, size)) = state.constant_buffer(stage, bank) else { return Ok(None) };
+        let Some((from, left)) = state.translate(GpuVa(at.0 + u64::from(offset))) else {
+            return Ok(None);
+        };
+        if offset + 4 > size || left < 4 || !self.buffers.has(from, 4) {
+            return Ok(None);
+        }
+        let mut word = [0; 4];
+        self.buffers.read(&mut self.recorder, from, &mut word)?;
+        Ok(Some(u32::from_le_bytes(word)))
+    }
+
+    /// The memory behind a pointer in a constant buffer, from where the program counts.
+    fn storage(
+        &mut self,
+        state: &dyn EngineState,
+        stage: ShaderStage,
+        bank: u32,
+        offset: u32,
+    ) -> Result<Result<(PAddr, u64), String>, Error> {
+        let mut words = [0; 3];
+        for (word, at) in words.iter_mut().zip([offset, offset + 4, offset + 8]) {
+            *word = self.word(state, stage, bank, at)?.unwrap_or(0);
+        }
+        let at = u64::from(words[1]) << 32 | u64::from(words[0]);
+        let more = at % u64::from(self.gpu.host.storage_alignment.max(1));
+        let Some((from, left)) = state.translate(GpuVa(at - more)) else {
+            return Ok(Err("a storage buffer without memory is not supported".to_owned()));
+        };
+        // A guess: the word behind a pointer is the size, as NVN has it. Where it cannot be one, the memory goes on for as long
+        // as it is mapped, up to a limit.
+        const LONGEST: u64 = 1 << 20;
+        let size = match u64::from(words[2]) {
+            size if size != 0 && size + more <= left => size + more,
+            _ => {
+                self.say(
+                    "graphics card: the size of a storage buffer is not known, and 1 MiB at most is taken"
+                        .to_owned(),
+                );
+                left.min(LONGEST)
+            }
+        };
+        let size = (size.next_multiple_of(4)).min(self.gpu.limits.max_storage_buffer_range.into());
+        if !self.buffers.has(from, size) {
+            return Ok(Err("a storage buffer outside of main memory".to_owned()));
+        }
+        Ok(Ok((from, size)))
+    }
+
+    /// The texture and the sampler of a handle, ready to be read.
+    fn texture(
+        &mut self,
+        state: &dyn EngineState,
+        handle: u32,
+        linked: bool,
+        kind: TextureKind,
+        compares: bool,
+    ) -> Result<Result<Bound, String>, Error> {
+        let [texture, sampler] = textures::indices(handle, linked);
+        let mut entry = |table, index| {
+            textures::entry(state, &mut self.recorder, &mut self.buffers, table, index)
+        };
+        let (Some(texture), Some(words)) =
+            (entry(Table::Textures, texture)?, entry(Table::Samplers, sampler)?)
+        else {
+            return Ok(Err("a texture's handle is not in the tables".to_owned()));
+        };
+        let texture = match Texture::new(&texture) {
+            Ok(texture) if texture.kind == kind => texture,
+            Ok(texture) => {
+                return Ok(Err(format!("a texture is {:?} and not {kind:?}", texture.kind)));
+            }
+            Err(why) => return Ok(Err(format!("{why} are not supported"))),
+        };
+        let (image, view, number) = match texture.format {
+            Format::Colour(image, view) => (image, view, 0),
+            Format::Depth(number, _) => match self.gpu.depth_format(number) {
+                Some(format) => (format, format, number),
+                None => return Ok(Err(format!("a texture of depth format {number:#x}"))),
+            },
+        };
+        let needed = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        if !self.gpu.supports(view, needed) {
+            return Ok(Err(format!("the card has no textures of {view:?}")));
+        }
+        let volume = kind == TextureKind::D3;
+        let mut shape = Shape {
+            at: PAddr(0),
+            format: image,
+            width: texture.width,
+            height: texture.height,
+            layers: texture.first_layer + texture.layers,
+            volume,
+            levels: texture.levels,
+            tiles: texture.tiles,
+            low_stencil: number == 0x14,
+            is_exact: true,
+        }
+        .kept_by(&self.gpu, number);
+        let most = if volume {
+            self.gpu.limits.max_image_dimension3_d
+        } else {
+            self.gpu.limits.max_image_dimension2_d
+        };
+        let largest = shape.width.max(shape.height);
+        if largest > most || shape.layers > 2048 || shape.levels > 32 - largest.leading_zeros() {
+            return Ok(Err("a texture is larger or has more levels than there can be".to_owned()));
+        }
+        if texture.tiles.old {
+            self.say(
+                "graphics card: textures have the first Switch's order inside of GOBs, as Lichii reads the headers"
+                    .to_owned(),
+            );
+        }
+        let Some(pieces) = self.pieces(state, texture.at, &shape) else {
+            return Ok(Err("a texture outside of main memory".to_owned()));
+        };
+        match pieces.iter().find_map(|piece| piece.at) {
+            Some(at) => shape.at = PAddr(at),
+            None => self.say(
+                "graphics card: a texture has no memory at all, and reads as zeros".to_owned(),
+            ),
+        }
+        let index = self.shaped(shape, pieces, false)?;
+        let aspects = match texture.format {
+            Format::Colour(..) => vk::ImageAspectFlags::COLOR,
+            Format::Depth(_, true) => vk::ImageAspectFlags::STENCIL,
+            Format::Depth(..) => vk::ImageAspectFlags::DEPTH,
+        };
+        if !format::aspects(image).contains(aspects) {
+            return Ok(Err(format!("a texture without {aspects:?}")));
+        }
+        let view = View {
+            format: view,
+            kind: match kind {
+                TextureKind::D3 => vk::ImageViewType::TYPE_3D,
+                TextureKind::Cube => vk::ImageViewType::CUBE,
+                TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                TextureKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+                _ => vk::ImageViewType::TYPE_2D,
+            },
+            aspects,
+            first_layer: if volume { 0 } else { texture.first_layer },
+            layers: if volume || kind == TextureKind::D2 { 1 } else { texture.layers },
+            first_level: texture.first_level,
+            levels: texture.seen_levels,
+            swizzle: texture.swizzle,
+        };
+        let filters = texture.texels == TexelKind::Float
+            && self.gpu.supports(view.format, vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+        let target = self.targets.target(index);
+        let view = target.look(&self.recorder, view)?;
+        target.set_layout(&mut self.recorder, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        let key = SamplerKey { words, compares, filters };
+        let sampler = match self.samplers.get(&key) {
+            Some(&sampler) => sampler,
+            None => {
+                let (sampler, missing) = textures::sampler(&self.gpu, &key)?;
+                self.samplers.insert(key, sampler);
+                for what in missing {
+                    self.say(format!("graphics card: {what} is not supported yet"));
+                }
+                sampler
+            }
+        };
+        Ok(Ok(Bound::Texture(view, sampler)))
+    }
+
+    fn dispatch(&mut self, state: &dyn EngineState, qmd: &[u32]) -> Result<(), Error> {
+        let word = |at: usize| qmd.get(at).copied().unwrap_or(0);
+        self.spread();
+        let merges = self.buffers.merges;
+        let sizes = ComputeSizes {
+            workgroup: [word(18) >> 16, word(19) & 0xffff, word(19) >> 16],
+            shared: word(17) & 0x3_ffff,
+            local: word(23) & 0xff_ffff,
+        };
+        let grid = [word(12), word(13) & 0xffff, word(14) & 0xffff];
+        let limits = self.gpu.limits;
+        let all: u64 = sizes.workgroup.iter().map(|&size| u64::from(size)).product();
+        if grid.iter().zip(limits.max_compute_work_group_count).any(|(&n, most)| n > most)
+            || sizes.workgroup.iter().zip(limits.max_compute_work_group_size).any(|(&n, m)| n > m)
+            || all > limits.max_compute_work_group_invocations.into()
+            || sizes.shared > limits.max_compute_shared_memory_size
+            || all == 0
+        {
+            return self
+                .refuse(&format!("a launch of {grid:?} groups with {sizes:?} is too large"));
+        }
+        let linked = word(11) >> 30 & 1 != 0;
+        let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
+        let scene = Scene { state, attributes, targets, sizes, linked };
+        let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
+        let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
+        let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {
+            Ok(shader) => shader,
+            Err(why) => return self.refuse(&why),
+        };
+        if shader.needs_subgroup32 && !self.gpu.host.subgroup32 {
+            return self.refuse("a Compute program needs 32 lanes, which the card cannot fix");
+        }
+        let mut written = Vec::new();
+        let bound = match self.bindings(state, stage, &shader, linked, &mut written)? {
+            Ok(bound) => bound,
+            Err(why) => return self.refuse(&why),
+        };
+        if self.buffers.merges != merges {
+            return Err(Error::Drawn(0, 0));
+        }
+        self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
+        self.report.launches += 1;
+        for (at, size) in written {
+            self.buffers.written(at, size);
+        }
+        Ok(())
     }
 
     /// Leaves a draw out, and says why.
     fn refuse(&mut self, why: &str) -> Result<(), Error> {
-        self.say(format!("graphics card: a draw is left out: {why}"));
+        *self.report.left_out.entry(why.to_owned()).or_default() += 1;
+        self.say(format!("graphics card: a draw or launch is left out: {why}"));
         Ok(())
     }
 
@@ -758,24 +1193,25 @@ const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 impl Renderer for VulkanRenderer {
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
-        lock(&self.inner).run("a draw", |inner| inner.draw(state, draw));
+        lock(&self.inner).run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
         let flags = ClearFlags(clear.flags);
         lock(&self.inner).run("a clear", |inner| {
             if flags.channels() != 0 {
-                inner.clear_colour(state, clear)?;
+                inner.again(|inner| inner.clear_colour(state, clear))?;
             }
             if flags.depth() || flags.stencil() {
-                inner.clear_depth(state, clear)?;
+                inner.again(|inner| inner.clear_depth(state, clear))?;
             }
             Ok(())
         });
     }
 
-    fn dispatch(&mut self, _state: &mut dyn EngineState, _dispatch: &Dispatch<'_>) {
-        lock(&self.inner).say("graphics card: compute work is not supported yet".to_owned());
+    fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
+        lock(&self.inner)
+            .run("a launch", |inner| inner.again(|inner| inner.dispatch(state, dispatch.qmd)));
     }
 
     fn copy(&mut self, _state: &mut dyn EngineState, _copy: Copy2d) -> bool {
@@ -787,6 +1223,7 @@ impl Renderer for VulkanRenderer {
             if !inner.is_memory("data of the command list", at, data.len() as u64) {
                 return Ok(());
             }
+            inner.bring_back(&(at.0..at.0 + data.len() as u64))?;
             inner.buffers.write(&mut inner.recorder, at, data)
         });
     }
@@ -814,6 +1251,7 @@ impl Renderer for VulkanRenderer {
             if !inner.is_memory("a payload", query.address, data.len() as u64) {
                 return Ok(());
             }
+            inner.bring_back(&(query.address.0..query.address.0 + data.len() as u64))?;
             inner.buffers.write_later(&mut inner.recorder, query.address, data, time)
         });
     }
@@ -838,9 +1276,7 @@ impl Renderer for VulkanRenderer {
             if size == 0 || !inner.is_memory("a flush", at, size) {
                 return Ok(());
             }
-            if inner.targets.has_newer(at, size) {
-                inner.say("graphics card: a target is not written to guest memory yet".to_owned());
-            }
+            inner.bring_back(&(at.0..at.0 + size))?;
             inner.buffers.flush(&mut inner.recorder, at, size)
         });
     }
@@ -861,7 +1297,9 @@ impl Renderer for VulkanRenderer {
         _fences: &[Fence],
         translate: &dyn Fn(&Layer) -> Option<PAddr>,
     ) {
-        lock(&self.inner).run("showing a picture", |inner| inner.present(layers, translate));
+        lock(&self.inner).run("showing a picture", |inner| {
+            inner.again(|inner| inner.present(layers, translate))
+        });
     }
 
     fn read_frame(&mut self) -> Option<Frame> {

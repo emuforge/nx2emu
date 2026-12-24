@@ -4,6 +4,8 @@
 //! Blocks lie one after another from left to right, and then from top to bottom. The base is Lichii's
 //! `video_core/textures/decoders.cpp`, with the order inside of a GOB that it calls native, that of the Switch 2.
 
+use std::ops::Range;
+
 /// The size of the blocks, and where layers start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Tiles {
@@ -15,20 +17,41 @@ pub struct Tiles {
     pub layer: u64,
     /// Bytes from one row to the next in an image that is not in blocks. 0 when it is in blocks.
     pub pitch: u32,
+    /// The base-2 logarithm of the GOBs that the width of an image in blocks is a multiple of.
+    pub wide: u32,
+    /// The order inside of a GOB is that of the first Switch.
+    pub old: bool,
 }
 
 /// Where a piece of 16 bytes starts in its GOB.
-const fn piece(x: usize, y: usize) -> usize {
+const fn piece(x: usize, y: usize, is_old: bool) -> usize {
     // Bits 5 and 6 are the other way round on the first Switch when they differ.
     let old = (x & 1) << 5 | (x & 2) << 7 | (y & 1) << 4 | (y & 6) << 5;
-    let differ = (old >> 5 ^ old >> 6) & 1;
+    let differ = if is_old { 0 } else { (old >> 5 ^ old >> 6) & 1 };
     old ^ differ << 5 ^ differ << 6
 }
 
 impl Tiles {
+    /// How many GOBs lie side by side.
+    fn gobs(self, row: u32) -> u32 {
+        row.div_ceil(64).next_multiple_of(1 << self.wide)
+    }
+
     fn of_slice(self, row: u32, height: u32) -> u64 {
-        let block = u64::from(row.div_ceil(64)) << (9 + self.height + self.depth);
+        let block = u64::from(self.gobs(row)) << (9 + self.height + self.depth);
         u64::from(height.div_ceil(8 << self.height)) * block
+    }
+
+    /// The blocks of a smaller level of an image that has several, where `height` rows and `slices` slices are left.
+    /// Blocks get smaller as long as half of one holds the level.
+    pub fn level(self, height: u32, slices: u32) -> Self {
+        let less = |mut size: u32, unit: u32, count: u32| {
+            while size > 0 && unit << (size - 1) >= count {
+                size -= 1;
+            }
+            size
+        };
+        Self { height: less(self.height, 8, height), depth: less(self.depth, 1, slices), ..self }
     }
 
     /// Bytes of one layer, which has `slices` slices with `height` rows of `row` bytes.
@@ -42,13 +65,29 @@ impl Tiles {
 
     /// Takes one slice out of a layer, row after row. `from` has [`Tiles::size`] bytes, and `to` has `row` for each row.
     pub fn rows(self, from: &[u8], to: &mut [u8], row: u32, height: u32, slice: u32) {
+        self.runs(row, height, slice, |there, here| {
+            if let Some(bytes) = from.get(there..there + here.len()) {
+                to[here].copy_from_slice(bytes);
+            }
+        });
+    }
+
+    /// The same the other way round: puts the rows of a slice where they are in memory.
+    pub fn put_rows(self, rows: &[u8], memory: &mut [u8], row: u32, height: u32, slice: u32) {
+        self.runs(row, height, slice, |there, here| {
+            if let Some(bytes) = memory.get_mut(there..there + here.len()) {
+                bytes.copy_from_slice(&rows[here]);
+            }
+        });
+    }
+
+    /// The runs of bytes of a slice: where each starts in memory, and its place in the rows.
+    fn runs(self, row: u32, height: u32, slice: u32, mut each: impl FnMut(usize, Range<usize>)) {
         let row = row as usize;
         if self.pitch != 0 {
             let first = slice as usize * height as usize;
-            for (y, out) in to.chunks_exact_mut(row).enumerate() {
-                let at = (first + y) * self.pitch as usize;
-                let there = from.get(at..at + row).unwrap_or(&[]);
-                out[..there.len()].copy_from_slice(there);
+            for y in 0..height as usize {
+                each((first + y) * self.pitch as usize, y * row..(y + 1) * row);
             }
             return;
         }
@@ -56,14 +95,14 @@ impl Tiles {
         let gob = 9 + self.height;
         let first = (slice as usize >> self.depth) * of_slice
             + ((slice as usize & ((1 << self.depth) - 1)) << gob);
-        let across = row.div_ceil(64) << (gob + self.depth);
-        for (y, out) in to.chunks_exact_mut(row).enumerate() {
+        let across = (self.gobs(row as u32) as usize) << (gob + self.depth);
+        for y in 0..height as usize {
             let line = first
                 + (y >> (3 + self.height)) * across
                 + ((y >> 3 & ((1 << self.height) - 1)) << 9);
-            for (x, out) in out.chunks_mut(16).enumerate() {
-                let at = line + ((x >> 2) << (gob + self.depth)) + piece(x & 3, y & 7);
-                out.copy_from_slice(&from[at..at + out.len()]);
+            for x in 0..row.div_ceil(16) {
+                let at = line + ((x >> 2) << (gob + self.depth)) + piece(x & 3, y & 7, self.old);
+                each(at, y * row + x * 16..y * row + (x * 16 + 16).min(row));
             }
         }
     }
@@ -97,7 +136,8 @@ pub mod tests {
         for (row, height, slices, tall, deep) in
             [(256 * 4, 144, 1, 4, 0), (70, 33, 1, 0, 0), (200, 40, 5, 1, 1), (12, 9, 7, 2, 2)]
         {
-            let tiles = Tiles { height: tall, depth: deep, layer: 0, pitch: 0 };
+            let tiles =
+                Tiles { height: tall, depth: deep, layer: 0, pitch: 0, wide: 0, old: false };
             let size = tiles.size(row, height, slices) as usize;
             let (wide, high) = (row as usize, height as usize);
             let last = (0..high)

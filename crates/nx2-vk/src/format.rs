@@ -104,6 +104,29 @@ pub fn depth(number: u32) -> &'static [vk::Format] {
     }
 }
 
+/// The same bytes with colours in sRGB.
+pub fn srgb(format: vk::Format) -> Option<vk::Format> {
+    use vk::Format as F;
+    Some(match format {
+        F::R8G8B8A8_UNORM => F::R8G8B8A8_SRGB,
+        F::B8G8R8A8_UNORM => F::B8G8R8A8_SRGB,
+        F::BC1_RGBA_UNORM_BLOCK => F::BC1_RGBA_SRGB_BLOCK,
+        F::BC2_UNORM_BLOCK => F::BC2_SRGB_BLOCK,
+        F::BC3_UNORM_BLOCK => F::BC3_SRGB_BLOCK,
+        F::BC7_UNORM_BLOCK => F::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
+/// Pixels in a block of a compressed format to each side. 1 for others.
+pub fn block(format: vk::Format) -> u32 {
+    if (vk::Format::BC1_RGB_UNORM_BLOCK..=vk::Format::BC7_SRGB_BLOCK).contains(&format) {
+        4
+    } else {
+        1
+    }
+}
+
 /// The aspects of a format.
 pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
@@ -117,13 +140,21 @@ pub fn aspects(format: vk::Format) -> vk::ImageAspectFlags {
     }
 }
 
-/// Bytes of a pixel of `aspect` when it is copied to a buffer.
+/// Bytes of a pixel, or of a block of a compressed format, of `aspect` when it is copied to a buffer.
 pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
     use vk::Format as F;
     if aspect == vk::ImageAspectFlags::STENCIL {
         return 1;
     }
     match format {
+        F::BC1_RGBA_UNORM_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        F::BC2_UNORM_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK => 16,
         F::R32G32B32A32_SFLOAT | F::R32G32B32A32_SINT | F::R32G32B32A32_UINT => 16,
         F::R16G16B16A16_UNORM
         | F::R16G16B16A16_SNORM
@@ -134,6 +165,7 @@ pub fn pixel_bytes(format: vk::Format, aspect: vk::ImageAspectFlags) -> u32 {
         | F::R32G32_SINT
         | F::R32G32_UINT => 8,
         F::R5G6B5_UNORM_PACK16
+        | F::B5G6R5_UNORM_PACK16
         | F::A1R5G5B5_UNORM_PACK16
         | F::R8G8_UNORM
         | F::R8G8_SNORM

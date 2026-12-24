@@ -46,7 +46,7 @@ struct Features {
 
 impl Features {
     /// Each feature that the renderer needs, by its name.
-    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 25] {
+    fn needed(&mut self) -> [(&mut vk::Bool32, &'static str); 33] {
         let Self { core, v11, v12, v13, clip, dynamic, restart, provoking, divisor, input } = self;
         [
             (&mut core.depth_bias_clamp, "depthBiasClamp"),
@@ -54,8 +54,16 @@ impl Features {
             (&mut core.dual_src_blend, "dualSrcBlend"),
             (&mut core.fill_mode_non_solid, "fillModeNonSolid"),
             (&mut core.full_draw_index_uint32, "fullDrawIndexUint32"),
+            (&mut core.fragment_stores_and_atomics, "fragmentStoresAndAtomics"),
+            (&mut core.image_cube_array, "imageCubeArray"),
             (&mut core.independent_blend, "independentBlend"),
             (&mut core.robust_buffer_access, "robustBufferAccess"),
+            (&mut core.sampler_anisotropy, "samplerAnisotropy"),
+            (&mut core.texture_compression_bc, "textureCompressionBC"),
+            (&mut core.vertex_pipeline_stores_and_atomics, "vertexPipelineStoresAndAtomics"),
+            (&mut v12.sampler_mirror_clamp_to_edge, "samplerMirrorClampToEdge"),
+            (&mut v13.compute_full_subgroups, "computeFullSubgroups"),
+            (&mut v13.subgroup_size_control, "subgroupSizeControl"),
             (&mut v11.shader_draw_parameters, "shaderDrawParameters"),
             (&mut v12.timeline_semaphore, "timelineSemaphore"),
             (&mut v13.dynamic_rendering, "dynamicRendering"),
@@ -115,6 +123,8 @@ pub enum Error {
     },
     /// A call failed.
     Call(&'static str, vk::Result),
+    /// Only an image has what these bytes should be. They have to be written back first, and then it goes on from the start.
+    Drawn(u64, u64),
     /// The card did not finish in time.
     NoAnswer(&'static str),
     /// There is no memory of the kind that is needed.
@@ -149,6 +159,7 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Call(what, why) => write!(f, "{what} failed: {why}"),
+            Self::Drawn(from, to) => write!(f, "only an image has the bytes {from:#x} to {to:#x}"),
             Self::NoAnswer(what) => {
                 write!(f, "the graphics card did not answer in {} s ({what})", LIMIT.as_secs())
             }
@@ -272,6 +283,7 @@ impl Card {
     fn look(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let mut maintenance = vk::PhysicalDeviceMaintenance4Properties::default();
         let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut lanes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: `physical` is of this instance, and the instance is of Vulkan 1.3 (as are the calls below).
@@ -279,6 +291,7 @@ impl Card {
         let new = version >= vk::API_VERSION_1_3;
         if new {
             properties = properties.push_next(&mut maintenance).push_next(&mut floats);
+            properties = properties.push_next(&mut lanes);
         }
         // SAFETY: as above. The chain has only structures that this version knows.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
@@ -353,6 +366,8 @@ impl Card {
             limits,
             max_buffer: maintenance.max_buffer_size,
             host: HostProfile {
+                subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
+                    && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
                 denormals_kept: floats.shader_denorm_preserve_float32 != 0,
                 denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
                 special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
