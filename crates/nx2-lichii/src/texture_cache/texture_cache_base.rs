@@ -24,7 +24,6 @@ use crate::common::slot_vector::SlotVector;
 use crate::common::thread_worker::ThreadWorker;
 use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::fermi_2d;
-use crate::maxwell_3d::Maxwell3D;
 use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
@@ -1094,6 +1093,8 @@ pub struct TextureCache {
     pub(super) minimum_memory: u64,
     pub(super) expected_memory: u64,
     pub(super) critical_memory: u64,
+    /// `runtime.GetMaxScaledExtent()`, which a device does not change.
+    pub(super) max_scaled_extent: u32,
     pub(super) gpu_unswizzle_maxsize: usize,
     pub(super) swizzle_chunk_size: usize,
     pub(super) swizzle_slices_per_batch: u32,

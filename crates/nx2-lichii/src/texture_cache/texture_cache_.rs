@@ -14,22 +14,17 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
-
-use ash::vk;
 
 use crate::buffer_cache::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
 use crate::buffer_cache::nx2_async_readback::{DownloadLanding, RasterizerDownloadArea, Source};
 use crate::buffer_cache::nx2_fast_draw;
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
-use crate::common::alignment::u64::{align_down, align_up};
+use crate::common::alignment::u64::align_up;
 use crate::common::scratch_buffer::ScratchBuffer;
-use crate::common::settings::{
-    self, AstcDecodeMode, GpuUnswizzle, GpuUnswizzleChunk, GpuUnswizzleSize,
-};
+use crate::common::settings::{self, GpuUnswizzle, GpuUnswizzleChunk, GpuUnswizzleSize};
 use crate::common::slot_vector::SlotVector;
 use crate::common::thread_worker::ThreadWorker;
-use crate::compatible_formats::{is_copy_compatible, is_view_compatible};
+use crate::compatible_formats::is_view_compatible;
 use crate::dirty_flags as dirty;
 use crate::fermi_2d;
 use crate::maxwell_3d::{KeplerCompute, Maxwell3D, RtControlMap, SamplerBinding, window_origin};
@@ -38,25 +33,22 @@ use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::renderer_vulkan::vk_texture_cache::{
-    BufferType, Framebuffer, Image, ImageAlloc, ImageView, Runtime, Sampler,
+    BufferType, Image, ImageAlloc, ImageView, Runtime, Sampler,
 };
 use crate::shader_environment::cityhash::city_hash64;
 use crate::surface::{
     self, PixelFormat, SurfaceType, bytes_per_block, get_format_type, is_pixel_format_astc,
-    is_pixel_format_bcn, is_pixel_format_integer, is_pixel_format_srgb,
-    pixel_format_from_depth_format, pixel_format_from_render_target_format,
+    is_pixel_format_bcn, pixel_format_from_render_target_format,
 };
 use crate::texture_cache::attachmentless_render_area::{
     AttachmentlessState, GuestScissor, attachmentless_render_area, next_attachmentless_size,
 };
 use crate::texture_cache::clear_targets::{
-    CLEAR_ANY_SLOT, CLEAR_DEPTH_SLOT, clear_covers_target, clear_writes_first_layer,
-    clear_writes_target,
+    CLEAR_ANY_SLOT, CLEAR_DEPTH_SLOT, clear_writes_first_layer, clear_writes_target,
 };
+use crate::texture_cache::conversion::{get_alias_conversion_format, make_image_copy_layers};
 use crate::texture_cache::descriptor_table::DescriptorTable;
-use crate::texture_cache::dirty_layers::{
-    TakenDirtyLayers, dirty_layer_list, merge_dirty_layers, upload_compact_layers,
-};
+use crate::texture_cache::dirty_layers::{TakenDirtyLayers, dirty_layer_list, upload_compact_layers};
 use crate::texture_cache::eviction_age::{eviction_age, retention_budget};
 use crate::texture_cache::host_memory_limit::host_critical_memory;
 use crate::texture_cache::host_mip_limits::host_mip_level_count;
@@ -72,7 +64,7 @@ use crate::texture_cache::pending_download::{
     RetiredImage, deduplicate_pending_image_downloads, retain_pending_image_downloads,
 };
 use crate::texture_cache::render_targets::RenderTargets;
-use crate::texture_cache::sampled_views::{prepares_image, sampling_changes_image};
+use crate::texture_cache::sampled_views::prepares_image;
 use crate::texture_cache::samples_helper::{num_samples, samples_log2};
 use crate::texture_cache::texture_cache_base::*;
 use crate::texture_cache::types::*;
@@ -83,7 +75,8 @@ use crate::texture_cache::writeback_ranges::{
 };
 use crate::texture_cache::writeback_switches::{any_writeback_on, upload_stale, writeback_default};
 use crate::textures::texture::{
-    TICEntry, TSCEntry, TextureFilter, TextureMipmapFilter, texture_header_index, texture_pair,
+    SwizzleSource, TICEntry, TSCEntry, TextureFilter, TextureMipmapFilter, texture_header_index,
+    texture_pair,
 };
 use crate::vulkan_common::vulkan_wrapper::{log_error, log_warning};
 
@@ -860,6 +853,7 @@ impl TextureCache {
             minimum_memory,
             expected_memory,
             critical_memory,
+            max_scaled_extent: runtime.get_max_scaled_extent(),
             gpu_unswizzle_maxsize,
             swizzle_chunk_size,
             swizzle_slices_per_batch,
@@ -4278,10 +4272,10 @@ impl TextureCache {
         let mut info =
             ImageViewInfo::new(ImageViewType::E2D, view_format, SubresourceRange::default());
         if config.blending == BlendMode::Opaque {
-            info.x_source = SwizzleSource::R as u8;
-            info.y_source = SwizzleSource::G as u8;
-            info.z_source = SwizzleSource::B as u8;
-            info.w_source = SwizzleSource::OneFloat as u8;
+            info.x_source = SwizzleSource::R.0 as u8;
+            info.y_source = SwizzleSource::G.0 as u8;
+            info.z_source = SwizzleSource::B.0 as u8;
+            info.w_source = SwizzleSource::OneFloat.0 as u8;
         }
         let view_id = self.find_or_emplace_image_view(runtime, most_recent, &info);
         Some((view_id, self.slot_images[most_recent].is_rescaled()))
@@ -4966,7 +4960,11 @@ impl TextureCache {
         let discovered_ranges;
         let ranges = if image.dirty_ranges.is_empty() {
             discovered_ranges =
-                crate::nx2::nx2_sparse_data_ranges(image.gpu_addr, image.guest_size_bytes);
+                crate::nx2::nx2_sparse_data_ranges(
+                    &runtime.sparse_regions,
+                    image.gpu_addr,
+                    image.guest_size_bytes,
+                );
             &discovered_ranges
         } else {
             &image.dirty_ranges
@@ -5069,6 +5067,7 @@ impl TextureCache {
             .filter(|&layer| {
                 if image.dirty_layers.is_empty() {
                     !crate::nx2::nx2_sparse_unwritten(
+                        &runtime.sparse_regions,
                         image.gpu_addr + u64::from(layer) * stride,
                         stride,
                     )
@@ -5360,3 +5359,2857 @@ impl TextureCache {
         }
         runtime.upload_image(image, staging, &copies);
     }
+
+    /// Create an image view from a guest descriptor
+    ///
+    /// Left out: the hinted textures of single titles (texture_cache.h:5782-5858, 5874-5880), whose images are looked up in
+    /// the Maxwell GOB order or in the native one by what the GPU wrote there.
+    fn create_image_view(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        raw_config: &TICEntry,
+        retry: &mut bool,
+    ) -> ImageViewId {
+        let native = self.gpu_memory().uses_native_tiling();
+        let config = texture_view_header(raw_config, native);
+        let info = ImageInfo::from_tic(&config);
+        if info.r#type == ImageType::Buffer {
+            let view_info = ImageViewInfo::from_tic(&config, 0);
+            let view = runtime.new_buffer_view(&info, &view_info, config.address());
+            return self.slot_image_views.insert(view);
+        }
+        let layer_offset = u64::from(config.base_layer()) * u64::from(info.layer_stride);
+        let image_gpu_addr = config.address() - layer_offset;
+        let image_id = self.find_or_insert_image(
+            runtime,
+            None,
+            &info,
+            image_gpu_addr,
+            RelaxedOptions::default(),
+            Some(retry),
+        );
+        if !image_id.is_valid() {
+            return NULL_IMAGE_VIEW_ID;
+        }
+        let image = &self.slot_images[image_id];
+        let Some(base) = image.try_find_base(config.address()) else {
+            log_warning!(
+                "No subresource of image {:#x} at {:#x}, dropping the view",
+                image.gpu_addr,
+                config.address()
+            );
+            return NULL_IMAGE_VIEW_ID;
+        };
+        debug_assert!(base.level == 0);
+        let view_info = ImageViewInfo::from_tic(&config, base.layer);
+        let image_view_id = self.find_or_emplace_image_view(runtime, image_id, &view_info);
+        self.slot_image_views[image_view_id].flags |= ImageViewFlagBits::Strong;
+        self.slot_images[image_id].flags |= ImageFlagBits::Strong;
+        image_view_id
+    }
+
+    /// Find or create an image from the given parameters
+    ///
+    /// `maxwell3d` is the bound engine when a clear or a draw looks up its render targets (`JoinImages` reads its registers).
+    fn find_or_insert_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: Option<&Maxwell3D>,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        options: RelaxedOptions,
+        retry: Option<&mut bool>,
+    ) -> ImageId {
+        let mut deferred = false;
+        let image_id =
+            self.find_image_retry(runtime, info, gpu_addr, options, Some(&mut deferred));
+        if image_id.is_valid() {
+            return image_id;
+        }
+        if deferred {
+            if let Some(retry) = retry {
+                *retry = true;
+            }
+            return ImageId::default();
+        }
+        self.insert_image(runtime, maxwell3d, info, gpu_addr, options)
+    }
+
+    /// Find an image from the given parameters
+    fn find_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        options: RelaxedOptions,
+    ) -> ImageId {
+        self.find_image_retry(runtime, info, gpu_addr, options, None)
+    }
+
+    fn find_image_retry(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        options: RelaxedOptions,
+        retry: Option<&mut bool>,
+    ) -> ImageId {
+        let size = calculate_guest_size_in_bytes(info);
+        let Some(cpu_addr) = self.image_cpu_address(gpu_addr, size as usize) else {
+            return ImageId::default();
+        };
+        let uses_native_tiling = self.gpu_memory().uses_native_tiling();
+        if let Some(retry) = retry {
+            if info.maxwell_gob_layout
+                && uses_native_tiling
+                && !self.gob_view_bytes_ready(runtime, cpu_addr, size, false)
+            {
+                *retry = true;
+                // No image, not the null image: NULL_IMAGE_ID is slot 0 and tests true.
+                return ImageId::default();
+            }
+        }
+        let broken_views = runtime.has_broken_texture_view_formats()
+            || (options & RelaxedOptions::ForceBrokenViews).any();
+        let native_bgr = runtime.has_native_bgr();
+        let native_tiling = uses_native_tiling && !info.maxwell_gob_layout;
+        let flexible_formats = (options & RelaxedOptions::Format).any();
+        let mut image_ids: Vec<ImageId> = Vec::new();
+        for existing_image_id in self.images_in_region(cpu_addr, size as usize) {
+            let existing_image = &self.slot_images[existing_image_id];
+            if (existing_image.flags & ImageFlagBits::Remapped).any() {
+                continue;
+            }
+            let existing = &existing_image.info;
+            let matches =
+                if info.r#type == ImageType::Linear || existing.r#type == ImageType::Linear {
+                    let strict_size = (options & RelaxedOptions::Size).none()
+                        && (existing_image.flags & ImageFlagBits::Strong).any();
+                    existing_image.gpu_addr == gpu_addr
+                        && existing.r#type == info.r#type
+                        && existing.pitch == info.pitch
+                        && is_pitch_linear_same_size(existing, info, strict_size)
+                        && is_view_compatible(
+                            existing.format,
+                            info.format,
+                            broken_views,
+                            native_bgr,
+                        )
+                } else {
+                    existing.native_tiling == native_tiling
+                        && is_subresource(
+                            info,
+                            existing_image,
+                            gpu_addr,
+                            options,
+                            broken_views,
+                            native_bgr,
+                        )
+                };
+            if matches {
+                image_ids.push(existing_image_id);
+                if !flexible_formats && existing.format == info.format {
+                    break;
+                }
+            }
+        }
+        self.most_recent_image(&image_ids)
+    }
+
+    /// The end of FindImage and FindDMAImage: the first of the most recently modified ones, as `std::ranges::max_element`
+    /// finds it, or no image.
+    fn most_recent_image(&self, image_ids: &[ImageId]) -> ImageId {
+        let Some(&first) = image_ids.first() else { return ImageId::default() };
+        image_ids[1..].iter().fold(first, |best, &id| {
+            if self.slot_images[id].modification_tick > self.slot_images[best].modification_tick {
+                id
+            } else {
+                best
+            }
+        })
+    }
+
+    /// Return true if the image can be rescaled
+    fn image_can_rescale(&mut self, image_id: ImageId) -> bool {
+        let image = &self.slot_images[image_id];
+        if !image.info.rescaleable || (image.flags & ImageFlagBits::CompactLayers).any() {
+            return false;
+        }
+        let resolution = &settings::values.resolution_info;
+        // Past the device's limits the scaled image is invalid. Ocarina of Time's 12288x12288
+        // sun shadow map is 18432 wide at 1.5x and 24576 at 2x, over AMD's 16384, and drawing
+        // into it hangs the GPU (#1885).
+        if !scaled_image_fits(&image.info, resolution, self.max_scaled_extent) {
+            return false;
+        }
+        if resolution.downscale && !image.info.downscaleable {
+            return false;
+        }
+        if resolution.downscale {
+            let info = &image.info;
+            let levels = host_mip_level_count(
+                info.size.width,
+                info.size.height,
+                info.size.depth,
+                info.resources.levels as u32,
+            );
+            let width = resolution.scale_up(info.size.width);
+            let height = if info.r#type == ImageType::E2D {
+                resolution.scale_up(info.size.height)
+            } else {
+                info.size.height
+            };
+            if host_mip_level_count(width, height, info.size.depth, levels) < levels {
+                return false;
+            }
+        }
+        if (image.flags & (ImageFlagBits::Rescaled | ImageFlagBits::CheckingRescalable)).any() {
+            return true;
+        }
+        if (image.flags & ImageFlagBits::IsRescalable).any() {
+            return true;
+        }
+        let aliases: Vec<ImageId> = image.aliased_images.iter().map(|alias| alias.id).collect();
+        self.slot_images[image_id].flags |= ImageFlagBits::CheckingRescalable;
+        for alias_id in aliases {
+            if !self.image_can_rescale(alias_id) {
+                self.slot_images[image_id].flags &= !ImageFlagBits::CheckingRescalable;
+                return false;
+            }
+        }
+        let image = &mut self.slot_images[image_id];
+        image.flags &= !ImageFlagBits::CheckingRescalable;
+        image.flags |= ImageFlagBits::IsRescalable;
+        true
+    }
+
+    /// Takes the views out of the bound render targets, marking them dirty: whether one was bound.
+    fn unbind_render_target_views(&mut self, views: &[ImageViewId]) -> bool {
+        let mut any_rt_dirty = false;
+        let mut marks = RenderTargetsDirty::default();
+        for &image_view_id in views {
+            for rt in 0..NUM_RT {
+                if self.render_targets.color_buffer_ids[rt] == image_view_id {
+                    self.render_targets.color_buffer_ids[rt] = ImageViewId::default();
+                    marks.color_buffers[rt] = true;
+                    any_rt_dirty = true;
+                }
+            }
+            if self.render_targets.depth_buffer_id == image_view_id {
+                self.render_targets.depth_buffer_id = ImageViewId::default();
+                marks.zeta_buffer = true;
+                any_rt_dirty = true;
+            }
+        }
+        if any_rt_dirty && self.current_channel_id != UNSET_CHANNEL {
+            let dirty = &mut self.channel_state_mut().dirty;
+            for (flag, mark) in dirty.color_buffers.iter_mut().zip(marks.color_buffers) {
+                *flag |= mark;
+            }
+            dirty.zeta_buffer |= marks.zeta_buffer;
+        }
+        any_rt_dirty
+    }
+
+    fn mark_render_targets_flag(&mut self) {
+        if self.current_channel_id != UNSET_CHANNEL {
+            self.channel_state_mut().dirty.render_targets = true;
+        }
+    }
+
+    fn invalidate_scale(&mut self, image_id: ImageId) {
+        // Active views swap out for the new scale: a fast draw delta draw must not keep old ones.
+        nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
+        self.scale_epoch += 1;
+        self.image_structure_serial += 1;
+        let frame_tick = self.frame_tick;
+        let image = &mut self.slot_images[image_id];
+        if image.scale_tick <= frame_tick {
+            image.scale_tick = frame_tick + 1;
+        }
+        let image_view_ids = image.image_view_ids.clone();
+        if !image_view_ids.is_empty() {
+            if self.unbind_render_target_views(&image_view_ids) {
+                self.mark_render_targets_flag();
+            }
+            self.remove_image_view_references(&image_view_ids);
+            self.evict_image_view_tic_slots(&image_view_ids);
+            // Both original and scaled VkImages live until DeleteImage: keep the old scale's
+            // ImageViews and Framebuffers cached in the alternate list instead of destroying and
+            // recreating them on ScaleUp <-> ScaleDown ping-pong.
+            for &image_view_id in &image_view_ids {
+                self.slot_image_views.bump_generation(image_view_id);
+                self.image_view_removal_serial += 1;
+            }
+        }
+        self.has_deleted_images = true;
+        let image: &mut ImageBase = &mut self.slot_images[image_id];
+        std::mem::swap(&mut image.image_view_ids, &mut image.alternate_image_view_ids);
+        std::mem::swap(&mut image.image_view_infos, &mut image.alternate_image_view_infos);
+        self.churn.invalidations += 1;
+    }
+
+    fn get_scaled_image_size_bytes(image: &ImageBase) -> u64 {
+        let resolution = &settings::values.resolution_info;
+        let scale_up = u64::from(resolution.up_scale * resolution.up_scale);
+        let down_shift = resolution.down_shift + resolution.down_shift;
+        let image_size_bytes = image.guest_size_bytes.max(u64::from(image.unswizzled_size_bytes));
+        let tentative_size = (image_size_bytes * scale_up) >> down_shift;
+        align_up(tentative_size, 1024)
+    }
+
+    /// Device memory of an image by its guest and unswizzled sizes, for the cache's total.
+    fn image_memory_bytes(image: &Image) -> u64 {
+        if (image.flags & ImageFlagBits::Unbacked).any() {
+            // No device memory but what BindLayers gave a SparseLayers image: at its full size (GBs
+            // for title 1's sparse terrain images), deleting it would look to the collector like
+            // freeing that much.
+            return image.sparse_bound_bytes();
+        }
+        if (image.flags & ImageFlagBits::CompactLayers).any() {
+            return image.memory_block().size;
+        }
+        let mut tentative_size =
+            image.guest_size_bytes.max(u64::from(image.unswizzled_size_bytes));
+        if (is_pixel_format_astc(image.info.format)
+            && (image.flags & ImageFlagBits::AcceleratedUpload).any())
+            || (image.flags & ImageFlagBits::Converted).any()
+        {
+            tentative_size = surface::transcoded_astc_size(tentative_size, image.info.format);
+        }
+        align_up(tentative_size, 1024)
+    }
+
+    /// Device memory the allocator gave an image, or `image_memory_bytes` where it has none of its own.
+    fn image_allocation_bytes(image: &Image) -> u64 {
+        // ImageMemoryBytes counts ASTC kept as RGBA8 (uneven block mips on AMD) at its BC size. Where
+        // usage comes from the driver, the difference would count as memory that isn't images.
+        let bytes = image.memory_block().size;
+        if bytes != 0 {
+            return bytes;
+        }
+        Self::image_memory_bytes(image)
+    }
+
+    fn queue_async_decode(&mut self, runtime: &mut Runtime<'_>, image_id: ImageId) {
+        let gpu_memory = self.gpu_memory();
+        let image = &mut self.slot_images[image_id];
+        if (image.flags & ImageFlagBits::Converted).none() {
+            log_error!("Unimplemented: an asynchronous decode of an image that is not converted");
+        }
+
+        image.flags |= ImageFlagBits::IsDecoding;
+        self.async_decodes_queued += 1;
+        let decode = Arc::new(AsyncDecodeContext {
+            image_id,
+            data: Mutex::new(AsyncDecodeData::default()),
+            complete: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        self.async_decodes.push(decode.clone());
+
+        let mut local_unswizzle_data_buffer = vec![0; image.unswizzled_size_bytes as usize];
+        self.swizzle_data_buffer.resize_destructive(image.guest_size_bytes as usize);
+        gpu_memory.read_block_unsafe(image.gpu_addr, &mut self.swizzle_data_buffer);
+        let copies = unswizzle_image(
+            &gpu_memory,
+            image.gpu_addr,
+            &image.info,
+            &self.swizzle_data_buffer,
+            &mut local_unswizzle_data_buffer,
+            None,
+            0,
+        );
+        let out_size = map_size_bytes(image) as usize;
+        if (image.flags & ImageFlagBits::ZeroFilled).none() {
+            // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
+            // a new image showed whatever its memory last held, often other textures. Zero blocks
+            // read as opaque black (BC1) or transparent (BC3) instead.
+            image.flags |= ImageFlagBits::ZeroFilled;
+            let mut zero_copies = copies.clone();
+            converted_layout(&image.info, &mut zero_copies);
+            let mut staging = runtime.upload_staging_buffer(out_size, false);
+            staging.mapped_span_mut()[..out_size].fill(0);
+            runtime.upload_image(image, &staging, &zero_copies);
+            runtime.insert_upload_memory_barrier();
+        }
+
+        let info = image.info;
+        self.schedule_async_decode(decode, out_size, copies, info, local_unswizzle_data_buffer);
+    }
+
+    /// Queues the decode of already unswizzled guest data on the decode worker.
+    fn schedule_async_decode(
+        &mut self,
+        decode: Arc<AsyncDecodeContext>,
+        out_size: usize,
+        mut copies: Vec<BufferImageCopy>,
+        info: ImageInfo,
+        input: Vec<u8>,
+    ) {
+        self.texture_decode_worker.queue_work(move |_| {
+            let mut decoded_data = ScratchBuffer::default();
+            decoded_data.resize_destructive(out_size);
+            convert_image(&input, &info, &mut decoded_data, &mut copies);
+
+            let mut data = decode.data.lock().unwrap_or_else(PoisonError::into_inner);
+            data.decoded_data = decoded_data;
+            data.copies = copies;
+            decode.complete.store(true, Ordering::Release);
+        });
+    }
+
+    fn queue_async_unswizzle(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        if (image.flags & ImageFlagBits::IsDecoding).any() {
+            return;
+        }
+
+        image.flags |= ImageFlagBits::IsDecoding;
+
+        self.unswizzle_queue.push_back(PendingUnswizzle {
+            image_id,
+            info: image.info,
+            current_offset: 0,
+            total_size: 0,
+            staging_buffer: None,
+            last_submitted_offset: 0,
+            bytes_per_slice: 0,
+            initialized: false,
+        });
+    }
+
+    fn tick_async_decode(&mut self, runtime: &mut Runtime<'_>) {
+        let mut has_uploads = false;
+        let mut i = 0;
+        while i < self.async_decodes.len() {
+            if !self.async_decodes[i].complete.load(Ordering::Acquire) {
+                i += 1;
+                continue;
+            }
+            let async_decode = self.async_decodes.remove(i);
+            if async_decode.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let image_id = async_decode.image_id;
+            let data = async_decode.data.lock().unwrap_or_else(PoisonError::into_inner);
+            if data.failed {
+                // A newer decode of this image finishes it; otherwise upload it again later.
+                let superseded = self.async_decodes[i..].iter().any(|other| {
+                    other.image_id == image_id && !other.cancelled.load(Ordering::Relaxed)
+                });
+                if !superseded {
+                    let image = &mut self.slot_images[image_id];
+                    image.flags &= !ImageFlagBits::IsDecoding;
+                    image.flags |= ImageFlagBits::CpuModified;
+                    note_sampling_change();
+                    if (image.flags & ImageFlagBits::Tracked).any() {
+                        self.untrack_image(image_id);
+                    }
+                }
+                continue;
+            }
+            let image = &mut self.slot_images[image_id];
+            let map_size = map_size_bytes(image) as usize;
+            if data.decoded_data.len() > map_size {
+                log_error!(
+                    "Async decode of {} bytes for a {}-byte image at {:#x}, dropped",
+                    data.decoded_data.len(),
+                    map_size,
+                    image.gpu_addr
+                );
+                continue;
+            }
+            let mut staging = runtime.upload_staging_buffer(map_size, false);
+            staging.mapped_span_mut()[..data.decoded_data.len()]
+                .copy_from_slice(&data.decoded_data);
+            runtime.upload_image(image, &staging, &data.copies);
+            image.flags &= !ImageFlagBits::IsDecoding;
+            has_uploads = true;
+        }
+        if has_uploads {
+            runtime.insert_upload_memory_barrier();
+        }
+    }
+
+    fn tick_async_unswizzle(&mut self, runtime: &mut Runtime<'_>) {
+        if self.unswizzle_queue.is_empty() {
+            return;
+        }
+
+        if self.current_unswizzle_frame > 0 {
+            self.current_unswizzle_frame -= 1;
+            return;
+        }
+
+        let gpu_memory = self.gpu_memory();
+        let task = self.unswizzle_queue.front_mut().expect("not empty");
+        let image = &mut self.slot_images[task.image_id];
+
+        if !task.initialized {
+            task.total_size = map_size_bytes(image) as usize;
+            task.staging_buffer = Some(runtime.upload_staging_buffer(task.total_size, true));
+
+            let info = &image.info;
+            let bytes_per_block = bytes_per_block(info.format);
+            let width_blocks = info.size.width.div_ceil(4);
+            let height_blocks = info.size.height.div_ceil(4);
+
+            let stride = width_blocks * bytes_per_block;
+            let aligned_height = height_blocks;
+            task.bytes_per_slice = stride as usize * aligned_height as usize;
+            task.last_submitted_offset = 0;
+            task.initialized = true;
+        }
+        let staging_buffer = task.staging_buffer.as_mut().expect("made above");
+
+        // Read data
+        if task.current_offset < task.total_size {
+            let remaining = task.total_size - task.current_offset;
+
+            let mut copy_amount = self.swizzle_chunk_size.min(remaining);
+
+            if remaining > self.swizzle_chunk_size {
+                copy_amount = (copy_amount / task.bytes_per_slice) * task.bytes_per_slice;
+                if copy_amount == 0 {
+                    copy_amount = task.bytes_per_slice;
+                }
+            }
+
+            let offset = task.current_offset;
+            gpu_memory.read_block(
+                &mut |addr, size, which| runtime.flush_region(addr, size, which),
+                image.gpu_addr + offset as u64,
+                &mut staging_buffer.mapped_span_mut()[offset..offset + copy_amount],
+                CacheType::ALL,
+            );
+            task.current_offset += copy_amount;
+        }
+
+        let is_final_batch = task.current_offset >= task.total_size;
+        let bytes_ready = task.current_offset - task.last_submitted_offset;
+        let complete_slices = (bytes_ready / task.bytes_per_slice) as u32;
+
+        if complete_slices >= self.swizzle_slices_per_batch
+            || (is_final_batch && complete_slices > 0)
+        {
+            let z_start = (task.last_submitted_offset / task.bytes_per_slice) as u32;
+            let slices_to_process = complete_slices.min(self.swizzle_slices_per_batch);
+            let z_count = slices_to_process.min(image.info.size.depth.wrapping_sub(z_start));
+
+            if z_count > 0 {
+                let uploads = full_upload_swizzles(&task.info);
+                runtime.accelerate_image_upload(image, staging_buffer, &uploads, z_start, z_count);
+                task.last_submitted_offset += z_count as usize * task.bytes_per_slice;
+            }
+        }
+
+        // Check if complete
+        let slices_submitted = (task.last_submitted_offset / task.bytes_per_slice) as u32;
+        let all_slices_submitted = slices_submitted >= image.info.size.depth;
+
+        if is_final_batch && all_slices_submitted {
+            runtime.free_deferred_staging_buffer(staging_buffer);
+            image.flags &= !ImageFlagBits::IsDecoding;
+            self.unswizzle_queue.pop_front();
+
+            // Wait 4 frames to process the next entry
+            self.current_unswizzle_frame = 4;
+        }
+    }
+
+    fn scale_up(&mut self, runtime: &mut Runtime<'_>, image_id: ImageId) -> bool {
+        let image = &mut self.slot_images[image_id];
+        let has_copy = image.has_scaled();
+        let rescaled = runtime.scale_up_image(image, false);
+        if !has_copy && image.has_scaled() {
+            self.total_used_memory += Self::get_scaled_image_size_bytes(image);
+        }
+        if !rescaled {
+            return false;
+        }
+        self.invalidate_scale(image_id);
+        true
+    }
+
+    fn scale_down(&mut self, runtime: &mut Runtime<'_>, image_id: ImageId) -> bool {
+        if !runtime.scale_down_image(&mut self.slot_images[image_id], false) {
+            return false;
+        }
+        self.invalidate_scale(image_id);
+        true
+    }
+
+    /// The device address of an image's guest memory, or a stand-in fixed by its GPU address where it has none.
+    fn image_cpu_address(&self, gpu_addr: GPUVAddr, size: usize) -> Option<DAddr> {
+        let gpu_memory = self.gpu_memory();
+        if let Some(cpu_addr) = gpu_memory.gpu_to_cpu_address(gpu_addr) {
+            return Some(cpu_addr);
+        }
+        if let Some(cpu_addr) = gpu_memory.gpu_to_cpu_address_size(gpu_addr, size) {
+            return Some(cpu_addr);
+        }
+        // No CPU backing (title 1 renders a bloom chain at GPU 0xf0000-0x15b600): a stand-in address
+        // fixed by the GPU address, at or above ~(1 << 40) so TrackImage skips it. A fresh address per
+        // lookup made every use create another image (thousands a minute, never found again).
+        const STAND_IN_RANGE: GPUVAddr = 1 << 40;
+        if gpu_addr >= STAND_IN_RANGE || size as u64 > STAND_IN_RANGE - gpu_addr - 1 {
+            return None;
+        }
+        Some(!(1u64 << 40) + gpu_addr)
+    }
+
+    /// Create an image from the given parameters
+    fn insert_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: Option<&Maxwell3D>,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        _options: RelaxedOptions,
+    ) -> ImageId {
+        let size = calculate_guest_size_in_bytes(info);
+        let cpu_addr = match self.image_cpu_address(gpu_addr, size as usize) {
+            Some(cpu_addr) => cpu_addr,
+            None => {
+                let fake_addr = !(1u64 << 40) + self.virtual_invalid_space;
+                self.virtual_invalid_space += align_up(size, 32);
+                fake_addr
+            }
+        };
+        let mut storage_info = *info;
+        storage_info.native_tiling =
+            self.gpu_memory().uses_native_tiling() && !info.maxwell_gob_layout;
+        let image_id = self.join_images(runtime, maxwell3d, &storage_info, gpu_addr, cpu_addr);
+        if !image_id.is_valid() {
+            return image_id;
+        }
+        // Using "image.gpu_addr" instead of "gpu_addr" is important because it might be different
+        let image_gpu_addr = self.slot_images[image_id].gpu_addr;
+        let slot_image_allocs = &mut self.slot_image_allocs;
+        let alloc_id = *self
+            .image_allocs_table
+            .entry(image_gpu_addr)
+            .or_insert_with(|| slot_image_allocs.insert(ImageAlloc::default()));
+        self.slot_image_allocs[alloc_id].images.push(image_id);
+        image_id
+    }
+
+    /// The copy from an alias into the new image, as an index of its `aliased_images`, or none when it is skipped.
+    fn join_alias_copy(&self, copy: &JoinCopy, new_image_id: ImageId) -> Option<usize> {
+        if !copy.is_alias {
+            return None;
+        }
+        let overlap = &self.slot_images[copy.id];
+        let new_image = &self.slot_images[new_image_id];
+        if !overlap.is_safe_gpu_copy()
+            || overlap.info.num_samples != new_image.info.num_samples
+            || (((overlap.flags | new_image.flags) & ImageFlagBits::CompactLayers).any()
+                && overlap.info.format != new_image.info.format)
+        {
+            return None;
+        }
+        self.join_alias_indices.get(&copy.id).copied()
+    }
+
+    /// Remove joined images from the cache
+    fn join_images(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: Option<&Maxwell3D>,
+        info: &ImageInfo,
+        mut gpu_addr: GPUVAddr,
+        mut cpu_addr: DAddr,
+    ) -> ImageId {
+        let gpu_memory = self.gpu_memory();
+        let mut new_info = *info;
+        let size_bytes = calculate_guest_size_in_bytes(&new_info) as usize;
+        let broken_views = runtime.has_broken_texture_view_formats();
+        let native_bgr = runtime.has_native_bgr();
+        self.join_overlap_ids.clear();
+        self.join_overlaps_found.clear();
+        self.join_left_aliased_ids.clear();
+        self.join_right_aliased_ids.clear();
+        self.join_ignore_textures.clear();
+        self.join_bad_overlap_ids.clear();
+        self.join_copies_to_do.clear();
+        self.join_alias_indices.clear();
+        let this_is_linear = info.r#type == ImageType::Linear;
+        for overlap_id in self.images_in_region(cpu_addr, size_bytes) {
+            let overlap = &mut self.slot_images[overlap_id];
+            if (overlap.flags & ImageFlagBits::Remapped).any() {
+                self.join_ignore_textures.insert(overlap_id);
+                continue;
+            }
+            let overlap_is_linear = overlap.info.r#type == ImageType::Linear;
+            if this_is_linear != overlap_is_linear {
+                continue;
+            }
+            if this_is_linear && overlap_is_linear {
+                if info.pitch == overlap.info.pitch && gpu_addr == overlap.gpu_addr {
+                    // Alias linear images with the same pitch
+                    self.join_left_aliased_ids.push(overlap_id);
+                }
+                continue;
+            }
+            self.join_overlaps_found.insert(overlap_id);
+            if new_info.native_tiling != overlap.info.native_tiling {
+                self.join_bad_overlap_ids.push(overlap_id);
+                continue;
+            }
+            const STRICT_SIZE: bool = true;
+            let solution = resolve_overlap(
+                &new_info,
+                gpu_addr,
+                cpu_addr,
+                overlap,
+                STRICT_SIZE,
+                broken_views,
+                native_bgr,
+            );
+            if let Some(solution) = solution {
+                gpu_addr = solution.gpu_addr;
+                cpu_addr = solution.cpu_addr;
+                new_info.resources = solution.resources;
+                self.join_overlap_ids.push(overlap_id);
+                self.join_copies_to_do.push(JoinCopy { is_alias: false, id: overlap_id });
+                continue;
+            }
+            let options = RelaxedOptions::Size | RelaxedOptions::Format;
+            let new_image_base = ImageBase::new(&new_info, gpu_addr, cpu_addr);
+            if is_subresource(&new_info, overlap, gpu_addr, options, broken_views, native_bgr) {
+                self.join_left_aliased_ids.push(overlap_id);
+                overlap.flags |= ImageFlagBits::Alias;
+                self.join_copies_to_do.push(JoinCopy { is_alias: true, id: overlap_id });
+            } else if is_subresource(
+                &overlap.info,
+                &new_image_base,
+                overlap.gpu_addr,
+                options,
+                broken_views,
+                native_bgr,
+            ) {
+                self.join_right_aliased_ids.push(overlap_id);
+                overlap.flags |= ImageFlagBits::Alias;
+                self.join_copies_to_do.push(JoinCopy { is_alias: true, id: overlap_id });
+            } else {
+                self.join_bad_overlap_ids.push(overlap_id);
+            }
+        }
+        for overlap_id in self.sparse_images_in_region(gpu_memory.get_id(), gpu_addr, size_bytes) {
+            if self.join_overlaps_found.contains(&overlap_id) {
+                continue;
+            }
+            let overlap = &self.slot_images[overlap_id];
+            if (overlap.flags & ImageFlagBits::Remapped).any() {
+                self.join_ignore_textures.insert(overlap_id);
+            }
+            if overlap.gpu_addr == gpu_addr
+                && overlap.guest_size_bytes == size_bytes as u64
+                && new_info.native_tiling == overlap.info.native_tiling
+            {
+                self.join_ignore_textures.insert(overlap_id);
+            }
+        }
+
+        let mut join_copies_to_do = std::mem::take(&mut self.join_copies_to_do);
+        let mut can_rescale = info.rescaleable;
+        let mut any_rescaled = false;
+        for copy in &join_copies_to_do {
+            if !can_rescale {
+                break;
+            }
+            can_rescale &= self.image_can_rescale(copy.id);
+            any_rescaled |= (self.slot_images[copy.id].flags & ImageFlagBits::Rescaled).any();
+        }
+
+        can_rescale &= any_rescaled;
+
+        for copy in &join_copies_to_do {
+            if can_rescale {
+                self.scale_up(runtime, copy.id);
+            } else {
+                self.scale_down(runtime, copy.id);
+            }
+        }
+
+        // Opaque ASTC goes to BC1 rather than BC3 when it is re-compressed (the Vulkan runtime
+        // decides). The guest data is already there when an image is first used.
+        const MAX_SCAN_BYTES: u64 = 64 * MIB;
+        if is_pixel_format_astc(new_info.format) && runtime.use_opaque_astc_format() {
+            let scan_bytes = calculate_guest_size_in_bytes(&new_info);
+            if scan_bytes <= MAX_SCAN_BYTES {
+                new_info.astc_opaque = astc_gpu_data_looks_opaque(
+                    &gpu_memory,
+                    gpu_addr,
+                    scan_bytes as usize,
+                    &mut self.astc_scan_buffer,
+                );
+                if new_info.astc_opaque {
+                    self.astc_opaque_images += 1;
+                } else {
+                    self.astc_alpha_images += 1;
+                }
+            }
+        }
+        let new_image = runtime.new_image(&new_info, gpu_addr, cpu_addr);
+        let new_image_id = self.slot_images.insert(new_image);
+        self.slot_images[new_image_id].load_tick = self.modification_tick;
+        if self.slot_images[new_image_id].out_of_memory() {
+            // Left out of the cache: lookups see no image (a null view) and make it again once
+            // the collector has freed memory.
+            runtime.destroy_image(self.slot_images.take(new_image_id));
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                log_error!(
+                    "No memory for the {}x{}x{} image at {:#x} (format {:?}); skipping it",
+                    new_info.size.width,
+                    new_info.size.height,
+                    new_info.size.depth,
+                    gpu_addr,
+                    new_info.format
+                );
+            }
+            return ImageId::default();
+        }
+        if can_rescale
+            && (self.slot_images[new_image_id].flags & ImageFlagBits::CompactLayers).any()
+        {
+            can_rescale = false;
+            for copy in &join_copies_to_do {
+                self.scale_down(runtime, copy.id);
+            }
+        }
+
+        let new_image = &mut self.slot_images[new_image_id];
+        new_image.allocation_tick = self.frame_tick;
+        self.images_created += 1;
+        self.churn.created += 1;
+        self.churn.joins += u64::from(!self.join_overlap_ids.is_empty());
+
+        if !gpu_memory.is_continuous_range(new_image.gpu_addr, new_image.guest_size_bytes as usize)
+        {
+            new_image.flags |= ImageFlagBits::NonContiguous;
+            if new_info.is_sparse {
+                new_image.flags |= ImageFlagBits::Sparse;
+            }
+        }
+
+        for overlap_id in std::mem::take(&mut self.join_ignore_textures) {
+            let overlap = &self.slot_images[overlap_id];
+            // Remapped images no longer describe the current guest memory. Discard their GPU
+            // contents rather than downloading them through the replacement mapping.
+            if (overlap.flags & ImageFlagBits::GpuModified).any()
+                && (overlap.flags & ImageFlagBits::Remapped).none()
+            {
+                log_error!("Unimplemented: an ignored overlap that the GPU modified");
+            }
+            if (overlap.flags & ImageFlagBits::Tracked).any() {
+                self.untrack_image(overlap_id);
+            }
+            self.unregister_image(overlap_id);
+            self.delete_image(runtime, overlap_id, false);
+        }
+
+        join_copies_to_do.sort_by_key(|copy| self.slot_images[copy.id].modification_tick);
+
+        for aliased_id in std::mem::take(&mut self.join_right_aliased_ids) {
+            let (new_image, aliased) = self.slot_images.get_two_mut(new_image_id, aliased_id);
+            let alias_index = new_image.aliased_images.len();
+            note_sampling_change();
+            if !add_image_alias(new_image, aliased, new_image_id, aliased_id) {
+                continue;
+            }
+            self.join_alias_indices.insert(aliased_id, alias_index);
+            new_image.flags |= ImageFlagBits::Alias;
+        }
+        for aliased_id in std::mem::take(&mut self.join_left_aliased_ids) {
+            let (new_image, aliased) = self.slot_images.get_two_mut(new_image_id, aliased_id);
+            let alias_index = new_image.aliased_images.len();
+            note_sampling_change();
+            if !add_image_alias(aliased, new_image, aliased_id, new_image_id) {
+                continue;
+            }
+            self.join_alias_indices.insert(aliased_id, alias_index);
+            new_image.flags |= ImageFlagBits::Alias;
+        }
+        for aliased_id in std::mem::take(&mut self.join_bad_overlap_ids) {
+            let (new_image, aliased) = self.slot_images.get_two_mut(new_image_id, aliased_id);
+            aliased.overlapping_images.push(new_image_id);
+            new_image.overlapping_images.push(aliased_id);
+            if aliased.info.resources.levels == 1
+                && aliased.info.block.depth == 0
+                && aliased.overlapping_images.len() > 1
+            {
+                aliased.flags |= ImageFlagBits::BadOverlap;
+            }
+            if new_image.info.resources.levels == 1
+                && new_image.info.block.depth == 0
+                && new_image.overlapping_images.len() > 1
+            {
+                new_image.flags |= ImageFlagBits::BadOverlap;
+            }
+        }
+
+        // Copies run oldest first. When one of them writes the whole image, the upload from guest
+        // memory and the alias copies before it would be overwritten whole: neither is made. Ocarina
+        // of Time resizes a shadow map every frame in parts of Kokiri Forest, at the same address:
+        // each size is a new depth target and a new texture, both copied from older sizes, and their
+        // uploads took up to 17% of the GPU back thread there. Only at 1x: a rescaled copy's extent is
+        // the scaled guest mip size, which can fall short of the host mip (a 5 px wide image at 2x:
+        // host mip 1 is 5 px, the copy 4).
+        let mut first_copy = 0;
+        let mut copied_whole = false;
+        let new_image = &self.slot_images[new_image_id];
+        let can_replace_upload = (!can_rescale || new_image.info.resources.levels == 1)
+            && (new_image.flags & ImageFlagBits::CompactLayers).none();
+        if can_replace_upload {
+            for index in (0..join_copies_to_do.len()).rev() {
+                let Some(aliased) = self.join_alias_copy(&join_copies_to_do[index], new_image_id)
+                else {
+                    continue;
+                };
+                let aliased = &new_image.aliased_images[aliased];
+                if copies_write_whole_image(
+                    new_image,
+                    &self.slot_images[aliased.id],
+                    &aliased.copies,
+                ) {
+                    first_copy = index;
+                    copied_whole = true;
+                    break;
+                }
+            }
+        }
+        // The copies from overlaps the GPU wrote can each write a part of it, together all of it:
+        // Mario Kart World renders each layer of its shadow map and colour arrays as a target of its
+        // own, then samples the array, and the upload under those copies took 13-31 ms an array.
+        if can_replace_upload && !copied_whole && new_info.num_samples == 1 {
+            let slice_count = whole_image_slice_count(&new_info);
+            if slice_count != 0 {
+                let mut written = vec![0u8; slice_count];
+                for copy in &join_copies_to_do {
+                    let overlap = &self.slot_images[copy.id];
+                    if copy.is_alias
+                        || (overlap.flags & ImageFlagBits::GpuModified).none()
+                        || overlap.info.num_samples != 1
+                    {
+                        continue;
+                    }
+                    let base =
+                        new_image.try_find_base(overlap.gpu_addr).expect("the overlap's base");
+                    mark_subresources_written_whole(
+                        new_image,
+                        overlap,
+                        &make_shrink_image_copies(&new_info, &overlap.info, base, 1, 0),
+                        &mut written,
+                    );
+                }
+                copied_whole = written.iter().all(|&whole| whole != 0);
+            }
+        }
+        // A new render target that the clear binding it overwrites whole (every channel, the whole
+        // image) needs no upload from guest memory first: Ocarina of Time creates ~4 such targets a
+        // frame outdoors, and uploading them was ~15% of the GPU back thread.
+        let overwritten_by_clear = self.clearing_render_targets
+            && join_copies_to_do.is_empty()
+            && maxwell3d.is_some_and(|maxwell3d| {
+                self.clear_writes_whole(maxwell3d, &new_info, gpu_addr, CLEAR_ANY_SLOT)
+            });
+        if overwritten_by_clear {
+            // Stays CpuModified: UpdateRenderTargets' PrepareImage drops the upload only when
+            // IsFullClear agrees the clear covers the whole image, and uploads it otherwise. The
+            // clear writes it whole (ClearWritesWhole), so a pooled image is not marked as such any
+            // more. A whole clear that does not land after its invalidate (a view that failed to
+            // create, a clear with no layers or an empty rectangle) leaves the previous pixels, with
+            // or without the pool: not covered.
+            let new_image = &mut self.slot_images[new_image_id];
+            new_image.recycled = false;
+            runtime.transition_image_layout(new_image);
+        } else if copied_whole {
+            // The copies write it whole.
+            let new_image = &mut self.slot_images[new_image_id];
+            new_image.recycled = false;
+            // What RefreshContents does, without the upload.
+            new_image.flags &= !ImageFlagBits::CpuModified;
+            if (new_image.flags & ImageFlagBits::Tracked).none() {
+                self.track_image(new_image_id);
+            }
+            runtime.transition_image_layout(&mut self.slot_images[new_image_id]);
+        } else {
+            if (new_image.flags & ImageFlagBits::CpuModified).any() {
+                self.write_back_bad_overlaps(runtime, new_image_id);
+            }
+            // TODO: Only upload what we need
+            self.refresh_contents(runtime, new_image_id);
+        }
+
+        if can_rescale {
+            self.scale_up(runtime, new_image_id);
+        } else {
+            self.scale_down(runtime, new_image_id);
+        }
+
+        for (index, copy_object) in join_copies_to_do.iter().enumerate() {
+            let overlap_tick = self.slot_images[copy_object.id].modification_tick;
+            if copy_object.is_alias {
+                if index < first_copy {
+                    continue;
+                }
+                let Some(aliased) = self.join_alias_copy(copy_object, new_image_id) else {
+                    continue;
+                };
+                let aliased = self.slot_images[new_image_id].aliased_images[aliased].clone();
+                self.copy_image(runtime, new_image_id, aliased.id, aliased.copies);
+                set_modification_tick(&mut self.slot_images, new_image_id, overlap_tick);
+                continue;
+            }
+            if (self.slot_images[copy_object.id].flags & ImageFlagBits::GpuModified).any() {
+                self.slot_images[new_image_id].flags |= ImageFlagBits::GpuModified;
+                self.arm_image_read_traps(new_image_id);
+                let overlap = &self.slot_images[copy_object.id];
+                let new_image = &self.slot_images[new_image_id];
+                let resolution = &settings::values.resolution_info;
+                let base = new_image.try_find_base(overlap.gpu_addr).expect("the overlap's base");
+                let up_scale = if can_rescale { resolution.up_scale } else { 1 };
+                let down_shift = if can_rescale { resolution.down_shift } else { 0 };
+                let copies = make_shrink_image_copies(
+                    &new_info,
+                    &overlap.info,
+                    base,
+                    up_scale,
+                    down_shift,
+                );
+                if overlap.info.num_samples != new_image.info.num_samples {
+                    runtime.copy_image_msaa(new_image, overlap, &copies);
+                } else {
+                    runtime.copy_image(new_image, overlap, &copies);
+                }
+                set_modification_tick(&mut self.slot_images, new_image_id, overlap_tick);
+            }
+            if (self.slot_images[copy_object.id].flags & ImageFlagBits::Tracked).any() {
+                self.untrack_image(copy_object.id);
+            }
+            self.unregister_image(copy_object.id);
+            self.delete_image(runtime, copy_object.id, false);
+        }
+
+        self.register_image(new_image_id);
+        new_image_id
+    }
+
+    /// `find_image` of GetBlitImages
+    fn find_blit_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        info: &ImageInfo,
+        addr: GPUVAddr,
+        try_options: RelaxedOptions,
+        try_padded: bool,
+        x0: i32,
+        x1: i32,
+    ) -> ImageId {
+        let exact = self.find_image(runtime, info, addr, try_options);
+        if exact.is_valid()
+            || !try_padded
+            || get_format_type(info.format) != SurfaceType::ColorTexture
+        {
+            return exact;
+        }
+        let width = padded_blit_width(info, x0, x1);
+        if width == info.size.width {
+            return ImageId::default();
+        }
+        let mut narrow = *info;
+        narrow.size.width = width;
+        self.find_image(runtime, &narrow, addr, RelaxedOptions::RequireBlockLayout)
+    }
+
+    /// Return a blit image pair from the given guest blit parameters
+    fn get_blit_images(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        dst: &fermi_2d::Surface,
+        src: &fermi_2d::Surface,
+        copy: &fermi_2d::Config,
+    ) -> Option<BlitImages> {
+        let find_options = RelaxedOptions::Samples;
+        let dst_addr = dst.address();
+        let src_addr = src.address();
+        let mut dst_info = ImageInfo::from_fermi_2d(dst);
+        let mut src_info = ImageInfo::from_fermi_2d(src);
+        let can_be_depth_blit =
+            dst_info.format == src_info.format && copy.filter == fermi_2d::Filter::Point;
+        let mut dst_id;
+        let mut src_id;
+        let mut try_options = find_options;
+        if can_be_depth_blit {
+            try_options |= RelaxedOptions::Format;
+        }
+        let try_padded = src_addr != dst_addr
+            && Self::use_padded_target_widths()
+            && copy.filter == fermi_2d::Filter::Point;
+        loop {
+            self.has_deleted_images = false;
+            src_id = self.find_blit_image(
+                runtime,
+                &src_info,
+                src_addr,
+                try_options,
+                try_padded,
+                copy.src_x0,
+                copy.src_x1,
+            );
+            dst_id = self.find_blit_image(
+                runtime,
+                &dst_info,
+                dst_addr,
+                try_options,
+                try_padded,
+                copy.dst_x0,
+                copy.dst_x1,
+            );
+            if !copy.must_accelerate {
+                let gpu_modified = |id: ImageId| {
+                    id.is_valid()
+                        && (self.slot_images[id].flags & ImageFlagBits::GpuModified).any()
+                };
+                if !gpu_modified(src_id) && !gpu_modified(dst_id) {
+                    return None;
+                }
+            }
+            // C++ leaves this block with `continue` and `break`, which both go to the loop's condition.
+            'body: {
+                if src_id.is_valid() && self.slot_images[src_id].info.num_samples > 1 {
+                    let find_options = find_options | RelaxedOptions::ForceBrokenViews;
+                    src_id = self.find_or_insert_image(
+                        runtime,
+                        None,
+                        &src_info,
+                        src_addr,
+                        find_options,
+                        None,
+                    );
+                    dst_id = self.find_or_insert_image(
+                        runtime,
+                        None,
+                        &dst_info,
+                        dst_addr,
+                        find_options,
+                        None,
+                    );
+                    break 'body;
+                }
+                if can_be_depth_blit {
+                    let image_base = |id: ImageId| -> Option<&ImageBase> {
+                        if id.is_valid() { Some(&self.slot_images[id]) } else { None }
+                    };
+                    deduce_blit_images(
+                        &mut dst_info,
+                        &mut src_info,
+                        image_base(dst_id),
+                        image_base(src_id),
+                    );
+                    if get_format_type(dst_info.format) != get_format_type(src_info.format) {
+                        break 'body;
+                    }
+                }
+                if !src_id.is_valid() {
+                    src_id = self.insert_image(
+                        runtime,
+                        None,
+                        &src_info,
+                        src_addr,
+                        RelaxedOptions::default(),
+                    );
+                }
+                if !dst_id.is_valid() {
+                    dst_id = self.insert_image(
+                        runtime,
+                        None,
+                        &dst_info,
+                        dst_addr,
+                        RelaxedOptions::default(),
+                    );
+                }
+            }
+            if !self.has_deleted_images {
+                break;
+            }
+        }
+        if !src_id.is_valid() || !dst_id.is_valid() {
+            return None;
+        }
+        let src_image = &self.slot_images[src_id];
+        let dst_image = &self.slot_images[dst_id];
+        if ((src_image.flags | dst_image.flags) & ImageFlagBits::CompactLayers).any() {
+            return None;
+        }
+        let native_bgr = runtime.has_native_bgr();
+        if get_format_type(dst_info.format) != get_format_type(dst_image.info.format)
+            || get_format_type(src_info.format) != get_format_type(src_image.info.format)
+            || !is_view_compatible(dst_info.format, dst_image.info.format, false, native_bgr)
+            || !is_view_compatible(src_info.format, src_image.info.format, false, native_bgr)
+        {
+            // Make sure the images match the expected format.
+            loop {
+                self.has_deleted_images = false;
+                let options = RelaxedOptions::default();
+                src_id =
+                    self.find_or_insert_image(runtime, None, &src_info, src_addr, options, None);
+                dst_id =
+                    self.find_or_insert_image(runtime, None, &dst_info, dst_addr, options, None);
+                if !self.has_deleted_images {
+                    break;
+                }
+            }
+            if !src_id.is_valid() || !dst_id.is_valid() {
+                return None;
+            }
+            if ((self.slot_images[src_id].flags | self.slot_images[dst_id].flags)
+                & ImageFlagBits::CompactLayers)
+                .any()
+            {
+                return None;
+            }
+        }
+        Some(BlitImages {
+            dst_id,
+            src_id,
+            dst_format: dst_info.format,
+            src_format: src_info.format,
+        })
+    }
+
+    fn find_dma_image(
+        &mut self,
+        _runtime: &mut Runtime<'_>,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+    ) -> ImageId {
+        let size = calculate_guest_size_in_bytes(info) as usize;
+        let Some(cpu_addr) = self.image_cpu_address(gpu_addr, size) else {
+            return ImageId::default();
+        };
+        for existing_image_id in self.images_in_region(cpu_addr, size) {
+            let existing_image = &self.slot_images[existing_image_id];
+            let excluded = ImageFlagBits::Remapped | ImageFlagBits::CompactLayers;
+            if (existing_image.flags & excluded).any() {
+                continue;
+            }
+            let existing = &existing_image.info;
+            if info.r#type == ImageType::Linear || existing.r#type == ImageType::Linear {
+                let strict_size = (existing_image.flags & ImageFlagBits::Strong).any();
+                if existing_image.gpu_addr == gpu_addr
+                    && existing.r#type == info.r#type
+                    && existing.pitch == info.pitch
+                    && is_pitch_linear_same_size(existing, info, strict_size)
+                    && is_view_compatible(existing.format, info.format, false, true)
+                {
+                    return existing_image_id;
+                }
+            } else if is_sub_copy(info, existing_image, gpu_addr) {
+                return existing_image_id;
+            }
+        }
+        ImageId::default()
+    }
+
+    /// Prepare an image for a DMA copy: the level and layer at `base_addr`.
+    fn prepare_dma_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        dst_id: ImageId,
+        base_addr: GPUVAddr,
+        mark_as_modified: bool,
+    ) -> (u32, u32) {
+        // As in BlitImage: land a parked deferred clear before the DMA write, but only when the
+        // write happens (mark_as_modified); a read-only access writes nothing.
+        if mark_as_modified {
+            runtime.flush_deferred_clear();
+        }
+        let base = self.slot_images[dst_id].try_find_base(base_addr);
+        self.prepare_image(runtime, dst_id, mark_as_modified, false);
+        self.touch_image(dst_id);
+        let base = base.expect("dma_image_id found it");
+        (base.level as u32, base.layer as u32)
+    }
+
+    /// Marks the image as used in this frame.
+    fn touch_image(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        if image.last_lru_tick != self.frame_tick {
+            image.last_lru_tick = self.frame_tick;
+            self.lru_cache.touch(image.lru_index, self.frame_tick);
+        }
+    }
+
+    /// Find or create a sampler from a guest descriptor sampler
+    fn find_sampler(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        config: &TSCEntry,
+        _compute: bool,
+    ) -> SamplerId {
+        if config.raw.iter().all(|&value| value == 0) {
+            return NULL_SAMPLER_ID;
+        }
+        if let Some(&id) = self.channel_state().samplers.get(config) {
+            return id;
+        }
+        let id = self.slot_samplers.insert(runtime.new_sampler(config));
+        self.channel_state_mut().samplers.insert(*config, id);
+        id
+    }
+
+    /// Find or create an image view for the given color buffer index
+    fn find_color_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        index: usize,
+    ) -> ImageViewId {
+        let mut pending = PendingRenderTarget::default();
+        let cached = self.find_color_buffer_pending(runtime, maxwell3d, index, &mut pending);
+        if cached.is_valid() {
+            return cached;
+        }
+        if pending.image_id.is_valid() {
+            self.finalize_pending_render_target(runtime, &pending)
+        } else {
+            ImageViewId::default()
+        }
+    }
+
+    fn find_color_buffer_pending(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        index: usize,
+        pending: &mut PendingRenderTarget,
+    ) -> ImageViewId {
+        let regs = &maxwell3d.regs;
+        if index >= regs.rt_control.count() as usize {
+            return ImageViewId::default();
+        }
+        let rt = &regs.rt[index];
+        let gpu_addr = rt.address();
+        if gpu_addr == 0 {
+            return ImageViewId::default();
+        }
+        if rt.format == nx2_gpu::formats::RenderTargetFormat::NONE {
+            return ImageViewId::default();
+        }
+        let mut info = ImageInfo::from_render_target(rt, regs.anti_alias_samples_mode);
+        self.clip_padded_target(maxwell3d, &mut info);
+        self.find_render_target_pending(runtime, maxwell3d, &info, gpu_addr, pending)
+    }
+
+    /// Whether render targets padded to whole GOBs are looked up at their clip's width: in one title
+    /// (texture_cache.h:6982-6985), which is left out.
+    const fn use_padded_target_widths() -> bool {
+        false
+    }
+
+    fn clip_padded_target(&self, maxwell3d: &Maxwell3D, info: &mut ImageInfo) {
+        if !Self::use_padded_target_widths() {
+            return;
+        }
+        let clip = &maxwell3d.regs.surface_clip;
+        info.size.width = padded_target_width(info, clip.x() + clip.width());
+    }
+
+    /// Find or create an image view for the depth buffer
+    fn find_depth_buffer(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+    ) -> ImageViewId {
+        let mut pending = PendingRenderTarget::default();
+        let cached = self.find_depth_buffer_pending(runtime, maxwell3d, &mut pending);
+        if cached.is_valid() {
+            return cached;
+        }
+        if pending.image_id.is_valid() {
+            self.finalize_pending_render_target(runtime, &pending)
+        } else {
+            ImageViewId::default()
+        }
+    }
+
+    fn find_depth_buffer_pending(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        pending: &mut PendingRenderTarget,
+    ) -> ImageViewId {
+        let regs = &maxwell3d.regs;
+        self.depth_target_padded = false;
+        if regs.zeta_enable == 0 {
+            return ImageViewId::default();
+        }
+        let gpu_addr = regs.zeta.address();
+        if gpu_addr == 0 {
+            return ImageViewId::default();
+        }
+        let mut info =
+            ImageInfo::from_zeta(&regs.zeta, &regs.zeta_size, regs.anti_alias_samples_mode);
+        self.depth_target_padded = is_padded_square(&info);
+        // Ocarina of Time draws its shadow maps into depth targets padded to whole GOBs (800x793) and
+        // samples them as the square texture they are (793x793). The padding is not part of the
+        // image: the surface clip bounds rendering, so a clip inside the square never reaches it.
+        // One image then serves both, instead of two with a copy for each new size.
+        let clip_right = regs.surface_clip.x() + regs.surface_clip.width();
+        if self.depth_target_padded && clip_right <= info.size.height {
+            info.size.width = info.size.height;
+        } else if !self.depth_target_padded {
+            self.clip_padded_target(maxwell3d, &mut info);
+        }
+        self.find_render_target_pending(runtime, maxwell3d, &info, gpu_addr, pending)
+    }
+
+    fn find_render_target_pending(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        pending: &mut PendingRenderTarget,
+    ) -> ImageViewId {
+        const MAX_RENDER_TARGET_SIZE: u32 = 32768;
+        const MAX_RENDER_TARGET_LAYERS: i32 = 2048;
+        if info.size.width == 0
+            || info.size.height == 0
+            || info.size.width > MAX_RENDER_TARGET_SIZE
+            || info.size.height > MAX_RENDER_TARGET_SIZE
+            || info.resources.layers > MAX_RENDER_TARGET_LAYERS
+        {
+            log_error!(
+                "Ignoring {}x{} render target with {} layers at {:#x}",
+                info.size.width,
+                info.size.height,
+                info.resources.layers,
+                gpu_addr
+            );
+            return ImageViewId::default();
+        }
+        let gpu_memory = self.gpu_memory();
+        let host_serial = gpu_memory.host_pointer_serial();
+        let uses_native_tiling = gpu_memory.uses_native_tiling();
+        let rt_layer_override = self.active_rt_layer_override;
+        let rt_cache_idx = (((gpu_addr >> 8)
+            ^ (gpu_addr >> 16)
+            ^ ((info.format as u64) << 3)
+            ^ (((rt_layer_override + 1) as i64 as u64) << 7))
+            & (RENDER_TARGET_VIEW_CACHE_SIZE as u64 - 1)) as usize;
+        let cached = &self.rt_view_cache[rt_cache_idx];
+        if cached.view_id.is_valid()
+            && cached.gpu_memory == Some(gpu_memory.get_id())
+            && cached.host_serial == host_serial
+            && cached.structure_serial == self.image_structure_serial
+            && cached.view_removal_serial == self.image_view_removal_serial
+            && cached.gpu_addr == gpu_addr
+            && cached.format == info.format
+            && cached.r#type == info.r#type
+            && cached.resources == info.resources
+            && cached.size == info.size
+            && (if info.r#type == ImageType::Linear {
+                cached.pitch == info.pitch
+            } else {
+                cached.block == info.block
+            })
+            && cached.layer_stride == info.layer_stride
+            && cached.num_samples == info.num_samples
+            && cached.tile_width_spacing == info.tile_width_spacing
+            && cached.rt_layer_override == rt_layer_override
+            && cached.uses_native_tiling == uses_native_tiling
+            && cached.maxwell_gob_layout == info.maxwell_gob_layout
+            && cached.rescaleable == info.rescaleable
+            && cached.downscaleable == info.downscaleable
+        {
+            let cached_view = &self.slot_image_views[cached.view_id];
+            let cached_image = &self.slot_images[cached_view.image_id];
+            let excluded = ImageFlagBits::Remapped | ImageFlagBits::CompactLayers;
+            if (cached_image.flags & excluded).none()
+                && cached_image.aliased_images.is_empty()
+                && cached_image.overlapping_images.is_empty()
+            {
+                return cached.view_id;
+            }
+        }
+        let mut image_id;
+        let mut delete_state = self.has_deleted_images;
+        loop {
+            self.has_deleted_images = false;
+            image_id = self.find_or_insert_image(
+                runtime,
+                Some(maxwell3d),
+                info,
+                gpu_addr,
+                RelaxedOptions::default(),
+                None,
+            );
+            delete_state |= self.has_deleted_images;
+            if !self.has_deleted_images {
+                break;
+            }
+        }
+        self.has_deleted_images = delete_state;
+        if !image_id.is_valid() {
+            // No attachment rather than the null view: it has no render target view, and a
+            // framebuffer made with it hands the driver a null handle (AMD: access violation).
+            return ImageViewId::default();
+        }
+        let image = &self.slot_images[image_id];
+        if (image.flags & ImageFlagBits::CompactLayers).any() {
+            return ImageViewId::default();
+        }
+        let mut view_type = render_target_image_view_type(info);
+        let mut base = if image.info.r#type == ImageType::Linear {
+            SubresourceBase { level: 0, layer: 0 }
+        } else {
+            image.try_find_base(gpu_addr).expect("the render target's base")
+        };
+        let mut layers = if image.info.r#type == ImageType::E3D {
+            info.size.depth as i32
+        } else {
+            info.resources.layers
+        };
+        if rt_layer_override >= 0 && layers > 1 {
+            let selected_layer = rt_layer_override.min(layers - 1);
+            base.layer += selected_layer;
+            layers = 1;
+            if image.info.r#type != ImageType::E3D {
+                view_type = ImageViewType::E2D;
+            }
+        }
+        let range = SubresourceRange { base, extent: SubresourceExtent { levels: 1, layers } };
+        *pending = PendingRenderTarget {
+            image_id,
+            view_info: ImageViewInfo::new(view_type, info.format, range),
+            info: *info,
+            gpu_addr,
+            rt_cache_idx,
+            rt_layer_override,
+            uses_native_tiling,
+            can_cache: true,
+        };
+        ImageViewId::default()
+    }
+
+    fn finalize_pending_render_target(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        pending: &PendingRenderTarget,
+    ) -> ImageViewId {
+        let view_id =
+            self.find_or_emplace_image_view(runtime, pending.image_id, &pending.view_info);
+        let image = &self.slot_images[pending.image_id];
+        let excluded =
+            ImageFlagBits::Remapped | ImageFlagBits::CompactLayers | ImageFlagBits::Unbacked;
+        if pending.can_cache
+            && view_id.is_valid()
+            && (image.flags & excluded).none()
+            && image.aliased_images.is_empty()
+            && image.overlapping_images.is_empty()
+        {
+            let gpu_memory = self.gpu_memory();
+            let info = &pending.info;
+            let linear = info.r#type == ImageType::Linear;
+            self.rt_view_cache[pending.rt_cache_idx] = RenderTargetViewCacheEntry {
+                gpu_memory: Some(gpu_memory.get_id()),
+                host_serial: gpu_memory.host_pointer_serial(),
+                structure_serial: self.image_structure_serial,
+                view_removal_serial: self.image_view_removal_serial,
+                gpu_addr: pending.gpu_addr,
+                format: info.format,
+                r#type: info.r#type,
+                resources: info.resources,
+                size: info.size,
+                pitch: if linear { info.pitch } else { 0 },
+                block: if linear { Extent3D::default() } else { info.block },
+                layer_stride: info.layer_stride,
+                num_samples: info.num_samples,
+                tile_width_spacing: info.tile_width_spacing,
+                rt_layer_override: pending.rt_layer_override,
+                uses_native_tiling: pending.uses_native_tiling,
+                maxwell_gob_layout: info.maxwell_gob_layout,
+                rescaleable: info.rescaleable,
+                downscaleable: info.downscaleable,
+                view_id,
+            };
+        }
+        view_id
+    }
+
+    /// `ForEachImageInRegion`: the images with guest memory in a device range, in the order C++ goes over them.
+    pub(super) fn images_in_region(&mut self, cpu_addr: DAddr, size: usize) -> Vec<ImageId> {
+        let mut images = Vec::new();
+        let mut maps = Vec::new();
+        for page in Self::pages(cpu_addr, size) {
+            let Some(map_ids) = self.page_table.get(&page) else { continue };
+            for &map_id in map_ids {
+                let map = &mut self.slot_map_views[map_id];
+                if map.picked {
+                    continue;
+                }
+                if !map.overlaps(cpu_addr, size) {
+                    continue;
+                }
+                map.picked = true;
+                maps.push(map_id);
+                let image = &mut self.slot_images[map.image_id];
+                if (image.flags & ImageFlagBits::Picked).any() {
+                    continue;
+                }
+                image.flags |= ImageFlagBits::Picked;
+                images.push(map.image_id);
+            }
+        }
+        for &image_id in &images {
+            self.slot_images[image_id].flags &= !ImageFlagBits::Picked;
+        }
+        for map_id in maps {
+            self.slot_map_views[map_id].picked = false;
+        }
+        images
+    }
+
+    /// `ForEachImageInRegionGPU`
+    pub(super) fn images_in_region_gpu(
+        &mut self,
+        as_id: usize,
+        gpu_addr: GPUVAddr,
+        size: usize,
+    ) -> Vec<ImageId> {
+        let Some(storage_id) = self.get_storage_id(as_id) else { return Vec::new() };
+        self.images_in_gpu_page_table(storage_id * 2, gpu_addr, size)
+    }
+
+    /// `ForEachSparseImageInRegion`
+    pub(super) fn sparse_images_in_region(
+        &mut self,
+        as_id: usize,
+        gpu_addr: GPUVAddr,
+        size: usize,
+    ) -> Vec<ImageId> {
+        let Some(storage_id) = self.get_storage_id(as_id) else { return Vec::new() };
+        self.images_in_gpu_page_table(storage_id * 2 + 1, gpu_addr, size)
+    }
+
+    /// The images of `gpu_page_table_storage[table]` in a range of its address space.
+    fn images_in_gpu_page_table(
+        &mut self,
+        table: usize,
+        gpu_addr: GPUVAddr,
+        size: usize,
+    ) -> Vec<ImageId> {
+        let mut images = Vec::new();
+        for page in Self::pages(gpu_addr, size) {
+            let Some(image_ids) = self.gpu_page_table_storage[table].get(&page) else { continue };
+            for &image_id in image_ids {
+                let image = &mut self.slot_images[image_id];
+                if (image.flags & ImageFlagBits::Picked).any() {
+                    continue;
+                }
+                if !image.overlaps_gpu(gpu_addr, size) {
+                    continue;
+                }
+                image.flags |= ImageFlagBits::Picked;
+                images.push(image_id);
+            }
+        }
+        for &image_id in &images {
+            self.slot_images[image_id].flags &= !ImageFlagBits::Picked;
+        }
+        images
+    }
+
+    /// `ForEachSparseSegment`: the parts of the image's memory, as (GPU address, device address, size).
+    pub(super) fn sparse_segments(&self, image_id: ImageId) -> Vec<(GPUVAddr, DAddr, usize)> {
+        let gpu_memory = self.gpu_memory();
+        let image = &self.slot_images[image_id];
+        gpu_memory
+            .get_submapped_range(image.gpu_addr, image.guest_size_bytes as usize)
+            .into_iter()
+            .filter_map(|(gpu_addr, size)| {
+                let cpu_addr = gpu_memory.gpu_to_cpu_address(gpu_addr);
+                if cpu_addr.is_none() {
+                    static LOGGED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                        log_warning!(
+                            "Skipping sparse texture segment {:#x}+{:#x}: no device address",
+                            gpu_addr,
+                            size
+                        );
+                    }
+                }
+                Some((gpu_addr, cpu_addr?, size))
+            })
+            .collect()
+    }
+
+    /// Find or create an image view in the given image with the passed parameters
+    fn find_or_emplace_image_view(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        image_id: ImageId,
+        info: &ImageViewInfo,
+    ) -> ImageViewId {
+        let image_view_id = self.slot_images[image_id].find_view(info);
+        if image_view_id.is_valid() {
+            if (self.slot_image_views[image_view_id].flags & ImageViewFlagBits::CreationFailed)
+                .none()
+            {
+                return image_view_id;
+            }
+            self.drop_image_view(runtime, image_view_id);
+        }
+        let view = runtime.new_image_view(info, image_id, &self.slot_images[image_id]);
+        let image_view_id = self.slot_image_views.insert(view);
+        self.slot_images[image_id].insert_view(info, image_view_id);
+        image_view_id
+    }
+
+    /// Register image in the page table
+    fn register_image(&mut self, image_id: ImageId) {
+        self.image_structure_serial += 1;
+        let image = &mut self.slot_images[image_id];
+        debug_assert!(
+            (image.flags & ImageFlagBits::Registered).none(),
+            "Trying to register an already registered image"
+        );
+        image.flags |= ImageFlagBits::Registered;
+        image.channel = self.current_channel_id;
+        image.address_space = self.current_address_space;
+        self.total_used_memory += Self::image_memory_bytes(image);
+        image.lru_index = self.lru_cache.insert(image_id, self.frame_tick);
+        image.last_lru_tick = self.frame_tick;
+        let (gpu_addr, cpu_addr) = (image.gpu_addr, image.cpu_addr);
+        let guest_size_bytes = image.guest_size_bytes;
+        let is_sparse = (image.flags & ImageFlagBits::Sparse).any();
+
+        let gpu_page_table = self.channel_state().gpu_page_table;
+        let sparse_page_table = self.channel_state().sparse_page_table;
+        for page in Self::pages(gpu_addr, guest_size_bytes as usize) {
+            self.gpu_page_table_storage[gpu_page_table].entry(page).or_default().push(image_id);
+        }
+        if !is_sparse {
+            let map_id =
+                self.insert_map_view(gpu_addr, cpu_addr, guest_size_bytes as usize, image_id);
+            self.slot_images[image_id].map_view_id = map_id;
+            return;
+        }
+        let mut sparse_maps = Vec::new();
+        for (gpu_addr, cpu_addr, size) in self.sparse_segments(image_id) {
+            sparse_maps.push(self.insert_map_view(gpu_addr, cpu_addr, size, image_id));
+        }
+        self.sparse_views.insert(image_id, sparse_maps);
+        for page in Self::pages(gpu_addr, guest_size_bytes as usize) {
+            self.gpu_page_table_storage[sparse_page_table].entry(page).or_default().push(image_id);
+        }
+    }
+
+    /// Puts a range of an image's guest memory into the page table.
+    fn insert_map_view(
+        &mut self,
+        gpu_addr: GPUVAddr,
+        cpu_addr: DAddr,
+        size: usize,
+        image_id: ImageId,
+    ) -> ImageMapId {
+        let map_id =
+            self.slot_map_views.insert(ImageMapView::new(gpu_addr, cpu_addr, size, image_id));
+        self.page_filter.mark(cpu_addr, size as u64);
+        for page in Self::pages(cpu_addr, size) {
+            self.page_table.entry(page).or_default().push(map_id);
+        }
+        map_id
+    }
+
+    /// Logs an image UnregisterImage finds missing from a page of its page table.
+    fn report_missing_image_page(&self, image_id: ImageId, page: u64) {
+        use std::fmt::Write;
+        let image = &self.slot_images[image_id];
+        let mut spaces = String::new();
+        for (id, space) in &self.address_spaces {
+            let _ = write!(spaces, " {}->{}", id, space.storage_id);
+        }
+        let mut holders = String::new();
+        for (index, table) in self.gpu_page_table_storage.iter().enumerate() {
+            let Some(image_ids) = table.get(&page) else { continue };
+            let sparse = if index % 2 == 0 { "" } else { "s" };
+            let has_image = if image_ids.contains(&image_id) { "+image" } else { "" };
+            let _ = write!(holders, " {}{}{}", index / 2, sparse, has_image);
+        }
+        let info = &image.info;
+        log_error!(
+            "Unregistering image {} at {:#x}+{:#x} (type {:?} format {:?} {}x{}x{} levels {} \
+             layers {} flags {:?}): page {:#x} is missing; registered on channel {} address \
+             space {}, now channel {} address space {}; address space->storage:{}; tables \
+             holding the page:{}",
+            image_id.index,
+            image.gpu_addr,
+            image.guest_size_bytes,
+            info.r#type,
+            info.format,
+            info.size.width,
+            info.size.height,
+            info.size.depth,
+            info.resources.levels,
+            info.resources.layers,
+            image.flags,
+            page << LICHII_PAGEBITS,
+            image.channel,
+            image.address_space,
+            self.current_channel_id,
+            self.current_address_space,
+            spaces,
+            if holders.is_empty() { " none" } else { &holders }
+        );
+    }
+
+    /// `clear_page_table` of UnregisterImage
+    fn clear_gpu_page_table(
+        &mut self,
+        table: usize,
+        image_id: ImageId,
+        gpu_addr: GPUVAddr,
+        size: usize,
+        reported_missing_page: &mut bool,
+    ) {
+        for page in Self::pages(gpu_addr, size) {
+            let Some(image_ids) = self.gpu_page_table_storage[table].get_mut(&page) else {
+                if !std::mem::replace(reported_missing_page, true) {
+                    self.report_missing_image_page(image_id, page);
+                }
+                debug_assert!(false, "Unregistering unregistered page={:#x}", page << LICHII_PAGEBITS);
+                continue;
+            };
+            let Some(index) = image_ids.iter().position(|&id| id == image_id) else {
+                debug_assert!(
+                    false,
+                    "Unregistering unregistered image in page={:#x}",
+                    page << LICHII_PAGEBITS
+                );
+                continue;
+            };
+            image_ids.remove(index);
+        }
+    }
+
+    /// Unregister image from the page table
+    fn unregister_image(&mut self, image_id: ImageId) {
+        self.image_structure_serial += 1;
+        let image = &mut self.slot_images[image_id];
+        debug_assert!(
+            (image.flags & ImageFlagBits::Registered).any(),
+            "Trying to unregister an already registered image"
+        );
+        image.flags &= !ImageFlagBits::Registered;
+        image.flags &= !ImageFlagBits::BadOverlap;
+        self.lru_cache.free(image.lru_index);
+        let (gpu_addr, cpu_addr) = (image.gpu_addr, image.cpu_addr);
+        let size = image.guest_size_bytes as usize;
+        let map_id = image.map_view_id;
+        let address_space = image.address_space;
+        let is_sparse = (image.flags & ImageFlagBits::Sparse).any();
+        let storage_id = self.get_storage_id(address_space).expect("the image's address space");
+        let mut reported = false;
+        self.clear_gpu_page_table(storage_id * 2, image_id, gpu_addr, size, &mut reported);
+        if !is_sparse {
+            for page in Self::pages(cpu_addr, size) {
+                let Some(image_map_ids) = self.page_table.get_mut(&page) else {
+                    debug_assert!(
+                        false,
+                        "Unregistering unregistered page={:#x}",
+                        page << LICHII_PAGEBITS
+                    );
+                    continue;
+                };
+                let Some(index) = image_map_ids.iter().position(|&id| id == map_id) else {
+                    debug_assert!(
+                        false,
+                        "Unregistering unregistered image in page={:#x}",
+                        page << LICHII_PAGEBITS
+                    );
+                    continue;
+                };
+                image_map_ids.remove(index);
+            }
+            self.slot_map_views.erase(map_id);
+            return;
+        }
+        self.clear_gpu_page_table(storage_id * 2 + 1, image_id, gpu_addr, size, &mut reported);
+        let sparse_maps = self.sparse_views.remove(&image_id).expect("a registered sparse image");
+        for map_view_id in sparse_maps {
+            let map_range = &self.slot_map_views[map_view_id];
+            for page in Self::pages(map_range.cpu_addr, map_range.size) {
+                let Some(image_map_ids) = self.page_table.get_mut(&page) else {
+                    debug_assert!(
+                        false,
+                        "Unregistering unregistered page={:#x}",
+                        page << LICHII_PAGEBITS
+                    );
+                    continue;
+                };
+                let slot_map_views = &self.slot_map_views;
+                image_map_ids.retain(|&id| slot_map_views[id].image_id != image_id);
+            }
+            // C++ sets `picked` on the maps it takes out here; each is erased below or in a later round.
+            self.slot_map_views.erase(map_view_id);
+        }
+    }
+
+    /// The device ranges of a registered sparse image.
+    fn sparse_map_ranges(&self, image_id: ImageId) -> Vec<(DAddr, usize)> {
+        self.sparse_views[&image_id]
+            .iter()
+            .map(|&map_view_id| {
+                let map = &self.slot_map_views[map_view_id];
+                (map.cpu_addr, map.size)
+            })
+            .collect()
+    }
+
+    /// Track CPU reads and writes for image
+    fn track_image(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        debug_assert!((image.flags & ImageFlagBits::Tracked).none());
+        image.flags |= ImageFlagBits::Tracked;
+        let gpu_modified = (image.flags & ImageFlagBits::GpuModified).any();
+        let (cpu_addr, size) = (image.cpu_addr, image.guest_size_bytes);
+        // Marked before the pages trap: a new image is tracked (and uploaded) before RegisterImage
+        // marks it, and RasterizerVulkan::OnCPUWrite skips the texture cache on unmarked pages.
+        if (image.flags & ImageFlagBits::Sparse).none() {
+            if cpu_addr < !(1u64 << 40) {
+                self.page_filter.mark(cpu_addr, size);
+                self.device_memory.update_pages_cached_count(cpu_addr, size as usize, 1);
+                if gpu_modified {
+                    self.arm_read_traps(cpu_addr, size);
+                }
+            }
+            return;
+        }
+        let ranges = if (image.flags & ImageFlagBits::Registered).any() {
+            self.sparse_map_ranges(image_id)
+        } else {
+            self.sparse_segments(image_id)
+                .into_iter()
+                .map(|(_, cpu_addr, size)| (cpu_addr, size))
+                .collect()
+        };
+        for (cpu_addr, size) in ranges {
+            self.page_filter.mark(cpu_addr, size as u64);
+            self.device_memory.update_pages_cached_count(cpu_addr, size, 1);
+            if gpu_modified {
+                self.arm_read_traps(cpu_addr, size as u64);
+            }
+        }
+    }
+
+    /// Stop tracking CPU reads and writes for image
+    fn untrack_image(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        debug_assert!((image.flags & ImageFlagBits::Tracked).any());
+        image.flags &= !ImageFlagBits::Tracked;
+        let (cpu_addr, size) = (image.cpu_addr, image.guest_size_bytes);
+        if (image.flags & ImageFlagBits::Sparse).none() {
+            if cpu_addr < !(1u64 << 40) {
+                self.device_memory.update_pages_cached_count(cpu_addr, size as usize, -1);
+                self.forget_read_traps(cpu_addr, size);
+            }
+            return;
+        }
+        debug_assert!((image.flags & ImageFlagBits::Registered).any());
+        for (cpu_addr, size) in self.sparse_map_ranges(image_id) {
+            self.device_memory.update_pages_cached_count(cpu_addr, size, -1);
+            self.forget_read_traps(cpu_addr, size as u64);
+        }
+    }
+
+    /// Delete image from the cache
+    ///
+    /// Left out: marking what the GPU wrote as in the native GOB order, for the hinted textures of single titles
+    /// (texture_cache.h:7646-7722).
+    fn delete_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        image_id: ImageId,
+        immediate_delete: bool,
+    ) {
+        self.image_structure_serial += 1;
+        self.images_deleted += 1;
+        self.churn.deleted += 1;
+        nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
+        // Drop every decode still queued for it, whatever IsDecoding says: an image re-decoded while
+        // a decode was in flight has two, and the first to finish clears the flag. A decode left
+        // behind was uploaded into the next image to take this slot (another texture's data: garbage
+        // textures, and a staging overrun when that image was smaller).
+        for async_decode in &self.async_decodes {
+            if async_decode.image_id == image_id {
+                async_decode.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+        let image = &self.slot_images[image_id];
+        // The slot can be reused before the next chunk. Return any staging at the current GPU tick
+        // so already-recorded chunks can finish reading it.
+        let mut index = 0;
+        while index < self.unswizzle_queue.len() {
+            if self.unswizzle_queue[index].image_id != image_id {
+                index += 1;
+                continue;
+            }
+            let mut task = self.unswizzle_queue.remove(index).expect("in the queue");
+            if let Some(staging_buffer) = &mut task.staging_buffer {
+                runtime.free_deferred_staging_buffer(staging_buffer);
+            }
+            if self.free_guard.unswizzle_dropped < 8 {
+                log_warning!(
+                    "Free guard: async unswizzle of image {:#x} dropped with the image ({} of \
+                     {} bytes read)",
+                    image.gpu_addr,
+                    task.current_offset,
+                    task.total_size
+                );
+            }
+            self.free_guard.unswizzle_dropped += 1;
+        }
+        let scaled_bytes =
+            if image.has_scaled() { Self::get_scaled_image_size_bytes(image) } else { 0 };
+        self.total_used_memory = self.total_used_memory.wrapping_sub(scaled_bytes);
+        // TickFrame sets the total from the driver, which can be under the sum of these estimates.
+        self.total_used_memory =
+            self.total_used_memory.saturating_sub(Self::image_memory_bytes(image));
+        let freed_bytes = scaled_bytes + Self::image_allocation_bytes(image);
+        let gpu_addr = image.gpu_addr;
+        let Some(&alloc_id) = self.image_allocs_table.get(&gpu_addr) else {
+            debug_assert!(
+                false,
+                "Trying to delete an image alloc that does not exist in address {gpu_addr:#x}"
+            );
+            return;
+        };
+        let alloc_images = &self.slot_image_allocs[alloc_id].images;
+        let Some(alloc_image_index) = alloc_images.iter().position(|&id| id == image_id) else {
+            debug_assert!(false, "Trying to delete an image that does not exist");
+            return;
+        };
+        debug_assert!(
+            (image.flags & ImageFlagBits::Tracked).none(),
+            "Image was not untracked"
+        );
+        debug_assert!(
+            (image.flags & ImageFlagBits::Registered).none(),
+            "Image was not unregistered"
+        );
+        let image_view_ids = image.image_view_ids.clone();
+        let alternate_image_view_ids = image.alternate_image_view_ids.clone();
+        let aliased_ids: Vec<ImageId> = image.aliased_images.iter().map(|alias| alias.id).collect();
+        let overlapping_images = image.overlapping_images.clone();
+
+        // Mark render targets dirty only if a deleted view was bound as one.
+        let mut any_rt_dirty = false;
+        for views in [&image_view_ids, &alternate_image_view_ids] {
+            if views.is_empty() {
+                continue;
+            }
+            any_rt_dirty |= self.unbind_render_target_views(views);
+            self.remove_image_view_references(views);
+            self.evict_image_view_tic_slots(views);
+            self.remove_framebuffers(runtime, views);
+        }
+        if any_rt_dirty {
+            self.mark_render_targets_flag();
+            self.has_a2b10g10r10_color_rt = false;
+        }
+
+        for alias_id in aliased_ids {
+            let other_image = &mut self.slot_images[alias_id];
+            let count = other_image.aliased_images.len();
+            other_image.aliased_images.retain(|other_alias| other_alias.id != image_id);
+            let num_removed_aliases = count - other_image.aliased_images.len();
+            other_image.check_alias_state();
+            debug_assert!(
+                num_removed_aliases == 1,
+                "Invalid number of removed aliases: {num_removed_aliases}"
+            );
+        }
+        for overlap_id in overlapping_images {
+            let other_image = &mut self.slot_images[overlap_id];
+            let count = other_image.overlapping_images.len();
+            other_image.overlapping_images.retain(|&other_overlap_id| other_overlap_id != image_id);
+            let num_removed_overlaps = count - other_image.overlapping_images.len();
+            other_image.check_bad_overlap_state();
+            debug_assert!(
+                num_removed_overlaps == 1,
+                "Invalid number of removed overlaps: {num_removed_overlaps}"
+            );
+        }
+        for image_view_id in image_view_ids.into_iter().chain(alternate_image_view_ids) {
+            let view = self.slot_image_views.take(image_view_id);
+            if !immediate_delete {
+                self.sentenced_image_view.push(view);
+            }
+            self.image_view_removal_serial += 1;
+        }
+        let delete_tick = runtime.current_tick();
+        let slot_images = &mut self.slot_images;
+        let retained = retain_pending_image_downloads(
+            image_id,
+            || slot_images.take(image_id),
+            &mut self.uncommitted_downloads,
+            &mut self.committed_downloads,
+            delete_tick,
+        );
+        if let Some(retained) = retained {
+            self.retained_image_keepers
+                .push_back(RetainedImageKeeper { tick: delete_tick, image: retained });
+            self.free_guard.retained_held += 1;
+        } else {
+            let mut image = self.slot_images.take(image_id);
+            if immediate_delete {
+                runtime.destroy_image(image);
+            } else {
+                // Destroyed once the host GPU is past its last use: its host image may be reused.
+                image.allow_pooling();
+                self.gpu_sentenced_images.push_back(GpuSentencedImage {
+                    tick: delete_tick,
+                    bytes: freed_bytes,
+                    image,
+                });
+                self.gpu_sentenced_bytes += freed_bytes;
+            }
+        }
+
+        let alloc_images = &mut self.slot_image_allocs[alloc_id].images;
+        alloc_images.remove(alloc_image_index);
+        if alloc_images.is_empty() {
+            self.image_allocs_table.remove(&gpu_addr);
+            self.slot_image_allocs.erase(alloc_id);
+        }
+        self.churn.invalidations += 1;
+        self.has_deleted_images = true;
+    }
+
+    /// Binds a view to a slot of the bound channel's TIC table, keeping the per-view index of slots.
+    fn bind_image_view_tic_slot(&mut self, index: u32, view_id: ImageViewId, compute: bool) {
+        let table = self.image_table_mut(compute);
+        let old_id = std::mem::replace(&mut table.bound_ids[index as usize], view_id);
+        if old_id == view_id {
+            return;
+        }
+        let entry = ImageViewTicSlot { channel: self.current_channel_id, index, compute };
+        if old_id != NULL_IMAGE_VIEW_ID && old_id != CORRUPT_ID {
+            if let Some(old) = self.image_view_tic_slots.get_mut(old_id.index as usize) {
+                if let Some(i) = old.slots.iter().position(|&slot| slot == entry) {
+                    old.slots.swap_remove(i);
+                }
+            }
+        }
+        if view_id == NULL_IMAGE_VIEW_ID || view_id == CORRUPT_ID {
+            return;
+        }
+        if view_id.index as usize >= self.image_view_tic_slots.len() {
+            self.image_view_tic_slots
+                .resize(view_id.index as usize + 1, ImageViewTicSlots::default());
+        }
+        let tracked = &mut self.image_view_tic_slots[view_id.index as usize];
+        if tracked.overflowed {
+            return;
+        }
+        if tracked.slots.contains(&entry) {
+            return;
+        }
+        if tracked.slots.len() >= ImageViewTicSlots::MAX_TRACKED_SLOTS {
+            // Prune stale entries left behind by table moves or full invalidations before overflowing.
+            let active_channel_ids = &self.active_channel_ids;
+            let channel_storage = &self.channel_storage;
+            tracked.slots.retain(|slot| {
+                if !active_channel_ids.contains(&slot.channel) {
+                    return false;
+                }
+                let channel = &channel_storage[slot.channel];
+                let table = if slot.compute {
+                    &channel.compute_image_table
+                } else {
+                    &channel.graphics_image_table
+                };
+                table.bound_ids.get(slot.index as usize) == Some(&view_id)
+            });
+            if tracked.slots.len() >= ImageViewTicSlots::MAX_TRACKED_SLOTS {
+                tracked.overflowed = true;
+                tracked.slots.clear();
+                return;
+            }
+        }
+        tracked.slots.push(entry);
+    }
+
+    /// Evicts removed views from the TIC tables' slots that hold them.
+    fn evict_image_view_tic_slots(&mut self, removed_views: &[ImageViewId]) {
+        let mut fallback_invalidate = false;
+        for &removed in removed_views {
+            let Some(tracked) = self.image_view_tic_slots.get_mut(removed.index as usize) else {
+                continue;
+            };
+            if tracked.overflowed {
+                fallback_invalidate = true;
+            } else {
+                for slot in &tracked.slots {
+                    if !self.active_channel_ids.contains(&slot.channel) {
+                        continue;
+                    }
+                    let channel_info = &mut self.channel_storage[slot.channel];
+                    let table = if slot.compute {
+                        &mut channel_info.compute_image_table
+                    } else {
+                        &mut channel_info.graphics_image_table
+                    };
+                    table.evict_index(slot.index, removed);
+                }
+            }
+            tracked.slots.clear();
+            tracked.overflowed = false;
+        }
+        if fallback_invalidate {
+            for &channel in &self.active_channel_ids {
+                let channel_info = &mut self.channel_storage[channel];
+                if cfg!(debug_assertions) && ENABLE_VALIDATION {
+                    channel_info.graphics_image_table.live_bound_ids().fill(CORRUPT_ID);
+                    channel_info.compute_image_table.live_bound_ids().fill(CORRUPT_ID);
+                }
+                channel_info.graphics_image_table.invalidate();
+                channel_info.compute_image_table.invalidate();
+            }
+        }
+    }
+
+    /// Remove image views references from the cache
+    fn remove_image_view_references(&mut self, removed_views: &[ImageViewId]) {
+        for removed in removed_views {
+            let Some(refs) = self.image_view_descriptors.remove(removed) else { continue };
+            for (channel, descriptor) in refs {
+                // The channel may be gone, or its entry point to another view since.
+                if !self.active_channel_ids.contains(&channel) {
+                    continue;
+                }
+                let image_views = &mut self.channel_storage[channel].image_views;
+                if image_views.get(&descriptor) == Some(removed) {
+                    image_views.remove(&descriptor);
+                }
+            }
+        }
+    }
+
+    /// Removes one view, so that its next lookup creates it anew.
+    fn drop_image_view(&mut self, runtime: &mut Runtime<'_>, image_view_id: ImageViewId) {
+        let image_id = self.slot_image_views[image_view_id].image_id;
+        let dropped = [image_view_id];
+        self.mark_render_targets_dirty();
+        for id in &mut self.render_targets.color_buffer_ids {
+            if *id == image_view_id {
+                *id = ImageViewId::default();
+            }
+        }
+        if self.render_targets.depth_buffer_id == image_view_id {
+            self.render_targets.depth_buffer_id = ImageViewId::default();
+        }
+        self.remove_image_view_references(&dropped);
+        if let Some(tracked) = self.image_view_tic_slots.get_mut(image_view_id.index as usize) {
+            tracked.slots.clear();
+            tracked.overflowed = false;
+        }
+        self.remove_framebuffers(runtime, &dropped);
+        let view = self.slot_image_views.take(image_view_id);
+        self.sentenced_image_view.push(view);
+        self.image_view_removal_serial += 1;
+        let image: &mut ImageBase = &mut self.slot_images[image_id];
+        if let Some(index) = image.image_view_ids.iter().position(|&id| id == image_view_id) {
+            image.image_view_ids.remove(index);
+            image.image_view_infos.remove(index);
+        } else if let Some(index) =
+            image.alternate_image_view_ids.iter().position(|&id| id == image_view_id)
+        {
+            image.alternate_image_view_ids.remove(index);
+            image.alternate_image_view_infos.remove(index);
+        }
+        for &channel in &self.active_channel_ids {
+            self.channel_storage[channel].graphics_image_table.invalidate();
+            self.channel_storage[channel].compute_image_table.invalidate();
+        }
+        nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
+    }
+
+    /// Makes the bound render targets whose view failed to create again.
+    fn retry_failed_render_targets(&mut self, runtime: &mut Runtime<'_>, maxwell3d: &Maxwell3D) {
+        self.has_failed_render_target = false;
+        let mut failed_ids: Vec<ImageViewId> = Vec::new();
+        let bound = self.render_targets.color_buffer_ids;
+        for id in bound.into_iter().chain([self.render_targets.depth_buffer_id]) {
+            if !id.is_valid()
+                || (self.slot_image_views[id].flags & ImageViewFlagBits::CreationFailed).none()
+            {
+                continue;
+            }
+            if !failed_ids.contains(&id) {
+                failed_ids.push(id);
+            }
+        }
+        if failed_ids.is_empty() {
+            return;
+        }
+        // Dropping nulls every slot that holds one of these views, so bind them all again afterwards:
+        // the lookup creates the views anew.
+        for id in failed_ids {
+            self.drop_image_view(runtime, id);
+        }
+        for index in 0..NUM_RT {
+            let view_id = self.find_color_buffer(runtime, maxwell3d, index);
+            self.bind_render_target(index, view_id);
+        }
+        let view_id = self.find_depth_buffer(runtime, maxwell3d);
+        self.bind_render_target(NUM_RT, view_id);
+    }
+
+    fn mark_render_targets_dirty(&mut self) {
+        if self.current_channel_id == UNSET_CHANNEL {
+            return;
+        }
+        self.channel_state_mut().dirty = RenderTargetsDirty {
+            render_targets: true,
+            color_buffers: [true; NUM_RT],
+            zeta_buffer: true,
+        };
+    }
+
+    /// Remove framebuffers using the given image views from the cache
+    fn remove_framebuffers(&mut self, runtime: &mut Runtime<'_>, removed_views: &[ImageViewId]) {
+        runtime.flush_deferred_clear();
+        for &removed_view in removed_views {
+            let Some(keys) = self.view_framebuffers.remove(&removed_view) else { continue };
+            for key in keys {
+                let Some(framebuffer_id) = self.framebuffers.remove(&key) else { continue };
+                debug_assert!(framebuffer_id.is_valid());
+                if framebuffer_id == self.last_framebuffer_id {
+                    self.last_framebuffer_id = FramebufferId::default();
+                    self.last_framebuffer_serial = 0;
+                }
+                let framebuffer = self.slot_framebuffers.take(framebuffer_id);
+                self.sentenced_framebuffers.push(framebuffer);
+                for color_id in key.color_buffer_ids {
+                    if color_id != removed_view {
+                        self.detach_framebuffer_view(color_id, &key);
+                    }
+                }
+                if key.depth_buffer_id != removed_view {
+                    self.detach_framebuffer_view(key.depth_buffer_id, &key);
+                }
+            }
+        }
+    }
+
+    /// `detach_view` of RemoveFramebuffers
+    fn detach_framebuffer_view(&mut self, view_id: ImageViewId, key: &RenderTargets) {
+        if !view_id.is_valid() {
+            return;
+        }
+        let Some(list) = self.view_framebuffers.get_mut(&view_id) else { return };
+        if let Some(i) = list.iter().position(|other| other == key) {
+            list.swap_remove(i);
+        }
+        if list.is_empty() {
+            self.view_framebuffers.remove(&view_id);
+        }
+    }
+
+    /// Mark an image as modified from the GPU
+    ///
+    /// The end of the C++ function drops the GOB order views of hinted textures in single titles
+    /// (texture_cache.h:8167-8197), which is left out.
+    fn mark_modification(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        let was_modified = (image.flags & ImageFlagBits::GpuModified).any();
+        image.flags |= ImageFlagBits::GpuModified;
+        image.gpu_written = true;
+        image.cpu_replaced_layers.clear();
+        image.cpu_replaced_ranges.clear();
+        image.storage_written_levels = 0;
+        if !was_modified || image.info.forced_flushed {
+            self.arm_image_read_traps(image_id);
+        }
+        self.modification_tick += 1;
+        set_modification_tick(&mut self.slot_images, image_id, self.modification_tick);
+    }
+
+    /// Synchronize image aliases, copying data if needed
+    fn synchronize_aliases(&mut self, runtime: &mut Runtime<'_>, image_id: ImageId) {
+        let image = &self.slot_images[image_id];
+        // Nothing aliased was modified after this image: skip walking its (possibly long) alias list
+        // for every draw that samples it (~7% of the GPU back thread in DK Bananza's open areas).
+        if image.newest_alias_tick <= image.modification_tick {
+            debug_assert!(image.aliased_images.iter().all(|alias| {
+                self.slot_images[alias.id].modification_tick <= image.modification_tick
+            }));
+            return;
+        }
+        let mut aliased_images: Vec<AliasedImage> = Vec::new();
+        let mut any_rescaled = (image.flags & ImageFlagBits::Rescaled).any();
+        let mut any_modified = (image.flags & ImageFlagBits::GpuModified).any();
+        let mut most_recent_tick = image.modification_tick;
+        for aliased in &image.aliased_images {
+            let aliased_image = &self.slot_images[aliased.id];
+            if image.modification_tick < aliased_image.modification_tick {
+                most_recent_tick = most_recent_tick.max(aliased_image.modification_tick);
+                aliased_images.push(aliased.clone());
+                any_rescaled |= (aliased_image.flags & ImageFlagBits::Rescaled).any();
+                any_modified |= (aliased_image.flags & ImageFlagBits::GpuModified).any();
+            }
+        }
+        if aliased_images.is_empty() {
+            // Newer aliases were deleted since: skip the walk until one is modified again.
+            let image = &mut self.slot_images[image_id];
+            image.newest_alias_tick = image.modification_tick;
+            note_sampling_change();
+            return;
+        }
+        let can_rescale = self.image_can_rescale(image_id);
+        if any_rescaled {
+            if can_rescale {
+                self.scale_up(runtime, image_id);
+            } else {
+                self.scale_down(runtime, image_id);
+            }
+        }
+        set_modification_tick(&mut self.slot_images, image_id, most_recent_tick);
+        let image = &mut self.slot_images[image_id];
+        image.newest_alias_tick = most_recent_tick;
+        note_sampling_change();
+        image.storage_written_levels = 0;
+        if any_modified {
+            image.flags |= ImageFlagBits::GpuModified;
+            self.arm_image_read_traps(image_id);
+        }
+        aliased_images.sort_by_key(|aliased| self.slot_images[aliased.id].modification_tick);
+        let resolution = &settings::values.resolution_info;
+        for aliased in aliased_images {
+            if resolution.active && any_rescaled {
+                if can_rescale {
+                    self.scale_up(runtime, aliased.id);
+                } else {
+                    self.scale_down(runtime, aliased.id);
+                }
+            }
+            self.copy_image(runtime, image_id, aliased.id, aliased.copies);
+        }
+    }
+
+    /// Prepare an image to be used
+    pub fn prepare_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        image_id: ImageId,
+        is_modification: bool,
+        invalidate: bool,
+    ) {
+        if let Some(prepare_log) = &mut self.prepare_log {
+            prepare_log.push(image_id);
+            if self.prepare_log_dry {
+                return;
+            }
+        }
+        if is_modification
+            && !invalidate
+            && !self.async_overlap_downloads.is_empty()
+            && self.writeback_would_reload(&WrittenImage::new(&self.slot_images[image_id]))
+        {
+            // Its write-back landing would reload it, but not once the GPU has written to it: a
+            // partial render now would keep guest memory's stale bytes where it doesn't draw. Land
+            // the write-backs first (they mark it for the upload below).
+            self.finish_async_overlap_downloads(runtime, true);
+        }
+        if invalidate {
+            let image = &mut self.slot_images[image_id];
+            image.flags &= !(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
+            if (image.flags & ImageFlagBits::Tracked).none() {
+                self.track_image(image_id);
+            }
+        } else {
+            self.refresh_contents(runtime, image_id);
+            if !self.slot_images[image_id].aliased_images.is_empty() {
+                self.synchronize_aliases(runtime, image_id);
+            }
+        }
+        if is_modification {
+            let image = &self.slot_images[image_id];
+            if (image.flags & ImageFlagBits::SparseTiles).any()
+                && image.sparse_tiles_share_zero_block()
+            {
+                // The render would write the zeroed block all empty blocks share: each gets memory
+                // of its own first, and the parts that hold data are loaded again.
+                let gpu_addr = image.gpu_addr;
+                if self.back_sparse_tiles_whole(runtime, image_id) {
+                    self.slot_images[image_id].dirty_ranges.clear();
+                    self.refresh_sparse_tiles(runtime, image_id);
+                } else {
+                    log_error!(
+                        "Sparse tiled image {:#x}: out of memory backing it whole, the GPU \
+                         write lands in the shared zeroed block",
+                        gpu_addr
+                    );
+                }
+            }
+            let image = &self.slot_images[image_id];
+            if (image.flags & ImageFlagBits::SparseLayers).any() {
+                let layers: Vec<u32> = (0..image.info.resources.layers as u32).collect();
+                // Layers over the image's memory cap stay unbacked (logged once).
+                self.bind_sparse_layers(runtime, image_id, &layers);
+            }
+            let image = &mut self.slot_images[image_id];
+            if (image.flags & ImageFlagBits::UnwrittenSparse).any()
+                && (image.flags & ImageFlagBits::Remapped).none()
+            {
+                // The GPU renders into it: these writes are lost, later uses get a backed image.
+                log_warning!(
+                    "GPU write into unwritten sparse image {:#x}; replacing it",
+                    image.gpu_addr
+                );
+                crate::nx2::nx2_sparse_mark_written(
+                    &runtime.sparse_regions,
+                    image.gpu_addr,
+                    image.guest_size_bytes,
+                );
+                image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+                note_sampling_change();
+                nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
+            }
+            self.mark_modification(image_id);
+            let image = &mut self.slot_images[image_id];
+            if self.drawing_render_targets && image.first_written_frame == 0 {
+                image.first_written_frame = self.frame_tick + 1;
+            }
+        }
+        self.touch_image(image_id);
+    }
+
+    /// Prepare an image view to be used
+    pub(super) fn prepare_image_view(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        image_view_id: ImageViewId,
+        is_modification: bool,
+        invalidate: bool,
+    ) {
+        if !prepares_image(&self.slot_image_views, image_view_id) {
+            return;
+        }
+        let image_id = self.slot_image_views[image_view_id].image_id;
+        self.prepare_image(runtime, image_id, is_modification, invalidate);
+    }
+
+    /// Execute copies from one image to the other, even if they are incompatible
+    fn copy_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        dst_id: ImageId,
+        src_id: ImageId,
+        mut copies: Vec<ImageCopy>,
+    ) {
+        let dst = &self.slot_images[dst_id];
+        let src = &self.slot_images[src_id];
+        if ((dst.flags | src.flags) & ImageFlagBits::UnwrittenSparse).any() {
+            return;
+        }
+        if ((src.flags | dst.flags) & ImageFlagBits::CompactLayers).any()
+            && src.info.format != dst.info.format
+        {
+            return;
+        }
+        if dst.info.astc_opaque != src.info.astc_opaque {
+            // BC1 and BC3 blocks differ in size, so the host can't copy between them; both hold the
+            // same guest data, which is uploaded from guest memory instead.
+            return;
+        }
+        // As in BlitImage: land a parked deferred clear before the copy overwrites the image.
+        runtime.flush_deferred_clear();
+        let resolution = &settings::values.resolution_info;
+        let is_rescaled = (src.flags & ImageFlagBits::Rescaled).any();
+        if is_rescaled {
+            debug_assert!((dst.flags & ImageFlagBits::Rescaled).any());
+            let both_2d =
+                src.info.r#type == ImageType::E2D && dst.info.r#type == ImageType::E2D;
+            for copy in &mut copies {
+                copy.src_offset.x = resolution.scale_up_s32(copy.src_offset.x);
+                copy.dst_offset.x = resolution.scale_up_s32(copy.dst_offset.x);
+                copy.extent.width = resolution.scale_up(copy.extent.width);
+                if both_2d {
+                    copy.src_offset.y = resolution.scale_up_s32(copy.src_offset.y);
+                    copy.dst_offset.y = resolution.scale_up_s32(copy.dst_offset.y);
+                    copy.extent.height = resolution.scale_up(copy.extent.height);
+                }
+            }
+        }
+        // HAS_EMULATED_COPIES, for OpenGL, is left out (texture_cache.h:8387-8391).
+        if get_format_type(src.info.format) == get_format_type(dst.info.format) {
+            runtime.copy_image(dst, src, &copies);
+            return;
+        }
+        if dst.info.r#type != ImageType::E2D || src.info.r#type != ImageType::E2D {
+            log_error!("Unimplemented: a copy between formats of images that are not 2D");
+        }
+        if runtime.should_reinterpret(dst, src) {
+            runtime.reinterpret_image(dst, src, &copies);
+            return;
+        }
+        let (dst_info_format, src_info_format) = (dst.info.format, src.info.format);
+        for copy in make_image_copy_layers(&copies) {
+            if copy.dst_subresource.num_layers != 1
+                || copy.src_subresource.num_layers != 1
+                || copy.src_offset != Offset3D::default()
+                || copy.dst_offset != Offset3D::default()
+            {
+                log_error!("Unimplemented: a conversion of layers or of a part of an image");
+            }
+
+            let dst_base = SubresourceBase {
+                level: copy.dst_subresource.base_level,
+                layer: copy.dst_subresource.base_layer,
+            };
+            let src_base = SubresourceBase {
+                level: copy.src_subresource.base_level,
+                layer: copy.src_subresource.base_layer,
+            };
+            let extent = SubresourceExtent { levels: 1, layers: 1 };
+            let dst_range = SubresourceRange { base: dst_base, extent };
+            let src_range = SubresourceRange { base: src_base, extent };
+            let mut dst_format = get_alias_conversion_format(dst_info_format, src_info_format);
+            let src_format = get_alias_conversion_format(src_info_format, dst_info_format);
+            if get_format_type(src_info_format) == SurfaceType::DepthStencil
+                && get_format_type(dst_format) == SurfaceType::ColorTexture
+                && bytes_per_block(dst_format) == 4
+            {
+                dst_format = PixelFormat::A8B8G8R8_UNORM;
+            }
+            let dst_view_info = ImageViewInfo::new(ImageViewType::E2D, dst_format, dst_range);
+            let src_view_info = ImageViewInfo::new(ImageViewType::E2D, src_format, src_range);
+            let (dst_framebuffer_id, dst_view_id) =
+                self.render_target_from_image(runtime, dst_id, &dst_view_info);
+            let src_view_id = self.find_or_emplace_image_view(runtime, src_id, &src_view_info);
+            let dst_framebuffer = &self.slot_framebuffers[dst_framebuffer_id];
+            let dst_view = &self.slot_image_views[dst_view_id];
+            let src_view = &self.slot_image_views[src_view_id];
+            let expected_size = Extent3D {
+                width: dst_view.size.width.min(src_view.size.width),
+                height: dst_view.size.height.min(src_view.size.height),
+                depth: dst_view.size.depth.min(src_view.size.depth),
+            };
+            let scaled_extent = if is_rescaled {
+                Extent3D {
+                    width: resolution.scale_up(expected_size.width),
+                    height: resolution.scale_up(expected_size.height),
+                    depth: expected_size.depth,
+                }
+            } else {
+                expected_size
+            };
+            if copy.extent != scaled_extent {
+                log_error!("Unimplemented: a conversion that is not of the whole level");
+            }
+
+            runtime.convert_image(dst_framebuffer, dst_view, src_view);
+        }
+    }
+
+    /// Bind an image view as render target, downloading resources preemtively if needed. `index` is a colour slot, or
+    /// NUM_RT for the depth target.
+    fn bind_render_target(&mut self, index: usize, new_id: ImageViewId) {
+        let old_id = match index {
+            NUM_RT => self.render_targets.depth_buffer_id,
+            index => self.render_targets.color_buffer_ids[index],
+        };
+        if old_id == new_id {
+            return;
+        }
+        if new_id.is_valid() {
+            let old_view = &self.slot_image_views[new_id];
+            if (old_view.flags & ImageViewFlagBits::CreationFailed).any() {
+                self.has_failed_render_target = true;
+            }
+            let excluded = ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels;
+            if (old_view.flags & ImageViewFlagBits::PreemtiveDownload).any()
+                && (self.slot_images[old_view.image_id].flags & excluded).none()
+            {
+                self.uncommitted_downloads.push(PendingDownload::new(true, 0, old_view.image_id));
+            }
+        }
+        match index {
+            NUM_RT => self.render_targets.depth_buffer_id = new_id,
+            index => self.render_targets.color_buffer_ids[index] = new_id,
+        }
+    }
+
+    /// Create a render target from a given image and image view parameters
+    fn render_target_from_image(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        image_id: ImageId,
+        view_info: &ImageViewInfo,
+    ) -> (FramebufferId, ImageViewId) {
+        let view_id = self.find_or_emplace_image_view(runtime, image_id, view_info);
+        let image = &self.slot_images[image_id];
+        let is_rescaled = (image.flags & ImageFlagBits::Rescaled).any();
+        let is_color = get_format_type(image.info.format) == SurfaceType::ColorTexture;
+        let color_view_id = if is_color { view_id } else { ImageViewId::default() };
+        let depth_view_id = if is_color { ImageViewId::default() } else { view_id };
+        let mut extent = mip_size(image.info.size, view_info.range.base.level as u32);
+        if is_rescaled {
+            let resolution = &settings::values.resolution_info;
+            extent.width = resolution.scale_up(extent.width);
+            if image.info.r#type == ImageType::E2D {
+                extent.height = resolution.scale_up(extent.height);
+            }
+        }
+        let (samples_x, samples_y) = samples_log2(image.info.num_samples as i32);
+        let mut key = RenderTargets {
+            depth_buffer_id: depth_view_id,
+            size: Extent2D {
+                width: extent.width >> samples_x,
+                height: extent.height >> samples_y,
+            },
+            is_rescaled,
+            ..Default::default()
+        };
+        key.color_buffer_ids[0] = color_view_id;
+        (self.get_framebuffer_id(runtime, &key), view_id)
+    }
+
+    /// Returns true if the current clear parameters clear the whole image of a given image view, bound at `slot`
+    fn is_full_clear(&self, maxwell3d: &Maxwell3D, id: ImageViewId, slot: u32) -> bool {
+        if !id.is_valid() {
+            return true;
+        }
+        let image_view = &self.slot_image_views[id];
+        let image = &self.slot_images[image_view.image_id];
+        let size = image_view.size;
+        if image.info.resources.levels > 1
+            || image.info.resources.layers > 1
+            || (image.info.r#type == ImageType::E3D && image.info.size.depth > 1)
+        {
+            // Images with multiple resources can't be cleared in a single call, and a multi-slice 3D
+            // target's clear writes only the slices bound.
+            return false;
+        }
+        // Make sure the clear writes the target's one layer, covers all texels in it, and writes
+        // every channel or aspect of it: a clear of one colour target, of some channels, or of depth
+        // alone does not replace what the other bound targets hold. The area is the surface clip's
+        // and the scissor's (ClearCovers), not the smallest bound attachment's, which the host clamps
+        // the clear to (ClearWritesWhole checks that one).
+        let regs = &maxwell3d.regs;
+        clear_writes_first_layer(regs, self.clear_layer_count)
+            && Self::clear_covers(maxwell3d, size.width, size.height)
+            && clear_writes_target(regs, image.info.format, image_view.gpu_addr, slot)
+    }
+
+    /// Whether the clear being bound writes every byte of an image of `info` at `gpu_addr`, bound at `slot`.
+    fn clear_writes_whole(
+        &self,
+        maxwell3d: &Maxwell3D,
+        info: &ImageInfo,
+        gpu_addr: GPUVAddr,
+        slot: u32,
+    ) -> bool {
+        let single_slice = info.r#type == ImageType::E2D
+            || (info.r#type == ImageType::E3D && info.size.depth == 1);
+        if !single_slice
+            || info.resources.levels != 1
+            || info.resources.layers != 1
+            || info.num_samples != 1
+        {
+            return false;
+        }
+        let regs = &maxwell3d.regs;
+        if !clear_writes_first_layer(regs, self.clear_layer_count) {
+            return false;
+        }
+        let width = info.size.width;
+        let height = info.size.height;
+        if !Self::clear_covers(maxwell3d, width, height) {
+            return false;
+        }
+        // The clear covers the framebuffer's render area, the smallest bound target.
+        for rt in regs.rt.iter().take((regs.rt_control.count() as usize).min(NUM_RT)) {
+            if rt.address() != 0
+                && rt.format != nx2_gpu::formats::RenderTargetFormat::NONE
+                && (rt.width < width || rt.height < height)
+            {
+                return false;
+            }
+        }
+        if regs.zeta_enable != 0
+            && regs.zeta.address() != 0
+            && (regs.zeta_size.width < width || regs.zeta_size.height < height)
+        {
+            return false;
+        }
+        clear_writes_target(regs, info.format, gpu_addr, slot)
+    }
+
+    /// After a clear bound its render targets: those it writes whole hold nothing older.
+    pub(super) fn note_cleared_whole(&mut self, maxwell3d: &Maxwell3D) {
+        // A clear that writes all of a target replaces its contents: write-backs noted before it are
+        // no newer than what it holds (OverlapHasNewerData's smaller newer write-backs).
+        let color_buffer_ids = self.render_targets.color_buffer_ids;
+        let slots = (0..).zip(color_buffer_ids);
+        for (slot, id) in slots.chain([(CLEAR_DEPTH_SLOT, self.render_targets.depth_buffer_id)]) {
+            if !prepares_image(&self.slot_image_views, id) {
+                continue;
+            }
+            let image_id = self.slot_image_views[id].image_id;
+            let image = &self.slot_images[image_id];
+            if self.clear_writes_whole(maxwell3d, &image.info, image.gpu_addr, slot) {
+                let image = &mut self.slot_images[image_id];
+                image.load_tick = image.modification_tick;
+            }
+        }
+    }
+
+    /// Whether the clear's area covers `width` x `height` texels.
+    fn clear_covers(maxwell3d: &Maxwell3D, width: u32, height: u32) -> bool {
+        let regs = &maxwell3d.regs;
+        // The render area is the surface clip's size.
+        if regs.surface_clip.width() < width || regs.surface_clip.height() < height {
+            return false;
+        }
+        if regs.clear_control.use_scissor() == 0 {
+            return true;
+        }
+        // With a lower-left window origin, the clear's scissor is flipped around the surface clip's
+        // height (GetScissorState).
+        let scissor = &regs.scissor_test[0];
+        let lower_left = regs.window_origin.mode() != window_origin::Mode::UpperLeft;
+        let clip_height = regs.surface_clip.height() as i32;
+        let min_y = scissor.min_y() as i32;
+        let max_y = scissor.max_y() as i32;
+        let top = if lower_left { clip_height - max_y } else { min_y };
+        let bottom = if lower_left { clip_height - min_y } else { max_y };
+        scissor.min_x() == 0 && top <= 0 && scissor.max_x() >= width && bottom >= height as i32
+    }
+
+    /// Create channel state.
+    pub fn create_channel(&mut self, bind_id: i32, gpu_memory: &Arc<MemoryManager>) {
+        self.setup_create_channel(bind_id, gpu_memory);
+        let channel = self.channel_map[&bind_id];
+        let storage_id =
+            self.get_storage_id(gpu_memory.get_id()).expect("the channel's address space");
+        let this_state = &mut self.channel_storage[channel];
+        this_state.gpu_page_table = storage_id * 2;
+        this_state.sparse_page_table = storage_id * 2 + 1;
+    }
+
+    /// `OnGPUASRegister`: the page tables of a new address space.
+    pub(super) fn on_gpuas_register(&mut self, _map_id: usize) {
+        self.gpu_page_table_storage.push(TextureCacheGPUMap::default());
+        self.gpu_page_table_storage.push(TextureCacheGPUMap::default());
+    }
+}
