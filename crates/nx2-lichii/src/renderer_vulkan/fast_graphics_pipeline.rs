@@ -346,9 +346,12 @@ pub unsafe fn build_fast_linked_graphics_pipeline(
         ci.p_next = (&raw const library_ci).cast();
         if pre_raster || fragment {
             ci.stage_count = 1;
-            // SAFETY: the pipeline has both stages.
-            ci.p_stages =
-                if pre_raster { whole.p_stages } else { unsafe { whole.p_stages.add(1) } };
+            ci.p_stages = if pre_raster {
+                whole.p_stages
+            } else {
+                // SAFETY: the pipeline has both stages.
+                unsafe { whole.p_stages.add(1) }
+            };
             ci.layout = whole.layout;
         }
         if vertex_input {

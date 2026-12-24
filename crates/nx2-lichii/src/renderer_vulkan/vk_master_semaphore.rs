@@ -683,7 +683,7 @@ impl MasterSemaphore {
                 }
             };
 
-            fence.wait(u64::MAX);
+            let _ = fence.wait(u64::MAX);
             fence.reset_fence().expect("vkResetFences");
 
             {

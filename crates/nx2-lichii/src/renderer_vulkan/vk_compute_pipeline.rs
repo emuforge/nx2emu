@@ -1186,7 +1186,7 @@ impl ComputePipeline {
             !info.texture_descriptors.is_empty() || !info.image_descriptors.is_empty();
         let shared = Arc::clone(shared);
         let rescaling_data = *rescaling.data();
-        let mut bind = move |cmdbuf: CommandBuffer| {
+        let bind = move |cmdbuf: CommandBuffer| {
             // The whole wrapper, which may go to another thread
             let descriptor_data = descriptor_data;
             if let Some(binding_info) = &binding_info {

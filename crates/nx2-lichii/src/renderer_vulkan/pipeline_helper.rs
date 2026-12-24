@@ -266,8 +266,7 @@ pub unsafe fn write_descriptor_buffer(
                     .range(address.range)
                     .format(address.format);
             }
-            // SAFETY: the entry of an image was written as an image.
-            let image = unsafe { &raw const entry.image };
+            let image = &raw const entry.image;
             get_info.data = match binding.type_ {
                 vk::DescriptorType::UNIFORM_BUFFER => {
                     vk::DescriptorDataEXT { p_uniform_buffer: &raw const address_info }

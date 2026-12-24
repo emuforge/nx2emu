@@ -66,7 +66,7 @@ use crate::texture_cache::pending_download::{
 };
 use crate::texture_cache::render_targets::RenderTargets;
 use crate::texture_cache::sampled_views::prepares_image;
-use crate::texture_cache::samples_helper::{num_samples, samples_log2};
+use crate::texture_cache::samples_helper::samples_log2;
 use crate::texture_cache::texture_cache_base::*;
 use crate::texture_cache::types::*;
 use crate::texture_cache::util::*;

@@ -107,9 +107,9 @@ pub fn run_with_helpers(more: impl Fn(usize) -> bool, run: &(dyn Fn() + Sync)) {
     let mut queued = 0;
     let workers = get_thread_workers();
     let wait = Wait(&helpers);
-    // SAFETY: `wait` waits for the helpers before `run` and `helpers` go.
     while queued < MAX_HELPERS
         && more(queued)
+        // SAFETY: `wait` waits for the helpers before `run` and `helpers` go.
         && unsafe { try_queue_borrowed(workers, &helpers, || run()) }
     {
         queued += 1;

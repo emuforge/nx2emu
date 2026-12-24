@@ -19,6 +19,8 @@ mod compare;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fast;
 mod monitor;
+// On this host only the tests use it, and not all of it.
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), allow(dead_code))]
 #[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 mod slow;
 #[cfg(test)]

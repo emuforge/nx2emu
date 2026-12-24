@@ -2002,7 +2002,7 @@ impl PipelineCache {
         stop_loading: &AtomicBool,
         callback: &mut DiskResourceLoadCallback,
     ) {
-        if title_id == 0 {
+        if title_id == 0 { // agnostic: 0 is no title, which keeps nothing on the disk
             return;
         }
         if !self.pipeline_cache_filename.as_os_str().is_empty() {
@@ -3146,7 +3146,8 @@ impl Shared {
     /// Keeps the size of the driver's cache, which the time between two flushes goes by
     fn update_last_cache_size(&self) {
         let mut size = 0;
-        self.read_pipeline_cache(&self.driver_caches().vulkan_pipeline_cache, &mut size, None);
+        let _ =
+            self.read_pipeline_cache(&self.driver_caches().vulkan_pipeline_cache, &mut size, None);
         self.last_cache_size.store(size, Ordering::Relaxed);
     }
 }
