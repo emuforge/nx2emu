@@ -465,6 +465,11 @@ impl Buffers {
         Ok(found)
     }
 
+    /// Whether the card has something of the range that guest memory does not.
+    pub fn is_on_card(&self, range: &Range<u64>) -> bool {
+        self.on_card.any(range.clone())
+    }
+
     /// The commands recorded so far wrote these bytes, and guest memory does not have them.
     pub fn written(&mut self, at: PAddr, size: u64) {
         let range = at.0..at.0 + size;

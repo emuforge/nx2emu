@@ -28,6 +28,7 @@ mod targets;
 mod tests;
 mod textures;
 mod tiles;
+mod tiling;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;

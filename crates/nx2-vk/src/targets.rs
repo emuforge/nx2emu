@@ -18,6 +18,7 @@ use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
+use crate::tiling;
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -871,6 +872,12 @@ impl Target {
             }
             return Ok(false);
         };
+        // What only the card has stays there.
+        let is_on_card = self.place.memory().iter().any(|range| buffers.is_on_card(range));
+        if is_on_card && self.tile(recorder, buffers, false)? {
+            self.stale = false;
+            return Ok(true);
+        }
         let memory = self.read_memory(recorder, buffers)?;
         self.stale = false;
         self.ready_to_load(recorder);
@@ -986,6 +993,9 @@ impl Target {
         // What is decoded cannot be drawn to.
         let planes = self.planes().filter(|_| !format::is_decoded(self.shape.format));
         let Some(planes) = planes else { return Ok(false) };
+        if self.tile(recorder, buffers, true)? {
+            return Ok(true);
+        }
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         for (level, layer, start) in self.parts() {
@@ -1006,6 +1016,62 @@ impl Target {
             tiles.put_rows(&pixels, &mut memory[start as usize..], row, rows, slice);
         }
         self.place.write(recorder, buffers, 0, &memory)?;
+        Ok(true)
+    }
+
+    /// Lets the card write the image to its buffers of guest memory, or the other way round, without waiting for it. Gives
+    /// `false` when it cannot do that for such an image.
+    fn tile(
+        &mut self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+        to_blocks: bool,
+    ) -> Result<bool, Error> {
+        let Some(&[(aspect, 0)]) = self.planes().as_deref() else { return Ok(false) };
+        let pixel = format::pixel_bytes(self.shape.format, aspect);
+        let is_even = pixel.is_power_of_two();
+        if self.shape.tiles.pitch != 0 || format::is_decoded(self.shape.format) || !is_even {
+            return Ok(false);
+        }
+        let bytes = self.shape.bytes();
+        let place = self.place.clone();
+        let Some(blocks) =
+            tiling::Blocks::new(recorder, buffers, &place, bytes.end - bytes.start, to_blocks)?
+        else {
+            return Ok(false);
+        };
+        let [wide, _] = format::block(self.shape.format);
+        let (mut parts, mut copies, mut size) = (Vec::new(), Vec::new(), 0);
+        for (level, layer, start) in self.parts() {
+            let (row, rows, tiles) = self.shape.rows(level);
+            let slice = if self.shape.volume { layer } else { 0 };
+            let part = tiling::Slice::new(tiles, [row, rows, slice], start, size);
+            size += u64::from(part.pitch()) * u64::from(rows);
+            let copy = self.copy(level, layer, aspect).buffer_offset(part.rows_at);
+            copies.push(copy.buffer_row_length(part.pitch() / pixel * wide));
+            parts.push(part);
+        }
+        let layout = if to_blocks {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        } else {
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        };
+        let image = self.image;
+        blocks.run(recorder, buffers, &parts, size, |recorder, rows| {
+            self.set_layout(recorder, layout)?;
+            let commands = recorder.commands()?;
+            let device = &recorder.gpu.device;
+            // SAFETY: both live until the commands are done, the image is in this layout, and the buffer has a place for all
+            // rows of each part.
+            unsafe {
+                if to_blocks {
+                    device.cmd_copy_image_to_buffer(commands, image, layout, rows, &copies);
+                } else {
+                    device.cmd_copy_buffer_to_image(commands, rows, image, layout, &copies);
+                }
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 
