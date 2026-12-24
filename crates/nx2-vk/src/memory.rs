@@ -243,8 +243,12 @@ impl Memory {
         let mut out = self.gpu.memory_use();
         for block in self.blocks.values().filter(on_card) {
             out.held += block.size;
-            out.used += block.size - block.free.values().sum::<u64>();
+            let used = block.size - block.free.values().sum::<u64>();
+            out.used += used;
+            out.buffers += if block.image { 0 } else { used };
         }
+        let staging = self.blocks.values().filter(|block| block.mapped.is_some());
+        out.staging = staging.map(|block| block.size).sum();
         out
     }
 

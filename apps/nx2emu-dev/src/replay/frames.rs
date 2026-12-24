@@ -77,6 +77,14 @@ impl Watcher for Pictures {
         }
         let given = renderer.report().given;
         println!("  {:?}", given - std::mem::replace(&mut self.given, given));
+        let memory = renderer.memory_use();
+        let parts = [memory.held, memory.used, memory.buffers, memory.staging];
+        let [held, used, buffers, staging] = parts.map(|bytes| bytes >> 20);
+        let driver = memory.driver.unwrap_or(0) >> 20;
+        println!(
+            "  MiB on the card: {held} held, {used} used, {buffers} of it buffers; {staging} staging; \
+             {driver} for the driver"
+        );
         self.count += 1;
         self.next(renderer, self.count);
     }
