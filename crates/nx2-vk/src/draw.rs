@@ -2,8 +2,8 @@
 //!
 //! A pipeline has the programs, the formats of the targets and the class of the topology. All other state is dynamic.
 //!
-//! A constant buffer is copied for each draw that sees new content, as command lists change it between draws. So a change
-//! needs no barrier, and the rendering stays open.
+//! A constant buffer is copied when its content is new, as command lists change it between draws. So a change needs no
+//! barrier, and the rendering stays open.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::gpu::{Error, Gpu, Named};
 use crate::memory::Purpose;
 use crate::mesh;
 use crate::programs::Shader;
-use crate::record::{Attachments, Buffer, Garbage, Recorder};
+use crate::record::{Attachments, Buffer, Garbage, Kept, Recorder};
 use crate::regs::Regs;
 
 /// What makes two pipelines the same.
@@ -97,9 +97,8 @@ pub struct Draws {
     pipelines: QuickMap<Key, Pipeline>,
     /// By the number of the program.
     launches: QuickMap<u64, Pipeline>,
-    /// Copies of constant buffers by address and size, and the number of the recorder until which they can be used.
-    copies: QuickMap<(u64, u64, u64), (u64, Part)>,
-    copies_until: u64,
+    /// Copies of constant buffers by address, bound and size.
+    copies: QuickMap<(u64, u64, u64), Copy>,
     /// The same for what is in several pieces of memory, by its address for the console: the pieces, and the copy.
     joined: QuickMap<(u32, u64, u64), Joined>,
     joined_bytes: u64,
@@ -124,6 +123,18 @@ struct Joined {
     /// The number of the last commands that read it.
     used: u64,
 }
+
+/// A constant buffer as it was with a stamp.
+struct Copy {
+    stamp: u64,
+    kept: Kept,
+    /// The number of the last commands that it is right for.
+    until: u64,
+    part: Part,
+}
+
+/// More copies than this are not kept.
+const MOST_COPIES: usize = 1 << 16;
 
 /// The most bytes of all [`Joined`] together, after which those that the last few commands did not use are dropped.
 const MOST_JOINED: u64 = 256 << 20;
@@ -208,13 +219,6 @@ pub fn kind_of_attribute(register: u32) -> TexelKind {
 }
 
 impl Draws {
-    /// Copies are for the commands that are recorded now.
-    fn forget_copies(&mut self, recorder: &Recorder) {
-        if self.copies_until != recorder.number() {
-            self.copies.clear();
-        }
-    }
-
     /// The buffer with `size` bytes from an address on. Where the console's memory is in pieces, they are copied one behind
     /// the other. It is shorter when the rest has no memory.
     fn whole(
@@ -563,14 +567,17 @@ impl Draws {
         stage: ShaderStage,
         (bank, size): (u32, u32),
     ) -> Result<Result<Part, Refused>, Error> {
-        self.forget_copies(recorder);
         let size = u64::from(size).next_multiple_of(16);
-        let Some((at, bound)) = state.constant_buffer(stage, bank).filter(|b| b.1 != 0) else {
+        let found = state.constant_buffer(stage, bank).filter(|b| b.1 != 0);
+        let bound = found.map_or(0, |(_, bound)| u64::from(bound).min(size));
+        // Behind this many bytes the card itself gives zeros.
+        let size =
+            recorder.gpu.ends.map_or(size, |step| bound.max(1).next_multiple_of(step).min(size));
+        let Some((at, _)) = found else {
             // Nothing is bound, and reads give 0.
             let (buffer, offset) = recorder.upload(size, |out| out.fill(0))?;
             return Ok(Ok((buffer, offset, size)));
         };
-        let bound = u64::from(bound).min(size);
         let from = match piece(state, buffers, at, bound) {
             Ok(from) => from,
             Err(_) if state.translate(at).is_some_and(|(_, left)| left < bound) => {
@@ -595,16 +602,21 @@ impl Draws {
         buffers.look();
         let stamp = buffers.stamp(&(from.0..from.0 + bound));
         let key = (from.0, bound, size);
-        if let Some(&(copied, copy)) = self.copies.get(&key)
-            && copied == stamp
+        if let Some(copy) = self.copies.get(&key)
+            && copy.stamp == stamp
+            && recorder.has(&copy.kept)
+            && copy.until >= recorder.number()
         {
-            return Ok(Ok(copy));
+            return Ok(Ok(copy.part));
         }
-        if let Some((buffer, offset)) = buffers.copy(recorder, from, bound, size)? {
-            let copy = (buffer, offset, size);
-            self.copies.insert(key, (stamp, copy));
-            self.copies_until = recorder.number();
-            return Ok(Ok(copy));
+        if let Some((kept, is_open)) = buffers.copy(recorder, from, bound, size)? {
+            if self.copies.len() >= MOST_COPIES {
+                self.copies.clear();
+            }
+            let until = if is_open { recorder.number() } else { u64::MAX };
+            let part = (kept.buffer, kept.offset, size);
+            self.copies.insert(key, Copy { stamp, kept, until, part });
+            return Ok(Ok(part));
         }
         let (buffer, offset) = buffers.sync(recorder, from, bound)?;
         if offset % recorder.gpu.limits.min_uniform_buffer_offset_alignment != 0 {

@@ -22,6 +22,9 @@ use crate::memory::{Memory, Part, Purpose};
 
 const CHUNK: u64 = 8 << 20;
 
+/// The same for what [`Recorder::keep`] fills, and how many of them there are at most.
+const KEPT: (u64, usize) = (4 << 20, 8);
+
 /// What a fence calls.
 type Call = Box<dyn FnOnce() + Send>;
 
@@ -151,6 +154,15 @@ counts! {
 /// Descriptor sets in a pool.
 const SETS: u32 = 512;
 
+/// Bytes from [`Recorder::keep`].
+#[derive(Clone, Copy)]
+pub struct Kept {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    /// The number of the chunk that they are in.
+    chunk: u64,
+}
+
 struct Chunk {
     buffer: Buffer,
     filled: u64,
@@ -185,6 +197,9 @@ pub struct Recorder {
     /// Buffers from [`Recorder::scratch`] that nothing uses, with those that were used last at the end.
     spare: Vec<Buffer>,
     chunk: Option<Chunk>,
+    /// What [`Recorder::keep`] filled, the oldest first, and the number of the first of them.
+    kept: VecDeque<Chunk>,
+    kept_from: u64,
     full: VecDeque<(u64, Chunk)>,
     pub writes: Arc<Writes>,
     /// Fences since the last submission.
@@ -280,6 +295,8 @@ impl Recorder {
             garbage: VecDeque::new(),
             spare: Vec::new(),
             chunk: None,
+            kept: VecDeque::new(),
+            kept_from: 0,
             full: VecDeque::new(),
             writes,
             calls: Vec::new(),
@@ -771,6 +788,37 @@ impl Recorder {
         Ok((chunk.buffer.handle, at))
     }
 
+    /// The same for what later commands can read, too, for as long as [`Recorder::has`] it. The oldest
+    /// go first.
+    pub fn keep(&mut self, size: u64, fill: impl FnOnce(&mut [u8])) -> Result<Kept, Error> {
+        let taken = size.next_multiple_of(self.gpu.limits.min_uniform_buffer_offset_alignment);
+        self.given.uploads += 1;
+        self.given.uploaded += size;
+        if self.kept.back().is_none_or(|chunk| chunk.filled + taken > chunk.buffer.size) {
+            if self.kept.len() >= KEPT.1
+                && let Some(old) = self.kept.pop_front()
+            {
+                self.kept_from += 1;
+                self.retire(Garbage::Buffer(old.buffer));
+            }
+            let usage = vk::BufferUsageFlags::UNIFORM_BUFFER;
+            let buffer = self.buffer(taken.max(KEPT.0), usage, Purpose::Upload)?;
+            self.kept.push_back(Chunk { buffer, filled: 0 });
+        }
+        let number = self.kept_from + self.kept.len() as u64 - 1;
+        let chunk = self.kept.back_mut().expect("it was made above");
+        let at = chunk.filled;
+        chunk.filled += taken;
+        // The card reads only what was handed out before, up to `at`.
+        fill(chunk.buffer.part.bytes(at..at + size));
+        Ok(Kept { buffer: chunk.buffer.handle, offset: at, chunk: number })
+    }
+
+    /// Whether these bytes are still there.
+    pub fn has(&self, kept: &Kept) -> bool {
+        kept.chunk >= self.kept_from
+    }
+
     /// Bytes of a buffer from [`Recorder::upload`].
     pub fn uploaded(&self, buffer: vk::Buffer) -> u64 {
         let all = self.chunk.iter().chain(self.full.iter().map(|(_, chunk)| chunk));
@@ -874,6 +922,7 @@ impl Recorder {
         }
         self.drop_spare();
         let chunks = self.chunk.take().into_iter().chain(self.full.drain(..).map(|(_, c)| c));
+        let chunks = chunks.chain(self.kept.drain(..));
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }

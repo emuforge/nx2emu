@@ -17,7 +17,7 @@ use nx2_types::{PAGE_SIZE, PAddr, QuickMap};
 use crate::gpu::Error;
 use crate::memory::Purpose;
 use crate::ranges::Ranges;
-use crate::record::{Buffer, Garbage, Recorder, Write, Writes};
+use crate::record::{Buffer, Garbage, Kept, Recorder, Write, Writes};
 
 /// Buffers start and end at multiples of this, so that neighbours do not make many small ones.
 const STEP: u64 = 64 << 10;
@@ -272,15 +272,16 @@ impl Buffers {
         Ok(words)
     }
 
-    /// A copy of the bytes from `at` on for the commands that are recorded next, which later writes do not change. `size` is
-    /// how long the copy is, with zeros behind `bound`. `None` when only the card has some of them.
+    /// A copy of `bound` bytes from `at` on, with zeros behind them up to `size`, from [`Recorder::keep`]. Later writes do not
+    /// change it. It comes with whether it has a time that the card did not write yet, and is only for the commands that are
+    /// recorded now. `None` when only the card has some of the bytes.
     pub fn copy(
         &mut self,
         recorder: &mut Recorder,
         at: PAddr,
         bound: u64,
         size: u64,
-    ) -> Result<Option<(vk::Buffer, u64)>, Error> {
+    ) -> Result<Option<(Kept, bool)>, Error> {
         let range = at.0..at.0 + bound.min(size);
         self.is_back(&range)?;
         self.look();
@@ -289,12 +290,14 @@ impl Buffers {
         }
         self.watch(&range);
         let (guest, writes) = (&self.guest, recorder.writes.clone());
-        let found = recorder.upload(size, |out| {
+        let is_open =
+            writes.lock().iter().any(|it| it.has_time() && !common(it, &range).is_empty());
+        let found = recorder.keep(size, |out| {
             let (bytes, rest) = out.split_at_mut((range.end - range.start) as usize);
             Self::copy_out(guest, &writes, &range, bytes);
             rest.fill(0);
         })?;
-        Ok(Some(found))
+        Ok(Some((found, is_open)))
     }
 
     /// Whether `size` bytes from `at` on are main memory. The other methods rely on it.
