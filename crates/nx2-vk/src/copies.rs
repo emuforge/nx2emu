@@ -10,21 +10,21 @@
 //! a pixel of the destination there to get the middle of the samples. With the origin in the centre the first pixel begins
 //! at that place, which is Lichii's reading.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
 use nx2_gpu::EngineState;
-use nx2_types::{GpuVa, QuickMap};
+use nx2_types::{GpuVa, PAGE_SIZE, QuickMap};
 
 use crate::Inner;
 use crate::format::{self, Colour, Numbers};
 use crate::gpu::{Error, Gpu, Named};
+use crate::moves::{self, Part, Rows};
 use crate::record::Recorder;
 use crate::regs::{Rect, Regs};
 use crate::sparse::Place;
 use crate::targets::{self, Shape, View};
-use crate::tiles::{self, Tiles};
+use crate::tiles::Tiles;
 
 const VERTEX: &[u8] = include_bytes!("../shaders/clear.vert.spv");
 const FLOAT: &[u8] = include_bytes!("../shaders/blit_float.frag.spv");
@@ -81,19 +81,11 @@ struct Side {
 
 /// A part of an image that a surface is.
 #[derive(Clone, Copy)]
-struct Part {
+struct ImagePart {
     index: targets::Index,
     level: u32,
     /// The layer or slice.
     layer: u32,
-}
-
-/// A rectangle of bytes in a slice of memory.
-struct Bytes<'a> {
-    side: &'a Side,
-    /// The bytes in front of it in a row, and the rows above it.
-    x: u32,
-    y: u32,
 }
 
 impl Surface {
@@ -116,29 +108,12 @@ impl Surface {
     }
 }
 
-impl Bytes<'_> {
-    /// The bytes of a row, the rows and the slice, and how they lie in memory.
-    fn layout(&self) -> ([u32; 3], Tiles) {
-        let (row, rows, tiles) = self.side.shape.rows(0);
-        ([row, rows, self.side.layer], tiles)
-    }
-
-    /// The whole GOBs around the rectangle, and the bytes of memory from the first to the last of them.
-    fn around(&self, [wide, high]: [u32; 2]) -> (tiles::Rect, Range<u64>) {
-        let (sizes, tiles) = self.layout();
-        let (right, bottom) = (self.x + wide, self.y + high);
-        if tiles.pitch != 0 {
-            let at = |y: u32, x: u32| u64::from(y) * u64::from(tiles.pitch) + u64::from(x);
-            let rect = tiles::Rect { x: self.x..right, y: self.y..bottom };
-            return (rect, at(self.y, self.x)..at(bottom - 1, right));
-        }
-        let rect = tiles::Rect {
-            x: self.x & !63..right.next_multiple_of(64).min(sizes[0]),
-            y: self.y & !7..bottom.next_multiple_of(8).min(sizes[1]),
-        };
-        let runs = tiles.runs(sizes, &rect);
-        let span = runs[0].start..runs[runs.len() - 1].end;
-        (rect, span)
+impl Side {
+    /// A rectangle in it, `x` bytes from the left.
+    fn part(&self, x: u32, y: u32) -> Part<'_> {
+        let (row, rows, tiles) = self.shape.rows(0);
+        let rows = Rows { tiles, size: [row, rows, self.layer], x, y };
+        Part { place: &self.place, start: 0, rows }
     }
 }
 
@@ -239,8 +214,8 @@ impl Inner {
             let area = blit.area;
             return self
                 .copy_bytes(
-                    &Bytes { side: &source, x: x * one, y },
-                    &Bytes { side: &target, x: area.left * one, y: area.top },
+                    &source.part(x * one, y),
+                    &target.part(area.left * one, area.top),
                     [area.width() * one, area.height()],
                 )
                 .map(|()| true);
@@ -318,13 +293,13 @@ impl Inner {
     }
 
     /// The image that has a surface, up to date. For the destination, `written` is the part that is about to be written.
-    fn part(&mut self, side: &Side, written: Option<Rect>) -> Result<Option<Part>, Error> {
+    fn part(&mut self, side: &Side, written: Option<Rect>) -> Result<Option<ImagePart>, Error> {
         if let Some((index, level, layer)) = self.targets.part(&side.shape, &side.place) {
             if written.is_some() {
                 self.targets.target(index).write();
             }
             self.refresh(index, false)?;
-            return Ok(Some(Part { index, level, layer }));
+            return Ok(Some(ImagePart { index, level, layer }));
         }
         let Shape { width, height, volume, .. } = side.shape;
         let whole = Rect { left: 0, top: 0, right: width, bottom: height };
@@ -334,53 +309,48 @@ impl Inner {
         if found.is_none() {
             self.no_blit("of an image that is mostly without memory")?;
         }
-        Ok(found.map(|index| Part { index, level: 0, layer: side.layer }))
+        Ok(found.map(|index| ImagePart { index, level: 0, layer: side.layer }))
     }
 
-    /// Copies a rectangle from memory to memory: bytes of a row, and rows.
-    fn copy_bytes(
+    /// Copies a rectangle from memory to memory: bytes of a row, and rows. The processor does it, unless only the card has
+    /// some of the bytes.
+    pub fn copy_bytes(
         &mut self,
-        from: &Bytes<'_>,
-        to: &Bytes<'_>,
-        [wide, high]: [u32; 2],
+        from: &Part<'_>,
+        to: &Part<'_>,
+        size: [u32; 2],
     ) -> Result<(), Error> {
-        for side in [from, to] {
-            for range in side.side.place.memory() {
-                self.bring_back(range)?;
+        self.bring_back_part(from, size)?;
+        self.bring_back_part(to, size)?;
+        let by_card = [from, to].iter().any(|part| part.is_on_card(&self.buffers, size))
+            && moves::can_copy(&self.gpu, [from, to], size);
+        self.report.copies[usize::from(by_card)] += 1;
+        let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
+        if by_card {
+            moves::copy(recorder, buffers, [from, to], size)?;
+        } else {
+            let (wide, high) = ([size[0]; 2], size[1]);
+            moves::copy_here(recorder, buffers, (Some(from), to), (wide, high), None)?;
+        }
+        self.spread();
+        Ok(())
+    }
+
+    /// Writes what images have of the pages around a rectangle to memory.
+    pub fn bring_back_part(&mut self, part: &Part<'_>, size: [u32; 2]) -> Result<(), Error> {
+        for piece in part.place.pieces(part.bytes(size)) {
+            if let Some(at) = piece.at {
+                let end = (at + piece.size).next_multiple_of(PAGE_SIZE);
+                self.bring_back(&(at & !(PAGE_SIZE - 1)..end))?;
             }
         }
-        let mut read = |part: &Bytes<'_>| -> Result<_, Error> {
-            let (rect, span) = part.around([wide, high]);
-            let mut memory = vec![0; (span.end - span.start) as usize];
-            let place = &part.side.place;
-            place.read(&mut self.recorder, &mut self.buffers, span.start, &mut memory)?;
-            let mut rows = vec![0; rect.x.len() * rect.y.len()];
-            let (sizes, tiles) = part.layout();
-            tiles.take(&memory, span.start, &mut rows, sizes, rect.clone());
-            Ok((rect, span, memory, rows))
-        };
-        let (source, _, _, pixels) = read(from)?;
-        let (target, span, mut memory, mut rows) = read(to)?;
-        let [(first, across), (at, step)] = [(&source, from), (&target, to)].map(|(rect, part)| {
-            let across = rect.x.len();
-            let above = (part.y - rect.y.start) as usize;
-            (above * across + (part.x - rect.x.start) as usize, across)
-        });
-        for row in 0..high as usize {
-            rows[at + row * step..][..wide as usize]
-                .copy_from_slice(&pixels[first + row * across..][..wide as usize]);
-        }
-        let (sizes, tiles) = to.layout();
-        tiles.put(&rows, &mut memory, span.start, sizes, target);
-        to.side.place.write(&mut self.recorder, &mut self.buffers, span.start, &memory)?;
-        self.spread();
         Ok(())
     }
 
     /// Brings both images into the layouts for a blit, and gives those.
     fn blit_layouts(
         &mut self,
-        [source, target]: [Part; 2],
+        [source, target]: [ImagePart; 2],
         wanted: [vk::ImageLayout; 2],
     ) -> Result<[vk::ImageLayout; 2], Error> {
         let is_one = source.index == target.index;
@@ -396,15 +366,15 @@ impl Inner {
     fn copy_texels(
         &mut self,
         blit: &Blit,
-        source: Part,
-        target: Part,
+        source: ImagePart,
+        target: ImagePart,
         [x, y]: [u32; 2],
     ) -> Result<(), Error> {
         let layouts = self.blit_layouts(
             [source, target],
             [vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL],
         )?;
-        let mut place = |side: Part, x: u32, y: u32| {
+        let mut place = |side: ImagePart, x: u32, y: u32| {
             let volume = self.targets.target(side.index).shape.volume;
             let (layer, slice) = if volume { (0, side.layer) } else { (side.layer, 0) };
             let layers = vk::ImageSubresourceLayers::default()
@@ -440,14 +410,14 @@ impl Inner {
         &mut self,
         blit: &Blit,
         [from, to]: [Colour; 2],
-        source: Part,
-        target: Part,
+        source: ImagePart,
+        target: ImagePart,
     ) -> Result<(), Error> {
         let layouts = self.blit_layouts(
             [source, target],
             [vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL],
         )?;
-        let view = |side: Part, format| View {
+        let view = |side: ImagePart, format| View {
             format,
             kind: vk::ImageViewType::TYPE_2D_ARRAY,
             aspects: vk::ImageAspectFlags::COLOR,

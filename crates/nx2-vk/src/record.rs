@@ -184,6 +184,8 @@ pub struct Recorder {
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
     pub astc: crate::astc::Decoder,
+    /// Copies between rows and blocks.
+    pub mover: crate::astc::Program,
     /// What puts pixels in blocks, and takes them out.
     pub tiler: crate::astc::Program,
     pub given: Given,
@@ -275,6 +277,7 @@ impl Recorder {
             calls: Vec::new(),
             waiter: Some((sender, thread)),
             astc: crate::astc::Decoder::default(),
+            mover: crate::astc::Program::default(),
             tiler: crate::astc::Program::default(),
             given: Given::default(),
             waited_by: BTreeMap::new(),
@@ -827,7 +830,9 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
-        std::mem::take(&mut self.tiler).close(&self.gpu);
+        for program in [&mut self.mover, &mut self.tiler] {
+            std::mem::take(program).close(&self.gpu);
+        }
         for buffer in self.astc.close(&self.gpu) {
             self.destroy(buffer);
         }

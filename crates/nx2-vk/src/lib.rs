@@ -12,11 +12,13 @@ mod astc;
 mod buffers;
 mod clear;
 mod copies;
+mod dma;
 mod draw;
 mod fixed;
 mod format;
 mod gpu;
 mod memory;
+mod moves;
 mod programs;
 mod ranges;
 mod record;
@@ -92,6 +94,8 @@ pub struct Report {
     pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// Blits and copies from memory to memory: by the processor, and by the card.
+    pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
     pub dropped: u64,
     /// For each stage: programs that can run, and those that cannot.
@@ -571,7 +575,11 @@ impl Inner {
     /// main memory.
     fn place(&mut self, state: &dyn EngineState, at: GpuVa, shape: &Shape) -> Option<Arc<Place>> {
         let bytes = shape.bytes();
-        let size = bytes.end - bytes.start;
+        self.place_of(state, at, bytes.end - bytes.start)
+    }
+
+    /// The same for a number of bytes.
+    fn place_of(&mut self, state: &dyn EngineState, at: GpuVa, size: u64) -> Option<Arc<Place>> {
         let mappings = state.mappings();
         let name = (mappings.space, at.0, size);
         let known = self.places.get(&name);
@@ -1691,7 +1699,15 @@ impl Renderer for VulkanRenderer {
                 });
                 inner.step(|| "a blit".to_owned());
             }
-            Copy2d::Copy => {}
+            Copy2d::Copy => {
+                inner.run("a copy", |inner| {
+                    inner.again(|inner| {
+                        done = inner.copy(state)?;
+                        Ok(())
+                    })
+                });
+                inner.step(|| "a copy".to_owned());
+            }
         }
         done
     }

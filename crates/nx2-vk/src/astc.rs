@@ -14,7 +14,7 @@ const ENCODE: &[u8] = include_bytes!("../shaders/bc3.comp.spv");
 pub const MOST: u64 = 64 << 20;
 
 /// The most constants of a [`Program`].
-const WORDS: u32 = 16;
+const WORDS: u32 = 18;
 
 /// A program with two storage buffers and a few constants.
 #[derive(Clone, Copy, Default)]

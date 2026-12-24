@@ -1268,6 +1268,28 @@ impl Target {
         Ok(view)
     }
 
+    /// The bytes of all levels and layers of a colour, for the tests.
+    #[cfg(test)]
+    pub fn read_all(&mut self, recorder: &mut Recorder) -> Result<Vec<u8>, Error> {
+        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        self.set_layout(recorder, layout)?;
+        let format = self.shape.on_card();
+        let [wide, tall] = format::block(format);
+        let mut all = Vec::new();
+        for (level, layer, _) in self.parts() {
+            let [width, height, _] = self.shape.level(level);
+            let blocks = u64::from(width.div_ceil(wide)) * u64::from(height.div_ceil(tall));
+            let size = blocks * u64::from(format::pixel_bytes(format, vk::ImageAspectFlags::COLOR));
+            let copy = [self.copy(level, layer, vk::ImageAspectFlags::COLOR)];
+            let image = self.image;
+            all.extend(recorder.read_back(size, |device, commands, to| {
+                // SAFETY: as in `read_image`.
+                unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
+            })?);
+        }
+        Ok(all)
+    }
+
     /// The bytes of one layer, row after row.
     #[cfg(test)]
     fn read(

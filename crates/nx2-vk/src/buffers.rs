@@ -211,14 +211,33 @@ impl Buffers {
         out: &mut [u8],
     ) -> Result<(), Error> {
         let range = at.0..at.0 + out.len() as u64;
-        self.is_back(&range)?;
+        self.bring(recorder, &range)?;
+        self.watch(&range);
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// The same for bytes that nobody keeps: later writes of the guest to them are not noted.
+    pub fn read_once(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let range = at.0..at.0 + out.len() as u64;
+        self.bring(recorder, &range)?;
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// Guest memory has everything of the range but the payloads that are still to be written.
+    fn bring(&mut self, recorder: &mut Recorder, range: &Range<u64>) -> Result<(), Error> {
+        self.is_back(range)?;
         self.look();
         if self.on_card.any(range.clone()) {
             self.download(recorder, range.clone())?;
-            self.unmark(&range);
+            self.unmark(range);
         }
-        self.watch(&range);
-        Self::copy_out(&self.guest, &recorder.writes, &range, out);
         Ok(())
     }
 
