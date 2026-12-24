@@ -1,8 +1,8 @@
 # Shader instructions
 
 The graphics processor runs programs of 128-bit instructions, of the generation that NVIDIA calls shader model 86.
-`nx2_shader::isa` reads them, prints them and makes them from text. `nx2_shader::translate` makes SPIR-V of compute
-programs that use integers, 32-bit floats, branches, constant buffers and global memory.
+`nx2_shader::isa` reads them, prints them and makes them from text. `nx2_shader::translate` makes SPIR-V of compute,
+vertex and pixel shaders. [Missing](#missing) says what it refuses.
 
 ## An instruction
 
@@ -70,7 +70,7 @@ handle is in a constant buffer. The same is true of some fields of instructions 
 
 | Step | File | What it does |
 |---|---|---|
-| Lift | `lift.rs` | Follows branches from the entry, and turns registers and predicates into values that are written once |
+| Lift | `lift.rs`, `lift/` | Follows branches from the entry, and turns registers and predicates into values that are written once |
 | Pointers | `pointers.rs` | Follows each global address back to one pointer in a constant buffer. That pointer names a storage buffer |
 | Structure | `structure.rs` | Turns blocks and branches into nested ifs, loops and exits, along dominators |
 | Write | `spirv.rs` | Writes SPIR-V 1.3 |
@@ -88,15 +88,69 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   way back, and on the A750 they take 10% more instructions, and 34% at most. The others are the same as without the rule.
 - **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
   blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
+- **Calls and tables.** A function is translated again for each place that calls it, up to 16 calls deep. A return has to be proven to
+  go back to its call. The targets of `BRX` are read from its table in a constant buffer, so the table is part of what a translation rests on.
+- **Atomics.** 32-bit integers, and float additions through a loop of compare and exchange. Increment, decrement and float addition have no
+  counterpart that every host has.
+- **Half floats and directed rounding.** Integer and 32-bit float instructions do both, so no host needs 16-bit floats. A half result is rounded once.
 - **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
   has no such mode, integer instructions do it.
 - **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
   program adds the rest.
 
+### Lanes
+
+The console runs 32 lanes together, and programs can see that: `VOTE`, `SHFL`, the lane's number and its masks.
+
+- **Compute** programs with such instructions set `Translation::needs_subgroup32`. The host has to run them with a required subgroup size of 32 and
+  full subgroups. The lane's number is then the host's. Vulkan does not promise in which order invocations get their numbers. On the A750 it is the
+  order of the local index, which the test compares.
+- **Vertex and pixel shaders** cannot have a required size: the A750 only takes one for compute. So `VOTE`, the lane's number and its masks are errors
+  there, which name the instruction. In a pixel shader, `SHFL` inside of its quad and `FSWZADD` are right for any size, and are translated.
+- `BRA.DIV` and `BRA.CONV` are errors in all stages.
+
+### Vertex and pixel shaders
+
+The program header says what a stage uses: which inputs are interpolated and how, which components of which colours are written, and whether
+there are a depth and a sample mask. A pixel shader leaves these in registers from R0 on, four for each colour that it has. Then come the
+sample mask and the depth. This rests on Lichii.
+
+| Place | What | Vertex | Pixel |
+|---|---|---|---|
+| 0x6c | Point size | out | |
+| 0x70 to 0x7c | Position | out | in |
+| 0x80 to 0x27c | 32 inputs or outputs of 4 components | in, out | in |
+| 0x2f8, 0x2fc | Instance, vertex | in | |
+| 0x3fc | All bits set on the front face | | in |
+
+- **Each component is a variable of its own,** with a location and a component. `Translation::inputs` and `outputs` have a bit for each. The host's
+  state has to say what vertex attributes and colours hold (`Environment::attribute` and `target`), as Vulkan wants the same kind on both sides.
+- **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. This rests on
+  Lichii. Hosts do both, so the translation multiplies by the 1/w that the host has for the position, and the program takes it out again.
+- **Instances** count from 0 in each draw, and vertices from the draw's first one, as in Lichii. The host needs `shaderDrawParameters`.
+- **One way for each location.** An input whose components are interpolated in several ways is an error. llvmpipe takes one way for a whole location.
+- **`KILL`** makes the pixel a helper: it is not drawn, and its neighbours still get values from it.
+- The position and depth are handed on as they are. What the console's viewport and depth range do to them belongs to the pipeline's state.
+
+### Textures
+
+`TEX` and `TLD` read 2D textures whose handle is at a fixed place in a constant buffer. That place names the resource (`Resource::Texture`), and
+a translation does not depend on the handle's value if `Environment::texture_in` is answered without it. `TEX` takes its level from the neighbouring
+pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
+
+## The test on a device
+
 `eval.rs` runs the intermediate form in plain Rust. `crates/nx2-vk/tests/shaders.rs` makes random programs, runs them there
 and on a Vulkan device, and compares what they write. Integers, additions, products, comparisons and conversions have to
 be the same bit for bit, except that one NaN is as good as another, and -0 as 0. For functions that the hardware approximates,
-the limit is the Vulkan specification's.
+the limit is the Vulkan specification's. Programs that count lanes are compared only where the device can run 32 together.
+
+Vertex and pixel shaders, and textures, are drawn to small images. The evaluator does not run them: the test works out
+each pixel by itself. That shows what the host does with a translation. It does not show that the header, the attributes and the order of
+texture operands were read rightly. On llvmpipe (Mesa 25.0.7, LLVM 19.1.7), inputs that are interpolated on the screen are NaN in some pixels, and
+the test counts those and does not compare them. The cause is not known. The same modules are right on an Arc A750.
+
+A program that does not end in 20 seconds stops the test, with its number. llvmpipe's compiler does that now and then.
 
 That shows that a translation does what the intermediate form says. It does not show that an instruction was read
 rightly. What instructions do is from NAK's constant folding where it has it (`ir.rs`), and else from Lichii.
@@ -109,10 +163,14 @@ Guesses:
 
 ## Missing
 
-- All stages but compute, textures, images, attributes, shared and local memory, atomics, barriers, and what compares or
-  exchanges values between lanes.
-- `CALL.REL`, `RET.REL` and `BRX`.
-- Floats of 16 and 64 bits, arithmetic that does not round to the nearest, and the scale of `FMUL`.
+- Tessellation, geometry, task and mesh stages.
+- Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC`, `PIXLD`,
+  and the coordinates inside of points.
+- What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
+- Of textures: all but 2D, handles in registers, comparison with a depth, offsets, results of 16 bits, `TLD4`, `TXQ`, `TXD`, `TMML`, and images.
+- 64-bit floats. The A750 has none, so they need integer instructions.
+- `FFMA` that does not round to the nearest, and the scale of `FMUL`.
+- Atomics of 64 bits and of pairs of halves, `MATCH`, and `BRA.DIV` and `BRA.CONV`.
 - A global address that can come from several pointers, and a constant buffer that a uniform register names.
 - The ray tracing instructions.
 - Jumps and calls to an absolute address.

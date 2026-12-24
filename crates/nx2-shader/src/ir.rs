@@ -2,6 +2,7 @@
 //!
 //! A value is 32 bits or a truth value. Floats are their bits, and 64-bit numbers are two values. What an operation
 //! does is [`compute`], which folds constants and which the evaluator uses, so there is one definition of it.
+use crate::{TexelKind, TextureKind};
 
 /// The result of an instruction: its place in [`Program::instructions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -50,6 +51,155 @@ pub enum Input {
     Local(u8),
     /// The workgroup's number, on an axis.
     Group(u8),
+    /// The place in the group of 32 that runs together.
+    Lane,
+    /// The place among the four pixels that are drawn together: 1 is to the right, 2 is below.
+    Quad,
+    /// A convergence barrier's contents. No value here has them, so a program may only pass them on.
+    Convergence,
+}
+
+/// How a pixel shader's input comes from the triangle's corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Between {
+    /// The value of one corner. Also for what does not come from corners.
+    Flat,
+    /// In proportion on the screen.
+    Screen,
+    /// In proportion in space.
+    Space,
+}
+
+/// What a stage hands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Output {
+    /// A word of the attributes, by its place in bytes divided by 4.
+    Attribute(u8),
+    /// A component of a colour, four for each target.
+    Color(u8),
+    /// The pixel's depth.
+    Depth,
+    /// The samples that are written.
+    Samples,
+}
+
+/// Which of the four pixels a value is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quad {
+    /// Across: 1 is the other column, 2 the other row, 3 both.
+    Across(u8),
+    /// The pixel with this number.
+    From(u8),
+}
+
+/// How a texture is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sampling {
+    /// The level comes from how the coordinates change between pixels.
+    Automatic,
+    /// The same, and the last argument is added to it.
+    Bias,
+    /// The last argument is the level.
+    Level,
+    /// The coordinates are a texel's whole numbers, and the last argument is the level.
+    Texel,
+}
+
+/// A texture that a program uses, by the place of its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Texture {
+    /// The handle's bank.
+    pub bank: u8,
+    /// The handle's place in it, in bytes.
+    pub offset: u16,
+    /// What it is.
+    pub kind: TextureKind,
+    /// What its texels are.
+    pub texel: TexelKind,
+}
+
+/// Where memory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Space {
+    /// The graphics processor's addresses, of 64 bits.
+    Global,
+    /// Shared by a workgroup.
+    Shared,
+    /// Each invocation's own.
+    Local,
+}
+
+/// What an atomic operation leaves in memory. Its result is what was there before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Atomic {
+    Add,
+    Min {
+        signed: bool,
+    },
+    Max {
+        signed: bool,
+    },
+    And,
+    Or,
+    Xor,
+    Exchange,
+    /// One more, and from the value on, zero.
+    Increment,
+    /// One less, and from zero or from above the value, the value.
+    Decrement,
+    /// A sum of floats, rounded to the nearest.
+    FloatAdd,
+    /// The value where memory holds what is compared.
+    CompareExchange,
+}
+
+impl Atomic {
+    /// What memory gets.
+    pub fn apply(self, old: u32, value: u32, compare: u32) -> u32 {
+        let pair = [old, value];
+        match self {
+            Self::Add => old.wrapping_add(value),
+            Self::Min { signed } => compute(Op::Min { signed }, &pair),
+            Self::Max { signed } => compute(Op::Max { signed }, &pair),
+            Self::And => old & value,
+            Self::Or => old | value,
+            Self::Xor => old ^ value,
+            Self::Exchange => value,
+            Self::Increment => {
+                if old >= value {
+                    0
+                } else {
+                    old + 1
+                }
+            }
+            Self::Decrement => {
+                if old == 0 || old > value {
+                    value
+                } else {
+                    old - 1
+                }
+            }
+            Self::FloatAdd => compute(Op::FloatAdd { flush: false }, &pair),
+            Self::CompareExchange => {
+                if old == compare {
+                    value
+                } else {
+                    old
+                }
+            }
+        }
+    }
+}
+
+/// What lanes say together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Vote {
+    All,
+    Any,
+    /// All say the same.
+    Same,
 }
 
 /// What an instruction does. `flush` means that denormal floats are zero, as sources and as the result.
@@ -155,13 +305,51 @@ pub enum Op {
     },
     /// Reads 1, 2 or 4 bytes. Arguments: address low, address high, and whether it happens. Zero where it does not.
     Load {
+        space: Space,
         bytes: u8,
         signed: bool,
     },
     /// The same for a write, with the value as the fourth argument.
     Store {
+        space: Space,
         bytes: u8,
     },
+    /// The same for a word that is read and written at once, with what is compared as the fifth.
+    Atomic {
+        space: Space,
+        atomic: Atomic,
+    },
+    /// Everybody in the workgroup waits here, and then sees what the others have written.
+    Barrier,
+    /// What was written before it can be seen before what is written after it.
+    Fence {
+        workgroup: bool,
+    },
+    /// Arguments: a truth value, and whether the lane takes part.
+    Vote(Vote),
+    /// A bit for each lane whose first argument holds. The second says whether the lane takes part.
+    Ballot,
+    /// Another lane's value. Arguments: the value, the lane, and whether this one takes part.
+    Shuffle,
+    /// The same among four pixels. Arguments: the value, and whether this one takes part.
+    Quad(Quad),
+    /// A word of the attributes, by its place in bytes divided by 4.
+    Attribute {
+        place: u8,
+        between: Between,
+        /// At the middle of the part of the pixel that is covered.
+        centroid: bool,
+    },
+    /// A component of a texture's value, by the texture's number in the program. Arguments: x, y, and what `how` says.
+    Sample {
+        texture: u16,
+        how: Sampling,
+        component: u8,
+    },
+    /// Arguments: the value, and whether it happens.
+    Export(Output),
+    /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
+    Discard,
 }
 
 impl Op {
@@ -180,7 +368,8 @@ impl Op {
             | Self::FloatEqual { .. }
             | Self::FloatLess { .. }
             | Self::FloatLessEqual { .. }
-            | Self::NotANumber => true,
+            | Self::NotANumber
+            | Self::Vote(_) => true,
             _ => false,
         }
     }
@@ -194,7 +383,44 @@ impl Op {
                 | Self::LoadConstant { .. }
                 | Self::Load { .. }
                 | Self::Store { .. }
+                | Self::Atomic { .. }
+                | Self::Barrier
+                | Self::Fence { .. }
+                | Self::Vote(_)
+                | Self::Ballot
+                | Self::Shuffle
+        ) && !self.is_drawing()
+    }
+
+    /// Whether it needs what draws, which `eval.rs` does not have.
+    pub fn is_drawing(self) -> bool {
+        matches!(
+            self,
+            Self::Quad(_)
+                | Self::Attribute { .. }
+                | Self::Sample { .. }
+                | Self::Export(_)
+                | Self::Discard
+                | Self::Input(Input::Quad)
         )
+    }
+
+    /// Whether it does something that other invocations can see, or waits for them.
+    pub fn has_effect(self) -> bool {
+        matches!(
+            self,
+            Self::Store { .. }
+                | Self::Atomic { .. }
+                | Self::Barrier
+                | Self::Fence { .. }
+                | Self::Export(_)
+                | Self::Discard
+        )
+    }
+
+    /// Whether the result depends on which lanes run together.
+    pub fn counts_lanes(self) -> bool {
+        matches!(self, Self::Vote(_) | Self::Ballot | Self::Shuffle | Self::Input(Input::Lane))
     }
 
     /// Whether denormals are flushed, for the operations on floats that can do it.
@@ -265,6 +491,8 @@ pub struct Program {
     pub instructions: Vec<Instruction>,
     /// The blocks. The first is the entry, and nothing goes back to it.
     pub blocks: Vec<Block>,
+    /// The textures that its samples name by number.
+    pub textures: Vec<Texture>,
 }
 
 fn flushed(bits: u32) -> u32 {
@@ -356,7 +584,18 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Input(_)
         | Op::LoadConstant { .. }
         | Op::Load { .. }
-        | Op::Store { .. } => unreachable!("{op:?} is not pure"),
+        | Op::Store { .. }
+        | Op::Atomic { .. }
+        | Op::Barrier
+        | Op::Fence { .. }
+        | Op::Vote(_)
+        | Op::Ballot
+        | Op::Shuffle
+        | Op::Quad(_)
+        | Op::Attribute { .. }
+        | Op::Sample { .. }
+        | Op::Export(_)
+        | Op::Discard => unreachable!("{op:?} is not pure"),
     }
 }
 
@@ -371,7 +610,7 @@ impl Program {
         &self.instructions[value.index()].arguments
     }
 
-    fn constant(&self, value: Value) -> Option<u32> {
+    pub(crate) fn constant(&self, value: Value) -> Option<u32> {
         match self.op(value) {
             Op::Const(value) => Some(value),
             Op::Bool(value) => Some(value.into()),
@@ -478,7 +717,7 @@ impl Program {
             let stores = block
                 .instructions
                 .iter()
-                .filter(|value| matches!(instructions[value.index()].op, Op::Store { .. }));
+                .filter(|value| instructions[value.index()].op.has_effect());
             work.extend(stores);
         }
         while let Some(value) = work.pop() {
