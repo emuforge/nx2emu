@@ -1062,6 +1062,7 @@ impl Queue {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn fence(&mut self, done: Call) {
         passed_on!(self, renderer => renderer.fence(done), thread => {
             thread.push(Command::Fence(done));

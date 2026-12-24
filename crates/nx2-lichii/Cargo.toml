@@ -14,7 +14,6 @@ nx2-mem = { path = "../nx2-mem" }
 nx2-gpu = { path = "../nx2-gpu" }
 nx2-shader = { path = "../nx2-shader" }
 ash = "0.38.0"
-sha2 = "0.11.3"
 
 [lints]
 workspace = true

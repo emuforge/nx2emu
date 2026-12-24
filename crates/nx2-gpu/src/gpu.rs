@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use nx2_types::{Fence, GpuVa};
+use nx2_types::GpuVa;
 
 use crate::behind::{self, Payload};
 use crate::classes::{Class, METHODS};
@@ -738,7 +738,7 @@ mod tests {
     use std::sync::Mutex;
 
     use nx2_mem::PhysicalMemory;
-    use nx2_types::PAddr;
+    use nx2_types::{Fence, PAddr};
 
     use crate::renderer::{
         Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, IndexFormat, Query, Renderer,

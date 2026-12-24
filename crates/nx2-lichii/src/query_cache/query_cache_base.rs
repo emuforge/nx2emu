@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, VAddr};
 use crate::page_filter::PageFilter;
-use crate::query_cache::query_base::{QueryBase, QueryFlagBits};
+use crate::query_cache::query_base::QueryBase;
 use crate::query_cache::query_cache_::MAX_QUERY_TYPES;
 use crate::query_cache::types::QueryType;
 use crate::renderer_vulkan::vk_query_cache::{QueryCacheRuntime, QueryContext};

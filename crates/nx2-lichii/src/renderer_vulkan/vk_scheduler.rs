@@ -2415,7 +2415,7 @@ impl Scheduler {
         // `common/thread.cpp` sets this thread's nice value and binds it to processors (pin_gpu_threads, `settings.h:862`):
         // that belongs to the app, which places all threads together.
         loop {
-            let mut chunk = {
+            let chunk = {
                 let mut queue = lock(&work.queue_mutex);
 
                 // Wait for work.
