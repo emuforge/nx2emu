@@ -650,7 +650,10 @@ impl Renderer for VulkanRenderer {
     /// The launch's description is in the compute engine.
     fn dispatch_compute(&mut self, state: &mut dyn EngineState, _dispatch: &Dispatch<'_>) -> bool {
         self.with_channel(state, |inner, channel| {
-            inner.renderer.rasterizer.dispatch_compute(channel);
+            if let Err(error) = inner.renderer.rasterizer.dispatch_compute(channel) {
+                inner.say(&format!("graphics card: native compute shader rejected: {error}"));
+                return false;
+            }
             inner.report.launches += 1;
             inner.told(|| "launch".to_owned());
             true
