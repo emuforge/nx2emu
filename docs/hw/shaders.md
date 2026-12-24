@@ -209,7 +209,8 @@ generation. NAK is at commit `f725b21c` of Mesa.
 | `Image { bank, offset, .. }` | Storage image | The same, without a sampler. A program with atomics needs a view with the format `R32_UINT` or `R32_SINT` |
 
 **Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
-decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
+decoration. A pixel shader's colour `n` is location `n`. A component that the program before does not write is 0, and 1 for `w`, after Lichii: the pixel program asks `Environment::is_written`, and
+an output that a vertex program may leave out starts with that value. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
 them.
 
 **The entry point** is `main`. There are no specialization constants, and push constants only for meshes by address.

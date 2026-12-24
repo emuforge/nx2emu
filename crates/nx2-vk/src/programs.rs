@@ -44,6 +44,7 @@ pub enum Question {
     Attribute(u32),
     Target(u32),
     OfPrimitive(u32),
+    Written(u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub struct Scene<'a> {
     pub mesh: mesh::Setup,
     /// What that program writes for whole primitives, four bits for each location.
     pub of_primitives: u128,
+    /// What the vertex or mesh program writes, the same way.
+    pub written: u128,
 }
 
 /// Everything that answering takes.
@@ -206,6 +209,9 @@ impl Asking<'_, '_> {
             }
             Question::OfPrimitive(at) => {
                 Answer::Truth(at < 32 && self.scene.of_primitives >> (at * 4) & 0xf != 0)
+            }
+            Question::Written(at, component) => {
+                Answer::Truth(at < 32 && self.scene.written >> (at * 4 + component) & 1 != 0)
             }
         }
     }
@@ -303,6 +309,10 @@ impl Environment for Notes<'_, '_, '_> {
 
     fn is_of_primitive(&mut self, location: u32) -> bool {
         self.ask(Question::OfPrimitive(location)) == Answer::Truth(true)
+    }
+
+    fn is_written(&mut self, location: u32, component: u32) -> bool {
+        self.ask(Question::Written(location, component)) == Answer::Truth(true)
     }
 
     fn attribute(&mut self, location: u32) -> TexelKind {

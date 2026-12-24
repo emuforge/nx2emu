@@ -1063,6 +1063,7 @@ impl Inner {
             linked,
             mesh: mesh::Setup::default(),
             of_primitives: 0,
+            written: 0,
         };
         if is_mesh {
             match mesh::setup(&mut self.recorder, &mut self.buffers, state)? {
@@ -1092,6 +1093,7 @@ impl Inner {
             match self.programs.get(recorder, buffers, &scene, stage, at)? {
                 Ok(found) => {
                     scene.of_primitives |= found.primitive_outputs;
+                    scene.written |= found.outputs;
                     *shader = Some(found);
                 }
                 Err(why) => return self.refuse(&why),
@@ -1743,7 +1745,8 @@ impl Inner {
         let linked = word(11) >> 30 & 1 != 0;
         let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
         let mesh = mesh::Setup::default();
-        let scene = Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0 };
+        let scene =
+            Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0, written: 0 };
         let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
         let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
         let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {

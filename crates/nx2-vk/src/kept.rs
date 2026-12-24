@@ -287,6 +287,7 @@ fn write_question(question: Question, out: &mut Vec<u32>) {
         Question::Attribute(at) => [4, at, 0],
         Question::Target(at) => [5, at, 0],
         Question::OfPrimitive(at) => [6, at, 0],
+        Question::Written(at, component) => [7, at, component],
     });
 }
 
@@ -300,6 +301,7 @@ fn read_question(from: &mut Words<'_>) -> Option<Question> {
         4 => Question::Attribute(first),
         5 => Question::Target(first),
         6 => Question::OfPrimitive(first),
+        7 => Question::Written(first, second),
         _ => return None,
     })
 }
@@ -456,6 +458,7 @@ mod tests {
             (Question::Attribute(3), Answer::Kind(TexelKind::Sint)),
             (Question::Target(1), Answer::Kind(TexelKind::Float)),
             (Question::OfPrimitive(4), Answer::Truth(false)),
+            (Question::Written(4, 3), Answer::Truth(true)),
         ];
         let translation = Translation {
             spirv: vec![0x0723_0203, 1, 2, 3],

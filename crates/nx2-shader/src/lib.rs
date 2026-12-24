@@ -104,6 +104,11 @@ pub trait Environment {
     fn is_of_primitive(&mut self, _location: u32) -> bool {
         false
     }
+    /// For a pixel program: whether the vertex or mesh program writes a component, by [`Translation::outputs`]. One that it
+    /// does not write is read as 0, and as 1 for w.
+    fn is_written(&mut self, _location: u32, _component: u32) -> bool {
+        true
+    }
     /// What the vertex attribute at a location holds, by the vertex format that is bound. A host's shader has to have the
     /// same kind as the format.
     fn attribute(&mut self, _location: u32) -> TexelKind {

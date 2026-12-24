@@ -1101,3 +1101,44 @@ fn vertices_can_be_in_several_pieces_of_memory() {
         assert!(bench.renderer.report().left_out.is_empty());
     });
 }
+
+/// Attribute 1 has only its y. Attribute 2 is left out when bank 3 says so.
+const PARTS: &str = "
+    ALD R0, RZ, 0x80, RZ, more=0x3
+    AST RZ, 0x70, RZ, R0, more=0x3
+    FADD R4, RZ, c[0x3][0x10]
+    AST RZ, 0x94, RZ, R4
+    ISETP.NE.U32.AND P0, PT, RZ, c[0x3][0x14], PT, PT
+    @P0 EXIT PT
+    AST RZ, 0xa0, RZ, R4
+    AST RZ, 0xac, RZ, R4
+    EXIT PT";
+
+#[test]
+fn what_a_vertex_program_does_not_write_is_0_and_1_for_w() {
+    let pixel = "
+        IPA.CONSTANT R0, PT, 0x24, RZ
+        IPA.CONSTANT R1, PT, 0x27, RZ
+        IPA.CONSTANT R2, PT, 0x28, RZ
+        IPA.CONSTANT R3, PT, 0x2b, RZ
+        EXIT PT";
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        let mut header = [0; 32];
+        // Attributes 1 and 2 are those of one corner.
+        (header[6], header[18]) = (0x55_5500, 0xf);
+        put_program(&bench.guest, PROGRAMS[0], PARTS, [0; 32]);
+        put_program(&bench.guest, PROGRAMS[1], pixel, header);
+        let [width, height] = SIZE;
+        let place = corners([0, 0, width, height], 0.5).concat();
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&place));
+        let kind = DrawKind::Array { first: 0, count: 4 };
+        let draw = Draw { kind, topology: 7, first_instance: 0, instances: 1, inline_indices: &[] };
+        for (left_out, expected) in [(1, [0, 255, 0, 255]), (0, [0, 255, 51, 51])] {
+            let words = [0.2f32.to_le_bytes(), u32::to_le_bytes(left_out)].concat();
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &words);
+            bench.renderer.draw(&mut state, &draw);
+            assert_eq!(bench.target(COLOURS, 0, COLOUR)[..4], expected);
+        }
+    });
+}
