@@ -12,9 +12,10 @@ use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
+use crate::trace::Trace;
 use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_SVC, LONGEST, can, ends_a_block, supported,
+    EXIT_SVC, can,
 };
 use crate::{Counts, check};
 
@@ -114,21 +115,10 @@ impl Core {
     }
 
     /// The instructions of the block at `pc`. Without any, the first one is for the interpreter.
-    pub fn words(&self, pc: u64) -> Vec<u32> {
-        let mut words = Vec::new();
-        while words.len() < LONGEST {
-            let Some(word) = self.word(pc.wrapping_add(4 * words.len() as u64)) else { break };
-            let Some(op) = supported(word) else { break };
-            // An exclusive store works only once, and the mode that checks does everything twice.
-            if self.check && matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp) {
-                break;
-            }
-            words.push(word);
-            if ends_a_block(op) {
-                break;
-            }
-        }
-        words
+    pub fn trace(&self, pc: u64) -> Trace {
+        // An exclusive store works only once, and the mode that checks does everything twice.
+        let once = |op| matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp);
+        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check)
     }
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
@@ -142,7 +132,7 @@ impl Core {
         self.table.atomic(atomic, &self.space);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
-            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.words(pc)));
+            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.trace(pc)));
         // The view is that of `self.space`, which lives as long as `self`.
         let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
         let running = Running {
@@ -165,11 +155,11 @@ impl Core {
             EXIT_LINK => return Back::GoOn(Some(number)),
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
-                let (place, block, words) = self.cache.place(stopped.code);
+                let (place, pc, length) = self.cache.place(stopped.code);
                 place.restore(t, &stopped.pool, stopped.flags);
-                t.pc = block + 4 * u64::from(place.index);
+                t.pc = pc;
                 // The block has counted all of its instructions at its start.
-                *budget += words as u64 - u64::from(place.index);
+                *budget += length as u64 - u64::from(place.index);
             }
             EXIT_ATOMIC => *budget += u64::from((number >> 8) - (number & 0xff)),
             _ => {}
