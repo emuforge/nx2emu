@@ -1,1 +1,5947 @@
-//! `video_core/renderer_vulkan/vk_rasterizer` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_rasterizer` (.h and .cpp) of Lichii, with the small headers that only it uses:
+//! `submission_policy.h`, `framebuffer_clear_layers.h`, `mesh_fallback.h`, `vertex_input_cache.h` and `inline_write_pieces.h`.
+//!
+//! `RasterizerVulkan` owns the scheduler, the pools, the runtimes and the caches as fields. What a C++ class reaches through
+//! a stored reference is an argument here, in the order of its constructor: the macros below write those lists once.
+//! A channel's engines are not kept between commands, so each command gets them as a [`ChannelInfo`].
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use nx2_gpu::EngineState;
+use nx2_gpu::engines::kepler_compute::KeplerCompute;
+use nx2_gpu::engines::draw_manager;
+use nx2_gpu::engines::maxwell_3d::regs::{self as maxwell, Regs};
+use nx2_gpu::engines::maxwell_3d::{
+    MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, NUM_REGS,
+    NUM_RENDER_TARGETS, NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES,
+    NUM_VIEWPORTS,
+};
+
+use crate::buffer_cache::buffer_cache_base::{
+    Nx2ListRead, ObtainBufferOperation, ObtainBufferSynchronize,
+};
+use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
+use crate::buffer_cache::indirect_buffer::obtain_indirect_buffer;
+use crate::buffer_cache::nx2::{
+    G_NX2_HAS_COMMAND_LIST_PAGES, nx2_is_command_list_page, nx2_may_be_gpu_written,
+};
+use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
+use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
+use crate::buffer_cache::gpu_memory;
+use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
+use crate::common::alignment::{align_down, align_up};
+use crate::dirty_flags::{self as common_dirty, Flags};
+use crate::fermi_2d as fermi;
+use crate::maxwell_dma as dma;
+use crate::page_filter::PageFilter;
+use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
+use crate::rasterizer_interface::{
+    DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation,
+    OperationList, RasterizerDownloadArea,
+};
+use crate::renderer_vulkan::blit_image::BlitImageHelper;
+use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
+use crate::renderer_vulkan::{maxwell_to_vk, vk_buffer_cache, vk_texture_cache};
+use crate::buffer_cache::buffer_cache_base::BufferCache;
+use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
+use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
+use crate::renderer_vulkan::vk_compute_pipeline::{BindCommand, ComputePipeline, ConfigureResult};
+use crate::renderer_vulkan::vk_depth_stencil_download::is_d24s8_dma_layout;
+use crate::renderer_vulkan::vk_fence_manager::FenceManager;
+use crate::renderer_vulkan::vk_graphics_pipeline::{
+    DeltaBlocker, GraphicsPipeline, MeshEmulationChunk, MeshEmulationChunks,
+};
+use crate::renderer_vulkan::vk_pipeline_cache::PipelineCache;
+use crate::renderer_vulkan::vk_query_cache::{QueryCache, QueryCacheRuntime, QueryContext};
+use crate::renderer_vulkan::vk_render_pass_cache::RenderPassCache;
+use crate::renderer_vulkan::vk_scheduler::{Scheduler, WorkerState};
+use crate::renderer_vulkan::vk_staging_buffer_pool::{StagingBufferPool, StagingBufferRef};
+use crate::renderer_vulkan::vk_state_tracker::{Dirty, StateTracker};
+use crate::renderer_vulkan::vk_texture_cache::{ByteAddressedShadow, TextureCacheRuntime};
+use crate::renderer_vulkan::vk_update_descriptor::{
+    ComputePassDescriptorQueue, DescriptorBufferRing, GuestDescriptorQueue,
+};
+use crate::shader_environment::shader_info::spirv;
+use crate::surface;
+use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
+use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
+use crate::texture_cache::texture_cache_base::TextureCache;
+use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID};
+use crate::texture_cache::util as texture_util;
+use crate::framebuffer_config::FramebufferConfig;
+use crate::vulkan_common::vulkan_device::Device;
+use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
+use crate::vulkan_common::vulkan_wrapper::{
+    Buffer, CommandBuffer, PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, log_error, log_info,
+    log_warning,
+};
+
+/// `VideoCommon::ChannelInfo`: the engines and the address space of the channel that a command belongs to.
+pub struct ChannelInfo<'a> {
+    pub maxwell3d: &'a mut Maxwell3D,
+    pub kepler_compute: &'a mut KeplerCompute,
+    pub gpu_memory: &'a mut dyn EngineState,
+}
+
+/// The runtimes together with what their C++ classes have references to.
+macro_rules! buffer_runtime {
+    ($self:expr) => {
+        vk_buffer_cache::Runtime {
+            this: &mut $self.buffer_cache_runtime,
+            memory_allocator: &$self.memory_allocator,
+            scheduler: &mut $self.scheduler,
+            state_tracker: &mut $self.state_tracker,
+            staging_pool: &mut $self.staging_pool,
+            guest_descriptor_queue: &mut $self.guest_descriptor_queue,
+            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+            descriptor_pool: &mut $self.descriptor_pool,
+        }
+    };
+}
+
+macro_rules! texture_runtime {
+    ($self:expr) => {
+        vk_texture_cache::Runtime {
+            this: &mut $self.texture_cache_runtime,
+            scheduler: &mut $self.scheduler,
+            state_tracker: &mut $self.state_tracker,
+            memory_allocator: &$self.memory_allocator,
+            staging_pool: &mut $self.staging_pool,
+            blit_image: &mut $self.blit_image,
+            render_pass_cache: &mut $self.render_pass_cache,
+            descriptor_pool: &mut $self.descriptor_pool,
+            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+        }
+    };
+}
+
+/// A function of the buffer cache that reaches its runtime.
+macro_rules! buffers {
+    ($self:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $self.buffer_cache.$function(&mut buffer_runtime!($self) $(, $argument)*)
+    };
+}
+
+/// A function of the texture cache that reaches its runtime.
+macro_rules! textures {
+    ($self:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $self.texture_cache.$function(&mut texture_runtime!($self) $(, $argument)*)
+    };
+}
+
+/// A function of a pipeline that binds or records: with the references that the pipeline keeps in C++, in the order of its
+/// constructor, and the engines that `SetEngine` gives it.
+macro_rules! pipelines {
+    ($self:expr, $channel:expr, $pipeline:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $pipeline.$function(
+            &mut $self.scheduler,
+            &mut $self.state_tracker,
+            &mut $self.buffer_cache,
+            &mut $self.buffer_cache_runtime,
+            &mut $self.texture_cache,
+            &mut $self.texture_cache_runtime,
+            &$self.memory_allocator,
+            &mut $self.staging_pool,
+            &mut $self.blit_image,
+            &mut $self.descriptor_pool,
+            &mut $self.guest_descriptor_queue,
+            &mut $self.compute_pass_descriptor_queue,
+            &mut $self.descriptor_buffer_ring,
+            &mut $self.render_pass_cache,
+            $channel
+            $(, $argument)*
+        )
+    };
+}
+
+/// `submission_policy.h`
+pub mod submission_policy {
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 128;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action {
+        None,
+        Dispatch,
+        Flush,
+    }
+
+    #[must_use]
+    pub fn parse_budget(value: &str) -> Option<u32> {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok().filter(|budget| *budget != 0)
+    }
+
+    pub fn advance(
+        counter: &mut u32,
+        native: bool,
+        android: bool,
+        native_budget: u32,
+        legacy_budget: u32,
+        pass_boundary: bool,
+    ) -> Action {
+        *counter += 1;
+        if native && !android {
+            if *counter >= native_budget || (pass_boundary && *counter >= native_budget / 2) {
+                *counter = 0;
+                return Action::Flush;
+            }
+            return if *counter % 32 == 0 { Action::Dispatch } else { Action::None };
+        }
+        let check_mask = if android { 3 } else { 31 };
+        if (*counter & check_mask) != check_mask {
+            return Action::None;
+        }
+        if *counter < (if android { 512 } else { legacy_budget }) {
+            return Action::Dispatch;
+        }
+        *counter = 0;
+        Action::Flush
+    }
+}
+
+/// `framebuffer_clear_layers.h`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramebufferClearLayers {
+    pub count: u32,
+    pub covers_all_layers: bool,
+}
+
+#[must_use]
+pub fn get_framebuffer_clear_layers(
+    base_layer: u32,
+    layer_count: u32,
+    framebuffer_layers: u32,
+) -> FramebufferClearLayers {
+    if base_layer >= framebuffer_layers || layer_count == 0 {
+        return FramebufferClearLayers::default();
+    }
+    let count = layer_count.min(framebuffer_layers - base_layer);
+    FramebufferClearLayers { count, covers_all_layers: base_layer == 0 && count == framebuffer_layers }
+}
+
+/// `mesh_fallback.h`
+#[must_use]
+pub fn mesh_fallback_buffer_limit(max_storage_buffer_range: u64) -> u64 {
+    max_storage_buffer_range.min(1 << 30)
+}
+
+#[must_use]
+pub fn mesh_fallback_groups_per_chunk(buffer_limit: u64, bytes_per_group: u64) -> u32 {
+    (buffer_limit / bytes_per_group.max(4)) as u32
+}
+
+/// `vertex_input_cache.h`: the registers `update_vertex_input` builds a dynamic vertex input state from: every attribute's
+/// format word, every binding's stride, divisor and instancing, the bindings the buffer cache repacks, and how many of each
+/// the device takes. The build reads nothing else, so equal keys build equal states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VertexInputKey {
+    pub attributes: [u32; VertexInputKey::MAX_ENTRIES],
+    pub strides: [u32; VertexInputKey::MAX_ENTRIES],
+    pub divisors: [u32; VertexInputKey::MAX_ENTRIES],
+    pub instanced: u32,
+    pub repacked: u32,
+    pub num_attributes: u32,
+    pub num_bindings: u32,
+}
+
+impl VertexInputKey {
+    pub const MAX_ENTRIES: usize = 32;
+
+    #[must_use]
+    pub fn hash(&self) -> u64 {
+        let mut hash = 0x9E37_79B9_7F4A_7C15_u64
+            ^ ((u64::from(self.num_attributes) << 32) | u64::from(self.num_bindings));
+        let mut mix = |value: u64| {
+            hash = (hash ^ value).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+            hash ^= hash >> 32;
+        };
+        for index in (0..Self::MAX_ENTRIES).step_by(2) {
+            for words in [&self.attributes, &self.strides, &self.divisors] {
+                mix(u64::from(words[index]) | (u64::from(words[index + 1]) << 32));
+            }
+        }
+        mix(u64::from(self.instanced) | (u64::from(self.repacked) << 32));
+        hash
+    }
+}
+
+struct VertexInputEntry<State> {
+    hash: u64,
+    key: VertexInputKey,
+    state: Option<Arc<State>>,
+}
+
+/// Built vertex input states by their keys, direct-mapped. A state is immutable once built and
+/// shared with the recorded commands that set it, so replacing an entry never frees a state a
+/// pending command still reads.
+pub struct VertexInputCache<State> {
+    entries: Vec<VertexInputEntry<State>>,
+}
+
+impl<State> Default for VertexInputCache<State> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<State> VertexInputCache<State> {
+    pub const NUM_ENTRIES: usize = 256;
+
+    #[must_use]
+    pub fn find(&self, key: &VertexInputKey, hash: u64) -> Option<Arc<State>> {
+        let entry = self.entries.get(hash as usize % Self::NUM_ENTRIES)?;
+        if entry.hash != hash || entry.key != *key {
+            return None;
+        }
+        entry.state.clone()
+    }
+
+    pub fn insert(&mut self, key: &VertexInputKey, hash: u64, state: Arc<State>) {
+        if self.entries.is_empty() {
+            self.entries.resize_with(Self::NUM_ENTRIES, || VertexInputEntry {
+                hash: 0,
+                key: VertexInputKey::default(),
+                state: None,
+            });
+        }
+        self.entries[hash as usize % Self::NUM_ENTRIES] =
+            VertexInputEntry { hash, key: *key, state: Some(state) };
+    }
+}
+
+/// Returns true when any active vertex stream's current stride differs from the last stride
+/// recorded via vkCmdSetVertexInputEXT. Dynamic vertex input pipelines omit
+/// VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT and vkCmdBindVertexBuffers2 does not pass
+/// strides for them, so vkCmdSetVertexInputEXT is always the only place the host gets strides
+/// (with or without extended dynamic state).
+fn vertex_input_stride_changed(
+    active_streams: u32,
+    recorded_strides: &[u32; VertexInputKey::MAX_ENTRIES],
+    current_stride: impl Fn(usize) -> u32,
+) -> bool {
+    let mut streams = active_streams;
+    while streams != 0 {
+        let stream = streams.trailing_zeros() as usize;
+        if current_stride(stream) != recorded_strides[stream] {
+            return true;
+        }
+        streams &= streams - 1;
+    }
+    false
+}
+
+/// `inline_write_pieces.h`: the caches see an inline write through the device address of its start, as if the rest
+/// followed it in device memory. A write that crosses into a GPU page mapped elsewhere must reach
+/// them as separate pieces.
+///
+/// Returns false, calling nothing, when the caller should handle [address, address + size) whole:
+/// it is one device-contiguous range, lies inside one 4 KiB page, or wraps past the top of the
+/// 64-bit address space. Otherwise calls piece(gpu_address, piece_bytes) once for each part of the
+/// range in address order, covering all of it, and returns true. The parts are each mapped,
+/// device-contiguous run, and each unmapped or reserved gap between them.
+pub fn split_inline_write(
+    memory: &dyn EngineState,
+    address: GPUVAddr,
+    data: &[u8],
+    mut piece: impl FnMut(GPUVAddr, &[u8]),
+) -> bool {
+    // GPU and device pages are at least 4 KiB: a write inside one such page stays in one page.
+    const MIN_PAGE_SIZE: u64 = 1 << 12;
+    let size = data.len() as u64;
+    if size == 0 || (address & (MIN_PAGE_SIZE - 1)) + size <= MIN_PAGE_SIZE {
+        return false;
+    }
+    if size > !0 - address {
+        return false;
+    }
+    if gpu_memory::max_continuous_range(memory, address, data.len()) == data.len() {
+        return false;
+    }
+    // `GetSubmappedRange`: the runs in address order, walked instead of listed first.
+    let mut offset = 0;
+    while offset < size {
+        let at = nx2_types::GpuVa(address + offset);
+        let length = match memory.translate(at) {
+            Some((_, bytes)) => gpu_memory::max_continuous_range(
+                memory,
+                at.0,
+                (size - offset) as usize,
+            )
+            .max(bytes.clamp(1, size - offset) as usize) as u64,
+            None => {
+                let mut gap = 0;
+                while offset + gap < size
+                    && memory.translate(nx2_types::GpuVa(at.0 + gap)).is_none()
+                {
+                    gap += memory.gap(nx2_types::GpuVa(at.0 + gap)).max(1);
+                }
+                gap
+            }
+        }
+        .min(size - offset);
+        piece(at.0, &data[offset as usize..(offset + length) as usize]);
+        offset += length;
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrawParams {
+    base_instance: u32,
+    num_instances: u32,
+    base_vertex: u32,
+    num_vertices: u32,
+    first_index: u32,
+    is_indexed: bool,
+}
+
+fn record_direct_draw(scheduler: &mut Scheduler, params: DrawParams, hashes: (u64, u64)) {
+    let worker: Arc<WorkerState> = scheduler.worker_state();
+    scheduler.record(move |cmdbuf| {
+        if worker.graphics_pipeline_missing() {
+            return;
+        }
+        worker.trace_gpu_work(
+            cmdbuf,
+            hashes.0,
+            hashes.1,
+            [params.num_vertices, params.num_instances, 0],
+            || {
+                if params.is_indexed {
+                    cmdbuf.draw_indexed(
+                        params.num_vertices,
+                        params.num_instances,
+                        params.first_index,
+                        params.base_vertex,
+                        params.base_instance,
+                    );
+                } else {
+                    cmdbuf.draw(
+                        params.num_vertices,
+                        params.num_instances,
+                        params.base_vertex,
+                        params.base_instance,
+                    );
+                }
+            },
+        );
+    });
+}
+
+fn get_viewport_state(device: &Device, regs: &Regs, index: usize, scale: f32) -> vk::Viewport {
+    let src = &regs.viewport_transform[index];
+    let conv = |value: f32| {
+        let mut new_value = value * scale;
+        if scale < 1.0 {
+            let sign = value.is_sign_negative();
+            new_value = new_value.abs().round();
+            new_value = if sign { -new_value } else { new_value };
+        }
+        new_value
+    };
+    let x = conv(src.translate_x - src.scale_x);
+    let width = conv(src.scale_x * 2.0);
+    let mut y = conv(src.translate_y - src.scale_y);
+    let mut height = conv(src.scale_y * 2.0);
+
+    let lower_left = regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft;
+    let y_negate = !device.is_nv_viewport_swizzle_supported()
+        && src.swizzle.y() == maxwell::ViewportSwizzle::NegativeY;
+
+    if lower_left {
+        // Flip by surface clip height
+        y += conv(regs.surface_clip.height() as f32);
+        height = -height;
+    }
+
+    if y_negate {
+        // Flip by viewport height
+        y += height;
+        height = -height;
+    }
+
+    let reduce_z = if regs.depth_mode == maxwell::DepthMode::MinusOneToOne { 1.0 } else { 0.0 };
+    let mut viewport = vk::Viewport {
+        x,
+        y,
+        width: if width != 0.0 { width } else { 1.0 },
+        height: if height != 0.0 { height } else { 1.0 },
+        min_depth: src.translate_z - src.scale_z * reduce_z,
+        max_depth: src.translate_z + src.scale_z,
+    };
+    if !device.is_ext_depth_range_unrestricted_supported() {
+        viewport.min_depth = viewport.min_depth.clamp(0.0, 1.0);
+        viewport.max_depth = viewport.max_depth.clamp(0.0, 1.0);
+    }
+    viewport
+}
+
+fn get_scissor_state(regs: &Regs, index: usize, up_scale: u32, down_shift: u32) -> vk::Rect2D {
+    let src = &regs.scissor_test[index];
+    let scale_up = |value: i32| scale_scissor_coordinate(value, up_scale, down_shift);
+
+    let lower_left = regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft;
+    let clip_height = regs.surface_clip.height() as i32;
+
+    // Flip coordinates if lower left
+    let (src_min_y, src_max_y) = (src.min_y() as i32, src.max_y() as i32);
+    let mut min_y = if lower_left { clip_height - src_max_y } else { src_min_y };
+    let mut max_y = if lower_left { clip_height - src_min_y } else { src_max_y };
+
+    // Bound to render area
+    min_y = min_y.max(0);
+    max_y = max_y.max(0);
+
+    if src.enable != 0 {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: scale_up(src.min_x() as i32), y: scale_up(min_y) },
+            extent: vk::Extent2D {
+                width: scale_up(src.max_x() as i32 - src.min_x() as i32) as u32,
+                height: scale_up(max_y - min_y) as u32,
+            },
+        }
+    } else {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: i32::MAX as u32, height: i32::MAX as u32 },
+        }
+    }
+}
+
+/// The part of a volume slice a clear writes: the scissor (when the clear uses it) limited to the
+/// render area and the slice.
+fn volume_clear_rect(regs: &Regs, render_area: vk::Extent2D, slice: Extent3D) -> vk::Rect2D {
+    let mut rect = if regs.clear_control.use_scissor() != 0 {
+        get_scissor_state(regs, 0, 1, 0)
+    } else {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: slice.width, height: slice.height },
+        }
+    };
+    let clamp_axis = |offset: &mut i32, extent: &mut u32, limit: u32| {
+        let limit = i64::from(limit);
+        let begin = i64::from(*offset).clamp(0, limit);
+        let end = (i64::from(*offset) + i64::from(*extent)).clamp(begin, limit);
+        *offset = begin as i32;
+        *extent = (end - begin) as u32;
+    };
+    clamp_axis(&mut rect.offset.x, &mut rect.extent.width, render_area.width.min(slice.width));
+    clamp_axis(&mut rect.offset.y, &mut rect.extent.height, render_area.height.min(slice.height));
+    rect
+}
+
+fn make_draw_params(
+    draw_state: &draw_manager::State,
+    num_instances: u32,
+    is_indexed: bool,
+) -> DrawParams {
+    let mut params = DrawParams {
+        base_instance: draw_state.base_instance,
+        num_instances,
+        base_vertex: if is_indexed { draw_state.base_index } else { draw_state.vertex_buffer.first },
+        num_vertices: if is_indexed {
+            draw_state.index_buffer.count
+        } else {
+            draw_state.vertex_buffer.count
+        },
+        first_index: if is_indexed { draw_state.index_buffer.first } else { 0 },
+        is_indexed,
+    };
+    // 6 triangle vertices per quad, base vertex is part of the index
+    // See BindQuadIndexBuffer for more details
+    if draw_state.topology == maxwell::PrimitiveTopology::Quads {
+        params.num_vertices = (params.num_vertices / 4) * 6;
+        params.base_vertex = 0;
+        params.is_indexed = true;
+    } else if draw_state.topology == maxwell::PrimitiveTopology::QuadStrip {
+        params.num_vertices = (params.num_vertices.wrapping_sub(2) / 2).wrapping_mul(6);
+        params.base_vertex = 0;
+        params.is_indexed = true;
+    }
+    params
+}
+
+fn supports_primitive_restart(topology: vk::PrimitiveTopology) -> bool {
+    !matches!(
+        topology,
+        vk::PrimitiveTopology::POINT_LIST
+            | vk::PrimitiveTopology::LINE_LIST
+            | vk::PrimitiveTopology::TRIANGLE_LIST
+            | vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY
+            | vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY
+            | vk::PrimitiveTopology::PATCH_LIST
+    )
+}
+
+fn is_primitive_restart_supported(device: &Device, topology: vk::PrimitiveTopology) -> bool {
+    (topology != vk::PrimitiveTopology::PATCH_LIST
+        && device.is_topology_list_primitive_restart_supported())
+        || supports_primitive_restart(topology)
+        || (topology == vk::PrimitiveTopology::PATCH_LIST
+            && device.is_patch_list_primitive_restart_supported())
+}
+
+/// Polygon offset the game enabled for the primitive type of the draw
+fn polygon_offset_enabled(regs: &Regs, topology: maxwell::PrimitiveTopology) -> bool {
+    const POINT: usize = 0;
+    const LINE: usize = 1;
+    const POLYGON: usize = 2;
+    const POLYGON_OFFSET_ENABLE_LUT: [usize; 15] = [
+        POINT,   // Points
+        LINE,    // Lines
+        LINE,    // LineLoop
+        LINE,    // LineStrip
+        POLYGON, // Triangles
+        POLYGON, // TriangleStrip
+        POLYGON, // TriangleFan
+        POLYGON, // Quads
+        POLYGON, // QuadStrip
+        POLYGON, // Polygon
+        LINE,    // LinesAdjacency
+        LINE,    // LineStripAdjacency
+        POLYGON, // TrianglesAdjacency
+        POLYGON, // TriangleStripAdjacency
+        POLYGON, // Patches
+    ];
+    let enabled_lut = [
+        regs.polygon_offset_point_enable,
+        regs.polygon_offset_line_enable,
+        regs.polygon_offset_fill_enable,
+    ];
+    enabled_lut[POLYGON_OFFSET_ENABLE_LUT[topology.0 as usize]] != 0
+}
+
+/// Viewport 0 passes position z and w through unswizzled
+fn viewport_keeps_depth(regs: &Regs) -> bool {
+    let swizzle = &regs.viewport_transform[0].swizzle;
+    swizzle.z() == maxwell::ViewportSwizzle::PositiveZ
+        && swizzle.w() == maxwell::ViewportSwizzle::PositiveW
+}
+
+/// Depth bias, in units of the depth format, that pushes far plane draws past the far value so
+/// that depth clamping puts them exactly on it. A vertex shader that stores one value to position
+/// z and w puts every vertex on the far plane, the usual way to draw a sky. NVIDIA fills such a
+/// triangle with exactly the far value; AMD's rasterizer lands some pixels a step short, so two
+/// sky meshes fight and a dome tested EQUAL or LEQUAL against an earlier one loses in blocks.
+const FAR_PLANE_DEPTH_BIAS: f32 = 16.0;
+
+/// Earlier writes must be visible to a dispatch, including its indirect arguments.
+fn record_dispatch_barrier(cmdbuf: CommandBuffer) {
+    let read_barrier = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ);
+    cmdbuf.pipeline_barrier_memory(
+        PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+        vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER,
+        vk::DependencyFlags::empty(),
+        &read_barrier,
+    );
+}
+
+/// `std::getenv`, read once by each caller that C++ gives a static.
+fn env_first(name: &str) -> Option<u8> {
+    std::env::var_os(name).and_then(|value| value.as_encoded_bytes().first().copied())
+}
+
+/// `Nx2Profile::Now`
+fn now_ns() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_nanos() as u64 + 1
+}
+
+/// `Common::DkbFrameTrace::RateLimit`
+#[derive(Clone, Copy, Debug, Default)]
+struct RateLimit {
+    next: Option<Instant>,
+}
+
+impl RateLimit {
+    fn ready(&mut self, now: Instant) -> bool {
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.next = Some(now + Duration::from_secs(1));
+        true
+    }
+}
+
+/// `VideoCommon::RenderTrace` (`render_trace.h`)
+mod render_trace {
+    use std::sync::LazyLock;
+
+    pub fn enabled() -> bool {
+        static ENABLED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_RENDER_TRACE").is_some());
+        *ENABLED
+    }
+
+    pub fn sample_frame(frame: u64) -> bool {
+        enabled() && frame % 600 == 0
+    }
+}
+
+/// EDEN_NX2_DRAW_REUSE_PROBE
+fn draw_reuse_probe_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| env_first("EDEN_NX2_DRAW_REUSE_PROBE").is_some_and(|first| first != b'0'));
+    *ENABLED
+}
+
+/// A span of a staging buffer that outlives the borrow of the pool. The memory stays mapped for as long as the pool.
+#[derive(Clone, Copy, Debug)]
+struct MappedBytes {
+    data: *const u8,
+    size: usize,
+}
+
+impl Default for MappedBytes {
+    fn default() -> Self {
+        Self { data: std::ptr::null(), size: 0 }
+    }
+}
+
+impl MappedBytes {
+    fn word(&self, index: u64) -> u32 {
+        if index >= self.size as u64 / 4 {
+            return 0;
+        }
+        // SAFETY: the word is inside of the mapped span, which the staging pool keeps mapped. The probe reads it once the
+        // GPU has passed the tick that wrote it.
+        unsafe { self.data.add(index as usize * 4).cast::<u32>().read_unaligned() }
+    }
+}
+
+/// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
+#[derive(Clone, Copy, Debug, Default)]
+struct MeshTaskProbe {
+    args: MappedBytes,
+    tick: u64,
+    tasks: u32,
+    capacity: u32,
+    pending: bool,
+}
+
+/// Mesh emulation diagnostics: one draw's output, read back once the GPU has written it.
+#[derive(Clone, Copy, Debug, Default)]
+struct MeshEmulationProbe {
+    data: MappedBytes,
+    tick: u64,
+    frame: u64,
+    groups: u32,
+    block_words: u32,
+    vertex_lines: u32,
+    max_vertices: u32,
+    max_primitives: u32,
+    primitive_vertices: u32,
+    position_lines: [u32; 4],
+    pending: bool,
+}
+
+/// Mesh emulation with a task program: the output arena every task draw of a submission
+/// allocates its mesh workgroups from, and its host-visible counter of allocated words.
+struct MeshArena {
+    buffer: Buffer,
+    counter: Buffer,
+    size: u64,
+    tick: u64,
+    /// the counter of its last submission was read
+    counted: bool,
+}
+
+/// `PrepareMeshEmulation`'s static counters.
+#[derive(Clone, Copy, Debug)]
+struct MeshDrawCounts {
+    draws: u64,
+    empty: u64,
+    total_groups: u64,
+    frames: u64,
+    frames_drawn: u64,
+    last_frame: u64,
+    frame_drawn: bool,
+}
+
+/// Fast draw (nx2_fast_draw): what the last recorded draw left bound.
+#[derive(Clone, Copy, Debug)]
+struct ReusableDraw {
+    pipeline: *mut GraphicsPipeline,
+    maxwell3d: *const Maxwell3D,
+    serial: u64,
+    map_serial: u64,
+    tick: u64,
+    render_pass: u64,
+    topology: maxwell::PrimitiveTopology,
+    is_indexed: bool,
+}
+
+impl Default for ReusableDraw {
+    fn default() -> Self {
+        Self {
+            pipeline: std::ptr::null_mut(),
+            maxwell3d: std::ptr::null(),
+            serial: 0,
+            map_serial: 0,
+            tick: 0,
+            render_pass: 0,
+            topology: maxwell::PrimitiveTopology(0),
+            is_indexed: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullDraw {
+    NoCandidate,
+    Kind,
+    StateChanged,
+    Submitted,
+    RenderPass,
+    DeltaPipeline,
+    HandleBind,
+    HandleData,
+    SampledImages,
+    ComputedHandles,
+    VertexInput,
+    Count,
+}
+
+/// Why a recorded draw can't be followed by a delta draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ineligible {
+    Indirect,
+    Mesh,
+    NotBuilt,
+    WritesImages,
+    TransformFeedback,
+    InlineIndex,
+    Quads,
+    Repacked,
+    NoRenderPass,
+    PipelineNotBound,
+    OffBackThread,
+    Count,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawPath {
+    Full,
+    Delta,
+    Count,
+}
+
+struct FastDrawStats {
+    delta: u64,
+    full: [u64; FullDraw::Count as usize],
+    ineligible: [u64; Ineligible::Count as usize],
+    /// PrepareDraw time and draws per path.
+    prepare_ns: [u64; DrawPath::Count as usize],
+    prepare_draws: [u64; DrawPath::Count as usize],
+    /// EDEN_NX2_FAST_DRAW_VERIFY
+    verified: u64,
+    pipeline_mismatches: u64,
+    view_mismatches: u64,
+    binding_mismatches: u64,
+    /// Draws whose recorded dynamic vertex input isn't what the registers give.
+    vertex_input_mismatches: u64,
+    /// DeltaPipeline draws by GraphicsPipeline::delta_draw_blocker.
+    delta_blockers: [u64; DeltaBlocker::Count as usize],
+    /// StateChanged draws by the reason of the last break, and by its 3D method.
+    breaks: [u64; Reason::Count as usize],
+    break_methods: Box<[u32; NUM_REGS]>,
+    window_start: u64,
+}
+
+impl FastDrawStats {
+    fn new(window_start: u64) -> Self {
+        Self {
+            delta: 0,
+            full: [0; FullDraw::Count as usize],
+            ineligible: [0; Ineligible::Count as usize],
+            prepare_ns: [0; DrawPath::Count as usize],
+            prepare_draws: [0; DrawPath::Count as usize],
+            verified: 0,
+            pipeline_mismatches: 0,
+            view_mismatches: 0,
+            binding_mismatches: 0,
+            vertex_input_mismatches: 0,
+            delta_blockers: [0; DeltaBlocker::Count as usize],
+            breaks: [0; Reason::Count as usize],
+            break_methods: Box::new([0; NUM_REGS]),
+            window_start,
+        }
+    }
+}
+
+/// EDEN_NX2_DRAW_REUSE_PROBE: a configured draw's key (state that rarely changes between
+/// frames, leaving out uniform buffers) was in the previous frame, only earlier in this one,
+/// or in neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawReuse {
+    Hit,
+    Repeat,
+    Miss,
+    Count,
+}
+
+#[derive(Default)]
+struct DrawReuseProbe {
+    previous_frame: HashSet<u64>,
+    frame: HashSet<u64>,
+    draws: [[u64; DrawPath::Count as usize]; DrawReuse::Count as usize],
+    prepare_ns: [[u64; DrawPath::Count as usize]; DrawReuse::Count as usize],
+    /// Full-path hits: their PrepareDraw time over 1.1 us
+    gate_ns: u64,
+    /// note_draw_reuse's own time, left out of prepare_ns
+    probe_ns: u64,
+    frames: u64,
+    window_start: u64,
+}
+
+/// A dynamic vertex input state: what vkCmdSetVertexInputEXT is given.
+#[derive(Clone, Debug, Default)]
+struct VertexInputState {
+    bindings: Vec<vk::VertexInputBindingDescription2EXT<'static>>,
+    attributes: Vec<vk::VertexInputAttributeDescription2EXT<'static>>,
+}
+
+// SAFETY: the only pointers are the null `p_next` of each description.
+unsafe impl Send for VertexInputState {}
+// SAFETY: as above, and nothing changes a state once it is shared.
+unsafe impl Sync for VertexInputState {}
+
+impl VertexInputState {
+    fn same_state(&self, other: &Self) -> bool {
+        self.bindings.len() == other.bindings.len()
+            && self.attributes.len() == other.attributes.len()
+            && self.bindings.iter().zip(&other.bindings).all(|(a, b)| {
+                a.binding == b.binding
+                    && a.stride == b.stride
+                    && a.input_rate == b.input_rate
+                    && a.divisor == b.divisor
+            })
+            && self.attributes.iter().zip(&other.attributes).all(|(a, b)| {
+                a.location == b.location
+                    && a.binding == b.binding
+                    && a.format == b.format
+                    && a.offset == b.offset
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ComputeStorageWrite {
+    buffer: vk::Buffer,
+    buffer_offset: vk::DeviceSize,
+    device_addr: DAddr,
+    gpu_addr: GPUVAddr,
+    size: u32,
+    exact_size: bool,
+}
+type ComputeStorageWrites = Vec<ComputeStorageWrite>;
+
+pub struct RasterizerVulkan {
+    pub gpu: Gpu,
+    pub device_memory: Arc<MaxwellDeviceMemoryManager>,
+
+    pub device: Arc<Device>,
+    pub memory_allocator: Arc<MemoryAllocator>,
+    pub state_tracker: StateTracker,
+    bound_channel_id: i32,
+    pub scheduler: Scheduler,
+
+    pub staging_pool: StagingBufferPool,
+    pub descriptor_pool: DescriptorPool,
+    pub guest_descriptor_queue: GuestDescriptorQueue,
+    pub compute_pass_descriptor_queue: ComputePassDescriptorQueue,
+    pub descriptor_buffer_ring: DescriptorBufferRing,
+    pub blit_image: BlitImageHelper,
+    pub render_pass_cache: RenderPassCache,
+
+    pub texture_cache_runtime: TextureCacheRuntime,
+    pub texture_cache: TextureCache,
+    pub buffer_cache_runtime: BufferCacheRuntime,
+    pub buffer_cache: BufferCache,
+    pub query_cache_runtime: QueryCacheRuntime,
+    pub query_cache: QueryCache,
+    pub pipeline_cache: PipelineCache,
+    pub accelerate_dma: AccelerateDMA,
+    pub fence_manager: FenceManager,
+
+    draw_counter: u32,
+    draw_counter_tick: u64,
+    render_trace_frame: u64,
+    render_trace_draws: u32,
+    render_trace_clears: u32,
+    pending_native_work: bool,
+    /// the draw being prepared uses a task/mesh pipeline
+    mesh_draw: bool,
+    /// Fragment output components the dynamic color write mask was last recorded with
+    last_color_output_mask: u32,
+    last_integer_targets: u32,
+    /// The render targets' formats the integer mask above was taken from
+    last_target_formats: u64,
+    dynamic_state_mask: Flags,
+    last_repack_dynamic_input: bool,
+    last_repack_engine: *const Maxwell3D,
+
+    mesh_task_probe: MeshTaskProbe,
+    mesh_probe: MeshEmulationProbe,
+    mesh_arenas: Vec<MeshArena>,
+    mesh_arena_current: usize,
+    mesh_arena_size: u64,
+    /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
+    /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
+    /// they were requested may be older than the submission that writes them.
+    mesh_draw_buffers: Vec<StagingBufferRef>,
+    mesh_arena_used: bool,
+    mesh_chunking_logged: bool,
+    mesh_draw_counts: MeshDrawCounts,
+
+    draw_reuse: DrawReuseProbe,
+    reusable_draw: ReusableDraw,
+    /// The draw take_reusable_draw last returned the pipeline of
+    taken_draw: ReusableDraw,
+    /// Device memory of the constant buffers take_reusable_draw checks for texture handle writes.
+    handle_spans: Vec<[DeviceSpans; MAX_CONST_BUFFERS]>,
+    /// The constant buffer binds and data since the previous draw.
+    taken_delta: nx2_fast_draw::Delta,
+    /// taken_delta hasn't reached begin_graphics_uniforms yet (the draw may still stop before).
+    taken_delta_unconsumed: bool,
+    /// Constant buffer data since the last begin_graphics_uniforms that no delta it got holds.
+    uniform_writes_lost: bool,
+    fast_draw_stats: FastDrawStats,
+    /// nx2_fast_draw::enabled and verify_enabled as the drawing thread last read them.
+    fast_draw_on: bool,
+    fast_draw_verify: bool,
+    /// EDEN_NX2_FAST_DRAW_VERIFY: this draw passed delta_still_holds, so update_vertex_input compares
+    /// the vertex input recorded last with what the registers give now.
+    verify_vertex_input: bool,
+    /// The draw's pipeline puts every vertex on the far plane and the game set no polygon offset
+    /// for it: it gets a depth bias towards the far value and depth clamping (see
+    /// update_dynamic_states).
+    far_plane_draw: bool,
+    /// Dynamic vertex input states built before, by the registers they were built from.
+    vertex_input_cache: VertexInputCache<VertexInputState>,
+    /// The vertex stream strides the vertex input was last recorded with, and the streams its
+    /// attributes read: dynamic vertex input pipelines omit binding-stride dynamic state, so
+    /// vkCmdSetVertexInputEXT is always the only place the host gets the strides.
+    input_strides: [u32; VertexInputKey::MAX_ENTRIES],
+    input_stride_streams: u32,
+    recorded_vertex_input: VertexInputState,
+    vertex_input_recorded: bool,
+    /// A whole-surface zero colour clear clear_impl recorded over these guest bytes (address, size):
+    /// clear zeroes them in guest memory and the buffers over them.
+    pending_zero_clear: Option<(GPUVAddr, u64)>,
+    /// What inline_to_memory gives to `MemoryManager::AccumulateInvalidation`, as device addresses: the memory managers are
+    /// the front's.
+    accumulated_invalidations: Vec<(DAddr, usize)>,
+    /// Stays all zero: only ever resized.
+    zero_clear_bytes: Vec<u8>,
+    depth_bias_slope_scale: f32,
+    unclipped_rt_extent: [u32; 2],
+
+    trace_rate: RateLimit,
+    trace_frame: u64,
+    trace_sample_frame: bool,
+    trace_window_frames: u64,
+    trace_draws: u64,
+    trace_skipped: u64,
+    trace_zero_direct: u64,
+    /// Vertex and fragment hashes of the draw being recorded, for GPU timing.
+    trace_draw_hashes: (u64, u64),
+    trace_failure_details: u32,
+    /// `PrepareDraw`'s static set of the draws whose skipping was logged.
+    skipped_draws_seen: HashSet<(u64, u64, &'static str)>,
+}
+
+// SAFETY: the raw pointers name pipelines, which the pipeline cache of the same rasterizer owns, and engines, which are only
+// compared. Whoever has the rasterizer has all of it: a lock is around it where two threads use it.
+unsafe impl Send for RasterizerVulkan {}
+
+/// The parts that the query cache works with, beside the rest of the rasterizer.
+macro_rules! query_context {
+    ($self:expr, $maxwell3d:expr) => {
+        QueryContext {
+            device_memory: &$self.device_memory,
+            buffer_cache: &mut $self.buffer_cache,
+            buffer_cache_runtime: &mut $self.buffer_cache_runtime,
+            device: &$self.device,
+            memory_allocator: &$self.memory_allocator,
+            state_tracker: &mut $self.state_tracker,
+            scheduler: &mut $self.scheduler,
+            staging_pool: &mut $self.staging_pool,
+            guest_descriptor_queue: &mut $self.guest_descriptor_queue,
+            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+            descriptor_pool: &mut $self.descriptor_pool,
+            gpu: &$self.gpu,
+            maxwell3d: $maxwell3d,
+            uncommitted_operations: &mut $self.fence_manager.uncommitted_operations,
+        }
+    };
+}
+
+/// A function of the query cache: with its runtime and what that reaches.
+macro_rules! queries {
+    ($self:expr, $maxwell3d:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $self.query_cache.$function(
+            &mut $self.query_cache_runtime,
+            &mut query_context!($self, $maxwell3d)
+            $(, $argument)*
+        )
+    };
+}
+
+impl RasterizerVulkan {
+    const MAX_TEXTURES: usize = 192;
+    const MAX_IMAGES: usize = 48;
+    const MAX_IMAGE_VIEWS: usize = Self::MAX_TEXTURES + Self::MAX_IMAGES;
+
+    #[must_use]
+    pub fn new(
+        gpu: Gpu,
+        device_memory: Arc<MaxwellDeviceMemoryManager>,
+        device: Arc<Device>,
+        memory_allocator: Arc<MemoryAllocator>,
+        mut state_tracker: StateTracker,
+        mut scheduler: Scheduler,
+    ) -> Self {
+        let mut staging_pool = StagingBufferPool::new(
+            &device,
+            &memory_allocator,
+            &mut scheduler,
+            None,
+            if scheduler.buffer_arena_enabled() { 2 } else { 1 },
+        );
+        let mut descriptor_pool = DescriptorPool::new(&device, &mut scheduler);
+        let mut guest_descriptor_queue = GuestDescriptorQueue::new(
+            &device,
+            GuestDescriptorQueue::GUEST_FRAME_PAYLOAD_SIZE,
+            device.is_ext_descriptor_buffer_supported(),
+        );
+        let mut compute_pass_descriptor_queue = ComputePassDescriptorQueue::new(
+            &device,
+            ComputePassDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
+        );
+        let mut descriptor_buffer_ring = DescriptorBufferRing::new(&device, &memory_allocator);
+        let mut blit_image = BlitImageHelper::new(
+            &device,
+            &mut scheduler,
+            &mut state_tracker,
+            &mut descriptor_pool,
+        );
+        let mut render_pass_cache = RenderPassCache::new(&device);
+        let mut texture_cache_runtime = TextureCacheRuntime::new(
+            &device,
+            &mut scheduler,
+            &memory_allocator,
+            &mut staging_pool,
+            &mut blit_image,
+            &mut render_pass_cache,
+            &mut descriptor_pool,
+            &mut compute_pass_descriptor_queue,
+        );
+        let mut texture_cache = TextureCache::new(
+            &mut vk_texture_cache::Runtime {
+                this: &mut texture_cache_runtime,
+                scheduler: &mut scheduler,
+                state_tracker: &mut state_tracker,
+                memory_allocator: &memory_allocator,
+                staging_pool: &mut staging_pool,
+                blit_image: &mut blit_image,
+                render_pass_cache: &mut render_pass_cache,
+                descriptor_pool: &mut descriptor_pool,
+                compute_pass_descriptor_queue: &mut compute_pass_descriptor_queue,
+            },
+            device_memory.clone(),
+        );
+        let mut buffer_cache_runtime = BufferCacheRuntime::new(
+            &device,
+            &memory_allocator,
+            &mut scheduler,
+            &mut staging_pool,
+            &mut guest_descriptor_queue,
+            &mut compute_pass_descriptor_queue,
+            &mut descriptor_pool,
+        );
+        let mut buffer_cache = BufferCache::new(
+            device_memory.clone(),
+            &mut vk_buffer_cache::Runtime {
+                this: &mut buffer_cache_runtime,
+                memory_allocator: &memory_allocator,
+                scheduler: &mut scheduler,
+                state_tracker: &mut state_tracker,
+                staging_pool: &mut staging_pool,
+                guest_descriptor_queue: &mut guest_descriptor_queue,
+                compute_pass_descriptor_queue: &mut compute_pass_descriptor_queue,
+                descriptor_pool: &mut descriptor_pool,
+            },
+        );
+        let mut uncommitted_operations = OperationList::new();
+        let mut query_cache_runtime = QueryCacheRuntime::new(&mut QueryContext {
+            device_memory: &device_memory,
+            buffer_cache: &mut buffer_cache,
+            buffer_cache_runtime: &mut buffer_cache_runtime,
+            device: &device,
+            memory_allocator: &memory_allocator,
+            state_tracker: &mut state_tracker,
+            scheduler: &mut scheduler,
+            staging_pool: &mut staging_pool,
+            guest_descriptor_queue: &mut guest_descriptor_queue,
+            compute_pass_descriptor_queue: &mut compute_pass_descriptor_queue,
+            descriptor_pool: &mut descriptor_pool,
+            gpu: &gpu,
+            maxwell3d: None,
+            uncommitted_operations: &mut uncommitted_operations,
+        });
+        let query_cache = QueryCache::new(&mut query_cache_runtime);
+        let pipeline_cache = PipelineCache::new(
+            &device_memory,
+            &device,
+            &mut scheduler,
+            &mut descriptor_pool,
+            &mut guest_descriptor_queue,
+            &mut descriptor_buffer_ring,
+            &mut render_pass_cache,
+            &mut buffer_cache,
+            &mut texture_cache,
+        );
+        let mut fence_manager = FenceManager::new(&device);
+        fence_manager.uncommitted_operations = uncommitted_operations;
+
+        scheduler.set_query_cache(query_cache_runtime.segments().clone());
+        {
+            let gpu = gpu.clone();
+            let device_memory = device_memory.clone();
+            buffer_cache.set_pending_cpu_writes(Box::new(
+                move |callback: &mut dyn FnMut(DAddr, usize)| {
+                    gpu.for_each_pending_cpu_write(&device_memory, callback);
+                },
+            ));
+        }
+        {
+            // The third condition of C++, that no list word is owed, is the buffer cache's own to ask: the slots are in its
+            // runtime.
+            let texture_pages = texture_cache.page_filter.clone();
+            let query_pages = query_cache.page_filter.clone();
+            buffer_cache.set_read_run_page_filter(Box::new(move |addr: DAddr, size: u64| {
+                !texture_pages.any(addr, size) && !query_pages.any(addr, size)
+            }));
+        }
+        {
+            let gpu = gpu.clone();
+            let device_memory = device_memory.clone();
+            texture_cache.set_pending_cpu_writes(Box::new(
+                move |callback: &mut dyn FnMut(DAddr, usize)| {
+                    gpu.for_each_pending_cpu_write(&device_memory, callback);
+                },
+            ));
+        }
+
+        let mut dynamic_state_mask: Flags = [false; 256];
+        for i in Dirty::First..Dirty::Last {
+            dynamic_state_mask[i as usize] = true;
+        }
+        dynamic_state_mask[common_dirty::RescaleViewports as usize] = true;
+        dynamic_state_mask[common_dirty::RescaleScissors as usize] = true;
+        dynamic_state_mask[common_dirty::DepthBiasGlobal as usize] = true;
+        dynamic_state_mask[common_dirty::RenderTargets as usize] = true;
+        for i in 0..NUM_RENDER_TARGETS {
+            dynamic_state_mask[common_dirty::ColorBuffer0 as usize + i] = true;
+        }
+        dynamic_state_mask[common_dirty::VertexBuffers as usize] = true;
+        for i in 0..NUM_VERTEX_ARRAYS {
+            dynamic_state_mask[common_dirty::VertexBuffer0 as usize + i] = true;
+        }
+
+        Self {
+            gpu,
+            device_memory,
+            device,
+            memory_allocator,
+            state_tracker,
+            bound_channel_id: -1,
+            scheduler,
+            staging_pool,
+            descriptor_pool,
+            guest_descriptor_queue,
+            compute_pass_descriptor_queue,
+            descriptor_buffer_ring,
+            blit_image,
+            render_pass_cache,
+            texture_cache_runtime,
+            texture_cache,
+            buffer_cache_runtime,
+            buffer_cache,
+            query_cache_runtime,
+            query_cache,
+            pipeline_cache,
+            accelerate_dma: AccelerateDMA,
+            fence_manager,
+            draw_counter: 0,
+            draw_counter_tick: 0,
+            render_trace_frame: 0,
+            render_trace_draws: 0,
+            render_trace_clears: 0,
+            pending_native_work: false,
+            mesh_draw: false,
+            last_color_output_mask: 0,
+            last_integer_targets: 0,
+            last_target_formats: 0,
+            dynamic_state_mask,
+            last_repack_dynamic_input: false,
+            last_repack_engine: std::ptr::null(),
+            mesh_task_probe: MeshTaskProbe::default(),
+            mesh_probe: MeshEmulationProbe::default(),
+            mesh_arenas: Vec::new(),
+            mesh_arena_current: usize::MAX,
+            mesh_arena_size: 64 << 20,
+            mesh_draw_buffers: Vec::new(),
+            mesh_arena_used: false,
+            mesh_chunking_logged: false,
+            mesh_draw_counts: MeshDrawCounts {
+                draws: 0,
+                empty: 0,
+                total_groups: 0,
+                frames: 0,
+                frames_drawn: 0,
+                last_frame: u64::MAX,
+                frame_drawn: false,
+            },
+            draw_reuse: DrawReuseProbe::default(),
+            reusable_draw: ReusableDraw::default(),
+            taken_draw: ReusableDraw::default(),
+            handle_spans: (0..MAX_SHADER_STAGE)
+                .map(|_| std::array::from_fn(|_| DeviceSpans::default()))
+                .collect(),
+            taken_delta: nx2_fast_draw::Delta::default(),
+            taken_delta_unconsumed: false,
+            uniform_writes_lost: false,
+            fast_draw_stats: FastDrawStats::new(0),
+            fast_draw_on: false,
+            fast_draw_verify: false,
+            verify_vertex_input: false,
+            far_plane_draw: false,
+            vertex_input_cache: VertexInputCache::default(),
+            input_strides: [0; VertexInputKey::MAX_ENTRIES],
+            input_stride_streams: 0,
+            recorded_vertex_input: VertexInputState::default(),
+            vertex_input_recorded: false,
+            pending_zero_clear: None,
+            accumulated_invalidations: Vec::new(),
+            zero_clear_bytes: Vec::new(),
+            depth_bias_slope_scale: 1.0,
+            unclipped_rt_extent: [0; 2],
+            trace_rate: RateLimit::default(),
+            trace_frame: 0,
+            trace_sample_frame: true,
+            trace_window_frames: 0,
+            trace_draws: 0,
+            trace_skipped: 0,
+            trace_zero_direct: 0,
+            trace_draw_hashes: (0, 0),
+            trace_failure_details: 0,
+            skipped_draws_seen: HashSet::new(),
+        }
+    }
+
+    /// The query cache, its runtime and what both reach, apart from each other.
+    pub fn query_parts<'a>(
+        &'a mut self,
+        maxwell3d: Option<&'a Maxwell3D>,
+    ) -> (&'a mut QueryCache, &'a mut QueryCacheRuntime, QueryContext<'a>) {
+        (
+            &mut self.query_cache,
+            &mut self.query_cache_runtime,
+            query_context!(self, maxwell3d),
+        )
+    }
+
+    /// `MemoryManager::FlushCaching`: the writes that the front end collected reach the caches.
+    fn flush_caching(&mut self, channel: &mut ChannelInfo<'_>) {
+        self.note_cpu_writes();
+        let mut writes = channel.gpu_memory.flush_caching();
+        writes.inner.append(&mut self.accumulated_invalidations);
+        if !writes.inner.is_empty() {
+            self.inner_invalidation(&writes.inner);
+        }
+        if !writes.inline_data.is_empty() {
+            self.invalidate_inline_data(&writes.inline_data);
+        }
+    }
+
+    /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
+    /// primitive_vertices() indices it holds: unused slots, primitives with every vertex off screen
+    /// and bad indices.
+    fn read_mesh_emulation_probe(&mut self) {
+        let probe = self.mesh_probe;
+        self.mesh_probe.pending = false;
+        let word = |index: u64| probe.data.word(index);
+        let position = |base: u64, vertex: u32| {
+            let mut result = [0.0_f32; 4];
+            for (element, line) in result.iter_mut().zip(probe.position_lines) {
+                if line != !0 {
+                    *element = f32::from_bits(word(
+                        base + u64::from(vertex) * u64::from(probe.vertex_lines) + u64::from(line),
+                    ));
+                }
+            }
+            result
+        };
+        let (mut triangles, mut unused_slots, mut outside, mut bad_index) = (0_u64, 0_u64, 0_u64, 0_u64);
+        let mut sample = String::new();
+        let corners = probe.primitive_vertices;
+        for group in 0..probe.groups {
+            let base = u64::from(group) * u64::from(probe.block_words);
+            let index_base = base + u64::from(probe.max_vertices) * u64::from(probe.vertex_lines);
+            for primitive in 0..probe.max_primitives {
+                let mut storage = [0_u32; 3];
+                for corner in 0..corners {
+                    storage[corner as usize] = word(
+                        index_base + u64::from(primitive) * u64::from(corners) + u64::from(corner),
+                    );
+                }
+                let indices = &storage[..corners as usize];
+                if indices[0] == spirv::MESH_EMULATION_UNUSED_VERTEX {
+                    unused_slots += 1;
+                    continue;
+                }
+                triangles += 1;
+                let mut any_bad = false;
+                let mut any_inside = false;
+                for &vertex in indices {
+                    if vertex >= probe.max_vertices {
+                        any_bad = true;
+                        continue;
+                    }
+                    let p = position(base, vertex);
+                    let w = p[3].abs();
+                    any_inside |= w > 0.0 && p[0].abs() <= w && p[1].abs() <= w;
+                }
+                bad_index += u64::from(any_bad);
+                outside += u64::from(!any_inside);
+                if sample.len() < 400 && triangles <= 2 {
+                    for &vertex in indices {
+                        let p = position(base, vertex.min(probe.max_vertices - 1));
+                        sample += &format!(
+                            " g{group} v{vertex} ({:.3} {:.3} {:.3} {:.3})",
+                            p[0], p[1], p[2], p[3]
+                        );
+                    }
+                }
+            }
+        }
+        log_info!(
+            "Mesh emulation probe frame {}: {} groups, {} primitives of {} vertices ({} unused \
+             slots), {} with every vertex off screen, {} with a bad index; first primitives:{}",
+            probe.frame,
+            probe.groups,
+            triangles,
+            corners,
+            unused_slots,
+            outside,
+            bad_index,
+            sample
+        );
+    }
+
+    /// The current submission's arena, after its counter is reset: its index in `mesh_arenas`.
+    fn acquire_mesh_arena(&mut self) -> usize {
+        let tick = self.scheduler.current_tick();
+        if self.mesh_arenas.get(self.mesh_arena_current).is_some_and(|arena| arena.tick == tick) {
+            return self.mesh_arena_current;
+        }
+        // A finished submission's counter holds the words its draws asked for, including those
+        // that did not fit: grow later arenas to hold them.
+        let max_size = mesh_fallback_buffer_limit(self.device.get_max_storage_buffer_range());
+        self.mesh_arena_size = self.mesh_arena_size.min(max_size);
+        for arena in &mut self.mesh_arenas {
+            if arena.counted || !self.scheduler.is_free(arena.tick) {
+                continue;
+            }
+            arena.counted = true;
+            arena.counter.invalidate();
+            let mapped = arena.counter.mapped();
+            let words = u32::from_ne_bytes([mapped[0], mapped[1], mapped[2], mapped[3]]);
+            let needed = u64::from(words) * 4;
+            if needed > arena.size && self.mesh_arena_size < max_size {
+                self.mesh_arena_size = (needed + needed / 4).next_power_of_two().min(max_size);
+                log_info!(
+                    "Mesh emulation: a submission needed {} MiB of output, arenas grow to {} MiB",
+                    needed >> 20,
+                    self.mesh_arena_size >> 20
+                );
+            }
+        }
+        let arena_size = self.mesh_arena_size;
+        self.mesh_arenas.retain(|arena| !(arena.counted && arena.size < arena_size));
+        let index = match self.mesh_arenas.iter().position(|arena| arena.counted) {
+            Some(index) => index,
+            None => {
+                let make_buffer = |size: u64, memory: MemoryUsage| {
+                    self.memory_allocator.create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(size)
+                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        memory,
+                    )
+                };
+                let arena = MeshArena {
+                    buffer: make_buffer(arena_size, MemoryUsage::DeviceLocal),
+                    counter: make_buffer(4, MemoryUsage::Download),
+                    size: arena_size,
+                    tick: 0,
+                    counted: false,
+                };
+                self.mesh_arenas.push(arena);
+                self.mesh_arenas.len() - 1
+            }
+        };
+        // The GPU is done with this arena, and this submission's commands have not been sent yet.
+        let arena = &mut self.mesh_arenas[index];
+        arena.counter.mapped_mut()[..4].fill(0);
+        arena.counter.flush();
+        arena.tick = tick;
+        arena.counted = false;
+        self.mesh_arena_current = index;
+        index
+    }
+
+    fn release_mesh_emulation_buffers(&mut self) {
+        for reference in &mut self.mesh_draw_buffers {
+            self.staging_pool.free_deferred(reference);
+        }
+        self.mesh_draw_buffers.clear();
+        if self.mesh_arena_used {
+            self.mesh_arena_used = false;
+            self.mesh_arenas[self.mesh_arena_current].tick = self.scheduler.current_tick();
+        }
+    }
+
+    fn prepare_mesh_emulation(
+        &mut self,
+        maxwell3d: &Maxwell3D,
+        pipeline: &mut GraphicsPipeline,
+        is_indexed: bool,
+    ) -> bool {
+        const ARGS_BYTES: u64 = spirv::MESH_EMULATION_ARGS_WORDS as u64 * 4;
+        let draw_state = &maxwell3d.draw_manager.draw_state;
+        let groups = make_draw_params(draw_state, 1, is_indexed)
+            .num_vertices
+            .min(self.device.get_max_compute_work_group_count()[0]);
+        {
+            let counts = &mut self.mesh_draw_counts;
+            if self.render_trace_frame != counts.last_frame {
+                if counts.last_frame != u64::MAX {
+                    counts.frames += 1;
+                    counts.frames_drawn += u64::from(counts.frame_drawn);
+                }
+                counts.last_frame = self.render_trace_frame;
+                counts.frame_drawn = false;
+            }
+            counts.draws += 1;
+            counts.empty += u64::from(groups == 0);
+            counts.total_groups += u64::from(groups);
+            counts.frame_drawn |= groups != 0;
+            if counts.draws % 2000 == 0 {
+                log_info!(
+                    "Mesh emulation draws: {} ({} with no groups), {} groups; frames with emulated \
+                     draws: {} of {}",
+                    counts.draws,
+                    counts.empty,
+                    counts.total_groups,
+                    counts.frames_drawn,
+                    counts.frames
+                );
+            }
+        }
+        if groups == 0 {
+            pipeline.set_mesh_emulation_chunks(MeshEmulationChunks::new());
+            return true;
+        }
+        let has_task = pipeline.mesh_emulation_has_task();
+        let limit = mesh_fallback_buffer_limit(self.device.get_max_storage_buffer_range());
+        let block_bytes = pipeline.mesh_emulation_block_bytes();
+        let payload_bytes = u64::from(pipeline.mesh_emulation_payload_stride()) * 4;
+        let groups_per_chunk = mesh_fallback_groups_per_chunk(
+            limit,
+            if has_task { payload_bytes } else { block_bytes },
+        );
+        if groups_per_chunk == 0 || (has_task && limit < ARGS_BYTES) {
+            return false;
+        }
+        let args_stride =
+            align_up(ARGS_BYTES, self.device.get_storage_buffer_alignment().max(4) as usize);
+        let args_size = u64::from((groups - 1) / groups_per_chunk) * args_stride + ARGS_BYTES;
+        if has_task && args_size > limit {
+            return false;
+        }
+        if groups > groups_per_chunk && !self.mesh_chunking_logged {
+            self.mesh_chunking_logged = true;
+            log_info!(
+                "Mesh emulation: splitting {} {} workgroups into chunks of at most {} (buffer \
+                 limit {} bytes)",
+                groups,
+                if has_task { "task" } else { "mesh" },
+                groups_per_chunk,
+                limit
+            );
+        }
+
+        if self.mesh_probe.pending && self.scheduler.is_free(self.mesh_probe.tick) {
+            self.read_mesh_emulation_probe();
+        }
+        if self.mesh_task_probe.pending && self.scheduler.is_free(self.mesh_task_probe.tick) {
+            self.mesh_task_probe.pending = false;
+            let words: [u32; spirv::MESH_EMULATION_ARGS_WORDS as usize] =
+                std::array::from_fn(|index| self.mesh_task_probe.args.word(index as u64));
+            log_info!(
+                "Mesh emulation task probe: {} tasks asked for {} mesh workgroups, {} dispatched \
+                 at arena word {} (arena {} words)",
+                self.mesh_task_probe.tasks,
+                words[spirv::MESH_EMULATION_ARGS_REQUESTED as usize],
+                words[0],
+                words[spirv::MESH_EMULATION_ARGS_BASE as usize],
+                self.mesh_task_probe.capacity
+            );
+        }
+        static PROBE: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_MESH_EMULATION_PROBE").is_some());
+        let probe_frame = *PROBE && self.render_trace_frame % 60 == 0;
+        let arena = has_task.then(|| {
+            let index = self.acquire_mesh_arena();
+            let arena = &self.mesh_arenas[index];
+            (*arena.buffer, *arena.counter, arena.size)
+        });
+        self.mesh_arena_used = has_task;
+
+        fn request(
+            this: &mut RasterizerVulkan,
+            size: u64,
+            download: bool,
+        ) -> (vk::DescriptorBufferInfo, MappedBytes) {
+            let usage = if download { MemoryUsage::Download } else { MemoryUsage::DeviceLocal };
+            let reference = this.staging_pool.request(
+                &this.memory_allocator,
+                &mut this.scheduler,
+                size as usize,
+                usage,
+                true,
+            );
+            let info =
+                vk::DescriptorBufferInfo { buffer: reference.buffer, offset: reference.offset, range: size };
+            let span = reference.mapped_span();
+            let span = &span[(reference.offset as usize).min(span.len())..];
+            let bytes = MappedBytes { data: span.as_ptr(), size: span.len() };
+            this.mesh_draw_buffers.push(reference);
+            (info, bytes)
+        }
+
+        let mut chunks = MeshEmulationChunks::new();
+        let probe_task = arena.is_some() && probe_frame && !self.mesh_task_probe.pending;
+        let (args, args_span) = if arena.is_some() {
+            request(self, args_size, probe_task)
+        } else {
+            Default::default()
+        };
+        let mut first = 0;
+        while first < groups {
+            let count = (groups - first).min(groups_per_chunk);
+            let mut chunk = MeshEmulationChunk::default();
+            chunk.first_group = first;
+            chunk.groups = count;
+            if let Some((buffer, counter, size)) = arena {
+                chunk.output = vk::DescriptorBufferInfo { buffer, offset: 0, range: size };
+                chunk.task_buffers = [
+                    request(self, u64::from(count) * payload_bytes, false).0,
+                    request(self, u64::from(count) * 4, false).0,
+                    vk::DescriptorBufferInfo {
+                        buffer: args.buffer,
+                        offset: args.offset + chunks.len() as u64 * args_stride,
+                        range: ARGS_BYTES,
+                    },
+                    vk::DescriptorBufferInfo { buffer: counter, offset: 0, range: 4 },
+                ];
+                if probe_task && first == 0 && args_span.size as u64 >= ARGS_BYTES {
+                    self.mesh_task_probe = MeshTaskProbe {
+                        args: args_span,
+                        tick: self.scheduler.current_tick(),
+                        tasks: count,
+                        capacity: (size / 4) as u32,
+                        pending: true,
+                    };
+                }
+            } else {
+                let probe_draw = probe_frame && first == 0 && !self.mesh_probe.pending;
+                let bytes = u64::from(count) * block_bytes;
+                let (output, data) = request(self, bytes, probe_draw);
+                chunk.output = output;
+                if probe_draw && data.size as u64 >= bytes {
+                    let setup = pipeline.mesh_emulation().expect("an emulated mesh pipeline");
+                    self.mesh_probe = MeshEmulationProbe {
+                        data: MappedBytes { data: data.data, size: bytes as usize },
+                        tick: self.scheduler.current_tick(),
+                        frame: self.render_trace_frame,
+                        groups: count,
+                        block_words: setup.block_words,
+                        vertex_lines: setup.vertex_lines,
+                        max_vertices: setup.max_vertices,
+                        max_primitives: setup.max_primitives,
+                        primitive_vertices: setup.primitive_vertices,
+                        position_lines: setup.position_lines,
+                        pending: true,
+                    };
+                } else if probe_draw && data.size == 0 {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        log_warning!("Mesh emulation probe: output buffer is not mapped");
+                    }
+                }
+            }
+            chunks.push(chunk);
+            first += count;
+        }
+        pipeline.set_mesh_emulation_chunks(chunks);
+        true
+    }
+}
+
+impl Drop for RasterizerVulkan {
+    fn drop(&mut self) {
+        // The channels are gone by now, and submitting invalidates the state tracker's flags.
+        self.state_tracker.clear_channel();
+        self.scheduler.wait_worker();
+        self.scheduler.finish(&mut self.state_tracker);
+        self.buffer_cache_runtime.clear_multi_range_buffers();
+    }
+}
+
+/// Fast draws, and what every draw starts with.
+impl RasterizerVulkan {
+    /// The pipeline the draw can take the delta path with, or `None` for a full resolve. Clears
+    /// the remembered draw either way: only a recorded draw remembers one again.
+    fn take_reusable_draw(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+        is_indirect: bool,
+    ) -> Option<*mut GraphicsPipeline> {
+        let draw = std::mem::take(&mut self.reusable_draw);
+        nx2_fast_draw::take_delta(&mut self.taken_delta);
+        // A draw that stopped before binding its uniforms never handed its writes to the keeps.
+        self.uniform_writes_lost |= std::mem::replace(&mut self.taken_delta_unconsumed, true);
+        let stats = &mut self.fast_draw_stats;
+        let mut full = |reason: FullDraw| {
+            stats.full[reason as usize] += 1;
+            None
+        };
+        if draw.pipeline.is_null() {
+            return full(FullDraw::NoCandidate);
+        }
+        // SAFETY: the pipeline cache owns the pipeline, and evicts none between two draws of the same submission.
+        let pipeline = unsafe { &*draw.pipeline };
+        let maxwell3d = &*channel.maxwell3d;
+        let draw_state = &maxwell3d.draw_manager.draw_state;
+        if is_indirect
+            || draw.is_indexed != is_indexed
+            || draw.maxwell3d != std::ptr::from_ref(maxwell3d)
+            || draw.topology != draw_state.topology
+            || !draw_state.inline_index_draw_indexes.is_empty()
+        {
+            return full(FullDraw::Kind);
+        }
+        if draw.serial != nx2_fast_draw::serial() {
+            let last_break = nx2_fast_draw::G_LAST_BREAK.load(Ordering::Relaxed);
+            stats.breaks[(last_break & 0xff) as usize] += 1;
+            if let Some(count) = stats.break_methods.get_mut((last_break >> 8) as usize) {
+                *count += 1;
+            }
+            stats.full[FullDraw::StateChanged as usize] += 1;
+            return None;
+        }
+        if draw.map_serial != gpu_memory::map_serial(channel.gpu_memory) {
+            stats.breaks[Reason::Map as usize] += 1;
+            stats.full[FullDraw::StateChanged as usize] += 1;
+            return None;
+        }
+        let mut full = |reason: FullDraw| {
+            stats.full[reason as usize] += 1;
+            None
+        };
+        if draw.tick != self.scheduler.current_tick() {
+            return full(FullDraw::Submitted);
+        }
+        if draw.render_pass != self.scheduler.render_pass_serial()
+            || !self.scheduler.is_render_pass_active()
+            || self.scheduler.bound_graphics_pipeline() != draw.pipeline.cast_const()
+        {
+            return full(FullDraw::RenderPass);
+        }
+        if !pipeline.takes_delta_draws() {
+            stats.delta_blockers[pipeline.delta_draw_blocker() as usize] += 1;
+            stats.full[FullDraw::DeltaPipeline as usize] += 1;
+            return None;
+        }
+        // Vertex attribute formats are draw parameters with dynamic vertex input (update_vertex_input
+        // records them for every draw); only the type class of each attribute is in the pipeline key.
+        let regs = maxwell3d.regs();
+        if maxwell3d.dirty.flags[Dirty::VertexInput as usize]
+            && (!pipeline.has_dynamic_vertex_input()
+                || FixedPipelineState::dynamic_attribute_types(regs)
+                    != pipeline.dynamic_attribute_types())
+        {
+            return full(FullDraw::VertexInput);
+        }
+        // With extended dynamic state 3 blending, blend registers stay out of the pipeline key except
+        // whether attachment 0 selects a dual-source blend factor.
+        if maxwell3d.dirty.flags[Dirty::Blending as usize]
+            && FixedPipelineState::attachment0_dual_source_blend(regs)
+                != (pipeline.key().state.attachment0_dual_source_blend() != 0)
+        {
+            return full(FullDraw::StateChanged);
+        }
+        let delta = &self.taken_delta;
+        let handles = pipeline.handle_constant_buffers();
+        for (stage, &stage_handles) in handles.iter().enumerate() {
+            if delta.empty() {
+                break;
+            }
+            if (delta.binds[stage] & stage_handles) != 0 {
+                return full(FullDraw::HandleBind);
+            }
+            if delta.num_writes == 0 {
+                continue;
+            }
+            let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+            let mut mask = stage_handles;
+            while mask != 0 {
+                let slot = mask.trailing_zeros();
+                mask &= mask - 1;
+                let cbuf = &cbufs[slot as usize];
+                // Only the words the handles are read from: draws write their own data next to them.
+                let (begin, end) = pipeline.handle_range(stage, slot);
+                let address = cbuf.address + u64::from(begin);
+                let size = u64::from(end - begin);
+                let spans = &mut self.handle_spans[stage][slot as usize];
+                spans.update(channel.gpu_memory, address, size);
+                if delta.reaches(address, size, spans)
+                    && delta.reaches_words(cbuf.address, pipeline.handle_words(stage, slot), spans)
+                {
+                    return full(FullDraw::HandleData);
+                }
+            }
+        }
+        self.taken_draw = draw;
+        Some(draw.pipeline)
+    }
+
+    /// Whether the draw take_reusable_draw took still holds once the caches are locked (serial and
+    /// map_serial as read then), and the images it samples need no preparing.
+    fn delta_still_holds(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        serial: u64,
+        map_serial: u64,
+    ) -> bool {
+        let taken_draw = self.taken_draw;
+        let reason = if taken_draw.serial != serial || taken_draw.map_serial != map_serial {
+            FullDraw::StateChanged
+        } else if taken_draw.tick != self.scheduler.current_tick() {
+            FullDraw::Submitted
+        } else if taken_draw.render_pass != self.scheduler.render_pass_serial()
+            || !self.scheduler.is_render_pass_active()
+        {
+            FullDraw::RenderPass
+        } else {
+            // SAFETY: as in `take_reusable_draw`.
+            let pipeline = unsafe { &*taken_draw.pipeline };
+            // A delta draw prepares none of the images it samples: one with an upload pending or a newer
+            // alias to copy in (a render target aliasing it, written by the draw before) needs configure.
+            if pipeline.delta_images_change(&self.texture_cache) {
+                FullDraw::SampledImages
+            } else if pipeline.computed_handles_changed(
+                &self.device_memory,
+                channel.maxwell3d,
+                channel.gpu_memory,
+            ) {
+                // Handles computed at draw time come from memory the delta doesn't track (storage buffers).
+                FullDraw::ComputedHandles
+            } else {
+                return true;
+            }
+        };
+        self.fast_draw_stats.full[reason as usize] += 1;
+        false
+    }
+
+    fn note_resolved_draw(
+        &mut self,
+        maxwell3d: &Maxwell3D,
+        pipeline: *mut GraphicsPipeline,
+        is_indexed: bool,
+        is_indirect: bool,
+        serial: u64,
+        map_serial: u64,
+    ) {
+        let draw_state = &maxwell3d.draw_manager.draw_state;
+        let topology = draw_state.topology;
+        // SAFETY: the pipeline of the draw that was just recorded; the pipeline cache owns it.
+        let resolved = unsafe { &*pipeline };
+        // GpuSplit::CanReuseDrawState is always so without the split: `OffBackThread` never comes.
+        let ineligible = if is_indirect {
+            Some(Ineligible::Indirect)
+        } else if self.mesh_draw {
+            Some(Ineligible::Mesh)
+        } else if !resolved.is_built() {
+            Some(Ineligible::NotBuilt)
+        } else if resolved.writes_images() {
+            Some(Ineligible::WritesImages)
+        } else if maxwell3d.regs().transform_feedback_enabled != 0 {
+            Some(Ineligible::TransformFeedback)
+        } else if !draw_state.inline_index_draw_indexes.is_empty() {
+            Some(Ineligible::InlineIndex)
+        } else if topology == maxwell::PrimitiveTopology::Quads
+            || topology == maxwell::PrimitiveTopology::QuadStrip
+        {
+            Some(Ineligible::Quads)
+        } else if self.buffer_cache_runtime.any_vertex_repacked() {
+            Some(Ineligible::Repacked)
+        } else if !self.scheduler.is_render_pass_active() {
+            Some(Ineligible::NoRenderPass)
+        } else if self.scheduler.bound_graphics_pipeline() != pipeline.cast_const() {
+            Some(Ineligible::PipelineNotBound)
+        } else {
+            None
+        };
+        if let Some(ineligible) = ineligible {
+            self.fast_draw_stats.ineligible[ineligible as usize] += 1;
+            return;
+        }
+        self.reusable_draw = ReusableDraw {
+            pipeline,
+            maxwell3d,
+            serial,
+            map_serial,
+            tick: self.scheduler.current_tick(),
+            render_pass: self.scheduler.render_pass_serial(),
+            topology,
+            is_indexed,
+        };
+    }
+
+    fn report_fast_draws(&mut self) {
+        const INELIGIBLE_NAMES: [&str; Ineligible::Count as usize] = [
+            "indirect",
+            "mesh",
+            "not built",
+            "writes images",
+            "transform feedback",
+            "inline index",
+            "quads",
+            "repacked vertices",
+            "no render pass",
+            "pipeline not bound",
+            "thread ownership gate",
+        ];
+        const BLOCKER_NAMES: [&str; DeltaBlocker::Count as usize] =
+            ["none", "writes images", "mesh", "not configured"];
+        let now = now_ns();
+        let stats = &self.fast_draw_stats;
+        if stats.window_start == 0 {
+            self.fast_draw_stats.window_start = now;
+            return;
+        }
+        if now - stats.window_start < 10_000_000_000 {
+            return;
+        }
+        // Logged only with EDEN_NX2_FAST_DRAW_VERIFY.
+        if !self.fast_draw_verify {
+            self.fast_draw_stats = FastDrawStats::new(now);
+            return;
+        }
+        let seconds = (now - stats.window_start) as f64 / 1e9;
+        let rate = |count: u64| count as f64 / seconds;
+        let per_second = |reason: FullDraw| rate(stats.full[reason as usize]);
+        log_info!(
+            "Fast draw per second: {:.0} delta | full: {:.0} after an ineligible draw, {:.0} \
+             different kind, {:.0} state changed, {:.0} after a submit, {:.0} render pass or \
+             pipeline changed, {:.0} pipeline takes no delta draws, {:.0} handle buffer bound, \
+             {:.0} handle data written, {:.0} sampled image to prepare, {:.0} computed handle \
+             changed, {:.0} vertex attribute types changed",
+            rate(stats.delta),
+            per_second(FullDraw::NoCandidate),
+            per_second(FullDraw::Kind),
+            per_second(FullDraw::StateChanged),
+            per_second(FullDraw::Submitted),
+            per_second(FullDraw::RenderPass),
+            per_second(FullDraw::DeltaPipeline),
+            per_second(FullDraw::HandleBind),
+            per_second(FullDraw::HandleData),
+            per_second(FullDraw::SampledImages),
+            per_second(FullDraw::ComputedHandles),
+            per_second(FullDraw::VertexInput)
+        );
+        let list = |names: &[&str], counts: &[u64]| {
+            let mut text = String::new();
+            for (name, &count) in names.iter().zip(counts) {
+                if count != 0 {
+                    text += &format!(" {name} {:.0}", rate(count));
+                }
+            }
+            text
+        };
+        let micros = |path: DrawPath| {
+            let index = path as usize;
+            if stats.prepare_draws[index] == 0 {
+                0.0
+            } else {
+                stats.prepare_ns[index] as f64 / 1e3 / stats.prepare_draws[index] as f64
+            }
+        };
+        let all_draws = stats.prepare_draws[0] + stats.prepare_draws[1];
+        let all_ns = stats.prepare_ns[0] + stats.prepare_ns[1];
+        let mut ineligible = list(&INELIGIBLE_NAMES, &stats.ineligible);
+        let blockers = list(&BLOCKER_NAMES, &stats.delta_blockers);
+        ineligible += " | pipelines without delta draws:";
+        ineligible += if blockers.is_empty() { " none" } else { &blockers };
+        log_info!(
+            "Fast draw ineligible per second:{} | prepare us per draw: full {:.2}, delta {:.2}, all \
+             {:.2} ({:.0} draws/s)",
+            ineligible,
+            micros(DrawPath::Full),
+            micros(DrawPath::Delta),
+            if all_draws == 0 { 0.0 } else { all_ns as f64 / 1e3 / all_draws as f64 },
+            rate(all_draws)
+        );
+        log_info!(
+            "Fast draw verify per second: {:.0} checked, {:.0} pipeline mismatches, {:.0} view or \
+             sampler mismatches, {:.0} kept buffer binding mismatches, {:.0} vertex input \
+             mismatches (totals {} {} {} {} {})",
+            rate(stats.verified),
+            rate(stats.pipeline_mismatches),
+            rate(stats.view_mismatches),
+            rate(stats.binding_mismatches),
+            rate(stats.vertex_input_mismatches),
+            stats.verified,
+            stats.pipeline_mismatches,
+            stats.view_mismatches,
+            stats.binding_mismatches,
+            stats.vertex_input_mismatches
+        );
+        let breaks = list(&nx2_fast_draw::REASON_NAMES, &stats.breaks);
+        let mut methods: Vec<(u32, usize)> = stats
+            .break_methods
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, count)| **count != 0)
+            .map(|(method, count)| (*count, method))
+            .collect();
+        methods.sort_unstable_by(|a, b| b.cmp(a));
+        let mut top = String::new();
+        for (count, method) in methods.iter().take(12) {
+            top += &format!(" {method:#x}:{:.0}", rate(u64::from(*count)));
+        }
+        log_info!(
+            "Fast draw state changes per second by last break:{} | by method:{}",
+            breaks,
+            top
+        );
+        self.fast_draw_stats = FastDrawStats::new(now);
+    }
+
+    /// Classifies the draw just configured with `pipeline` and adds its key to the frame's.
+    fn note_draw_reuse(
+        &mut self,
+        maxwell3d: &Maxwell3D,
+        pipeline: &GraphicsPipeline,
+        is_indexed: bool,
+    ) -> DrawReuse {
+        let mut key = self.buffer_cache.kept_graphics_bindings_hash(true, true, false);
+        let mut mix = |value: u64| key = (key ^ value).wrapping_mul(0x100_0000_01b3);
+        mix(std::ptr::from_ref(pipeline) as u64);
+        if let Some(framebuffer) = pipeline.draw_framebuffer(&self.texture_cache) {
+            mix(vk::Handle::as_raw(framebuffer.handle()));
+            mix(vk::Handle::as_raw(framebuffer.render_pass()));
+        }
+        for image in pipeline.sampled_images() {
+            mix((u64::from(image.id.index) << 32) | u64::from(image.sampler.index));
+        }
+        for (index, stream) in maxwell3d.regs().vertex_streams.iter().enumerate() {
+            if stream.is_enabled() {
+                mix(((index as u64) << 32) | u64::from(stream.stride()));
+            }
+        }
+        mix(u64::from(is_indexed));
+        if is_indexed {
+            let index_buffer = &maxwell3d.draw_manager.draw_state.index_buffer;
+            mix(index_buffer.start_address());
+            mix(u64::from(index_buffer.format.0));
+        }
+        if self.draw_reuse.previous_frame.contains(&key) {
+            self.draw_reuse.frame.insert(key);
+            return DrawReuse::Hit;
+        }
+        if self.draw_reuse.frame.insert(key) { DrawReuse::Miss } else { DrawReuse::Repeat }
+    }
+
+    fn tick_draw_reuse(&mut self) {
+        let probe = &mut self.draw_reuse;
+        std::mem::swap(&mut probe.previous_frame, &mut probe.frame);
+        probe.frame.clear();
+        probe.frames += 1;
+        let now = now_ns();
+        if probe.window_start == 0 {
+            probe.window_start = now;
+        }
+        if now - probe.window_start < 10_000_000_000 {
+            return;
+        }
+        let churn = self.texture_cache.take_churn();
+        let (memo_hits, memo_misses) = GraphicsPipeline::take_texture_memo_counts();
+        let frames = probe.frames as f64;
+        let per_frame = |count: u64| count as f64 / frames;
+        let mut classes = String::new();
+        let mut classed = 0;
+        for (index, name) in ["hit", "same-frame repeat", "miss"].into_iter().enumerate() {
+            let draws = &probe.draws[index];
+            classed += draws[0] + draws[1];
+            let ns = &probe.prepare_ns[index];
+            let micros = |path: DrawPath| {
+                let i = path as usize;
+                if draws[i] == 0 { 0.0 } else { ns[i] as f64 / 1e3 / draws[i] as f64 }
+            };
+            classes += &format!(
+                "{} {} full {:.0} ({:.2} us) delta {:.0} ({:.2} us)",
+                if index == 0 { "" } else { "," },
+                name,
+                per_frame(draws[DrawPath::Full as usize]),
+                micros(DrawPath::Full),
+                per_frame(draws[DrawPath::Delta as usize]),
+                micros(DrawPath::Delta)
+            );
+        }
+        log_info!(
+            "Draw reuse per frame over {} frames:{}; gate {:.3} ms/frame (full-path hits over 1.1 \
+             us); probe {:.2} us/draw (left out of the times); {:.1} images created, {:.1} deleted, \
+             {:.1} joins, {:.1} TIC table invalidations, {:.1} TIC/TSC table moves; texture memo \
+             {:.1} hits, {:.1} misses",
+            probe.frames,
+            classes,
+            per_frame(probe.gate_ns) / 1e6,
+            if classed == 0 { 0.0 } else { probe.probe_ns as f64 / 1e3 / classed as f64 },
+            per_frame(churn.created),
+            per_frame(churn.deleted),
+            per_frame(churn.joins),
+            per_frame(churn.invalidations),
+            per_frame(churn.refreshes),
+            per_frame(memo_hits),
+            per_frame(memo_misses)
+        );
+        probe.draws = Default::default();
+        probe.prepare_ns = Default::default();
+        probe.gate_ns = 0;
+        probe.probe_ns = 0;
+        probe.frames = 0;
+        probe.window_start = now;
+    }
+
+    fn report_draw_failure(&mut self, maxwell3d: &Maxwell3D, reason: &'static str) {
+        self.trace_draw_failure(maxwell3d, reason);
+        let regs = maxwell3d.regs();
+        let program = |index: usize| {
+            let reserved = &regs.pipelines[index].reserved;
+            (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1])
+        };
+        let (vs, ps) = (program(1), program(5));
+        if self.skipped_draws_seen.len() < 64 && self.skipped_draws_seen.insert((vs, ps, reason)) {
+            log_warning!(
+                "Draw skipped ({}): vs={:#x} ps={:#x} rt0={:#x} {}x{}",
+                reason,
+                vs,
+                ps,
+                regs.rt[0].address(),
+                regs.rt[0].width,
+                regs.rt[0].height
+            );
+        }
+    }
+
+    /// Common start of every draw: resolves the pipeline and the bound resources, then calls
+    /// `draw_func` to record the draw itself. A draw that cannot be prepared is skipped and logged.
+    ///
+    /// Returns whether the draw was recorded, which C++ notes in the native macro engine here (`native_execution_failed`).
+    fn prepare_draw(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+        draw_func: impl FnOnce(&mut Self, &mut ChannelInfo<'_>, &mut GraphicsPipeline),
+        is_indirect: bool,
+    ) -> bool {
+        let reuse_start = if draw_reuse_probe_enabled() { now_ns() } else { 0 };
+        let mut reuse = (DrawReuse::Count, DrawPath::Full, 0);
+        if crate::query_cache::frame_trace::enabled() {
+            self.trace_draws += 1;
+        }
+        let submitted =
+            self.prepare_draw_impl(channel, is_indexed, draw_func, is_indirect, reuse_start, &mut reuse);
+        self.release_mesh_emulation_buffers();
+        // gpu.TickWork() runs requests of other threads, which take the rasterizer's lock instead.
+        let (class, path, probe_ns) = reuse;
+        if class != DrawReuse::Count {
+            let ns = now_ns() - reuse_start - probe_ns;
+            self.draw_reuse.probe_ns += probe_ns;
+            self.draw_reuse.draws[class as usize][path as usize] += 1;
+            self.draw_reuse.prepare_ns[class as usize][path as usize] += ns;
+            if class == DrawReuse::Hit && path == DrawPath::Full && ns > 1100 {
+                self.draw_reuse.gate_ns += ns - 1100;
+            }
+        }
+        submitted
+    }
+
+    fn prepare_draw_impl(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+        draw_func: impl FnOnce(&mut Self, &mut ChannelInfo<'_>, &mut GraphicsPipeline),
+        is_indirect: bool,
+        reuse_start: u64,
+        reuse: &mut (DrawReuse, DrawPath, u64),
+    ) -> bool {
+        // Latched here, on the thread that draws: turning fast draws on starts with a full resolve,
+        // and with them off nothing below runs.
+        let on = nx2_fast_draw::enabled();
+        if on != self.fast_draw_on {
+            self.fast_draw_on = on;
+            self.reusable_draw = ReusableDraw::default();
+            nx2_fast_draw::with_delta(|delta| *delta = nx2_fast_draw::Delta::default());
+            self.uniform_writes_lost = true;
+            self.fast_draw_stats = FastDrawStats::new(0);
+        }
+        self.fast_draw_verify = self.fast_draw_on && nx2_fast_draw::verify_enabled();
+        // The prepare time per draw: report_fast_draws logs it only with the verify on.
+        let time_fast_draw = self.fast_draw_on && self.fast_draw_verify;
+        let fast_draw_start = if time_fast_draw { now_ns() } else { 0 };
+        self.flush_work(channel.maxwell3d, false);
+        self.flush_caching(channel);
+
+        let delta_pipeline = if self.fast_draw_on {
+            self.take_reusable_draw(channel, is_indexed, is_indirect)
+        } else {
+            None
+        };
+        // EDEN_NX2_FAST_DRAW_VERIFY: resolve in full and compare with what the delta path keeps.
+        let verify_pipeline = if self.fast_draw_verify { delta_pipeline } else { None };
+        let current = if delta_pipeline.is_some() && verify_pipeline.is_none() {
+            delta_pipeline
+        } else {
+            self.current_graphics_pipeline(channel)
+        };
+        let Some(pipeline_ptr) = current else {
+            self.report_draw_failure(channel.maxwell3d, "no pipeline");
+            self.trace_render_state(channel.maxwell3d, is_indexed, "no-pipeline", None);
+            // Mesh emulation survey: how many task/mesh draws a device without
+            // VK_EXT_mesh_shader drops, how many are indirect and how many groups they launch.
+            if channel.maxwell3d.is_mesh_enabled() && !self.device.is_ext_mesh_shader_supported() {
+                static DRAWS: AtomicU64 = AtomicU64::new(0);
+                static INDIRECT: AtomicU64 = AtomicU64::new(0);
+                static GROUPS: AtomicU64 = AtomicU64::new(0);
+                static MAX_GROUPS: AtomicU64 = AtomicU64::new(0);
+                let draws = DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+                if is_indirect {
+                    INDIRECT.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let count =
+                        u64::from(channel.maxwell3d.draw_manager.draw_state.vertex_buffer.count);
+                    GROUPS.fetch_add(count, Ordering::Relaxed);
+                    MAX_GROUPS.fetch_max(count, Ordering::Relaxed);
+                }
+                if draws == 1 || draws % 5000 == 0 {
+                    log_warning!(
+                        "Mesh emulation survey: {} mesh draws dropped, {} indirect, {} groups in \
+                         direct ones (max {} per draw), frame {}",
+                        draws,
+                        INDIRECT.load(Ordering::Relaxed),
+                        GROUPS.load(Ordering::Relaxed),
+                        MAX_GROUPS.load(Ordering::Relaxed),
+                        self.render_trace_frame
+                    );
+                }
+            }
+            return false;
+        };
+        // SAFETY: the pipeline cache owns the pipeline in a box of its own and evicts pipelines only in `tick_frame`, so it
+        // stays where it is through this draw. Nothing below reaches it through the cache.
+        let pipeline = unsafe { &mut *pipeline_ptr };
+        // Task/mesh pipelines: the draw's vertex count is the number of task workgroups.
+        self.mesh_draw = pipeline.is_mesh_pipeline();
+        // EDEN_NX2_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
+        // EDEN_NX2_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
+        // to compare the same scene with and without them in one run.
+        static NO_MESH_ALWAYS: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH").is_some());
+        static NO_MESH_FILE: LazyLock<Option<std::ffi::OsString>> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH_FILE"));
+        static NO_MESH: AtomicBool = AtomicBool::new(false);
+        static NO_MESH_CHECK: AtomicU64 = AtomicU64::new(0);
+        if let Some(file) = &*NO_MESH_FILE
+            && NO_MESH_CHECK.fetch_add(1, Ordering::Relaxed) % 1024 == 0
+        {
+            NO_MESH.store(std::path::Path::new(file).exists(), Ordering::Relaxed);
+        }
+        let no_mesh = if NO_MESH_FILE.is_some() {
+            NO_MESH.load(Ordering::Relaxed)
+        } else {
+            *NO_MESH_ALWAYS
+        };
+        let emulated_mesh = self.mesh_draw && pipeline.is_emulated_mesh();
+        if self.mesh_draw
+            && (no_mesh
+                || (!self.device.is_ext_mesh_shader_supported() && !emulated_mesh)
+                || (emulated_mesh && is_indirect))
+        {
+            self.report_draw_failure(
+                channel.maxwell3d,
+                if no_mesh {
+                    "EDEN_NX2_NO_MESH"
+                } else if emulated_mesh {
+                    "indirect emulated mesh draw"
+                } else {
+                    "no VK_EXT_mesh_shader"
+                },
+            );
+            self.trace_render_state(channel.maxwell3d, is_indexed, "mesh-skipped", None);
+            return false;
+        }
+        if emulated_mesh && !self.prepare_mesh_emulation(channel.maxwell3d, pipeline, is_indexed) {
+            self.report_draw_failure(channel.maxwell3d, "mesh emulation buffer limit");
+            return false;
+        }
+        // What the next draw's take_reusable_draw compares with: a
+        // break from here on, this draw's own resolve included, ends the delta chain.
+        let draw_serial = nx2_fast_draw::serial();
+        let draw_map_serial = gpu_memory::map_serial(channel.gpu_memory);
+        // SetEngine: the pipeline gets the engine with each call.
+        if self.buffer_cache_runtime.has_vertex_repack_pass() {
+            let dyn_vi = pipeline.has_dynamic_vertex_input();
+            let engine = std::ptr::from_ref::<Maxwell3D>(channel.maxwell3d);
+            let flags = &channel.maxwell3d.dirty.flags;
+            if flags[Dirty::VertexInput as usize]
+                || flags[common_dirty::VertexBuffers as usize]
+                || dyn_vi != self.last_repack_dynamic_input
+                || engine != self.last_repack_engine
+            {
+                self.last_repack_dynamic_input = dyn_vi;
+                self.last_repack_engine = engine;
+                let repack_dirty = self
+                    .buffer_cache_runtime
+                    .set_vertex_repack_layout(channel.maxwell3d.regs(), dyn_vi);
+                if repack_dirty != 0 {
+                    let flags = &mut channel.maxwell3d.dirty.flags;
+                    flags[common_dirty::VertexBuffers as usize] = true;
+                    flags[Dirty::VertexInput as usize] = true;
+                    for binding in 0..32 {
+                        if repack_dirty & (1 << binding) != 0 {
+                            flags[common_dirty::VertexBuffer0 as usize + binding] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let delta_holds = delta_pipeline.is_some()
+            && self.delta_still_holds(channel, draw_serial, draw_map_serial);
+        let verify_views = delta_holds && verify_pipeline == Some(pipeline_ptr);
+        if delta_holds && verify_pipeline.is_some() {
+            self.fast_draw_stats.verified += 1;
+            self.fast_draw_stats.pipeline_mismatches +=
+                u64::from(verify_pipeline != Some(pipeline_ptr));
+        }
+        let path = if delta_holds && verify_pipeline.is_none() {
+            DrawPath::Delta
+        } else {
+            DrawPath::Full
+        };
+        // EDEN_NX2_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
+        let verify_kept = verify_views && delta_holds;
+        self.verify_vertex_input = verify_kept;
+        // Every draw keeps the uniform buffers no write reached since they were streamed.
+        if !self.fast_draw_on && nx2_fast_draw::uniform_delta_enabled() {
+            nx2_fast_draw::take_delta(&mut self.taken_delta);
+        }
+        let delta =
+            (self.fast_draw_on && !self.uniform_writes_lost).then_some(&self.taken_delta);
+        self.buffer_cache.begin_graphics_uniforms(delta);
+        self.uniform_writes_lost = false;
+        self.taken_delta_unconsumed = false;
+        if path == DrawPath::Delta {
+            if !pipelines!(self, channel, pipeline, configure_delta(is_indexed)) {
+                self.report_draw_failure(channel.maxwell3d, "configure failed");
+                self.trace_render_state(channel.maxwell3d, is_indexed, "configure-failed", None);
+                return false;
+            }
+            self.fast_draw_stats.delta += 1;
+        } else {
+            // What the delta draw would have kept: the texture buffer bindings.
+            let kept_bindings = if verify_kept {
+                self.buffer_cache.kept_graphics_bindings_hash(false, false, true)
+            } else {
+                0
+            };
+            if self.fast_draw_on {
+                pipeline.capture_next_delta(verify_kept);
+                nx2_fast_draw::note_handles_read();
+            }
+            if !pipelines!(self, channel, pipeline, configure(is_indexed)) {
+                self.report_draw_failure(channel.maxwell3d, "configure failed");
+                self.trace_render_state(channel.maxwell3d, is_indexed, "configure-failed", None);
+                return false;
+            }
+            if verify_kept && pipeline.delta_mismatch() {
+                self.fast_draw_stats.view_mismatches += 1;
+            }
+            if verify_kept
+                && kept_bindings
+                    != self.buffer_cache.kept_graphics_bindings_hash(false, false, true)
+            {
+                self.fast_draw_stats.binding_mismatches += 1;
+            }
+        }
+        if reuse_start != 0 {
+            let probe_start = now_ns();
+            let class = self.note_draw_reuse(channel.maxwell3d, pipeline, is_indexed);
+            *reuse = (class, path, now_ns() - probe_start);
+        }
+
+        self.trace_pending_cpu_writes(false, pipeline.shader_hashes());
+        let framebuffer = pipeline
+            .draw_framebuffer(&self.texture_cache)
+            .map(|framebuffer| (framebuffer.render_area(), framebuffer.layers()));
+        self.trace_render_state(channel.maxwell3d, is_indexed, "configured", framebuffer);
+        if render_trace::sample_frame(self.render_trace_frame) && self.render_trace_draws <= 2048 {
+            log_info!(
+                "Render trace pipeline: frame={} draw={} hashes={:016x?} dynamic_vertex_input={}",
+                self.render_trace_frame,
+                self.render_trace_draws,
+                pipeline.shader_hashes(),
+                pipeline.has_dynamic_vertex_input()
+            );
+        }
+
+        let early_unlock = !is_indirect;
+        if early_unlock {
+            self.note_work_recorded(false);
+        }
+
+        self.update_dynamic_states(channel, Some(&*pipeline));
+        self.verify_vertex_input = false;
+
+        queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        self.handle_transform_feedback(channel.maxwell3d);
+        let zpass = channel.maxwell3d.regs().zpass_pixel_count_enable != 0;
+        queries!(
+            self,
+            Some(&*channel.maxwell3d),
+            counter_enable(QueryType::ZPassPixelCount64, zpass)
+        );
+        if crate::renderer_vulkan::vk_buffer_arena::BufferArena::checks_vertex_reads()
+            && !self.mesh_draw
+        {
+            pipeline.check_vertex_reads(&self.buffer_cache, &mut self.buffer_cache_runtime);
+        }
+        self.scheduler.trace_graphics_pipeline(pipeline.shader_hashes());
+        self.trace_draw_hashes = (pipeline.shader_hashes()[1], pipeline.shader_hashes()[5]);
+        draw_func(self, channel, pipeline);
+
+        if !early_unlock {
+            self.note_work_recorded(false);
+        }
+        if self.fast_draw_on {
+            self.note_resolved_draw(
+                channel.maxwell3d,
+                pipeline_ptr,
+                is_indexed,
+                is_indirect,
+                draw_serial,
+                draw_map_serial,
+            );
+        }
+        if time_fast_draw {
+            self.fast_draw_stats.prepare_ns[path as usize] += now_ns() - fast_draw_start;
+            self.fast_draw_stats.prepare_draws[path as usize] += 1;
+        }
+        true
+    }
+
+    /// `PipelineCache::CurrentGraphicsPipeline`. A pointer as in C++: the pipeline and the rasterizer's other fields are
+    /// used together.
+    fn current_graphics_pipeline(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+    ) -> Option<*mut GraphicsPipeline> {
+        self.pipeline_cache.current_graphics_pipeline(
+            &self.device_memory,
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            &mut self.descriptor_pool,
+            &mut self.guest_descriptor_queue,
+            &mut self.descriptor_buffer_ring,
+            &mut self.render_pass_cache,
+            &mut self.buffer_cache,
+            &mut self.texture_cache,
+            channel.maxwell3d,
+            channel.gpu_memory,
+            false,
+        )
+    }
+
+    /// `BufferCache::NoteWorkRecorded`
+    fn note_work_recorded(&mut self, dispatch: bool) {
+        buffers!(self, note_work_recorded(dispatch));
+    }
+
+    /// Returns whether the draw was recorded or had nothing to record.
+    pub fn draw(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        is_indexed: bool,
+        instance_count: u32,
+    ) -> bool {
+        {
+            // A draw's first and count can come from memory a skipped (rejected) compute program
+            // should have written. Past 16M vertices they are garbage: building the quad index
+            // buffer for one threw out of the GPU thread and ended the process, and indexed ones read far out of bounds.
+            const MAX_VERTICES: u64 = 1 << 24;
+            let state = &channel.maxwell3d.draw_manager.draw_state;
+            let (first, count) = if is_indexed {
+                (u64::from(state.index_buffer.first), u64::from(state.index_buffer.count))
+            } else {
+                (u64::from(state.vertex_buffer.first), u64::from(state.vertex_buffer.count))
+            };
+            if first + count > MAX_VERTICES {
+                static SKIPPED: AtomicU64 = AtomicU64::new(0);
+                if SKIPPED.fetch_add(1, Ordering::Relaxed) < 16 {
+                    log_warning!(
+                        "Draw skipped: {} {} from {} (vertex/index count past {})",
+                        count,
+                        if is_indexed { "indices" } else { "vertices" },
+                        first,
+                        MAX_VERTICES
+                    );
+                }
+                return true;
+            }
+        }
+        // A direct draw with no vertices, or no instances outside task/mesh pipelines, records
+        // nothing. Skip it before the pipeline, buffer and descriptor work: dirty state, deferred
+        // clears and query counter toggles stay pending for the next recorded draw, clear or render
+        // pass end, which apply them before anything can observe them. With transform feedback on
+        // the draw goes through, since its counters are begun and closed around draws.
+        let draw_params = make_draw_params(
+            &channel.maxwell3d.draw_manager.draw_state,
+            instance_count,
+            is_indexed,
+        );
+        if channel.maxwell3d.regs().transform_feedback_enabled == 0
+            && (draw_params.num_vertices == 0
+                || (instance_count == 0
+                    && self.current_graphics_pipeline(channel).is_some_and(|pipeline| {
+                        // SAFETY: the pipeline cache just gave it out and owns it.
+                        !unsafe { &*pipeline }.is_mesh_pipeline()
+                    })))
+        {
+            if crate::query_cache::frame_trace::enabled() {
+                self.trace_draws += 1;
+                self.trace_zero_direct += 1;
+            }
+            return true;
+        }
+        self.prepare_draw(
+            channel,
+            is_indexed,
+            |this, channel, pipeline| {
+                if render_trace::sample_frame(this.render_trace_frame)
+                    && this.render_trace_draws <= 2048
+                {
+                    log_info!(
+                        "Render trace direct: frame={} draw={} count={} instances={} first_index={} \
+                         base_vertex={} base_instance={} mesh={}",
+                        this.render_trace_frame,
+                        this.render_trace_draws,
+                        draw_params.num_vertices,
+                        draw_params.num_instances,
+                        draw_params.first_index,
+                        draw_params.base_vertex,
+                        draw_params.base_instance,
+                        this.mesh_draw
+                    );
+                }
+
+                if crate::query_cache::frame_trace::enabled()
+                    && (draw_params.num_vertices == 0
+                        || (!this.mesh_draw && draw_params.num_instances == 0))
+                {
+                    this.trace_zero_direct += 1;
+                }
+
+                if pipeline.is_emulated_mesh() {
+                    pipelines!(this, channel, pipeline, record_mesh_emulation_draw());
+                    return;
+                }
+                if this.mesh_draw {
+                    let groups = draw_params.num_vertices;
+                    let worker = this.scheduler.worker_state();
+                    this.scheduler.record(move |cmdbuf| {
+                        if worker.graphics_pipeline_missing() {
+                            return;
+                        }
+                        cmdbuf.draw_mesh_tasks_ext(groups, 1, 1);
+                    });
+                    return;
+                }
+                record_direct_draw(&mut this.scheduler, draw_params, this.trace_draw_hashes);
+            },
+            false,
+        )
+    }
+
+    fn trace_draw_failure(&mut self, maxwell3d: &Maxwell3D, reason: &str) {
+        if !crate::query_cache::frame_trace::enabled() {
+            return;
+        }
+        self.trace_skipped += 1;
+        let details = self.trace_failure_details;
+        self.trace_failure_details += 1;
+        if details >= 4 {
+            return;
+        }
+        let regs = maxwell3d.regs();
+        let stages: [GPUVAddr; 6] = std::array::from_fn(|i| {
+            if maxwell3d.is_shader_config_enabled(i) {
+                let reserved = &regs.pipelines[i].reserved;
+                (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1])
+            } else {
+                0
+            }
+        });
+        log_info!(
+            "DKB draw skipped frame={} reason={} stages[0..5]={:#x?} rt0={:#x} {}x{}",
+            self.trace_frame,
+            reason,
+            stages,
+            regs.rt[0].address(),
+            regs.rt[0].width,
+            regs.rt[0].height
+        );
+    }
+
+    pub fn draw_texture(&mut self, channel: &mut ChannelInfo<'_>) {
+        self.flush_work(channel.maxwell3d, false);
+
+        self.texture_cache_runtime.end_depth_feedback();
+        textures!(
+            self,
+            synchronize_descriptors(channel.maxwell3d, channel.kepler_compute, channel.gpu_memory, false)
+        );
+        textures!(self, update_render_targets(channel.maxwell3d, channel.gpu_memory, false, 1, 0));
+
+        self.update_dynamic_states(channel, None);
+
+        queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        let zpass = channel.maxwell3d.regs().zpass_pixel_count_enable != 0;
+        queries!(
+            self,
+            Some(&*channel.maxwell3d),
+            counter_enable(QueryType::ZPassPixelCount64, zpass)
+        );
+        let draw_texture_state = channel.maxwell3d.draw_manager.draw_texture_state;
+        let sampler = textures!(
+            self,
+            get_sampler_id(
+                channel.maxwell3d,
+                channel.kepler_compute,
+                channel.gpu_memory,
+                draw_texture_state.src_sampler,
+                false
+            )
+        );
+        let texture_id = textures!(
+            self,
+            get_image_view_index(channel.maxwell3d, channel.gpu_memory, draw_texture_state.src_texture)
+        );
+        let framebuffer_id = textures!(self, get_framebuffer(0xff));
+
+        // The resolution scale is 1, so ScaleSrc and ScaleDst are only the conversion.
+        let point = |x: f32, y: f32| vk::Offset2D { x: x as i32, y: y as i32 };
+        let dst_region = [
+            point(draw_texture_state.dst_x0, draw_texture_state.dst_y0),
+            point(draw_texture_state.dst_x1, draw_texture_state.dst_y1),
+        ];
+        let src_region = [
+            point(draw_texture_state.src_x0, draw_texture_state.src_y0),
+            point(draw_texture_state.src_x1, draw_texture_state.src_y1),
+        ];
+        let sampler = self.texture_cache.get_sampler(sampler).handle();
+        let texture = self.texture_cache.get_image_view(texture_id);
+        let src_size = texture.size;
+        let (render_target, image_handle) = (texture.render_target(), texture.image_handle());
+        if render_target == vk::ImageView::null() || image_handle == vk::Image::null() {
+            // A source view whose creation failed has no handle: the blit would write a null image
+            // into its combined image sampler.
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                log_warning!(
+                    "Draw skipped (texture source has no view): {}x{}",
+                    src_size.width,
+                    src_size.height
+                );
+            }
+            return;
+        }
+        self.blit_image.blit_color(
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            &mut self.descriptor_pool,
+            self.texture_cache.framebuffer(framebuffer_id),
+            render_target,
+            image_handle,
+            sampler,
+            dst_region,
+            src_region,
+            src_size,
+        );
+    }
+
+    /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
+    ///
+    /// A 1-layer depth target bound with a 3D color target limits the framebuffer to one layer, so
+    /// vkCmdClearAttachments can't reach the target's other slices. Those slices are zeroed by copying
+    /// zeros into the clear's rectangle of exactly the slices the clear names; the rest of the volume
+    /// keeps its contents. The rectangle can be smaller than the target: in handheld mode the game
+    /// clears a 48-wide fog volume through a 64-wide render target.
+    fn clear_volume_slices(
+        &mut self,
+        regs: &Regs,
+        framebuffer_layers: u32,
+        framebuffer_render_area: vk::Extent2D,
+        first_slice: u32,
+        slice_count: u32,
+    ) -> bool {
+        let clear_surface = regs.clear_surface;
+        let target_index = clear_surface.rt() as usize;
+        let color_buffer_ids = &self.texture_cache.get_render_targets().color_buffer_ids;
+        // Depth and stencil clears take the normal path, so only a colour-only clear qualifies.
+        if target_index >= color_buffer_ids.len() || clear_surface.z() != 0 || clear_surface.s() != 0
+        {
+            return false;
+        }
+        let view_id = color_buffer_ids[target_index];
+        let depth = regs.rt[target_index].depth();
+        if !view_id.is_valid() || depth <= framebuffer_layers || first_slice >= depth {
+            return false;
+        }
+        let view = self.texture_cache.get_image_view(view_id);
+        let is_volume =
+            view.flags.contains(crate::texture_cache::image_view_base::ImageViewFlagBits::Slice);
+        let clears_all_channels = clear_surface.r() != 0
+            && clear_surface.g() != 0
+            && clear_surface.b() != 0
+            && clear_surface.a() != 0;
+        let clears_to_zero = regs.clear_color.iter().all(|value| *value == 0.0);
+        if !is_volume || !clears_all_channels || !clears_to_zero {
+            return false;
+        }
+        let rect = volume_clear_rect(regs, framebuffer_render_area, view.size);
+        if rect.extent.width == 0 || rect.extent.height == 0 {
+            return true;
+        }
+        let vk::Extent2D { width, height } = rect.extent;
+        // The host image can use a wider format than the guest's (B10G11R11 falls back to
+        // R16G16B16A16): size the zeros for the widest color texel, 16 bytes.
+        const WIDEST_TEXEL_BYTES: usize = 16;
+        let slice_bytes = width as usize * height as usize * WIDEST_TEXEL_BYTES;
+        let count = slice_count.min(depth - first_slice);
+        let image = view.image_handle();
+        let level = view.range.base.level as u32;
+        // The clear's slices count from the view's first slice.
+        let base_slice = view.range.base.layer as u32;
+        let mut zeros = self.staging_pool.request(
+            &self.memory_allocator,
+            &mut self.scheduler,
+            slice_bytes,
+            MemoryUsage::Upload,
+            false,
+        );
+        zeros.mapped_span_mut()[..slice_bytes].fill(0);
+        let (buffer, offset) = (zeros.buffer, zeros.offset);
+        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.record(move |cmdbuf| {
+            // Earlier passes may still be reading or writing the volume.
+            let clear_waits = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            cmdbuf.pipeline_barrier_memory(
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &clear_waits,
+            );
+            for slice in first_slice..first_slice + count {
+                let zero_slice = vk::BufferImageCopy {
+                    buffer_offset: offset,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: level,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D {
+                        x: rect.offset.x,
+                        y: rect.offset.y,
+                        z: (base_slice + slice) as i32,
+                    },
+                    image_extent: vk::Extent3D { width, height, depth: 1 },
+                };
+                cmdbuf.copy_buffer_to_image(
+                    buffer,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &[zero_slice],
+                );
+            }
+            let clear_finished = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            cmdbuf.pipeline_barrier_memory(
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &clear_finished,
+            );
+        });
+        true
+    }
+}
+
+/// Clears.
+impl RasterizerVulkan {
+    pub fn clear(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
+        self.flush_work(channel.maxwell3d, false);
+        self.flush_caching(channel);
+        self.clear_impl(channel, layer_count);
+        self.zero_buffers_under_clear(channel);
+    }
+
+    /// Zeroes the storage buffers under the whole-surface zero clear clear_impl just recorded.
+    fn zero_buffers_under_clear(&mut self, channel: &mut ChannelInfo<'_>) {
+        // A render target clear lands in its image only. A game that zeroes memory it then reads as
+        // storage buffers through such a clear would read stale bytes there.
+        // As a DMA clear (MaxwellDMA::Launch): the buffers over the range, then guest memory, so a
+        // buffer made or synced there later reads the zeros too.
+        if let Some((address, size)) = self.pending_zero_clear.take() {
+            AccelerateDMA::buffer_clear(self, channel, address, size / 4, 0);
+            self.zero_clear_bytes.resize(size as usize, 0);
+            for (device, bytes) in
+                gpu_memory::get_submapped_device_range(channel.gpu_memory, address, size)
+            {
+                self.device_memory.write_block_unsafe(device, &self.zero_clear_bytes[..bytes]);
+            }
+        }
+    }
+
+    fn clear_impl(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
+        let clear_surface = channel.maxwell3d.regs().clear_surface;
+        let use_color = clear_surface.r() != 0
+            || clear_surface.g() != 0
+            || clear_surface.b() != 0
+            || clear_surface.a() != 0;
+        let use_depth = clear_surface.z() != 0;
+        let use_stencil = clear_surface.s() != 0;
+        if !use_color && !use_depth && !use_stencil {
+            return;
+        }
+
+        self.texture_cache_runtime.end_depth_feedback();
+        textures!(
+            self,
+            update_render_targets(channel.maxwell3d, channel.gpu_memory, true, layer_count, 0)
+        );
+        let regs = channel.maxwell3d.regs();
+        let mut framebuffer_id = textures!(self, get_framebuffer(0xff));
+        // An unrelated attachment can shrink the Vulkan render area. Fast Fusion leaves a
+        // 128x128 cubemap depth target bound when it clears the full-size lighting target.
+        let slot = clear_surface.rt() as usize;
+        {
+            let targets = self.texture_cache.get_render_targets();
+            let target_size = targets.size;
+            let render_area = self.texture_cache.framebuffer(framebuffer_id).render_area();
+            if use_color
+                && !use_depth
+                && !use_stencil
+                && targets.color_buffer_ids.get(slot).is_some_and(|id| id.is_valid())
+                && (render_area.width < target_size.width || render_area.height < target_size.height)
+            {
+                framebuffer_id = textures!(self, get_color_clear_framebuffer(slot as u32));
+            }
+        }
+        let framebuffer = self.texture_cache.framebuffer(framebuffer_id);
+        let render_area = framebuffer.render_area();
+        let framebuffer_layers = framebuffer.layers();
+        let has_aspect_depth_bit = framebuffer.has_aspect_depth_bit();
+        let has_aspect_stencil_bit = framebuffer.has_aspect_stencil_bit();
+        // The framebuffer packs its views, but the subpass lists colour attachments by guest slot, with
+        // unused slots in between: in-pass clears name the guest slot.
+        let color_attachment = framebuffer.color_attachment(slot);
+        let has_aspect_color_bit = framebuffer.has_aspect_color_bit(slot);
+        let base_array_layer = clear_surface.layer();
+        let clear_layers =
+            get_framebuffer_clear_layers(base_array_layer, layer_count, framebuffer_layers);
+        if self.clear_volume_slices(
+            regs,
+            framebuffer_layers,
+            render_area,
+            base_array_layer,
+            layer_count,
+        ) {
+            return;
+        }
+        if clear_layers.count == 0 {
+            return;
+        }
+
+        const ENABLE_DEFERRED_CLEAR: bool = true;
+        let color_full_channels = clear_surface.r() != 0
+            && clear_surface.g() != 0
+            && clear_surface.b() != 0
+            && clear_surface.a() != 0;
+        let stencil_partial = use_stencil
+            && has_aspect_stencil_bit
+            && regs.stencil_front_mask != 0xFF
+            && regs.stencil_front_mask != 0;
+        let ds_used = use_depth || use_stencil;
+        let ds_deferrable = !ds_used
+            || ((!has_aspect_depth_bit || use_depth)
+                && (!has_aspect_stencil_bit || use_stencil)
+                && !stencil_partial);
+        let (up_scale, down_shift) = (1, 0);
+        let default_scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: i32::MAX as u32, height: i32::MAX as u32 },
+        };
+        let use_scissor = regs.clear_control.use_scissor() != 0;
+        let mut clear_rect = vk::ClearRect {
+            rect: if use_scissor {
+                get_scissor_state(regs, 0, up_scale, down_shift)
+            } else {
+                default_scissor
+            },
+            base_array_layer,
+            layer_count: clear_layers.count,
+        };
+        let clamp_axis = |offset: &mut i32, extent: &mut u32, limit: u32| {
+            if *extent == 0 {
+                *offset = if limit == 0 { 0 } else { (*offset).clamp(0, limit as i32) };
+                return;
+            }
+            if *offset < 0 {
+                let shrink = (*extent).min(offset.unsigned_abs());
+                *extent -= shrink;
+                *offset = 0;
+            }
+            if limit == 0 {
+                *extent = 0;
+                *offset = 0;
+                return;
+            }
+            if *offset >= limit as i32 {
+                *offset = limit as i32;
+                *extent = 0;
+                return;
+            }
+            let end_coord = *offset as u64 + u64::from(*extent);
+            if end_coord > u64::from(limit) {
+                *extent = limit - *offset as u32;
+            }
+        };
+        {
+            let rect = &mut clear_rect.rect;
+            clamp_axis(&mut rect.offset.x, &mut rect.extent.width, render_area.width);
+            clamp_axis(&mut rect.offset.y, &mut rect.extent.height, render_area.height);
+            if rect.extent.width == 0 || rect.extent.height == 0 {
+                return;
+            }
+        }
+
+        if render_trace::sample_frame(self.render_trace_frame) {
+            let clears = self.render_trace_clears;
+            self.render_trace_clears += 1;
+            if clears < 2048 {
+                log_info!(
+                    "Render trace clear: frame={} color={} depth={} stencil={} color_target={} \
+                     color_address={:#x} depth_address={:#x} depth_value={} base_layer={} layers={} \
+                     framebuffer_layers={} rect=({},{} {}x{})",
+                    self.render_trace_frame,
+                    use_color,
+                    use_depth,
+                    use_stencil,
+                    slot,
+                    regs.rt.get(slot).map_or(0, |rt| rt.address()),
+                    regs.zeta.address(),
+                    regs.clear_depth,
+                    clear_rect.base_array_layer,
+                    clear_rect.layer_count,
+                    framebuffer_layers,
+                    clear_rect.rect.offset.x,
+                    clear_rect.rect.offset.y,
+                    clear_rect.rect.extent.width,
+                    clear_rect.rect.extent.height
+                );
+            }
+        }
+
+        let clear_covers_render_area = clear_rect.rect.offset.x == 0
+            && clear_rect.rect.offset.y == 0
+            && clear_rect.rect.extent.width >= render_area.width
+            && clear_rect.rect.extent.height >= render_area.height;
+        let can_defer_clear = ENABLE_DEFERRED_CLEAR
+            && (!use_scissor || clear_covers_render_area)
+            && clear_layers.covers_all_layers
+            && !self.scheduler.is_render_pass_active()
+            && (!use_color || color_full_channels)
+            && ds_deferrable;
+        if !can_defer_clear {
+            self.scheduler.request_renderpass(
+                &mut self.state_tracker,
+                self.texture_cache.framebuffer(framebuffer_id),
+            );
+        }
+
+        queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        // Deferred load-op clears have no render pass yet. Starting a query here
+        // would begin it outside the pass and end it inside the next draw's pass.
+        let zpass = !can_defer_clear && regs.zpass_pixel_count_enable != 0;
+        queries!(
+            self,
+            Some(&*channel.maxwell3d),
+            counter_enable(QueryType::ZPassPixelCount64, zpass)
+        );
+        self.update_viewports_state(channel.maxwell3d);
+        let regs = channel.maxwell3d.regs();
+
+        let dst_region = [
+            clear_rect.rect.offset,
+            vk::Offset2D {
+                x: clear_rect.rect.offset.x + clear_rect.rect.extent.width as i32,
+                y: clear_rect.rect.offset.y + clear_rect.rect.extent.height as i32,
+            },
+        ];
+        if use_color && color_attachment.is_some() && has_aspect_color_bit {
+            let rt = &regs.rt[slot];
+            let format = surface::pixel_format_from_render_target_format(rt.format);
+            let is_integer = surface::is_pixel_format_integer(format);
+            let is_signed = surface::is_pixel_format_signed_integer(format);
+            let int_size = surface::pixel_component_size_bits_integer(format) as u64;
+            // The words of the VkClearColorValue, whichever type they are of.
+            let clear_words: [u32; 4] = std::array::from_fn(|i| {
+                let value = regs.clear_color[i];
+                if !is_integer {
+                    value.to_bits()
+                } else if !is_signed {
+                    ((int_size << 1) as f32 * value) as u32
+                } else {
+                    (((int_size as i64 - 1) << 1) as f32 * (value - 0.5)) as i32 as u32
+                }
+            });
+            let clear_value =
+                vk::ClearValue { color: vk::ClearColorValue { uint32: clear_words } };
+
+            if color_full_channels {
+                if can_defer_clear {
+                    // Deferred clears are keyed by guest slot: their load-op mask and values are read
+                    // per slot of the render pass key.
+                    self.scheduler.defer_color_clear(
+                        &mut self.state_tracker,
+                        self.texture_cache.framebuffer(framebuffer_id),
+                        slot as u32,
+                        clear_value,
+                    );
+                } else {
+                    self.scheduler.record(move |cmdbuf| {
+                        let attachment = vk::ClearAttachment {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            color_attachment: slot as u32,
+                            clear_value,
+                        };
+                        cmdbuf.clear_attachments(&[attachment], &[clear_rect]);
+                    });
+                }
+            } else {
+                let color_mask = (clear_surface.r()
+                    | clear_surface.g() << 1
+                    | clear_surface.b() << 2
+                    | clear_surface.a() << 3) as u8;
+                self.blit_image.clear_color(
+                    &mut self.scheduler,
+                    &mut self.state_tracker,
+                    &mut self.descriptor_pool,
+                    self.texture_cache.framebuffer(framebuffer_id),
+                    slot as u32,
+                    color_mask,
+                    &regs.clear_color,
+                    dst_region,
+                );
+            }
+            let zero_bits = clear_words.iter().all(|bits| *bits == 0);
+            // The image clear stops at the render area, which a smaller attachment bound with the
+            // target also narrows.
+            let whole_surface = clear_covers_target(regs, rt.width, rt.height)
+                && render_area_covers_target(
+                    render_area.width,
+                    render_area.height,
+                    rt.width,
+                    rt.height,
+                    up_scale,
+                    down_shift,
+                )
+                && clear_layers.count == 1
+                && framebuffer_layers == 1;
+            // Skip while host conditional rendering is active: the predicate lives on the GPU, so
+            // mirroring on the CPU / buffer_clear would zero guest memory even if the clear is skipped.
+            if color_full_channels
+                && zero_bits
+                && whole_surface
+                && rt.address() != 0
+                && !self.query_cache_runtime.is_host_conditional_rendering_set()
+            {
+                let info = crate::texture_cache::image_info::ImageInfo::from_render_target(
+                    rt,
+                    regs.anti_alias_samples_mode,
+                );
+                let size = texture_util::calculate_guest_size_in_bytes(&info) as u64;
+                // dma_clear and write_block_unsafe translate the range as one span of device memory.
+                if texture_util::guest_bytes_are_pixels(&info)
+                    && gpu_memory::max_continuous_range(
+                        channel.gpu_memory,
+                        rt.address(),
+                        size as usize,
+                    ) as u64
+                        == size
+                {
+                    self.pending_zero_clear = Some((rt.address(), size));
+                }
+            }
+        }
+
+        if !use_depth && !use_stencil {
+            return;
+        }
+        let mut aspect_flags = vk::ImageAspectFlags::empty();
+        if use_depth && has_aspect_depth_bit {
+            aspect_flags |= vk::ImageAspectFlags::DEPTH;
+        }
+        if use_stencil && has_aspect_stencil_bit {
+            aspect_flags |= vk::ImageAspectFlags::STENCIL;
+        }
+        if aspect_flags.is_empty() {
+            return;
+        }
+
+        let clear_depth = regs.clear_depth;
+        let clear_stencil = regs.clear_stencil as u32;
+        if stencil_partial {
+            self.blit_image.clear_depth_stencil(
+                &mut self.scheduler,
+                &mut self.state_tracker,
+                &mut self.descriptor_pool,
+                self.texture_cache.framebuffer(framebuffer_id),
+                use_depth,
+                clear_depth,
+                regs.stencil_front_mask as u8,
+                clear_stencil,
+                regs.stencil_front_func_mask,
+                dst_region,
+            );
+            return;
+        }
+        let ds_value = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue { depth: clear_depth, stencil: clear_stencil },
+        };
+        if can_defer_clear {
+            self.scheduler.defer_depth_stencil_clear(
+                &mut self.state_tracker,
+                self.texture_cache.framebuffer(framebuffer_id),
+                ds_value,
+            );
+        } else {
+            self.scheduler.record(move |cmdbuf| {
+                let attachment = vk::ClearAttachment {
+                    aspect_mask: aspect_flags,
+                    color_attachment: 0,
+                    clear_value: ds_value,
+                };
+                cmdbuf.clear_attachments(&[attachment], &[clear_rect]);
+            });
+        }
+    }
+
+    fn collect_compute_storage_writes(&self, writes: &mut ComputeStorageWrites) {
+        writes.clear();
+        self.buffer_cache.for_each_written_compute_storage_buffer(
+            |buffer, offset, device_addr, gpu_addr, size, exact_size| {
+                writes.push(ComputeStorageWrite {
+                    buffer: buffer.handle(),
+                    buffer_offset: offset,
+                    device_addr,
+                    gpu_addr,
+                    size,
+                    exact_size,
+                });
+            },
+        );
+    }
+
+    fn prepare_compute_storage_writes(
+        &mut self,
+        gpu_memory: &mut dyn EngineState,
+        writes: &ComputeStorageWrites,
+    ) -> bool {
+        let mut recorded = false;
+        for write in writes {
+            if textures!(
+                self,
+                prepare_compute_storage_write(
+                    gpu_memory,
+                    write.buffer,
+                    write.buffer_offset,
+                    write.device_addr,
+                    write.gpu_addr,
+                    write.size,
+                    write.exact_size,
+                )
+            ) {
+                recorded = true;
+            }
+        }
+        recorded
+    }
+
+    fn sync_compute_storage_writes(
+        &mut self,
+        gpu_memory: &mut dyn EngineState,
+        writes: &ComputeStorageWrites,
+    ) {
+        for write in writes {
+            textures!(
+                self,
+                sync_compute_storage_write(
+                    gpu_memory,
+                    write.buffer,
+                    write.buffer_offset,
+                    write.device_addr,
+                    write.gpu_addr,
+                    write.size,
+                    write.exact_size,
+                )
+            );
+        }
+    }
+}
+
+/// A pointer that a recorded command takes to the worker.
+#[derive(Clone, Copy)]
+struct Recorded<T>(*const T);
+
+// SAFETY: the pipeline cache keeps a pipeline until the commands that name it were recorded, as in C++, and the worker only
+// reads what no longer changes once the pipeline is built.
+unsafe impl<T> Send for Recorded<T> {}
+
+impl<T> Recorded<T> {
+    fn get(&self) -> &T {
+        // SAFETY: see above.
+        unsafe { &*self.0 }
+    }
+}
+
+/// Compute, queries and the list slots.
+impl RasterizerVulkan {
+    pub fn dispatch_compute(&mut self, channel: &mut ChannelInfo<'_>) {
+        self.flush_work(channel.maxwell3d, true);
+        self.flush_caching(channel);
+
+        let mut native_key = 0;
+        let pipeline = self.pipeline_cache.current_compute_pipeline(
+            &self.device_memory,
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            &mut self.descriptor_pool,
+            &mut self.guest_descriptor_queue,
+            &mut self.descriptor_buffer_ring,
+            &mut self.render_pass_cache,
+            &mut self.buffer_cache,
+            &mut self.texture_cache,
+            channel.kepler_compute,
+            channel.gpu_memory,
+            &mut native_key,
+        );
+        let Some(pipeline) = pipeline else {
+            assert!(
+                !channel.kepler_compute.is_native_mode(),
+                "Native compute pipeline unavailable"
+            );
+            return;
+        };
+        self.texture_cache_runtime.end_depth_feedback();
+        self.buffer_cache.nx2_collect_list_copies(true);
+        let mut byte_addressed_shadow = None;
+        self.dispatch_compute_impl(channel, pipeline, &mut byte_addressed_shadow);
+        self.buffer_cache.nx2_collect_list_copies(false);
+        if let Some(shadow) = byte_addressed_shadow {
+            self.texture_cache_runtime.retire_byte_addressed_shadow(&self.scheduler, &shadow);
+        }
+    }
+
+    fn dispatch_compute_impl(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        pipeline: *mut ComputePipeline,
+        byte_addressed_shadow: &mut Option<ByteAddressedShadow>,
+    ) {
+        let recorded = Recorded(pipeline.cast_const());
+        // SAFETY: the pipeline cache owns the pipeline in a box of its own and evicts pipelines only in `tick_frame`.
+        let pipeline = unsafe { &mut *pipeline };
+        let indirect_address = channel.kepler_compute.get_indirect_compute_address();
+        let list_slot = channel.kepler_compute.get_indirect_list_slot();
+        let defer_bind = pipeline.has_written_storage_buffers();
+        let mut deferred_bind: Option<BindCommand> = None;
+        match pipeline.configure(
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            &mut self.buffer_cache,
+            &mut self.buffer_cache_runtime,
+            &mut self.texture_cache,
+            &mut self.texture_cache_runtime,
+            &self.memory_allocator,
+            &mut self.staging_pool,
+            &mut self.blit_image,
+            &mut self.descriptor_pool,
+            &mut self.guest_descriptor_queue,
+            &mut self.compute_pass_descriptor_queue,
+            &mut self.descriptor_buffer_ring,
+            &mut self.render_pass_cache,
+            channel,
+            &mut self.pipeline_cache,
+            byte_addressed_shadow,
+            if defer_bind { Some(&mut deferred_bind) } else { None },
+        ) {
+            ConfigureResult::Ready => {}
+            ConfigureResult::Failed => {
+                assert!(
+                    !channel.kepler_compute.is_native_mode(),
+                    "Native compute resources unavailable"
+                );
+                return;
+            }
+            ConfigureResult::Skipped => return,
+        }
+        let mut written_storage_buffers = ComputeStorageWrites::new();
+        self.collect_compute_storage_writes(&mut written_storage_buffers);
+        let shader_hash = pipeline.shader_hash();
+        self.trace_pending_cpu_writes(true, &[shader_hash]);
+
+        let shadow = byte_addressed_shadow.clone();
+        if let Some(list_slot) = list_slot {
+            // The grid is GPU-written list words (Nx2ListIndirect): the host GPU copied them into the
+            // slot at the list's place, and dispatches from there.
+            let slots = self.buffer_cache_runtime.nx2_slots();
+            if !slots.held(list_slot) {
+                log_error!("Nx2 list slot {} dispatched without a hold", list_slot);
+                return;
+            }
+            let (indirect_buffer, indirect_offset) = slots.dispatch_arguments(list_slot);
+            self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+            self.scheduler.note_compute_writes();
+            let prepared_storage =
+                self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+            self.scheduler.trace_compute_pipeline(shader_hash);
+            let worker = self.scheduler.worker_state();
+            self.scheduler.record(move |cmdbuf| {
+                record_dispatch_barrier(cmdbuf);
+                if let Some(bind) = &mut deferred_bind {
+                    bind(cmdbuf);
+                }
+                if !recorded.get().is_bound() {
+                    return;
+                }
+                if let Some(shadow) = &shadow {
+                    TextureCacheRuntime::copy_byte_addressed_shadow(cmdbuf, shadow, false);
+                }
+                worker.trace_gpu_work(cmdbuf, shader_hash, 0, [0; 3], || {
+                    cmdbuf.dispatch_indirect(indirect_buffer, indirect_offset);
+                });
+                if let Some(shadow) = &shadow {
+                    TextureCacheRuntime::copy_byte_addressed_shadow(cmdbuf, shadow, true);
+                }
+            });
+            self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
+            return;
+        }
+        if let Some(indirect_address) = indirect_address {
+            // DispatchIndirect
+            let (buffer, offset) = obtain_indirect_buffer(
+                &mut self.buffer_cache,
+                &mut buffer_runtime!(self),
+                channel.gpu_memory,
+                indirect_address,
+            );
+            let indirect_buffer = self.buffer_cache.get_buffer(buffer).handle();
+            let indirect_offset = u64::from(offset);
+            self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+            self.scheduler.note_compute_writes();
+            let prepared_storage =
+                self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+            self.scheduler.trace_compute_pipeline(shader_hash);
+            let worker = self.scheduler.worker_state();
+            self.scheduler.record(move |cmdbuf| {
+                record_dispatch_barrier(cmdbuf);
+                if let Some(bind) = &mut deferred_bind {
+                    bind(cmdbuf);
+                }
+                if !recorded.get().is_bound() {
+                    return;
+                }
+                worker.trace_gpu_work(cmdbuf, shader_hash, 0, [0; 3], || {
+                    cmdbuf.dispatch_indirect(indirect_buffer, indirect_offset);
+                });
+            });
+            self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
+            return;
+        }
+        let qmd = &channel.kepler_compute.launch_description;
+        let dim = [qmd.grid_dim_x(), qmd.grid_dim_y(), qmd.grid_dim_z()];
+        let max_dim = self.device.get_max_compute_work_group_count();
+        if dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2] {
+            return;
+        }
+        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.note_compute_writes();
+        let prepared_storage =
+            self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+        self.scheduler.trace_compute_pipeline(shader_hash);
+        let worker = self.scheduler.worker_state();
+        self.scheduler.record(move |cmdbuf| {
+            record_dispatch_barrier(cmdbuf);
+            if let Some(bind) = &mut deferred_bind {
+                bind(cmdbuf);
+            }
+            if !recorded.get().is_bound() {
+                return;
+            }
+            if let Some(shadow) = &shadow {
+                TextureCacheRuntime::copy_byte_addressed_shadow(cmdbuf, shadow, false);
+            }
+            worker.trace_gpu_work(cmdbuf, shader_hash, 0, dim, || {
+                cmdbuf.dispatch(dim[0], dim[1], dim[2]);
+            });
+            if let Some(shadow) = &shadow {
+                TextureCacheRuntime::copy_byte_addressed_shadow(cmdbuf, shadow, true);
+            }
+        });
+        self.finish_dispatch(channel, &written_storage_buffers, prepared_storage);
+    }
+
+    /// The end of each kind of dispatch.
+    fn finish_dispatch(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        written_storage_buffers: &ComputeStorageWrites,
+        prepared_storage: bool,
+    ) {
+        self.sync_compute_storage_writes(channel.gpu_memory, written_storage_buffers);
+        if prepared_storage {
+            self.scheduler.invalidate_state(&mut self.state_tracker);
+        }
+        self.note_work_recorded(true);
+        self.submit_nx2_list_copies();
+    }
+
+    pub fn reset_counter(&mut self, maxwell3d: &Maxwell3D, query_type: QueryType) {
+        match query_type {
+            QueryType::ZPassPixelCount64
+            | QueryType::StreamingByteCount
+            | QueryType::StreamingPrimitivesSucceeded
+            | QueryType::VtgPrimitivesOut => {
+                queries!(self, Some(maxwell3d), counter_reset(query_type));
+            }
+            _ => log_info!("Unimplemented counter reset={:?}", query_type),
+        }
+    }
+
+    pub fn query(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_addr: GPUVAddr,
+        query_type: QueryType,
+        flags: QueryPropertiesFlags,
+        payload: u32,
+        subreport: u32,
+    ) {
+        // Reports and semaphore releases reach guest memory the CPU may wait on.
+        nx2_fast_draw::note_sync();
+        QueryCache::counter_report(
+            self,
+            channel.maxwell3d,
+            channel.gpu_memory,
+            gpu_addr,
+            query_type,
+            flags,
+            payload,
+            subreport,
+        );
+    }
+
+    pub fn bind_graphics_uniform_buffer(
+        &mut self,
+        gpu_memory: &dyn EngineState,
+        stage: usize,
+        index: u32,
+        gpu_addr: GPUVAddr,
+        size: u32,
+    ) {
+        self.buffer_cache.bind_graphics_uniform_buffer(gpu_memory, stage, index, gpu_addr, size);
+    }
+
+    pub fn disable_graphics_uniform_buffer(&mut self, stage: usize, index: u32) {
+        self.buffer_cache.disable_graphics_uniform_buffer(stage, index);
+    }
+
+    pub fn flush_all(&mut self) {}
+
+    /// Switch 2: records and submits the copies of command-list pages asked for by
+    /// read_gpu_written_command_list that the work just recorded wrote.
+    fn submit_nx2_list_copies(&mut self) {
+        // Batched like fences (defer_flush): one submission per dispatch was ~6,000 a second in Hyrule
+        // Warriors: Age of Imprisonment fights.
+        let tick = self.scheduler.current_tick();
+        if buffers!(self, nx2_copy_list_pages(tick, true)) && !self.scheduler.defer_flush() {
+            self.scheduler.flush(&mut self.state_tracker);
+        }
+    }
+
+    pub fn read_gpu_written_command_list(
+        &mut self,
+        addr: DAddr,
+        out: &mut [u8],
+        past_sync: bool,
+        pending_tick: Option<&mut u64>,
+    ) -> GpuWrittenList {
+        match buffers!(self, nx2_read_list_copy(addr, out, past_sync, pending_tick)) {
+            Nx2ListRead::Copied => GpuWrittenList::Copied,
+            Nx2ListRead::Synced => GpuWrittenList::Synced,
+            Nx2ListRead::NeedsSync => GpuWrittenList::NeedsSync,
+            Nx2ListRead::Pending => GpuWrittenList::Pending,
+            Nx2ListRead::Unknown => GpuWrittenList::Unknown,
+        }
+    }
+
+    pub fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
+        if self.scheduler.is_free(tick) {
+            return true;
+        }
+        self.scheduler.get_master_semaphore().refresh();
+        self.scheduler.is_free(tick)
+    }
+
+    pub fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
+        self.buffer_cache.nx2_note_list_synced(page);
+    }
+
+    #[must_use]
+    pub fn nx2_list_slots_supported(&self) -> bool {
+        // A direct dispatch skips a grid over the device's limits; an indirect one must not get one.
+        // The slot's height and depth are 16 bits, and a width over 31 bits is no culling result.
+        let max_dim = self.device.get_max_compute_work_group_count();
+        // MoltenVK reports 2^30 groups here, its placeholder for a limit Metal does not define.
+        let min_width: u32 = if self.device.is_molten_vk() { 0x4000_0000 } else { 0x7fff_ffff };
+        let fits = max_dim[0] >= min_width && max_dim[1] >= 0xffff && max_dim[2] >= 0xffff;
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !fits && !LOGGED.swap(true, Ordering::Relaxed) {
+            log_warning!(
+                "Nx2 list indirect off: the device dispatches at most {}x{}x{} groups",
+                max_dim[0],
+                max_dim[1],
+                max_dim[2]
+            );
+        }
+        fits
+    }
+
+    pub fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
+        self.buffer_cache_runtime.nx2_slots().acquire()
+    }
+
+    pub fn nx2_release_list_slot(&mut self, slot: u32) {
+        self.buffer_cache_runtime.nx2_slots().release(slot);
+    }
+
+    pub fn nx2_snapshot_list_words(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        device_addr: DAddr,
+        count: u32,
+        slot: u32,
+    ) {
+        // The words as GPU work sent before the list left them: the buffer cache's, its CPU writes
+        // applied (as a dispatch reading them finds them).
+        self.flush_caching(channel);
+        let bytes = count * 4;
+        let (buffer, offset) = buffers!(
+            self,
+            obtain_cpu_buffer(
+                device_addr,
+                bytes,
+                ObtainBufferSynchronize::FullSynchronize,
+                ObtainBufferOperation::DoNothing,
+            )
+        );
+        // As obtain_indirect_buffer: a later upload of the words must not be reordered ahead of the
+        // copy.
+        self.buffer_cache.slot_buffers[buffer].mark_usage(
+            &mut buffer_runtime!(self),
+            u64::from(offset),
+            u64::from(bytes),
+        );
+        let handle = self.buffer_cache.get_buffer(buffer).handle();
+        self.buffer_cache_runtime.nx2_slots().snapshot(
+            &self.memory_allocator,
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            handle,
+            u64::from(offset),
+            count,
+            slot,
+        );
+    }
+
+    pub fn nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) {
+        for (address, value, real) in
+            self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler)
+        {
+            self.nx2_land_owed_word(address, value, real);
+        }
+        let guest_word = self.device_memory.read_u32(device_addr);
+        let owed = self.buffer_cache_runtime.nx2_slots().note_owed(
+            &self.memory_allocator,
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            device_addr,
+            value,
+            guest_word,
+        );
+        if owed {
+            // A guest CPU read of the word before it lands takes the trap, and get_flush_area lands it.
+            self.device_memory.arm_read_traps(device_addr, 4);
+        }
+    }
+
+    /// Writes one GPU-written list word into guest memory if its placeholder is still there, and
+    /// tells the caches (the slots' land callback).
+    fn nx2_land_owed_word(&mut self, device_addr: DAddr, value: u32, real: u32) -> bool {
+        if !land_owed_word(&self.device_memory, device_addr, value, real) {
+            return false;
+        }
+        // The caches learn of it as of the inline upload that wrote the placeholder.
+        self.invalidate_inline_data(&[(device_addr, 4)]);
+        true
+    }
+
+    /// `Nx2ListSlots::LandRange` with that callback.
+    fn nx2_land_range(&mut self, addr: DAddr, size: u64, reader: OwedReader) {
+        let landed = self.buffer_cache_runtime.nx2_slots().land_range(
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            addr,
+            size,
+            reader,
+        );
+        for (address, value, real) in landed {
+            self.nx2_land_owed_word(address, value, real);
+        }
+    }
+
+    pub fn nx2_note_inline_qmd_grid(&mut self, device_addr: DAddr, x: u32, y: u32, z: u32) {
+        self.buffer_cache_runtime.nx2_slots().note_inline_qmd_grid(device_addr, x, y, z);
+    }
+
+    pub fn nx2_read_list_slots(&mut self, slots: &[u32], words: &mut [u32]) {
+        self.buffer_cache_runtime.nx2_slots().read(
+            &self.memory_allocator,
+            &mut self.scheduler,
+            &mut self.state_tracker,
+            slots,
+            words,
+        );
+    }
+
+    pub fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
+        self.invalidate_gpu_cache();
+        buffers!(self, nx2_flush_list_pages(pages));
+    }
+}
+
+/// Guest memory: what is flushed and invalidated.
+impl RasterizerVulkan {
+    pub fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        if which.contains(CacheType::BUFFER_CACHE) {
+            // A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect).
+            self.nx2_land_range(addr, size, OwedReader::Flush);
+        }
+        if which.intersects(CacheType::TEXTURE_CACHE | CacheType::BUFFER_CACHE) {
+            // CPU writes into GPU-written memory are only collected when they happen. Apply them
+            // first, or the download writes the stale GPU copy over them.
+            self.invalidate_gpu_cache();
+        }
+        if which.contains(CacheType::TEXTURE_CACHE) {
+            textures!(self, download_memory(addr, size));
+        }
+        if which.contains(CacheType::BUFFER_CACHE) {
+            buffers!(self, download_memory(addr, size));
+        }
+        if which.contains(CacheType::QUERY_CACHE) {
+            self.flush_queries(addr, size);
+        }
+    }
+
+    /// `QueryCache::FlushRegion`, with the fences it asks to be released.
+    fn flush_queries(&mut self, addr: DAddr, size: u64) {
+        if queries!(self, None, flush_region(addr, size)) {
+            self.release_fences(true);
+        }
+    }
+
+    pub fn flush_region_for_read(&mut self, addr: DAddr, size: u64) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        // As flush_region, but the buffer cache doesn't wait for the host GPU here (Scheduler::finish):
+        // the reading thread does, in finish_read. GPU-written list words owed
+        // there land at once (Nx2ListIndirect, get_flush_area), which waits here.
+        self.nx2_land_range(addr, size, OwedReader::CpuRead);
+        self.invalidate_gpu_cache();
+        textures!(self, download_memory(addr, size));
+        buffers!(self, download_memory_for_read(addr, size));
+        self.flush_queries(addr, size);
+    }
+
+    pub fn finish_read(&mut self, addr: DAddr, size: u64) {
+        buffers!(self, finish_read_downloads(addr, size));
+    }
+
+    /// Notes in the buffer cache a query report the host GPU still has to finish, unless its page
+    /// is one the guest never read back; returns whether it did. finish_report ends it.
+    pub fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {
+        // A report per draw (Ocarina of Time's occlusion counts), rarely on a page the guest reads
+        // back.
+        if !self.buffer_cache.may_be_read_back_page(addr) {
+            return false;
+        }
+        self.buffer_cache.note_report_pending(addr, size)
+    }
+
+    pub fn finish_report(&mut self, addr: DAddr, size: u64) {
+        self.buffer_cache.finish_report(addr, size);
+    }
+
+    #[must_use]
+    pub fn gpu_written_image_ranges(&mut self, ranges: &[(DAddr, u64)]) -> Vec<(DAddr, u64)> {
+        let mut written = Vec::new();
+        for &(addr, size) in ranges {
+            if self.texture_cache.page_filter.any(addr, size)
+                && self.texture_cache.is_region_gpu_modified(addr, size)
+            {
+                written.push((addr, size));
+            }
+        }
+        written
+    }
+
+    pub fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
+        // GPU-written list words owed there land in guest memory at the flush (Nx2ListIndirect).
+        if which.contains(CacheType::BUFFER_CACHE) && self.buffer_cache_runtime.nx2_owes(addr, size)
+        {
+            return true;
+        }
+        if which.contains(CacheType::BUFFER_CACHE)
+            && nx2_may_be_gpu_written(addr, size)
+            && self.buffer_cache.is_region_gpu_modified(addr, size)
+        {
+            return true;
+        }
+        if which.contains(CacheType::TEXTURE_CACHE) {
+            return self.texture_cache.is_region_gpu_modified(addr, size);
+        }
+        false
+    }
+
+    pub fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
+        self.query_cache.is_region_gpu_modified(&mut self.query_cache_runtime, addr, size)
+    }
+
+    pub fn holds_queries(&mut self, addr: DAddr, size: u64) -> bool {
+        self.query_cache.holds_queries(addr, size)
+    }
+
+    pub fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
+        self.texture_cache.page_filter.any(addr, size) || self.query_cache.holds_queries(addr, size)
+    }
+
+    pub fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {
+        // Pages no image was ever registered on, and Switch 2 pages the GPU never wrote,
+        // get the clean area the caches would return without a look into them.
+        let start_address = align_down(addr, DEVICE_PAGESIZE as usize);
+        let end_address = align_up(addr + size, DEVICE_PAGESIZE as usize);
+        // GPU-written list words owed on these pages land in guest memory first (flush_region_for_read):
+        // the core keeps the area it gets, so later reads in it would not ask again.
+        let owed_size = end_address - start_address;
+        if self.buffer_cache_runtime.nx2_owes(start_address, owed_size) {
+            if self.texture_cache.page_filter.any(start_address, owed_size) {
+                self.texture_cache.forget_read_traps(start_address, owed_size);
+            }
+            self.buffer_cache.forget_read_traps(start_address, owed_size);
+            return RasterizerDownloadArea {
+                start_address,
+                end_address,
+                preemtive: false,
+                in_flight: false,
+            };
+        }
+        let texture_area = if self.texture_cache.page_filter.any(addr, size) {
+            self.texture_cache.get_flush_area(addr, size)
+        } else {
+            None
+        };
+        if let Some(area) = texture_area {
+            // The core disarmed the read's pages before asking, and skips later reads in this area,
+            // even through another device alias of those pages. The buffer cache arms only pages it
+            // doesn't count as armed, so it must forget the whole area.
+            self.buffer_cache
+                .forget_read_traps(area.start_address, area.end_address - area.start_address);
+            return area;
+        }
+        if self.buffer_cache.flushes_on_cpu_read()
+            && nx2_may_be_gpu_written(addr, size)
+            && let Some(area) = buffers!(self, get_flush_area(addr, size))
+        {
+            return area;
+        }
+        RasterizerDownloadArea { start_address, end_address, preemtive: true, in_flight: false }
+    }
+
+    pub fn prepare_region_write(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        if addr == 0 || size == 0 || !which.contains(CacheType::BUFFER_CACHE) {
+            return;
+        }
+        // MemoryManager landed the read downloads here just before (finish_read) and writes guest memory
+        // next.
+        self.buffer_cache.clear_replaced_download(addr, size);
+    }
+
+    pub fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        if which.contains(CacheType::TEXTURE_CACHE) {
+            textures!(self, write_memory(addr, size));
+        }
+        if which.contains(CacheType::BUFFER_CACHE) {
+            // Engine/host backing writes never fault through fastmem; keep tracked pages tracked.
+            buffers!(self, write_memory(addr, size, true, true, false));
+        }
+        if which.contains(CacheType::QUERY_CACHE) {
+            self.query_cache.invalidate_region(&mut self.query_cache_runtime, addr, size);
+        }
+        if which.contains(CacheType::SHADER_CACHE) {
+            self.pipeline_cache.invalidate_region(addr, size);
+        }
+    }
+
+    pub fn inner_invalidation(&mut self, sequences: &[(DAddr, usize)]) {
+        self.invalidate_cached_writes(sequences, false, true);
+    }
+
+    pub fn invalidate_inline_data(&mut self, sequences: &[(DAddr, usize)]) {
+        self.invalidate_cached_writes(sequences, false, false);
+    }
+
+    pub fn invalidate_constant_buffer_data(&mut self, sequences: &[(DAddr, usize)]) {
+        self.invalidate_cached_writes(sequences, true, true);
+    }
+
+    fn invalidate_cached_writes(
+        &mut self,
+        sequences: &[(DAddr, usize)],
+        constant_buffer_data: bool,
+        allow_skip: bool,
+    ) {
+        // The GPU's own cached writes (constant buffer data, every draw): most land where no image,
+        // query or shader was ever registered, which page_filter tells without a look into the caches.
+        let any = |filter: &PageFilter| {
+            sequences.iter().any(|&(addr, size)| filter.any(addr, size as u64))
+        };
+        // Even with skip_cpu_inner_invalidation: engines writing images in software (DMA pitch to
+        // block linear copies of decoded video frames) reach the texture cache only through here.
+        if any(&self.texture_cache.page_filter) {
+            for &(addr, size) in sequences {
+                textures!(self, write_memory(addr, size as u64));
+            }
+        }
+        if allow_skip && SKIP_CPU_INNER_INVALIDATION {
+            return;
+        }
+        // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
+        // pages stay CPU-modified, and uniform keeps learn of the write from the draw's fast draw
+        // delta (BufferCache::constant_data_reaches_buffers).
+        let applied: Vec<(DAddr, u64)> = sequences
+            .iter()
+            .map(|&(addr, size)| (addr, size as u64))
+            .filter(|&(addr, size)| {
+                !constant_buffer_data || self.buffer_cache.constant_data_reaches_buffers(addr, size)
+            })
+            .collect();
+        if !applied.is_empty() {
+            // As on_cache_invalidations: out of the GPU-written ranges first.
+            self.buffer_cache.claim_cpu_writes(&applied);
+            for &(addr, size) in &applied {
+                buffers!(self, write_memory(addr, size, true, true, false));
+            }
+        }
+        if any(&self.query_cache.page_filter) {
+            for &(addr, size) in sequences {
+                self.query_cache.invalidate_region(
+                    &mut self.query_cache_runtime,
+                    addr,
+                    size as u64,
+                );
+            }
+        }
+        if any(&self.pipeline_cache.page_filter) {
+            self.pipeline_cache.invalidate_regions(sequences);
+        }
+    }
+
+    /// The writes of the guest's cores to pages the caches hold: what each write trap does in C++, before the command that
+    /// may read them.
+    pub fn note_cpu_writes(&mut self) {
+        while let Some(range) = self.gpu.next_written(&self.device_memory) {
+            let collect = self.on_cpu_write(range.0, range.1);
+            self.gpu.noted_written(range, collect);
+        }
+    }
+
+    pub fn on_cpu_write(&mut self, addr: DAddr, size: u64) -> bool {
+        debug_assert!(addr != 0 || size != 0);
+        if buffers!(self, on_cpu_write(addr, size)) {
+            return true;
+        }
+        // Pages no image was ever registered on hold no image or stale page to update, as in
+        // get_flush_area.
+        if self.texture_cache.page_filter.any(addr, size) {
+            textures!(self, write_memory(addr, size));
+        }
+        self.pipeline_cache.invalidate_region(addr, size);
+        false
+    }
+
+    pub fn on_cache_invalidations(&mut self, ranges: &[(DAddr, u64)]) {
+        let valid = |range: &&(DAddr, u64)| range.0 != 0 && range.1 != 0;
+        for &(addr, size) in ranges.iter().filter(valid) {
+            textures!(self, write_memory(addr, size));
+        }
+        // Out of the GPU-written ranges first: applying one write downloads the GPU's bytes
+        // elsewhere on its pages (write_memory), which would write over the next collected write.
+        self.buffer_cache.claim_cpu_writes(ranges);
+        for &(addr, size) in ranges.iter().filter(valid) {
+            // Collected HLE/host writes never faulted fastmem; keep tracked pages tracked.
+            buffers!(self, write_memory(addr, size, true, true, true));
+        }
+        for &(addr, size) in ranges.iter().filter(valid) {
+            self.pipeline_cache.invalidate_region(addr, size);
+        }
+    }
+
+    pub fn on_cache_invalidation(&mut self, addr: DAddr, size: u64) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        textures!(self, write_memory(addr, size));
+        buffers!(self, write_memory(addr, size, true, false, false));
+        self.pipeline_cache.invalidate_region(addr, size);
+    }
+
+    pub fn try_cache_invalidation(&mut self, addr: DAddr, size: u64) -> bool {
+        if addr == 0 || size == 0 {
+            return true;
+        }
+        // write_memory downloads GPU-written bytes elsewhere on the written pages, which only the
+        // GPU thread may do: leave those pages to the fallback.
+        let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+        let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
+        if self.buffer_cache.is_region_gpu_modified(page_begin, page_end - page_begin) {
+            return false;
+        }
+        textures!(self, write_memory(addr, size));
+        buffers!(self, write_memory(addr, size, true, false, false));
+        self.pipeline_cache.invalidate_region(addr, size);
+        true
+    }
+
+    /// With `GPU::InvalidateGPUCache` and `ApplyCollectedWrites`, which it calls.
+    pub fn invalidate_gpu_cache(&mut self) {
+        self.note_cpu_writes();
+        let writes = self.gpu.gather();
+        if writes.is_empty() {
+            return;
+        }
+        // Gathered writes stay pending (for_each_pending_cpu_write) until they are applied: a
+        // download written to guest memory meanwhile would
+        // otherwise write the GPU's older bytes over them.
+        self.on_cache_invalidations(&writes);
+        self.gpu.applied(&writes);
+    }
+
+    pub fn unmap_memory(&mut self, addr: DAddr, size: u64) {
+        textures!(self, unmap_memory(addr, size));
+        buffers!(self, write_memory(addr, size, false, false, false));
+        self.pipeline_cache.on_cache_invalidation(addr, size);
+    }
+
+    pub fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
+        textures!(self, unmap_gpu_memory(as_id, addr, size as usize));
+        self.buffer_cache.unmap_gpu_memory(as_id, addr, size as usize);
+    }
+}
+
+/// `Settings::values.skip_cpu_inner_invalidation` without `keep_cpu_inner_invalidation`, at its default.
+const SKIP_CPU_INNER_INVALIDATION: bool = false;
+
+/// Fences and barriers.
+impl RasterizerVulkan {
+    pub fn signal_fence(&mut self, func: Operation) {
+        nx2_fast_draw::note_sync();
+        FenceManager::signal_fence(self, func);
+    }
+
+    pub fn sync_operation(&mut self, func: Operation) {
+        nx2_fast_draw::note_sync();
+        self.fence_manager.sync_operation(func);
+    }
+
+    /// `func` is what `SignalSyncPoint` does with its syncpoint once the fence has passed: the syncpoints are the front's.
+    pub fn signal_sync_point(&mut self, func: Operation) {
+        nx2_fast_draw::note_sync();
+        FenceManager::signal_fence(self, func);
+    }
+
+    pub fn signal_reference(&mut self) {
+        nx2_fast_draw::note_sync();
+        FenceManager::signal_reference(self);
+    }
+
+    pub fn release_fences(&mut self, force: bool) {
+        FenceManager::wait_pending_fences(self, force);
+    }
+
+    pub fn kick_pending_fences(&mut self) {
+        FenceManager::kick_pending_fences(self);
+    }
+
+    pub fn flush_query_results(&mut self, addr: DAddr, size: u64) {
+        if addr == 0 || size == 0 || !queries!(self, None, semi_flush_region(addr, size)) {
+            return;
+        }
+        // C++ waits for an operation queued behind the pending report writes, which the fencing thread runs. That thread
+        // needs the rasterizer that this one holds, so the fences up to it are waited for and run here.
+        self.fence_manager.sync_operation(Box::new(|_| {}));
+        FenceManager::signal_fence(self, Box::new(|_| {}));
+        self.scheduler.flush_deferred(&mut self.state_tracker);
+        FenceManager::wait_pending_fences(self, true);
+    }
+
+    pub fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        self.flush_region(addr, size, which);
+        self.invalidate_region(addr, size, which);
+    }
+
+    pub fn wait_for_idle(&mut self) {
+        // Everything but wait pixel operations. This intentionally includes FRAGMENT_SHADER_BIT because
+        // fragment shaders can still write storage buffers.
+        let mut flags = vk::PipelineStageFlags::DRAW_INDIRECT
+            | vk::PipelineStageFlags::VERTEX_INPUT
+            | vk::PipelineStageFlags::VERTEX_SHADER
+            | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
+            | vk::PipelineStageFlags::GEOMETRY_SHADER
+            | vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::COMPUTE_SHADER
+            | vk::PipelineStageFlags::TRANSFER;
+        if self.device.is_ext_transform_feedback_supported() {
+            flags |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+        }
+
+        static DEFER_CLEAN_WFI: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("EDEN_NX2_DEFER_WFI").is_none_or(|value| value != "0")
+        });
+
+        let molten_defer = self.device.is_molten_vk() && self.scheduler.is_render_pass_active();
+        let synced_queries = queries!(self, None, notify_wfi(!molten_defer));
+
+        // Inside an active render pass with no storage/XFB writes and no synced queries, only the
+        // pass's color/depth attachments were written. Deferring via fragment_barrier keeps the pass
+        // open unless a subsequent draw samples an active render target; end_render_pass emits full
+        // image barriers when the pass closes.
+        let clean_rp_defer = *DEFER_CLEAN_WFI
+            && !synced_queries
+            && self.scheduler.is_render_pass_active()
+            && !self.scheduler.render_pass_has_stores()
+            && !self.scheduler.render_pass_used_xfb();
+
+        if molten_defer || clean_rp_defer {
+            self.scheduler.defer_fragment_barrier();
+            FenceManager::signal_ordering(self);
+            return;
+        }
+        let dst_stage = if synced_queries {
+            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST
+        } else {
+            vk::PipelineStageFlags::ALL_COMMANDS
+        };
+        self.scheduler.request_outside_render_pass_operation_context(&mut self.state_tracker);
+        self.scheduler.record(move |cmdbuf| {
+            // Later work waits for the earlier work and sees its writes.
+            let wfi_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            cmdbuf.pipeline_barrier_memory(
+                flags,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &wfi_barrier,
+            );
+        });
+        FenceManager::signal_ordering(self);
+    }
+
+    pub fn fragment_barrier(&mut self) {
+        // The next draw breaks the render pass only if it reads what this one wrote.
+        self.scheduler.defer_fragment_barrier();
+    }
+
+    /// Empty in C++ as well.
+    pub fn tiled_cache_barrier(&mut self) {}
+
+    pub fn flush_commands(&mut self) {
+        if self.draw_counter == 0 && !self.pending_native_work {
+            return;
+        }
+        self.draw_counter = 0;
+        self.pending_native_work = false;
+        // A fence with a download is submitted by InnerFence::queue, and signal_fence then comes here
+        // with nothing recorded since.
+        if !self.scheduler.recorded_since_submit() {
+            Scheduler::count_skipped_flush();
+            return;
+        }
+        // Fences with downloads or queries come here right after queueing. Batched like the fences
+        // themselves.
+        if !self.scheduler.defer_flush() {
+            self.scheduler.flush(&mut self.state_tracker);
+        }
+    }
+
+    fn trace_render_state(
+        &mut self,
+        maxwell3d: &Maxwell3D,
+        is_indexed: bool,
+        outcome: &str,
+        framebuffer: Option<(vk::Extent2D, u32)>,
+    ) {
+        if !render_trace::sample_frame(self.render_trace_frame) {
+            return;
+        }
+        let draws = self.render_trace_draws;
+        self.render_trace_draws += 1;
+        if draws >= 2048 {
+            if self.render_trace_draws == 2049 {
+                log_info!("Render trace frame={} truncated after 2048 draws", self.render_trace_frame);
+            }
+            return;
+        }
+        let regs = maxwell3d.regs();
+        let draw = &maxwell3d.draw_manager.draw_state;
+        let mut shaders = [0_u64; 6];
+        let mut stages = 0_u32;
+        for (stage, shader) in shaders.iter_mut().enumerate() {
+            let reserved = &regs.pipelines[stage].reserved;
+            *shader = (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1]);
+            stages |= u32::from(maxwell3d.is_shader_config_enabled(stage)) << stage;
+        }
+        let (extent, layers) = framebuffer.unwrap_or_default();
+        log_info!(
+            "Render trace frame={} draw={} outcome={} indexed={} stages={:#x} shaders={:x?} \
+             guest_count={} guest_instances={} framebuffer={}x{} layers={}",
+            self.render_trace_frame,
+            self.render_trace_draws,
+            outcome,
+            is_indexed,
+            stages,
+            shaders,
+            if is_indexed { draw.index_buffer.count } else { draw.vertex_buffer.count },
+            draw.instance_count,
+            extent.width,
+            extent.height,
+            layers
+        );
+        log_info!(
+            "Render trace targets: color={:#x} {}x{} layers={} format={:#x} depth={:#x} {}x{} \
+             layers={} format={:#x} enabled={} clip={}x{}",
+            regs.rt[0].address(),
+            regs.rt[0].width,
+            regs.rt[0].height,
+            regs.rt[0].depth(),
+            regs.rt[0].format.0,
+            regs.zeta.address(),
+            regs.zeta_size.width,
+            regs.zeta_size.height,
+            regs.zeta_size.depth(),
+            regs.zeta.format.0,
+            regs.zeta_enable,
+            regs.surface_clip.width(),
+            regs.surface_clip.height()
+        );
+        let viewport = &regs.viewport_transform[0];
+        let scissor = &regs.scissor_test[0];
+        log_info!(
+            "Render trace tests: raster={} depth_test={} depth_write={} depth_func={} cull={} \
+             face={} alpha={} func={} ref={} color_mask={:#x} viewport_scale=({},{},{}) \
+             translate=({},{},{}) scissor={} {}..{} {}..{}",
+            regs.rasterize_enable,
+            regs.depth_test_enable,
+            regs.depth_write_enabled,
+            regs.depth_test_func.0,
+            regs.gl_cull_test_enabled,
+            regs.gl_cull_face.0,
+            regs.alpha_test_enabled,
+            regs.alpha_test_func.0,
+            regs.alpha_test_ref,
+            regs.color_mask[0].raw,
+            viewport.scale_x,
+            viewport.scale_y,
+            viewport.scale_z,
+            viewport.translate_x,
+            viewport.translate_y,
+            viewport.translate_z,
+            scissor.enable,
+            scissor.min_x(),
+            scissor.max_x(),
+            scissor.min_y(),
+            scissor.max_y()
+        );
+        for (binding, stream) in regs.vertex_streams.iter().enumerate() {
+            if stream.is_enabled() {
+                log_info!(
+                    "Render trace vertex: binding={} address={:#x} limit={:#x} stride={} \
+                     frequency={} repacked={}",
+                    binding,
+                    stream.address(),
+                    regs.vertex_stream_limits[binding].address(),
+                    stream.stride(),
+                    stream.frequency,
+                    self.buffer_cache_runtime.is_vertex_repacked(binding as u32)
+                );
+            }
+        }
+        if is_indexed {
+            log_info!(
+                "Render trace index: address={:#x} limit={:#x} format={} first={}",
+                regs.index_buffer.start_address(),
+                regs.index_buffer.end_address(),
+                regs.index_buffer.format.0,
+                draw.index_buffer.first
+            );
+        }
+        log_info!(
+            "Render trace condition: address={:#x} mode={} override={}",
+            regs.render_enable.address(),
+            regs.render_enable.mode.0,
+            regs.render_enable_override.0
+        );
+    }
+
+    /// Logs, with EDEN_NX2_PENDING_WRITE_TRACE set, the draw or dispatch's buffers that overlap CPU
+    /// writes still held back.
+    fn trace_pending_cpu_writes(&self, compute: bool, shader_hashes: &[u64]) {
+        // Guest CPU writes into GPU-written buffer memory are collected, and applied to the host
+        // buffers only at the next fence or cache invalidation. A hit here reads the older bytes.
+        static ENABLED: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_PENDING_WRITE_TRACE").is_some());
+        if !*ENABLED {
+            return;
+        }
+        const MAX_LINES: u64 = 100_000;
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        self.buffer_cache.for_each_bound_buffer(
+            compute,
+            &mut |stage: u32, storage, index, written, binding, bound_size, _, _| {
+                if LINES.load(Ordering::Relaxed) > MAX_LINES
+                    || !self.gpu.has_pending_cpu_writes(
+                        &self.device_memory,
+                        binding.device_addr,
+                        u64::from(bound_size),
+                    )
+                {
+                    return;
+                }
+                if LINES.fetch_add(1, Ordering::Relaxed) + 1 > MAX_LINES {
+                    log_info!("Pending write trace stopped after {} lines", MAX_LINES);
+                    return;
+                }
+                let program = if compute { 0 } else { stage as usize + 1 };
+                log_info!(
+                    "Pending CPU write frame={} {} shader={:016x} stage={} {}[{}]{} addr={:#x} \
+                     device={:#x} size={:#x}",
+                    self.render_trace_frame,
+                    if compute { "dispatch" } else { "draw" },
+                    shader_hashes.get(program).copied().unwrap_or(0),
+                    stage,
+                    if storage { "ssbo" } else { "cbuf" },
+                    index,
+                    if written { " written" } else { "" },
+                    binding.gpu_addr,
+                    binding.device_addr,
+                    bound_size
+                );
+            },
+        );
+    }
+}
+
+/// EDEN_NX2_INLINE_DEFER=0: invalidate every cache at once (for comparisons).
+fn inline_defers() -> bool {
+    static DEFER: LazyLock<bool> =
+        LazyLock::new(|| env_first("EDEN_NX2_INLINE_DEFER").is_none_or(|first| first != b'0'));
+    *DEFER
+}
+
+/// `FramebufferTextureInfo` (`vk_blit_screen.h`)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FramebufferTextureInfo {
+    pub image: vk::Image,
+    pub image_view: vk::ImageView,
+    pub width: u32,
+    pub height: u32,
+    pub scaled_width: u32,
+    pub scaled_height: u32,
+}
+
+/// Frames, and what the engines ask the renderer to do in place of guest memory.
+impl RasterizerVulkan {
+    fn tick_frame_render(&mut self) {
+        self.render_trace_frame += 1;
+        self.render_trace_draws = 0;
+        self.render_trace_clears = 0;
+        if crate::query_cache::frame_trace::enabled() {
+            let now = Instant::now();
+            self.trace_window_frames += 1;
+            if self.trace_sample_frame {
+                log_info!(
+                    "DKB draws through_frame={} frames={} attempts={} skipped={} zero_direct={} \
+                     attempts_per_frame={:.1} zero_direct_per_frame={:.1} (totals since previous \
+                     line)",
+                    self.trace_frame,
+                    self.trace_window_frames,
+                    self.trace_draws,
+                    self.trace_skipped,
+                    self.trace_zero_direct,
+                    self.trace_draws as f64 / self.trace_window_frames as f64,
+                    self.trace_zero_direct as f64 / self.trace_window_frames as f64
+                );
+                self.trace_draws = 0;
+                self.trace_skipped = 0;
+                self.trace_zero_direct = 0;
+                self.trace_window_frames = 0;
+                self.trace_failure_details = 0;
+                self.trace_rate.next = Some(now + Duration::from_secs(1));
+            }
+            self.trace_frame += 1;
+            self.trace_sample_frame = self.trace_frame < 4 || self.trace_rate.ready(now);
+        }
+        ComputePipeline::tick_upscaler_trace();
+        self.draw_counter = 0;
+        self.pending_native_work = false;
+        self.guest_descriptor_queue.tick_frame();
+        self.compute_pass_descriptor_queue.tick_frame();
+        self.descriptor_buffer_ring.tick_frame();
+        self.fence_manager.tick_frame();
+        self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
+        textures!(self, tick_frame());
+    }
+
+    fn tick_frame_back_full(&mut self) {
+        for (address, value, real) in
+            self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler)
+        {
+            self.nx2_land_owed_word(address, value, real);
+        }
+        if self.fast_draw_on {
+            self.report_fast_draws();
+            nx2_fast_draw::break_(Reason::Frame, 0);
+        }
+        if draw_reuse_probe_enabled() {
+            self.tick_draw_reuse();
+        }
+        self.pipeline_cache.tick_frame(&mut self.scheduler, true);
+        buffers!(self, tick_frame());
+    }
+
+    pub fn tick_frame(&mut self) {
+        self.tick_frame_render();
+        self.tick_frame_back_full();
+    }
+
+    pub fn accelerate_conditional_rendering(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
+        self.flush_caching(channel);
+        queries!(
+            self,
+            Some(&*channel.maxwell3d),
+            accelerate_host_conditional_rendering(&*channel.gpu_memory)
+        )
+    }
+
+    #[must_use]
+    pub fn has_draw_transform_feedback(&self) -> bool {
+        self.device.is_transform_feedback_draw_supported()
+    }
+
+    pub fn accelerate_surface_copy(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        src: &fermi::Surface,
+        dst: &fermi::Surface,
+        copy_config: &fermi::Config,
+    ) -> bool {
+        textures!(self, blit_image(channel.gpu_memory, dst, src, copy_config))
+    }
+
+    fn trace_inline_to_memory(address: GPUVAddr, memory: &[u8]) {
+        static WATCH: LazyLock<u64> = LazyLock::new(|| {
+            std::env::var("EDEN_NX2_SEM_WATCH").ok().map_or(0, |value| {
+                u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0)
+            })
+        });
+        if *WATCH != 0 && address < *WATCH + 16 && address + memory.len() as u64 > *WATCH {
+            let first_word =
+                memory.first_chunk::<4>().map_or(0, |bytes| u32::from_le_bytes(*bytes));
+            log_info!(
+                "Semaphore watch: inline write {:#x} size {} first word {:#x}",
+                address,
+                memory.len(),
+                first_word
+            );
+        }
+    }
+
+    /// The buffer cache's part of an inline write, guest memory written already. Whether it uploaded the write into
+    /// GPU-written buffer data.
+    fn inline_buffer_half(&mut self, cpu_addr: DAddr, memory: &[u8], defer: bool) -> bool {
+        // InlineMemory uploads only into GPU-written buffer data, and Nx2NoteListHostWrite acts only
+        // on command list pages and kept words (GPU-written too). Every range the buffer cache records
+        // as GPU-written marks its pages in G_NX2_GPU_WRITTEN_PAGES first, on
+        // this thread, and the bits never clear. So when no written page has either mark this
+        // changes nothing (jpkto/Lichii 7a5e5357cb).
+        let copy_size = memory.len() as u64;
+        let page_begin = align_down(cpu_addr, DEVICE_PAGESIZE as usize);
+        let page_end = align_up(cpu_addr + copy_size, DEVICE_PAGESIZE as usize);
+        let reaches_list_page = || {
+            copy_size != 0
+                && G_NX2_HAS_COMMAND_LIST_PAGES.load(Ordering::Relaxed)
+                && (page_begin..page_end)
+                    .step_by(1 << crate::buffer_cache::nx2::NX2_WRITTEN_PAGE_BITS)
+                    .any(nx2_is_command_list_page)
+        };
+        if defer
+            && !nx2_may_be_gpu_written(page_begin, page_end - page_begin)
+            && !reaches_list_page()
+        {
+            return false;
+        }
+        // Guest memory has the words now: a command list copy of the page no longer does.
+        self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
+        let uploaded = buffers!(self, inline_memory(cpu_addr, copy_size, memory));
+        if !uploaded && !defer {
+            buffers!(self, write_memory(cpu_addr, copy_size, true, false, false));
+        }
+        uploaded
+    }
+
+    pub fn accelerate_inline_to_memory(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        // Each device-contiguous piece, and each unmapped gap, on its own: inline_to_memory_piece
+        // translates the start only.
+        let mut pieces = Vec::new();
+        let mut offset = 0;
+        if split_inline_write(channel.gpu_memory, address, memory, |piece_address, piece| {
+            pieces.push((piece_address, offset, piece.len()));
+            offset += piece.len();
+        }) {
+            for (piece_address, offset, size) in pieces {
+                self.inline_to_memory_piece(channel, piece_address, &memory[offset..offset + size]);
+            }
+            return;
+        }
+        self.inline_to_memory_piece(channel, address, memory);
+    }
+
+    fn inline_to_memory_piece(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        static INLINE_TRACE_ACTIVE: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_SEM_WATCH").is_some());
+        if *INLINE_TRACE_ACTIVE {
+            Self::trace_inline_to_memory(address, memory);
+        }
+        // C++ gives an address that nothing is mapped at to MemoryManager::WriteBlock, which writes the parts that are
+        // mapped: split_inline_write gives none that starts in a gap and ends outside of it.
+        if let Some(cpu_addr) = gpu_memory::gpu_to_cpu_address(channel.gpu_memory, address) {
+            self.inline_to_device_memory(cpu_addr, memory);
+        }
+    }
+
+    /// The rest of `InlineToMemoryPiece`, from the translated address on.
+    pub fn inline_to_device_memory(&mut self, cpu_addr: DAddr, memory: &[u8]) {
+        let copy_size = memory.len() as u64;
+        self.device_memory.write_block_unsafe(cpu_addr, memory);
+        let defer = inline_defers();
+        let uploaded = self.inline_buffer_half(cpu_addr, memory, defer);
+        // Pending query results must not land over the new words later: drop them now.
+        self.query_cache.invalidate_region(&mut self.query_cache_runtime, cpu_addr, copy_size);
+        if !uploaded && defer {
+            // Title 1 makes thousands of small inline writes between draws (~10% of the GPU
+            // thread invalidating every cache for each). Guest memory is written; the buffer,
+            // texture and shader caches see the merged ranges at the next flush_caching, which runs
+            // before anything of theirs is used. Writes into GPU-written buffer data were uploaded
+            // in place above, as before.
+            match self.accumulated_invalidations.last_mut() {
+                Some((begin, size)) if *begin + *size as u64 == cpu_addr => *size += memory.len(),
+                _ => self.accumulated_invalidations.push((cpu_addr, memory.len())),
+            }
+            return;
+        }
+        textures!(self, write_memory(cpu_addr, copy_size));
+        self.pipeline_cache.invalidate_region(cpu_addr, copy_size);
+    }
+
+    pub fn accelerate_display(
+        &mut self,
+        config: &FramebufferConfig,
+        framebuffer_addr: DAddr,
+        pixel_stride: u32,
+    ) -> Option<FramebufferTextureInfo> {
+        if framebuffer_addr == 0 {
+            return None;
+        }
+        let image_view = textures!(self, try_find_framebuffer_image_view(config, framebuffer_addr));
+        static DISPLAY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+        static FRAME_CAPTURE: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NATIVE_FRAME_CAPTURE").is_some());
+        if *FRAME_CAPTURE && DISPLAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 64 {
+            log_info!(
+                "Native display source: address={:#x}, offset={:#x}, dimensions={}x{}, stride={}, \
+                 accelerated={}",
+                framebuffer_addr,
+                config.offset,
+                config.width,
+                config.height,
+                pixel_stride,
+                image_view.is_some()
+            );
+        }
+        let (image_view, _scaled) = image_view?;
+
+        queries!(self, None, notify_segment(false));
+
+        let image_view = self.texture_cache.get_image_view(image_view);
+        Some(FramebufferTextureInfo {
+            image: image_view.image_handle(),
+            image_view: image_view.handle(TextureType::Color2D),
+            width: image_view.size.width,
+            height: image_view.size.height,
+            scaled_width: image_view.size.width,
+            scaled_height: image_view.size.height,
+        })
+    }
+
+    pub fn load_disk_resources(
+        &mut self,
+        title_id: u64,
+        stop_loading: &AtomicBool,
+        callback: &mut DiskResourceLoadCallback,
+    ) {
+        self.pipeline_cache.load_disk_resources(title_id, stop_loading, callback);
+    }
+
+    /// `ends_pass`: the work about to be recorded ends the render pass, if one is active
+    /// (a dispatch).
+    fn flush_work(&mut self, maxwell3d: &Maxwell3D, ends_pass: bool) {
+        // C++ reads the register when a render pass ends, from the channel that is bound then.
+        self.query_cache_runtime
+            .segments()
+            .set_transform_feedback_enabled(maxwell3d.regs().transform_feedback_enabled != 0);
+        if self.descriptor_buffer_ring.needs_submit(&self.scheduler) {
+            self.draw_counter = 0;
+            self.scheduler.flush(&mut self.state_tracker);
+            self.pending_native_work = true;
+            return;
+        }
+        static CONFIGURED_BUDGET: LazyLock<Option<u32>> = LazyLock::new(|| {
+            let value = std::env::var("EDEN_NX2_FLUSH_DRAWS").ok()?;
+            let parsed = submission_policy::parse_budget(&value);
+            if parsed.is_none() {
+                log_warning!(
+                    "Invalid EDEN_NX2_FLUSH_DRAWS; expected an integer from 1 to {}",
+                    u32::MAX
+                );
+            }
+            parsed
+        });
+        let budget = CONFIGURED_BUDGET.unwrap_or(submission_policy::DEFAULT_NATIVE_BUDGET);
+        const LEGACY_BUDGET: u32 = 4096;
+        let tick = self.scheduler.current_tick();
+        if tick != self.draw_counter_tick {
+            self.draw_counter = 0;
+            self.draw_counter_tick = tick;
+        }
+        let mut pass_boundary = false;
+        if self.draw_counter + 1 >= budget / 2 && self.draw_counter + 1 < budget {
+            pass_boundary = ends_pass
+                || self.scheduler.is_between_render_passes()
+                || (self.texture_cache.render_targets_dirty(maxwell3d)
+                    && self.scheduler.is_render_pass_active());
+        }
+        let mut action = submission_policy::advance(
+            &mut self.draw_counter,
+            true,
+            false,
+            budget,
+            LEGACY_BUDGET,
+            pass_boundary,
+        );
+        if action != submission_policy::Action::Flush && self.scheduler.idle_gpu_awaits_work() {
+            self.draw_counter = 0;
+            action = submission_policy::Action::Flush;
+        }
+        match action {
+            submission_policy::Action::None => {}
+            submission_policy::Action::Dispatch => self.scheduler.dispatch_work(),
+            submission_policy::Action::Flush => {
+                if self.scheduler.recorded_since_submit() {
+                    self.scheduler.flush(&mut self.state_tracker);
+                    self.draw_counter_tick = self.scheduler.current_tick();
+                } else {
+                    Scheduler::count_skipped_flush();
+                }
+            }
+        }
+        self.pending_native_work = true;
+    }
+}
+
+/// The copies of the DMA engine that the caches do. C++ keeps references to the caches and the scheduler, so its functions
+/// are functions over the rasterizer here.
+pub struct AccelerateDMA;
+
+impl AccelerateDMA {
+    pub fn buffer_clear(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        src_address: GPUVAddr,
+        amount: u64,
+        value: u32,
+    ) -> bool {
+        rasterizer.buffer_cache.nx2_collect_list_copies(true);
+        let cleared =
+            buffers!(rasterizer, dma_clear(channel.gpu_memory, src_address, amount, value));
+        Self::copy_list_pages(rasterizer);
+        cleared
+    }
+
+    fn copy_list_pages(rasterizer: &mut RasterizerVulkan) {
+        let tick = rasterizer.scheduler.current_tick();
+        if buffers!(rasterizer, nx2_copy_list_pages(tick, false)) {
+            rasterizer.scheduler.flush(&mut rasterizer.state_tracker);
+        }
+        rasterizer.buffer_cache.nx2_collect_list_copies(false);
+    }
+
+    pub fn buffer_copy(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        src_address: GPUVAddr,
+        dest_address: GPUVAddr,
+        amount: u64,
+    ) -> bool {
+        rasterizer.buffer_cache.nx2_collect_list_copies(true);
+        let mut gpu_written: Vec<(DAddr, usize)> = Vec::new();
+        let copied = buffers!(
+            rasterizer,
+            dma_copy(
+                channel.gpu_memory,
+                src_address,
+                dest_address,
+                amount,
+                Some(&mut gpu_written),
+            )
+        );
+        Self::copy_list_pages(rasterizer);
+        // dma_copy copies guest memory without telling the texture cache. Images over the destination
+        // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
+        // contents, and stale pages would skip the upload of images made there later.
+        if copied {
+            textures!(
+                rasterizer,
+                write_dma_copy(
+                    channel.gpu_memory,
+                    src_address,
+                    dest_address,
+                    amount,
+                    &gpu_written,
+                )
+            );
+        }
+        copied
+    }
+
+    fn dma_buffer_image_copy<const IS_IMAGE_UPLOAD: bool>(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        copy_info: &dma::ImageCopy,
+        buffer_operand: &dma::BufferOperand,
+        image_operand: &dma::ImageOperand,
+    ) -> bool {
+        let image_id = textures!(
+            rasterizer,
+            dma_image_id(
+                channel.gpu_memory,
+                image_operand,
+                copy_info,
+                buffer_operand,
+                IS_IMAGE_UPLOAD,
+            )
+        );
+        if image_id == NULL_IMAGE_ID {
+            return false;
+        }
+        let size = u64::from(buffer_operand.pitch) * u64::from(buffer_operand.height);
+        if size == 0 || size > u64::from(u32::MAX) {
+            return false;
+        }
+        let buffer_size = size as u32;
+        let mut download = None;
+        if !IS_IMAGE_UPLOAD {
+            let (image_id, copy) = textures!(
+                rasterizer,
+                dma_buffer_image_copy(
+                    channel.gpu_memory,
+                    copy_info,
+                    buffer_operand,
+                    image_operand,
+                    image_id,
+                    IS_IMAGE_UPLOAD,
+                )
+            );
+            download = Some((image_id, copy));
+            let image = rasterizer.texture_cache.get_image(image_id);
+            if (surface::get_format_type(image.info.format) == surface::SurfaceType::DepthStencil
+                || image_operand.remap != dma::RemapKind::Identity)
+                && !image.can_pack_depth_stencil()
+            {
+                return false;
+            }
+            if image.can_pack_depth_stencil() {
+                let bpp = u64::from(image_operand.bytes_per_pixel);
+                let level = copy.image_subresource.base_level as u32;
+                if !is_d24s8_dma_layout(
+                    bpp * u64::from(copy_info.length_x),
+                    u64::from(buffer_operand.pitch),
+                    bpp * u64::from(image_operand.origin_x()),
+                ) || buffer_operand.address % 4 != 0
+                    || image.out_of_memory()
+                    || level >= image.host_mip_levels()
+                    || copy.image_extent.height > copy.buffer_image_height
+                    || u64::from(copy.buffer_row_length) * u64::from(copy.image_extent.height) * 4
+                        > size
+                    || u64::from(copy.image_offset.x as u32) + u64::from(copy.image_extent.width)
+                        > u64::from((image.info.size.width >> level).max(1))
+                    || u64::from(copy.image_offset.y as u32) + u64::from(copy.image_extent.height)
+                        > u64::from((image.info.size.height >> level).max(1))
+                {
+                    return false;
+                }
+            }
+        }
+        let post_op = if IS_IMAGE_UPLOAD {
+            ObtainBufferOperation::DoNothing
+        } else {
+            ObtainBufferOperation::MarkAsWritten
+        };
+        let (buffer, offset) = buffers!(
+            rasterizer,
+            obtain_buffer(
+                channel.gpu_memory,
+                buffer_operand.address,
+                buffer_size,
+                ObtainBufferSynchronize::FullSynchronize,
+                post_op,
+            )
+        );
+        let buffer = rasterizer.buffer_cache.get_buffer(buffer);
+        // Downloads to unmapped memory must not write the shared null buffer.
+        if !IS_IMAGE_UPLOAD && buffer.is_null() {
+            return false;
+        }
+        let buffer = buffer.handle();
+
+        let (image_id, copy) = match download {
+            Some(download) => download,
+            None => textures!(
+                rasterizer,
+                dma_buffer_image_copy(
+                    channel.gpu_memory,
+                    copy_info,
+                    buffer_operand,
+                    image_operand,
+                    image_id,
+                    IS_IMAGE_UPLOAD,
+                )
+            ),
+        };
+
+        if IS_IMAGE_UPLOAD {
+            textures!(rasterizer, prepare_image(image_id, true, false));
+            rasterizer.texture_cache.get_image_mut(image_id).upload_memory(
+                &mut rasterizer.texture_cache_runtime,
+                &mut rasterizer.scheduler,
+                &mut rasterizer.state_tracker,
+                &rasterizer.memory_allocator,
+                &mut rasterizer.blit_image,
+                &mut rasterizer.render_pass_cache,
+                buffer,
+                u64::from(offset),
+                &[copy],
+            );
+        } else {
+            let format = rasterizer.texture_cache.get_image(image_id).info.format;
+            if offset % surface::bytes_per_block(format) as u32 != 0 {
+                return false;
+            }
+            let stencil_low_override = match image_operand.remap {
+                dma::RemapKind::RotateRight1 => Some(true),
+                dma::RemapKind::RotateLeft1 => Some(false),
+                _ => None,
+            };
+            textures!(
+                rasterizer,
+                download_image_into_buffer(
+                    image_id,
+                    buffer,
+                    offset as usize,
+                    &[copy],
+                    buffer_operand.address,
+                    buffer_size as usize,
+                    stencil_low_override,
+                )
+            );
+        }
+        true
+    }
+
+    pub fn image_to_buffer(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        copy_info: &dma::ImageCopy,
+        image_operand: &dma::ImageOperand,
+        buffer_operand: &dma::BufferOperand,
+    ) -> bool {
+        Self::dma_buffer_image_copy::<false>(
+            rasterizer,
+            channel,
+            copy_info,
+            buffer_operand,
+            image_operand,
+        )
+    }
+
+    pub fn buffer_to_image(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        copy_info: &dma::ImageCopy,
+        buffer_operand: &dma::BufferOperand,
+        image_operand: &dma::ImageOperand,
+    ) -> bool {
+        Self::dma_buffer_image_copy::<true>(
+            rasterizer,
+            channel,
+            copy_info,
+            buffer_operand,
+            image_operand,
+        )
+    }
+
+    pub fn uses_maxwell_gob_layout(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        size: usize,
+    ) -> bool {
+        rasterizer.texture_cache.uses_maxwell_gob_layout_at(channel.gpu_memory, address, size)
+    }
+
+    pub fn mark_native_layout(
+        rasterizer: &mut RasterizerVulkan,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        size: usize,
+    ) {
+        rasterizer.texture_cache.mark_native_order_at(channel.gpu_memory, address, size);
+    }
+}
+
+/// `UpdateBlending`'s `blend_setup`: for `regs.blend` and for an entry of `regs.blend_per_target`.
+macro_rules! blend_setup {
+    ($guest_blend:expr) => {{
+        let guest_blend = &$guest_blend;
+        vk::ColorBlendEquationEXT {
+            src_color_blend_factor: maxwell_to_vk::blend_factor(guest_blend.color_source),
+            dst_color_blend_factor: maxwell_to_vk::blend_factor(guest_blend.color_dest),
+            color_blend_op: maxwell_to_vk::blend_equation(guest_blend.color_op),
+            src_alpha_blend_factor: maxwell_to_vk::blend_factor(guest_blend.alpha_source),
+            dst_alpha_blend_factor: maxwell_to_vk::blend_factor(guest_blend.alpha_dest),
+            alpha_blend_op: maxwell_to_vk::blend_equation(guest_blend.alpha_op),
+        }
+    }};
+}
+
+/// Dynamic state.
+impl RasterizerVulkan {
+    fn update_dynamic_states(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        pipeline: Option<&GraphicsPipeline>,
+    ) {
+        // A mesh emulation pipeline has static input assembly and vertex input. Binding it replaces
+        // that dynamic state, so leave it to the next regular draw to set again.
+        let emulated_mesh = pipeline.is_some_and(GraphicsPipeline::is_emulated_mesh);
+        if emulated_mesh {
+            self.state_tracker.invalidate_input_state();
+        }
+        let topology = channel.maxwell3d.draw_manager.draw_state.topology;
+        let topology_changed =
+            !emulated_mesh && self.state_tracker.change_primitive_topology(topology);
+        if topology_changed {
+            let flags = &mut channel.maxwell3d.dirty.flags;
+            flags[Dirty::DepthBiasEnable as usize] = true;
+            flags[Dirty::PrimitiveRestartEnable as usize] = true;
+        }
+        let far_plane = {
+            let regs = channel.maxwell3d.regs();
+            pipeline.is_some_and(GraphicsPipeline::on_far_plane)
+                && !polygon_offset_enabled(regs, topology)
+                && viewport_keeps_depth(regs)
+        };
+        {
+            let flags = &mut channel.maxwell3d.dirty.flags;
+            if far_plane || far_plane != self.far_plane_draw {
+                flags[Dirty::DepthBias as usize] = true;
+            }
+            if far_plane != self.far_plane_draw {
+                self.far_plane_draw = far_plane;
+                flags[Dirty::DepthBiasEnable as usize] = true;
+                flags[Dirty::DepthClampEnable as usize] = true;
+            }
+        }
+
+        let blending_clean = !self.device.is_ext_extended_dynamic_state3_blending_supported()
+            || pipeline.map_or(!0, GraphicsPipeline::color_output_mask)
+                == self.last_color_output_mask;
+        let driver_id = self.device.get_driver_id();
+        let amd_logic_op = driver_id == vk::DriverId::AMD_OPEN_SOURCE
+            || driver_id == vk::DriverId::AMD_PROPRIETARY;
+        if !emulated_mesh
+            && !topology_changed
+            && !far_plane
+            && !self.state_tracker.stencil_reset()
+            && self.device.is_ext_extended_dynamic_state_supported()
+            && blending_clean
+            && !amd_logic_op
+            && !channel
+                .maxwell3d
+                .dirty
+                .flags
+                .iter()
+                .zip(&self.dynamic_state_mask)
+                .any(|(flag, mask)| *flag && *mask)
+        {
+            return;
+        }
+
+        self.update_viewports_state(channel.maxwell3d);
+        {
+            let regs = channel.maxwell3d.regs();
+            self.update_scissors_state(regs);
+            self.update_depth_bias(regs);
+            self.update_blend_constants(regs);
+            self.update_depth_bounds(regs);
+            self.update_stencil_faces(regs);
+            self.update_line_width(regs);
+
+            if self.device.is_ext_extended_dynamic_state_supported() {
+                self.update_cull_mode(regs);
+                self.update_depth_compare_op(regs);
+                self.update_front_face(regs);
+                self.update_stencil_op(regs);
+                if self.state_tracker.touch_state_enable() {
+                    self.update_depth_bounds_test_enable(regs);
+                    self.update_depth_test_enable(regs);
+                    self.update_depth_write_enable(regs);
+                    self.update_stencil_test_enable(regs);
+                }
+                if topology_changed {
+                    let topology_vk = maxwell_to_vk::primitive_topology(&self.device, topology);
+                    self.scheduler
+                        .record(move |cmdbuf| cmdbuf.set_primitive_topology_ext(topology_vk));
+                }
+            }
+
+            if self.device.is_ext_extended_dynamic_state2_supported() {
+                if !emulated_mesh {
+                    self.update_primitive_restart_enable(regs, topology);
+                }
+                self.update_rasterizer_discard_enable(regs);
+                self.update_depth_bias_enable(regs, topology);
+            }
+
+            if self.device.is_ext_extended_dynamic_state2_extras_supported() {
+                self.update_logic_op(regs);
+            }
+        }
+
+        if self.device.is_ext_extended_dynamic_state3_enables_supported() {
+            // AMD Workaround: LogicOp incompatible with float render targets
+            if amd_logic_op && channel.maxwell3d.regs().logic_op.enable != 0 {
+                let has_float = channel.maxwell3d.regs().vertex_attrib_format.iter().any(|attrib| {
+                    attrib.r#type() == maxwell::vertex_attribute::Type::Float
+                });
+                channel.maxwell3d.regs_mut().logic_op.enable = u32::from(!has_float);
+            }
+            {
+                let regs = channel.maxwell3d.regs();
+                self.update_logic_op_enable(regs);
+                self.update_depth_clamp_enable(regs);
+                self.update_line_rasterization_mode(regs);
+                self.update_line_stipple_enable(regs);
+                self.update_conservative_rasterization_mode(regs);
+            }
+            self.update_alpha_to_coverage_enable(channel, pipeline);
+            self.update_alpha_to_one_enable(channel, pipeline);
+        }
+
+        if self.device.is_ext_extended_dynamic_state3_blending_supported() {
+            self.update_blending(channel.maxwell3d.regs(), pipeline);
+        } else if self.device.is_ext_color_write_enable_supported() {
+            self.update_color_write_enable(channel.maxwell3d.regs());
+        }
+
+        if self.device.is_ext_vertex_input_dynamic_state_supported() && !emulated_mesh {
+            // A draw passes the pipeline it looked up: a second lookup was ~2.5% of the back thread.
+            let has_dynamic_vertex_input = match pipeline {
+                Some(pipeline) => pipeline.has_dynamic_vertex_input(),
+                None => self.with_current_pipeline(channel, |pipeline| {
+                    pipeline.has_dynamic_vertex_input()
+                }),
+            };
+            if has_dynamic_vertex_input {
+                self.update_vertex_input(channel.maxwell3d);
+            }
+        }
+    }
+
+    /// What a function that got no pipeline asks of `pipeline_cache.CurrentGraphicsPipeline()`: false without one.
+    fn with_current_pipeline(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        ask: impl FnOnce(&GraphicsPipeline) -> bool,
+    ) -> bool {
+        // SAFETY: the pipeline cache just gave the pointer out and owns the pipeline.
+        self.current_graphics_pipeline(channel).is_some_and(|pipeline| ask(unsafe { &*pipeline }))
+    }
+
+    fn handle_transform_feedback(&mut self, maxwell3d: &Maxwell3D) {
+        static WARN_UNSUPPORTED: std::sync::Once = std::sync::Once::new();
+
+        let regs = maxwell3d.regs();
+        if !self.device.is_ext_transform_feedback_supported() {
+            WARN_UNSUPPORTED.call_once(|| {
+                if regs.transform_feedback_enabled != 0 {
+                    log_warning!(
+                        "Transform feedback requested by guest but VK_EXT_transform_feedback is \
+                         unavailable; queries disabled"
+                    );
+                } else {
+                    log_info!("VK_EXT_transform_feedback not available on device");
+                }
+            });
+            return;
+        }
+        let enabled = regs.transform_feedback_enabled != 0;
+        queries!(
+            self,
+            Some(maxwell3d),
+            counter_enable(QueryType::StreamingByteCount, enabled)
+        );
+        if enabled
+            && (maxwell3d.is_shader_config_enabled(maxwell::ShaderType::TessellationInit.0 as usize)
+                || maxwell3d.is_shader_config_enabled(maxwell::ShaderType::Tessellation.0 as usize))
+        {
+            log_warning!("Unimplemented: transform feedback with tessellation");
+        }
+    }
+
+    fn update_viewports_state(&mut self, maxwell3d: &mut Maxwell3D) {
+        let regs = maxwell3d.regs();
+        let clip = regs.surface_clip;
+        let clip_set = clip.width() != 0 && clip.height() != 0;
+        let uses_rt_fallback = regs.viewport_scale_offset_enabled == 0 && !clip_set;
+        let rt_extent = [regs.rt[0].width, regs.rt[0].height];
+        let fallback_changed = uses_rt_fallback && rt_extent != self.unclipped_rt_extent;
+        if !self.state_tracker.touch_viewports() && !fallback_changed {
+            return;
+        }
+        self.unclipped_rt_extent = if uses_rt_fallback { rt_extent } else { [0; 2] };
+
+        maxwell3d.dirty.flags[Dirty::Scissors as usize] = true;
+
+        let regs = maxwell3d.regs();
+        let num_viewports = (self.device.get_max_viewports() as usize).min(NUM_VIEWPORTS);
+        let scale = 1.0;
+        let viewport_list: [vk::Viewport; NUM_VIEWPORTS] =
+            if regs.viewport_scale_offset_enabled == 0 {
+                let clip_width = if clip_set { clip.width() } else { rt_extent[0] } as f32;
+                let clip_height = if clip_set { clip.height() } else { rt_extent[1] } as f32;
+                let x = clip.x() as f32 * scale;
+                let mut y = clip.y() as f32 * scale;
+                let width = (clip_width * scale).max(1.0);
+                let mut height = (clip_height * scale).max(1.0);
+                if regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft {
+                    y += height;
+                    height = -height;
+                }
+                [vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 };
+                    NUM_VIEWPORTS]
+            } else {
+                std::array::from_fn(|index| get_viewport_state(&self.device, regs, index, scale))
+            };
+        self.scheduler
+            .record(move |cmdbuf| cmdbuf.set_viewport(0, &viewport_list[..num_viewports]));
+    }
+
+    fn update_scissors_state(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_scissors() {
+            return;
+        }
+        let (up_scale, down_shift) = (1_u32, 0_u32);
+        let num_scissors = (self.device.get_max_viewports() as usize).min(NUM_VIEWPORTS);
+        let scissor_list: [vk::Rect2D; NUM_VIEWPORTS] = if regs.viewport_scale_offset_enabled == 0 {
+            let clip = regs.surface_clip;
+            let clip_set = clip.width() != 0 && clip.height() != 0;
+            let clip_w = if clip_set { clip.width() } else { regs.rt[0].width };
+            let clip_h = if clip_set { clip.height() } else { regs.rt[0].height };
+            let x = (clip.x() * up_scale) >> down_shift;
+            let mut y = (clip.y() * up_scale) >> down_shift;
+            let width = ((clip_w * up_scale) >> down_shift).max(1);
+            let height = ((clip_h * up_scale) >> down_shift).max(1);
+            if regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft {
+                let scaled_clip_h = (clip_h * up_scale) >> down_shift;
+                y = scaled_clip_h.saturating_sub(y + height);
+            }
+            [vk::Rect2D {
+                offset: vk::Offset2D { x: x as i32, y: y as i32 },
+                extent: vk::Extent2D { width, height },
+            }; NUM_VIEWPORTS]
+        } else {
+            std::array::from_fn(|index| get_scissor_state(regs, index, up_scale, down_shift))
+        };
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_scissor(0, &scissor_list[..num_scissors]));
+    }
+
+    fn update_depth_bias(&mut self, regs: &Regs) {
+        // The slope term is per pixel, so a rescaled viewport needs it scaled back to guest pixels.
+        let slope_scale = 1.0;
+        if !self.state_tracker.touch_depth_bias() && slope_scale == self.depth_bias_slope_scale {
+            return;
+        }
+        self.depth_bias_slope_scale = slope_scale;
+        // C++ rescales the units of a D24 buffer that the host has no format for in the five Switch 1 titles of
+        // `NEEDS_D24` only.
+        let mut units = regs.depth_bias / 2.0;
+        let mut clamp = regs.depth_bias_clamp;
+        let mut factor = regs.slope_scale_depth_bias * slope_scale;
+        if self.far_plane_draw {
+            let reversed = regs.viewport_scale_offset_enabled != 0
+                && regs.viewport_transform[0].scale_z < 0.0;
+            units = if reversed { -FAR_PLANE_DEPTH_BIAS } else { FAR_PLANE_DEPTH_BIAS };
+            clamp = 0.0;
+            factor = 0.0;
+        }
+
+        let bias_control = self.device.is_ext_depth_bias_control_supported();
+        self.scheduler.record(move |cmdbuf| {
+            if bias_control {
+                let mut bias_info = vk::DepthBiasRepresentationInfoEXT::default()
+                    .depth_bias_representation(
+                        vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORCE_UNORM,
+                    )
+                    .depth_bias_exact(false);
+                cmdbuf.set_depth_bias_representation(units, clamp, factor, &mut bias_info);
+            } else {
+                cmdbuf.set_depth_bias(units, clamp, factor);
+            }
+        });
+    }
+
+    fn update_blend_constants(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_blend_constants() {
+            return;
+        }
+        let color = &regs.blend_color;
+        let blend_color = [color.r, color.g, color.b, color.a];
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_blend_constants(&blend_color));
+    }
+
+    fn update_depth_bounds(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_depth_bounds() {
+            return;
+        }
+        let [min, max] = regs.depth_bounds;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_bounds(min, max));
+    }
+
+    fn update_stencil_faces(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_stencil_properties() {
+            return;
+        }
+        let two_sided = regs.stencil_two_side_enable != 0;
+        let mut update_references = self.state_tracker.touch_stencil_reference();
+        let mut update_write_mask = self.state_tracker.touch_stencil_write_mask();
+        let mut update_compare_masks = self.state_tracker.touch_stencil_compare();
+        if self.state_tracker.touch_stencil_side(two_sided) {
+            update_references = true;
+            update_write_mask = true;
+            update_compare_masks = true;
+        }
+        let faces = |front: u32, back: u32| {
+            let set_back = two_sided && front != back;
+            let face = if set_back {
+                vk::StencilFaceFlags::FRONT
+            } else {
+                vk::StencilFaceFlags::FRONT_AND_BACK
+            };
+            (set_back, face)
+        };
+        if update_references {
+            let (front, back) = (regs.stencil_front_ref, regs.stencil_back_ref);
+            let front_changed = self.state_tracker.check_stencil_reference_front(front);
+            let back_changed = self
+                .state_tracker
+                .check_stencil_reference_back(if two_sided { back } else { front });
+            if front_changed || back_changed {
+                let (set_back, face) = faces(front, back);
+                self.scheduler.record(move |cmdbuf| {
+                    // Front face
+                    cmdbuf.set_stencil_reference(face, front);
+                    if set_back {
+                        cmdbuf.set_stencil_reference(vk::StencilFaceFlags::BACK, back);
+                    }
+                });
+            }
+        }
+        if update_write_mask {
+            let (front, back) = (regs.stencil_front_mask, regs.stencil_back_mask);
+            let front_changed = self.state_tracker.check_stencil_write_mask_front(front);
+            let back_changed = self
+                .state_tracker
+                .check_stencil_write_mask_back(if two_sided { back } else { front });
+            if front_changed || back_changed {
+                let (set_back, face) = faces(front, back);
+                self.scheduler.record(move |cmdbuf| {
+                    // Front face
+                    cmdbuf.set_stencil_write_mask(face, front);
+                    if set_back {
+                        cmdbuf.set_stencil_write_mask(vk::StencilFaceFlags::BACK, back);
+                    }
+                });
+            }
+        }
+        if update_compare_masks {
+            let (front, back) = (regs.stencil_front_func_mask, regs.stencil_back_func_mask);
+            let front_changed = self.state_tracker.check_stencil_compare_mask_front(front);
+            let back_changed = self
+                .state_tracker
+                .check_stencil_compare_mask_back(if two_sided { back } else { front });
+            if front_changed || back_changed {
+                let (set_back, face) = faces(front, back);
+                self.scheduler.record(move |cmdbuf| {
+                    // Front face
+                    cmdbuf.set_stencil_compare_mask(face, front);
+                    if set_back {
+                        cmdbuf.set_stencil_compare_mask(vk::StencilFaceFlags::BACK, back);
+                    }
+                });
+            }
+        }
+        self.state_tracker.clear_stencil_reset();
+    }
+
+    fn update_line_width(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_line_width() {
+            return;
+        }
+        let width = if regs.line_anti_alias_enable != 0 {
+            regs.line_width_smooth
+        } else {
+            regs.line_width_aliased
+        };
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_line_width(width));
+    }
+
+    fn update_cull_mode(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_cull_mode() {
+            return;
+        }
+        let mode = if regs.gl_cull_test_enabled != 0 {
+            maxwell_to_vk::cull_face(regs.gl_cull_face)
+        } else {
+            vk::CullModeFlags::NONE
+        };
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_cull_mode_ext(mode));
+    }
+
+    fn update_depth_bounds_test_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_depth_bounds_test_enable() {
+            return;
+        }
+        let mut enable = regs.depth_bounds_enable != 0;
+        if enable && !self.device.is_depth_bounds_supported() {
+            log_warning!("Depth bounds is enabled but not supported");
+            enable = false;
+        }
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_bounds_test_enable_ext(enable));
+    }
+
+    fn update_depth_test_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_depth_test_enable() {
+            return;
+        }
+        let enable = regs.depth_test_enable != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_test_enable_ext(enable));
+    }
+
+    fn update_depth_write_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_depth_write_enable() {
+            return;
+        }
+        let enable = regs.depth_write_enabled != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_write_enable_ext(enable));
+    }
+
+    fn update_primitive_restart_enable(
+        &mut self,
+        regs: &Regs,
+        topology: maxwell::PrimitiveTopology,
+    ) {
+        if !self.state_tracker.touch_primitive_restart_enable() {
+            return;
+        }
+
+        let mut enable = regs.primitive_restart.enabled != 0;
+        if self.device.is_molten_vk() {
+            enable = true;
+        } else if enable {
+            let topology = maxwell_to_vk::primitive_topology(&self.device, topology);
+            enable = is_primitive_restart_supported(&self.device, topology);
+        }
+
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_primitive_restart_enable_ext(enable));
+    }
+
+    fn update_rasterizer_discard_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_rasterizer_discard_enable() {
+            return;
+        }
+        let discard = regs.rasterize_enable == 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_rasterizer_discard_enable_ext(discard));
+    }
+
+    fn update_conservative_rasterization_mode(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_conservative_rasterization_mode() {
+            return;
+        }
+
+        if !self.device.supports_dynamic_state3_conservative_rasterization_mode() {
+            return;
+        }
+
+        let mode = if regs.conservative_raster_enable != 0 {
+            vk::ConservativeRasterizationModeEXT::OVERESTIMATE
+        } else {
+            vk::ConservativeRasterizationModeEXT::DISABLED
+        };
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_conservative_rasterization_mode_ext(mode));
+    }
+
+    fn update_line_stipple_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_line_stipple_enable() {
+            return;
+        }
+
+        if !self.device.supports_dynamic_state3_line_stipple_enable() {
+            return;
+        }
+
+        let enable = regs.line_stipple_enable != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_line_stipple_enable_ext(enable));
+    }
+
+    fn update_line_rasterization_mode(&mut self, regs: &Regs) {
+        if !self.device.is_ext_line_rasterization_supported() {
+            return;
+        }
+        if !self.state_tracker.touch_line_rasterization_mode() {
+            return;
+        }
+
+        if !self.device.supports_dynamic_state3_line_rasterization_mode() {
+            static WARN_MISSING_RECT: std::sync::Once = std::sync::Once::new();
+            WARN_MISSING_RECT.call_once(|| {
+                log_warning!(
+                    "Driver lacks rectangular line rasterization support; skipping dynamic line \
+                     state updates"
+                );
+            });
+            return;
+        }
+
+        let wants_smooth = regs.line_anti_alias_enable != 0;
+        let mut mode = vk::LineRasterizationModeEXT::RECTANGULAR;
+        if wants_smooth {
+            if self.device.supports_smooth_lines() {
+                mode = vk::LineRasterizationModeEXT::RECTANGULAR_SMOOTH;
+            } else {
+                static WARN_MISSING_SMOOTH: std::sync::Once = std::sync::Once::new();
+                WARN_MISSING_SMOOTH.call_once(|| {
+                    log_warning!(
+                        "Line anti-aliasing requested but smoothLines feature unavailable; using \
+                         rectangular rasterization"
+                    );
+                });
+            }
+        }
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_line_rasterization_mode_ext(mode));
+    }
+
+    fn update_depth_bias_enable(&mut self, regs: &Regs, topology: maxwell::PrimitiveTopology) {
+        if !self.state_tracker.touch_depth_bias_enable() {
+            return;
+        }
+        let enable = self.far_plane_draw || polygon_offset_enabled(regs, topology);
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_bias_enable_ext(enable));
+    }
+
+    fn update_logic_op_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_logic_op_enable() {
+            return;
+        }
+        if !self.device.supports_dynamic_state3_logic_op_enable() {
+            return;
+        }
+        let enable = regs.logic_op.enable != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_logic_op_enable_ext(enable));
+    }
+
+    fn update_depth_clamp_enable(&mut self, regs: &Regs) {
+        use maxwell::viewport_clip_control::GeometryClip;
+        if !self.state_tracker.touch_depth_clamp_enable() {
+            return;
+        }
+        if !self.device.supports_dynamic_state3_depth_clamp_enable() {
+            return;
+        }
+        let geometry_clip = regs.viewport_clip_control.geometry_clip();
+        let is_enabled = self.far_plane_draw
+            || !(geometry_clip == GeometryClip::Passthrough
+                || geometry_clip == GeometryClip::FrustumXYZ
+                || geometry_clip == GeometryClip::FrustumZ);
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_clamp_enable_ext(is_enabled));
+    }
+
+    fn update_alpha_to_coverage_enable(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        pipeline: Option<&GraphicsPipeline>,
+    ) {
+        if !self.state_tracker.touch_alpha_to_coverage_enable() {
+            return;
+        }
+        if !self.device.supports_dynamic_state3_alpha_to_coverage_enable() {
+            return;
+        }
+        let supported = match pipeline {
+            Some(pipeline) => pipeline.supports_alpha_to_coverage(),
+            None => {
+                self.with_current_pipeline(channel, GraphicsPipeline::supports_alpha_to_coverage)
+            }
+        };
+        let control = channel.maxwell3d.regs().anti_alias_alpha_control;
+        let enable = supported && control.alpha_to_coverage() != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_alpha_to_coverage_enable_ext(enable));
+    }
+
+    fn update_alpha_to_one_enable(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        pipeline: Option<&GraphicsPipeline>,
+    ) {
+        if !self.state_tracker.touch_alpha_to_one_enable() {
+            return;
+        }
+        if !self.device.supports_dynamic_state3_alpha_to_one_enable() {
+            static WARN_ALPHA_TO_ONE: std::sync::Once = std::sync::Once::new();
+            WARN_ALPHA_TO_ONE.call_once(|| {
+                log_warning!("Alpha-to-one is not supported on this device; forcing it disabled");
+            });
+            return;
+        }
+        let supported = match pipeline {
+            Some(pipeline) => pipeline.supports_alpha_to_one(),
+            None => self.with_current_pipeline(channel, GraphicsPipeline::supports_alpha_to_one),
+        };
+        let control = channel.maxwell3d.regs().anti_alias_alpha_control;
+        let enable = supported && control.alpha_to_one() != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_alpha_to_one_enable_ext(enable));
+    }
+
+    fn update_depth_compare_op(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_depth_compare_op() {
+            return;
+        }
+        let op = maxwell_to_vk::comparison_op(regs.depth_test_func);
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_depth_compare_op_ext(op));
+    }
+
+    fn update_front_face(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_front_face() {
+            return;
+        }
+
+        let mut front_face = maxwell_to_vk::front_face(regs.gl_front_face);
+        if regs.window_origin.flip_y() != 0 {
+            front_face = if front_face == vk::FrontFace::CLOCKWISE {
+                vk::FrontFace::COUNTER_CLOCKWISE
+            } else {
+                vk::FrontFace::CLOCKWISE
+            };
+        }
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_front_face_ext(front_face));
+    }
+
+    fn update_stencil_op(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_stencil_op() {
+            return;
+        }
+        let ops = |op: &maxwell::StencilOp| {
+            (
+                maxwell_to_vk::stencil_op(op.fail),
+                maxwell_to_vk::stencil_op(op.zpass),
+                maxwell_to_vk::stencil_op(op.zfail),
+                maxwell_to_vk::comparison_op(op.func),
+            )
+        };
+        let (fail, zpass, zfail, compare) = ops(&regs.stencil_front_op);
+        if regs.stencil_two_side_enable != 0 {
+            // Separate stencil op per face
+            let (back_fail, back_zpass, back_zfail, back_compare) = ops(&regs.stencil_back_op);
+            self.scheduler.record(move |cmdbuf| {
+                cmdbuf.set_stencil_op_ext(
+                    vk::StencilFaceFlags::FRONT,
+                    fail,
+                    zpass,
+                    zfail,
+                    compare,
+                );
+                cmdbuf.set_stencil_op_ext(
+                    vk::StencilFaceFlags::BACK,
+                    back_fail,
+                    back_zpass,
+                    back_zfail,
+                    back_compare,
+                );
+            });
+        } else {
+            // Front face defines the stencil op of both faces
+            self.scheduler.record(move |cmdbuf| {
+                cmdbuf.set_stencil_op_ext(
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    fail,
+                    zpass,
+                    zfail,
+                    compare,
+                );
+            });
+        }
+    }
+
+    fn update_logic_op(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_logic_op() {
+            return;
+        }
+        let op_value = regs.logic_op.op.0;
+        let op = if (0x1500..0x1510).contains(&op_value) {
+            vk::LogicOp::from_raw((op_value - 0x1500) as i32)
+        } else {
+            vk::LogicOp::NO_OP
+        };
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_logic_op_ext(op));
+    }
+
+    fn update_blending(&mut self, regs: &Regs, pipeline: Option<&GraphicsPipeline>) {
+        // The write mask also excludes components the fragment shader doesn't output, so it has to be
+        // recorded again whenever the bound pipeline outputs a different set of components.
+        let color_output_mask = pipeline.map_or(!0, GraphicsPipeline::color_output_mask);
+        let color_output_changed = color_output_mask != self.last_color_output_mask;
+        // Blending is off for an integer target, and that mask is read from the targets' formats: a
+        // draw that only switches a target's format has to record the enables again. The formats are
+        // compared as they are, so a draw whose targets did not change converts nothing.
+        let mut target_formats = 0_u64;
+        for index in 0..NUM_RENDER_TARGETS {
+            target_formats |= u64::from(regs.rt[index].format.0) << (index * 8);
+        }
+        let mut targets_changed = false;
+        if target_formats != self.last_target_formats {
+            self.last_target_formats = target_formats;
+            let mut integer_targets = 0_u32;
+            for index in 0..NUM_RENDER_TARGETS {
+                let format = regs.rt[index].format;
+                if format.0 != 0
+                    && surface::is_pixel_format_integer(
+                        surface::pixel_format_from_render_target_format(format),
+                    )
+                {
+                    integer_targets |= 1 << index;
+                }
+            }
+            targets_changed = integer_targets != self.last_integer_targets;
+            self.last_integer_targets = integer_targets;
+        }
+        if !self.state_tracker.touch_blending() && !color_output_changed && !targets_changed {
+            return;
+        }
+
+        if self.state_tracker.touch_color_mask() || color_output_changed {
+            self.last_color_output_mask = color_output_mask;
+            let setup_masks: [vk::ColorComponentFlags; NUM_RENDER_TARGETS] =
+                std::array::from_fn(|index| {
+                    let mask =
+                        &regs.color_mask[if regs.color_mask_common != 0 { 0 } else { index }];
+                    let mut current = vk::ColorComponentFlags::empty();
+                    if mask.r() != 0 {
+                        current |= vk::ColorComponentFlags::R;
+                    }
+                    if mask.g() != 0 {
+                        current |= vk::ColorComponentFlags::G;
+                    }
+                    if mask.b() != 0 {
+                        current |= vk::ColorComponentFlags::B;
+                    }
+                    if mask.a() != 0 {
+                        current |= vk::ColorComponentFlags::A;
+                    }
+                    current
+                        & vk::ColorComponentFlags::from_raw((color_output_mask >> (index * 4)) & 0xF)
+                });
+            self.scheduler.record(move |cmdbuf| cmdbuf.set_color_write_mask_ext(0, &setup_masks));
+        }
+
+        if self.state_tracker.touch_blend_enable() || targets_changed {
+            let integer_targets = self.last_integer_targets;
+            let setup_enables: [vk::Bool32; NUM_RENDER_TARGETS] = std::array::from_fn(|index| {
+                let is_integer = ((integer_targets >> index) & 1) != 0;
+                u32::from(!is_integer && regs.blend.enable[index] != 0)
+            });
+            self.scheduler
+                .record(move |cmdbuf| cmdbuf.set_color_blend_enable_ext(0, &setup_enables));
+        }
+
+        if self.state_tracker.touch_blend_equations() {
+            // C++ has a blend of its own for `iterated_blend` in one title (`use_squashed_iterated_blend`).
+            let setup_blends: [vk::ColorBlendEquationEXT; NUM_RENDER_TARGETS] =
+                if regs.blend_per_target_enabled == 0 {
+                    // Single blend equation for all targets
+                    [blend_setup!(regs.blend); NUM_RENDER_TARGETS]
+                } else {
+                    // Per-target blending
+                    std::array::from_fn(|index| blend_setup!(regs.blend_per_target[index]))
+                };
+
+            self.scheduler
+                .record(move |cmdbuf| cmdbuf.set_color_blend_equation_ext(0, &setup_blends));
+        }
+    }
+
+    fn update_color_write_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_color_mask() {
+            return;
+        }
+        let setup_enables: [vk::Bool32; NUM_RENDER_TARGETS] = std::array::from_fn(|index| {
+            let mask = &regs.color_mask[if regs.color_mask_common != 0 { 0 } else { index }];
+            u32::from(mask.r() != 0 || mask.g() != 0 || mask.b() != 0 || mask.a() != 0)
+        });
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_color_write_enable_ext(&setup_enables));
+    }
+
+    fn update_stencil_test_enable(&mut self, regs: &Regs) {
+        if !self.state_tracker.touch_stencil_test_enable() {
+            return;
+        }
+        let enable = regs.stencil_enable != 0;
+        self.scheduler.record(move |cmdbuf| cmdbuf.set_stencil_test_enable_ext(enable));
+    }
+
+    fn update_vertex_input(&mut self, maxwell3d: &mut Maxwell3D) {
+        let mut record = maxwell3d.dirty.flags[Dirty::VertexInput as usize]
+            || maxwell3d.dirty.flags[common_dirty::VertexBuffers as usize];
+        if !record {
+            // Dynamic vertex input pipelines omit VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT and
+            // BufferArena sets pass_strides=false for them, so vkCmdBindVertexBuffers2 carries no
+            // strides even when extended dynamic state is supported: only vkCmdSetVertexInputEXT gives
+            // the host the strides. A stride written alone raises only the vertex buffer flags, which
+            // the buffer cache consumed when it bound this draw's buffers.
+            let regs = maxwell3d.regs();
+            record = vertex_input_stride_changed(
+                self.input_stride_streams,
+                &self.input_strides,
+                |stream| regs.vertex_streams[stream].stride(),
+            );
+        }
+        if !record && !self.verify_vertex_input {
+            return;
+        }
+
+        let max_attributes =
+            (NUM_VERTEX_ATTRIBUTES as u32).min(self.device.get_max_vertex_input_attributes());
+        let max_bindings =
+            (NUM_VERTEX_ARRAYS as u32).min(self.device.get_max_vertex_input_bindings());
+
+        if !record {
+            // EDEN_NX2_FAST_DRAW_VERIFY: no dirty flag asked for it, so the vertex input recorded
+            // last must be what the registers give.
+            let state = self.build_vertex_input(maxwell3d.regs(), max_attributes, max_bindings);
+            if self.vertex_input_recorded && !state.same_state(&self.recorded_vertex_input) {
+                self.fast_draw_stats.vertex_input_mismatches += 1;
+            }
+            return;
+        }
+        let dirty = &mut maxwell3d.dirty.flags;
+        dirty[Dirty::VertexInput as usize] = false;
+        for index in 0..NUM_VERTEX_ATTRIBUTES {
+            dirty[Dirty::VertexAttribute0 as usize + index] = false;
+        }
+        for index in 0..NUM_VERTEX_ARRAYS {
+            dirty[Dirty::VertexBinding0 as usize + index] = false;
+        }
+
+        // The state these registers built before, recorded by reference instead of built and copied
+        // into the command again (jpkto/Lichii e7581fa9f6).
+        let regs = maxwell3d.regs();
+        let key = self.vertex_input_key_of(regs, max_attributes, max_bindings);
+        self.input_strides = key.strides;
+        self.input_stride_streams = 0;
+        for attribute in &regs.vertex_attrib_format[..max_attributes as usize] {
+            let binding = attribute.buffer();
+            if attribute.constant() == 0 && binding < max_bindings {
+                self.input_stride_streams |= 1 << binding;
+            }
+        }
+        let hash = key.hash();
+        let state = match self.vertex_input_cache.find(&key, hash) {
+            Some(state) => {
+                if self.fast_draw_verify {
+                    // The key must hold everything the build reads.
+                    let built = self.build_vertex_input(regs, max_attributes, max_bindings);
+                    if !built.same_state(&state) {
+                        self.fast_draw_stats.vertex_input_mismatches += 1;
+                    }
+                }
+                state
+            }
+            None => {
+                let state = Arc::new(self.build_vertex_input(regs, max_attributes, max_bindings));
+                self.vertex_input_cache.insert(&key, hash, state.clone());
+                state
+            }
+        };
+        if self.fast_draw_verify {
+            self.recorded_vertex_input = (*state).clone();
+            self.vertex_input_recorded = true;
+        }
+
+        self.scheduler.record(move |cmdbuf| {
+            cmdbuf.set_vertex_input_ext(&state.bindings, &state.attributes);
+        });
+    }
+
+    fn vertex_input_key_of(
+        &self,
+        regs: &Regs,
+        max_attributes: u32,
+        max_bindings: u32,
+    ) -> VertexInputKey {
+        let mut key = VertexInputKey {
+            num_attributes: max_attributes,
+            num_bindings: max_bindings,
+            ..Default::default()
+        };
+        for index in 0..max_attributes as usize {
+            key.attributes[index] = regs.vertex_attrib_format[index].hex;
+        }
+        for binding in 0..max_bindings as usize {
+            let stream = &regs.vertex_streams[binding];
+            key.strides[binding] = stream.stride();
+            key.divisors[binding] = stream.frequency;
+            key.instanced |=
+                u32::from(regs.vertex_stream_instances.is_instancing_enabled(binding)) << binding;
+            key.repacked |=
+                u32::from(self.buffer_cache_runtime.is_vertex_repacked(binding as u32)) << binding;
+        }
+        key
+    }
+
+    fn build_vertex_input(
+        &self,
+        regs: &Regs,
+        max_attributes: u32,
+        max_bindings: u32,
+    ) -> VertexInputState {
+        let mut state = VertexInputState::default();
+        for index in 0..max_attributes {
+            let attribute = &regs.vertex_attrib_format[index as usize];
+            let binding = attribute.buffer();
+            if attribute.constant() != 0 || binding >= max_bindings {
+                continue;
+            }
+            let offset = attribute.offset();
+            let repacked =
+                self.buffer_cache_runtime.is_vertex_repacked(binding) && offset >= 65;
+            state.attributes.push(
+                vk::VertexInputAttributeDescription2EXT::default()
+                    .location(index)
+                    .binding(binding)
+                    .format(maxwell_to_vk::vertex_format(
+                        &self.device,
+                        attribute.r#type(),
+                        attribute.size(),
+                    ))
+                    .offset(offset + if repacked { 3 } else { 0 }),
+            );
+        }
+
+        for binding in 0..max_bindings {
+            let input_binding = &regs.vertex_streams[binding as usize];
+            let is_instanced =
+                regs.vertex_stream_instances.is_instancing_enabled(binding as usize);
+            state.bindings.push(
+                vk::VertexInputBindingDescription2EXT::default()
+                    .binding(binding)
+                    .stride(if self.buffer_cache_runtime.is_vertex_repacked(binding) {
+                        72
+                    } else {
+                        input_binding.stride()
+                    })
+                    .input_rate(if is_instanced {
+                        vk::VertexInputRate::INSTANCE
+                    } else {
+                        vk::VertexInputRate::VERTEX
+                    })
+                    .divisor(if is_instanced { input_binding.frequency } else { 1 }),
+            );
+        }
+        state
+    }
+}
+
+/// Channels. The query cache keeps nothing of its own for a channel.
+impl RasterizerVulkan {
+    pub fn initialize_channel(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
+        self.texture_cache.create_channel(channel_id);
+        self.buffer_cache.create_channel(channel_id);
+        self.pipeline_cache.create_channel(channel_id);
+        self.state_tracker.setup_tables(maxwell3d);
+    }
+
+    pub fn bind_channel(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
+        self.last_repack_engine = std::ptr::null();
+        self.uniform_writes_lost = true;
+        self.texture_cache_runtime.end_depth_feedback();
+        self.texture_cache.bind_to_channel(channel_id);
+        self.buffer_cache.bind_to_channel(channel_id);
+        self.pipeline_cache.bind_to_channel(channel_id);
+        self.state_tracker.change_channel(maxwell3d);
+        self.state_tracker.invalidate_state();
+        self.bound_channel_id = channel_id;
+    }
+
+    pub fn release_channel(&mut self, channel_id: i32) {
+        if channel_id == self.bound_channel_id {
+            self.state_tracker.clear_channel();
+            self.last_repack_engine = std::ptr::null();
+            self.bound_channel_id = -1;
+        }
+        self.texture_cache.erase_channel(channel_id);
+        self.buffer_cache.erase_channel(channel_id);
+        self.pipeline_cache.erase_channel(channel_id);
+    }
+
+    #[must_use]
+    pub fn bound_channel_id(&self) -> i32 {
+        self.bound_channel_id
+    }
+}

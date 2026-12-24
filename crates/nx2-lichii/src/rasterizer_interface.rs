@@ -8,14 +8,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nx2_types::{COUNTER_HZ, Clock};
 
 pub use crate::buffer_cache::nx2_async_readback::RasterizerDownloadArea;
+use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2_async_readback::G_READ_DOWNLOADS;
-use crate::cache_types::DAddr;
+use crate::cache_types::{DAddr, DEVICE_PAGESIZE};
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,21 +66,109 @@ pub fn read_downloads_may_cover(_addr: DAddr, _size: u64) -> bool {
     G_READ_DOWNLOADS.load(Ordering::Acquire) != 0
 }
 
+/// The guest CPU's writes to pages that a cache holds (`GPUDirtyMemoryManager` and `GPU::applying_writes`).
+#[derive(Default)]
+struct CpuWrites {
+    /// Taken from the memory's tracker, and not shown to `RasterizerVulkan::on_cpu_write` yet.
+    written: Vec<(DAddr, u64)>,
+    /// Collected: into GPU-written pages, to be applied at the next `invalidate_gpu_cache`.
+    pending: Vec<(DAddr, u64)>,
+    /// Gathered, and being applied to the caches.
+    applying: Vec<(DAddr, u64)>,
+}
+
+impl CpuWrites {
+    fn take(&mut self, device_memory: &MaxwellDeviceMemoryManager) {
+        device_memory.take_all_written(|page| self.written.push((page, DEVICE_PAGESIZE)));
+    }
+}
+
 /// What the renderer asks of `Tegra::GPU`.
+///
+/// The guest's writes do not call the renderer when they trap: the tracker notes their pages, and
+/// `RasterizerVulkan::note_cpu_writes` takes them before the next command.
 #[derive(Clone)]
 pub struct Gpu {
     clock: Arc<dyn Clock>,
+    writes: Arc<Mutex<CpuWrites>>,
 }
 
 impl Gpu {
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { clock }
+        Self { clock, writes: Arc::default() }
     }
 
     /// `GetTicks`: nanoseconds, as an Ampere GPU counts them.
     #[must_use]
     pub fn get_ticks(&self) -> u64 {
         self.clock.ticks() * (1_000_000_000 / COUNTER_HZ)
+    }
+
+    fn writes(&self) -> MutexGuard<'_, CpuWrites> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next page the guest wrote that `on_cpu_write` has not seen. It stays visible to `for_each_pending_cpu_write`
+    /// until `noted_written`.
+    #[must_use]
+    pub fn next_written(&self, device_memory: &MaxwellDeviceMemoryManager) -> Option<(DAddr, u64)> {
+        let mut writes = self.writes();
+        if writes.written.is_empty() {
+            writes.take(device_memory);
+        }
+        writes.written.last().copied()
+    }
+
+    /// `on_cpu_write` saw the write that `next_written` gave: a write into GPU-written memory is collected.
+    pub fn noted_written(&self, range: (DAddr, u64), collect: bool) {
+        let mut writes = self.writes();
+        writes.written.retain(|written| *written != range);
+        if collect {
+            writes.pending.push(range);
+        }
+    }
+
+    /// `GPUDirtyMemoryManager::Gather`: the collected writes. They stay pending until `applied`.
+    #[must_use]
+    pub fn gather(&self) -> Vec<(DAddr, u64)> {
+        let mut writes = self.writes();
+        let gathered = std::mem::take(&mut writes.pending);
+        writes.applying.extend_from_slice(&gathered);
+        gathered
+    }
+
+    pub fn applied(&self, gathered: &[(DAddr, u64)]) {
+        self.writes().applying.retain(|range| !gathered.contains(range));
+    }
+
+    /// `ForEachPendingCpuWrite`
+    pub fn for_each_pending_cpu_write(
+        &self,
+        device_memory: &MaxwellDeviceMemoryManager,
+        callback: &mut dyn FnMut(DAddr, usize),
+    ) {
+        let mut writes = self.writes();
+        writes.take(device_memory);
+        for &(address, size) in
+            writes.written.iter().chain(&writes.pending).chain(&writes.applying)
+        {
+            callback(address, size as usize);
+        }
+    }
+
+    /// `HasPendingCPUWrites`
+    #[must_use]
+    pub fn has_pending_cpu_writes(
+        &self,
+        device_memory: &MaxwellDeviceMemoryManager,
+        addr: DAddr,
+        size: u64,
+    ) -> bool {
+        let mut found = false;
+        self.for_each_pending_cpu_write(device_memory, &mut |address, bytes| {
+            found |= address < addr + size && addr < address + bytes as u64;
+        });
+        found
     }
 }
