@@ -174,8 +174,8 @@ The references are Lichii's replays without the two filters that it puts over pi
 - In the loading map a colour's part differs by 2.3 of 255 on average. Nearly all of it is ASTC, which Lichii packs again as BC3 and
   we as BC7. With all of it packed as BC3, and with Lichii's decoder without our two corrections, 98% of the pixels are the same and
   the average is 0.03. The rest is not explained. From the pixels that ASTC has without packing, BC7 is 1.1 away and BC3 2.4.
-- In the race a colour's part differs by 2.9 to 3.7 of 255 on average in the four pictures measured. How much of it is ASTC is not known. The draws with mesh programs
-  are left out there.
+- In the race a colour's part differs by 3.3 of 255 on average over the 30 pictures. How much of it is ASTC is not known: its exact
+  pixels do not fit in the A750's memory. One draw with a mesh program is left out in each picture.
 
 ## Not there yet
 
