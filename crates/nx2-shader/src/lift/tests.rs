@@ -22,7 +22,7 @@ impl World {
 
     /// Runs one invocation, and gives what is at 0x1_0000_0000.
     fn run(mut self) -> u32 {
-        let program = lift(Stage::Compute, &mut self).unwrap();
+        let program = lift(Stage::Compute, &mut self, true).unwrap();
         run(&program, &[Place::default()], &mut self, &mut Words::new(), 1000).unwrap();
         self.memory[&0x1_0000_0000]
     }
@@ -147,7 +147,7 @@ fn an_address_needs_one_pointer() {
 
 #[test]
 fn what_is_not_translated_is_named() {
-    let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
+    let refused = |text: &str| lift(Stage::Compute, &mut World::new(text), true).unwrap_err();
     for text in [
         "FMUL.RM.D2 R0, R0, R0",
         "S2R R0, 0x50",
@@ -370,7 +370,7 @@ fn a_barrier_that_all_lanes_pass_stays_where_it_is() {
             @P0 BRA -0x70, PT
             EXIT PT"
         );
-        let program = lift(Stage::Compute, &mut World::new(&text)).unwrap();
+        let program = lift(Stage::Compute, &mut World::new(&text), true).unwrap();
         let mut values = program.blocks.iter().flat_map(|block| &block.instructions);
         values.any(|&value| program.op(value) == crate::ir::Op::Meet)
     };

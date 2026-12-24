@@ -114,6 +114,13 @@ impl Place {
             })
     }
 
+    /// Whether the bytes from `start` on are at the same places as all of the other's.
+    pub fn has_at(&self, start: u64, other: &Self) -> bool {
+        let ours = self.pieces(start..start + other.size());
+        ours.map(|piece| (piece.at, piece.size))
+            .eq(other.pieces.iter().map(|piece| (piece.at, piece.size)))
+    }
+
     /// The bytes of the image that a range of memory has.
     pub fn within(&self, range: &Range<u64>) -> Vec<Range<u64>> {
         let end = self.sorted.partition_point(|piece| piece[0] < range.end);
@@ -476,25 +483,29 @@ pub fn copy(
         })
 }
 
-/// Records what decodes blocks from a buffer, and copies the pixels to an image that is ready for it.
+/// Records what decodes blocks from buffers, and copies the pixels to an image that is ready for it.
 pub fn decode(
     recorder: &mut Recorder,
     image: vk::Image,
     shape: &Shape,
-    (blocks, copy): (vk::Buffer, vk::BufferImageCopy),
+    mut copies: &[(vk::Buffer, vk::BufferImageCopy)],
 ) -> Result<(), Error> {
-    let size = [copy.image_extent.width, copy.image_extent.height];
-    let from = (blocks, copy.buffer_offset);
-    let (pixels, offset) = {
-        let side = format::block(shape.format);
-        crate::astc::decode(recorder, from, size, side, shape.is_encoded())?
-    };
-    let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-    let commands = recorder.commands()?;
-    let copy = [copy.buffer_offset(offset)];
-    // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
-    unsafe {
-        recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &copy);
+    let side = format::block(shape.format);
+    while !copies.is_empty() {
+        let pieces = copies.iter().map(|(blocks, copy)| {
+            let size = [copy.image_extent.width, copy.image_extent.height];
+            ((*blocks, copy.buffer_offset), size)
+        });
+        let (pixels, offsets) = crate::astc::decode(recorder, pieces, side, shape.is_encoded())?;
+        let regions: Vec<_> =
+            copies.iter().zip(&offsets).map(|(copy, at)| copy.1.buffer_offset(*at)).collect();
+        copies = &copies[offsets.len()..];
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let commands = recorder.commands()?;
+        // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
+        unsafe {
+            recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &regions);
+        }
     }
     Ok(())
 }
@@ -569,7 +580,7 @@ impl Sparse {
             for (layer, level, rect) in grid.content(shape, block) {
                 let (buffer, offset) = recorder.upload(area(&rect) as u64, |out| out.fill(0))?;
                 let copy = copy(shape, layer, level, &rect, offset);
-                decode(recorder, image, shape, (buffer, copy))?;
+                decode(recorder, image, shape, &[(buffer, copy)])?;
             }
         } else {
             let content = grid.content(shape, block);
@@ -683,7 +694,8 @@ impl Sparse {
         (tiles.runs([row, rows, 0], rect), Level { start, size: [row, rows, 0], tiles })
     }
 
-    /// Loads what memory may have newer. The image is ready to be copied to.
+    /// Loads what memory may have newer. `make_ready` makes the image ready to be copied to. It is called when everything is
+    /// read, just before the copies.
     pub fn load(
         &mut self,
         (recorder, buffers): (&mut Recorder, &mut Buffers),
@@ -691,6 +703,7 @@ impl Sparse {
         shape: &Shape,
         place: &Place,
         room: Room,
+        make_ready: impl FnOnce(&mut Recorder) -> Result<(), Error>,
     ) -> Result<Loaded, Error> {
         let mut blocks = BTreeSet::new();
         for bytes in self.dirty.within(0..u64::MAX) {
@@ -706,10 +719,12 @@ impl Sparse {
                 Ok(_) if recorder.number() != number => {}
                 Ok((copies, loaded)) => {
                     self.bind(recorder, image, shape, &mut fresh)?;
+                    if copies.is_empty() {
+                        break loaded;
+                    }
+                    make_ready(recorder)?;
                     if format::is_decoded(shape.format) {
-                        for (buffer, copy) in copies {
-                            decode(recorder, image, shape, (buffer, copy))?;
-                        }
+                        decode(recorder, image, shape, &copies)?;
                         break loaded;
                     }
                     let commands = recorder.commands()?;

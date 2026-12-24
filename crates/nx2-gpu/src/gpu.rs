@@ -406,15 +406,22 @@ impl Shared {
     /// Reads memory once the renderer's work before is in it.
     fn read(&mut self, space: u32, at: u64, out: &mut [u8]) -> bool {
         let Some(space) = self.spaces.get(&space) else { return false };
+        let mut is_mapped = self.memory.read(space, GpuVa(at), out);
         if self.busy {
-            let flush = |place, part: Range<usize>| self.renderer.flush(place, part.len() as u64);
-            self.memory.parts(space, GpuVa(at), out.len(), flush);
+            let size = out.len();
+            let latest = |place, part: Range<usize>| {
+                let out = &mut out[part];
+                if !self.renderer.latest(place, out) {
+                    self.renderer.flush(place, out.len() as u64);
+                    self.memory.physical.copy_out(place, out);
+                }
+            };
+            self.memory.parts(space, GpuVa(at), size, latest);
         }
         if let Some(page) = space.syncpoints() {
-            let value = |id| self.syncpoints.value(id);
-            return self.memory.read(space, GpuVa(at), out) | fill(page, at, out, value);
+            is_mapped |= fill(page, at, out, |id| self.syncpoints.value(id));
         }
-        self.memory.read(space, GpuVa(at), out)
+        is_mapped
     }
 
     fn read_words(&mut self, space: u32, at: u64, count: usize) -> Option<Vec<u32>> {
@@ -2034,6 +2041,9 @@ mod tests {
         }
         fn wait_for_idle(&mut self) {}
         fn submit(&mut self) {}
+        fn latest(&mut self, _: PAddr, _: &mut [u8]) -> bool {
+            false
+        }
         fn flush(&mut self, _: PAddr, _: u64) {}
         fn invalidate(&mut self, _: PAddr, _: u64) {}
         fn present(

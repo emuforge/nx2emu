@@ -11,6 +11,7 @@
 mod astc;
 mod buffers;
 mod clear;
+mod copies;
 mod draw;
 mod fixed;
 mod format;
@@ -27,6 +28,7 @@ mod targets;
 mod tests;
 mod textures;
 mod tiles;
+mod tiling;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -44,10 +46,12 @@ use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
 use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
+pub use record::Given;
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
 use clear::{Area, Pipelines};
+use copies::Copies;
 use draw::{Bound, Draws, Key};
 use fixed::Fixed;
 use format::Colour;
@@ -94,6 +98,8 @@ pub struct Report {
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
     pub made: [(u64, Duration); 2],
+    /// What the card was given.
+    pub given: Given,
 }
 
 /// Counts something that began at `start`.
@@ -113,6 +119,8 @@ pub struct Step {
 }
 
 struct Telling {
+    /// How many steps are not told before the first one.
+    skip: usize,
     uses: Vec<String>,
     each: Box<dyn FnMut(Step) + Send>,
 }
@@ -143,6 +151,7 @@ struct Inner {
     buffers: Buffers,
     targets: Targets,
     pipelines: Pipelines,
+    copies: Copies,
     programs: Programs,
     draws: Draws,
     shown: Option<Shown>,
@@ -211,6 +220,7 @@ impl VulkanRenderer {
             buffers: Buffers::new(guest.clone()),
             targets: Targets::default(),
             pipelines: Pipelines::default(),
+            copies: Copies::default(),
             programs: Programs::default(),
             draws: Draws::default(),
             shown: None,
@@ -268,13 +278,15 @@ impl VulkanRenderer {
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
         let made = [inner.programs.made, inner.draws.made];
-        Report { programs: inner.programs.counts(), made, ..inner.report.clone() }
+        let (draws, launches) = (inner.report.draws, inner.report.launches);
+        let given = Given { draws, launches, ..inner.recorder.given };
+        Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
     }
 
-    /// Calls `each` after each draw, clear and launch from now on, or no longer. For finding out what goes wrong in one: it
-    /// waits for the card each time.
-    pub fn tell(&self, each: Option<Box<dyn FnMut(Step) + Send>>) {
-        lock(&self.inner).telling = each.map(|each| Telling { uses: Vec::new(), each });
+    /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
+    /// finding out what goes wrong in one: it waits for the card each time.
+    pub fn tell(&self, skip: usize, each: Option<Box<dyn FnMut(Step) + Send>>) {
+        lock(&self.inner).telling = each.map(|each| Telling { skip, uses: Vec::new(), each });
     }
 
     /// Writes each program that is translated from now on to a folder: `N.bin` as the console has it, from its header on, and
@@ -332,6 +344,13 @@ impl Inner {
 
     /// Tells about a step that was done, when somebody asks.
     fn step(&mut self, what: impl FnOnce() -> String) {
+        if let Some(telling) = &mut self.telling
+            && telling.skip != 0
+        {
+            telling.skip -= 1;
+            telling.uses.clear();
+            return;
+        }
         let Some(mut telling) = self.telling.take() else { return };
         let mut target = None;
         self.run("reading a target", |inner| {
@@ -451,6 +470,7 @@ impl Inner {
         );
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
+            self.copies.close(&self.gpu);
             self.draws.close(&self.gpu);
             for (_, sampler) in self.samplers.drain() {
                 // SAFETY: the card is done with it, and it is in the list once.
@@ -1035,12 +1055,6 @@ impl Inner {
         if area.is_empty() || layers == 0 {
             return Ok(());
         }
-        for &(index, _) in &all {
-            if uses.images.iter().any(|it| it.index == index) {
-                return self
-                    .refuse("it reads a texture that it draws to, which is not supported yet");
-            }
-        }
         // What was given out before buffers became one, or before work was handed in, is out of date.
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
@@ -1052,6 +1066,26 @@ impl Inner {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
             }
         };
+        let is_read = |index| uses.images.iter().any(|it| it.index == index);
+        for (index, target) in colours.iter_mut().enumerate() {
+            let blend = &mut fixed.blends[index];
+            // A colour that the program does not give is not written.
+            if outputs >> (index * 4) & 0xf == 0 {
+                blend.mask = vk::ColorComponentFlags::empty();
+            }
+            if target.is_some_and(|(to, ..)| is_read(to)) {
+                if !blend.mask.is_empty() {
+                    return self.refuse("it reads a colour target that it writes");
+                }
+                *target = None;
+            }
+        }
+        // While a program reads the depths, they can be tested, but not written.
+        let writes_depth = fixed.writes_depth();
+        let read_depth = depth.map(|(to, ..)| to).filter(|&to| is_read(to));
+        if read_depth.is_some() && writes_depth {
+            return self.refuse("it reads a depth target that it writes");
+        }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
                 "  vertex program {} at {vertex_at:x?}, pixel program {:?} at {:x?}",
@@ -1062,6 +1096,22 @@ impl Inner {
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
             told.push(format!("  {fixed:?}"));
+            for location in (0..32).filter(|location| vertex.inputs >> (location * 4) & 0xf != 0) {
+                let register = regs.get(0x1160 + location * 4);
+                let stream = register as usize & 0x1f;
+                let at = regs.address(0x1c04 + stream * 16);
+                let mut first = [0; 16];
+                let place = state.translate(GpuVa(at.0 + u64::from(register >> 7 & 0x3fff)));
+                if let Some((place, left)) = place.filter(|place| place.1 >= 16)
+                    && self.buffers.has(place, left.min(16))
+                {
+                    self.buffers.peek(place, &mut first);
+                }
+                told.push(format!(
+                    "  attribute {location}: {register:#010x}, stream {:#x?} at {at:x?}, {first:x?}",
+                    regs.get(0x1c00 + stream * 16)
+                ));
+            }
         }
         let mut key = Key {
             programs: [Some(vertex.id), pixel.as_ref().map(|pixel| pixel.id)],
@@ -1072,10 +1122,6 @@ impl Inner {
         let mut to = Attachments { colours: Vec::new(), depth: None, area, layers };
         for (index, target) in colours.iter().enumerate() {
             let blend = &mut fixed.blends[index];
-            // A colour that the program does not give is not written.
-            if outputs >> (index * 4) & 0xf == 0 {
-                blend.mask = vk::ColorComponentFlags::empty();
-            }
             let Some((target, surface, format)) = *target else {
                 key.colours.push(vk::Format::UNDEFINED);
                 to.colours.push(vk::ImageView::null());
@@ -1101,25 +1147,31 @@ impl Inner {
             )?);
         }
         if let Some((target, surface, format)) = depth {
-            self.drawn_to(target);
+            if writes_depth {
+                self.drawn_to(target);
+            }
             let target = self.targets.target(target);
             let view = target.view(&self.recorder, format, surface.first_layer, layers)?;
-            to.depth = Some((view, format::aspects(format)));
+            // The layout for reading stays until something is written, as a change ends the rendering.
+            let reading = vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            let layout = if read_depth.is_some() || !writes_depth && target.layout() == reading {
+                reading
+            } else {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            };
+            to.depth = Some((view, format::aspects(format), layout));
         }
-        self.arrange(&uses, constants.iter_mut().flatten())?;
+        self.arrange(&uses, constants.iter_mut().flatten(), read_depth)?;
         if std::mem::take(&mut self.stores_wait) {
             self.recorder.full_barrier()?;
         }
         if !self.recorder.is_drawing(&to) {
-            for (index, _) in all {
-                let target = self.targets.target(index);
-                let layout = if format::aspects(target.shape.format) == vk::ImageAspectFlags::COLOR
-                {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                };
-                target.set_layout(&mut self.recorder, layout)?;
+            for &(index, ..) in colours.iter().flatten() {
+                let layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
+            }
+            if let (Some((index, ..)), Some((.., layout))) = (depth, to.depth) {
+                self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
         }
         self.draws.record(
@@ -1450,31 +1502,34 @@ impl Inner {
         })
     }
 
-    /// Brings the images that programs use into their layouts. Nothing may load or store one after this.
+    /// Brings the images that programs use into their layouts, one of which can be the depth target of the draw. Nothing
+    /// may load or store one after this.
     fn arrange<'a>(
         &mut self,
         uses: &Uses,
         bound: impl Iterator<Item = &'a mut Bound>,
+        depth: Option<targets::Index>,
     ) -> Result<(), Error> {
-        let general = vk::ImageLayout::GENERAL;
         let mut views = Vec::new();
         for (at, it) in uses.images.iter().enumerate() {
             let is_same = |other: &ImageUse| other.index == it.index;
             let layout = if uses.images.iter().any(|other| is_same(other) && other.is_image) {
-                views.push(it.view);
-                general
+                vk::ImageLayout::GENERAL
+            } else if depth == Some(it.index) {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
             } else {
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
             };
+            views.push((it.view, layout));
             if !uses.images[..at].iter().any(is_same) {
                 self.targets.target(it.index).set_layout(&mut self.recorder, layout)?;
             }
         }
         for bound in bound {
             if let Bound::Texture(view, _, layout) = bound
-                && views.contains(view)
+                && let Some((_, wanted)) = views.iter().find(|(it, _)| it == view)
             {
-                *layout = general;
+                *layout = *wanted;
             }
         }
         Ok(())
@@ -1534,7 +1589,7 @@ impl Inner {
         if (self.buffers.merges, self.recorder.number()) != given {
             return Err(Error::Drawn(0, 0));
         }
-        self.arrange(&uses, bound.iter_mut())?;
+        self.arrange(&uses, bound.iter_mut(), None)?;
         self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);
@@ -1606,8 +1661,22 @@ impl Renderer for VulkanRenderer {
         inner.step(|| "a launch".to_owned());
     }
 
-    fn copy(&mut self, _state: &mut dyn EngineState, _copy: Copy2d) -> bool {
-        false
+    fn copy(&mut self, state: &mut dyn EngineState, copy: Copy2d) -> bool {
+        let mut done = false;
+        let mut inner = lock(&self.inner);
+        match copy {
+            Copy2d::Blit => {
+                inner.run("a blit", |inner| {
+                    inner.again(|inner| {
+                        done = inner.blit(state)?;
+                        Ok(())
+                    })
+                });
+                inner.step(|| "a blit".to_owned());
+            }
+            Copy2d::Copy => {}
+        }
+        done
     }
 
     fn inline_write(&mut self, at: PAddr, data: &[u8]) {
@@ -1671,6 +1740,20 @@ impl Renderer for VulkanRenderer {
             inner.bring_back(&(at.0..at.0 + size))?;
             inner.buffers.flush(&mut inner.recorder, at, size)
         });
+    }
+
+    fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
+        let mut inner = lock(&self.inner);
+        let inner = &mut *inner;
+        let size = out.len() as u64;
+        if !inner.buffers.has(at, size) {
+            return false;
+        }
+        let Some(is_pending) = inner.buffers.latest(&inner.recorder, at, out) else { return false };
+        if is_pending {
+            inner.run("a wait for a report", |inner| inner.recorder.full_barrier());
+        }
+        true
     }
 
     fn invalidate(&mut self, at: PAddr, size: u64) {

@@ -14,6 +14,7 @@ use nx2_cpu::{Op, ThreadContext, decode};
 use nx2_mem::AddressSpace;
 
 use crate::Counts;
+use crate::fault::Stopped;
 use crate::trace::{Trace, jump, reads_flags, writes_flags};
 
 // The guest's registers by number: X0 to X30, and these.
@@ -37,8 +38,32 @@ pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
 pub const WORD_OUTSIDE: usize = WORD_ATOMIC + 1;
 pub const WORD_ARITHMETIC: usize = WORD_OUTSIDE + 1;
 pub const WORD_COUNTS: usize = WORD_ARITHMETIC + 1;
+/// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign, the largest number that
+/// is not infinite, and the smallest that is normal. Then the last two again for one number: the first infinite one and the
+/// smallest, both without their sign and with a zero behind.
+pub const WORD_NUMBERS: usize = WORD_COUNTS + 1;
+pub const NUMBERS: [u64; 14] = {
+    let (all, most, least) = (0x7fff_ffff, 0x7f7f_ffff, 0x0080_0000);
+    let (all_64, most_64, least_64) = (u64::MAX >> 1, 0x7fef_ffff_ffff_ffff, 1 << 52);
+    [
+        all | all << 32,
+        all | all << 32,
+        most | most << 32,
+        most | most << 32,
+        least | least << 32,
+        least | least << 32,
+        all_64,
+        all_64,
+        most_64,
+        most_64,
+        least_64,
+        least_64,
+        0x7ff << 53,
+        1 << 53,
+    ]
+};
 /// The words of a table.
-pub const WORDS: usize = WORD_COUNTS + 1;
+pub const WORDS: usize = WORD_NUMBERS + NUMBERS.len();
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
@@ -91,21 +116,28 @@ pub struct Place {
     pub index: u8,
     /// The guest register whose newest value is in each register of [`POOL`], or [`NOTHING`].
     held: [u8; POOL.len()],
+    /// The same for [`VECTORS`].
+    vectors: [u8; VECTORS.len()],
     flags: Flags,
 }
 
 const NOTHING: u8 = 0xff;
 
 impl Place {
-    /// Brings `t` up to date. `pool` and `flags` are the host's.
-    pub fn restore(&self, t: &mut ThreadContext, pool: &[u64; POOL.len()], flags: u64) {
-        for (&guest, &value) in self.held.iter().zip(pool) {
+    /// Brings `t` up to date with what the host had in its registers.
+    pub fn restore(&self, t: &mut ThreadContext, stopped: &Stopped) {
+        for (&guest, &value) in self.held.iter().zip(&stopped.pool) {
             if guest != NOTHING {
                 *t.x.get_mut(guest as usize).unwrap_or(&mut t.sp) = value;
             }
         }
+        for (&guest, &value) in self.vectors.iter().zip(&stopped.vectors) {
+            if guest != NOTHING {
+                t.v[guest as usize] = value;
+            }
+        }
         if let Flags::Host { inverted } = self.flags {
-            let bit = |n: u32| (flags >> n) as u32 & 1;
+            let bit = |n: u32| (stopped.flags >> n) as u32 & 1;
             let carry = bit(0) ^ u32::from(inverted);
             t.nzcv = bit(7) << 31 | bit(6) << 30 | carry << 29 | bit(11) << 28;
         }
@@ -186,6 +218,7 @@ fn accesses_memory(op: Op) -> bool {
             | Op::PairSimd
             | Op::Structures
             | Op::StructureElement
+            | Op::DcClean
     )
 }
 
@@ -218,6 +251,8 @@ pub fn can(op: Op, word: u32) -> bool {
         Barrier => matches!(bits(word, 5, 3), 4 | 5),
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
+        // Of address 0, it is for the interpreter.
+        Op::DcClean => d != 31,
         _ if ATOMIC.contains(&op) => true,
         // Without a translation, a block calls the interpreter's function. It has none for accesses to memory.
         _ => is_vector(op) || vector::can(op, word),
@@ -253,6 +288,8 @@ const RDI: Reg = 7;
 const TABLES: Reg = 15;
 /// Those that hold guest registers. No code around a block keeps anything in them.
 pub const POOL: [Reg; 9] = [8, 9, 10, 11, 3, 5, 12, 13, 14];
+/// Those of vectors. XMM0 to XMM3 are for one instruction only.
+pub const VECTORS: [Reg; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 /// Conditions as x86 numbers them.
 const CC_ALWAYS: u8 = 16;
@@ -272,6 +309,29 @@ struct Held {
     used: usize,
 }
 
+/// A vector register of the guest in one of the host. Above `size` bytes, all is zero.
+#[derive(Clone, Copy)]
+struct HeldVector {
+    guest: u32,
+    changed: bool,
+    used: usize,
+    size: u32,
+}
+
+/// What all of the host's registers have, by their numbers.
+#[derive(Clone, Copy, Default)]
+struct Registers {
+    general: [Option<Held>; 16],
+    vectors: [Option<HeldVector>; 16],
+}
+
+/// The guest registers that a block uses, and those that it changes, one bit each. First X and SP, and then V.
+#[derive(Clone, Copy, Default)]
+struct Used {
+    general: (u64, u64),
+    vectors: (u32, u32),
+}
+
 #[derive(Clone, Copy)]
 struct Address {
     base: Reg,
@@ -281,13 +341,21 @@ struct Address {
 
 struct Block {
     code: Vec<u8>,
-    held: [Option<Held>; 16],
+    held: Registers,
     /// Host registers that this instruction uses.
     pinned: u16,
-    /// The guest registers that were held at any time, and those that changed, one bit each.
-    used: (u64, u64),
+    pinned_vectors: u16,
+    used: Used,
     /// All that is held stays where it is, as the block is a loop.
     fixed: bool,
+    /// The same for vectors.
+    fixed_vectors: bool,
+    /// Whether the instruction can still be given up.
+    in_arithmetic: bool,
+    /// The guest registers whose number is in the program.
+    known: [Option<u64>; 64],
+    /// The word of the next instruction, when it follows in the block.
+    next: Option<u32>,
     now: usize,
     length: usize,
     flags: Flags,
@@ -301,7 +369,7 @@ struct Block {
     /// Guest registers with an address that cannot reach past the space around the view, one bit each.
     checked: u64,
     /// What was held before the arithmetic of this instruction, and the ends of the jumps to where it is given up.
-    before: [Option<Held>; 16],
+    before: Registers,
     given_up: Vec<usize>,
     cold: Vec<Cold>,
     sides: Vec<Side>,
@@ -320,7 +388,7 @@ struct Again {
 /// counted and not done.
 struct Side {
     from: usize,
-    held: [Option<Held>; 16],
+    held: Registers,
     flags: Flags,
     target: u64,
     left: usize,
@@ -330,8 +398,8 @@ struct Side {
 struct Cold {
     from: Vec<usize>,
     back: usize,
-    before: [Option<Held>; 16],
-    after: [Option<Held>; 16],
+    before: Registers,
+    after: Registers,
     op: Op,
     word: u32,
 }
@@ -345,7 +413,7 @@ pub fn translate(trace: &Trace, first_link: u32, slots: i64) -> Translated {
         block.body(trace, None);
         block.used
     });
-    let used = again.filter(|used| used.0.count_ones() as usize <= POOL.len());
+    let used = again.filter(|used| used.general.0.count_ones() as usize <= POOL.len());
     let mut block = Block::new(trace, slots);
     block.body(trace, used);
     let stubs = (0..block.links.len())
@@ -373,7 +441,8 @@ fn loops(trace: &Trace) -> bool {
 }
 
 /// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends. Behind it is what a
-/// block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX.
+/// block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX. It keeps all registers of
+/// [`POOL`] and [`VECTORS`].
 pub fn entry() -> (Vec<u8>, usize, usize) {
     // An instruction with a word of the table, whose address is in RDX or R15.
     let table = |code: &mut Vec<u8>, bytes: &[u8], word: usize| {
@@ -393,11 +462,28 @@ pub fn entry() -> (Vec<u8>, usize, usize) {
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
     let outside = code.len();
     code.extend([0x57, 0x56]); // PUSH RDI and RSI
+    code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
+    let keep = |code: &mut Vec<u8>, load: bool| {
+        for n in 0..12_u8 {
+            let reg = n + 4;
+            // MOVUPS and MOV with RSP and an offset
+            code.extend((reg >= 8).then_some(0x44));
+            code.extend([0x0f, 0x11 - u8::from(load), 0x84 | (reg & 7) << 3, 0x24]);
+            code.extend((16 * u32::from(n)).to_le_bytes());
+        }
+        for n in 0..4_u8 {
+            code.extend([0x4c, if load { 0x8b } else { 0x89 }, 0x84 | n << 3, 0x24]);
+            code.extend((192 + 8 * u32::from(n)).to_le_bytes());
+        }
+    };
+    keep(&mut code, false);
     table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     table(&mut code, &[0x49, 0x8b, 0xb7], WORD_COUNTS); // MOV RSI
     table(&mut code, &[0x41, 0xff, 0x97], WORD_ARITHMETIC); // CALL
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
+    keep(&mut code, true);
+    code.extend([0x48, 0x81, 0xc4, 0xe0, 0, 0, 0]); // ADD RSP, 224
     code.extend([0x5e, 0x5f, 0xc3]);
     (code, back, outside)
 }
@@ -406,10 +492,15 @@ impl Block {
     fn new(trace: &Trace, slots: i64) -> Self {
         Self {
             code: Vec::with_capacity(trace.steps.len() * 32 + 64),
-            held: [None; 16],
+            held: Registers::default(),
             pinned: 0,
-            used: (0, 0),
+            pinned_vectors: 0,
+            used: Used::default(),
             fixed: false,
+            fixed_vectors: false,
+            in_arithmetic: false,
+            known: [None; 64],
+            next: None,
             now: 0,
             length: trace.steps.len(),
             flags: Flags::Memory,
@@ -419,7 +510,7 @@ impl Block {
             links: Vec::new(),
             places: Vec::new(),
             checked: 0,
-            before: [None; 16],
+            before: Registers::default(),
             given_up: Vec::new(),
             cold: Vec::new(),
             sides: Vec::new(),
@@ -452,7 +543,7 @@ impl Block {
     }
 
     /// All but the links' stubs. A loop has all registers of `used` loaded before it starts, and written back when it ends.
-    fn body(&mut self, trace: &Trace, used: Option<(u64, u64)>) {
+    fn body(&mut self, trace: &Trace, used: Option<Used>) {
         // Which flags are wanted, from the end.
         let mut wanted = vec![trace.flags; trace.steps.len() + 1];
         for (n, step) in trace.steps.iter().enumerate().rev() {
@@ -464,21 +555,30 @@ impl Block {
         let start = self.pc;
         // Time that is up: go back before anything is done.
         let late = self.count();
-        if let Some((held, changed)) = used {
+        if let Some(Used { general, vectors }) = used {
             self.fixed = true;
-            let guests = (0..64).filter(|guest| held >> guest & 1 == 1);
+            let guests = (0..64).filter(|guest| general.0 >> guest & 1 == 1);
             for (reg, guest) in POOL.into_iter().zip(guests) {
-                let changed = changed >> guest & 1 == 1;
-                self.held[reg as usize] = Some(Held { guest, changed, used: 0 });
+                let changed = general.1 >> guest & 1 == 1;
+                self.held.general[reg as usize] = Some(Held { guest, changed, used: 0 });
+            }
+            self.fixed_vectors = vectors.0.count_ones() as usize <= VECTORS.len();
+            let guests = (0..32).filter(|guest| vectors.0 >> guest & 1 == 1);
+            for (reg, guest) in VECTORS.into_iter().zip(guests).filter(|_| self.fixed_vectors) {
+                let changed = vectors.1 >> guest & 1 == 1;
+                self.held.vectors[reg as usize] =
+                    Some(HeldVector { guest, changed, used: 0, size: 16 });
             }
             self.load_all();
         }
         let head = self.code.len();
         let mut end = Some(start);
         for (n, step) in trace.steps.iter().enumerate() {
-            (self.pinned, self.now, self.wanted) = (0, n, (wanted[n], wanted[n + 1]));
+            (self.pinned, self.pinned_vectors) = (0, 0);
+            (self.now, self.wanted) = (n, (wanted[n], wanted[n + 1]));
             self.pc = step.pc;
             let next = trace.steps.get(n + 1).map(|step| step.pc);
+            self.next = trace.steps.get(n + 1).map(|step| step.word);
             end = Some(step.pc.wrapping_add(4));
             let Some((target, conditional)) = jump(step) else {
                 if step.op == Op::BranchReg && next.is_some() {
@@ -508,6 +608,10 @@ impl Block {
             if self.fixed {
                 // Nobody needs the flags, or it would be no loop.
                 self.flags = Flags::Memory;
+                if !self.fixed_vectors {
+                    self.write_vectors_back();
+                    self.held.vectors = Default::default();
+                }
                 let late = self.count();
                 self.go_on(start);
                 // Other cores see it when the block is taken away, as with all links.
@@ -725,45 +829,50 @@ impl Block {
         let now = self.now + 1;
         let found = POOL
             .into_iter()
-            .find(|&r| matches!(self.held[r as usize], Some(held) if held.guest == guest));
+            .find(|&r| matches!(self.held.general[r as usize], Some(held) if held.guest == guest));
         let reg = found.unwrap_or_else(|| {
             assert!(!self.fixed, "a loop holds all that it uses");
             let free = POOL.into_iter().filter(|&r| self.pinned >> r & 1 == 0);
-            let oldest = |&r: &Reg| self.held[r as usize].map_or(0, |held| held.used);
+            let oldest = |&r: &Reg| self.held.general[r as usize].map_or(0, |held| held.used);
             let reg = free.min_by_key(oldest).expect("no instruction needs this many");
             self.write_back(reg);
-            self.held[reg as usize] = Some(Held { guest, changed: false, used: now });
+            self.held.general[reg as usize] = Some(Held { guest, changed: false, used: now });
             if load {
                 self.rm(0, true, 0x8b, reg, Self::slot(guest as usize), false);
             }
             reg
         });
         self.pinned |= 1 << reg;
-        self.used.0 |= 1 << guest;
+        self.used.general.0 |= 1 << guest;
         if changed {
-            self.used.1 |= 1 << guest;
+            self.used.general.1 |= 1 << guest;
+            self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
         }
-        let held = self.held[reg as usize].as_mut().expect("it was just set");
+        let held = self.held.general[reg as usize].as_mut().expect("it was just set");
         held.used = now;
         held.changed |= changed;
         reg
     }
 
     fn write_back(&mut self, reg: Reg) {
-        if let Some(Held { guest, changed: true, .. }) = self.held[reg as usize] {
+        if let Some(Held { guest, changed: true, .. }) = self.held.general[reg as usize] {
             self.rm(0, true, 0x89, reg, Self::slot(guest as usize), false);
         }
     }
 
     /// What follows can fault. Until then the registers are as they are now.
     fn place(&mut self) {
-        let held = POOL.map(|reg| match self.held[reg as usize] {
+        let held = POOL.map(|reg| match self.held.general[reg as usize] {
             Some(Held { guest, changed: true, .. }) => guest as u8,
             _ => NOTHING,
         });
+        let vectors = VECTORS.map(|reg| match self.held.vectors[reg as usize] {
+            Some(HeldVector { guest, changed: true, .. }) => guest as u8,
+            _ => NOTHING,
+        });
         let at = self.code.len() as u32;
-        self.places.push(Place { at, index: self.now as u8, held, flags: self.flags });
+        self.places.push(Place { at, index: self.now as u8, held, vectors, flags: self.flags });
     }
 
     /// Faults when the address is not in the address space. Changes RCX, and no flags.
@@ -1006,6 +1115,12 @@ impl Block {
         let next = pc.wrapping_add(4);
         match op {
             Op::Hint | Op::Prfm => {}
+            // It only has to be there.
+            Op::DcClean => {
+                let address = self.x(d, RDX);
+                self.check(address);
+                self.rm(0, false, 0x0fb6, RAX, Self::guest(address, 0), false);
+            }
             Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
             Op::Rev => {
                 let from = self.x(n, RAX);
@@ -1027,6 +1142,7 @@ impl Block {
                 };
                 let to = self.result(d);
                 self.number(to, address);
+                self.known[d as usize] = (d != 31).then_some(address);
             }
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => self.add_or_subtract(op, word),
             Op::LogicImm | Op::LogicShift => self.logic(op, word),
@@ -1034,7 +1150,24 @@ impl Block {
                 let by = 16 * bits(word, 21, 2);
                 let value = u64::from(bits(word, 5, 16)) << by;
                 let mask = if wide { u64::MAX } else { 0xffff_ffff };
-                match bits(word, 29, 2) {
+                let kind = bits(word, 29, 2);
+                let known = self.known.get(d as usize).copied().flatten().filter(|_| d != 31);
+                let made = match kind {
+                    0 => Some(!value & mask),
+                    2 => Some(value),
+                    _ => known.map(|known| (known & !(0xffff << by) | value) & mask),
+                };
+                if let Some(made) = made.filter(|_| d != 31) {
+                    // Another MOVK for the same register makes the number itself. Its word differs in the number and the place.
+                    let more = |next: u32| next & 0xff80_001f == word & 0x8000_001f | 0x7280_0000;
+                    if !self.next.is_some_and(more) {
+                        let to = self.result(d);
+                        self.number(to, made);
+                    }
+                    self.known[d as usize] = Some(made);
+                    return false;
+                }
+                match kind {
                     3 if d != 31 => {
                         self.clobber();
                         let to = self.hold(d, true, true);
@@ -1385,10 +1518,7 @@ impl Block {
     fn atomic(&mut self, op: Op, word: u32) {
         self.save_flags();
         self.write_all_back();
-        for held in self.held.iter_mut().flatten() {
-            // A loop writes back all that it changes anywhere.
-            held.changed &= self.fixed;
-        }
+        self.written();
         self.code.extend([0x57, 0x56, 0x48, 0x83, 0xec, 8]); // PUSH RDI and RSI, SUB RSP, 8
         self.rm(0, true, 0x8b, RSI, Self::table(WORD_SPACE), false);
         self.number(RDX, word.into());
@@ -1408,11 +1538,15 @@ impl Block {
             _ => 1 << bits(word, 0, 5),
         } & 0x7fff_ffff_u64;
         self.checked &= !changed;
+        self.known = [None; 64];
+        if !self.fixed_vectors {
+            self.held.vectors = Default::default();
+        }
         if self.fixed {
             return self.load_all();
         }
         for reg in POOL {
-            let held = &mut self.held[reg as usize];
+            let held = &mut self.held.general[reg as usize];
             // The host's functions keep the others.
             if (8..12).contains(&reg) || held.is_some_and(|held| changed >> held.guest & 1 == 1) {
                 *held = None;
@@ -1598,13 +1732,29 @@ impl Block {
 
     fn write_all_back(&mut self) {
         POOL.into_iter().for_each(|reg| self.write_back(reg));
+        self.write_vectors_back();
+    }
+
+    fn write_vectors_back(&mut self) {
+        VECTORS.into_iter().for_each(|reg| self.write_vector_back(reg));
+    }
+
+    /// The context has all that has changed. A loop still writes back at its end what it changes anywhere.
+    fn written(&mut self) {
+        self.held.general.iter_mut().flatten().for_each(|held| held.changed &= self.fixed);
+        self.held.vectors.iter_mut().flatten().for_each(|held| held.changed &= self.fixed_vectors);
     }
 
     /// Loads all that is held, after something else has changed the context.
     fn load_all(&mut self) {
         for reg in POOL {
-            if let Some(held) = self.held[reg as usize] {
+            if let Some(held) = self.held.general[reg as usize] {
                 self.rm(0, true, 0x8b, reg, Self::slot(held.guest as usize), false);
+            }
+        }
+        for reg in VECTORS {
+            if let Some(held) = self.held.vectors[reg as usize] {
+                self.load_vector(reg, 16, Self::v(held.guest));
             }
         }
     }

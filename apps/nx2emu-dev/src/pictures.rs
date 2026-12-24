@@ -83,13 +83,16 @@ impl Pictures {
 fn tell(renderer: &VulkanRenderer, file: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::create(file)?;
     let (mut count, mut last) = (0, Instant::now());
-    renderer.tell(Some(Box::new(move |step: Step| {
-        let mut text = format!("step {count}, {:?}: {}\n", last.elapsed(), step.what);
-        step.uses.iter().for_each(|line| text += &format!("{line}\n"));
-        // What cannot be written is missing in the file.
-        let _ = file.write_all(text.as_bytes());
-        (count, last) = (count + 1, Instant::now());
-    })));
+    renderer.tell(
+        0,
+        Some(Box::new(move |step: Step| {
+            let mut text = format!("step {count}, {:?}: {}\n", last.elapsed(), step.what);
+            step.uses.iter().for_each(|line| text += &format!("{line}\n"));
+            // What cannot be written is missing in the file.
+            let _ = file.write_all(text.as_bytes());
+            (count, last) = (count + 1, Instant::now());
+        })),
+    );
     Ok(())
 }
 

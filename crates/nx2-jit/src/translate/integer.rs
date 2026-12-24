@@ -40,6 +40,8 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Aba
         | Op::ShrImm
         | Op::SraImm
+        | Op::RshrImm
+        | Op::RsraImm
         | Op::ShlSli
         | Op::Shll2
         | Op::AddSubLong
@@ -55,6 +57,9 @@ pub fn can(op: Op, word: u32) -> bool {
         // The host shifts these by a number for each lane, but signed ones of 64 bits.
         Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
         Op::AddLongAcross => scale == 0 && bit(word, 29),
+        Op::Qadd => !bit(word, 28) && (scale < 2 || scale == 2 && !bit(word, 29)),
+        // Of vectors, and not from 64 bits, which the host does not have.
+        Op::Qxtn | Op::Qxtun => scale < 2 && !bit(word, 28),
         // Without rounding.
         Op::Shrn => !bit(word, 11),
         // TBL of one register.
@@ -226,7 +231,7 @@ impl Block {
     /// The low eight bytes of XMM0 become the lower half of Vd, or the upper one without a change of the other.
     fn set_half(&mut self, d: u32, upper: bool) {
         if upper {
-            self.load_vector(1, 8, Self::v(d, 0));
+            self.get(1, d, 0, 8);
             self.packed(0x6c, 1, 0);
             self.set_v(d, 1);
         } else {
@@ -272,7 +277,7 @@ impl Block {
         let (u, scalar) = (bit(word, 29), bit(word, 28));
         let scale = bits(word, 22, 2);
         let size = if bit(word, 30) && !scalar { 16 } else { 8 };
-        self.load_vector(0, size, Self::v(n, 0));
+        self.get(0, n, 0, size);
         let second = matches!(
             op,
             Op::AddSub
@@ -288,11 +293,38 @@ impl Block {
                 | Op::Shl
                 | Op::Logic
                 | Op::AddPair
+                | Op::Qadd
         );
         if second {
-            self.load_vector(1, size, Self::v(m, 0));
+            self.get(1, m, 0, size);
         }
         match op {
+            Op::Qadd => {
+                self.clobber();
+                self.copy(2, 0);
+                self.add_lanes(scale, 2, 1);
+                if scale == 2 {
+                    // The host does not have it. A sum whose sign is that of neither number is too large.
+                    self.copy(3, 0);
+                    self.packed(0xef, 3, 2);
+                    self.packed(0xef, 1, 2);
+                    self.packed(0xdb, 1, 3);
+                    self.shift_lanes(2, 4, 1, 31);
+                    // 0x7fffffff, or the same with all bits changed for two negative ones.
+                    self.shift_lanes(2, 4, 0, 31);
+                    self.packed(0x76, 3, 3);
+                    self.shift_lanes(2, RIGHT, 3, 1);
+                    self.packed(0xef, 0, 3);
+                    // Where it is too large, and the sum elsewhere.
+                    self.packed(0xdb, 0, 1);
+                    self.copy(3, 1);
+                    self.packed(0xdf, 3, 2); // PANDN
+                    self.packed(0xeb, 0, 3);
+                } else {
+                    self.packed([[0xec, 0xed], [0xdc, 0xdd]][usize::from(u)][scale as usize], 0, 1);
+                }
+                self.saturated(2, 0);
+            }
             Op::AddSub if u => self.subtract_lanes(scale, 0, 1),
             Op::AddSub => self.add_lanes(scale, 0, 1),
             Op::Cmgt | Op::Cmge => {
@@ -363,7 +395,7 @@ impl Block {
                 self.extreme(false, u, scale, 2, 1);
                 self.subtract_lanes(scale, 0, 2);
                 if op == Op::Aba {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     self.add_lanes(scale, 0, 1);
                 }
             }
@@ -376,7 +408,7 @@ impl Block {
                     } else {
                         (m, 4 * (high << 1 | low >> 1))
                     };
-                    self.load_vector(1, 4, Self::v(m, at & !3));
+                    self.get(1, m, at & !3, 4);
                     if at & 2 != 0 {
                         self.shift_lanes(2, RIGHT, 1, 16);
                     }
@@ -384,7 +416,7 @@ impl Block {
                 }
                 self.multiply(scale, 0, 1);
                 if matches!(op, Op::MlaMls | Op::MlaMlsElement) {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     if if element { bit(word, 14) } else { u } {
                         self.subtract_lanes(scale, 1, 0);
                     } else {
@@ -395,7 +427,7 @@ impl Block {
             }
             Op::Shl => self.shift_by_lanes(scale, u),
             Op::Logic => self.select(word, size),
-            Op::ShrImm | Op::SraImm | Op::ShlSli | Op::Shrn => {
+            Op::ShrImm | Op::SraImm | Op::RshrImm | Op::RsraImm | Op::ShlSli | Op::Shrn => {
                 return self.shift_by_number(op, word, size);
             }
             Op::Cnt => {
@@ -421,12 +453,37 @@ impl Block {
                 self.shuffled(0, shuffle(|n| Some(n ^ (group - (1 << scale)))));
             }
             Op::Xtn => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shuffled(0, Self::narrow_mask(scale, false));
                 return self.set_half(d, bit(word, 30));
             }
+            Op::Qxtn | Op::Qxtun => {
+                self.clobber();
+                self.get(0, n, 0, 16);
+                self.copy(2, 0);
+                let unsigned = bit(word, 29);
+                if op == Op::Qxtn && unsigned {
+                    // The host takes these for signed numbers. PMINUW or PMINUD.
+                    let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
+                    self.constant(1, (most, most));
+                    self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
+                }
+                // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
+                match (scale, unsigned) {
+                    (0, false) => self.packed(0x63, 0, 0),
+                    (0, true) => self.packed(0x67, 0, 0),
+                    (_, false) => self.packed(0x6b, 0, 0),
+                    (_, true) => self.packed_more(0x2b, 0, 0),
+                }
+                // QC, when they are not the same any more.
+                self.copy(1, 0);
+                self.widen(scale, unsigned, 1);
+                self.saturated(1, 2);
+                self.only(8, 0);
+                return self.set_half(d, bit(word, 30));
+            }
             Op::AddpScalar => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shuffle_words(1, 0, 0x4e);
                 self.packed(0xd4, 0, 1);
             }
@@ -477,6 +534,18 @@ impl Block {
         let size = if matches!(op, Op::AddpScalar | Op::AddLongAcross) { 8 } else { size };
         self.only(size, 0);
         self.set_v(d, 0);
+    }
+
+    /// Sets QC in FPSR when two are not the same. Changes the first one, RAX, RCX and the host's flags.
+    fn saturated(&mut self, one: Reg, other: Reg) {
+        self.equal(0, one, other);
+        self.packed(0xd7, RAX, one); // PMOVMSKB
+        self.rr(false, 0x33, RCX, RCX);
+        self.ri(false, 7, RAX, 0xffff);
+        self.opcode(0, false, 0x0f95, 0, 0, RCX, false); // SETNE
+        self.byte(0xc0 | RCX);
+        self.shift(false, 4, RCX, 27);
+        self.rm(0, false, 0x09, RCX, Self::fpsr(), false);
     }
 
     /// A shift to the right without a change of the flags.
@@ -552,7 +621,7 @@ impl Block {
             };
             return self.packed(opcode, 0, 1);
         }
-        self.load_vector(2, size, Self::v(d, 0));
+        self.get(2, d, 0, size);
         if kind == 1 {
             // Vd says where Vn is taken, and where Vm.
             self.packed(0xef, 0, 1);
@@ -576,7 +645,7 @@ impl Block {
         let lane = 8 << scale;
         match op {
             Op::Shrn => {
-                self.load_vector(0, 16, Self::v(n, 0));
+                self.get(0, n, 0, 16);
                 self.shift_lanes(scale + 1, RIGHT, 0, 2 * lane - number);
                 self.shuffled(0, Self::narrow_mask(scale, false));
                 return self.set_half(d, bit(word, 30));
@@ -585,7 +654,7 @@ impl Block {
                 let by = number - lane;
                 self.shift_lanes(scale, LEFT, 0, by);
                 if bit(word, 29) && by != 0 {
-                    self.load_vector(1, size, Self::v(d, 0));
+                    self.get(1, d, 0, size);
                     let low = u64::MAX >> (64 - by);
                     let mask = (0..64 / lane).fold(0, |all, n| all | low << (n * lane));
                     self.constant(2, (mask, mask));
@@ -595,13 +664,23 @@ impl Block {
             }
             _ => {
                 let by = 2 * lane - number;
+                let rounded = matches!(op, Op::RshrImm | Op::RsraImm);
+                if rounded {
+                    // The highest bit of those that leave.
+                    self.copy(1, 0);
+                    self.shift_lanes(scale, LEFT, 1, lane - by);
+                    self.shift_lanes(scale, RIGHT, 1, lane - 1);
+                }
                 if bit(word, 29) {
                     self.shift_lanes(scale, RIGHT, 0, by);
                 } else {
                     self.shift_signed(scale, 0, by);
                 }
-                if op == Op::SraImm {
-                    self.load_vector(1, size, Self::v(d, 0));
+                if rounded {
+                    self.add_lanes(scale, 0, 1);
+                }
+                if matches!(op, Op::SraImm | Op::RsraImm) {
+                    self.get(1, d, 0, size);
                     self.add_lanes(scale, 0, 1);
                 }
             }
@@ -619,9 +698,9 @@ impl Block {
             scale = bits(word, 16, 7).ilog2() - 3;
         }
         if op == Op::AddSubWide {
-            self.load_vector(0, 16, Self::v(n, 0));
+            self.get(0, n, 0, 16);
         } else {
-            self.load_vector(0, 8, Self::v(n, half));
+            self.get(0, n, half, 8);
             self.widen(scale, u, 0);
         }
         if matches!(op, Op::Shll2 | Op::Shll) {
@@ -632,7 +711,7 @@ impl Block {
             }
             return self.set_v(d, 0);
         }
-        self.load_vector(1, 8, Self::v(m, half));
+        self.get(1, m, half, 8);
         self.widen(scale, u, 1);
         let subtract = bit(word, 13);
         match op {
@@ -645,7 +724,7 @@ impl Block {
                     _ => self.multiply(scale + 1, 0, 1),
                 }
                 if op == Op::MlalMlsl {
-                    self.load_vector(1, 16, Self::v(d, 0));
+                    self.get(1, d, 0, 16);
                     if subtract {
                         self.subtract_lanes(scale + 1, 1, 0);
                     } else {
@@ -671,18 +750,20 @@ impl Block {
                     self.xmm_from(0, from);
                 } else {
                     let at = (m >> (scale + 1)) << scale;
-                    let opcode = [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)];
-                    let (wide, opcode) = opcode[scale as usize];
-                    self.rm(0, wide, opcode, RAX, Self::v(n, at), false);
-                    self.xmm_from(0, RAX);
+                    if scale < 2 {
+                        self.take_lane(RAX, n, at, scale);
+                        self.xmm_from(0, RAX);
+                    } else {
+                        self.get(0, n, at, 1 << scale);
+                    }
                 }
                 self.broadcast(scale, 0);
                 self.only(size, 0);
                 return self.set_v(d, 0);
             }
             Op::Table => {
-                self.load_vector(0, 16, Self::v(n, 0));
-                self.load_vector(1, size, Self::v(m, 0));
+                self.get(0, n, 0, 16);
+                self.get(1, m, 0, size);
                 // PSHUFB gives zero for a number from 128 on, and this should be so from 16 on.
                 self.constant(2, (0x7070_7070_7070_7070, 0x7070_7070_7070_7070));
                 self.packed(0xdc, 1, 2);
@@ -692,8 +773,8 @@ impl Block {
             }
             _ => {}
         }
-        self.load_vector(0, size, Self::v(n, 0));
-        self.load_vector(1, size, Self::v(m, 0));
+        self.get(0, n, 0, size);
+        self.get(1, m, 0, size);
         match op {
             Op::Ext => {
                 let from = bits(word, 11, 4) as u8;
@@ -751,25 +832,22 @@ impl Block {
         let base = self.base(n);
         // Before anything is in RAX.
         let change = (bit(word, 23) && m != 31).then(|| self.x(m, RAX));
-        self.place();
+        let register = |s: u32| (first + s) % 32;
         if op == Op::Structures {
             let size = if q { 16 } else { 8 };
             let count = total / size;
-            // All loads come before a register changes.
-            for s in 0..count {
-                let (v, at) = (Self::v((first + s) % 32, 0), Self::guest(base, (s * size) as i32));
-                self.load_vector(s as Reg, size, if load { at } else { v });
-            }
-            for s in 0..count {
-                if load {
-                    self.set_v((first + s) % 32, s as Reg);
-                } else {
-                    let at = Self::guest(base, (s * size) as i32);
-                    if q {
-                        self.rm(0, false, 0x0f11, s as Reg, at, false);
-                    } else {
-                        self.rm(0x66, false, 0x0fd6, s as Reg, at, false);
-                    }
+            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            if load {
+                // All loads come before a register changes.
+                self.place();
+                (0..count).for_each(|s| self.load_vector(s as Reg, size, at(s)));
+                (0..count).for_each(|s| self.set_v(register(s), s as Reg));
+            } else {
+                (0..count).for_each(|s| self.get(s as Reg, register(s), 0, size));
+                self.place();
+                for s in 0..count {
+                    let (prefix, opcode) = if q { (0, 0x0f11) } else { (0x66, 0x0fd6) };
+                    self.rm(prefix, false, opcode, s as Reg, at(s), false);
                 }
             }
         } else {
@@ -781,25 +859,26 @@ impl Block {
             let (wide, opcode) =
                 [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)][scale as usize];
             let (prefix, store) = [(0, 0x88), (0x66, 0x89), (0, 0x89), (0, 0x89)][scale as usize];
-            let registers = [RAX, RDX];
-            for s in 0..count {
-                let reg = registers[s as usize];
-                let v = Self::v((first + s) % 32, if replicate { 0 } else { place });
-                let at = Self::guest(base, (s * size) as i32);
-                self.rm(0, wide, opcode, reg, if load { at } else { v }, false);
+            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
+                if load {
+                    self.place();
+                    self.rm(0, wide, opcode, reg, at(s), false);
+                } else {
+                    self.take_lane(reg, register(s), place, scale);
+                }
             }
-            for s in 0..count {
-                let reg = registers[s as usize];
-                let v = (first + s) % 32;
-                if replicate {
+            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
+                if !load {
+                    self.place();
+                    self.rm(prefix, wide, store, reg, at(s), false);
+                } else if replicate {
                     self.xmm_from(0, reg);
                     self.broadcast(scale, 0);
                     self.only(if q { 16 } else { 8 }, 0);
-                    self.set_v(v, 0);
+                    self.set_v(register(s), 0);
                 } else {
-                    let at =
-                        if load { Self::v(v, place) } else { Self::guest(base, (s * size) as i32) };
-                    self.rm(prefix, wide, store, reg, at, false);
+                    self.put_lane(register(s), place, scale, reg);
                 }
             }
         }

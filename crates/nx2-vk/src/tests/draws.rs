@@ -198,6 +198,31 @@ fn the_time_in_a_report_is_in_nanoseconds() {
     });
 }
 
+#[test]
+fn a_report_that_the_card_has_not_made_is_known_without_waiting() {
+    each_card(&[], |bench| {
+        bench.guest.copy_in(PAddr(0), &[7; 64]);
+        let waits = bench.renderer.report().given.waits;
+        bench.renderer.query(&payload(0, 5));
+        bench.renderer.query(&payload(8, 6));
+        let mut out = [0; 12];
+        assert!(bench.renderer.latest(PAddr(4), &mut out));
+        let words = [out[..4].to_vec(), out[4..].to_vec()];
+        assert_eq!(
+            words,
+            [vec![0; 4], 6u64.to_le_bytes().to_vec()],
+            "and nothing of the old bytes"
+        );
+        assert_eq!(bench.renderer.report().given.waits, waits);
+        // A time is known only when the card is done.
+        bench.renderer.query(&Query { timestamp: true, ..payload(16, 5) });
+        assert!(!bench.renderer.latest(PAddr(24), &mut out[..8]));
+        // What a program or a clear wrote is only on the card.
+        bench.renderer.fill(PAddr(0x1000), 64, 9);
+        assert!(!bench.renderer.latest(PAddr(0x1000), &mut out[..4]));
+    });
+}
+
 /// An image of random bytes in blocks of 2 GOBs, and its rows.
 fn blocks(random: &mut Random, size: [u32; 2]) -> (Vec<u8>, Vec<u8>) {
     let row = size[0] as usize * 4;
@@ -503,6 +528,76 @@ fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
             );
         }
         assert_eq!(bench.renderer.report().draws, 60);
+    });
+}
+
+#[test]
+fn a_draw_reads_the_targets_that_it_does_not_write() {
+    let refused = ["colour", "depth"].map(|kind| {
+        format!(
+            "graphics card: a draw or launch is left out: it reads a {kind} target that it writes"
+        )
+    });
+    each_card(&refused.each_ref().map(String::as_str), |bench| {
+        let [width, height] = SIZE;
+        // The depths as a texture, red in all channels.
+        let depths = [
+            0x2f | 0xfff << 7 | 0x492 << 19,
+            (VA + DEPTHS) as u32,
+            (VA >> 32) as u32 | 3 << 21,
+            0,
+            (width - 1) | 1 << 23,
+            (height - 1) | 1 << 31,
+            0,
+            0,
+        ];
+        let (mut reading, all) = texturing(&bench.guest, depths);
+        let mut writing = State(reading.0.clone(), Vec::new());
+        // GREATER OR EQUAL, and only the draws that write depths write them. Those have no pixel program.
+        writing.set(0x12cc, 1).set(0x12e8, 1).set(0x130c, 0x207).set(0x2000 + 5 * 0x40, 5 << 4);
+        reading.set(0x12cc, 1).set(0x12e8, 0).set(0x130c, 0x206);
+        let fill = |bench: &mut Bench, rect: [u32; 4], depth: f32| {
+            let data = bytes_of(&corners(rect, depth * 2.0 - 1.0).concat());
+            bench.renderer.inline_write(PAddr(VERTICES), &data);
+        };
+        let mut model = vec![[0u8; 4]; (width * height) as usize];
+        for (step, [left, right]) in
+            [[0.25f32, 0.75], [0.875, 0.375], [0.5, 0.625]].iter().enumerate()
+        {
+            for (rect, depth) in [([0, 0, 32, height], left), ([32, 0, width, height], right)] {
+                fill(bench, rect, *depth);
+                bench.renderer.draw(&mut writing, &all);
+            }
+            for (at, depth) in [([40, 7], right), ([3, 40], left)] {
+                fill(bench, [0, 0, width, height], 0.5);
+                let data = texel_at(at, SIZE, 0);
+                bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+                bench.renderer.draw(&mut reading, &all);
+                for (pixel, i) in model.iter_mut().zip(0..) {
+                    if 0.5 >= if i % width < 32 { *left } else { *right } {
+                        *pixel = [(depth * 255.0).round() as u8; 4];
+                    }
+                }
+                assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat(), "step {step}");
+            }
+        }
+        assert!(bench.renderer.report().left_out.is_empty());
+
+        // The colour target as a texture: a draw that keeps its colours is done, and one that writes them is not.
+        reading.set(0x12e8, 1);
+        bench.renderer.draw(&mut reading, &all);
+        let colours =
+            [depths[0] & !0x7_ffff | 0x08 | 0x2492 << 7 & 0x7_ff80, (VA + COLOURS) as u32];
+        let words = colours.into_iter().chain(depths[2..].iter().copied());
+        let data: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
+        bench.renderer.inline_write(PAddr(TABLES + 5 * 32), &data);
+        bench.renderer.draw(&mut reading, &all);
+        let draws = bench.renderer.report().draws;
+        reading.set(0x1a00, 0);
+        bench.renderer.draw(&mut reading, &all);
+        let report = bench.renderer.report();
+        assert_eq!((report.draws, report.left_out.values().sum::<u64>()), (draws + 1, 2));
+        assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat());
     });
 }
 

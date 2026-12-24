@@ -239,12 +239,12 @@ impl Lift {
         // Nothing is lost with a zero. Down, only what is no zero or -0 plus 0 differs in its sign from the nearest.
         let is = |value: Value, number: u32| self.program.op(value) == Op::Const(number);
         let (zero, minus) = (is(a, 0) || is(b, 0), is(a, SIGN) || is(b, SIGN));
-        if to == Rounding::Down && zero {
+        if self.exact && to == Rounding::Down && zero {
             let other = if is(b, 0) { a } else { b };
             return self.with(Op::FloatAdd { flush }, other, SIGN);
         }
-        let exact = to != Rounding::Down && (zero || minus);
-        if to == Rounding::Even || exact {
+        let is_exact = to != Rounding::Down && (zero || minus);
+        if to == Rounding::Even || is_exact || !self.exact {
             return self.emit(Op::FloatAdd { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
@@ -309,7 +309,7 @@ impl Lift {
         to: Rounding,
         flush: bool,
     ) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatMul { flush }, &[a, b]);
         }
         if flush && to == Rounding::Zero {
@@ -349,7 +349,7 @@ impl Lift {
     /// of the FMA". It is not exact where the product's lower half is too small for a float, which is below about 2^-102, or
     /// where the product alone is too large for one.
     pub(super) fn fused_rounded(&mut self, terms: [Value; 3], to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatFused { flush }, &terms);
         }
         let [a, b, c] = terms.map(|term| self.flushed(term, flush));
@@ -374,7 +374,7 @@ impl Lift {
 
     /// A whole number as a float.
     pub(super) fn whole_rounded(&mut self, x: Value, signed: bool, to: Rounding) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::ToFloat { signed }, &[x]);
         }
         let sign = if signed { self.with(Op::And, x, SIGN) } else { self.number(0) };

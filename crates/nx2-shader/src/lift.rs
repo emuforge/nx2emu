@@ -289,8 +289,12 @@ fn walk(
     Ok(Some(reached))
 }
 
-/// Reads a program from its entry.
-pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
+/// Reads a program from its entry. `exact` is [`crate::HostProfile::exact_floats`].
+pub fn lift(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    exact: bool,
+) -> Result<Program, Error> {
     let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
     for &site @ (calls, offset) in reached.code.keys() {
@@ -380,6 +384,7 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
         guard: Value(0),
         stage,
         header: *environment.header(),
+        exact,
         unsaid: Vec::new(),
         directed: Vec::new(),
     };
@@ -530,6 +535,7 @@ struct Lift {
     guard: Value,
     stage: Stage,
     header: [u32; 32],
+    exact: bool,
     /// Operations on floats for which nothing says whether they flush denormals.
     unsaid: Vec<Value>,
     /// Results with a directed rounding, and instructions outside of the program that round them to the nearest.

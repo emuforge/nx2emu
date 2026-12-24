@@ -101,6 +101,8 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   which is a guess. An input that the host interpolates counts as no denormal, as the interpolation is not exact.
 - **Sines and cosines.** Programs round towards zero when they turn an angle into turns for `MUFU.SIN` and `MUFU.COS`. A product or sum that only
   those read is rounded to the nearest: the host turns it into its own unit first, which costs more than the last bit.
+- **Exact floats or fast ones.** All of this holds with `HostProfile::exact_floats`, which the tests use. The renderer does
+  without: directed rounding is rounding to the nearest, and in a program where one instruction flushes, all do.
 - **Constant buffers with a computed offset.** Where the offset is a multiple of 16 and a number, the four words of a row are found in the same
   way, so that the driver reads them together. The end is checked only where the largest offset that is possible lies behind it (`numbers.rs`).
   The same goes for shared and local memory.
@@ -214,7 +216,7 @@ them.
 asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
 have to match the formats of the pipeline.
 
-**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
+**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `exact_floats`, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
 
 **Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
 

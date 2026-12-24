@@ -1,7 +1,7 @@
 //! The state that all cores share, and what a core does with it.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nx2_cpu::{Cpu, Exit};
@@ -16,11 +16,6 @@ use crate::{CORES, Config, Stopped};
 
 /// How many instructions a core runs before it looks whether something else is due.
 const BUDGET: u64 = 100_000;
-
-/// `SleepThread`.
-const SLEEP: u16 = 0x0b;
-/// How often in a row a thread can give way without the kernel's lock. Somebody has to look for what is due.
-const FREE_YIELDS: u32 = 64;
 
 /// Where a thread's storage says how often it asked not to be interrupted.
 const DISABLE_COUNT: u64 = 0x100;
@@ -140,14 +135,6 @@ fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
     machine.lock().expect("no panic under the kernel's lock")
 }
 
-/// Gives the lock back, says whether all threads that are ready have a core, and wakes the cores that have something to do.
-fn unlock(mut m: MutexGuard<'_, Machine>, wake: &[Bell; CORES], nobody_waits: &AtomicBool) {
-    nobody_waits.store(m.threads.nobody_waits(), Relaxed);
-    let rings = m.threads.take_rings();
-    drop(m);
-    rings.iter().zip(wake).filter(|(rings, _)| **rings).for_each(|(_, bell)| bell.ring());
-}
-
 /// Runs a core until the machine stops.
 pub fn run_core(
     machine: &Mutex<Machine>,
@@ -155,16 +142,15 @@ pub fn run_core(
     core: usize,
     cpu: &mut dyn Cpu,
     stop: &AtomicBool,
-    nobody_waits: &AtomicBool,
 ) {
     let mut m = lock(machine);
     let mut waited = false;
-    while m.stopped.is_none() && !stop.load(Relaxed) {
+    while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
         m.read_mail();
         let now = m.config.clock.ticks();
         let Some(id) = m.threads.schedule(core, now) else {
             let time = m.threads.begin_wait(core, now);
-            unlock(m, wake, nobody_waits);
+            drop(m);
             wake[core].wait(time);
             m = lock(machine);
             let ticks = m.config.clock.ticks().saturating_sub(now);
@@ -179,19 +165,8 @@ pub fn run_core(
             m.tell_cpu_time(id, now);
         }
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
-        let traced = m.config.trace.is_some();
-        unlock(m, wake, nobody_waits);
-        let mut yields = 0;
-        let exit = loop {
-            let exit = cpu.run(&mut context, BUDGET);
-            // Games wait for each other's threads like this, very often. With no thread to give way to, nothing happens.
-            let yields_now = exit == Exit::Svc(SLEEP) && (-2..=0).contains(&(context.x[0] as i64));
-            if !yields_now || traced || yields == FREE_YIELDS || !nobody_waits.load(Relaxed) {
-                break exit;
-            }
-            context.exclusive = None;
-            yields += 1;
-        };
+        drop(m);
+        let exit = cpu.run(&mut context, BUDGET);
         m = lock(machine);
         m.threads.get_mut(id).context = Some(context);
         m.read_mail();
@@ -199,5 +174,4 @@ pub fn run_core(
     }
     let now = m.config.clock.ticks();
     m.threads.pause(core, now);
-    unlock(m, wake, nobody_waits);
 }

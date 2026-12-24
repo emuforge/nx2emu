@@ -631,8 +631,8 @@ impl Writer<'_> {
         self.on_truths(op::LogicalNot, &[nobody])
     }
 
-    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
-    /// host has no such mode, flushing is done by hand.
+    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree,
+    /// somebody can see it and the floats have to be exact, or the host has no such mode, flushing is done by hand.
     fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 6]) {
         let [counts_lanes, demotes, quads, depth, instances, queries] = uses;
         let mut capabilities = vec![1];
@@ -688,7 +688,7 @@ impl Writer<'_> {
         let all_may_flush = values.all(|&value| {
             program.op(value).flushes() != Some(false) || self.denormals.may_flush(program, value)
         });
-        let only_flushes = flushes.contains(&true) && all_may_flush;
+        let only_flushes = flushes.contains(&true) && (all_may_flush || !self.host.exact_floats);
         if only_flushes && self.host.denormals_flushed {
             capabilities.push(4465);
             modes.push(vec![4460, 32]);

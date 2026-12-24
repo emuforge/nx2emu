@@ -153,6 +153,13 @@ impl Tiles {
         self.put(rows, memory, 0, [row, height, slice], Rect { x: 0..row, y: 0..height });
     }
 
+    /// Where a slice starts in its layer, and the bytes from one row of its blocks to the next.
+    pub fn slice(self, row: u32, height: u32, slice: u32) -> (u64, u64) {
+        let first = u64::from(slice >> self.depth) * self.of_slice(row, height)
+            + (u64::from(slice & ((1 << self.depth) - 1)) << (9 + self.height));
+        (first, u64::from(self.gobs(row)) * self.block())
+    }
+
     /// Bytes of a block.
     pub fn block(self) -> u64 {
         512 << (self.height + self.depth)
