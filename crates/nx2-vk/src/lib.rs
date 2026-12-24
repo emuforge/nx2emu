@@ -12,11 +12,13 @@ mod astc;
 mod buffers;
 mod clear;
 mod copies;
+mod dma;
 mod draw;
 mod fixed;
 mod format;
 mod gpu;
 mod memory;
+mod moves;
 mod programs;
 mod ranges;
 mod record;
@@ -30,7 +32,7 @@ mod textures;
 mod tiles;
 mod tiling;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -43,7 +45,7 @@ use nx2_gpu::{
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
-use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
+use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr, QuickMap};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
 pub use record::Given;
@@ -92,6 +94,8 @@ pub struct Report {
     pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// Blits and copies from memory to memory: by the processor, and by the card.
+    pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
     pub dropped: u64,
     /// For each stage: programs that can run, and those that cannot.
@@ -100,6 +104,8 @@ pub struct Report {
     pub made: [(u64, Duration); 2],
     /// What the card was given.
     pub given: Given,
+    /// Who waited for the card how often, and how long that took.
+    pub waits: BTreeMap<String, (u64, Duration)>,
 }
 
 /// Counts something that began at `start`.
@@ -158,9 +164,9 @@ struct Inner {
     /// How many were shown.
     pictures: u64,
     shares: share::Shares,
-    samplers: HashMap<SamplerKey, vk::Sampler>,
+    samplers: QuickMap<SamplerKey, vk::Sampler>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
-    places: HashMap<(u32, u64, u64), (u64, Arc<Place>)>,
+    places: QuickMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
     room: u64,
     /// From how much of the card's memory on images are dropped that no picture used for some time, and for a short time.
@@ -184,7 +190,7 @@ impl ReadBack for Reader {
     fn read_back(&self, page: PAddr) {
         let Some(inner) = self.0.upgrade() else { return };
         lock(&inner).run("reading back for the guest", |inner| {
-            inner.buffers.download(&mut inner.recorder, page.0..page.0 + PAGE_SIZE)
+            inner.buffers.download_around(&mut inner.recorder, page)
         });
     }
 }
@@ -226,8 +232,8 @@ impl VulkanRenderer {
             shown: None,
             pictures: 0,
             shares: share::Shares::default(),
-            samplers: HashMap::new(),
-            places: HashMap::new(),
+            samplers: QuickMap::default(),
+            places: QuickMap::default(),
             room,
             limits,
             stores_wait: false,
@@ -280,7 +286,9 @@ impl VulkanRenderer {
         let made = [inner.programs.made, inner.draws.made];
         let (draws, launches) = (inner.report.draws, inner.report.launches);
         let given = Given { draws, launches, ..inner.recorder.given };
-        Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
+        let by = inner.recorder.waited_by.iter();
+        let waits = by.map(|(place, &count)| (place.to_string(), count)).collect();
+        Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
     }
 
     /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
@@ -442,11 +450,27 @@ impl Inner {
         self.targets.set_only_here(index, false);
         self.note_owners();
         let target = self.targets.target(index);
-        let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
+        let mut drawn = Vec::new();
+        self.buffers.swap_drawn(&mut drawn);
+        let stored = target.store(&mut self.recorder, &mut self.buffers);
+        self.buffers.swap_drawn(&mut drawn);
+        let is_stored = match stored {
+            Ok(is_stored) => is_stored,
+            Err(why) => {
+                // Only the image has them still.
+                self.targets.set_only_here(index, true);
+                self.note_owners();
+                return Err(why);
+            }
+        };
         let name = shape.name();
         if is_stored {
             *self.report.stored.entry(name).or_default() += 1;
-            self.spread();
+            for range in self.buffers.changes() {
+                // The guest can have written elsewhere in the meantime.
+                let is_ours = self.targets.target(index).place.touches(&range);
+                self.targets.written_from(&range, is_ours.then_some(index));
+            }
             self.targets.target(index).is_current();
         } else {
             self.say(format!("graphics card: {name} is not written to guest memory yet"));
@@ -465,6 +489,7 @@ impl Inner {
     fn close(&mut self) {
         let mut rest = self.buffers.close();
         rest.extend(self.targets.close());
+        rest.extend(self.draws.buffers());
         rest.extend(
             self.shown.take().map(|shown| Garbage::Image(shown.image, vec![], vec![shown.part])),
         );
@@ -558,7 +583,11 @@ impl Inner {
     /// main memory.
     fn place(&mut self, state: &dyn EngineState, at: GpuVa, shape: &Shape) -> Option<Arc<Place>> {
         let bytes = shape.bytes();
-        let size = bytes.end - bytes.start;
+        self.place_of(state, at, bytes.end - bytes.start)
+    }
+
+    /// The same for a number of bytes.
+    fn place_of(&mut self, state: &dyn EngineState, at: GpuVa, size: u64) -> Option<Arc<Place>> {
         let mappings = state.mappings();
         let name = (mappings.space, at.0, size);
         let known = self.places.get(&name);
@@ -925,10 +954,14 @@ impl Inner {
             // The second vertex program is always on.
             (index == 1 || regs.get(base) & 1 != 0).then(|| regs.address(base + 0x14))
         };
-        // The first vertex program, tessellation and geometry.
-        if [0, 2, 3, 4].into_iter().any(|index| program(index).is_some()) {
-            return self
-                .refuse("tessellation, geometry and two vertex programs are not supported yet");
+        const OTHERS: [(usize, &str); 4] = [
+            (0, "a first vertex program"),
+            (2, "a program for the control of tessellation"),
+            (3, "a program for the points of tessellation"),
+            (4, "a geometry program"),
+        ];
+        if let Some((_, what)) = OTHERS.iter().find(|&&(index, _)| program(index).is_some()) {
+            return self.refuse(&format!("{what} is not supported yet"));
         }
         let Some(vertex) = program(1) else { return Ok(()) };
         let vertex_at = vertex;
@@ -1674,7 +1707,15 @@ impl Renderer for VulkanRenderer {
                 });
                 inner.step(|| "a blit".to_owned());
             }
-            Copy2d::Copy => {}
+            Copy2d::Copy => {
+                inner.run("a copy", |inner| {
+                    inner.again(|inner| {
+                        done = inner.copy(state)?;
+                        Ok(())
+                    })
+                });
+                inner.step(|| "a copy".to_owned());
+            }
         }
         done
     }

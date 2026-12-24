@@ -71,8 +71,9 @@ zeros, and writes there are lost. The limit of 16 MB is a choice. A card without
 An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
 memory it reads as zeros.
 
-- For each byte, at most one image has something that memory does not have. That image is written to guest memory when something else reads
-  the bytes: another image, a buffer, the front end's copies, or a flush. Then the reader loads them. This waits for the card, and
+- For each byte, at most one image has something that memory does not have. That image is written to memory when something else reads
+  the bytes: another image, a buffer, a copy, or a flush. Then the reader loads them. Between images, buffers and copies this stays on the
+  card. It waits for the card for a guest that reads, for depth and stencil, and for images that have memory only in parts.
   `VulkanRenderer::report` counts it for each image.
 - Drawing to an image makes all others over its bytes out of date.
 - A clear of all of an image drops what others inside of its bytes had.
@@ -93,6 +94,21 @@ memory it reads as zeros.
   that does not scale. With the origin in the centre it is the edge of the first pixel, after Lichii.
 - Not supported: operations other than a plain copy, colour keys, scaling a volume, blits inside of one image, and blits between integers and
   other numbers. The log names them.
+
+## Copies
+
+`dma.rs` does what the copy engine starts with `LAUNCH_DMA`, after `clc7b5.h`.
+
+- Copies, remaps and fills work on bytes, between rows and blocks in any combination. What only images have of them goes to memory first,
+  and an image over the destination is loaded again when it is used next.
+- `moves.rs` does this on the card when only the card has some of the bytes, so that nobody waits. `move.comp` copies words between
+  rows and blocks. Otherwise the processor copies, GOB by GOB where both sides allow it.
+- It waits for the card when only that has the bytes and places are not multiples of 4 bytes, when both sides have memory in common, or
+  when a remap changes the order of components.
+- With a remap, lengths, widths and origins count pixels, and what lies outside of an image is left out. Both are Lichii's reading.
+- A copy of rows between a page with blocks and one without keeps the order of the bytes, which is a guess: Lichii moves them inside of
+  each GOB. The log says when it happens.
+- Not supported: blocks wider than one GOB, and physical addresses. The log names them.
 
 ## Textures, images and storage buffers
 

@@ -3,12 +3,12 @@
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::{GpuVa, PAddr, QuickMap, QuickSet};
 
 use crate::astc;
 use crate::buffers::Buffers;
@@ -99,12 +99,12 @@ pub struct Targets {
     owners: BTreeSet<usize>,
     pub owned: u64,
     /// Which of them have memory in a block of [`BLOCK`] bytes.
-    blocks: HashMap<u64, Vec<usize>>,
+    blocks: QuickMap<u64, Vec<usize>>,
     /// What [`Targets::get`] found before, by the address of the place. That is kept so that no other one gets its address.
-    known: HashMap<(Shape, usize), (usize, Arc<Place>)>,
+    known: QuickMap<(Shape, usize), (usize, Arc<Place>)>,
     /// The same for [`Targets::sparse`], and the names of all of them.
-    known_sparse: HashMap<(Shape, (u32, GpuVa)), usize>,
-    names: HashSet<(u32, GpuVa)>,
+    known_sparse: QuickMap<(Shape, (u32, GpuVa)), usize>,
+    names: QuickSet<(u32, GpuVa)>,
     count: u64,
     picture: u64,
 }
@@ -458,7 +458,7 @@ impl Targets {
         self.blocks.clear();
         // The new numbers of those that stay.
         let mut numbers = vec![None; self.list.len()];
-        let gone: HashSet<_> = gone.iter().map(|index| index.0).collect();
+        let gone: QuickSet<_> = gone.iter().map(|index| index.0).collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
             if gone.contains(&number) {
                 recorder.retire(target.into_garbage());
@@ -520,7 +520,7 @@ impl Targets {
     }
 
     /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
-    /// something that memory does not have.
+    /// something that memory does not have, but for those that the same commands wrote.
     pub fn draw_to(&mut self, index: Index) {
         self.set_only_here(index, true);
         let target = &self.list[index.0];
@@ -530,7 +530,8 @@ impl Targets {
         let (place, near) = (target.place.clone(), target.near.clone());
         for other in near {
             let target = &mut self.list[other];
-            if target.sparse.is_some() || !target.stale {
+            let is_newer = self.owners.contains(&other);
+            if !is_newer && (target.sparse.is_some() || !target.stale) {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
@@ -554,10 +555,19 @@ impl Targets {
 
     /// Memory of the range was written, and not by drawing.
     pub fn written(&mut self, range: &Range<u64>) {
+        self.written_from(range, None);
+    }
+
+    /// The same for what an image wrote when it was stored. Another one that has something newer stays as it is: the blocks of
+    /// both have some of the same bytes, but only bytes that are not in the pixels of the first.
+    pub fn written_from(&mut self, range: &Range<u64>, from: Option<Index>) {
         for block in range.start / BLOCK..range.end.div_ceil(BLOCK) {
             let start = range.start.max(block * BLOCK);
             let part = start..range.end.min((block + 1) * BLOCK);
             for &index in self.blocks.get(&block).into_iter().flatten() {
+                if from.is_some_and(|from| from.0 != index) && self.owners.contains(&index) {
+                    continue;
+                }
                 self.list[index].written(&part);
             }
         }
@@ -982,7 +992,15 @@ impl Target {
             self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         });
         self.sparse = Some(sparse);
-        self.loaded(recorder, loaded)
+        let loaded = self.loaded(recorder, loaded)?;
+        // What only the card has comes last, as it is copied by commands that are in order with those that wrote it.
+        if self.sparse.as_ref().is_some_and(Sparse::has_moves) {
+            self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
+            if let Some(sparse) = &mut self.sparse {
+                sparse.load_on_card((recorder, buffers), self.image, &self.shape, &self.place)?;
+            }
+        }
+        Ok(loaded)
     }
 
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
@@ -1041,8 +1059,13 @@ impl Target {
         }
         let bytes = self.shape.bytes();
         let place = self.place.clone();
-        let Some(blocks) =
-            tiling::Blocks::new(recorder, buffers, &place, bytes.end - bytes.start, to_blocks)?
+        let Some(blocks) = tiling::Blocks::new(
+            recorder,
+            buffers,
+            &place,
+            std::slice::from_ref(&(0..bytes.end - bytes.start)),
+            to_blocks,
+        )?
         else {
             return Ok(false);
         };
@@ -1266,6 +1289,28 @@ impl Target {
             .named("vkCreateImageView")?;
         self.views.push((wanted, view));
         Ok(view)
+    }
+
+    /// The bytes of all levels and layers of a colour, for the tests.
+    #[cfg(test)]
+    pub fn read_all(&mut self, recorder: &mut Recorder) -> Result<Vec<u8>, Error> {
+        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        self.set_layout(recorder, layout)?;
+        let format = self.shape.on_card();
+        let [wide, tall] = format::block(format);
+        let mut all = Vec::new();
+        for (level, layer, _) in self.parts() {
+            let [width, height, _] = self.shape.level(level);
+            let blocks = u64::from(width.div_ceil(wide)) * u64::from(height.div_ceil(tall));
+            let size = blocks * u64::from(format::pixel_bytes(format, vk::ImageAspectFlags::COLOR));
+            let copy = [self.copy(level, layer, vk::ImageAspectFlags::COLOR)];
+            let image = self.image;
+            all.extend(recorder.read_back(size, |device, commands, to| {
+                // SAFETY: as in `read_image`.
+                unsafe { device.cmd_copy_image_to_buffer(commands, image, layout, to, &copy) };
+            })?);
+        }
+        Ok(all)
     }
 
     /// The bytes of one layer, row after row.

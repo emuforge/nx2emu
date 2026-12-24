@@ -199,6 +199,77 @@ fn the_time_in_a_report_is_in_nanoseconds() {
 }
 
 #[test]
+fn targets_that_only_share_a_page_are_written_back_one_by_one() {
+    each_card(&[], |bench| {
+        // 16 x 8 pixels are one block of 512 bytes. So eight of them are in a page.
+        let clear = |bench: &mut Bench, index: u64, value: f32| {
+            let mut state = State::new();
+            state.colour(0, 0x1000 + index * 0x200, 0xd5, [16, 8, 1], false);
+            state.set(0x10f8, 1 << 4).set(0xd6c, 16 << 16).set(0xd70, 8 << 16);
+            state.values([value.to_bits(); 4]);
+            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        };
+        for round in [0.2, 0.6] {
+            (0..16).for_each(|index| clear(bench, index, round));
+            // Commands ask for one of them, and the guest for another one.
+            let part = (round * 255.0f32).round() as u8;
+            let wanted = 0x1600..0x1800;
+            lock(&bench.renderer.inner).run("bytes", |inner| inner.bring_back(&wanted));
+            assert_eq!(bench.on_card(0x1600, 0x200), [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1a00), 0x200);
+            let mut memory = [0; 0x200];
+            bench.guest.copy_out(PAddr(0x1a00), &mut memory);
+            assert_eq!(memory, [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1000), 0x2000);
+            let mut memory = [0; 0x2000];
+            bench.guest.copy_out(PAddr(0x1000), &mut memory);
+            assert!(memory == [part; 0x2000]);
+        }
+        let report = bench.renderer.report();
+        assert_eq!(report.left_out.len(), 0, "{report:?}");
+    });
+}
+
+#[test]
+fn images_whose_blocks_overlap_but_not_their_pixels_are_both_kept() {
+    each_card(&[], |bench| {
+        // Blocks of 2 GOBs. The first target has 8 rows, so that the second GOB of each block is not its own. The other one
+        // has its rows there: it is the second level of nothing that the renderer knows.
+        let target = |at: u64, blocks: u32| {
+            let mut state = State::new();
+            state.colour(0, at, 0xd5, [16, 8, 1], false);
+            state.set(0x814, blocks << 4).set(0x10f8, 1 << 4).set(0xd6c, 16 << 16);
+            state.set(0xd70, 8 << 16);
+            state
+        };
+        for round in 0..3 {
+            let parts = [0x10 + round, 0x80 + round];
+            for ((at, blocks), part) in [(0x2000, 1), (0x2200, 0)].into_iter().zip(parts) {
+                let mut state = target(at, blocks);
+                state.values([(f32::from(part) / 255.0).to_bits(); 4]);
+                bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+                if part == parts[0] {
+                    continue;
+                }
+                // As after a launch that wrote both.
+                let mut inner = lock(&bench.renderer.inner);
+                let first = inner.targets.at(PAddr(0x2000)).unwrap();
+                inner.targets.target(first).is_current();
+                inner.targets.set_only_here(first, true);
+                inner.note_owners();
+            }
+            bench.renderer.flush(PAddr(0x2000), 0x400);
+            let mut memory = [0; 0x400];
+            bench.guest.copy_out(PAddr(0x2000), &mut memory);
+            assert_eq!(memory[..0x200], [parts[0]; 0x200], "round {round}");
+            assert_eq!(memory[0x200..], [parts[1]; 0x200], "round {round}");
+        }
+        let report = bench.renderer.report();
+        assert_eq!(report.left_out.len(), 0, "{report:?}");
+    });
+}
+
+#[test]
 fn a_report_that_the_card_has_not_made_is_known_without_waiting() {
     each_card(&[], |bench| {
         bench.guest.copy_in(PAddr(0), &[7; 64]);

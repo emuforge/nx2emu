@@ -5,7 +5,6 @@
 //! A constant buffer is copied for each draw that sees new content, as command lists change it between draws. So a change
 //! needs no barrier, and the rendering stays open.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,13 +12,14 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use nx2_gpu::{Draw, DrawKind, EngineState, IndexFormat, ShaderStage};
 use nx2_shader::TexelKind;
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::{GpuVa, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::fixed::{Fixed, attribute};
 use crate::gpu::{Error, Gpu, Named};
+use crate::memory::Purpose;
 use crate::programs::Shader;
-use crate::record::{Attachments, Recorder};
+use crate::record::{Attachments, Buffer, Garbage, Recorder};
 use crate::regs::Regs;
 
 /// What makes two pipelines the same.
@@ -88,14 +88,17 @@ struct Set {
 pub struct Draws {
     /// Pipelines, and the time that they took.
     pub made: (u64, Duration),
-    pipelines: HashMap<Key, Pipeline>,
+    pipelines: QuickMap<Key, Pipeline>,
     /// By the number of the program.
-    launches: HashMap<u64, Pipeline>,
+    launches: QuickMap<u64, Pipeline>,
     /// Copies of constant buffers by address and size, and the number of the recorder until which they can be used.
-    copies: HashMap<(u64, u64, u64), (u64, Part)>,
+    copies: QuickMap<(u64, u64, u64), (u64, Part)>,
     copies_until: u64,
     /// The same for what is in several pieces of memory, by its address for the console: the pieces, and the copy.
-    joined: HashMap<(u32, u64, u64), Joined>,
+    joined: QuickMap<(u32, u64, u64), Joined>,
+    joined_bytes: u64,
+    /// What attributes without a buffer read, and the number of the recorder until which it can be used.
+    nothing: Option<(u64, Part)>,
     set: Set,
 }
 
@@ -106,7 +109,16 @@ pub type Refused = String;
 pub type Order = (vk::PrimitiveTopology, bool, Option<Indices>);
 
 /// Pieces of memory with their stamp, and the copy that has them one behind the other.
-type Joined = (Vec<Range<u64>>, u64, Part);
+struct Joined {
+    pieces: Vec<Range<u64>>,
+    stamp: u64,
+    buffer: Buffer,
+    /// The number of the last commands that read it.
+    used: u64,
+}
+
+/// The most bytes of all [`Joined`] together, after which those that the last few commands did not use are dropped.
+const MOST_JOINED: u64 = 256 << 20;
 
 /// A vertex buffer with its stride, and the instances for each step, or `None` for a step with each vertex.
 type Stream = (Part, (u32, Option<u32>));
@@ -192,7 +204,6 @@ impl Draws {
     fn forget_copies(&mut self, recorder: &Recorder) {
         if self.copies_until != recorder.number() {
             self.copies.clear();
-            self.joined.clear();
         }
     }
 
@@ -232,27 +243,68 @@ impl Draws {
             _ if done > MOST => return Ok(Err("in many large pieces of memory")),
             _ => {}
         }
-        self.forget_copies(recorder);
-        buffers.look();
-        let stamp = pieces.iter().map(|piece| buffers.stamp(piece)).max().unwrap_or(0);
         let key = (state.mappings().space, at.0, size);
-        if let Some((known, copied, copy)) = self.joined.get(&key)
-            && *known == pieces
-            && *copied == stamp
+        buffers.look();
+        let stamp = |buffers: &Buffers| pieces.iter().map(|piece| buffers.stamp(piece)).max();
+        if let Some(known) = self.joined.get_mut(&key)
+            && known.pieces == pieces
+            && Some(known.stamp) == stamp(buffers)
         {
-            return Ok(Ok(*copy));
+            known.used = recorder.number();
+            return Ok(Ok((known.buffer.handle, 0, done)));
         }
-        let mut bytes = vec![0; done as usize];
-        let mut to = 0;
-        for piece in &pieces {
-            let next = to + (piece.end - piece.start) as usize;
-            buffers.read(recorder, PAddr(piece.start), &mut bytes[to..next])?;
-            to = next;
+        let part = self.join(recorder, buffers, key, pieces)?;
+        Ok(Ok(part))
+    }
+
+    /// Lets the card copy pieces of memory one behind the other.
+    fn join(
+        &mut self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+        key: (u32, u64, u64),
+        pieces: Vec<Range<u64>>,
+    ) -> Result<Part, Error> {
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+        let mut size = 0;
+        // The first round brings everything to the card, and after it no buffers become one any more.
+        for _ in 0..2 {
+            copies.clear();
+            size = 0;
+            for piece in &pieces {
+                let length = piece.end - piece.start;
+                let (from, offset) = buffers.sync(recorder, PAddr(piece.start), length)?;
+                let copy = vk::BufferCopy { src_offset: offset, dst_offset: size, size: length };
+                copies.push((from, copy));
+                size += length;
+            }
         }
-        let (buffer, offset) = recorder.upload(done, |out| out.copy_from_slice(&bytes))?;
-        self.joined.insert(key, (pieces, stamp, (buffer, offset, done)));
-        self.copies_until = recorder.number();
-        Ok(Ok((buffer, offset, done)))
+        let stamp = pieces.iter().map(|piece| buffers.stamp(piece)).max().unwrap_or(0);
+        let number = recorder.number();
+        if self.joined_bytes > MOST_JOINED {
+            for (_, joined) in self.joined.extract_if(|_, joined| joined.used + 64 < number) {
+                self.joined_bytes -= joined.buffer.size;
+                recorder.retire(Garbage::Buffer(joined.buffer));
+            }
+        }
+        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::VERTEX_BUFFER;
+        let buffer = recorder.buffer(size, usage, Purpose::Card)?;
+        let handle = buffer.handle;
+        self.joined_bytes += size;
+        let joined = Joined { pieces, stamp, buffer, used: number };
+        if let Some(old) = self.joined.insert(key, joined) {
+            self.joined_bytes -= old.buffer.size;
+            recorder.retire(Garbage::Buffer(old.buffer));
+        }
+        recorder.full_barrier()?;
+        let commands = recorder.commands()?;
+        for same in copies.chunk_by(|a, b| a.0 == b.0) {
+            let regions: Vec<_> = same.iter().map(|copy| copy.1).collect();
+            // SAFETY: the buffers live until the commands are done, and the ranges are inside of them and apart.
+            unsafe { recorder.gpu.device.cmd_copy_buffer(commands, same[0].0, handle, &regions) };
+        }
+        recorder.full_barrier()?;
+        Ok((handle, 0, size))
     }
 
     /// The indices of a draw, and how it goes together with its topology and primitive restart. No indices for a draw that
@@ -373,8 +425,8 @@ impl Draws {
         let limits = recorder.gpu.limits;
         let mut out = Vertices::default();
         // Which binding a stream has, as some cards have fewer than the console.
-        let mut bindings: HashMap<u32, u32> = HashMap::new();
-        const NOTHING: u32 = u32::MAX;
+        const NOTHING: u32 = 32;
+        let mut bindings = [None; NOTHING as usize + 1];
         for location in (0..32).filter(|location| inputs >> (location * 4) & 0xf != 0) {
             let register = regs.get(0x1160 + location as usize * 4);
             let is_constant = register >> 6 & 1 != 0;
@@ -397,18 +449,19 @@ impl Draws {
                     return Ok(Err(format!("the vertex format {number:#x} is not supported")));
                 }
             };
-            let binding = match bindings.get(&stream) {
-                Some(&binding) => binding,
+            let binding = match bindings[stream as usize] {
+                Some(binding) => binding,
                 None => {
-                    match self.stream(recorder, buffers, state, stream)? {
+                    let binding = out.buffers.len() as u32;
+                    let stream_or_none = (stream != NOTHING).then_some(stream);
+                    match self.stream(recorder, buffers, state, stream_or_none)? {
                         Ok((buffer, step)) => {
                             out.buffers.push(buffer);
                             out.steps.push(step);
                         }
                         Err(why) => return Ok(Err(why)),
                     }
-                    let binding = bindings.len() as u32;
-                    bindings.insert(stream, binding);
+                    bindings[stream as usize] = Some(binding);
                     binding
                 }
             };
@@ -441,18 +494,26 @@ impl Draws {
         recorder: &mut Recorder,
         buffers: &mut Buffers,
         state: &dyn EngineState,
-        stream: u32,
+        stream: Option<u32>,
     ) -> Result<Result<Stream, Refused>, Error> {
         let regs = Regs(state.registers());
-        if stream == u32::MAX {
+        let Some(stream) = stream else {
+            let number = recorder.number();
+            if let Some((made, nothing)) = self.nothing
+                && made == number
+            {
+                return Ok(Ok((nothing, (0, None))));
+            }
             // An attribute without a buffer is (0, 0, 0, 1), as floats and as integers. That is a guess, from what OpenGL has.
             let (buffer, offset) = recorder.upload(32, |out| {
                 out.fill(0);
                 out[12..16].copy_from_slice(&1.0f32.to_le_bytes());
                 out[28..].copy_from_slice(&1u32.to_le_bytes());
             })?;
-            return Ok(Ok(((buffer, offset, 32), (0, None))));
-        }
+            let nothing = (buffer, offset, 32);
+            self.nothing = Some((recorder.number(), nothing));
+            return Ok(Ok((nothing, (0, None))));
+        };
         let (base, size) = (0x1c00 + stream as usize * 16, Self::size_of_stream(regs, stream));
         let stride = regs.get(base) & 0xfff;
         if stride > recorder.gpu.limits.max_vertex_input_binding_stride {
@@ -794,6 +855,11 @@ impl Draws {
                 gpu.device.destroy_pipeline_layout(pipeline.layout, None);
             }
         }
+    }
+
+    /// Its buffers, to be destroyed.
+    pub fn buffers(&mut self) -> Vec<Garbage> {
+        self.joined.drain().map(|(_, joined)| Garbage::Buffer(joined.buffer)).collect()
     }
 }
 
