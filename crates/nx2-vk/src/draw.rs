@@ -94,6 +94,8 @@ pub struct Draws {
     /// Copies of constant buffers by address and size, and the number of the recorder until which they can be used.
     copies: HashMap<(u64, u64, u64), Part>,
     copies_until: u64,
+    /// The same for what is in several pieces of memory, by its address for the console: the pieces, and the copy.
+    joined: HashMap<(u32, u64, u64), Joined>,
     set: Set,
 }
 
@@ -102,6 +104,9 @@ pub type Refused = String;
 
 /// The topology, whether an index can start a new primitive, and the indices. None for a draw that counts by itself.
 pub type Order = (vk::PrimitiveTopology, bool, Option<Indices>);
+
+/// Pieces of memory, and the copy that has them one behind the other.
+type Joined = (Vec<Range<u64>>, Part);
 
 /// A vertex buffer with its stride, and the instances for each step, or `None` for a step with each vertex.
 type Stream = (Part, (u32, Option<u32>));
@@ -186,6 +191,74 @@ impl Draws {
     /// Memory was written.
     pub fn written(&mut self, range: &Range<u64>) {
         self.copies.retain(|&(at, bound, _), _| at >= range.end || at + bound <= range.start);
+        let is_apart = |it: &Range<u64>| it.start >= range.end || it.end <= range.start;
+        self.joined.retain(|_, (pieces, _)| pieces.iter().all(is_apart));
+    }
+
+    /// Copies are for the commands that are recorded now.
+    fn forget_copies(&mut self, recorder: &Recorder) {
+        if self.copies_until != recorder.number() {
+            self.copies.clear();
+            self.joined.clear();
+        }
+    }
+
+    /// The buffer with `size` bytes from an address on. Where the console's memory is in pieces, they are copied one behind
+    /// the other. It is shorter when the rest has no memory.
+    fn whole(
+        &mut self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+        state: &dyn EngineState,
+        at: GpuVa,
+        size: u64,
+    ) -> Result<Result<Part, &'static str>, Error> {
+        /// More than that is not copied for a draw.
+        const MOST: u64 = 64 << 20;
+        let mut pieces: Vec<Range<u64>> = Vec::new();
+        let mut done = 0;
+        while done < size {
+            let place = state.translate(GpuVa(at.0 + done)).filter(|&(_, left)| left != 0);
+            let Some((from, left)) = place else { break };
+            let part = left.min(size - done);
+            if !buffers.has(from, part) {
+                return Ok(Err("outside of main memory"));
+            }
+            match pieces.last_mut() {
+                Some(last) if last.end == from.0 => last.end += part,
+                _ => pieces.push(from.0..from.0 + part),
+            }
+            done += part;
+        }
+        match &pieces[..] {
+            [] => return Ok(Err("without memory")),
+            [one] => {
+                let (buffer, offset) = buffers.sync(recorder, PAddr(one.start), done)?;
+                return Ok(Ok((buffer, offset, done)));
+            }
+            _ if done > MOST => return Ok(Err("in many large pieces of memory")),
+            _ => {}
+        }
+        self.forget_copies(recorder);
+        pieces.iter().for_each(|piece| buffers.look(piece));
+        let key = (state.mappings().space, at.0, size);
+        if let Some((known, copy)) = self.joined.get(&key)
+            && *known == pieces
+            && !pieces.iter().any(|piece| buffers.has_changed(piece))
+        {
+            return Ok(Ok(*copy));
+        }
+        let mut bytes = vec![0; done as usize];
+        let mut to = 0;
+        for piece in &pieces {
+            let next = to + (piece.end - piece.start) as usize;
+            buffers.read(recorder, PAddr(piece.start), &mut bytes[to..next])?;
+            to = next;
+        }
+        let (buffer, offset) = recorder.upload(done, |out| out.copy_from_slice(&bytes))?;
+        self.joined.insert(key, (pieces, (buffer, offset, done)));
+        self.copies_until = recorder.number();
+        Ok(Ok((buffer, offset, done)))
     }
 
     /// The indices of a draw, and how it goes together with its topology and primitive restart. No indices for a draw that
@@ -333,7 +406,7 @@ impl Draws {
             let binding = match bindings.get(&stream) {
                 Some(&binding) => binding,
                 None => {
-                    match Self::stream(recorder, buffers, state, stream)? {
+                    match self.stream(recorder, buffers, state, stream)? {
                         Ok((buffer, step)) => {
                             out.buffers.push(buffer);
                             out.steps.push(step);
@@ -370,6 +443,7 @@ impl Draws {
     }
 
     fn stream(
+        &mut self,
         recorder: &mut Recorder,
         buffers: &mut Buffers,
         state: &dyn EngineState,
@@ -390,14 +464,13 @@ impl Draws {
         if stride > recorder.gpu.limits.max_vertex_input_binding_stride {
             return Ok(Err(format!("a vertex of {stride} bytes is not supported by the card")));
         }
-        let place = match piece(state, buffers, regs.address(base + 4), size) {
-            Ok(place) => place,
+        let part = match self.whole(recorder, buffers, state, regs.address(base + 4), size)? {
+            Ok(part) => part,
             Err(why) => return Ok(Err(format!("vertices {why} are not supported"))),
         };
-        let (buffer, offset) = buffers.sync(recorder, place, size)?;
         let is_instanced = regs.get(0x1880 + stream as usize * 4) & 1 != 0;
         let step = is_instanced.then(|| regs.get(base + 0xc));
-        Ok(Ok(((buffer, offset, size), (stride, step))))
+        Ok(Ok((part, (stride, step))))
     }
 
     /// `size` bytes of a constant buffer of a stage.
@@ -409,9 +482,7 @@ impl Draws {
         stage: ShaderStage,
         (bank, size): (u32, u32),
     ) -> Result<Result<Part, Refused>, Error> {
-        if self.copies_until != recorder.number() {
-            self.copies.clear();
-        }
+        self.forget_copies(recorder);
         let size = u64::from(size).next_multiple_of(16);
         let Some((at, bound)) = state.constant_buffer(stage, bank).filter(|b| b.1 != 0) else {
             // Nothing is bound, and reads give 0.

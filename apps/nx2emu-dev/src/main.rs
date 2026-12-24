@@ -30,8 +30,10 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                --steps writes each draw and launch from picture N on to steps.txt, which is slow
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
-     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE] [--strict]
-                               draws it and writes each picture that is shown as a PNG";
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE]
+                          [--no-validation] [--strict]
+                               draws it and writes each picture that is shown as a PNG, and says when it came.
+                               For times, take --no-validation";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -66,6 +68,7 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
+    let mut validation = true;
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -84,11 +87,15 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 steps = Some(number.parse().map_err(|_| USAGE.to_owned())?);
                 rest
             }
+            ["--no-validation", rest @ ..] => {
+                validation = false;
+                rest
+            }
             _ => return Err(USAGE.into()),
         };
     }
     match folder {
-        Some(folder) => replay::frames(file, strict, folder, card, steps),
+        Some(folder) => replay::frames(file, strict, folder, card, steps, validation),
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
     }
