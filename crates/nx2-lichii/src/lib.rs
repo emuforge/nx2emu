@@ -32,6 +32,7 @@ pub mod texture_cache;
 pub mod textures;
 pub mod vulkan_common;
 
+pub use common::settings;
 pub use renderer::{
     Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
 };

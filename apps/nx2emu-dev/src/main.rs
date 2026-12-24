@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use nx2_core::{Drawing, Machine, Options, hid};
 use nx2_lichii::Readbacks;
+use nx2_lichii::settings::{
+    AnisotropyMode, AstcRecompression, Graphics, ResolutionSetup, VramUsageMode,
+};
 use nx2_lichii::vk_frame_dump::Pictures as StepPictures;
 use nx2_types::COUNTER_HZ;
 use pictures::Pictures;
@@ -22,7 +25,7 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
                           [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card-times FROM-TO] [--card NAME] [--validate]
-                                          [--cache FOLDER]]
+                                          [--cache FOLDER] [GRAPHICS]]
                           [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
@@ -36,15 +39,41 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:FIRST[-LAST]] [--step-pictures each|passes] [--step-buffers]]
-                          [--no-validation] [--times] [--card-times FROM-TO] [--exact] [--strict] [--cache FOLDER]
+                          [--no-validation] [--times] [--card-times FROM-TO] [GRAPHICS] [--strict] [--cache FOLDER]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
                                With --times it only says when, and reads no picture. Take --no-validation with it.
-                               With --exact no texture loses quality to take less memory.
                                --steps says of each draw, clear and launch before that picture what it used, in steps.txt.
                                --step-pictures writes colour target 0 after each of them, or each colour target when a
                                pass ends, and in both cases the images that a launch wrote, with their values' range.
                                --step-buffers writes what the buffers of each have on the card, up to 4 MiB, and compares it with
-                               the guest's memory";
+                               the guest's memory
+     GRAPHICS is any of these, with the first value after it when it is left out:
+         --resolution 1|1/4|1/2|3/4|5/4|3/2|2|3|4|5|6|7|8      times the game's width and height
+         --anisotropy automatic|default|2|4|8|16
+         --astc bc3|bc1|uncompressed                           for cards without ASTC
+         --vram conservative|aggressive";
+
+/// Takes a graphics setting from the front of the options, when there is one.
+fn graphics_option<'a, 'b>(
+    options: &'a [&'b str],
+    graphics: &mut Graphics,
+) -> Result<Option<&'a [&'b str]>, String> {
+    fn take<T>(value: Option<T>, to: &mut T) -> Result<(), String> {
+        *to = value.ok_or(USAGE)?;
+        Ok(())
+    }
+    let [option, name, rest @ ..] = options else { return Ok(None) };
+    match *option {
+        "--resolution" => {
+            take(ResolutionSetup::from_name(name), &mut graphics.resolution_setup)?;
+        }
+        "--anisotropy" => take(AnisotropyMode::from_name(name), &mut graphics.max_anisotropy)?,
+        "--astc" => take(AstcRecompression::from_name(name), &mut graphics.astc_recompression)?,
+        "--vram" => take(VramUsageMode::from_name(name), &mut graphics.vram_usage_mode)?,
+        _ => return Ok(None),
+    }
+    Ok(Some(rest))
+}
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -79,9 +108,13 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
-    let (mut validation, mut is_timed, mut is_exact) = (true, false, false);
+    let (mut validation, mut is_timed, mut graphics) = (true, false, Graphics::default());
     let (mut cache, mut card_times, mut readbacks) = (None, None, Readbacks::default());
     while !options.is_empty() {
+        if let Some(rest) = graphics_option(options, &mut graphics)? {
+            options = rest;
+            continue;
+        }
         options = match options {
             ["--strict", rest @ ..] => {
                 strict = true;
@@ -130,17 +163,13 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 is_timed = true;
                 rest
             }
-            ["--exact", rest @ ..] => {
-                is_exact = true;
-                rest
-            }
             _ => return Err(USAGE.into()),
         };
     }
     match folder {
         Some(folder) => {
             let card = card.map(str::to_owned);
-            let options = nx2_lichii::Options { card, validation, exact_textures: is_exact, cache };
+            let options = nx2_lichii::Options { card, validation, graphics, cache };
             let steps =
                 steps.map(|(picture, numbers)| replay::Steps { picture, numbers, readbacks });
             replay::frames(file, strict, folder, options, steps, is_timed, card_times)
@@ -160,6 +189,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut folder, mut every, mut card, mut inputs) =
         (None, 60, nx2_lichii::Options::default(), None);
     while !options.is_empty() {
+        if let Some(rest) = graphics_option(options, &mut card.graphics)? {
+            options = rest;
+            continue;
+        }
         options = match options {
             ["--strict", rest @ ..] => {
                 machine.strict = true;

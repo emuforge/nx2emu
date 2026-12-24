@@ -16,6 +16,7 @@ use super::present::util::create_wrapped_buffer;
 use super::vk_scheduler::Scheduler;
 use super::vk_state_tracker::StateTracker;
 use super::vk_texture_cache::{Framebuffer, Image, ImageView};
+use crate::common::settings;
 use crate::shader_environment::cityhash::city_hash64;
 use crate::surface::{PixelFormat, SurfaceType, bytes_per_block, get_format_type};
 use crate::surface::{default_block_height, default_block_width};
@@ -209,6 +210,8 @@ impl FrameDump {
             }
             _ => return None,
         };
+        let resolution = &settings::values.resolution_info;
+        let scale = |size| if image.is_rescaled() { resolution.scale_up(size) } else { size };
         let level = view.range.base.level;
         let is_volume = info.r#type == ImageType::E3D;
         Some(Target {
@@ -221,8 +224,8 @@ impl FrameDump {
             } else {
                 info.format
             },
-            width: (info.size.width >> level).max(1),
-            height: (info.size.height >> level).max(1),
+            width: (scale(info.size.width) >> level).max(1),
+            height: (scale(info.size.height) >> level).max(1),
             depth: if is_volume { (info.size.depth >> level).max(1) } else { 1 },
             host_level: level - image.host_level_offset as i32,
             layer: if is_volume { 0 } else { view.range.base.layer },

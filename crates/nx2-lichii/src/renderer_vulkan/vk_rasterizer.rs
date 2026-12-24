@@ -39,6 +39,7 @@ use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
 use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::alignment::u64::{align_down, align_up};
+use crate::common::settings;
 use crate::dirty_flags::{self as common_dirty, Flags};
 use crate::fermi_2d as fermi;
 use crate::framebuffer_config::FramebufferConfig;
@@ -3025,19 +3026,34 @@ impl RasterizerVulkan {
             self.frame_dump_pass(Some(framebuffer_id));
         }
 
-        // The resolution scale is 1, so ScaleSrc and ScaleDst are only the conversion.
-        let point = |x: f32, y: f32| vk::Offset2D { x: x as i32, y: y as i32 };
-        let dst_region = [
-            point(draw_texture_state.dst_x0, draw_texture_state.dst_y0),
-            point(draw_texture_state.dst_x1, draw_texture_state.dst_y1),
-        ];
-        let src_region = [
-            point(draw_texture_state.src_x0, draw_texture_state.src_y0),
-            point(draw_texture_state.src_x1, draw_texture_state.src_y1),
-        ];
         let sampler = self.texture_cache.get_sampler(sampler).handle();
         let texture = self.texture_cache.get_image_view(texture_id);
-        let src_size = texture.size;
+        let is_rescaling = self.texture_cache.is_rescaling();
+        let src_rescaling = is_rescaling && texture.is_rescaled();
+        let dst_rescaling =
+            is_rescaling && self.texture_cache.framebuffer(framebuffer_id).is_rescaled();
+        let resolution = &settings::values.resolution_info;
+        // ScaleSrc and ScaleDst
+        let scale = |rescaling: bool, dim: i32| {
+            if rescaling { resolution.scale_up_s32(dim) } else { dim }
+        };
+        let point = |rescaling: bool, x: f32, y: f32| vk::Offset2D {
+            x: scale(rescaling, x as i32),
+            y: scale(rescaling, y as i32),
+        };
+        let dst_region = [
+            point(dst_rescaling, draw_texture_state.dst_x0, draw_texture_state.dst_y0),
+            point(dst_rescaling, draw_texture_state.dst_x1, draw_texture_state.dst_y1),
+        ];
+        let src_region = [
+            point(src_rescaling, draw_texture_state.src_x0, draw_texture_state.src_y0),
+            point(src_rescaling, draw_texture_state.src_x1, draw_texture_state.src_y1),
+        ];
+        let src_size = Extent3D {
+            width: scale(src_rescaling, texture.size.width as i32) as u32,
+            height: scale(src_rescaling, texture.size.height as i32) as u32,
+            depth: texture.size.depth,
+        };
         let (render_target, image_handle) = (texture.render_target(), texture.image_handle());
         if render_target == vk::ImageView::null() || image_handle == vk::Image::null() {
             // A source view whose creation failed has no handle: the blit would write a null image
@@ -3561,7 +3577,7 @@ impl RasterizerVulkan {
             || ((!has_aspect_depth_bit || use_depth)
                 && (!has_aspect_stencil_bit || use_stencil)
                 && !stencil_partial);
-        let (up_scale, down_shift) = (1, 0);
+        let (up_scale, down_shift) = self.up_scale_and_down_shift();
         let default_scissor = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D { width: i32::MAX as u32, height: i32::MAX as u32 },
@@ -5217,19 +5233,21 @@ impl RasterizerVulkan {
                 image_view.is_some()
             );
         }
-        let (image_view, _scaled) = image_view?;
+        let (image_view, scaled) = image_view?;
         self.frame_dump.end_pass(&self.memory_allocator, &mut self.scheduler);
 
         queries!(self, None, notify_segment(false));
 
+        let resolution = &settings::values.resolution_info;
         let image_view = self.texture_cache.get_image_view(image_view);
+        let Extent3D { width, height, .. } = image_view.size;
         Some(FramebufferTextureInfo {
             image: image_view.image_handle(),
             image_view: image_view.handle(TextureType::Color2D),
-            width: image_view.size.width,
-            height: image_view.size.height,
-            scaled_width: image_view.size.width,
-            scaled_height: image_view.size.height,
+            width,
+            height,
+            scaled_width: if scaled { resolution.scale_up(width) } else { width },
+            scaled_height: if scaled { resolution.scale_up(height) } else { height },
         })
     }
 
@@ -5758,6 +5776,25 @@ impl RasterizerVulkan {
         }
     }
 
+    /// `up_scale` and `down_shift` for the bound render targets
+    fn up_scale_and_down_shift(&self) -> (u32, u32) {
+        let resolution = &settings::values.resolution_info;
+        if self.texture_cache.is_rescaling() {
+            (resolution.up_scale, resolution.down_shift)
+        } else {
+            (1, 0)
+        }
+    }
+
+    /// `up_factor` for the bound render targets
+    fn up_factor(&self) -> f32 {
+        if self.texture_cache.is_rescaling() {
+            settings::values.resolution_info.up_factor
+        } else {
+            1.0
+        }
+    }
+
     fn update_viewports_state(&mut self, maxwell3d: &mut Maxwell3D) {
         let regs = &*maxwell3d.regs;
         let clip = regs.surface_clip;
@@ -5774,7 +5811,7 @@ impl RasterizerVulkan {
 
         let regs = &*maxwell3d.regs;
         let num_viewports = (self.device.get_max_viewports() as usize).min(NUM_VIEWPORTS);
-        let scale = 1.0;
+        let scale = self.up_factor();
         let viewport_list: [vk::Viewport; NUM_VIEWPORTS] = if regs.viewport_scale_offset_enabled
             == 0
         {
@@ -5800,7 +5837,7 @@ impl RasterizerVulkan {
         if !self.state_tracker.touch_scissors() {
             return;
         }
-        let (up_scale, down_shift) = (1_u32, 0_u32);
+        let (up_scale, down_shift) = self.up_scale_and_down_shift();
         let num_scissors = (self.device.get_max_viewports() as usize).min(NUM_VIEWPORTS);
         let scissor_list: [vk::Rect2D; NUM_VIEWPORTS] = if regs.viewport_scale_offset_enabled == 0 {
             let clip = regs.surface_clip;
@@ -5827,7 +5864,7 @@ impl RasterizerVulkan {
 
     fn update_depth_bias(&mut self, regs: &Regs) {
         // The slope term is per pixel, so a rescaled viewport needs it scaled back to guest pixels.
-        let slope_scale = 1.0;
+        let slope_scale = self.up_factor();
         if !self.state_tracker.touch_depth_bias() && slope_scale == self.depth_bias_slope_scale {
             return;
         }

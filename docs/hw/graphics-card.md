@@ -196,7 +196,7 @@ card in between, so that the draws behind are not in the queue yet. Modules that
   weights of 4 and 5 bits and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
 - **ASTC that takes much** becomes BC7, which takes a quarter: from 1 MiB of pixels in the first level on, a guess. The program for
   that is our own. It writes mode 6 only, two ends with 16 steps between them, so blocks with more than two colours lose most.
-  Lichii makes BC3 of all ASTC on cards with less than 20 GiB. `replay --exact` keeps the pixels.
+  Lichii makes BC3 of all ASTC on cards with less than 20 GiB.
 - **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
   oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
 

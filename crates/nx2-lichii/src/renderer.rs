@@ -32,6 +32,7 @@ use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
 use crate::cache_types::{DAddr, GPUVAddr};
+use crate::common::settings::{self, Graphics};
 use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
@@ -51,9 +52,8 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
-    /// Textures that the card cannot read keep the exact colours of their pixels. It has no effect here: Lichii's setting for
-    /// this (`astc_recompression`) stays at its default.
-    pub exact_textures: bool,
+    /// The graphics settings. They hold for all renderers of the process, as in C++, so the last start's count.
+    pub graphics: Graphics,
     /// A folder for what makes the next start faster: translated programs, and the driver's pipelines. It is made when it is
     /// not there, and can be deleted. One for each title is best.
     pub cache: Option<PathBuf>,
@@ -424,11 +424,7 @@ impl VulkanRenderer {
                 cache.display()
             ));
         }
-        if options.exact_textures {
-            log(
-                "graphics card: nx2-lichii recompresses textures as Lichii does, not to exact colours",
-            );
-        }
+        settings::set_values(&options.graphics);
         let device_memory = Arc::new(MaxwellDeviceMemoryManager::new(guest.clone(), device_ranges));
         let mut renderer = RendererVulkan::new(
             options,
