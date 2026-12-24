@@ -6,9 +6,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // In Lichii all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
-// memory is that place in memory, and only sparse regions and the mappings of a recording
-// have ranges of their own, above it. The caches take a vertex or index buffer to go on in device addresses after its first page. A region keeps its range from
-// 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
+// memory is that place in memory. Ranges of their own, above it, have sparse regions, the mappings of a recording, and
+// memory of a game that is in several pieces: the caches take a buffer to go on in device addresses after its first page.
+// A region keeps its range from 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
 //
 // Left out: `KeepWrites`, `ReadKept` and `WriteKept` (device_memory_manager.inc:548-640), `HintCold` (265-337), the processes and
 // what is only there for logs (`mapping_asid_plus1`), and the runs of pages (`TrackContinuityImpl`, `CutContinuityAt`, 438-480)

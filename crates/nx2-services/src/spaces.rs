@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use nx2_gpu::device_ranges::DeviceRanges;
 use nx2_gpu::{GpuPort, MapFlags, SpaceId};
 use nx2_kernel::ipc::Signal;
 use nx2_mem::{AddressSpace, PhysicalMemory};
@@ -39,6 +40,9 @@ struct Memory {
     /// Where it was in main memory when the game named it. A page that the game maps there later is not a part of it.
     pieces: Vec<(PAddr, u64)>,
     size: u64,
+    /// Where all of it is in device addresses, once it was mapped (`NvMap::PinHandle`). The caches take a buffer to go on
+    /// there after its first page. What is in one piece needs no such range, as its place in memory is one.
+    device: Option<u64>,
     /// Every space that it was ever mapped in. One that no longer has it, or that is gone, can still have work that uses it.
     spaces: Vec<SpaceId>,
     hold: Hold,
@@ -183,6 +187,30 @@ impl State {
         Ok((space.id.ok_or(codes::NOT_THERE)?, space))
     }
 
+    /// The device addresses of a part of a memory, which [`State::give`] has checked, in one piece if there is room for that.
+    fn device_parts(
+        &mut self,
+        ranges: &DeviceRanges,
+        handle: u32,
+        parts: Vec<(PAddr, u64)>,
+        offset: u64,
+    ) -> Vec<(PAddr, u64)> {
+        let Some(memory) = self.memories.get_mut(&handle).filter(|m| m.pieces.len() > 1) else {
+            return parts;
+        };
+        if memory.device.is_none() {
+            memory.device = ranges.allocate(memory.size);
+            if let Some(mut at) = memory.device {
+                for (piece, length) in &memory.pieces {
+                    ranges.map(at, *piece, *length);
+                    at += length;
+                }
+            }
+        }
+        let size = parts.iter().map(|(_, length)| length).sum();
+        memory.device.map_or(parts, |device| vec![(PAddr(device + offset), size)])
+    }
+
     /// Where a part of a memory is, for a space that gets it.
     fn give(
         &mut self,
@@ -314,7 +342,7 @@ impl Spaces {
             return Err(codes::NO_ROOM);
         }
         state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
-        let memory = Memory { pieces, size, spaces: Vec::new(), hold };
+        let memory = Memory { pieces, size, device: None, spaces: Vec::new(), hold };
         state.memories.insert(state.last_memory, memory);
         Ok(state.last_memory)
     }
@@ -337,6 +365,10 @@ impl Spaces {
                 }
             }
         }
+        // Behind the unmaps, and before the pages go to somebody else.
+        if let (Some(device), Some(id)) = (memory.device, memory.spaces.last()) {
+            self.gpu.release_range(*id, device, memory.size);
+        }
         let last = Arc::new(Last { done, hold: Some(memory.hold) });
         for id in memory.spaces {
             let last = last.clone();
@@ -357,6 +389,7 @@ impl Spaces {
         let state = &mut *lock(&self.state);
         let (id, _) = state.space(space)?;
         let parts = state.give(id, handle, offset, range.end - range.start)?;
+        let parts = state.device_parts(&self.gpu.device_ranges(), handle, parts, offset);
         let (_, space) = state.space(space)?;
         cut(&mut space.maps, &range);
         space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
