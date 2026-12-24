@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nx2_gpu::{
-    Counters, DeviceRanges, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind, SparseRegions,
-    SubmitError, Syncpoints,
+    Counters, DeviceRanges, Display, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind,
+    SparseRegions, SubmitError, Syncpoints,
 };
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
@@ -39,6 +39,7 @@ pub struct NoGpu {
     sparse_regions: Arc<SparseRegions>,
     device_ranges: Arc<DeviceRanges>,
     refresh: Refresh,
+    display: Arc<Display>,
     clock: Arc<dyn Clock>,
     memory: PhysicalMemory,
     tables: Mutex<Tables>,
@@ -56,6 +57,7 @@ impl NoGpu {
             counters: Arc::default(),
             sparse_regions: Arc::default(),
             refresh: Refresh::default(),
+            display: Arc::default(),
             wanted: Arc::default(),
         }
     }
@@ -183,8 +185,11 @@ impl GpuPort for NoGpu {
         self.end("present");
         (present.released)();
     }
+    fn display(&self) -> Arc<Display> {
+        self.display.clone()
+    }
     fn on_refresh(&self, f: Option<OnRefresh>) {
-        self.refresh.set(f, self.clock.clone());
+        self.refresh.set(f, self.clock.clone(), self.display.clone());
     }
 }
 

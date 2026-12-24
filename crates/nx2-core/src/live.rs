@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nx2_gpu::Frame;
+use nx2_gpu::{Display, DisplaySettings, Frame};
 use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
@@ -35,6 +35,7 @@ pub struct Live {
     shared: Arc<Common>,
     pads: hid::Pads,
     applet: Applet,
+    display: Arc<Display>,
     machine: Option<JoinHandle<()>>,
 }
 
@@ -97,6 +98,7 @@ impl Live {
         )?;
         let pads = machine.pads().clone();
         let applet = machine.applet().clone();
+        let display = machine.display().clone();
         let of_thread = shared.clone();
         let thread = std::thread::Builder::new().name("machine".into()).spawn(move || {
             let shared = of_thread;
@@ -122,7 +124,7 @@ impl Live {
             }
         });
         let machine = Some(thread.map_err(|why| why.to_string())?);
-        Ok(Self { shared, pads, applet, machine })
+        Ok(Self { shared, pads, applet, display, machine })
     }
 
     fn wish(&self, new: Wish) {
@@ -152,7 +154,7 @@ impl Live {
 
     /// Changes how many pictures a second the game can show at most. 0 is no limit.
     pub fn set_fps_limit(&self, fps_limit: u32) {
-        self.applet.set_fps_limit(fps_limit);
+        self.display.set(DisplaySettings { fps_limit, ..self.display.settings() });
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws

@@ -410,7 +410,7 @@ mod tests {
     const USER: [u8; 16] = [7; 16];
 
     fn applets() -> Applets {
-        Applets::new(Applet::new(true, 0, Vec::new()), Pads::new(false), USER)
+        Applets::new(Applet::new(true, Vec::new()), Pads::new(false), USER)
     }
 
     struct Setup {

@@ -445,7 +445,7 @@ mod tests {
     fn setup() -> Setup {
         let mut kernel = FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
-        let graphics = Graphics::new(gpu.clone());
+        let graphics = Graphics::in_dock(gpu.clone());
         let spaces = graphics.spaces.clone();
         let mut server = Probe::new(GraphicsServer::new(graphics)).tipc();
         let display = server.hands(&mut kernel, 305, &[0; 8]);
@@ -500,7 +500,7 @@ mod tests {
         // The first page is another one's now. What is behind it is where it was.
         spaces.map(number, (0x1000_0000, 0x1000_0fff), handle, (0x7000, 0)).expect("it fits");
         display.gives(kernel, 229, &present(1, 0, Some((5, 7))), &answer(1, 1));
-        // Upside down, and for two refreshes.
+        // Upside down, and two refreshes after the first.
         let mut second = present(2, 0xf_001f, None);
         second[24..28].copy_from_slice(&(1_u32 << 18).to_le_bytes());
         second[40..44].copy_from_slice(&(2_u32 << 16).to_le_bytes());
@@ -523,7 +523,8 @@ mod tests {
             (vec![layer(0x1000_4800, [0, 0, 32, 16], true)], vec![]),
         ];
         assert_eq!(shown, expected);
-        assert_eq!(presents.iter().map(|p| p.refreshes).collect::<Vec<_>>(), [1, 2]);
+        let intervals: Vec<_> = presents.iter().map(|p| p.interval.as_nanos()).collect();
+        assert_eq!(intervals, [16_666_666, 33_333_333]);
 
         // Queried and mapped: the second image.
         let mut words = [0; 37];

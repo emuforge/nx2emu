@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
-use nx2_gpu::{DeviceRanges, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
+use nx2_gpu::{DeviceRanges, Display, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_lichii::VulkanRenderer;
 use nx2_mem::PhysicalMemory;
@@ -23,6 +23,7 @@ use nx2_types::{COUNTER_HZ, Clock};
 
 pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
+pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 pub use nx2_lichii::Options as Card;
 pub use nx2_services::{Applet, SoundOut, hid};
@@ -77,6 +78,7 @@ pub struct Machine {
     time: Arc<HostClock>,
     pads: hid::Pads,
     applet: Applet,
+    display: Arc<Display>,
     /// What the services did not answer.
     journal: Journal,
     /// The first call that needed a graphics processor.
@@ -151,8 +153,10 @@ impl Machine {
             strict: options.strict,
         };
         let mut profile = Profile::default();
-        (profile.docked, profile.fps_limit) = (options.settings.docked, options.settings.fps_limit);
+        profile.docked = options.settings.docked;
+        profile.display.fps_limit = options.settings.fps_limit;
         let services = Console::with_profile(config, profile);
+        let display = services.display().clone();
         let pads = services.pads().clone();
         let applet = services.applet().clone();
         let journal = services.journal().clone();
@@ -167,7 +171,18 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, time, pads, applet, journal, wanted, front, times, _saves: temporary })
+        Ok(Self {
+            kernel,
+            time,
+            pads,
+            applet,
+            display,
+            journal,
+            wanted,
+            front,
+            times,
+            _saves: temporary,
+        })
     }
 
     /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
@@ -197,6 +212,12 @@ impl Machine {
     #[must_use]
     pub fn applet(&self) -> &Applet {
         &self.applet
+    }
+
+    /// How often the display refreshes, and the most pictures a second. A handle that works while the game runs.
+    #[must_use]
+    pub fn display(&self) -> &Arc<Display> {
+        &self.display
     }
 
     /// Runs until the game ends, or until `stop` is set: then it gives `None`, and can go on with another call.

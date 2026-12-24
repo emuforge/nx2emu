@@ -59,8 +59,6 @@ struct Known {
 
 pub(crate) struct State {
     pub docked: bool,
-    /// The most pictures a second, or 0 for no limit.
-    pub fps_limit: u32,
     /// The configuration for each performance mode.
     pub performance: [u32; 2],
     pub focus: Focus,
@@ -95,10 +93,9 @@ pub(crate) struct State {
 pub struct Applet(Arc<Mutex<State>>);
 
 impl Applet {
-    pub(crate) fn new(docked: bool, fps_limit: u32, launch_user: Vec<u8>) -> Self {
+    pub(crate) fn new(docked: bool, launch_user: Vec<u8>) -> Self {
         Self(Arc::new(Mutex::new(State {
             docked,
-            fps_limit,
             performance: [crate::apm::DEFAULT; 2],
             focus: Focus::In,
             tell_focus: true,
@@ -161,11 +158,6 @@ impl Applet {
             }
             &[Happening::Resolution, Happening::ModeRefresh]
         });
-    }
-
-    /// Changes how many pictures a second the game can show at most. 0 is no limit.
-    pub fn set_fps_limit(&self, fps_limit: u32) {
-        self.state().fps_limit = fps_limit;
     }
 
     /// The game can open another of the console's applets.
