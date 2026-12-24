@@ -27,7 +27,7 @@ pub fn replay(file: &Path, strict: bool) -> Result<(), String> {
         strict,
         Box::new(move |memory| {
             let calls = record.clone();
-            Box::new(NullRenderer::new(memory.clone(), move |call| {
+            Box::new(NullRenderer::new(memory.physical.clone(), move |call| {
                 *calls.lock().expect("no call fails").entry(name(&call)).or_default() += 1;
             }))
         }),

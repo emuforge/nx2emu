@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::replay::CardTimes;
 use nx2_core::Watcher;
 use nx2_gpu::{Frame, Renderer};
-use nx2_vk::{Report, Step, VulkanRenderer};
+use nx2_lichii::{Report, Step, VulkanRenderer};
 
 /// The files are written on their own thread, so that the game does not wait for them.
 pub struct Pictures {

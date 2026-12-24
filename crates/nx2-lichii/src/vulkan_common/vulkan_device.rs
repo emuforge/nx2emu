@@ -387,6 +387,9 @@ vk_lists! {
         vk::KHR_DEPTH_STENCIL_RESOLVE_NAME, depth_stencil_resolve;
         vk::KHR_DRAW_INDIRECT_COUNT_NAME, draw_indirect_count;
         vk::KHR_DRIVER_PROPERTIES_NAME, driver_properties;
+        // Not in Lichii: share.rs hands pictures to other programs with these two.
+        vk::KHR_EXTERNAL_MEMORY_FD_NAME, external_memory_fd;
+        vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME, external_semaphore_fd;
         vk::KHR_PIPELINE_LIBRARY_NAME, pipeline_library;
         vk::KHR_PUSH_DESCRIPTOR_NAME, push_descriptor;
         vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME, sampler_mirror_clamp_to_edge;

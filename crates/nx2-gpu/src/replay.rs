@@ -44,8 +44,8 @@ pub struct Shown {
 /// takes the image that was drawn at the address, and 4 when there is none, which is a guess there too.
 const BLOCK_HEIGHT: u32 = 4;
 
-/// Makes a renderer for a memory.
-pub type MakeRenderer = Box<dyn FnMut(&PhysicalMemory) -> Box<dyn Renderer>>;
+/// Makes a renderer for a memory. It has to take the sparse regions and device ranges of that memory, too.
+pub type MakeRenderer = Box<dyn FnMut(&Memory) -> Box<dyn Renderer>>;
 
 /// Runs a recording.
 pub struct Replay {
@@ -72,7 +72,7 @@ impl Replay {
     pub fn new(strict: bool) -> Self {
         Self::with_renderer(
             strict,
-            Box::new(|memory| Box::new(NullRenderer::new(memory.clone(), drop))),
+            Box::new(|memory| Box::new(NullRenderer::new(memory.physical.clone(), drop))),
         )
     }
 
@@ -99,7 +99,7 @@ impl Replay {
         let physical = PhysicalMemory::new(gigabytes << 30);
         let mut memory = Memory::new(physical.clone());
         memory.device = Some(Space::default());
-        let renderer = Queue::with_thread(renderer(&physical), physical, memory.ranges.clone());
+        let renderer = Queue::with_thread(renderer(&memory), physical, memory.ranges.clone());
         let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), renderer);
         gpu.shared.strict = strict;
         gpu

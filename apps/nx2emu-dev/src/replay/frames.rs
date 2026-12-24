@@ -10,7 +10,7 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Given, Images, MemoryUse, Messages, Options, Report, Step, VulkanRenderer};
+use nx2_lichii::{Given, Images, MemoryUse, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -125,7 +125,9 @@ pub fn frames(
         Box::new(move |memory| {
             let log = Arc::new(|line: &str| println!("{line}"));
             let clock = Arc::new(Watch(Instant::now()));
-            let renderer = VulkanRenderer::new(memory.clone(), &options, clock, log)
+            let (regions, ranges) = (memory.sparse_regions.clone(), memory.ranges.clone());
+            let guest = memory.physical.clone();
+            let renderer = VulkanRenderer::new(guest, &options, clock, log, regions, ranges)
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
             let (files, folder, report) = (files.clone(), folder.clone(), counts.clone());

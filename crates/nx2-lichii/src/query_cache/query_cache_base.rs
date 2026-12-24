@@ -1,1 +1,359 @@
 //! `video_core/query_cache/query_cache_base` (.h) of Lichii.
+//!
+//! Functions that call back into the rasterizer in C++ get what they reach there as arguments. The locks against the fencing
+//! thread are left out: it takes the rasterizer's before it calls anything here.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, VAddr};
+use crate::page_filter::PageFilter;
+use crate::query_cache::query_base::{QueryBase, QueryFlagBits};
+use crate::query_cache::query_cache_::MAX_QUERY_TYPES;
+use crate::query_cache::types::QueryType;
+use crate::renderer_vulkan::vk_query_cache::{QueryCacheRuntime, QueryContext};
+
+/// `found_query` is a copy: it is only read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LookupData {
+    pub address: VAddr,
+    pub found_query: Option<QueryBase>,
+}
+
+/// 5 bits of the streamer's id above 27 bits of the query's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryLocation {
+    pub raw: u32,
+}
+
+impl QueryLocation {
+    #[must_use]
+    pub const fn new(stream_id: usize, query_id: usize) -> Self {
+        Self { raw: (stream_id as u32) << 27 | (query_id as u32 & 0x07FF_FFFF) }
+    }
+    #[must_use]
+    pub const fn stream_id(self) -> usize {
+        (self.raw >> 27) as usize
+    }
+    #[must_use]
+    pub const fn query_id(self) -> usize {
+        (self.raw & 0x07FF_FFFF) as usize
+    }
+    #[must_use]
+    pub const fn unpack(self) -> (usize, usize) {
+        (self.stream_id(), self.query_id())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingPage {
+    mask: [u64; 4],
+    slot_counts: Box<[u16; 256]>,
+    page_count: u32,
+}
+
+impl Default for PendingPage {
+    fn default() -> Self {
+        Self { mask: [0; 4], slot_counts: Box::new([0; 256]), page_count: 0 }
+    }
+}
+
+type ContentCache = HashMap<u64, HashMap<u32, QueryLocation>>;
+
+pub struct QueryCacheBase {
+    /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
+    pub page_filter: PageFilter,
+
+    pub(super) cached_queries: ContentCache,
+    /// Report base -> timestamp. Query slots can be reused before WFI, so keep values independent of streamer-local query IDs.
+    pub(super) pending_timestamps: BTreeMap<DAddr, u64>,
+    pub(super) pending_reports: HashMap<DAddr, u32>,
+    pub(super) pending_pages: HashMap<DAddr, PendingPage>,
+
+    // QueryCacheBaseImpl
+    /// The runtime's streamers have the ids of their query types: `runtime.get_streamer_interface(..)` stands for the array of
+    /// pointers.
+    pub(super) streamer_mask: u64,
+    pub(super) flushes_pending: VecDeque<u64>,
+    pub(super) pending_unregister: Vec<QueryLocation>,
+    /// `unregister_pending`'s ids to free, by streamer, kept with their capacity.
+    pub(super) unregister_scratch: [Vec<usize>; MAX_QUERY_TYPES],
+}
+
+const REPORT_SIZE: u64 = 16;
+
+impl QueryCacheBase {
+    pub fn invalidate_region(&mut self, runtime: &mut QueryCacheRuntime, addr: VAddr, size: usize) {
+        // Compute inline writes come by the thousand a frame, mostly where no report ever was:
+        // pages never registered (page_filter) need no look under cache_mutex.
+        if !self.page_filter.any(addr, size as u64) {
+            return;
+        }
+        // A write can overlap only the timestamp, outside the normal four-byte probe.
+        if self.has_pending_timestamps() {
+            self.cancel_pending_timestamps(addr, size as u64, 0);
+        }
+        self.iterate_cache::<true>(runtime, addr, size, |runtime, location| {
+            Self::invalidate_query(runtime, location);
+            false
+        });
+    }
+
+    /// True when the caller has to release its fences (`RequestGuestHostSync`), which is last in C++ too.
+    #[must_use]
+    pub fn flush_region(
+        &mut self,
+        runtime: &mut QueryCacheRuntime,
+        context: &mut QueryContext<'_>,
+        addr: VAddr,
+        size: usize,
+    ) -> bool {
+        self.semi_flush_region(runtime, context, addr, size)
+    }
+
+    /// Writes out the finalized reports in the region. True when some still wait for host results.
+    pub fn semi_flush_region(
+        &mut self,
+        runtime: &mut QueryCacheRuntime,
+        context: &mut QueryContext<'_>,
+        addr: VAddr,
+        size: usize,
+    ) -> bool {
+        if !self.page_filter.any(addr, size as u64) {
+            return false;
+        }
+        let mut result = false;
+        // Visits every query in the range: each final value not written yet is written here.
+        self.iterate_cache::<false>(runtime, addr, size, |runtime, location| {
+            result |= Self::semi_flush_query_dirty(runtime, context, location);
+            false
+        });
+        result
+    }
+
+    #[must_use]
+    pub fn build_mask(types: &[QueryType]) -> u64 {
+        types.iter().fold(0, |mask, query_type| mask | 1 << query_type.0)
+    }
+
+    /// Any thread: whether the cache holds a report that can still land in [addr, addr + size),
+    /// written out by SemiFlushRegion or once its host result comes in: one whose value and
+    /// timestamp (16 bytes from its address) reach into the range.
+    #[must_use]
+    pub fn holds_queries(&self, addr: VAddr, size: usize) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let begin = addr.saturating_sub(REPORT_SIZE - 1);
+        let end = addr + size as u64;
+        if !self.page_filter.any(begin, end - begin) {
+            return false;
+        }
+        for page in begin >> DEVICE_PAGEBITS..=(end - 1) >> DEVICE_PAGEBITS {
+            let Some(contents) = self.cached_queries.get(&page) else { continue };
+            let page_start = page << DEVICE_PAGEBITS;
+            for &offset in contents.keys() {
+                let query = page_start + u64::from(offset);
+                if query >= begin && query < end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The pages and slots of 16 bytes that a report at `addr` reaches.
+    fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
+        let slot =
+            |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
+        let (first, second) = (slot(addr), slot(addr + 15));
+        [Some(first), (first != second).then_some(second)]
+    }
+
+    /// EDEN_NX2_RENDER_QUERY_FLUSH_E: a report whose value is still to land, from before it is
+    /// recorded until its operation wrote or discarded it.
+    pub fn note_pending_report(&mut self, addr: DAddr) {
+        let count = self.pending_reports.entry(addr).or_default();
+        *count += 1;
+        if *count == 1 {
+            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
+                let entry = self.pending_pages.entry(page).or_default();
+                entry.slot_counts[slot] += 1;
+                if entry.slot_counts[slot] == 1 {
+                    entry.mask[slot >> 6] |= 1 << (slot & 63);
+                }
+                entry.page_count += 1;
+            }
+        }
+    }
+
+    /// False when no report was pending there (must not happen).
+    pub fn note_report_landed(&mut self, addr: DAddr) -> bool {
+        let Some(count) = self.pending_reports.get_mut(&addr) else { return false };
+        *count -= 1;
+        if *count == 0 {
+            self.pending_reports.remove(&addr);
+            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
+                let Some(entry) = self.pending_pages.get_mut(&page) else { continue };
+                entry.slot_counts[slot] -= 1;
+                if entry.slot_counts[slot] == 0 {
+                    entry.mask[slot >> 6] &= !(1 << (slot & 63));
+                }
+                entry.page_count -= 1;
+                if entry.page_count == 0 {
+                    self.pending_pages.remove(&page);
+                }
+            }
+        }
+        true
+    }
+
+    /// Any thread: whether a report whose value (and timestamp, 16 bytes) reaches into the range
+    /// is still to land.
+    #[must_use]
+    pub fn has_pending_reports(&self, addr: DAddr, size: u64) -> bool {
+        if size == 0 || self.pending_reports.is_empty() {
+            return false;
+        }
+        let end = addr + size;
+        let first_page = addr >> DEVICE_PAGEBITS;
+        let last_page = (end - 1) >> DEVICE_PAGEBITS;
+        let page_overlaps = |page: DAddr, entry: &PendingPage| {
+            let lo = if page == first_page { addr & DEVICE_PAGEMASK } else { 0 };
+            let hi = if page == last_page { (end - 1) & DEVICE_PAGEMASK } else { DEVICE_PAGEMASK };
+            let first_slot = lo >> 4;
+            let last_slot = hi >> 4;
+            let (fw, lw) = ((first_slot >> 6) as usize, (last_slot >> 6) as usize);
+            (fw..=lw).any(|w| {
+                let mut m = !0u64;
+                if w == fw {
+                    m &= !0 << (first_slot & 63);
+                }
+                if w == lw {
+                    m &= !0 >> (63 - (last_slot & 63));
+                }
+                entry.mask[w] & m != 0
+            })
+        };
+        if self.pending_pages.is_empty() {
+            return false;
+        }
+        if last_page - first_page < self.pending_pages.len() as u64 {
+            return (first_page..=last_page)
+                .any(|p| self.pending_pages.get(&p).is_some_and(|entry| page_overlaps(p, entry)));
+        }
+        self.pending_pages.iter().any(|(&page, entry)| {
+            page >= first_page && page <= last_page && page_overlaps(page, entry)
+        })
+    }
+
+    /// Return true when a CPU region is modified from the GPU
+    pub fn is_region_gpu_modified(
+        &mut self,
+        runtime: &mut QueryCacheRuntime,
+        addr: VAddr,
+        size: usize,
+    ) -> bool {
+        if !self.page_filter.any(addr, size as u64) {
+            return false;
+        }
+        let mut result = false;
+        self.iterate_cache::<false>(runtime, addr, size, |runtime, location| {
+            result |= Self::is_query_dirty(runtime, location);
+            result
+        });
+        result
+    }
+
+    /// `func` returns whether to end the walk.
+    pub(super) fn iterate_cache<const REMOVE_FROM_CACHE: bool>(
+        &mut self,
+        runtime: &mut QueryCacheRuntime,
+        addr: VAddr,
+        size: usize,
+        mut func: impl FnMut(&mut QueryCacheRuntime, QueryLocation) -> bool,
+    ) {
+        let addr_begin = addr;
+        let addr_end = addr_begin + size as u64;
+
+        // A read of a few words (the macro DMA reads of reports, ~1,700 a frame at Ocarina of
+        // Time's water) looks up the offsets a query overlapping it can start at, instead of
+        // walking every query of the page (hundreds there). Same queries, from the same pages.
+        const MAX_PROBES: u64 = 32;
+        let lookback = if REMOVE_FROM_CACHE { 15 } else { 4 - 1 };
+        let probe_first = addr_begin.saturating_sub(lookback);
+        let overlaps = |runtime: &mut QueryCacheRuntime, base: u64, location: QueryLocation| {
+            if base >= addr_end {
+                return false;
+            }
+            if base + 4 > addr_begin {
+                return true;
+            }
+            REMOVE_FROM_CACHE && base + 16 > addr_begin && Self::is_wide_query(runtime, location)
+        };
+        if addr_end > probe_first && addr_end - probe_first <= MAX_PROBES {
+            for query_addr in probe_first..addr_end {
+                let page = query_addr >> DEVICE_PAGEBITS;
+                let Some(contents) = self.cached_queries.get_mut(&page) else { continue };
+                let offset = (query_addr & DEVICE_PAGEMASK) as u32;
+                let Some(&location) = contents.get(&offset) else { continue };
+                if !overlaps(runtime, query_addr, location) {
+                    continue;
+                }
+                if func(runtime, location) {
+                    return;
+                }
+                if REMOVE_FROM_CACHE {
+                    contents.remove(&offset);
+                }
+            }
+            return;
+        }
+
+        let page_end = addr_end >> DEVICE_PAGEBITS;
+        for page in probe_first >> DEVICE_PAGEBITS..=page_end {
+            let page_start = page << DEVICE_PAGEBITS;
+            let Some(contents) = self.cached_queries.get_mut(&page) else { continue };
+            let mut matched = false;
+            for (&offset, &location) in contents.iter() {
+                if !overlaps(runtime, page_start + u64::from(offset), location) {
+                    continue;
+                }
+                matched = true;
+                if func(runtime, location) {
+                    return;
+                }
+            }
+            // Only pages with a query in the range: the scan above already found none elsewhere.
+            if REMOVE_FROM_CACHE && matched {
+                contents.retain(|&offset, &mut location| {
+                    !overlaps(runtime, page_start + u64::from(offset), location)
+                });
+            }
+        }
+    }
+
+    pub(super) fn has_pending_timestamps(&self) -> bool {
+        !self.pending_timestamps.is_empty()
+    }
+
+    /// A wide report occupies [base, base + 16).
+    /// Payload writes replace only the bytes they touch. Explicit invalidation
+    /// retires the whole report, including the first eight bytes.
+    pub(super) fn cancel_pending_timestamps(&mut self, addr: DAddr, size: u64, field_offset: u64) {
+        let end = addr + size;
+        if end <= field_offset {
+            return;
+        }
+        let first = if addr >= 15 { addr - 15 } else { 0 };
+        if first >= end - field_offset {
+            return;
+        }
+        while let Some((&base, _)) = self.pending_timestamps.range(first..end - field_offset).next()
+        {
+            self.pending_timestamps.remove(&base);
+        }
+    }
+}
