@@ -246,6 +246,9 @@ impl DriverSession {
             return Out::new().u32(codes::NOT_IMPLEMENTED).reply();
         };
         if comes_back && result.is_ok() {
+            if let Some(known) = known_size(ioctl as u16) {
+                data.parameters.iter_mut().skip(known).for_each(|byte| *byte = 0);
+            }
             if size != 0 {
                 call.write(0, &data.parameters[..size])?;
             }
@@ -288,6 +291,20 @@ impl DriverSession {
     fn margin(&mut self, _: &mut Call<'_>) -> Answer {
         done()
     }
+}
+
+/// The bytes of the parameters that are known, for calls that give something back. Zeros are behind them, as in Lichii.
+fn known_size(ioctl: u16) -> Option<usize> {
+    Some(match ioctl.to_be_bytes() {
+        [b'G', 0x1] => 4,
+        [b'G', 0x13..=0x15] => 8,
+        [b'G', 0x1c | 0x1f] | [b'A', 0xb] | [b'H', 0x9 | 0xb] => 16,
+        [b'G', 0x6] | [b'H', 0xc | 0x1b] => 24,
+        [b'H', 0x1a] => 32,
+        [b'G', 0x2] | [b'A', 0x9] => 40,
+        [b'A', 0x8] => 64,
+        _ => return None,
+    })
 }
 
 /// Bytes that a call's number can say for its parameters, and more than any second buffer has.
@@ -515,6 +532,9 @@ mod tests {
         assert_eq!((result, &inside[..4], again), (0, &[0xd0, 0, 1, 0][..], all.clone()));
         assert_eq!((&inside[4..0x2c], &inside[0x2c..]), (&all[..0x28], &[0; 12][..]));
 
+        // Zeros are behind what is known, and not what the game left there.
+        let (result, time, _) = send(d, kernel, (1, 0x8020_471c), &[0xd0; 8], 0);
+        assert_eq!((result, &time[4..]), (0, &[0; 4][..]));
         let (result, _, engines) = send(d, kernel, (1, 0xc010_471f), &[0x20, 0, 0, 0], 0x40);
         assert_eq!((result, &engines[..9]), (0, &[0, 0, 0, 0, 2, 0, 1, 0, 0][..]));
         assert_eq!(send(d, kernel, (1, 0xc010_471f), &[0; 4], 0).1, [0x20, 0, 0, 0]);
