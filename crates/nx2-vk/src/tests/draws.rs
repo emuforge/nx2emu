@@ -369,46 +369,105 @@ pub const TEXEL: &str = "
     TEX.2D.LL R0, R2, PT, R20, R28, c[0x3][0x1c], mask=0xf
     EXIT PT";
 
+const TABLES: u64 = 0x24_0000;
+const IMAGE: u64 = 0x26_0000;
+
+/// A draw of all pixels with one texel of a texture, whose place and level go to bank 3.
+fn texturing(guest: &PhysicalMemory, texture: [u32; 8]) -> (State, Draw<'static>) {
+    let mut state = drawing(guest);
+    let mut header = [0; 32];
+    header[18] = 0xf;
+    put_program(guest, PROGRAMS[1], TEXEL, header);
+    let high = (VA >> 32) as u32;
+    state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
+    state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
+    // The nearest texel of the nearest level.
+    let sampler = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0xfff << 12, 0, 0, 0, 0, 0];
+    for (at, words) in [(5 * 32, texture), (0x1000 + 3 * 32, sampler)] {
+        let bytes: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+        guest.copy_in(PAddr(TABLES + at), &bytes);
+    }
+    guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.0).concat()));
+    let kind = DrawKind::Array { first: 0, count: 4 };
+    (state, Draw { kind, topology: 7, first_instance: 0, instances: 1, inline_indices: &[] })
+}
+
+/// What [`TEXEL`] reads for a pixel of a level.
+fn texel_at([x, y]: [u32; 2], [width, height]: [u32; 2], level: u32) -> Vec<u8> {
+    let middle = |at: u32, size: u32| (at as f32 + 0.5) / size as f32;
+    let mut data = bytes_of(&[middle(x, width), middle(y, height), level as f32]);
+    data.extend((5u32 | 3 << 20).to_le_bytes());
+    data
+}
+
+#[test]
+fn a_texture_of_astc_blocks_has_their_colours() {
+    each_card(&[], |bench| {
+        // 6 x 5 pixels in each of 8 x 8 blocks.
+        let (size, levels, tall) = ([48u32, 40u32], 3u32, 2u32);
+        let mut random = Random(9);
+        let memory: Vec<u8> = (0..0x200)
+            .flat_map(|_| {
+                let mut block = [0xff; 16];
+                block[..2].copy_from_slice(&[0xfc, 0xfd]);
+                block[8..].fill_with(|| random.next(256) as u8);
+                block
+            })
+            .collect();
+        bench.guest.copy_in(PAddr(IMAGE), &memory);
+        let texture = [
+            0x51 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+            (VA + IMAGE) as u32,
+            (VA >> 32) as u32 | 3 << 21,
+            tall << 3 | (levels - 1) << 28,
+            (size[0] - 1) | (1 << 23),
+            (size[1] - 1) | (1 << 31),
+            0,
+            (levels - 1) << 4,
+        ];
+        let (mut state, draw) = texturing(&bench.guest, texture);
+        for step in 0..30 {
+            let at = random.next(levels);
+            let of_level = size.map(|size| size >> at);
+            let [x, y] = of_level.map(|size| random.next(size));
+            let data = texel_at([x, y], of_level, at);
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+            bench.renderer.draw(&mut state, &draw);
+            let blocks = level(&memory, [8, 8], 16, tall, at);
+            let block = &blocks[((y / 5 * (8 >> at) + x / 6) * 16) as usize..][..16];
+            // The upper halves of 16 bits, which the card's program rounds.
+            let texel = [block[9], block[11], block[13], block[15]];
+            let seen = bench.target(COLOURS, 0, COLOUR);
+            let seen = seen.as_chunks::<4>().0;
+            assert!(
+                seen.iter().all(|pixel| pixel.iter().zip(texel).all(|(a, b)| a.abs_diff(b) <= 1)),
+                "step {step}: {texel:?} {:?}",
+                seen[0]
+            );
+        }
+        assert_eq!(bench.renderer.report().draws, 30);
+    });
+}
+
 #[test]
 fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
-    const TABLES: u64 = 0x24_0000;
-    const IMAGE: u64 = 0x26_0000;
     each_card(&[], |bench| {
-        let mut state = drawing(&bench.guest);
-        let mut header = [0; 32];
-        header[18] = 0xf;
-        put_program(&bench.guest, PROGRAMS[1], TEXEL, header);
-        let high = (VA >> 32) as u32;
-        state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
-        state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
         let (size, levels, blocks) = ([40u32, 72u32], 4u32, 2u32);
         let mut random = Random(31);
         let mut memory: Vec<u8> = (0..0x8000).map(|_| random.next(256) as u8).collect();
         bench.guest.copy_in(PAddr(IMAGE), &memory);
-        // A8B8G8R8 with parts of 1, as it is, in blocks; and a sampler that takes the nearest texel of the nearest level.
+        // A8B8G8R8 with parts of 1, as it is, in blocks.
         let texture = [
             0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
             (VA + IMAGE) as u32,
-            high | 3 << 21,
+            (VA >> 32) as u32 | 3 << 21,
             blocks << 3 | (levels - 1) << 28,
             (size[0] - 1) | (1 << 23),
             (size[1] - 1) | (1 << 31),
             0,
             (levels - 1) << 4,
         ];
-        let sampler = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0xfff << 12, 0, 0, 0, 0, 0];
-        for (at, words) in [(5 * 32, texture), (0x1000 + 3 * 32, sampler)] {
-            let bytes: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
-            bench.guest.copy_in(PAddr(TABLES + at), &bytes);
-        }
-        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.0).concat()));
-        let draw = Draw {
-            kind: DrawKind::Array { first: 0, count: 4 },
-            topology: 7,
-            first_instance: 0,
-            instances: 1,
-            inline_indices: &[],
-        };
+        let (mut state, draw) = texturing(&bench.guest, texture);
         for step in 0..60 {
             if step % 6 == 5 {
                 // Another colour in a part of the first level, by a clear of a target there.
@@ -431,12 +490,7 @@ fn a_texture_has_the_texels_of_guest_memory_and_of_targets() {
             let at = random.next(levels);
             let (width, height) = (size[0] >> at, size[1] >> at);
             let (x, y) = (random.next(width), random.next(height));
-            let mut data = bytes_of(&[
-                (x as f32 + 0.5) / width as f32,
-                (y as f32 + 0.5) / height as f32,
-                at as f32,
-            ]);
-            data.extend((5u32 | 3 << 20).to_le_bytes());
+            let data = texel_at([x, y], [width, height], at);
             bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
             bench.renderer.draw(&mut state, &draw);
             let texels = level(&memory, size, 4, blocks, at);
@@ -538,7 +592,6 @@ pub const COPY: &str = "
 
 #[test]
 fn a_program_reads_and_writes_images_that_the_guest_and_targets_see() {
-    const TABLES: u64 = 0x24_0000;
     const IMAGES: [(u64, u32); 2] = [(0x26_0000, 2), (0x28_0000, 0)];
     let size = [40u32, 72u32];
     each_card(&[], |bench| {
@@ -626,7 +679,6 @@ fn a_program_reads_and_writes_images_that_the_guest_and_targets_see() {
 
 #[test]
 fn an_image_that_has_little_memory_takes_little_on_the_card() {
-    const TABLES: u64 = 0x24_0000;
     const FAR: u64 = 0x1000_0000;
     /// Two pieces of 128 x 128 pixels, with 0x20_0000 bytes from one row of blocks to the next.
     const PIECES: [[u64; 3]; 2] =

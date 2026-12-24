@@ -52,8 +52,7 @@ impl Graphics {
         let refresh = Arc::new(Refresh::default());
         let events = refresh.clone();
         gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
-        // No decoder is chosen yet.
-        let decoders: Decoders = Arc::new(|_| None);
+        let decoders: Decoders = Arc::new(nx2_video::decoder);
         Self { spaces: Arc::new(Spaces::new(gpu)), refresh, syncpoints, pages, decoders }
     }
 }
@@ -281,7 +280,8 @@ impl GraphicsServer {
     fn bind_graphics_memory(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<8>(call)?;
         let part = (words[5], long(&words, 6), long(&words, 3));
-        self.images.bind_part(words[0], &self.graphics.spaces, part)?;
+        let place = (call.memory(), long(&words, 1));
+        self.images.bind_part(words[0], &self.graphics.spaces, part, place)?;
         done()
     }
 

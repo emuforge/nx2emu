@@ -334,6 +334,12 @@ impl Targets {
         target.expect("there is a target").read(recorder, layer, aspect)
     }
 
+    /// Drops all images, for the tests.
+    #[cfg(test)]
+    pub fn forget_all(&mut self, recorder: &mut Recorder) {
+        self.close().into_iter().for_each(|garbage| recorder.retire(garbage));
+    }
+
     /// Everything, to be destroyed.
     pub fn close(&mut self) -> Vec<Garbage> {
         std::mem::take(&mut self.list).into_iter().map(Target::into_garbage).collect()

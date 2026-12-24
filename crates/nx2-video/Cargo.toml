@@ -1,0 +1,15 @@
+[package]
+name = "nx2-video"
+description = "Decodes the movies of games"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vp9dec = "=0.2.0"
+
+[lints]
+workspace = true

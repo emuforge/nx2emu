@@ -1,0 +1,813 @@
+//! Lanes of integers, moves of lanes, and the loads and stores of several registers.
+//!
+//! As in [`super::vector`], V registers stay in the context, and XMM0 to XMM3 are only used inside of an instruction.
+
+use nx2_cpu::Op;
+
+use super::{Block, RAX, RCX, RDX, Reg, bit, bits};
+
+/// The host's shifts of lanes by a number.
+const RIGHT: u8 = 2;
+const LEFT: u8 = 6;
+
+/// Which of these instructions are translated.
+pub fn can(op: Op, word: u32) -> bool {
+    let scale = bits(word, 22, 2);
+    match op {
+        Op::AddSub
+        | Op::Cmgt
+        | Op::Cmge
+        | Op::CmtstCmeq
+        | Op::CmgtCmgeZero
+        | Op::CmeqCmleZero
+        | Op::CmltZero
+        | Op::AbsNeg
+        | Op::Not
+        | Op::Cnt
+        | Op::Rev64
+        | Op::Rev32Vector
+        | Op::Rev16Vector
+        | Op::AddpScalar
+        | Op::Xtn
+        | Op::Shll
+        | Op::Uzp
+        | Op::Trn
+        | Op::Zip
+        | Op::Ext
+        | Op::MaxInt
+        | Op::MinInt
+        | Op::Abd
+        | Op::Aba
+        | Op::ShrImm
+        | Op::SraImm
+        | Op::ShlSli
+        | Op::Shll2
+        | Op::AddSubLong
+        | Op::AddSubWide
+        | Op::Mull
+        | Op::MlalMlsl
+        | Op::MulElement
+        | Op::MlaMlsElement
+        | Op::DupGeneral
+        | Op::DupElement
+        | Op::Logic => true,
+        Op::Mul | Op::MlaMls | Op::AddPair | Op::AddAcross => scale != 0,
+        // The host shifts these by a number for each lane, but signed ones of 64 bits.
+        Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
+        Op::AddLongAcross => scale == 0 && bit(word, 29),
+        // Without rounding.
+        Op::Shrn => !bit(word, 11),
+        // TBL of one register.
+        Op::Table => bits(word, 12, 3) == 0,
+        // LD1 and ST1.
+        Op::Structures => bits(word, 12, 4) & 2 == 2,
+        // Of one or two registers.
+        Op::StructureElement => !bit(word, 13),
+        _ => false,
+    }
+}
+
+/// Bytes of an instruction that has several registers, for all of them together.
+pub fn structure_size(op: Op, word: u32) -> u32 {
+    if op == Op::Structures {
+        let registers = match bits(word, 12, 4) {
+            0b0000 | 0b0010 => 4,
+            0b0100 | 0b0110 => 3,
+            0b0111 => 1,
+            _ => 2,
+        };
+        return registers * if bit(word, 30) { 16 } else { 8 };
+    }
+    let registers = (bits(word, 13, 1) << 1 | bits(word, 21, 1)) + 1;
+    registers << element_scale(word)
+}
+
+/// The size of an element of LD1 to LD4, as a power of two.
+fn element_scale(word: u32) -> u32 {
+    match bits(word, 14, 2) {
+        2 if bit(word, 10) => 3,
+        3 => bits(word, 10, 2),
+        kind => kind,
+    }
+}
+
+/// A mask for PSHUFB, which takes byte `of(n)` for byte n, or a zero.
+fn shuffle(of: impl Fn(u32) -> Option<u32>) -> (u64, u64) {
+    let half = |start| {
+        (0..8).fold(0, |all, n: u32| all | u64::from(of(start + n).unwrap_or(0x80)) << (8 * n))
+    };
+    (half(0), half(8))
+}
+
+impl Block {
+    /// An instruction of SSE2 for packed integers.
+    fn packed(&mut self, opcode: u8, to: Reg, from: Reg) {
+        self.code.extend([0x66, 0x0f, opcode, 0xc0 | to << 3 | from]);
+    }
+
+    /// A later one.
+    fn packed_more(&mut self, opcode: u8, to: Reg, from: Reg) {
+        self.code.extend([0x66, 0x0f, 0x38, opcode, 0xc0 | to << 3 | from]);
+    }
+
+    /// One whose lanes have the size 1 << `scale`, with the opcodes in this order.
+    fn lanes(&mut self, opcodes: [u8; 4], scale: u32, to: Reg, from: Reg) {
+        self.packed(opcodes[scale as usize], to, from);
+    }
+
+    fn add_lanes(&mut self, scale: u32, to: Reg, from: Reg) {
+        self.lanes([0xfc, 0xfd, 0xfe, 0xd4], scale, to, from);
+    }
+
+    fn subtract_lanes(&mut self, scale: u32, to: Reg, from: Reg) {
+        self.lanes([0xf8, 0xf9, 0xfa, 0xfb], scale, to, from);
+    }
+
+    /// Ones in each lane of `to` that is larger, both signed.
+    fn greater(&mut self, scale: u32, to: Reg, from: Reg) {
+        if scale == 3 {
+            self.packed_more(0x37, to, from);
+        } else {
+            self.lanes([0x64, 0x65, 0x66, 0], scale, to, from);
+        }
+    }
+
+    fn equal(&mut self, scale: u32, to: Reg, from: Reg) {
+        if scale == 3 {
+            self.packed_more(0x29, to, from);
+        } else {
+            self.lanes([0x74, 0x75, 0x76, 0], scale, to, from);
+        }
+    }
+
+    fn copy(&mut self, to: Reg, from: Reg) {
+        self.packed(0x6f, to, from);
+    }
+
+    fn zeros(&mut self, to: Reg) {
+        self.packed(0xef, to, to);
+    }
+
+    /// NOT. Changes XMM3.
+    fn invert(&mut self, to: Reg) {
+        self.packed(0x76, 3, 3);
+        self.packed(0xef, to, 3);
+    }
+
+    /// Changes RAX and XMM3.
+    fn constant(&mut self, to: Reg, (low, high): (u64, u64)) {
+        self.number(RAX, low);
+        self.xmm_from(to, RAX);
+        if low == high {
+            self.packed(0x6c, to, to);
+        } else {
+            self.number(RAX, high);
+            self.xmm_from(3, RAX);
+            self.packed(0x6c, to, 3);
+        }
+    }
+
+    /// Changes RAX, XMM2 and XMM3.
+    fn shuffled(&mut self, to: Reg, mask: (u64, u64)) {
+        self.constant(2, mask);
+        self.packed_more(0, to, 2);
+    }
+
+    /// Clears what is above the first `size` bytes. Changes RAX for 4 bytes.
+    pub(super) fn only(&mut self, size: u32, reg: Reg) {
+        match size {
+            4 => {
+                self.sse(0x66, false, 0x0f7e, reg, RAX);
+                self.sse(0x66, false, 0x0f6e, reg, RAX);
+            }
+            8 => self.sse(0xf3, false, 0x0f7e, reg, reg),
+            _ => {}
+        }
+    }
+
+    /// Shifts all lanes by a number. Changes RAX and XMM3 for bytes.
+    fn shift_lanes(&mut self, scale: u32, kind: u8, reg: Reg, by: u32) {
+        let opcode = [0x71, 0x71, 0x72, 0x73][scale as usize];
+        self.code.extend([0x66, 0x0f, opcode, 0xc0 | kind << 3 | reg, by as u8]);
+        if scale == 0 {
+            // The host has none for bytes, and those next to each other must not mix.
+            let ones = if kind == LEFT { 0xff << by } else { 0xff >> by } & 0xff;
+            let mask = ones * 0x0101_0101_0101_0101;
+            self.constant(3, (mask, mask));
+            self.packed(0xdb, reg, 3);
+        }
+    }
+
+    /// Shifts signed lanes to the right. Changes RAX, XMM2 and XMM3.
+    fn shift_signed(&mut self, scale: u32, reg: Reg, by: u32) {
+        if matches!(scale, 1 | 2) {
+            return self.shift_lanes(scale, 4, reg, by);
+        }
+        // Negative numbers are inverted before and after it.
+        self.zeros(2);
+        self.greater(scale, 2, reg);
+        self.packed(0xef, reg, 2);
+        self.shift_lanes(scale, RIGHT, reg, by);
+        self.packed(0xef, reg, 2);
+    }
+
+    /// Lanes of twice the size, from the low eight bytes.
+    fn widen(&mut self, scale: u32, unsigned: bool, reg: Reg) {
+        let opcode = [0x20, 0x23, 0x25][scale as usize] + if unsigned { 0x10 } else { 0 };
+        self.packed_more(opcode, reg, reg);
+    }
+
+    /// The low half of each lane of 2 << `scale` bytes, or the high one, next to each other.
+    fn narrow_mask(scale: u32, high: bool) -> (u64, u64) {
+        let size = 1 << scale;
+        shuffle(|n| (n < 8).then(|| (2 * (n >> scale) + u32::from(high)) * size + n % size))
+    }
+
+    /// The low eight bytes of XMM0 become the lower half of Vd, or the upper one without a change of the other.
+    fn set_half(&mut self, d: u32, upper: bool) {
+        if upper {
+            self.load_vector(1, 8, Self::v(d, 0));
+            self.packed(0x6c, 1, 0);
+            self.set_v(d, 1);
+        } else {
+            self.set_v(d, 0);
+        }
+    }
+
+    /// The first element for all lanes. Changes XMM3 for bytes.
+    fn broadcast(&mut self, scale: u32, reg: Reg) {
+        match scale {
+            0 => {
+                self.zeros(3);
+                self.packed_more(0, reg, 3);
+            }
+            1 => {
+                self.code.extend([0xf2, 0x0f, 0x70, 0xc0 | reg << 3 | reg, 0]); // PSHUFLW
+                self.packed(0x6c, reg, reg);
+            }
+            2 => self.shuffle_words(reg, reg, 0),
+            _ => self.packed(0x6c, reg, reg),
+        }
+    }
+
+    /// PSHUFD
+    fn shuffle_words(&mut self, to: Reg, from: Reg, order: u8) {
+        self.packed(0x70, to, from);
+        self.byte(order);
+    }
+
+    /// Does one instruction for which [`can`] holds.
+    pub(super) fn integer_instruction(&mut self, op: Op, word: u32) {
+        match op {
+            Op::Structures | Op::StructureElement => return self.structure(op, word),
+            Op::Shll2 | Op::Shll | Op::AddSubLong | Op::AddSubWide | Op::Mull | Op::MlalMlsl => {
+                return self.long(op, word);
+            }
+            Op::Uzp | Op::Trn | Op::Zip | Op::Ext | Op::Table | Op::DupGeneral | Op::DupElement => {
+                return self.permute(op, word);
+            }
+            _ => {}
+        }
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let (u, scalar) = (bit(word, 29), bit(word, 28));
+        let scale = bits(word, 22, 2);
+        let size = if bit(word, 30) && !scalar { 16 } else { 8 };
+        self.load_vector(0, size, Self::v(n, 0));
+        let second = matches!(
+            op,
+            Op::AddSub
+                | Op::Cmgt
+                | Op::Cmge
+                | Op::CmtstCmeq
+                | Op::MaxInt
+                | Op::MinInt
+                | Op::Abd
+                | Op::Aba
+                | Op::Mul
+                | Op::MlaMls
+                | Op::Shl
+                | Op::Logic
+                | Op::AddPair
+        );
+        if second {
+            self.load_vector(1, size, Self::v(m, 0));
+        }
+        match op {
+            Op::AddSub if u => self.subtract_lanes(scale, 0, 1),
+            Op::AddSub => self.add_lanes(scale, 0, 1),
+            Op::Cmgt | Op::Cmge => {
+                if u {
+                    // The highest bit is changed, as the host only compares signed numbers.
+                    let top = [0x8080_8080_8080_8080, 0x8000_8000_8000_8000, 0x8000_0000_8000_0000]
+                        .get(scale as usize)
+                        .copied()
+                        .unwrap_or(1 << 63);
+                    self.constant(2, (top, top));
+                    self.packed(0xef, 0, 2);
+                    self.packed(0xef, 1, 2);
+                }
+                if op == Op::Cmgt {
+                    self.greater(scale, 0, 1);
+                } else {
+                    self.greater(scale, 1, 0);
+                    self.copy(0, 1);
+                    self.invert(0);
+                }
+            }
+            Op::CmtstCmeq if u => self.equal(scale, 0, 1),
+            Op::CmtstCmeq => {
+                self.packed(0xdb, 0, 1);
+                self.zeros(1);
+                self.equal(scale, 0, 1);
+                self.invert(0);
+            }
+            Op::CmgtCmgeZero | Op::CmltZero => {
+                self.zeros(1);
+                if op == Op::CmgtCmgeZero && !u {
+                    self.greater(scale, 0, 1);
+                } else {
+                    self.greater(scale, 1, 0);
+                    self.copy(0, 1);
+                    if u && op == Op::CmgtCmgeZero {
+                        self.invert(0);
+                    }
+                }
+            }
+            Op::CmeqCmleZero => {
+                self.zeros(1);
+                if u {
+                    self.greater(scale, 0, 1);
+                    self.invert(0);
+                } else {
+                    self.equal(scale, 0, 1);
+                }
+            }
+            Op::AbsNeg => {
+                self.zeros(1);
+                if u {
+                    self.subtract_lanes(scale, 1, 0);
+                    self.copy(0, 1);
+                } else if scale == 3 {
+                    self.greater(3, 1, 0);
+                    self.packed(0xef, 0, 1);
+                    self.subtract_lanes(3, 0, 1);
+                } else {
+                    self.packed_more(0x1c + scale as u8, 0, 0);
+                }
+            }
+            Op::Not => self.invert(0),
+            Op::MaxInt | Op::MinInt => self.extreme(op == Op::MaxInt, u, scale, 0, 1),
+            Op::Abd | Op::Aba => {
+                self.copy(2, 0);
+                self.extreme(true, u, scale, 0, 1);
+                self.extreme(false, u, scale, 2, 1);
+                self.subtract_lanes(scale, 0, 2);
+                if op == Op::Aba {
+                    self.load_vector(1, size, Self::v(d, 0));
+                    self.add_lanes(scale, 0, 1);
+                }
+            }
+            Op::Mul | Op::MlaMls | Op::MulElement | Op::MlaMlsElement => {
+                let element = matches!(op, Op::MulElement | Op::MlaMlsElement);
+                if element {
+                    let (high, low) = (bits(word, 11, 1), bits(word, 20, 2));
+                    let (m, at) = if scale == 1 {
+                        (m & 15, 2 * (high << 2 | low))
+                    } else {
+                        (m, 4 * (high << 1 | low >> 1))
+                    };
+                    self.load_vector(1, 4, Self::v(m, at & !3));
+                    if at & 2 != 0 {
+                        self.shift_lanes(2, RIGHT, 1, 16);
+                    }
+                    self.broadcast(scale, 1);
+                }
+                self.multiply(scale, 0, 1);
+                if matches!(op, Op::MlaMls | Op::MlaMlsElement) {
+                    self.load_vector(1, size, Self::v(d, 0));
+                    if if element { bit(word, 14) } else { u } {
+                        self.subtract_lanes(scale, 1, 0);
+                    } else {
+                        self.add_lanes(scale, 1, 0);
+                    }
+                    self.copy(0, 1);
+                }
+            }
+            Op::Shl => self.shift_by_lanes(scale, u),
+            Op::Logic => self.select(word, size),
+            Op::ShrImm | Op::SraImm | Op::ShlSli | Op::Shrn => {
+                return self.shift_by_number(op, word, size);
+            }
+            Op::Cnt => {
+                // A table for four bits, twice.
+                self.constant(1, (0x0f0f_0f0f_0f0f_0f0f, 0x0f0f_0f0f_0f0f_0f0f));
+                self.copy(2, 0);
+                self.code.extend([0x66, 0x0f, 0x71, 0xd2, 4]); // PSRLW XMM2, 4
+                self.packed(0xdb, 0, 1);
+                self.packed(0xdb, 2, 1);
+                self.constant(1, (0x0302_0201_0201_0100, 0x0403_0302_0302_0201));
+                self.copy(3, 1);
+                self.packed_more(0, 1, 0);
+                self.packed_more(0, 3, 2);
+                self.copy(0, 1);
+                self.packed(0xfc, 0, 3);
+            }
+            Op::Rev64 | Op::Rev32Vector | Op::Rev16Vector => {
+                let group = match op {
+                    Op::Rev64 => 8,
+                    Op::Rev32Vector => 4,
+                    _ => 2,
+                };
+                self.shuffled(0, shuffle(|n| Some(n ^ (group - (1 << scale)))));
+            }
+            Op::Xtn => {
+                self.load_vector(0, 16, Self::v(n, 0));
+                self.shuffled(0, Self::narrow_mask(scale, false));
+                return self.set_half(d, bit(word, 30));
+            }
+            Op::AddpScalar => {
+                self.load_vector(0, 16, Self::v(n, 0));
+                self.shuffle_words(1, 0, 0x4e);
+                self.packed(0xd4, 0, 1);
+            }
+            Op::AddPair => {
+                if size == 8 {
+                    self.packed(0x6c, 0, 1);
+                    self.copy(1, 0);
+                }
+                if scale == 3 {
+                    self.copy(2, 0);
+                    self.packed(0x6c, 0, 1);
+                    self.packed(0x6d, 2, 1);
+                    self.packed(0xd4, 0, 2);
+                } else {
+                    self.packed_more(scale as u8, 0, 1);
+                }
+            }
+            Op::AddAcross => {
+                if size == 16 {
+                    self.shuffle_words(1, 0, 0x4e);
+                    self.add_lanes(scale, 0, 1);
+                }
+                if size == 16 || scale == 1 {
+                    self.shuffle_words(1, 0, 0xb1);
+                    self.add_lanes(scale, 0, 1);
+                }
+                self.sse(0x66, false, 0x0f7e, 0, RAX);
+                if scale == 1 {
+                    self.mov(false, RCX, RAX);
+                    self.shift_by_flagless(RCX, 16);
+                    self.lea(
+                        false,
+                        RAX,
+                        super::Address { base: RAX, index: Some((RCX, 0)), offset: 0 },
+                    );
+                    self.rr(false, 0x0fb7, RAX, RAX);
+                }
+                self.sse(0x66, false, 0x0f6e, 0, RAX);
+            }
+            Op::AddLongAcross => {
+                self.zeros(1);
+                self.packed(0xf6, 0, 1); // PSADBW
+                self.shuffle_words(1, 0, 0x4e);
+                self.packed(0xd4, 0, 1);
+            }
+            _ => unreachable!("{op:?} is not one that `can` allows"),
+        }
+        let size = if matches!(op, Op::AddpScalar | Op::AddLongAcross) { 8 } else { size };
+        self.only(size, 0);
+        self.set_v(d, 0);
+    }
+
+    /// A shift to the right without a change of the flags.
+    fn shift_by_flagless(&mut self, reg: Reg, by: u32) {
+        // The bits that leave below come back above, and are not wanted there.
+        self.rotate(false, reg, reg, by);
+        self.rr(false, 0x0fb7, reg, reg);
+    }
+
+    fn extreme(&mut self, max: bool, unsigned: bool, scale: u32, to: Reg, from: Reg) {
+        match (scale, unsigned) {
+            (0, true) => self.packed(if max { 0xde } else { 0xda }, to, from),
+            (1, false) => self.packed(if max { 0xee } else { 0xea }, to, from),
+            _ => {
+                // Signed bytes and words of 32 bits, then unsigned ones of 16 and 32 bits.
+                let first = if max { 0x3c } else { 0x38 };
+                let more = match (scale, unsigned) {
+                    (0, _) => 0,
+                    (2, false) => 1,
+                    (1, _) => 2,
+                    _ => 3,
+                };
+                self.packed_more(first + more, to, from);
+            }
+        }
+    }
+
+    fn multiply(&mut self, scale: u32, to: Reg, from: Reg) {
+        if scale == 1 {
+            self.packed(0xd5, to, from);
+        } else {
+            self.packed_more(0x40, to, from);
+        }
+    }
+
+    /// SSHL and USHL: XMM0 by the lowest byte of each lane of XMM1, to the right when that is negative.
+    fn shift_by_lanes(&mut self, scale: u32, unsigned: bool) {
+        let wide = scale == 3;
+        if wide {
+            self.shift_lanes(3, LEFT, 1, 56);
+            self.shift_signed(3, 1, 56);
+        } else {
+            self.shift_lanes(2, LEFT, 1, 24);
+            self.shift_signed(2, 1, 24);
+        }
+        self.zeros(2);
+        self.subtract_lanes(scale, 2, 1);
+        // The host gives zero, or the sign, for a number that is too large, as a negative one is here.
+        self.vex(wide, 1, 2, 3, 1, 0);
+        self.code.extend([0x47, 0xc0 | 3 << 3 | 1]); // VPSLLV XMM3, XMM0, XMM1
+        self.vex(wide, 1, 2, 0, 2, 0);
+        self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 2]); // VPSRLV or VPSRAV XMM0, XMM0, XMM2
+        if !unsigned {
+            // Only where the number was negative.
+            self.shift_lanes(2, 4, 1, 31);
+            self.packed(0xdb, 0, 1);
+        }
+        self.packed(0xeb, 0, 3);
+    }
+
+    /// AND and its relatives, and BSL, BIT and BIF.
+    fn select(&mut self, word: u32, size: u32) {
+        let d = bits(word, 0, 5);
+        let kind = bits(word, 22, 2);
+        if !bit(word, 29) || kind == 0 {
+            if kind & 1 == 1 {
+                self.invert(1);
+            }
+            let opcode = match (bit(word, 29), kind) {
+                (true, _) => 0xef,
+                (_, 0 | 1) => 0xdb,
+                _ => 0xeb,
+            };
+            return self.packed(opcode, 0, 1);
+        }
+        self.load_vector(2, size, Self::v(d, 0));
+        if kind == 1 {
+            // Vd says where Vn is taken, and where Vm.
+            self.packed(0xef, 0, 1);
+            self.packed(0xdb, 0, 2);
+            self.packed(0xef, 0, 1);
+        } else {
+            // Vm says where Vn is taken, or where not.
+            if kind == 3 {
+                self.invert(1);
+            }
+            self.packed(0xef, 0, 2);
+            self.packed(0xdb, 0, 1);
+            self.packed(0xef, 0, 2);
+        }
+    }
+
+    fn shift_by_number(&mut self, op: Op, word: u32, size: u32) {
+        let (d, n) = (bits(word, 0, 5), bits(word, 5, 5));
+        let number = bits(word, 16, 7);
+        let scale = number.ilog2() - 3;
+        let lane = 8 << scale;
+        match op {
+            Op::Shrn => {
+                self.load_vector(0, 16, Self::v(n, 0));
+                self.shift_lanes(scale + 1, RIGHT, 0, 2 * lane - number);
+                self.shuffled(0, Self::narrow_mask(scale, false));
+                return self.set_half(d, bit(word, 30));
+            }
+            Op::ShlSli => {
+                let by = number - lane;
+                self.shift_lanes(scale, LEFT, 0, by);
+                if bit(word, 29) && by != 0 {
+                    self.load_vector(1, size, Self::v(d, 0));
+                    let low = u64::MAX >> (64 - by);
+                    let mask = (0..64 / lane).fold(0, |all, n| all | low << (n * lane));
+                    self.constant(2, (mask, mask));
+                    self.packed(0xdb, 1, 2);
+                    self.packed(0xeb, 0, 1);
+                }
+            }
+            _ => {
+                let by = 2 * lane - number;
+                if bit(word, 29) {
+                    self.shift_lanes(scale, RIGHT, 0, by);
+                } else {
+                    self.shift_signed(scale, 0, by);
+                }
+                if op == Op::SraImm {
+                    self.load_vector(1, size, Self::v(d, 0));
+                    self.add_lanes(scale, 0, 1);
+                }
+            }
+        }
+        self.only(size, 0);
+        self.set_v(d, 0);
+    }
+
+    /// Those that make lanes of twice the size.
+    fn long(&mut self, op: Op, word: u32) {
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let (u, half) = (bit(word, 29), if bit(word, 30) { 8 } else { 0 });
+        let mut scale = bits(word, 22, 2);
+        if op == Op::Shll2 {
+            scale = bits(word, 16, 7).ilog2() - 3;
+        }
+        if op == Op::AddSubWide {
+            self.load_vector(0, 16, Self::v(n, 0));
+        } else {
+            self.load_vector(0, 8, Self::v(n, half));
+            self.widen(scale, u, 0);
+        }
+        if matches!(op, Op::Shll2 | Op::Shll) {
+            let lane = 8 << scale;
+            let by = if op == Op::Shll { lane } else { bits(word, 16, 7) - lane };
+            if by != 0 {
+                self.shift_lanes(scale + 1, LEFT, 0, by);
+            }
+            return self.set_v(d, 0);
+        }
+        self.load_vector(1, 8, Self::v(m, half));
+        self.widen(scale, u, 1);
+        let subtract = bit(word, 13);
+        match op {
+            Op::AddSubLong | Op::AddSubWide if subtract => self.subtract_lanes(scale + 1, 0, 1),
+            Op::AddSubLong | Op::AddSubWide => self.add_lanes(scale + 1, 0, 1),
+            _ => {
+                match (scale, u) {
+                    (2, true) => self.packed(0xf4, 0, 1),
+                    (2, false) => self.packed_more(0x28, 0, 1),
+                    _ => self.multiply(scale + 1, 0, 1),
+                }
+                if op == Op::MlalMlsl {
+                    self.load_vector(1, 16, Self::v(d, 0));
+                    if subtract {
+                        self.subtract_lanes(scale + 1, 1, 0);
+                    } else {
+                        self.add_lanes(scale + 1, 1, 0);
+                    }
+                    self.copy(0, 1);
+                }
+            }
+        }
+        self.set_v(d, 0);
+    }
+
+    fn permute(&mut self, op: Op, word: u32) {
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let size = if bit(word, 30) { 16 } else { 8 };
+        let scale = bits(word, 22, 2);
+        let other = bit(word, 14);
+        match op {
+            Op::DupGeneral | Op::DupElement => {
+                let scale = m.trailing_zeros();
+                if op == Op::DupGeneral {
+                    let from = self.x(n, RAX);
+                    self.xmm_from(0, from);
+                } else {
+                    let at = (m >> (scale + 1)) << scale;
+                    let opcode = [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)];
+                    let (wide, opcode) = opcode[scale as usize];
+                    self.rm(0, wide, opcode, RAX, Self::v(n, at), false);
+                    self.xmm_from(0, RAX);
+                }
+                self.broadcast(scale, 0);
+                self.only(size, 0);
+                return self.set_v(d, 0);
+            }
+            Op::Table => {
+                self.load_vector(0, 16, Self::v(n, 0));
+                self.load_vector(1, size, Self::v(m, 0));
+                // PSHUFB gives zero for a number from 128 on, and this should be so from 16 on.
+                self.constant(2, (0x7070_7070_7070_7070, 0x7070_7070_7070_7070));
+                self.packed(0xdc, 1, 2);
+                self.packed_more(0, 0, 1);
+                self.only(size, 0);
+                return self.set_v(d, 0);
+            }
+            _ => {}
+        }
+        self.load_vector(0, size, Self::v(n, 0));
+        self.load_vector(1, size, Self::v(m, 0));
+        match op {
+            Op::Ext => {
+                let from = bits(word, 11, 4) as u8;
+                if size == 16 {
+                    self.code.extend([0x66, 0x0f, 0x3a, 0x0f, 0xc8, from]); // PALIGNR XMM1, XMM0
+                    self.copy(0, 1);
+                } else {
+                    self.packed(0x6c, 0, 1);
+                    self.code.extend([0x66, 0x0f, 0x73, 0xd8, from]); // PSRLDQ XMM0
+                }
+            }
+            _ if scale == 3 => self.packed(if other { 0x6d } else { 0x6c }, 0, 1),
+            Op::Zip if size == 16 && other => self.lanes([0x68, 0x69, 0x6a, 0], scale, 0, 1),
+            Op::Zip => {
+                self.lanes([0x60, 0x61, 0x62, 0], scale, 0, 1);
+                if other {
+                    self.code.extend([0x66, 0x0f, 0x73, 0xd8, 8]); // PSRLDQ XMM0
+                }
+            }
+            Op::Uzp => {
+                let mask = Self::narrow_mask(scale, other);
+                if size == 16 {
+                    self.shuffled(0, mask);
+                    self.packed_more(0, 1, 2);
+                    self.packed(0x6c, 0, 1);
+                } else {
+                    self.packed(0x6c, 0, 1);
+                    self.shuffled(0, mask);
+                }
+            }
+            _ => {
+                // TRN: one of each pair of lanes, from both.
+                let lane = 8 << scale;
+                if other {
+                    self.shift_lanes(scale + 1, RIGHT, 0, lane);
+                    self.shift_lanes(scale + 1, RIGHT, 1, lane);
+                    self.shift_lanes(scale + 1, LEFT, 1, lane);
+                } else {
+                    self.shift_lanes(scale + 1, LEFT, 0, lane);
+                    self.shift_lanes(scale + 1, RIGHT, 0, lane);
+                    self.shift_lanes(scale + 1, LEFT, 1, lane);
+                }
+                self.packed(0xeb, 0, 1);
+            }
+        }
+        self.only(size, 0);
+        self.set_v(d, 0);
+    }
+
+    /// LD1 and ST1 of whole registers, and of one element of one or two registers, and LD1R and LD2R.
+    fn structure(&mut self, op: Op, word: u32) {
+        let (first, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let (load, q) = (bit(word, 22), bit(word, 30));
+        let total = structure_size(op, word);
+        let base = self.base(n);
+        // Before anything is in RAX.
+        let change = (bit(word, 23) && m != 31).then(|| self.x(m, RAX));
+        self.place();
+        if op == Op::Structures {
+            let size = if q { 16 } else { 8 };
+            let count = total / size;
+            // All loads come before a register changes.
+            for s in 0..count {
+                let (v, at) = (Self::v((first + s) % 32, 0), Self::guest(base, (s * size) as i32));
+                self.load_vector(s as Reg, size, if load { at } else { v });
+            }
+            for s in 0..count {
+                if load {
+                    self.set_v((first + s) % 32, s as Reg);
+                } else {
+                    let at = Self::guest(base, (s * size) as i32);
+                    if q {
+                        self.rm(0, false, 0x0f11, s as Reg, at, false);
+                    } else {
+                        self.rm(0x66, false, 0x0fd6, s as Reg, at, false);
+                    }
+                }
+            }
+        } else {
+            let scale = element_scale(word);
+            let size = 1 << scale;
+            let count = total / size;
+            let place = (u32::from(q) << 3 | bits(word, 10, 3)) >> scale << scale;
+            let replicate = bits(word, 14, 2) == 3;
+            let (wide, opcode) =
+                [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)][scale as usize];
+            let (prefix, store) = [(0, 0x88), (0x66, 0x89), (0, 0x89), (0, 0x89)][scale as usize];
+            let registers = [RAX, RDX];
+            for s in 0..count {
+                let reg = registers[s as usize];
+                let v = Self::v((first + s) % 32, if replicate { 0 } else { place });
+                let at = Self::guest(base, (s * size) as i32);
+                self.rm(0, wide, opcode, reg, if load { at } else { v }, false);
+            }
+            for s in 0..count {
+                let reg = registers[s as usize];
+                let v = (first + s) % 32;
+                if replicate {
+                    self.xmm_from(0, reg);
+                    self.broadcast(scale, 0);
+                    self.only(if q { 16 } else { 8 }, 0);
+                    self.set_v(v, 0);
+                } else {
+                    let at =
+                        if load { Self::v(v, place) } else { Self::guest(base, (s * size) as i32) };
+                    self.rm(prefix, wide, store, reg, at, false);
+                }
+            }
+        }
+        if let Some(change) = change {
+            let to = self.result_or_sp(n);
+            self.lea(true, to, super::Address { base, index: Some((change, 0)), offset: 0 });
+        } else if bit(word, 23) {
+            self.move_base(n, base, total as i32);
+        }
+    }
+}

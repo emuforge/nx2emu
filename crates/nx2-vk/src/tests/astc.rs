@@ -7,6 +7,24 @@ use super::holes::{BLOCK, HOLES, Mapped, POOL, tables};
 use super::samplers::seen;
 use super::*;
 
+/// The numbers of the formats and the pixels of their blocks.
+const SIDES: [(u32, [u32; 2]); 14] = [
+    (0x40, [4, 4]),
+    (0x50, [5, 4]),
+    (0x41, [5, 5]),
+    (0x51, [6, 5]),
+    (0x42, [6, 6]),
+    (0x55, [8, 5]),
+    (0x52, [8, 6]),
+    (0x44, [8, 8]),
+    (0x56, [10, 5]),
+    (0x57, [10, 6]),
+    (0x53, [10, 8]),
+    (0x45, [10, 10]),
+    (0x54, [12, 10]),
+    (0x46, [12, 12]),
+];
+
 /// Takes the nearest texel.
 const NEAREST: [u32; 8] = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0, 0, 0, 0, 0, 0];
 
@@ -89,6 +107,65 @@ fn blocks_become_the_pixels_that_the_format_says() {
                 pixel.iter().zip(&wanted).all(|(a, b)| a.abs_diff(*b) <= 1),
                 "step {step}: {x}, {y}: {wanted:?} {pixel:?}"
             );
+        }
+    });
+}
+
+#[test]
+fn random_blocks_become_what_another_decoder_makes_of_them() {
+    const IMAGE: u64 = 0x80_0000;
+    // One GOB high, so that each GOB is 4 x 8 blocks of the format.
+    let (wide, tall) = (128, 128);
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        tables(&mut state);
+        let mut random = Random(23);
+        for (format, side) in SIDES {
+            let rows: Vec<u8> = (0..wide * tall * 16).map(|_| random.next(256) as u8).collect();
+            let mut memory = vec![0; rows.len()];
+            for (at, piece) in rows.as_chunks::<16>().0.iter().enumerate() {
+                let (x, y) = (at % wide * 16, at / wide);
+                let place = crate::tiles::tests::place(x, y, 0, wide * 16, tall, Tiles::default());
+                memory[place..place + 16].copy_from_slice(piece);
+            }
+            let at = PAddr(IMAGE);
+            bench.renderer.inline_write(at, &memory);
+            let size = [wide as u32 * side[0], tall as u32 * side[1]];
+            seen(bench, &mut state, header(format, VA + IMAGE, size, 0, 1), NEAREST, [0.5; 2]);
+            let mut inner = bench.renderer.inner.lock().unwrap();
+            let Inner { recorder, targets, .. } = &mut *inner;
+            let pixels = targets.read_any(recorder, at, 0, COLOUR).unwrap();
+            // An image of the next size is another one at the same place.
+            targets.forget_all(recorder);
+            drop(inner);
+            let mut model = vec![0; pixels.len()];
+            super::astc_model::decode(&rows, side, size, &mut model);
+            let line = size[0] as usize * 4;
+            let mut same = 0;
+            for (number, _) in rows.as_chunks::<16>().0.iter().enumerate() {
+                let (x, y) = (number % wide, number / wide);
+                let lines = (0..side[1] as usize).map(|row| {
+                    let start = (y * side[1] as usize + row) * line + x * side[0] as usize * 4;
+                    start..start + side[0] as usize * 4
+                });
+                let lines: Vec<_> = lines.collect();
+                // The model gives zeros for a block without colours of 8 bits.
+                if lines.iter().all(|line| model[line.clone()].iter().all(|byte| *byte == 0)) {
+                    continue;
+                }
+                same += 1;
+                for line in lines {
+                    let both = pixels[line.clone()].iter().zip(&model[line.clone()]);
+                    assert!(
+                        both.clone().all(|(a, b)| a.abs_diff(*b) <= 1),
+                        "{side:?}, block {number} {:032x}: {:?} {:?}",
+                        u128::from_le_bytes(rows.as_chunks::<16>().0[number]),
+                        &pixels[line.clone()],
+                        &model[line]
+                    );
+                }
+            }
+            assert!(same > 300, "{side:?}: only {same} blocks have colours");
         }
     });
 }
