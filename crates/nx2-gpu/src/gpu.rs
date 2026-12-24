@@ -161,7 +161,7 @@ impl fmt::Display for Hold {
 
 /// Programs of the macro engine, and where they start.
 struct Macros {
-    code: Vec<u32>,
+    code: mme::Code,
     /// The word of the code that is loaded next.
     next: usize,
     starts: Vec<u32>,
@@ -172,7 +172,7 @@ struct Macros {
 
 impl Default for Macros {
     fn default() -> Self {
-        let (code, starts) = (vec![0; CODE_WORDS], vec![0; STARTS]);
+        let (code, starts) = (mme::Code::new(CODE_WORDS), vec![0; STARTS]);
         Self { code, next: 0, starts, own_code: false, own_starts: false }
     }
 }
@@ -719,7 +719,7 @@ impl Gpu {
                 let one = CODE_WORDS + 2 + STARTS;
                 size(one * 8)?;
                 for (macros, all) in self.shared.macros.iter_mut().zip(all.chunks_exact(one)) {
-                    macros.code.copy_from_slice(&all[..CODE_WORDS]);
+                    (0..CODE_WORDS).for_each(|at| _ = macros.code.set(at, all[at]));
                     macros.starts.copy_from_slice(&all[CODE_WORDS + 2..]);
                 }
             }
@@ -1049,10 +1049,10 @@ impl Context<'_> {
         let (from, starts) =
             (usize::from(compute && own.own_code), usize::from(compute && own.own_starts));
         let start = self.shared.macros[starts].starts[usize::from((method - MACROS) >> 1) % STARTS];
-        let code = std::mem::take(&mut self.shared.macros[from].code);
+        let mut code = std::mem::take(&mut self.shared.macros[from].code);
         let mut data = std::mem::take(&mut self.channel.data);
         let mut host = Macro { context: self, class };
-        let result = mme::run(&code, start, &mut fifo, &mut data, &mut host);
+        let result = mme::run(&mut code, start, &mut fifo, &mut data, &mut host);
         self.shared.macros[from].code = code;
         self.channel.data = data;
         if let Err(why) = result {
@@ -1154,20 +1154,19 @@ impl Context<'_> {
             }
             0x46 | 0x48 => {
                 let macros = &mut self.shared.macros[usize::from(class == Class::Compute)];
-                let to = if method == 0x46 {
+                let has_room = if method == 0x46 {
                     macros.own_code = true;
                     macros.next += 1;
-                    macros.code.get_mut(macros.next - 1)
+                    macros.code.set(macros.next - 1, value)
                 } else {
                     macros.own_starts = true;
                     let pointer = &mut self.channel.registers[class as usize][0x47];
-                    let place = *pointer as usize;
+                    let place = macros.starts.get_mut(*pointer as usize);
                     *pointer = pointer.wrapping_add(1);
-                    macros.starts.get_mut(place)
+                    place.map(|to| *to = value).is_some()
                 };
-                match to {
-                    Some(to) => *to = value,
-                    None => self.shared.unknown("a macro is loaded behind the macro memory".into()),
+                if !has_room {
+                    self.shared.unknown("a macro is loaded behind the macro memory".into());
                 }
             }
             0x5a | 0x6c3 => self.report(class, method, value),
