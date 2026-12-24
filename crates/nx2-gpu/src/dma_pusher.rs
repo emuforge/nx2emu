@@ -45,7 +45,8 @@ pub(crate) struct CommandList {
     pub number: u64,
 }
 
-/// `DmaPusher::DmaState`.
+/// `DmaPusher::DmaState`, without `dma_get` and `dma_word_offset`: only traces and the macros of the first Switch ask where a
+/// word came from.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DmaState {
     /// Current method.
@@ -54,10 +55,6 @@ pub(crate) struct DmaState {
     pub subchannel: u32,
     /// Current method count.
     pub method_count: u32,
-    /// Currently read segment.
-    pub dma_get: u64,
-    /// Current word offset from address.
-    pub dma_word_offset: u64,
     /// Current command's NI flag.
     pub non_incrementing: bool,
     pub is_last_call: bool,
@@ -318,7 +315,7 @@ impl Context<'_> {
             if resume_offset == 0 {
                 self.shared.counts.words += words.len() as u64;
             }
-            let processed = self.process_commands(&words[resume_offset.min(words.len())..], 0);
+            let processed = self.process_commands(&words[resume_offset.min(words.len())..]);
             let pusher = &mut self.channel.dma_pusher;
             pusher.command_resume_offset += processed;
             if self.channel.puller.has_pending_acquire() || self.shared.stopped.is_some() {
@@ -339,7 +336,6 @@ impl Context<'_> {
         if resume_offset == 0 {
             self.shared.counts.entries += 1;
         }
-        pusher.dma_state.dma_get = header.address();
         // Lists are read ahead. Only behind such an entry they have what was written by the work before it.
         if !self.shared.renderer.is_rasterizer() && header.waits() && resume_offset == 0 {
             pusher.newer = if self.shared.busy { self.shared.renderer.newer() } else { Vec::new() };
@@ -467,7 +463,7 @@ impl Context<'_> {
 
         let processed = if let Some(offset) = submitted {
             let words = std::mem::take(&mut command_list.submitted_words);
-            let processed = self.process_commands(&words[offset..offset + size], 0);
+            let processed = self.process_commands(&words[offset..offset + size]);
             if let Some(list) = self.channel.dma_pusher.dma_pushbuffer.front_mut() {
                 list.submitted_words = words;
             }
@@ -481,9 +477,7 @@ impl Context<'_> {
                 self.read_block_unsafe(address, &mut bytes).then(|| trace::words(&bytes))
             };
             match words {
-                Some(words) => {
-                    self.process_commands(&words[resume_offset.min(size)..], resume_offset)
-                }
+                Some(words) => self.process_commands(&words[resume_offset.min(size)..]),
                 None => {
                     self.shared.unknown("a command list where nothing is mapped".into());
                     0
@@ -504,14 +498,13 @@ impl Context<'_> {
     }
 
     /// `ProcessCommands`. How many words were taken: all, unless the channel has to wait.
-    fn process_commands(&mut self, commands: &[u32], word_offset: usize) -> usize {
+    fn process_commands(&mut self, commands: &[u32]) -> usize {
         let mut index = 0;
         while index < commands.len() {
             let command_header = commands[index];
             let pusher = &mut self.channel.dma_pusher;
             let state = &mut pusher.dma_state;
             if state.method_count != 0 && state.non_incrementing {
-                state.dma_word_offset = (word_offset + index) as u64 * 4;
                 // A puller method can suspend the channel, so those go one by one.
                 let left = commands.len() - index;
                 let max_write = match state.method < NON_PULLER_METHODS {
@@ -525,7 +518,6 @@ impl Context<'_> {
                 index += max_write;
             } else if state.method_count != 0 {
                 // Data word of methods command
-                state.dma_word_offset = (word_offset + index) as u64 * 4;
                 state.is_last_call = state.method_count <= 1;
                 self.call_method(command_header);
                 let pusher = &mut self.channel.dma_pusher;
@@ -557,7 +549,6 @@ impl Context<'_> {
                     4 => {
                         state.method = command_header & 0x1fff;
                         state.subchannel = command_header >> 13 & 7;
-                        // `dma_state.dma_word_offset` is set negative there, for traces only.
                         self.call_method(command_header >> 16 & 0x1fff);
                         let pusher = &mut self.channel.dma_pusher;
                         pusher.dma_state.non_incrementing = true;
