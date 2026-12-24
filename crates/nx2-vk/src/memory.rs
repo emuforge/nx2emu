@@ -180,7 +180,13 @@ impl Memory {
         if size > self.gpu.memory.memory_heaps[heap].size {
             return Err(Error::NoMemoryType("something larger than all of its memory"));
         }
-        let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info =
+            vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind);
+        if self.gpu.has_addresses() && !image {
+            info = info.push_next(&mut flags);
+        }
         // SAFETY: `kind` is a memory type of this card.
         let memory =
             unsafe { self.gpu.device.allocate_memory(&info, None) }.named("vkAllocateMemory")?;
