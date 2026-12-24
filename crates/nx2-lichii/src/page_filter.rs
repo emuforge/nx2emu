@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE_BITS: u64 = 12;
@@ -18,9 +19,12 @@ const fn mask_of(bit: u64, count: u64) -> u64 {
 /// The 4 KiB device pages a cache has ever registered objects on. Bits are never cleared, so a clear bit proves the cache
 /// holds nothing there and an invalidation of those pages does nothing. Ranges past the 36-bit space aren't tracked: `any`
 /// reports them as possibly holding objects (such as stand-in addresses of images without CPU backing).
+///
+/// A clone is the same filter: C++ asks the caches' filters through pointers to the caches (`SetReadRunPageFilter`).
+#[derive(Clone)]
 pub struct PageFilter {
-    words: Box<[AtomicU64]>,
-    generation: AtomicU64,
+    words: Arc<[AtomicU64]>,
+    generation: Arc<AtomicU64>,
 }
 
 impl Default for PageFilter {
@@ -33,7 +37,7 @@ impl PageFilter {
     pub fn new() -> Self {
         Self {
             words: (0..NUM_WORDS).map(|_| AtomicU64::new(0)).collect(),
-            generation: AtomicU64::new(0),
+            generation: Arc::default(),
         }
     }
 

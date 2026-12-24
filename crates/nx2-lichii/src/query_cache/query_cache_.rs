@@ -5,9 +5,12 @@
 
 use std::sync::LazyLock;
 
+use nx2_gpu::EngineState;
+use nx2_gpu::engines::maxwell_3d::Maxwell3D;
+use nx2_gpu::engines::maxwell_3d::regs::render_enable;
+
 use crate::buffer_cache::gpu_memory;
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, GPUVAddr, VAddr};
-use crate::maxwell_3d::{Maxwell3D, RenderEnableOverride};
 use crate::query_cache::frame_trace::{self, Event};
 use crate::query_cache::query_base::{GuestQuery, QueryBase, QueryFlagBits};
 use crate::query_cache::query_cache_base::{LookupData, QueryCacheBase, QueryLocation};
@@ -17,7 +20,6 @@ use crate::rasterizer_interface::{G_SIGNALING_QUERY_REPORT_FENCE, Operation, rea
 use crate::renderer_vulkan::vk_query_cache::{QueryCacheRuntime, QueryContext, SyncValue, ValueSync};
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 use crate::vulkan_common::vulkan_wrapper::{log_error, log_info};
-use nx2_gpu::EngineState;
 
 /// `QueryType::MaxQueryTypes`.
 pub const MAX_QUERY_TYPES: usize = 32;
@@ -330,7 +332,7 @@ impl QueryCacheBase {
     #[expect(clippy::too_many_arguments, reason = "those of C++, and the bound channel")]
     pub fn counter_report(
         rasterizer: &mut RasterizerVulkan,
-        maxwell3d: &mut Maxwell3D<'_>,
+        maxwell3d: &Maxwell3D,
         gpu_memory: &dyn EngineState,
         addr: GPUVAddr,
         mut counter_type: QueryType,
@@ -352,7 +354,7 @@ impl QueryCacheBase {
             );
         }
         let has_streamer = {
-            let (_, runtime, _) = rasterizer.query_parts(Some(&mut *maxwell3d));
+            let (_, runtime, _) = rasterizer.query_parts(Some(maxwell3d));
             runtime.with_streamer_interface(counter_type, |_, _| ()).is_some()
         };
         if !has_streamer {
@@ -380,7 +382,7 @@ impl QueryCacheBase {
         let report_timestamp;
         let query_location;
         {
-            let (_, runtime, mut context) = rasterizer.query_parts(Some(&mut *maxwell3d));
+            let (_, runtime, mut context) = rasterizer.query_parts(Some(maxwell3d));
             // Keep both halves of a wide report coherent. Otherwise a later buffer
             // download can replace the timestamp the guest polls with a stale zero.
             sync_timestamp = has_timestamp
@@ -602,17 +604,17 @@ impl QueryCacheBase {
             LookupData { address: cpu_addr, found_query }
         };
 
-        let (render_enable_override, render_enable) = {
+        let (render_enable_override, condition) = {
             let maxwell3d =
                 context.maxwell3d.as_ref().expect("a channel is bound when it renders conditionally");
-            (maxwell3d.regs.render_enable_override(), maxwell3d.regs.render_enable())
+            (maxwell3d.regs().render_enable_override, maxwell3d.regs().render_enable)
         };
-        if render_enable_override != RenderEnableOverride::UseRenderEnable {
+        if render_enable_override != render_enable::Override::UseRenderEnable {
             runtime.end_host_conditional_rendering(context);
             return false;
         }
-        let mode = ComparisonMode::from_raw(render_enable.mode as u32);
-        let address = render_enable.address();
+        let mode = ComparisonMode::from_raw(condition.mode.0);
+        let address = condition.address();
         match mode {
             ComparisonMode::True | ComparisonMode::False => {
                 runtime.end_host_conditional_rendering(context);

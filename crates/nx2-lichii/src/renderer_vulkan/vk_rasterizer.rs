@@ -70,7 +70,7 @@ use crate::renderer_vulkan::vk_texture_cache::{ByteAddressedShadow, TextureCache
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorBufferRing, GuestDescriptorQueue,
 };
-use crate::shader_environment::shader_info::spirv;
+use crate::shader_environment::shader_info::{TextureType, spirv};
 use crate::surface;
 use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
@@ -3500,10 +3500,13 @@ impl RasterizerVulkan {
     ) {
         // Reports and semaphore releases reach guest memory the CPU may wait on.
         nx2_fast_draw::note_sync();
+        self.query_cache_runtime.segments().set_transform_feedback_enabled(
+            channel.maxwell3d.regs().transform_feedback_enabled != 0,
+        );
         QueryCache::counter_report(
             self,
-            channel.maxwell3d,
-            channel.gpu_memory,
+            &*channel.maxwell3d,
+            &*channel.gpu_memory,
             gpu_addr,
             query_type,
             flags,

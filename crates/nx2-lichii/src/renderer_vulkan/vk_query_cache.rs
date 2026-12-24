@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use nx2_gpu::engines::maxwell_3d::regs::{PrimitiveTopology, tessellation::OutputPrimitives};
+use nx2_gpu::engines::maxwell_3d::{Maxwell3D, NUM_TRANSFORM_FEEDBACK_BUFFERS};
 
-use crate::buffer_cache::buffer_cache_base::{ObtainBufferOperation, ObtainBufferSynchronize};
+use crate::buffer_cache::buffer_cache_base::{
+    BufferCache, ObtainBufferOperation, ObtainBufferSynchronize,
+};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::cache_types::{DAddr, DEVICE_PAGESIZE};
-use crate::maxwell_3d::{
-    Maxwell3D, NUM_TRANSFORM_FEEDBACK_BUFFERS, PrimitiveTopology, tessellation::OutputPrimitives,
-};
 use crate::query_cache::bank_base::{BankBase, BankPool, ChainedBank};
 use crate::query_cache::frame_trace::{self, Event};
 use crate::query_cache::query_base::{HostQueryBase, IsQuery, QueryBase, QueryFlagBits};
@@ -28,7 +29,7 @@ use crate::query_cache::query_stream::{SimpleStreamer, StreamerInterface, Stream
 use crate::query_cache::samples_query_resolve::resolve_samples_query_ranges;
 use crate::query_cache::types::QueryType;
 use crate::rasterizer_interface::{Gpu, OperationList};
-use crate::renderer_vulkan::vk_buffer_cache::{BufferCache, BufferCacheRuntime};
+use crate::renderer_vulkan::vk_buffer_cache::{self, BufferCacheRuntime};
 use crate::renderer_vulkan::vk_compute_pass::{
     ConditionalRenderingResolvePass, QueriesPrefixScanPass,
 };
@@ -36,7 +37,10 @@ use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::{StagingBufferPool, StagingBufferRef};
-use crate::renderer_vulkan::vk_update_descriptor::ComputePassDescriptorQueue;
+use crate::renderer_vulkan::vk_state_tracker::StateTracker;
+use crate::renderer_vulkan::vk_update_descriptor::{
+    ComputePassDescriptorQueue, GuestDescriptorQueue,
+};
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
 use crate::vulkan_common::vulkan_wrapper::{
@@ -92,13 +96,15 @@ pub struct QueryContext<'a> {
     pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
     pub device: &'a Arc<Device>,
     pub memory_allocator: &'a MemoryAllocator,
+    pub state_tracker: &'a mut StateTracker,
     pub scheduler: &'a mut Scheduler,
     pub staging_pool: &'a mut StagingBufferPool,
+    pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
     pub compute_pass_descriptor_queue: &'a mut ComputePassDescriptorQueue,
     pub descriptor_pool: &'a mut DescriptorPool,
     pub gpu: &'a Gpu,
     /// The bound 3D engine (`Bind3DEngine`), none in what a fence runs.
-    pub maxwell3d: Option<&'a Maxwell3D<'a>>,
+    pub maxwell3d: Option<&'a Maxwell3D>,
     /// The fence manager's list, for `RasterizerInterface::SyncOperation`.
     pub uncommitted_operations: &'a mut OperationList,
 }
@@ -106,12 +112,38 @@ pub struct QueryContext<'a> {
 impl QueryContext<'_> {
     /// `RasterizerVulkan::FinishRead`
     pub fn finish_read(&mut self, addr: DAddr, size: u64) {
-        self.buffer_cache.finish_read_downloads(
-            self.buffer_cache_runtime,
-            self.scheduler,
-            addr,
+        let (buffer_cache, mut runtime) = self.buffers();
+        buffer_cache.finish_read_downloads(&mut runtime, addr, size);
+    }
+
+    /// The buffer cache, and its runtime with what that reaches.
+    fn buffers(&mut self) -> (&mut BufferCache, vk_buffer_cache::Runtime<'_>) {
+        (
+            self.buffer_cache,
+            vk_buffer_cache::Runtime {
+                this: self.buffer_cache_runtime,
+                memory_allocator: self.memory_allocator,
+                scheduler: self.scheduler,
+                state_tracker: self.state_tracker,
+                staging_pool: self.staging_pool,
+                guest_descriptor_queue: self.guest_descriptor_queue,
+                compute_pass_descriptor_queue: self.compute_pass_descriptor_queue,
+                descriptor_pool: self.descriptor_pool,
+            },
+        )
+    }
+
+    /// `ObtainCPUBuffer(address, size, FullSynchronize, DoNothing)`: the buffer's handle and the offset in it.
+    fn obtain_cpu_buffer(&mut self, address: DAddr, size: u32) -> (vk::Buffer, vk::DeviceSize) {
+        let (buffer_cache, mut runtime) = self.buffers();
+        let (buffer, offset) = buffer_cache.obtain_cpu_buffer(
+            &mut runtime,
+            address,
             size,
+            ObtainBufferSynchronize::FullSynchronize,
+            ObtainBufferOperation::DoNothing,
         );
+        (buffer_cache.get_buffer(buffer).handle(), u64::from(offset))
     }
 }
 
@@ -327,7 +359,12 @@ impl SamplesQueryBank {
     const BANK_SIZE: usize = 256;
     const QUERY_SIZE: usize = 8;
 
-    fn new(device: &Arc<Device>, scheduler: &mut Scheduler, index: usize) -> Self {
+    fn new(
+        device: &Arc<Device>,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        index: usize,
+    ) -> Self {
         let query_pool = device
             .get_logical()
             .create_query_pool(
@@ -345,11 +382,11 @@ impl SamplesQueryBank {
             host_results: Box::new([0; Self::BANK_SIZE]),
             last_used_tick: 0,
         };
-        bank.reset(scheduler);
+        bank.reset(scheduler, state_tracker);
         bank
     }
 
-    fn reset(&mut self, scheduler: &mut Scheduler) {
+    fn reset(&mut self, scheduler: &mut Scheduler, state_tracker: &mut StateTracker) {
         assert_eq!(self.references(), 0);
         self.base.reset();
         let pool = self.get_inner_pool();
@@ -362,7 +399,7 @@ impl SamplesQueryBank {
                 dev.get_logical().reset_query_pool(pool, 0, Self::BANK_SIZE as u32);
             });
         } else {
-            scheduler.request_outside_render_pass_operation_context();
+            scheduler.request_outside_render_pass_operation_context(state_tracker);
             scheduler.record(move |cmdbuf| cmdbuf.reset_query_pool(pool, 0, Self::BANK_SIZE as u32));
         }
         self.host_results.fill(0);
@@ -543,6 +580,7 @@ impl SamplesStreamer {
         let queries_prefix_scan_pass = QueriesPrefixScanPass::new(
             context.device,
             context.scheduler,
+            context.state_tracker,
             context.descriptor_pool,
             context.compute_pass_descriptor_queue,
         );
@@ -634,10 +672,12 @@ impl SamplesStreamer {
     fn reserve_bank(&mut self, context: &mut QueryContext<'_>) {
         let device = Arc::clone(context.device);
         let new_bank = self.bank_pool.reserve_bank(
-            &mut *context.scheduler,
-            |bank, scheduler| bank.is_dead(scheduler),
-            |bank, scheduler| bank.reset(scheduler),
-            |scheduler, index| SamplesQueryBank::new(&device, scheduler, index),
+            &mut (&mut *context.scheduler, &mut *context.state_tracker),
+            |bank, (scheduler, _)| bank.is_dead(scheduler),
+            |bank, (scheduler, state_tracker)| bank.reset(scheduler, state_tracker),
+            |(scheduler, state_tracker), index| {
+                SamplesQueryBank::new(&device, scheduler, state_tracker, index)
+            },
         );
         let previous_bank = std::mem::replace(&mut self.current_bank_id, new_bank);
         if self.has_current_bank {
@@ -761,13 +801,14 @@ impl SamplesStreamer {
 
     fn copy_range(
         scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
         wait_on_last: bool,
         buffer: vk::Buffer,
         range: QueryCopyRange,
     ) {
         const QUERY_SIZE: u64 = SamplesQueryBank::QUERY_SIZE as u64;
         let QueryCopyRange { query_pool, start, amount, base_offset } = range;
-        scheduler.request_outside_render_pass_operation_context();
+        scheduler.request_outside_render_pass_operation_context(state_tracker);
         scheduler.record(move |cmdbuf| {
             let copy_query_pool_barrier = vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -966,7 +1007,13 @@ impl StreamerInterface for SamplesStreamer {
                         base_offset: copy_offset,
                     };
                     if let Some(done) = next_copy.replace(range) {
-                        Self::copy_range(context.scheduler, wait_on_last, resolve_buffer, done);
+                        Self::copy_range(
+                context.scheduler,
+                context.state_tracker,
+                wait_on_last,
+                resolve_buffer,
+                done,
+            );
                     }
                 }
                 copy_offset += count * SamplesQueryBank::QUERY_SIZE;
@@ -1000,11 +1047,18 @@ impl StreamerInterface for SamplesStreamer {
             }
         }
         if let Some(done) = next_copy {
-            Self::copy_range(context.scheduler, wait_on_last, resolve_buffer, done);
+            Self::copy_range(
+                context.scheduler,
+                context.state_tracker,
+                wait_on_last,
+                resolve_buffer,
+                done,
+            );
         }
         for range in &self.scan_ranges {
             self.queries_prefix_scan_pass.run(
                 context.scheduler,
+                context.state_tracker,
                 context.descriptor_pool,
                 context.compute_pass_descriptor_queue,
                 *self.accumulation_buffer,
@@ -1171,12 +1225,13 @@ impl TFBQueryBank {
     fn sync(
         &self,
         scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
         stagging_buffer: &StagingBufferRef,
         extra_offset: vk::DeviceSize,
         start: usize,
         size: usize,
     ) {
-        scheduler.request_outside_render_pass_operation_context();
+        scheduler.request_outside_render_pass_operation_context(state_tracker);
         Scheduler::count_copy(1);
         let (buffer, dst_buffer) = (*self.buffer, stagging_buffer.buffer);
         scheduler.record(move |cmdbuf| {
@@ -1334,23 +1389,24 @@ impl TFBCounterStreamer {
         let Some(maxwell3d) = context.maxwell3d else { return };
         tfb.buffers_count = 0;
         self.out_topology = maxwell3d.draw_manager.draw_state.topology;
-        self.patch_vertices = maxwell3d.regs.patch_vertices().max(1);
+        self.patch_vertices = maxwell3d.regs().patch_vertices.max(1);
         if self.out_topology == PrimitiveTopology::Patches {
-            match maxwell3d.regs.tessellation().params.output_primitives() {
+            match maxwell3d.regs().tessellation.params.output_primitives() {
                 OutputPrimitives::Points => self.out_topology = PrimitiveTopology::Points,
                 OutputPrimitives::Lines => self.out_topology = PrimitiveTopology::LineStrip,
                 OutputPrimitives::Triangles_CW | OutputPrimitives::Triangles_CCW => {
                     self.out_topology = PrimitiveTopology::TriangleStrip;
                 }
+                _ => {}
             }
         }
         for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
-            let buffer = maxwell3d.regs.transform_feedback_buffers(i);
+            let buffer = maxwell3d.regs().transform_feedback.buffers[i];
             if buffer.enable == 0 {
                 continue;
             }
             tfb.buffers_count = tfb.buffers_count.max(i + 1);
-            let control = maxwell3d.regs.transform_feedback_controls(i);
+            let control = maxwell3d.regs().transform_feedback.controls[i];
             let stream = control.stream as usize;
             if stream >= self.last_queries_stride.len() {
                 log_warning!("TransformFeedback stream {stream} out of range");
@@ -1384,7 +1440,9 @@ impl TFBCounterStreamer {
         let (_, slot) = current_bank.reserve();
         current_bank.add_reference(context.scheduler, 1);
 
-        context.scheduler.request_outside_render_pass_operation_context();
+        context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
         Scheduler::count_copy(1);
         let dst_buffer = current_bank.get_buffer();
         let (src_buffer, src_offset) = {
@@ -1519,7 +1577,9 @@ impl StreamerInterface for TFBCounterStreamer {
             return index;
         }
 
-        context.scheduler.request_outside_render_pass_operation_context();
+        context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
         self.close_counter(context);
         let (bank_slot, data_slot) = self.produce_counter_buffer(context, slot);
         let new_query = &mut self.base.slot_queries[index];
@@ -1539,6 +1599,7 @@ impl StreamerInterface for TFBCounterStreamer {
     fn push_unsynced_queries(&mut self, context: &mut QueryContext<'_>) {
         self.close_counter(context);
         let staging_ref = context.staging_pool.request(
+            context.memory_allocator,
             context.scheduler,
             self.pending_flush_queries.len() * TFBQueryBank::QUERY_SIZE,
             MemoryUsage::Download,
@@ -1548,11 +1609,20 @@ impl StreamerInterface for TFBCounterStreamer {
         for &q in &self.pending_flush_queries {
             let query = self.base.slot_queries[q];
             let bank = self.bank_pool.get_bank(query.start_bank_id as usize);
-            bank.sync(context.scheduler, &staging_ref, offset_base, query.start_slot, 1);
+            bank.sync(
+                context.scheduler,
+                context.state_tracker,
+                &staging_ref,
+                offset_base,
+                query.start_slot,
+                1,
+            );
             offset_base += TFBQueryBank::QUERY_SIZE as u64;
             bank.close_reference(1);
         }
-        context.scheduler.request_outside_render_pass_operation_context();
+        context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
         context.scheduler.record(|cmdbuf| {
             let write_barrier = memory_barrier(
                 vk::AccessFlags::TRANSFER_WRITE,
@@ -1739,12 +1809,12 @@ impl StreamerInterface for PrimitivesSucceeded<'_> {
             }
             new_query.stride = 1;
             if let Some(maxwell3d) = context.maxwell3d {
-                new_query.patch_vertices = maxwell3d.regs.patch_vertices().max(1);
+                new_query.patch_vertices = maxwell3d.regs().patch_vertices.max(1);
                 for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
-                    if maxwell3d.regs.transform_feedback_buffers(i).enable == 0 {
+                    if maxwell3d.regs().transform_feedback.buffers[i].enable == 0 {
                         continue;
                     }
-                    let control = maxwell3d.regs.transform_feedback_controls(i);
+                    let control = maxwell3d.regs().transform_feedback.controls[i];
                     if control.stream as usize != subreport {
                         continue;
                     }
@@ -1864,6 +1934,7 @@ impl QueryCacheRuntime {
             conditional_resolve_pass = Some(ConditionalRenderingResolvePass::new(
                 context.device,
                 context.scheduler,
+                context.state_tracker,
                 context.descriptor_pool,
                 context.compute_pass_descriptor_queue,
             ));
@@ -1952,16 +2023,7 @@ impl QueryCacheRuntime {
         object: LookupData,
         is_equal: bool,
     ) {
-        let (buffer, offset) = context.buffer_cache.obtain_cpu_buffer(
-            context.buffer_cache_runtime,
-            context.scheduler,
-            object.address,
-            8,
-            ObtainBufferSynchronize::FullSynchronize,
-            ObtainBufferOperation::DoNothing,
-        );
-        self.hcr_buffer = context.buffer_cache.get_buffer(buffer).handle();
-        self.hcr_offset = u64::from(offset);
+        (self.hcr_buffer, self.hcr_offset) = context.obtain_cpu_buffer(object.address, 8);
         if self.is_host_conditional_rendering_set()
             && self.hcr_setup.buffer == self.hcr_buffer
             && self.hcr_setup.offset == self.hcr_offset
@@ -1992,15 +2054,7 @@ impl QueryCacheRuntime {
         compare_to_zero: bool,
     ) {
         let resolve_size = if compare_to_zero { 8 } else { 24 };
-        let (buffer, to_resolve_offset) = context.buffer_cache.obtain_cpu_buffer(
-            context.buffer_cache_runtime,
-            context.scheduler,
-            address,
-            resolve_size,
-            ObtainBufferSynchronize::FullSynchronize,
-            ObtainBufferOperation::DoNothing,
-        );
-        let to_resolve = context.buffer_cache.get_buffer(buffer).handle();
+        let (to_resolve, to_resolve_offset) = context.obtain_cpu_buffer(address, resolve_size);
         let was_running = self.segments.lock().hcr.is_hcr_running;
         if was_running {
             self.pause_host_conditional_rendering(context);
@@ -2011,6 +2065,7 @@ impl QueryCacheRuntime {
             .expect("the device has conditional rendering")
             .resolve(
                 context.scheduler,
+                context.state_tracker,
                 context.descriptor_pool,
                 context.compute_pass_descriptor_queue,
                 resolve_buffer,
@@ -2043,8 +2098,8 @@ impl QueryCacheRuntime {
             return;
         }
         let (gpu, mode) = context.maxwell3d.map_or((0, 0), |engine| {
-            let render_enable = engine.regs.render_enable();
-            (render_enable.address(), render_enable.mode as u32)
+            let render_enable = &engine.regs().render_enable;
+            (render_enable.address(), render_enable.mode.0)
         });
         let hcr_is_set = self.is_host_conditional_rendering_set();
         log_info!(
@@ -2187,7 +2242,9 @@ impl QueryCacheRuntime {
     }
 
     pub fn barriers(&mut self, context: &mut QueryContext<'_>, is_prebarrier: bool) {
-        context.scheduler.request_outside_render_pass_operation_context();
+        context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
         if is_prebarrier {
             context.scheduler.record(|cmdbuf| {
                 let read_barrier = memory_barrier(
@@ -2293,15 +2350,14 @@ impl ValueSync {
         {
             let little_cache = &self.little_cache;
             let buffers_to_upload_to = &mut self.buffers_to_upload_to;
-            let scheduler = &mut *context.scheduler;
-            context.buffer_cache.buffer_operations(
-                context.buffer_cache_runtime,
+            let (buffer_cache, mut runtime) = context.buffers();
+            buffer_cache.buffer_operations(
+                &mut runtime,
                 |buffer_cache, runtime| {
                     buffers_to_upload_to.clear();
                     for pair in little_cache {
                         let (buffer, offset) = buffer_cache.obtain_cpu_buffer(
                             runtime,
-                            scheduler,
                             pair.0,
                             (pair.1 - pair.0) as u32,
                             ObtainBufferSynchronize::FullSynchronize,
@@ -2354,7 +2410,9 @@ impl ValueSync {
                 }
             }
             if use_update_buffer {
-                context.scheduler.request_outside_render_pass_operation_context();
+                context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
                 context.scheduler.record(move |cmdbuf| {
                     for u in &updates {
                         let value = u.value.to_le_bytes();
@@ -2374,6 +2432,7 @@ impl ValueSync {
         }
         let src_buffer = if SyncValuesType::GENERATES_BASE_BUFFER {
             let reference = context.staging_pool.request(
+                context.memory_allocator,
                 context.scheduler,
                 total_size as usize,
                 MemoryUsage::Upload,
@@ -2427,7 +2486,9 @@ impl ValueSync {
             });
         }
 
-        context.scheduler.request_outside_render_pass_operation_context();
+        context
+            .scheduler
+            .request_outside_render_pass_operation_context(context.state_tracker);
         Scheduler::count_copy(dst_groups.len() as u64);
         context.scheduler.record(move |cmdbuf| {
             for g in &dst_groups {
