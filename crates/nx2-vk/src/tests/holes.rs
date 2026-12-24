@@ -81,15 +81,16 @@ struct Layout {
 }
 
 impl Layout {
-    fn header(self, at: u64, first_layer: u32) -> [u32; 8] {
-        let kind = if self.layers == 1 { 1 } else { 5 };
+    /// The header of one layer. Its address is that of the layer.
+    fn header(self, at: u64, layer: u32) -> [u32; 8] {
+        let at = at + self.layer() * u64::from(layer);
         [
             0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
             at as u32,
-            (at >> 32) as u32 | 3 << 21 | (first_layer >> 3) << 16,
+            (at >> 32) as u32 | 3 << 21,
             self.blocks << 3 | (self.levels - 1) << 28,
-            (self.size[0] - 1) | (first_layer & 7) << 16 | kind << 23,
-            (self.size[1] - 1) | (self.layers - first_layer - 1) << 16 | 1 << 31,
+            (self.size[0] - 1) | 1 << 23,
+            (self.size[1] - 1) | 1 << 31,
             0,
             (self.levels - 1) << 4,
         ]
