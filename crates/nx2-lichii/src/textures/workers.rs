@@ -77,6 +77,26 @@ pub unsafe fn try_queue_borrowed<'a>(
     pool.try_queue_work(task)
 }
 
+/// `SCOPE_EXIT { workers.WaitForRequests(); }`
+pub struct WaitForRequests<'a>(pub &'a ThreadWorker);
+impl Drop for WaitForRequests<'_> {
+    fn drop(&mut self) {
+        self.0.wait_for_requests();
+    }
+}
+
+/// `QueueWork` for work that borrows.
+///
+/// # Safety
+///
+/// What `work` borrows has to live until `pool.wait_for_requests()` has returned.
+pub unsafe fn queue_borrowed<'a>(pool: &ThreadWorker, work: impl FnOnce() + Send + 'a) {
+    let task: Box<dyn FnOnce(&mut ()) + Send + 'a> = Box::new(move |_: &mut ()| work());
+    // SAFETY: only the lifetime changes; the caller waits while the borrows live.
+    let task: Box<dyn FnOnce(&mut ()) + Send + 'static> = unsafe { std::mem::transmute(task) };
+    pool.queue_work(task);
+}
+
 /// The most helpers a parallel loop queues.
 pub const MAX_HELPERS: usize = 7;
 
