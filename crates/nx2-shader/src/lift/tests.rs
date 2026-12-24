@@ -1,5 +1,5 @@
 use super::lift;
-use crate::eval::{Memory, Place, run};
+use crate::eval::{Memory, Place, Words, run};
 use crate::isa::assemble;
 use crate::{
     ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, TextureKind,
@@ -23,7 +23,7 @@ impl World {
     /// Runs one invocation, and gives what is at 0x1_0000_0000.
     fn run(mut self) -> u32 {
         let program = lift(Stage::Compute, &mut self).unwrap();
-        run(&program, &[Place::default()], &mut self, 1000).unwrap();
+        run(&program, &[Place::default()], &mut self, &mut Words::new(), 1000).unwrap();
         self.memory[&0x1_0000_0000]
     }
 }
