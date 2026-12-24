@@ -393,8 +393,17 @@ impl MemoryManagers {
             .managers
             .entry(space)
             .or_insert_with(|| Arc::new(MemoryManager::new(self.memory.clone(), space as usize)));
-        manager.follow(state.memory_manager());
+        if let Some(front) = state.memory_manager() {
+            manager.follow(front);
+        }
         manager.clone()
+    }
+
+    /// The mappings of address space `space` changed (`ModifyGPUMemory`), which needs not be that of the bound channel.
+    pub fn follow(&self, space: u32, front: front::MemoryManager<'_>) {
+        if let Some(manager) = self.managers.get(&space) {
+            manager.follow(front);
+        }
     }
 
     /// nvdrv closes the address space.
