@@ -47,5 +47,5 @@ constants, variables), which can be packed with LZ4 and can have a SHA-256. A mo
 not on pages of their own and in order, as the console's loader does by Lichii's notes. Relocation is the
 game's own work, in `rtld`.
 
-**Missing:** ZBIC, a second way to pack segments that newer games use (bit 7 of the flags). A module that has it is
+**Missing:** [ZBIC](zbic.md), a second way to pack segments that newer games use (bit 7 of the flags). A module that has it is
 refused with a message.
