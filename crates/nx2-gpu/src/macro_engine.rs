@@ -5,13 +5,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Left out are the macros of the first Switch, and the memo and the compiled macros, which only make them faster.
+// Left out are the macros of the first Switch, and what only the front of the split graphics thread has
+// (`Maxwell3D::FrontRunMacro`), but for its masks of writes that change nothing (`FrontState::fast_skip_mask`).
+
+use std::ops::RangeInclusive;
+use std::sync::LazyLock;
+
+use nx2_jit::macros::{LONGEST, Program, Unchanged};
 
 use crate::cache_types::CacheType;
 use crate::classes::Class;
-use crate::gpu::{Context, MACRO_REGISTERS_START, Shared};
+use crate::engines::maxwell_3d::{ShadowRamControl, is_method_executable};
+use crate::gpu::{Context, MACRO_REGISTERS_START, REPORT_SEMAPHORE_EXECUTE, Shared};
+use crate::macro_memo::Memo;
 use crate::memory_manager::{GPUVAddr, Order};
-use crate::mme::{self, CODE_WORDS};
+use crate::mme::{self, CODE_WORDS, Registers};
 use crate::native_qmd::reduce;
 use crate::nx2_fast_draw::{self, Reason};
 use crate::trace::words;
@@ -20,16 +28,39 @@ use crate::trace::words;
 pub(crate) const STARTS: usize = 0x80;
 
 /// The programs of one class, and where they start. The channels share them (`NativeGraphicsContext`).
+///
+/// A call runs the code that was there when it began: what it loads itself is for the next one.
 pub(crate) struct Macros {
-    pub code: mme::Code,
+    code: mme::Code,
+    /// `native_code_generation`: goes up with each word that is loaded.
+    generation: u64,
+    /// The code of a generation, compiled. `None` for a host that nothing is compiled for.
+    program: Option<Program>,
+    compiled: Option<u64>,
+    memo: Memo,
+    /// What is loaded while the interpreter has `code`.
+    later: Option<Vec<(usize, u32)>>,
     /// The word of the code that is loaded next.
     pub next: usize,
     pub positions: Vec<u32>,
+    #[cfg(test)]
+    is_never_compiled: bool,
 }
 
 impl Default for Macros {
     fn default() -> Self {
-        Self { code: mme::Code::new(CODE_WORDS), next: 0, positions: vec![0; STARTS] }
+        Self {
+            code: mme::Code::new(CODE_WORDS),
+            generation: 0,
+            program: None,
+            compiled: None,
+            memo: Memo::default(),
+            later: None,
+            next: 0,
+            positions: vec![0; STARTS],
+            #[cfg(test)]
+            is_never_compiled: false,
+        }
     }
 }
 
@@ -38,13 +69,44 @@ impl Macros {
     pub fn clear_code(&mut self, instruction: u32) {
         self.next = (instruction as usize).saturating_mul(3).min(CODE_WORDS);
     }
+
+    /// Changes a word of the code. `false` when there is no such word.
+    pub fn set(&mut self, at: usize, word: u32) -> bool {
+        if at >= CODE_WORDS {
+            return false;
+        }
+        self.generation += 1;
+        match &mut self.later {
+            Some(later) => later.push((at, word)),
+            None => _ = self.code.set(at, word),
+        }
+        true
+    }
+
+    /// `TuringMacroJit::Prepare`.
+    fn prepare(&mut self) {
+        #[cfg(test)]
+        if self.is_never_compiled {
+            return;
+        }
+        if self.compiled != Some(self.generation) {
+            self.program = Program::new(&self.code.instructions());
+            self.compiled = Some(self.generation);
+        }
+    }
+
+    /// As on a host that nothing is compiled for.
+    #[cfg(test)]
+    pub fn never_compile(&mut self) {
+        self.is_never_compiled = true;
+    }
 }
 
 impl Shared {
     /// `AddCode`.
     pub(crate) fn add_code(&mut self, which: usize, word: u32) {
         let macros = &mut self.macros[which];
-        if macros.code.set(macros.next, word) {
+        if macros.set(macros.next, word) {
             macros.next += 1;
         } else {
             self.unknown("a macro is loaded behind the macro memory".into());
@@ -73,6 +135,19 @@ const DMA_READ_FIFOED: usize = 0x158;
 const DMA_WRITE: usize = 0x159;
 const DMA_REDUCTION: usize = 0x15a;
 const DMA_SYNC: usize = 0x15c;
+/// The methods that use the macros' memory, or add parameters.
+pub(crate) const MOVES_DATA: RangeInclusive<usize> = DMA_READ..=DMA_SYNC;
+
+/// `fast_skip_mask`: 1 for the methods of the 3D class that do nothing but set their register.
+static UNCHANGED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let is_plain = |method: usize| {
+        !is_method_executable(method)
+            && !MOVES_DATA.contains(&method)
+            && Class::Threed.names().get(method as u16).is_some()
+            && method != REPORT_SEMAPHORE_EXECUTE
+    };
+    (0..MACRO_REGISTERS_START).map(|method| u8::from(is_plain(method))).collect()
+});
 
 /// What a macro reaches.
 struct Host<'a, 'b> {
@@ -97,11 +172,28 @@ impl Context<'_> {
         let entry = (method.saturating_sub(MACRO_REGISTERS_START) >> 1) % STARTS;
         let start = self.shared.macros[positions].positions[entry];
         self.shared.counts.macros += 1;
-        // No macro can load code.
-        let mut words = std::mem::take(&mut self.shared.macros[code].code);
-        let mut host = Host { context: self, class };
-        let result = mme::run(&mut words, start, parameters, data_ram, &mut host);
-        self.shared.macros[code].code = words;
+        let macros = &mut self.shared.macros[code];
+        macros.prepare();
+        let result = if let Some(program) = macros.program.take() {
+            let mut host = Host { context: self, class };
+            let result = program.run(LONGEST, start, parameters, data_ram, &mut host);
+            self.shared.macros[code].program = Some(program);
+            result
+        } else {
+            let generation = macros.generation;
+            let mut words = std::mem::take(&mut macros.code);
+            let mut memo = std::mem::take(&mut macros.memo);
+            macros.later = Some(Vec::new());
+            let mut host = Host { context: self, class };
+            let result =
+                memo.run(LONGEST, generation, &mut words, start, parameters, data_ram, &mut host);
+            let macros = &mut self.shared.macros[code];
+            for (at, word) in macros.later.take().into_iter().flatten() {
+                words.set(at, word);
+            }
+            (macros.code, macros.memo) = (words, memo);
+            result
+        };
         if let Err(why) = result {
             self.shared.unknown(format!("a macro at {start:#x} stops: {why}"));
         }
@@ -198,9 +290,23 @@ impl Context<'_> {
 }
 
 impl mme::Host for Host<'_, '_> {
-    fn read(&mut self, method: u32) -> u32 {
-        let registers = self.context.channel.engines.registers(self.class);
-        registers.get(method as usize).copied().unwrap_or(0)
+    fn registers(&self) -> Registers<'_> {
+        let engines = &self.context.channel.engines;
+        let shadow = &engines.maxwell_3d.shadow_state;
+        let shadow = match shadow.shadow_ram_control {
+            _ if self.class != Class::Threed => None,
+            ShadowRamControl::Replay => None,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                Some(Some(shadow.reg_array()))
+            }
+            _ => Some(None),
+        };
+        let unchanged = shadow.map(|shadow| Unchanged { methods: &UNCHANGED, shadow });
+        Registers { values: engines.registers(self.class), unchanged }
+    }
+
+    fn left_out(&mut self, count: u32) {
+        self.context.shared.counts.macro_methods += u64::from(count);
     }
 
     fn write(

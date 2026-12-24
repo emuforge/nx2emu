@@ -14,7 +14,7 @@
 // - the front half of the split graphics thread (2405-3387);
 // - grids of words that the card wrote (`Nx2ListIndirect`, 722-757): only the split's front makes the placeholders that they
 //   are known by;
-// - the macros' memo and their translation to x86 (300-345), which do the same faster, and the traces.
+// - the traces. The macros' memo and their translation to x86 (300-345) are in `macro_engine.rs`.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use bytemuck::{Pod, Zeroable};

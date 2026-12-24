@@ -20,6 +20,7 @@ mod gpu_written_lists;
 pub mod invalidation_accumulator;
 mod log;
 mod macro_engine;
+mod macro_memo;
 pub mod memory_manager;
 pub mod mme;
 pub mod native_qmd;

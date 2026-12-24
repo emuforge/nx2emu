@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+nx2-jit = { path = "../nx2-jit" }
 nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
