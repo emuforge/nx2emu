@@ -69,7 +69,7 @@ use crate::texture_cache::image_view_base::{
 use crate::texture_cache::image_view_info::ImageViewInfo;
 use crate::texture_cache::render_targets::RenderTargets;
 use crate::texture_cache::samples_helper::samples_log2;
-use crate::texture_cache::texture_cache_base::{DepthFeedback, RecycledFill};
+use crate::texture_cache::texture_cache_base::{DepthFeedback, RasterizerFlush, RecycledFill};
 use crate::texture_cache::types::{
     BufferCopy, BufferImageCopy, Extent3D, ImageCopy, ImageId, ImageType, ImageViewType, LevelRect,
     NULL_IMAGE_ID, NUM_RT, Offset2D, Offset3D, Region2D, SubresourceLayers, SubresourceRange,
@@ -1872,6 +1872,8 @@ pub struct Runtime<'a> {
     pub render_pass_cache: &'a mut RenderPassCache,
     pub descriptor_pool: &'a mut DescriptorPool,
     pub compute_pass_descriptor_queue: &'a mut ComputePassDescriptorQueue,
+    /// `rasterizer->FlushRegion`, for a read of guest memory. Nothing where there is no rasterizer yet.
+    pub flush: Option<&'a mut (dyn RasterizerFlush + 'a)>,
 }
 
 impl TextureCacheRuntime {

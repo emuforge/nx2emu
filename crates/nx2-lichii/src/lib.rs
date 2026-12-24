@@ -9,6 +9,7 @@ pub mod dirty_flags;
 pub mod fence_manager;
 pub mod host_shaders;
 pub mod invalidation_accumulator;
+pub mod nx2;
 pub mod page_filter;
 pub mod query_cache;
 pub mod rasterizer_interface;
