@@ -33,7 +33,7 @@ use crate::renderer_vulkan::vk_render_pass_cache::RenderPassCache;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
-use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCacheRuntime};
+use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCache, TextureCacheRuntime};
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
@@ -47,7 +47,7 @@ use crate::shader_environment::shader_info::{
 };
 use crate::surface::{self, PixelFormat};
 use crate::texture_cache::types::{ImageViewId, NULL_IMAGE_VIEW_ID, SamplerId};
-use crate::texture_cache::texture_cache_base::{ImageViewInOut, TextureCache};
+use crate::texture_cache::texture_cache_base::ImageViewInOut;
 use crate::vulkan_common::vulkan_device::{Device, descriptor_limits};
 use crate::vulkan_common::vulkan_memory_allocator::MemoryAllocator;
 use crate::vulkan_common::vulkan_wrapper as vkw;

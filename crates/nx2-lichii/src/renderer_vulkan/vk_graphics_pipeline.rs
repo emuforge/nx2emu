@@ -81,7 +81,9 @@ use crate::renderer_vulkan::vk_shader_cache_v2::graphics_record_key;
 use crate::renderer_vulkan::vk_shader_util::{build_guest_shader, build_shader};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
-use crate::renderer_vulkan::vk_texture_cache::{Framebuffer, ImageView, TextureCacheRuntime};
+use crate::renderer_vulkan::vk_texture_cache::{
+    Framebuffer, ImageView, TextureCache, TextureCacheRuntime,
+};
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
@@ -108,7 +110,7 @@ use crate::surface::{
     try_pixel_format_from_render_target_format,
 };
 use crate::texture_cache::texture_cache_base::{
-    DepthFeedback, ImageViewInOut, SampledTextureMemo, SamplerSnapshot, TextureCache, TextureHandleRead,
+    DepthFeedback, ImageViewInOut, SampledTextureMemo, SamplerSnapshot, TextureHandleRead,
 };
 use crate::texture_cache::types::{FramebufferId, ImageId, ImageViewId, SamplerId};
 use crate::textures::texture::texture_pair;

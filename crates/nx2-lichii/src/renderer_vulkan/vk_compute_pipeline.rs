@@ -52,7 +52,7 @@ use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{
-    ByteAddressedRange, ByteAddressedShadow, TextureCacheRuntime,
+    ByteAddressedRange, ByteAddressedShadow, TextureCache, TextureCacheRuntime,
 };
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, GuestDescriptorQueue,
@@ -70,7 +70,7 @@ use crate::shader_environment::shader_info::{
 };
 use crate::shader_environment::{ShaderError, ShaderResult, runtime_error};
 use crate::surface::PixelFormat;
-use crate::texture_cache::texture_cache_base::{ImageViewInOut, TextureCache};
+use crate::texture_cache::texture_cache_base::ImageViewInOut;
 use crate::texture_cache::types::{ImageViewId, SamplerId};
 use crate::textures::texture::texture_pair;
 use crate::vulkan_common::vulkan_device::{Device, GUEST_WARP_SIZE, settings};
