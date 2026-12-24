@@ -223,6 +223,10 @@ pub struct BufferCacheChannelInfo {
     pub uniform_buffer_skip_cache_size: u32,
 
     pub has_deleted_buffers: bool,
+    /// Dirty flags a deletion raised that the channel's engine does not have yet
+    /// (`apply_deleted_flags`).
+    pub deleted_index_buffer: bool,
+    pub deleted_vertex_buffers: u32,
 
     pub dirty_uniform_buffers: [u32; STAGES],
     pub fast_bound_uniform_buffers: [u32; STAGES],
@@ -273,6 +277,8 @@ impl Default for BufferCacheChannelInfo {
             uniform_cache_shots: [0; GRAPHICS_UNIFORMS],
             uniform_buffer_skip_cache_size: DEFAULT_SKIP_CACHE_SIZE,
             has_deleted_buffers: false,
+            deleted_index_buffer: false,
+            deleted_vertex_buffers: 0,
             dirty_uniform_buffers: [0; STAGES],
             fast_bound_uniform_buffers: [0; STAGES],
             uniform_buffer_binding_sizes: [[0; GRAPHICS_UNIFORMS]; STAGES],
@@ -747,11 +753,7 @@ pub struct BufferCache {
 
     pub(super) async_buffers_death_ring: VecDeque<StagingBufferRef>,
 
-    pub(super) immediate_buffer_capacity: usize,
-    pub(super) immediate_buffer_alloc: ScratchBuffer<u8>,
     pub(super) guest_uint8_indices: Vec<u8>,
-    /// Guest memory large uploads came from since the last cold hint (device address, size).
-    pub(super) uploaded_buffer_ranges: Vec<(DAddr, u64)>,
 
     pub(super) lru_cache: LeastRecentlyUsedCache<BufferId>,
     pub(super) virtual_ranges: VirtualRangeCache,
@@ -1340,7 +1342,7 @@ impl BufferCache {
             if !land_owed_word(&self.device_memory, word, value, real) {
                 continue;
             }
-            self.claim_cpu_writes(runtime, &[(word, 4)]);
+            self.claim_cpu_writes(&[(word, 4)]);
             self.write_memory(runtime, word, 4, true, true, false);
         }
     }
@@ -1654,10 +1656,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         early_landing_checks: 0,
         early_dispatch_checks: 0,
         async_buffers_death_ring: VecDeque::new(),
-        immediate_buffer_capacity: 0,
-        immediate_buffer_alloc: ScratchBuffer::new(0),
         guest_uint8_indices: Vec::new(),
-        uploaded_buffer_ranges: Vec::new(),
         lru_cache: LeastRecentlyUsedCache::default(),
         virtual_ranges: VirtualRangeCache::default(),
         graphics_segments: Vec::new(),
