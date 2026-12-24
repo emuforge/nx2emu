@@ -19,6 +19,7 @@ use nx2_types::{COUNTER_HZ, Clock, PAddr};
 
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Memory, Part, Purpose};
+use crate::times::Times;
 
 const CHUNK: u64 = 8 << 20;
 
@@ -83,7 +84,7 @@ pub struct Buffer {
 }
 
 /// The most bytes that wait in [`Recorder::scratch`].
-const MOST_SPARE: u64 = 256 << 20;
+const MOST_SPARE: u64 = 512 << 20;
 
 /// Something that the card may still use.
 pub enum Garbage {
@@ -199,6 +200,7 @@ pub struct Recorder {
     pub tiler: crate::astc::Program,
     /// How many draws and launches there were since the last submission.
     steps: u32,
+    pub times: Times,
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waited_by: BTreeMap<&'static Location<'static>, (u64, Duration)>,
@@ -292,6 +294,7 @@ impl Recorder {
             mover: crate::astc::Program::default(),
             tiler: crate::astc::Program::default(),
             steps: 0,
+            times: Times::default(),
             given: Given::default(),
             waited_by: BTreeMap::new(),
         })
@@ -302,6 +305,7 @@ impl Recorder {
         // SAFETY: the semaphore is alive.
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
             .named("vkGetSemaphoreCounterValue")?;
+        self.times.collect(&self.gpu.device, done);
         while self.flying.front().is_some_and(|&(value, _)| value <= done) {
             self.idle.extend(self.flying.pop_front().map(|(_, commands)| commands));
         }
@@ -367,6 +371,7 @@ impl Recorder {
             // SAFETY: a rendering is open in these commands.
             unsafe { self.gpu.device.cmd_end_rendering(commands) };
         }
+        self.times.mark(&self.gpu.device, commands);
         Ok(commands)
     }
 
@@ -472,6 +477,7 @@ impl Recorder {
         }
         self.clean()?;
         let commands = self.new_commands()?;
+        self.times.begin(&self.gpu.device, commands);
         self.current = Some(commands);
         Ok(commands)
     }
@@ -515,8 +521,10 @@ impl Recorder {
     pub fn keep_busy(&mut self) -> Result<(), Error> {
         /// From how many on. It is a guess: a submission takes time itself, and commands after it set their state anew.
         const MUCH: u32 = 128;
+        /// The question costs some time, too.
+        const EACH: u32 = 16;
         self.steps += 1;
-        if self.steps < MUCH || self.current.is_none() {
+        if self.steps < MUCH || !self.steps.is_multiple_of(EACH) || self.current.is_none() {
             return Ok(());
         }
         // SAFETY: the semaphore is alive.
@@ -546,6 +554,7 @@ impl Recorder {
         }
         if let Some(commands) = self.current.take() {
             self.steps = 0;
+            self.times.end(&self.gpu.device, commands, self.next);
             let early = self.early.take();
             if let Some(early) = early {
                 self.full_barrier_in(early);
@@ -933,6 +942,7 @@ impl Recorder {
             unsafe { self.gpu.device.destroy_descriptor_pool(pool, None) };
         }
         self.memory.close();
+        self.times.close(&self.gpu.device);
         // SAFETY: the card is done with all commands, and the thread that waits on the semaphore has ended.
         unsafe {
             self.gpu.device.destroy_command_pool(self.pool, None);

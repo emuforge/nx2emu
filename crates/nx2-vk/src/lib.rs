@@ -35,6 +35,7 @@ mod tests;
 mod textures;
 mod tiles;
 mod tiling;
+mod times;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -118,6 +119,8 @@ pub struct Report {
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waits: BTreeMap<String, (u64, Duration)>,
+    /// What the card did while [`VulkanRenderer::time_card`] was on: how often it began, and how long all of it took.
+    pub card: BTreeMap<String, (u64, Duration)>,
 }
 
 /// Bytes of the card's memory that images have.
@@ -379,8 +382,25 @@ impl VulkanRenderer {
             given,
             waits,
             read_back,
+            card: inner.recorder.times.all.clone(),
             ..inner.report.clone()
         }
+    }
+
+    /// Notes from now on how long the card takes for what, or no longer. The sums so far stay in [`Report::card`].
+    pub fn time_card(&self, is_on: bool) {
+        let inner = &mut *lock(&self.inner);
+        let (step, bits) = if is_on {
+            (inner.gpu.limits.timestamp_period, inner.gpu.clock_bits)
+        } else {
+            (0.0, 0)
+        };
+        inner.run("timing", |inner| {
+            inner.recorder.finish()?;
+            inner.recorder.clean()?;
+            inner.recorder.times.turn_on(step, bits);
+            Ok(())
+        });
     }
 
     /// The card's memory that images have now.
@@ -441,6 +461,7 @@ impl Inner {
         if self.gpu.failure().is_some() {
             return;
         }
+        self.recorder.times.set(|| what.to_owned());
         if let Err(error) = work(self) {
             self.gpu.check(&error);
             *self.report.left_out.entry(format!("{what}: {error}")).or_default() += 1;
@@ -554,7 +575,10 @@ impl Inner {
         let target = self.targets.target(index);
         let mut drawn = Vec::new();
         self.buffers.swap_drawn(&mut drawn);
+        let kind = self.recorder.times.kind();
+        self.recorder.times.set(|| format!("storing {}", shape.name()));
         let stored = target.store(&mut self.recorder, &mut self.buffers);
+        self.recorder.times.set(|| kind);
         self.buffers.swap_drawn(&mut drawn);
         let is_stored = match stored {
             Ok(is_stored) => is_stored,
@@ -834,7 +858,10 @@ impl Inner {
         // What only images have still is copied from them after this.
         let mut drawn = Vec::new();
         self.buffers.swap_drawn(&mut drawn);
+        let kind = self.recorder.times.kind();
+        self.recorder.times.set(|| format!("loading {}", target.shape.name()));
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers);
+        self.recorder.times.set(|| kind);
         self.buffers.swap_drawn(&mut drawn);
         let is_loaded = is_loaded?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
@@ -855,7 +882,11 @@ impl Inner {
 
     /// Copies what other images have of the same pixels that is newer, from image to image.
     fn catch_up(&mut self, index: targets::Index, every: bool) -> Result<(), Error> {
-        self.report.shared += self.targets.catch_up(&mut self.recorder, index, every)?;
+        let kind = self.recorder.times.kind();
+        self.recorder.times.set(|| "copies from image to image".to_owned());
+        let count = self.targets.catch_up(&mut self.recorder, index, every);
+        self.recorder.times.set(|| kind);
+        self.report.shared += count?;
         Ok(())
     }
 
@@ -865,7 +896,10 @@ impl Inner {
         self.targets.set_only_here(index, false);
         self.note_owners();
         let target = self.targets.target(index);
+        let kind = self.recorder.times.kind();
+        self.recorder.times.set(|| format!("loading parts of {}", target.shape.name()));
         let loaded = target.load_parts(&mut self.recorder, &mut self.buffers, room);
+        self.recorder.times.set(|| kind);
         self.targets.set_only_here(index, was_drawn);
         self.note_owners();
         if loaded?.refused != 0 {
@@ -1409,6 +1443,11 @@ impl Inner {
         }
         let pipeline =
             self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
+        if self.recorder.times.is_on() {
+            let shown = colours.iter().flatten().map(|it| it.0).chain(depth.map(|it| it.0)).next();
+            let name = shown.map_or_else(String::new, |it| self.targets.target(it).shape.name());
+            self.recorder.times.set(|| format!("draws to {name}"));
+        }
         self.draws.record(
             &mut self.recorder,
             pipeline,
