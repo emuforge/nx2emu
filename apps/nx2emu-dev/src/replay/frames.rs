@@ -33,27 +33,30 @@ struct Pictures {
     report: Arc<Mutex<Report>>,
     folder: PathBuf,
     /// The picture whose steps are told, and the folder for them.
-    steps: Option<usize>,
+    steps: Option<(usize, usize)>,
 }
 
 impl Pictures {
     /// Tells the steps of the next picture when it is the wanted one.
     fn next(&self, renderer: &VulkanRenderer, number: usize) {
-        let Some(wanted) = self.steps else { return };
+        let Some((wanted, first)) = self.steps else { return };
         if number != wanted {
-            return renderer.tell(None);
+            return renderer.tell(0, None);
         }
-        let (folder, mut count) = (self.folder.clone(), 0);
-        renderer.tell(Some(Box::new(move |step: Step| {
-            println!("step {count}: {}", step.what);
-            step.uses.iter().for_each(|line| println!("{line}"));
-            if let Some(target) = step.target
-                && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
-            {
-                println!("{why}");
-            }
-            count += 1;
-        })));
+        let (folder, mut count) = (self.folder.clone(), first);
+        renderer.tell(
+            first,
+            Some(Box::new(move |step: Step| {
+                println!("step {count}: {}", step.what);
+                step.uses.iter().for_each(|line| println!("{line}"));
+                if let Some(target) = step.target
+                    && let Err(why) = save(&folder.join(format!("step-{count:04}.png")), &target)
+                {
+                    println!("{why}");
+                }
+                count += 1;
+            })),
+        );
     }
 }
 
@@ -95,14 +98,14 @@ impl Watcher for Pictures {
 
 /// Runs the recording, with the validation layer where there is one and it is wanted. The renderer's log and the layer's
 /// messages are printed.
-/// With `steps`, each draw, clear and launch before the picture with that number is printed, too, and has a picture of its
-/// target.
+/// With `steps`, a picture's number and a step's, each draw, clear and launch from that step on before that picture is
+/// printed, too, and has a picture of its target.
 pub fn frames(
     file: &Path,
     strict: bool,
     folder: &Path,
     card: Option<&str>,
-    steps: Option<usize>,
+    steps: Option<(usize, usize)>,
     validation: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;

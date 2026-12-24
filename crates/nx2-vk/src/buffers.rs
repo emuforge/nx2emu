@@ -177,6 +177,11 @@ impl Buffers {
         }
     }
 
+    /// What guest memory has now, whatever the card may have, for telling about a step.
+    pub fn peek(&self, at: PAddr, out: &mut [u8]) {
+        self.guest.copy_out(at, out);
+    }
+
     /// The bytes from `at` on, for the processor's side of the renderer. It waits for the card where only that has them.
     pub fn read(
         &mut self,
