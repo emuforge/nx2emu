@@ -15,15 +15,16 @@ use nx2_mem::AddressSpace;
 
 use nx2_cpu::ThreadContext;
 
+use crate::Counts;
 use crate::translate::{
-    self, Atomic, ENTRIES, LONGEST, Place, WORD_ATOMIC, WORD_BUDGET, WORD_MXCSR, WORD_SPACE,
-    WORD_STACK, WORDS,
+    self, Atomic, ENTRIES, LONGEST, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC, WORD_BUDGET,
+    WORD_COUNTS, WORD_MXCSR, WORD_OUTSIDE, WORD_SPACE, WORD_STACK, WORDS,
 };
 
 /// A block has at most two.
 const LINKS: usize = 1 << 21;
 /// For a block with everything that belongs to it. Checked when one is added.
-const LONGEST_CODE: usize = 0x4000;
+const LONGEST_CODE: usize = 0x8000;
 
 /// What the cache keeps of a core.
 pub struct Table {
@@ -78,6 +79,12 @@ impl Table {
         self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
     }
 
+    /// What the interpreter's arithmetic is done with. The counts have to be there while the core is inside.
+    pub fn arithmetic(&self, function: Outside, counts: &Counts) {
+        self.entries[WORD_ARITHMETIC].store(function as usize as u64, Relaxed);
+        self.entries[WORD_COUNTS].store(&raw const *counts as u64, Relaxed);
+    }
+
     /// The host's stack pointer where generated code returns.
     pub fn stack(&self) -> &AtomicU64 {
         &self.entries[WORD_STACK]
@@ -124,6 +131,8 @@ pub struct Cache {
     size: usize,
     /// Where the call of the first block returns.
     pub back: usize,
+    /// Where blocks call the interpreter's arithmetic.
+    outside: usize,
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
@@ -152,11 +161,12 @@ impl Cache {
         // SAFETY: it is a new mapping, which replaces none.
         let memory = unsafe { libc::mmap(std::ptr::null_mut(), size, all, flags, -1, 0) };
         assert!(memory != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-        let (entry, back) = translate::entry();
+        let (entry, back, outside) = translate::entry();
         let cache = Self {
             memory: memory.cast(),
             size,
             back: memory as usize + 8 * LINKS + back,
+            outside: memory as usize + 8 * LINKS + outside,
             state: Mutex::default(),
             blocks,
             turn: Mutex::default(),
@@ -176,6 +186,7 @@ impl Cache {
 
     pub fn table(&self) -> Arc<Table> {
         let table = Arc::new(Table::new());
+        table.entries[WORD_OUTSIDE].store(self.outside as u64, Relaxed);
         let mut state = self.lock();
         // Those of cores that are gone.
         state.tables.retain(|table| Arc::strong_count(table) > 1);

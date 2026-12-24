@@ -13,6 +13,8 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext, decode};
 use nx2_mem::AddressSpace;
 
+use crate::Counts;
+
 // The guest's registers by number: X0 to X30, and these.
 const REG_SP: usize = 31;
 const REG_PC: usize = 32;
@@ -29,8 +31,13 @@ pub const WORD_STACK: usize = WORD_BUDGET + 1;
 /// What an atomic access is done with: the address space, and a function, which is an [`Atomic`].
 pub const WORD_SPACE: usize = WORD_STACK + 3;
 pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
+/// Where the interpreter's arithmetic is called: the host's address of what [`entry`] made for it, a function, which is an
+/// [`Outside`], and its counts.
+pub const WORD_OUTSIDE: usize = WORD_ATOMIC + 1;
+pub const WORD_ARITHMETIC: usize = WORD_OUTSIDE + 1;
+pub const WORD_COUNTS: usize = WORD_ARITHMETIC + 1;
 /// The words of a table.
-pub const WORDS: usize = WORD_ATOMIC + 1;
+pub const WORDS: usize = WORD_COUNTS + 1;
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
@@ -56,6 +63,9 @@ pub type Atomic =
     unsafe extern "C" fn(t: *mut ThreadContext, space: *const AddressSpace, u32, usize) -> u32;
 pub const ATOMIC: [Op; 7] =
     [Op::Ldxr, Op::Ldxp, Op::Stxr, Op::Stxp, Op::Cas, Op::Casp, Op::AtomicOp];
+
+/// Does an arithmetic instruction, whose operation is given by its number.
+pub type Outside = unsafe extern "C" fn(t: *mut ThreadContext, *const Counts, usize, word: u32);
 
 /// The longest block, in instructions.
 pub const LONGEST: usize = 64;
@@ -201,13 +211,19 @@ pub fn can(op: Op, word: u32) -> bool {
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
         _ if ATOMIC.contains(&op) => true,
-        _ => vector::can(op, word),
+        // Without a translation, a block calls the interpreter's function.
+        _ => is_vector(op),
     }
+}
+
+/// Everything from here on in the decoder's table is arithmetic of numbers and vectors.
+fn is_vector(op: Op) -> bool {
+    op as usize >= Op::FmovReg as usize
 }
 
 /// Whether generated code can give this instruction to the interpreter for its numbers, and not for its address.
 pub fn is_arithmetic(word: u32) -> bool {
-    supported(word).is_some_and(|op| !accesses_memory(op) && vector::can(op, word))
+    decode(word).is_some_and(is_vector)
 }
 
 /// Whether this processor has the instructions that generated code uses.
@@ -277,8 +293,20 @@ struct Block {
     places: Vec<Place>,
     /// Guest registers with an address that cannot reach past the space around the view, one bit each.
     checked: u64,
-    /// FPCR is known to be 0 in this block.
-    default_mode: bool,
+    /// What was held before the arithmetic of this instruction, and the ends of the jumps to where it is given up.
+    before: [Option<Held>; 16],
+    given_up: Vec<usize>,
+    cold: Vec<Cold>,
+}
+
+/// An instruction that was given up: the jumps that lead here, where it goes on, and what is held before and after it.
+struct Cold {
+    from: Vec<usize>,
+    back: usize,
+    before: [Option<Held>; 16],
+    after: [Option<Held>; 16],
+    op: Op,
+    word: u32,
 }
 
 /// The code of one block, whose words are all [`supported`]. X86-64 comes to it with a jump, with RDI, RSI and R15 as
@@ -288,15 +316,14 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
     let mut wanted = vec![true; words.len() + 1];
     for (n, &word) in words.iter().enumerate().rev() {
         let op = decode(word).expect("it is supported");
-        // What can go to the interpreter needs all of them.
-        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel)
+        // What can go to the interpreter for its address needs all of them.
+        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel | Op::Fccmp | Op::Fcsel)
             || accesses_memory(op)
-            || ATOMIC.contains(&op)
-            || vector::can(op, word);
+            || ATOMIC.contains(&op);
         let writes = match op {
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
             Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
-            _ => matches!(op, Op::CondCmp | Op::Fcmp),
+            _ => matches!(op, Op::CondCmp | Op::Fccmp | Op::Fcmp),
         };
         wanted[n] = reads || wanted[n + 1] && !writes;
     }
@@ -313,7 +340,9 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
         links: Vec::new(),
         places: Vec::new(),
         checked: 0,
-        default_mode: false,
+        before: [None; 16],
+        given_up: Vec::new(),
+        cold: Vec::new(),
     };
     // Time that is up: go back before anything is done.
     block.rm(0, true, 0x8b, RAX, Block::table(WORD_BUDGET), false);
@@ -332,6 +361,7 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
         block.flush();
         block.go_on(block.pc);
     }
+    block.cold_code();
     let distance = (block.code.len() - late) as i32;
     block.code[late - 4..late].copy_from_slice(&distance.to_le_bytes());
     block.leave(pc, EXIT_LATE);
@@ -345,8 +375,9 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
     Translated { code: block.code, stubs, places: block.places }
 }
 
-/// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends.
-pub fn entry() -> (Vec<u8>, usize) {
+/// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends. Behind it is what a
+/// block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX.
+pub fn entry() -> (Vec<u8>, usize, usize) {
     // An instruction with a word of the table, whose address is in RDX or R15.
     let table = |code: &mut Vec<u8>, bytes: &[u8], word: usize| {
         code.extend(bytes);
@@ -363,7 +394,15 @@ pub fn entry() -> (Vec<u8>, usize) {
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
-    (code, back)
+    let outside = code.len();
+    code.extend([0x57, 0x56]); // PUSH RDI and RSI
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
+    table(&mut code, &[0x49, 0x8b, 0xb7], WORD_COUNTS); // MOV RSI
+    table(&mut code, &[0x41, 0xff, 0x97], WORD_ARITHMETIC); // CALL
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
+    code.extend([0x5e, 0x5f, 0xc3]);
+    (code, back, outside)
 }
 
 impl Block {
@@ -1222,11 +1261,9 @@ impl Block {
     /// An access for which others must not write in between: a function does it, as memory notes each of them.
     fn atomic(&mut self, op: Op, word: u32) {
         self.save_flags();
-        for reg in POOL {
-            self.write_back(reg);
-            if let Some(held) = &mut self.held[reg as usize] {
-                held.changed = false;
-            }
+        self.write_all_back();
+        for held in self.held.iter_mut().flatten() {
+            held.changed = false;
         }
         self.code.extend([0x57, 0x56, 0x48, 0x83, 0xec, 8]); // PUSH RDI and RSI, SUB RSP, 8
         self.rm(0, true, 0x8b, RSI, Self::table(WORD_SPACE), false);
@@ -1429,8 +1466,19 @@ impl Block {
     /// Writes back what has changed. The host registers keep their values, apart from RAX and RCX.
     fn flush(&mut self) {
         self.save_flags();
+        self.write_all_back();
+    }
+
+    fn write_all_back(&mut self) {
+        POOL.into_iter().for_each(|reg| self.write_back(reg));
+    }
+
+    /// Loads all that is held, after something else has changed the context.
+    fn load_all(&mut self) {
         for reg in POOL {
-            self.write_back(reg);
+            if let Some(held) = self.held[reg as usize] {
+                self.rm(0, true, 0x8b, reg, Self::slot(held.guest as usize), false);
+            }
         }
     }
 

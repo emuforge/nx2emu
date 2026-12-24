@@ -10,7 +10,8 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext};
 
 use super::{
-    Address, Block, CC_ALWAYS, Flags, RAX, RCX, RDI, RDX, Reg, bit, bits, integer, sign_extend,
+    Address, Block, CC_ALWAYS, Cold, Flags, RAX, RCX, RDI, RDX, Reg, WORD_OUTSIDE, bit, bits,
+    integer, sign_extend,
 };
 
 /// A number's format, for scalars and lanes.
@@ -32,6 +33,14 @@ impl Format {
         if self == Double { 0x66 } else { 0 }
     }
 }
+
+/// The host's conditions, for [`Block::give_up`].
+const NOT_BELOW: u8 = 3;
+const EQUAL: u8 = 4;
+const NOT_EQUAL: u8 = 5;
+const ABOVE: u8 = 7;
+const NEGATIVE: u8 = 8;
+const PARITY: u8 = 10;
 
 /// Which vector instructions are translated.
 pub fn can(op: Op, word: u32) -> bool {
@@ -178,19 +187,22 @@ impl Block {
         }
     }
 
-    /// Before arithmetic: the host's flags are free, and FPCR is 0. What follows can go to the interpreter with HLT, for as
-    /// long as nothing of the guest has changed.
+    /// Before arithmetic: the host's flags are free. What follows can have the interpreter do it with [`Block::give_up`], for
+    /// as long as nothing of the guest has changed.
     fn arithmetic(&mut self) {
         self.clobber();
-        self.place();
-        if !self.default_mode {
-            let fpcr = offset_of!(ThreadContext, fpcr) as i32;
-            // CMP with a number of one byte, JE and HLT.
-            let address = Address { base: RDI, index: None, offset: fpcr };
-            self.rm(0, false, 0x83, 7, address, false);
-            self.code.extend([0, 0x74, 1, 0xf4]);
-            self.default_mode = true;
-        }
+        self.before = self.held;
+        // TEST with the byte that says whether small numbers become zero.
+        let fpcr = offset_of!(ThreadContext, fpcr) as i32;
+        self.rm(0, false, 0xf6, 0, Address { base: RDI, index: None, offset: fpcr + 3 }, false);
+        self.byte(1);
+        self.give_up(NOT_EQUAL);
+    }
+
+    /// The interpreter does this instruction when the host's condition holds.
+    fn give_up(&mut self, condition: u8) {
+        self.code.extend([0x0f, 0x80 | condition, 0, 0, 0, 0]);
+        self.given_up.push(self.code.len());
     }
 
     /// Goes to the interpreter when the number in XMM0 is NaN or the smallest normal one. Changes RAX and RCX.
@@ -205,13 +217,10 @@ impl Block {
         };
         self.number(RCX, smallest);
         self.rr(double, 0x3b, RAX, RCX);
-        self.code.extend([0x74, 0]); // JE to the HLT
-        let start = self.code.len();
+        self.give_up(EQUAL);
         self.number(RCX, infinity);
         self.rr(double, 0x3b, RAX, RCX);
-        self.code.extend([0x76, 1]); // JBE
-        self.code[start - 1] = (self.code.len() - start) as u8;
-        self.byte(0xf4);
+        self.give_up(ABOVE);
     }
 
     /// The same for each number in XMM0. Also changes XMM2 and XMM3.
@@ -237,7 +246,7 @@ impl Block {
         }
         self.sse(0, false, 0x0f50, RCX, 3);
         self.rr(false, 0x0b, RAX, RCX);
-        self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+        self.give_up(NOT_EQUAL);
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.
@@ -247,8 +256,51 @@ impl Block {
         self.byte(0xc0 | a << 3 | c);
     }
 
-    /// Does one instruction for which [`can`] holds.
+    /// Does one instruction, or lets the interpreter do it.
     pub(super) fn vector_instruction(&mut self, op: Op, word: u32) {
+        if !can(op, word) {
+            self.clobber();
+            self.write_all_back();
+            self.outside(op, word);
+            self.load_all();
+            self.flags = Flags::Memory;
+            self.checked = 0;
+            return;
+        }
+        self.translated(op, word);
+        if !self.given_up.is_empty() {
+            let from = std::mem::take(&mut self.given_up);
+            let back = self.code.len();
+            self.cold.push(Cold { from, back, before: self.before, after: self.held, op, word });
+        }
+    }
+
+    /// Calls the interpreter's function for one instruction. All of the guest is in the context, before and after it.
+    fn outside(&mut self, op: Op, word: u32) {
+        self.number(RDX, op as u64);
+        self.number(RCX, word.into());
+        self.rm(0, false, 0xff, 2, Self::table(WORD_OUTSIDE), false);
+    }
+
+    /// What is seldom needed: the instructions that were given up.
+    pub(super) fn cold_code(&mut self) {
+        for cold in std::mem::take(&mut self.cold) {
+            let start = self.code.len();
+            for at in cold.from {
+                self.code[at - 4..at].copy_from_slice(&((start - at) as i32).to_le_bytes());
+            }
+            self.held = cold.before;
+            self.write_all_back();
+            self.outside(cold.op, cold.word);
+            self.held = cold.after;
+            self.load_all();
+            self.byte(0xe9);
+            let distance = cold.back as i64 - (self.code.len() as i64 + 4);
+            self.code.extend((distance as i32).to_le_bytes());
+        }
+    }
+
+    fn translated(&mut self, op: Op, word: u32) {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let f = if bit(word, 22) { Double } else { Single };
         let q = bit(word, 30);
@@ -498,8 +550,8 @@ impl Block {
                 self.number_of(0, n, f);
                 self.number_of(1, m, f);
                 self.sse(vector, false, 0x0f2e, 0, 1);
-                // JNP and HLT for NaN, and JNE for all but two that are the same or both zero.
-                self.code.extend([0x7b, 1, 0xf4, 0x75, 5]);
+                self.give_up(PARITY); // for NaN
+                self.code.extend([0x75, 5]); // JNE for all but two that are the same or both zero
                 self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 1);
                 self.code.extend([0xeb, 4]);
                 self.sse(scalar, false, if max { 0x0f5f } else { 0x0f5d }, 0, 1);
@@ -521,7 +573,7 @@ impl Block {
                 self.sse(0x66, false, 0x0f76, 1, 0); // PCMPEQD
                 self.sse(0, false, 0x0f50, RAX, 1);
                 self.rr(false, 0x85, RAX, RAX);
-                self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+                self.give_up(NOT_EQUAL);
             }
             Op::FsqrtScalar => {
                 self.number_of(0, n, f);
@@ -553,7 +605,7 @@ impl Block {
                 if bit(word, 16) && long {
                     // The upper half of these does not fit the host's instruction.
                     self.rr(true, 0x85, from, from);
-                    self.code.extend([0x79, 1, 0xf4]); // JNS and HLT
+                    self.give_up(NEGATIVE);
                 } else if bit(word, 16) {
                     self.mov(false, RAX, from);
                     (from, long) = (RAX, true);
@@ -572,15 +624,15 @@ impl Block {
                 // What the host gives for all that does not fit.
                 self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
                 self.rr(long, 0x3b, RAX, RCX);
-                self.code.extend([0x75, 1, 0xf4]); // JNE and HLT
+                self.give_up(EQUAL);
                 let to = self.result(d);
                 self.mov(true, to, RAX);
                 return;
             }
             Op::FrintScalar => {
                 self.number_of(0, n, f);
-                // Even, up, down, zero, and twice the mode of FPCR, which is even. Only FRINTX says that it was not exact.
-                let mode = [8, 10, 9, 11, 0, 0, 0, 8][bits(word, 15, 3) as usize];
+                // Even, up, down, zero, and twice the mode of FPCR. Only FRINTX says that it was not exact.
+                let mode = [8, 10, 9, 11, 0, 0, 4, 12][bits(word, 15, 3) as usize];
                 self.round(f, 0, 0, mode);
                 self.check_number(f);
             }
@@ -597,7 +649,7 @@ impl Block {
                 );
                 if wide && unsigned {
                     self.rr(true, 0x85, RAX, RAX);
-                    self.code.extend([0x79, 1, 0xf4]); // JNS and HLT
+                    self.give_up(NEGATIVE);
                 }
                 self.sse(scalar, true, 0x0f2a, 0, RAX);
                 if !bit(word, 28) {
@@ -661,7 +713,7 @@ impl Block {
         self.only(size, 0);
     }
 
-    /// ROUNDSS and ROUNDSD. `mode` is 0 for even, 1 down, 2 up and 3 zero, and 8 more without the flag for an inexact result.
+    /// ROUNDSS and ROUNDSD. `mode` is 0 for even, 1 down, 2 up, 3 zero and 4 as MXCSR says, and 8 more without the flag for an inexact result.
     fn round(&mut self, f: Format, to: Reg, from: Reg, mode: u8) {
         self.code.extend([0x66, 0x0f, 0x3a, if f == Double { 0x0b } else { 0x0a }]);
         self.code.extend([0xc0 | to << 3 | from, mode]);
@@ -679,17 +731,17 @@ impl Block {
             // The number 2^63, below which are all that are neither negative nor too large.
             self.number(RCX, if wide { 0x43e0 << 48 } else { 0x5f00 << 16 });
             self.rr(wide, 0x3b, RAX, RCX);
-            self.code.extend([0x72, 1, 0xf4]); // JB and HLT
+            self.give_up(NOT_BELOW);
         }
         self.sse(scalar, long || unsigned, 0x0f2c, RAX, 1);
         if !unsigned {
             self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
             self.rr(long, 0x3b, RAX, RCX);
-            self.code.extend([0x75, 1, 0xf4]); // JNE and HLT
+            self.give_up(EQUAL);
         } else if !long {
             self.mov(true, RCX, RAX);
             self.shift(true, 5, RCX, 32);
-            self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+            self.give_up(NOT_EQUAL);
         }
         // For the flag of an inexact result.
         self.sse(scalar, true, 0x0f2c, RDX, 0);
@@ -751,7 +803,7 @@ impl Block {
                 self.byte(3);
                 self.sse(0, false, 0x0f50, RAX, 2);
                 self.rr(false, 0x85, RAX, RAX);
-                self.code.extend([0x74, 1, 0xf4]); // JE and HLT
+                self.give_up(NOT_EQUAL);
                 // The host takes the second of two zeros, so it is asked for both.
                 let opcode = if max { 0x0f5f } else { 0x0f5d };
                 self.sse(0, false, 0x0f28, 2, 1);
@@ -765,5 +817,7 @@ impl Block {
             _ => self.sse(vector, false, 0x0f59, 0, 1),
         }
         self.check_vector(f);
+        // Zero less zero is negative when numbers are rounded down.
+        self.only(size, 0);
     }
 }
