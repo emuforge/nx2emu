@@ -148,6 +148,11 @@ pub enum Hold {
         /// The value.
         value: u32,
     },
+    /// The card copies a command list that it wrote: read when it has reached this tick.
+    List {
+        /// The renderer's number for it.
+        tick: u64,
+    },
 }
 
 impl fmt::Display for Hold {
@@ -162,6 +167,7 @@ impl fmt::Display for Hold {
                 write!(f, "waits for the value at {at:#x} {how} {payload:#x}")
             }
             Self::Syncpoint { id, value } => write!(f, "waits for syncpoint {id} at {value}"),
+            Self::List { tick } => write!(f, "waits for a command list, the card's tick {tick}"),
         }
     }
 }
@@ -734,7 +740,7 @@ impl Context<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use nx2_mem::PhysicalMemory;
@@ -749,7 +755,7 @@ mod tests {
     use crate::null::{Call, NullRenderer};
 
     /// Graphics addresses are 0x10_0000 above memory.
-    const AT: u32 = 0x10_0000;
+    pub(crate) const AT: u32 = 0x10_0000;
 
     fn with_calls() -> (Gpu, Arc<Mutex<Vec<Call>>>) {
         let physical = PhysicalMemory::new(0x10_0000);
@@ -774,7 +780,7 @@ mod tests {
     }
 
     /// A header that counts up, and its values.
-    fn send(subchannel: u32, method: u32, values: &[u32]) -> Vec<u32> {
+    pub(crate) fn send(subchannel: u32, method: u32, values: &[u32]) -> Vec<u32> {
         let header = 1 << 29 | (values.len() as u32) << 16 | subchannel << 13 | method;
         [&[header], values].concat()
     }
@@ -786,7 +792,7 @@ mod tests {
     }
 
     /// Queues lists, each as an entry whose words are copied. They are in memory too.
-    fn submit(gpu: &mut Gpu, channel: i32, lists: &[(u32, Vec<u32>)]) {
+    pub(crate) fn submit(gpu: &mut Gpu, channel: i32, lists: &[(u32, Vec<u32>)]) {
         let mut submit = Submit { channel, ..Submit::default() };
         for (at, words) in lists {
             submit.entries.push((words.len() as u64) << 42 | u64::from(*at));
@@ -798,20 +804,20 @@ mod tests {
         gpu.run();
     }
 
-    fn list(gpu: &mut Gpu, channel: i32, parts: &[Vec<u32>]) {
+    pub(crate) fn list(gpu: &mut Gpu, channel: i32, parts: &[Vec<u32>]) {
         submit(gpu, channel, &[(AT + channel as u32 * 0x8000, parts.concat())]);
     }
 
-    fn word(gpu: &Gpu, at: u64) -> u32 {
+    pub(crate) fn word(gpu: &Gpu, at: u64) -> u32 {
         gpu.shared.memory.physical.read(PAddr(at))
     }
 
-    fn bind() -> Vec<u32> {
+    pub(crate) fn bind() -> Vec<u32> {
         send(0, 0, &[0xc797])
     }
 
     /// `SEMAPHORED` of the channel's own class: 1 waits for a value, 2 writes it, 4 waits until it is reached.
-    fn semaphore(at: u32, value: u32, operation: u32) -> Vec<u32> {
+    pub(crate) fn semaphore(at: u32, value: u32, operation: u32) -> Vec<u32> {
         send(0, 4, &[0, AT + at, value, operation])
     }
 

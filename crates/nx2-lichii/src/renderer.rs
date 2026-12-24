@@ -30,7 +30,9 @@ use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
-use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
+use crate::buffer_cache::nx2::{
+    nx2_is_gpu_written, nx2_mark_command_list_page, nx2_may_be_gpu_written,
+};
 use crate::cache_types::{DAddr, GPUVAddr};
 use crate::common::settings;
 use crate::framebuffer_config::{
@@ -882,6 +884,10 @@ impl Renderer for VulkanRenderer {
         past_sync: bool,
         pending_tick: Option<&mut u64>,
     ) -> GpuWrittenList {
+        if !nx2_is_gpu_written(addr) {
+            return GpuWrittenList::Synced;
+        }
+        nx2_mark_command_list_page(addr);
         self.inner().renderer.rasterizer.read_gpu_written_command_list(
             addr,
             out,

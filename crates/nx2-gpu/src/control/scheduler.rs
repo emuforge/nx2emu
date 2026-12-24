@@ -32,6 +32,7 @@ impl Context<'_> {
                 Fence { id, value }.reached(self.shared.syncpoints.value(id))
             }
             Some(Hold::Memory { .. }) => self.can_resume_acquire(),
+            Some(Hold::List { tick }) => self.shared.renderer.is_gpu_tick_done(tick),
         }
     }
 }

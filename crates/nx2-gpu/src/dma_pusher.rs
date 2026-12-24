@@ -4,10 +4,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// This is the way with the graphics thread unsplit (`EDEN_NX2_SPLIT=0`) and accurate reads (`use_safe` of `Step`). What
-// only the split has is left out: words that the card wrote are not copied early (`ReadGpuWrittenCommands`,
-// `FlushGpuWrittenCommands`, `TakeGpuWrittenListWords`), as `SafeRead` writes them back. `signal_sync` is left out too:
-// only the setting `sync_memory_operations` sets it, which is off.
+// This is the way with the graphics thread unsplit (`EDEN_NX2_SPLIT=0`), but for the lists that the card writes, which are
+// read as with the split ([`crate::gpu_written_lists`]). `signal_sync` is left out: only the setting
+// `sync_memory_operations` sets it, which is off.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -16,10 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nx2_types::Fence;
 
-use crate::cache_types::CacheType;
 use crate::classes::Class;
 use crate::engines::puller::Subchannel;
 use crate::gpu::{Context, Hold, MACRO_REGISTERS_START};
+use crate::gpu_written_lists::ListWords;
 use crate::log;
 use crate::memory_manager::{GPUVAddr, MemoryManager};
 use crate::nx2_fast_draw::{self, Reason};
@@ -295,6 +294,13 @@ impl Context<'_> {
         if self.channel.dma_pusher.dma_pushbuffer.is_empty() {
             return false;
         }
+        // The entry behind it is read again from its start, and what was copied for it is there now.
+        if let Some(Hold::List { tick }) = self.channel.hold {
+            if !self.shared.renderer.is_gpu_tick_done(tick) {
+                return false;
+            }
+            self.channel.hold = None;
+        }
         // Only a resume counts, and whether it was one shows in the count.
         let before = self.channel.dma_pusher.suspensions.load(Ordering::Acquire);
         if !self.has_reached_syncpoints() || !self.resume_acquire() {
@@ -419,11 +425,9 @@ impl Context<'_> {
             })
     }
 
-    /// `IsMemoryDirty` of an entry. One that is not written after Lichii's was asked for all of it when the lists waited.
+    /// `IsMemoryDirty` of an entry, for a renderer that is not written after Lichii's: it was asked for all of it when the
+    /// lists waited.
     fn is_entry_dirty(&mut self, address: GPUVAddr, size: usize) -> bool {
-        if self.shared.renderer.is_rasterizer() {
-            return self.is_memory_dirty(address, size, CacheType::ALL);
-        }
         self.shared.is_in(self.channel.space, address, size, &self.channel.dma_pusher.newer)
     }
 
@@ -434,7 +438,6 @@ impl Context<'_> {
         let resume_offset = pusher.command_resume_offset;
         let Some(command_list) = pusher.dma_pushbuffer.front() else { return false };
         if resume_offset == 0 {
-            self.shared.counts.words += size as u64;
             let state = &pusher.dma_state;
             let park_call = state.method_count != 0
                 && state.method < MACRO_REGISTERS_START as u32
@@ -444,15 +447,12 @@ impl Context<'_> {
             if park_call || !pusher.parked_methods.is_empty() {
                 pusher.resolve_split_method(address, park_call);
             }
-            if pusher.dma_state.method_count != 0 {
-                self.shared.counts.carried += 1;
-                self.shared.counts.carried_apart += u64::from(address != pusher.split_method_end);
-            }
         }
 
         // Resume and GPU-written entries need live words, even after a flush cleared dirty state.
         let gpu_written = self.is_gpu_written_commands(address, size * 4);
-        let is_dirty = self.is_entry_dirty(address, size * 4);
+        let is_rasterizer = self.shared.renderer.is_rasterizer();
+        let is_dirty = !is_rasterizer && self.is_entry_dirty(address, size * 4);
         let pusher = &mut self.channel.dma_pusher;
         let suspensions = pusher.suspensions.load(Ordering::Acquire);
         let Some(command_list) = pusher.dma_pushbuffer.front_mut() else { return false };
@@ -462,7 +462,7 @@ impl Context<'_> {
             .get(subindex)
             .map(|offset| *offset as usize)
             .filter(|offset| offset + size <= command_list.submitted_words.len());
-        let submitted = offset.filter(|_| {
+        let mut submitted = offset.filter(|_| {
             command_list.snapshot_suspensions & 1 == 0
                 && command_list.snapshot_suspensions == suspensions
                 && resume_offset == 0
@@ -471,27 +471,63 @@ impl Context<'_> {
                 && !is_dirty
         });
 
-        let processed = if let Some(offset) = submitted {
-            let words = std::mem::take(&mut command_list.submitted_words);
-            let processed = self.process_commands(&words[offset..offset + size]);
-            if let Some(list) = self.channel.dma_pusher.dma_pushbuffer.front_mut() {
-                list.submitted_words = words;
-            }
-            processed
-        } else {
-            // `SafeRead`.
-            let words = if self.shared.renderer.is_rasterizer() || is_dirty {
-                self.read_words(address, size)
-            } else {
-                let mut bytes = vec![0; size * 4];
-                self.read_block_unsafe(address, &mut bytes).then(|| trace::words(&bytes))
-            };
-            match words {
-                Some(words) => self.process_commands(&words[resume_offset.min(size)..]),
-                None => {
-                    self.shared.unknown("a command list where nothing is mapped".into());
-                    0
+        let is_image_written =
+            is_rasterizer && self.flush_cached_commands(address, size * 4, submitted.is_none());
+        if is_image_written {
+            submitted = None;
+        }
+
+        // `None`: they are in the snapshot.
+        let words = if submitted.is_some() {
+            None
+        } else if is_rasterizer && gpu_written && !is_image_written {
+            match self.read_gpu_written_commands(address, size) {
+                ListWords::Words(words) => Some(words),
+                ListWords::Unmapped => Some(Vec::new()),
+                ListWords::Later(tick) => {
+                    self.channel.hold = Some(Hold::List { tick });
+                    // `Shared::finish` waits for it.
+                    self.shared.busy = true;
+                    if resume_offset == 0 {
+                        // `step` counts it again.
+                        self.shared.counts.submits -= u64::from(subindex == 0);
+                        self.shared.counts.entries -= 1;
+                    }
+                    return false;
                 }
+            }
+        } else if is_dirty {
+            Some(self.read_words(address, size).unwrap_or_default())
+        } else {
+            let mut bytes = vec![0; size * 4];
+            let is_mapped = self.read_block_unsafe(address, &mut bytes);
+            Some(if is_mapped { trace::words(&bytes) } else { Vec::new() })
+        };
+
+        let pusher = &mut self.channel.dma_pusher;
+        if resume_offset == 0 {
+            let counts = &mut self.shared.counts;
+            counts.words += size as u64;
+            if pusher.dma_state.method_count != 0 {
+                counts.carried += 1;
+                counts.carried_apart += u64::from(address != pusher.split_method_end);
+            }
+        }
+        let processed = match (submitted, words) {
+            (_, Some(words)) if words.is_empty() => {
+                self.shared.unknown("a command list where nothing is mapped".into());
+                0
+            }
+            (_, Some(words)) => self.process_commands(&words[resume_offset.min(size)..]),
+            (offset, None) => {
+                let Some(list) = pusher.dma_pushbuffer.front_mut() else { return false };
+                let words = std::mem::take(&mut list.submitted_words);
+                let offset = offset.unwrap_or_default();
+                let processed = self.process_commands(&words[offset..offset + size]);
+                if let Some(list) = self.channel.dma_pusher.dma_pushbuffer.front_mut() {
+                    list.submitted_words = words;
+                }
+                processed
             }
         };
 
