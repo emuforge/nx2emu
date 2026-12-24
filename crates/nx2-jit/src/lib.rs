@@ -1,9 +1,11 @@
 //! The x86-64 recompiler for the console's processor. It does the same as
-//! [`nx2_cpu::Interpreter`], which it is tested against.
+//! [`nx2_cpu::Interpreter`], which it is tested against. [`macros`] has the one for the graphics processor's macros.
 //!
-//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`]. It is for Linux on x86-64, and elsewhere [`Jit::new`]
-//! gives nothing.
+//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`] and [`macros::Program`]. It is for Linux on x86-64, and
+//! elsewhere [`Jit::new`] and [`macros::Program::new`] give nothing.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod assembler;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod cache;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -12,6 +14,7 @@ mod check;
 mod core;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fault;
+pub mod macros;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

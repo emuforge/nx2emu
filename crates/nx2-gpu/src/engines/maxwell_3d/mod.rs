@@ -268,7 +268,7 @@ const fn bind_group(method: usize) -> Option<usize> {
     }
 }
 
-const fn is_method_executable(method: usize) -> bool {
+pub(crate) const fn is_method_executable(method: usize) -> bool {
     if method >= MACRO_REGISTERS_START || bind_group(method).is_some() {
         return true;
     }

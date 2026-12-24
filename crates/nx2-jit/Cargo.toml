@@ -1,6 +1,6 @@
 [package]
 name = "nx2-jit"
-description = "The x86-64 recompiler for the console's processor"
+description = "The x86-64 recompilers for the console's processor and for macros"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1480,6 +1480,7 @@ name = "nx2-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "nx2-jit",
  "nx2-mem",
  "nx2-types",
  "rustix 1.1.7",

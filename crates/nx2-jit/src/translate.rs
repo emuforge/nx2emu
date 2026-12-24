@@ -11,10 +11,12 @@ pub use integer::structure_size;
 pub use vector::operands;
 
 use std::mem::offset_of;
+use std::ops::{Deref, DerefMut};
 
 use nx2_cpu::{Op, ThreadContext, decode};
 
 use crate::Counts;
+use crate::assembler::{Address, Assembler, RAX, RCX, RDX, Reg};
 use crate::core::Core;
 use crate::fault::Stopped;
 use crate::trace::{Step, Trace, jump, reads_flags, writes_flags};
@@ -315,11 +317,6 @@ pub fn host_can() -> bool {
         && is_x86_feature_detected!("pclmulqdq")
 }
 
-/// A host register by its number.
-type Reg = u8;
-const RAX: Reg = 0;
-const RCX: Reg = 1;
-const RDX: Reg = 2;
 /// Guest memory, and [`ADDRESS_BITS`] more: the view starts at a page, so the low six bits are a count for SHRX.
 const RSI: Reg = 6;
 /// The guest's context.
@@ -376,16 +373,9 @@ struct Used {
     vectors: (u32, u32),
 }
 
-#[derive(Clone, Copy)]
-struct Address {
-    base: Reg,
-    index: Option<(Reg, u8)>,
-    offset: i32,
-}
-
 struct Block {
     /// What is being written, and what was written before when that is the far code.
-    code: Vec<u8>,
+    asm: Assembler,
     near: Option<Vec<u8>>,
     around: Around,
     held: Registers,
@@ -490,7 +480,7 @@ pub fn translate(trace: &Trace, first_link: u32, around: Around) -> Translated {
         .collect();
     let again = block.again.map(|again| (again.link as u32, again.head));
     let code = block.near.expect("the body ends in the far code");
-    Translated { code, far: block.code, links, again, places: block.places }
+    Translated { code, far: block.asm.code, links, again, places: block.places }
 }
 
 /// Whether the block's end goes to its start.
@@ -622,10 +612,23 @@ pub fn shared() -> Shared {
 /// ADD RDI, -[`AHEAD`]: the start of the context, for a function.
 const CONTEXT: [u8; 4] = [0x48, 0x83, 0xc7, 0x80];
 
+impl Deref for Block {
+    type Target = Assembler;
+    fn deref(&self) -> &Assembler {
+        &self.asm
+    }
+}
+
+impl DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut Assembler {
+        &mut self.asm
+    }
+}
+
 impl Block {
     fn new(trace: &Trace, around: Around) -> Self {
         Self {
-            code: Vec::with_capacity(trace.steps.len() * 32 + 64),
+            asm: Assembler { code: Vec::with_capacity(trace.steps.len() * 32 + 64) },
             near: None,
             around,
             held: Registers::default(),
@@ -666,7 +669,8 @@ impl Block {
 
     /// Takes the block's instructions from those that may still be done. Gives the end of the jump for when there are too few.
     fn count(&mut self) -> i64 {
-        self.ri(false, 5, RBP, self.length as i32);
+        let length = self.length as i32;
+        self.ri(false, 5, RBP, length);
         self.code.extend([0x0f, 0x88, 0, 0, 0, 0]); // JS
         self.here()
     }
@@ -688,7 +692,7 @@ impl Block {
     fn arrive(&mut self, from: i64) {
         let distance = (self.here() - from) as i32;
         // All of them are in the body.
-        let code = self.near.as_mut().unwrap_or(&mut self.code);
+        let code = self.near.as_mut().unwrap_or(&mut self.asm.code);
         let from = from as usize;
         code[from - 4..from].copy_from_slice(&distance.to_le_bytes());
     }
@@ -868,136 +872,6 @@ impl Block {
             left: self.length - self.now - 1,
             returns: self.returns,
         });
-    }
-
-    fn byte(&mut self, byte: u8) {
-        self.code.push(byte);
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    /// The prefixes and the opcode. `opcode` has 0x0f in its second byte when it is one of those.
-    fn opcode(
-        &mut self,
-        prefix: u8,
-        wide: bool,
-        opcode: u32,
-        reg: Reg,
-        index: Reg,
-        base: Reg,
-        byte: bool,
-    ) {
-        if prefix != 0 {
-            self.byte(prefix);
-        }
-        let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3;
-        if rex != 0x40 || byte {
-            self.byte(rex);
-        }
-        if opcode > 0xff {
-            self.byte((opcode >> 8) as u8);
-        }
-        self.byte(opcode as u8);
-    }
-
-    /// An instruction with two registers.
-    fn rr(&mut self, wide: bool, opcode: u32, reg: Reg, rm: Reg) {
-        self.opcode(0, wide, opcode, reg, 0, rm, false);
-        self.byte(0xc0 | (reg & 7) << 3 | rm & 7);
-    }
-
-    fn at(&mut self, reg: Reg, address: Address) {
-        let Address { base, index, offset } = address;
-        let mode = match offset {
-            0 if base & 7 != 5 => 0,
-            -128..=127 => 0x40,
-            _ => 0x80,
-        };
-        if index.is_some() || base & 7 == 4 {
-            self.byte(mode | (reg & 7) << 3 | 4);
-            let (index, scale) = index.unwrap_or((4, 0));
-            self.byte(scale << 6 | (index & 7) << 3 | base & 7);
-        } else {
-            self.byte(mode | (reg & 7) << 3 | base & 7);
-        }
-        match mode {
-            0 => {}
-            0x40 => self.byte(offset as u8),
-            _ => self.code.extend(offset.to_le_bytes()),
-        }
-    }
-
-    /// An instruction with a register and memory.
-    fn rm(&mut self, prefix: u8, wide: bool, opcode: u32, reg: Reg, address: Address, byte: bool) {
-        let index = address.index.map_or(0, |(index, _)| index);
-        self.opcode(prefix, wide, opcode, reg, index, address.base, byte);
-        self.at(reg, address);
-    }
-
-    /// An instruction with a register and a number: 0 is ADD, 1 OR, 4 AND, 5 SUB, 6 XOR and 7 CMP.
-    fn ri(&mut self, wide: bool, kind: u8, rm: Reg, value: i32) {
-        let short = i8::try_from(value).is_ok();
-        self.opcode(0, wide, if short { 0x83 } else { 0x81 }, 0, 0, rm, false);
-        self.byte(0xc0 | kind << 3 | rm & 7);
-        if short {
-            self.byte(value as u8);
-        } else {
-            self.code.extend(value.to_le_bytes());
-        }
-    }
-
-    /// 0 is ROL, 1 ROR, 4 SHL, 5 SHR and 7 SAR.
-    fn shift(&mut self, wide: bool, kind: u8, rm: Reg, by: u32) {
-        if by != 0 {
-            self.opcode(0, wide, 0xc1, 0, 0, rm, false);
-            self.byte(0xc0 | kind << 3 | rm & 7);
-            self.byte(by as u8);
-        }
-    }
-
-    /// BMI2's shifts by a register: they leave the flags alone. `prefix` is 1 for SHLX, 3 for SHRX and 2 for SARX.
-    fn shift_by(&mut self, wide: bool, prefix: u8, to: Reg, from: Reg, by: Reg) {
-        self.vex(wide, prefix, 2, to, from, by);
-        self.byte(0xf7);
-        self.byte(0xc0 | (to & 7) << 3 | from & 7);
-    }
-
-    fn vex(&mut self, wide: bool, prefix: u8, map: u8, reg: Reg, rm: Reg, other: Reg) {
-        self.byte(0xc4);
-        self.byte((!reg >> 3 & 1) << 7 | 1 << 6 | (!rm >> 3 & 1) << 5 | map);
-        self.byte(u8::from(wide) << 7 | (!other & 15) << 3 | prefix);
-    }
-
-    /// RORX: it leaves the flags alone.
-    fn rotate(&mut self, wide: bool, to: Reg, from: Reg, by: u32) {
-        self.vex(wide, 3, 3, to, from, 0);
-        self.byte(0xf0);
-        self.byte(0xc0 | (to & 7) << 3 | from & 7);
-        self.byte(by as u8);
-    }
-
-    fn mov(&mut self, wide: bool, to: Reg, from: Reg) {
-        // A move of 32 bits clears the others.
-        if to != from || !wide {
-            self.rr(wide, 0x8b, to, from);
-        }
-    }
-
-    fn number(&mut self, to: Reg, value: u64) {
-        if let Ok(low) = u32::try_from(value) {
-            self.opcode(0, false, 0xb8 | u32::from(to & 7), 0, 0, to, false);
-            self.code.extend(low.to_le_bytes());
-        } else if let Ok(low) = i32::try_from(value.cast_signed()) {
-            self.opcode(0, true, 0xc7, 0, 0, to, false);
-            self.byte(0xc0 | to & 7);
-            self.code.extend(low.to_le_bytes());
-        } else {
-            self.opcode(0, true, 0xb8 | u32::from(to & 7), 0, 0, to, false);
-            self.code.extend(value.to_le_bytes());
-        }
-    }
-
-    fn lea(&mut self, wide: bool, to: Reg, address: Address) {
-        self.rm(0, wide, 0x8d, to, address, false);
     }
 
     /// The context at this many bytes from its start.

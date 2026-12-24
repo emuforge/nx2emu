@@ -34,6 +34,8 @@ use crate::space::{Memory, SYNCPOINT_PAGE, Space};
 use crate::state::{GpuMemory, Source, State, groups};
 use crate::trace::{Submit, words};
 
+/// `SET_REPORT_SEMAPHORE_EXECUTE` and the like of the 3D and the compute class: a release with 64 bits.
+pub(crate) const REPORT_SEMAPHORE_EXECUTE: usize = 0x5a;
 /// `MacroRegistersStart`: methods from here on are macros.
 pub(crate) const MACRO_REGISTERS_START: usize = 0xe00;
 
@@ -603,7 +605,7 @@ impl Gpu {
                 let one = CODE_WORDS + 2 + STARTS;
                 size(one * 8)?;
                 for (macros, all) in self.shared.macros.iter_mut().zip(all.chunks_exact(one)) {
-                    (0..CODE_WORDS).for_each(|at| _ = macros.code.set(at, all[at]));
+                    (0..CODE_WORDS).for_each(|at| _ = macros.set(at, all[at]));
                     macros.positions.copy_from_slice(&all[CODE_WORDS + 2..]);
                 }
             }
@@ -735,8 +737,6 @@ impl Context<'_> {
 
     /// Says so when a method is not in the class's header, or is one that Lichii only stores.
     pub(crate) fn named(&mut self, class: Class, method: usize) {
-        /// `SET_REPORT_SEMAPHORE_EXECUTE` and the like of the 3D and the compute class: a release with 64 bits.
-        const REPORT_SEMAPHORE_EXECUTE: usize = 0x5a;
         if method == REPORT_SEMAPHORE_EXECUTE && matches!(class, Class::Threed | Class::Compute) {
             self.shared.missing("semaphores that the methods 0x56 to 0x5a release");
         }
@@ -970,6 +970,39 @@ pub(crate) mod tests {
         let counts = gpu.shared.counts;
         assert_eq!((counts.macros, counts.macro_methods, counts.draws), (1, 2, 1));
         assert_eq!(gpu.shared.unknown.keys().next().map(String::as_str), None);
+    }
+
+    #[test]
+    fn code_that_a_macro_loads_is_for_the_next_call() {
+        // Its parameters are where code goes, and three words of it. It sends the number of vertices behind them.
+        let load = |method, imm, out, end| Make {
+            end,
+            lanes: [(0, 24, 24, 24, method), (0, 24, 24, 24, imm)],
+            out: [(5, out), (0, 0)],
+            ..IDLE
+        };
+        let count = |value| load(0x35e, value, 6, false);
+        let first = [0x45, 0x46, 0x46, 0x46].map(|method| load(method, 0, 3, false));
+        let last = [Make { end: true, ..count(1) }, IDLE];
+        let code: Vec<u32> = first.into_iter().chain(last).flat_map(|it| it.words()).collect();
+        let put = |start: u32, code: &[u32]| {
+            [&[5 << 29 | (code.len() as u32 + 1) << 16 | 0x45, start], code].concat()
+        };
+        let changed = Make { end: true, ..count(2) }.words();
+        let call = [&[5 << 29 | 4 << 16 | 0xe00, 4][..], &changed].concat();
+        for is_compiled in [true, false] {
+            let mut gpu = gpu();
+            if !is_compiled {
+                gpu.shared.macros[0].never_compile();
+            }
+            let vertices = |gpu: &Gpu| gpu.channels[&1].engines.registers(Class::Threed)[0x35e];
+            list(&mut gpu, 1, &[bind(), put(0, &code), send(0, 0x47, &[0, 0])]);
+            for expected in [1, 2, 2] {
+                list(&mut gpu, 1, std::slice::from_ref(&call));
+                assert_eq!(vertices(&gpu), expected);
+            }
+            assert_eq!(gpu.shared.unknown.keys().next().map(String::as_str), None);
+        }
     }
 
     #[test]

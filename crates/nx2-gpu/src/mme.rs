@@ -1,36 +1,41 @@
 //! The macro engine of Turing and later: small programs that turn a few parameters into many methods.
 //!
 //! An instruction has 96 bits: two operations on 24 registers, and two outputs. What they do is from Mesa's simulator
-//! (`mme_tu104_sim.c`, MIT), as Lichii has it (`macro_turing.h`).
+//! (`mme_tu104_sim.c`, MIT), as Lichii has it (`macro_turing.h`). [`nx2_jit::macros`] takes them apart and compiles them;
+//! this is the interpreter, for hosts that nothing is compiled for, and for tests. As in compiled code, a register that a
+//! macro did not write is 0.
+
+use nx2_jit::macros::Instruction;
+pub use nx2_jit::macros::{Error, Host, Registers};
 
 /// Words of macro code that fit in its memory.
 pub const CODE_WORDS: usize = 0x8000;
 /// Words of the memory that macros keep values in.
 pub const DATA_WORDS: usize = 0xc00;
-/// Instructions of one call. More is taken for a loop without an end.
-const LONGEST: u32 = 1_000_000;
-
-/// What a macro reaches outside of itself.
-pub trait Host {
-    /// The value of a register of the class.
-    fn read(&mut self, method: u32) -> u32;
-    /// Writes a method. It can add to the end of `fifo`, which the macro reads its parameters from, and change `data`. `false`
-    /// for a method that a macro cannot write, which ends it.
-    fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]) -> bool;
-}
 
 /// The code of macros. Each instruction is taken apart once, when it runs first.
 #[derive(Default)]
 pub struct Code {
     words: Vec<u32>,
     steps: Vec<Step>,
+    /// Of the last call.
+    pub(crate) effects: Effects,
 }
 
 impl Code {
     /// Room for `count` words, which are 0.
     #[must_use]
     pub fn new(count: usize) -> Self {
-        Self { words: vec![0; count], steps: vec![Step::default(); count / 3] }
+        Self {
+            words: vec![0; count],
+            steps: vec![Step::default(); count / 3],
+            effects: Effects::default(),
+        }
+    }
+
+    /// The instructions, for [`nx2_jit::macros::Program::new`].
+    pub(crate) fn instructions(&self) -> Vec<Instruction> {
+        self.words.as_chunks::<3>().0.iter().map(|words| Instruction::new(*words)).collect()
     }
 
     /// Changes a word. `false` when there is no such word.
@@ -41,62 +46,6 @@ impl Code {
             step.is_ready = false;
         }
         true
-    }
-}
-
-/// The fields of an instruction.
-struct Fields {
-    end: bool,
-    mode: u32,
-    predicate: u32,
-    op: [u32; 2],
-    to: [u32; 2],
-    a: [u32; 2],
-    b: [u32; 2],
-    imm: [u32; 2],
-    method: [u32; 2],
-    emit: [u32; 2],
-}
-
-impl Fields {
-    /// Of three words as they were loaded: the first has the highest bits.
-    fn new(words: [u32; 3]) -> Self {
-        let bits = u128::from(words[2]) | u128::from(words[1]) << 32 | u128::from(words[0]) << 64;
-        let field = |low: u32, count: u32| (bits >> low) as u32 & ((1 << count) - 1);
-        Self {
-            end: field(0, 1) == 1,
-            mode: field(1, 4),
-            predicate: field(5, 5),
-            op: [field(10, 5), field(46, 5)],
-            to: [field(15, 5), field(51, 5)],
-            a: [field(20, 5), field(56, 5)],
-            b: [field(25, 5), field(61, 5)],
-            imm: [field(30, 16), field(66, 16)],
-            method: [field(82, 3), field(89, 3)],
-            emit: [field(85, 4), field(92, 4)],
-        }
-    }
-
-    /// Whether it takes the next parameter as its load `i`.
-    fn loads(&self, i: u32) -> bool {
-        let (register, output) = (28 + i, 3 + i);
-        self.predicate == register
-            || self.a.contains(&register)
-            || self.b.contains(&register)
-            || self.method.contains(&output)
-            || self.emit.contains(&output)
-    }
-
-    /// Which of the two operations and two outputs happen, one bit each.
-    fn mask(&self, predicate: bool) -> u32 {
-        const MODES: [&[u8; 4]; 16] = [
-            b"UUUU", b"TTTT", b"FFFF", b"TTUU", b"FFUU", b"TFUU", b"TUUU", b"FUUU", b"UUTT",
-            b"UUTF", b"UUTU", b"UUFT", b"UUFF", b"UUFU", b"UUUT", b"UUUF",
-        ];
-        // T is left out when the predicate is true, and F when it is false.
-        let not = if predicate { b'T' } else { b'F' };
-        let mode = MODES[self.mode as usize];
-        (0..4).filter(|i| mode[*i] != not).map(|i| 1 << i).sum()
     }
 }
 
@@ -120,10 +69,6 @@ const NOWHERE: u8 = 36;
 struct Step {
     /// What goes to the places from [`ZERO`] on.
     fixed: [u32; 8],
-    /// The registers that it may read, a bit each.
-    reads: u32,
-    /// The registers that each operation writes.
-    writes: [u32; 2],
     /// What happens when the predicate is zero, and when it is not: a bit for each operation, each output, and each operation
     /// that only sets the carry to 0.
     parts: [u8; 2],
@@ -145,15 +90,11 @@ struct Step {
 
 impl Step {
     fn new(words: [u32; 3]) -> Self {
-        let it = Fields::new(words);
+        let it = Instruction::new(words);
         let [low, high] = it.imm;
         let mut is_odd = false;
-        let mut reads = 0;
         let mut place = |from: u32, lane: u8| match from {
-            0..24 => {
-                reads |= 1 << from;
-                from as u8
-            }
+            0..24 => from as u8,
             24 => ZERO,
             25 => SIGNED + lane,
             26 => SIGNED + 1 - lane,
@@ -207,8 +148,6 @@ impl Step {
                 low >> 12,
                 high >> 12,
             ],
-            reads,
-            writes: it.to.map(|to| if to < 24 { 1 << to } else { 0 }),
             parts,
             predicate,
             op: it.op.map(|op| op as u8),
@@ -225,11 +164,34 @@ impl Step {
     }
 }
 
+/// What a call took from elsewhere than its parameters, and what it changed of the macros' memory: addresses and values in
+/// their order.
+#[derive(Default)]
+pub(crate) struct Effects {
+    pub reads_registers: bool,
+    /// It read a word that it had written itself.
+    pub rereads_data: bool,
+    pub data_reads: Vec<[u32; 2]>,
+    pub data_writes: Vec<[u32; 2]>,
+}
+
+impl Effects {
+    fn clear(&mut self) {
+        (self.reads_registers, self.rereads_data) = (false, false);
+        self.data_reads.clear();
+        self.data_writes.clear();
+    }
+
+    fn data_read(&mut self, at: u32, value: u32) {
+        self.rereads_data |= self.data_writes.iter().any(|write| write[0] == at);
+        self.data_reads.push([at, value]);
+    }
+}
+
 /// Where a macro is.
-struct Machine {
+struct Machine<'a> {
+    effects: &'a mut Effects,
     numbers: Numbers,
-    /// Which registers were written.
-    written: u32,
     carry: u32,
     /// The method of the next output, and by how much it goes up.
     method: u32,
@@ -248,34 +210,23 @@ struct Machine {
     stops: bool,
 }
 
-/// Runs the macro at instruction `start` with the parameters in `fifo`.
+/// Runs the macro at instruction `start` with the parameters in `fifo`, for up to `most` instructions.
 ///
 /// # Errors
 /// What it did that is not allowed or not known. It stops there, and what it wrote before stays.
 pub fn run(
-    code: &mut Code,
-    start: u32,
-    fifo: &mut Vec<u32>,
-    data: &mut [u32],
-    host: &mut impl Host,
-) -> Result<(), &'static str> {
-    run_for(LONGEST, code, start, fifo, data, host)
-}
-
-/// The same for up to `most` instructions.
-fn run_for(
     most: u32,
     code: &mut Code,
     start: u32,
     fifo: &mut Vec<u32>,
     data: &mut [u32],
     host: &mut impl Host,
-) -> Result<(), &'static str> {
-    let mut machine = Machine::new(start);
+) -> Result<(), Error> {
+    let Code { words, steps, effects } = code;
+    let mut machine = Machine::new(start, effects);
     for _ in 0..most {
-        let Code { words, steps } = &mut *code;
         let at = machine.pc as usize;
-        let step = steps.get_mut(at).ok_or("it leaves its code")?;
+        let step = steps.get_mut(at).ok_or(Error::OutsideCode)?;
         let words = || [words[at * 3], words[at * 3 + 1], words[at * 3 + 2]];
         if !step.is_ready {
             *step = Step::new(words());
@@ -283,20 +234,21 @@ fn run_for(
         let is_done = if machine.can(step, fifo) {
             machine.quickly(step, fifo, data, host)?
         } else {
-            machine.slowly(&Fields::new(words()), fifo, data, host)?
+            machine.slowly(&Instruction::new(words()), fifo, data, host)?
         };
         if is_done {
             return Ok(());
         }
     }
-    Err("it does not end")
+    Err(Error::StepLimit)
 }
 
-impl Machine {
-    fn new(start: u32) -> Self {
+impl<'a> Machine<'a> {
+    fn new(start: u32, effects: &'a mut Effects) -> Self {
+        effects.clear();
         Self {
+            effects,
             numbers: [0; 64],
-            written: 0,
             carry: 0,
             method: 0,
             step: 0,
@@ -312,11 +264,10 @@ impl Machine {
         }
     }
 
-    /// Whether nothing about an instruction needs a closer look: it is known, all registers that it may read were written, and
-    /// its parameters are there.
+    /// Whether nothing about an instruction needs a closer look: it is known, and its parameters are there.
     fn can(&self, it: &Step, fifo: &[u32]) -> bool {
         let taken = self.taken + it.loads.count_ones() as usize;
-        !it.is_odd && it.reads & !self.written == 0 && taken <= fifo.len()
+        !it.is_odd && taken <= fifo.len()
     }
 
     /// Runs an instruction that [`Machine::can`] is true for. Whether it was the last.
@@ -327,7 +278,7 @@ impl Machine {
         fifo: &mut Vec<u32>,
         data: &mut [u32],
         host: &mut impl Host,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, Error> {
         self.numbers[usize::from(ZERO)..][..8].copy_from_slice(&it.fixed);
         if it.loads != 0 {
             for i in 0..2 {
@@ -350,7 +301,6 @@ impl Machine {
                 let value = self.operate(it.op[lane], [x[lane], y[lane], imm], data, host)?;
                 self.numbers[usize::from(RESULT) + lane] = value;
                 self.numbers[usize::from(it.to[lane]) & 63] = value;
-                self.written |= it.writes[lane];
             } else if parts >> lane & 16 != 0 {
                 self.carry = 0;
             }
@@ -372,28 +322,27 @@ impl Machine {
     #[cold]
     fn slowly(
         &mut self,
-        it: &Fields,
+        it: &Instruction,
         fifo: &mut Vec<u32>,
         data: &mut [u32],
         host: &mut impl Host,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, Error> {
         let mut load = [0; 2];
         for i in 0..2 {
             if it.loads(i) {
-                load[i as usize] = *fifo.get(self.taken).ok_or("it needs more parameters")?;
+                load[i as usize] = *fifo.get(self.taken).ok_or(Error::FifoUnderflow)?;
                 self.taken += 1;
             }
         }
         // Both operations read the registers before either writes one.
         let get = |machine: &Self, from: u32, lane: usize| match from {
-            0..24 if machine.written >> from & 1 == 1 => Ok(machine.numbers[from as usize]),
-            0..24 => Err("it reads a register that it did not write"),
+            0..24 => Ok(machine.numbers[from as usize]),
             24 => Ok(0),
             25 => Ok(it.imm[lane] as u16 as i16 as u32),
             26 => Ok(it.imm[1 - lane] as u16 as i16 as u32),
             27 => Ok(it.imm[0] << 16 | it.imm[1]),
             28 | 29 => Ok(load[from as usize - 28]),
-            _ => Err("it reads register 30 or 31"),
+            _ => Err(Error::InvalidSource),
         };
         let mask = if it.mode == 0 { 15 } else { it.mask(get(self, it.predicate, 0)? != 0) };
         let mut operands = [(0, 0); 2];
@@ -412,12 +361,9 @@ impl Machine {
             let value = self.operate(it.op[lane] as u8, [x, y, it.imm[lane]], data, host)?;
             results[lane] = value;
             match it.to[lane] {
-                to @ 0..24 => {
-                    self.numbers[to as usize] = value;
-                    self.written |= 1 << to;
-                }
+                to @ 0..24 => self.numbers[to as usize] = value,
                 24 => {}
-                _ => return Err("it writes a register that there is not"),
+                _ => return Err(Error::InvalidDestination),
             }
         }
         let output = |from: u32| {
@@ -427,7 +373,7 @@ impl Machine {
                 5 | 6 => it.imm[from as usize - 5],
                 8 | 9 => it.imm[from as usize - 8] >> 12,
                 10 => it.imm[0] << 16 | it.imm[1],
-                _ => return Err("an output that is not known"),
+                _ => return Err(Error::InvalidOutput),
             })
         };
         for lane in 0..2 {
@@ -458,7 +404,7 @@ impl Machine {
         [x, y, imm]: [u32; 3],
         data: &mut [u32],
         host: &mut impl Host,
-    ) -> Result<u32, &'static str> {
+    ) -> Result<u32, Error> {
         let holds = |op: u8| match op {
             17 | 25 => (x as i32) < y as i32,
             18 | 26 => x < y,
@@ -490,7 +436,7 @@ impl Machine {
             5 => self.carry,
             // Waits for what was read into the parameters, which is there already.
             7 if x == 0x1000 => 0,
-            7 => return Err("an extended operation that is not known"),
+            7 => return Err(Error::UnsupportedExtended),
             8 => x.leading_zeros(),
             9 => x << (y & 31),
             10 => x >> (y & 31),
@@ -502,14 +448,17 @@ impl Machine {
             16 => {
                 let (to, count, from) = (imm >> 10 & 63, imm >> 5 & 31, imm & 31);
                 if to >= 32 {
-                    return Err("it puts bits behind the end of a word");
+                    return Err(Error::InvalidMerge);
                 }
                 let bits = (1 << count) - 1;
                 x & !(bits << to) | (y >> from & bits) << to
             }
             op @ 17..=21 => 0_u32.wrapping_sub(u32::from(holds(op))),
-            22 => host.read(x.wrapping_add(y) & 0xffff),
-            23 if self.again != 0 || imm < 2 => return Err("a loop inside a loop"),
+            22 => {
+                self.effects.reads_registers = true;
+                host.registers().get(x.wrapping_add(y) & 0xffff)
+            }
+            23 if self.again != 0 || imm < 2 => return Err(Error::InvalidLoop),
             23 => {
                 if x == 0 {
                     self.next = self.pc + imm;
@@ -535,9 +484,14 @@ impl Machine {
                 }
                 0
             }
-            30 => *data.get(x as usize).ok_or("it reads behind its data")?,
+            30 => {
+                let value = *data.get(x as usize).ok_or(Error::DataRamReadOutOfBounds)?;
+                self.effects.data_read(x, value);
+                value
+            }
             31 => {
-                *data.get_mut(x as usize).ok_or("it writes behind its data")? = y;
+                *data.get_mut(x as usize).ok_or(Error::DataRamWriteOutOfBounds)? = y;
+                self.effects.data_writes.push([x, y]);
                 0
             }
             _ => unreachable!("an operation has 5 bits"),
@@ -555,9 +509,9 @@ impl Machine {
         fifo: &mut Vec<u32>,
         data: &mut [u32],
         host: &mut impl Host,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Error> {
         if !host.write(self.method, value, fifo, data) {
-            return Err("it writes a method that it cannot");
+            return Err(Error::UnsupportedEmit);
         }
         self.method += self.step;
         Ok(())
@@ -580,7 +534,10 @@ impl Machine {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nx2_jit::macros::{Program, Unchanged};
+
     use super::*;
+    use crate::macro_memo::Memo;
 
     /// The fields of an instruction that a test needs. Registers default to 24, the zero register.
     #[derive(Clone, Copy)]
@@ -623,19 +580,106 @@ pub(crate) mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Log(Vec<(u32, u32)>);
-    impl Host for Log {
-        fn read(&mut self, method: u32) -> u32 {
-            method * 10
+    /// Registers and what was written. Of the methods, only 0x157 to 0x15c do something.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Log {
+        pub writes: Vec<(u32, u32)>,
+        /// How many others there were, which changed nothing.
+        pub unchanged: u32,
+        registers: Vec<u32>,
+        /// See [`Unchanged`].
+        methods: Vec<u8>,
+        shadow: Option<Vec<u32>>,
+    }
+
+    impl Default for Log {
+        fn default() -> Self {
+            Self {
+                writes: Vec::new(),
+                unchanged: 0,
+                registers: (0..0xe00).map(|method| method * 10).collect(),
+                methods: vec![0; 0xe00],
+                shadow: None,
+            }
         }
-        fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, _: &mut [u32]) -> bool {
-            self.0.push((method, value));
-            if method == 0x158 {
-                fifo.push(0xabc);
+    }
+
+    impl Host for Log {
+        fn registers(&self) -> Registers<'_> {
+            let shadow = self.shadow.as_deref();
+            let unchanged = Some(Unchanged { methods: &self.methods, shadow });
+            Registers { values: &self.registers, unchanged }
+        }
+
+        fn left_out(&mut self, count: u32) {
+            self.unchanged += count;
+        }
+
+        fn write(
+            &mut self,
+            method: u32,
+            value: u32,
+            fifo: &mut Vec<u32>,
+            data: &mut [u32],
+        ) -> bool {
+            let at = method as usize;
+            if at >= self.registers.len() {
+                return false;
+            }
+            let is_same = self.shadow.as_ref().is_none_or(|shadow| shadow[at] == value);
+            if self.methods[at] != 0 && self.registers[at] == value && is_same {
+                self.unchanged += 1;
+                return true;
+            }
+            self.writes.push((method, value));
+            self.registers[at] = value;
+            if let Some(shadow) = &mut self.shadow {
+                shadow[at] = value;
+            }
+            let place = data.len().min(4);
+            match method {
+                0x157 => data[..place].fill(value),
+                // The parameters move to another place.
+                0x158 => {
+                    fifo.reserve_exact(fifo.capacity() + 1);
+                    fifo.push(0xabc);
+                }
+                0x159 => self.writes.extend(data[..place].iter().map(|word| (0x159, *word))),
+                0x15c if place != 0 => data[place - 1] = value,
+                _ => {}
             }
             true
         }
+    }
+
+    type Ran = (Result<(), Error>, Log, Vec<u32>, Vec<u32>);
+
+    /// Runs a macro in the interpreter. Gives what it wrote, the parameters and the data after it.
+    fn interpret(
+        most: u32,
+        code: &mut Code,
+        start: u32,
+        fifo: &[u32],
+        data: &[u32],
+        log: &Log,
+    ) -> Ran {
+        let (mut log, mut fifo, mut data) = (log.clone(), fifo.to_vec(), data.to_vec());
+        let result = run(most, code, start, &mut fifo, &mut data, &mut log);
+        (result, log, fifo, data)
+    }
+
+    /// The same for its compiled code.
+    fn compiled(
+        most: u32,
+        code: &Program,
+        start: u32,
+        fifo: &[u32],
+        data: &[u32],
+        log: &Log,
+    ) -> Ran {
+        let (mut log, mut fifo, mut data) = (log.clone(), fifo.to_vec(), data.to_vec());
+        let result = code.run(most, start, &mut fifo, &mut data, &mut log);
+        (result, log, fifo, data)
     }
 
     fn load(instructions: impl Iterator<Item = [u32; 3]>) -> Code {
@@ -645,11 +689,15 @@ pub(crate) mod tests {
         code
     }
 
-    fn call(code: &[Make], fifo: &[u32]) -> (Result<(), &'static str>, Vec<(u32, u32)>) {
+    /// Runs a macro in all ways. They have to agree.
+    fn call(code: &[Make], fifo: &[u32]) -> (Result<(), Error>, Vec<(u32, u32)>) {
         let mut code = load(code.iter().map(|it| it.words()));
-        let mut log = Log::default();
-        let result = run(&mut code, 0, &mut fifo.to_vec(), &mut [0; 16], &mut log);
-        (result, log.0)
+        let (data, log) = ([0; 16], Log::default());
+        let ran = interpret(100_000, &mut code, 0, fifo, &data, &log);
+        if let Some(program) = Program::new(&code.instructions()) {
+            assert_eq!(compiled(100_000, &program, 0, fifo, &data, &log), ran);
+        }
+        (ran.0, ran.1.writes)
     }
 
     #[test]
@@ -662,7 +710,7 @@ pub(crate) mod tests {
             ..IDLE
         };
         assert_eq!(call(&[send, IDLE], &[7, 8]), (Ok(()), vec![(0x100, 7), (0x101, 8)]));
-        assert_eq!(call(&[send, IDLE], &[7]).0, Err("it needs more parameters"));
+        assert_eq!(call(&[send, IDLE], &[7]).0, Err(Error::FifoUnderflow));
     }
 
     #[test]
@@ -721,11 +769,11 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_not_allowed_is_an_error() {
-        assert_eq!(call(&[IDLE], &[]).0, Err("it leaves its code"));
-        let read = Make { lanes: [(0, 24, 3, 24, 0), IDLE.lanes[1]], ..IDLE };
-        assert_eq!(call(&[read], &[]).0, Err("it reads a register that it did not write"));
+        assert_eq!(call(&[IDLE], &[]).0, Err(Error::OutsideCode));
+        let read = Make { lanes: [(0, 24, 30, 24, 0), IDLE.lanes[1]], ..IDLE };
+        assert_eq!(call(&[read], &[]).0, Err(Error::InvalidSource));
         let forever = Make { lanes: [(24, 24, 24, 24, 0), IDLE.lanes[1]], ..IDLE };
-        assert_eq!(call(&[forever], &[]).0, Err("it does not end"));
+        assert_eq!(call(&[forever], &[]).0, Err(Error::StepLimit));
     }
 
     struct Random(u64);
@@ -739,75 +787,170 @@ pub(crate) mod tests {
 
         /// Mostly what a macro can do, and sometimes what it cannot.
         fn instruction(&mut self) -> [u32; 3] {
-            if self.next(40) == 0 {
+            if self.next(100) == 0 {
                 return [self.next(u32::MAX), self.next(u32::MAX), self.next(u32::MAX)];
             }
             let mode = if self.next(3) == 0 { self.next(16) } else { 0 };
-            let predicate = [24, 28, self.next(4), self.next(32)][self.next(4) as usize];
+            let predicate = [24, 28, self.next(4), self.next(4)][self.next(4) as usize];
             let lanes = std::array::from_fn(|_| {
                 let op = [0, 0, 16, 30, 31, self.next(32)][self.next(6) as usize];
-                let to = [24, self.next(4), self.next(4), self.next(26)][self.next(4) as usize];
+                let to = [24, self.next(4), self.next(4), self.next(24)][self.next(4) as usize];
                 let mut from = || {
-                    [24, 25, 24 + self.next(7), self.next(4), self.next(4)][self.next(5) as usize]
+                    [24, 25, 24 + self.next(6), self.next(4), self.next(4)][self.next(5) as usize]
                 };
-                let (a, b) = (from(), from());
-                (op, to, a, b, [self.next(20), self.next(0x10000)][self.next(2) as usize])
+                let (a, b, known) = (from(), from(), [24, 25, self.next(4)][self.next(3) as usize]);
+                let (a, b) = match op {
+                    // Mostly a place in the data, and what is known.
+                    30 | 31 => (known, b),
+                    7 => (25, 24),
+                    _ => (a, b),
+                };
+                let imm = match op {
+                    7 => 0x1000,
+                    16 => self.next(0x8000),
+                    23 => 2 + self.next(5),
+                    24 => self.next(8),
+                    // Up to four instructions back or on, or to the end of the macro.
+                    25..=29 if self.next(6) == 0 => self.next(8) << 13 | 0x1000,
+                    25..=29 => self.next(8) << 13 | self.next(9).wrapping_sub(4) & 0x1fff,
+                    _ => [self.next(16), self.next(0x1000)][self.next(2) as usize],
+                };
+                (op, to, a, b, imm)
             });
             let out = std::array::from_fn(|_| {
-                let mut output = || [0, 0, self.next(11), self.next(7)][self.next(4) as usize];
-                (output(), output())
+                let method = [0, 5, 6, self.next(7)][self.next(4) as usize];
+                (method, [0, 0, 1 + self.next(6), 8 + self.next(3)][self.next(4) as usize])
             });
-            Make { end: self.next(12) == 0, mode, predicate, lanes, out }.words()
+            Make { end: self.next(6) == 0, mode, predicate, lanes, out }.words()
         }
     }
 
+    /// Runs a macro with [`Machine::slowly`] only.
+    fn slowly(
+        most: u32,
+        words: &[[u32; 3]],
+        start: u32,
+        fifo: &[u32],
+        data: &[u32],
+        log: &Log,
+    ) -> Ran {
+        let (mut log, mut fifo, mut data) = (log.clone(), fifo.to_vec(), data.to_vec());
+        let mut effects = Effects::default();
+        let mut machine = Machine::new(start, &mut effects);
+        let mut result = Err(Error::StepLimit);
+        for _ in 0..most {
+            let Some(&words) = words.get(machine.pc as usize) else {
+                result = Err(Error::OutsideCode);
+                break;
+            };
+            let it = Instruction::new(words);
+            match machine.slowly(&it, &mut fifo, &mut data, &mut log) {
+                Ok(false) => continue,
+                Ok(true) => result = Ok(()),
+                Err(why) => result = Err(why),
+            }
+            break;
+        }
+        (result, log, fifo, data)
+    }
+
     #[test]
-    fn an_instruction_that_was_taken_apart_does_what_its_fields_say() {
+    fn interpreter_compiled_code_and_memo_do_the_same() {
         const MOST: u32 = 200;
         let mut random = Random(0x1234_5678_9abc_def1);
-        let mut ends = [0; 2];
-        for _ in 0..20_000 {
+        let (mut ends, mut memo, mut left_out) = ([0; 3], Memo::default(), 0);
+        for round in 0..20_000 {
             let count = 2 + random.next(12);
             let mut words: Vec<_> = (0..count).map(|_| random.instruction()).collect();
-            // Four registers have something, so that not every macro stops at the first.
             let first = Make { lanes: [(0, 0, 28, 25, 3), (0, 1, 25, 24, random.next(9))], ..IDLE };
             let second = Make { lanes: [(0, 2, 28, 24, 0), (0, 3, 25, 24, 0x1234)], ..IDLE };
             words.splice(0..0, [first.words(), second.words()]);
-            let parameters: Vec<u32> = (0..2 + random.next(20)).map(|_| random.next(20)).collect();
+            let start = if random.next(8) == 0 { random.next(count + 4) } else { 0 };
+            let fifo: Vec<u32> = (0..8 + random.next(40)).map(|_| random.next(16)).collect();
+            let mut log = Log::default();
+            log.registers.iter_mut().for_each(|value| *value = random.next(9));
+            log.methods.iter_mut().for_each(|is_plain| *is_plain = random.next(2) as u8);
+            log.methods[0x157..=0x15c].fill(0);
+            if random.next(2) == 0 {
+                log.shadow =
+                    Some(log.registers.iter().map(|value| value ^ random.next(2)).collect());
+            }
             let mut code = load(words.iter().copied());
-            // The second time, all of it was taken apart before.
-            for _ in 0..2 {
-                let (mut fifo, mut data, mut log) = (parameters.clone(), [7; 16], Log::default());
-                let result = run_for(MOST, &mut code, 0, &mut fifo, &mut data, &mut log);
-                let (mut slow_fifo, mut slow_data, mut slow_log) =
-                    (parameters.clone(), [7; 16], Log::default());
-                let mut machine = Machine::new(0);
-                let mut slow = Err("it does not end");
-                for _ in 0..MOST {
-                    let Some(&words) = words.get(machine.pc as usize) else {
-                        slow = Err("it leaves its code");
-                        break;
-                    };
-                    let it = Fields::new(words);
-                    match machine.slowly(&it, &mut slow_fifo, &mut slow_data, &mut slow_log) {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            slow = Ok(());
-                            break;
-                        }
-                        Err(why) => {
-                            slow = Err(why);
-                            break;
-                        }
+            let program = Program::new(&code.instructions());
+            let mut data = [7; 16];
+            // The second time, all of it was taken apart and is in the memo. Then the memo may not hold any more.
+            for time in 0..3 {
+                if time == 2 {
+                    data[random.next(16) as usize] = random.next(9);
+                }
+                let slow = slowly(MOST, &words, start, &fifo, &data, &log);
+                let ran = interpret(MOST, &mut code, start, &fifo, &data, &log);
+                assert_eq!(ran, slow, "{words:x?}");
+                if let Some(program) = &program {
+                    let ran = compiled(MOST, program, start, &fifo, &data, &log);
+                    if slow.0 == Err(Error::StepLimit) {
+                        // Compiled code looks at the limit where it jumps.
+                        assert!(ran.1.writes.starts_with(&slow.1.writes), "{words:x?}");
+                    } else {
+                        assert_eq!(ran, slow, "{words:x?}");
                     }
                 }
-                assert_eq!((result, &log.0, data), (slow, &slow_log.0, slow_data), "{words:x?}");
-                assert_eq!(fifo, slow_fifo);
-                ends[usize::from(result.is_err() && log.0.len() > 1)] += 1;
+                let (mut kept_log, mut kept_fifo, mut kept) = (log.clone(), fifo.clone(), data);
+                let result = memo.run(
+                    MOST,
+                    round,
+                    &mut code,
+                    start,
+                    &mut kept_fifo,
+                    &mut kept,
+                    &mut kept_log,
+                );
+                assert_eq!(
+                    (result, &kept_log, &kept[..]),
+                    (slow.0, &slow.1, &slow.3[..]),
+                    "{words:x?}"
+                );
+                let has_written = !slow.1.writes.is_empty();
+                ends[if slow.0.is_ok() { usize::from(has_written) } else { 2 }] += 1;
+                left_out += slow.1.unchanged;
             }
         }
-        // Many did nothing wrong, and many did something before they were stopped.
-        assert!(ends[0] > 1000 && ends[1] > 1000, "{ends:?}");
+        // Many wrote something and came to their end, and many were stopped.
+        assert!(ends[1] > 5000 && ends[2] > 5000 && left_out > 1000, "{ends:?} {left_out}");
+    }
+
+    #[test]
+    fn loads_go_on_behind_what_a_read_of_memory_added() {
+        // From native_macro_fifo.cpp of Lichii: the first parameter goes to 0x158, which adds one, and the next two out.
+        let send = |method, end| Make {
+            end,
+            lanes: [(0, 24, 24, 24, method), IDLE.lanes[1]],
+            out: [(5, 3), (0, 0)],
+            ..IDLE
+        };
+        let code = [send(0x158, false), send(0x200, true), send(0x201, false)];
+        assert_eq!(call(&code, &[2, 5]), (Ok(()), vec![(0x158, 2), (0x200, 5), (0x201, 0xabc)]));
+        let refused = [send(0x200, false), send(0xe00, true), send(0x202, false)];
+        assert_eq!(call(&refused, &[5, 6, 7]), (Err(Error::UnsupportedEmit), vec![(0x200, 5)]));
+    }
+
+    #[test]
+    fn a_kept_call_sees_the_data_at_each_of_its_writes_to_memory() {
+        // Data word 0 becomes 1 and goes to memory with 0x159, and then the same with 2.
+        let step = |value, end| Make {
+            end,
+            lanes: [(31, 24, 24, 25, value), (0, 24, 24, 24, 0x159)],
+            out: [(6, 5), (0, 0)],
+            ..IDLE
+        };
+        let mut code = load([step(1, false), step(2, true), IDLE].iter().map(|it| it.words()));
+        let mut memo = Memo::default();
+        let expected = interpret(9, &mut code, 0, &[], &[0; 4], &Log::default());
+        for _ in 0..2 {
+            let (mut log, mut data) = (Log::default(), [0; 4]);
+            memo.run(9, 0, &mut code, 0, &mut Vec::new(), &mut data, &mut log).unwrap();
+            assert_eq!(log, expected.1);
+        }
     }
 
     #[test]
@@ -823,8 +966,8 @@ pub(crate) mod tests {
             let new = send(value).words();
             new.iter().enumerate().for_each(|(at, word)| assert!(code.set(at, *word)));
             let mut log = Log::default();
-            run(&mut code, 0, &mut Vec::new(), &mut [], &mut log).unwrap();
-            assert_eq!(log.0, [(0x100, value)]);
+            run(9, &mut code, 0, &mut Vec::new(), &mut [], &mut log).unwrap();
+            assert_eq!(log.writes, [(0x100, value)]);
         }
     }
 }
