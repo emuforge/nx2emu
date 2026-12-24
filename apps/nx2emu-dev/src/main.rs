@@ -14,8 +14,9 @@ use nx2_core::{Machine, Options};
 const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
-     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N]
-                               runs it without a picture. A trace holds the game's own messages
+     nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--no-drawing]
+                               runs it without a picture. A trace holds the game's own messages. Without
+                               --no-drawing it ends at the first command list for the graphics processor
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it";
 
@@ -59,6 +60,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 machine.strict = true;
                 rest
             }
+            ["--no-drawing", rest @ ..] => {
+                machine.no_drawing = true;
+                rest
+            }
             ["--trace", "svc", rest @ ..] => {
                 machine.trace = Some(Box::new(|line| println!("{line}")));
                 rest
@@ -91,5 +96,8 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             Some(why) => format!("{why:?}"),
         }
     );
+    if let Some(left_out) = machine.left_out() {
+        eprintln!("{left_out}");
+    }
     Ok(())
 }

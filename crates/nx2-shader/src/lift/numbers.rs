@@ -1,0 +1,518 @@
+//! Floats of 16 bits, rounding other than to the nearest, special registers and shuffles.
+//!
+//! A half is worked with as a float of 32 bits, which holds each exactly. Packing one is done with integers, as Vulkan
+//! leaves the rounding of its own conversion open.
+
+use super::{Code, Error, Field, Lift, unsupported};
+use crate::Stage;
+use crate::ir::{Input, Op, Rounding, Value};
+use crate::isa::Instruction;
+
+const SIGN: u32 = 0x8000_0000;
+const INFINITY: u32 = 0x7f80_0000;
+
+impl Lift {
+    pub(super) fn with(&mut self, op: Op, value: Value, number: u32) -> Value {
+        let number = self.number(number);
+        self.emit(op, &[value, number])
+    }
+
+    fn right(&mut self, value: Value, by: u32) -> Value {
+        self.with(Op::ShiftRight { signed: false }, value, by)
+    }
+
+    /// A special register's value, or `None` for one that is not known here.
+    pub(super) fn special(&mut self, index: i64) -> Option<Value> {
+        if matches!(index, 0 | 56..=60) && !self.counts_lanes()
+            || matches!(index, 32..=39) && self.stage != Stage::Compute
+        {
+            return None;
+        }
+        let lane = self.emit(Op::Input(Input::Lane), &[]);
+        Some(match index {
+            0 => lane,
+            // All three places in the workgroup: 16, 10 and 6 bits.
+            32 => {
+                let [x, y, z] = [0, 1, 2].map(|axis| self.emit(Op::Input(Input::Local(axis)), &[]));
+                let y = self.with(Op::ShiftLeft, y, 16);
+                let z = self.with(Op::ShiftLeft, z, 26);
+                let xy = self.emit(Op::Or, &[x, y]);
+                self.emit(Op::Or, &[xy, z])
+            }
+            33..=35 => self.emit(Op::Input(Input::Local((index - 33) as u8)), &[]),
+            37..=39 => self.emit(Op::Input(Input::Group((index - 37) as u8)), &[]),
+            // The lanes that are this one, before it, up to it, behind it, and from it.
+            56..=60 => {
+                let one = self.number(1);
+                let equal = self.emit(Op::ShiftLeft, &[one, lane]);
+                let less = self.emit(Op::Sub, &[equal, one]);
+                let most = self.emit(Op::Or, &[equal, less]);
+                match index {
+                    56 => equal,
+                    57 => less,
+                    58 => most,
+                    59 => self.emit(Op::Not, &[most]),
+                    _ => self.emit(Op::Not, &[less]),
+                }
+            }
+            255 => self.number(0),
+            _ => return None,
+        })
+    }
+
+    /// A lane reads another's register, by the rules of PTX's `shfl`. The limit has the last lane in its lowest 5 bits
+    /// and in bits 8 to 12 a mask, which splits the lanes into groups. Out of its group, a lane reads itself.
+    pub(super) fn shuffle(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        let value = self.plain(instruction, Field::A, 0)?;
+        let mut operand = |field| match instruction.source(field) {
+            Some(_) => self.plain(instruction, field, 0),
+            None => Ok(self.number(instruction.value(field).unwrap_or_default() as u32)),
+        };
+        let (by, limit) = (operand(Field::Lane)?, operand(Field::Limit)?);
+        if !self.counts_lanes() {
+            return self.shuffle_quad(instruction, value, by, limit);
+        }
+        let by = self.with(Op::And, by, 31);
+        let end = self.with(Op::And, limit, 31);
+        let mask = self.right(limit, 8);
+        let mask = self.with(Op::And, mask, 31);
+        let rest = self.with(Op::Xor, mask, 31);
+        let lane = self.emit(Op::Input(Input::Lane), &[]);
+        let first = self.emit(Op::And, &[lane, mask]);
+        let end = self.emit(Op::And, &[end, rest]);
+        let last = self.emit(Op::Or, &[first, end]);
+        let (from, outside) = match instruction.named(Field::Operation) {
+            Some("UP") => {
+                let from = self.emit(Op::Sub, &[lane, by]);
+                (from, [from, last])
+            }
+            Some("DOWN") => {
+                let from = self.emit(Op::Add, &[lane, by]);
+                (from, [last, from])
+            }
+            Some("BFLY") => {
+                let from = self.emit(Op::Xor, &[lane, by]);
+                (from, [last, from])
+            }
+            _ => {
+                let by = self.emit(Op::And, &[by, rest]);
+                let from = self.emit(Op::Or, &[first, by]);
+                (from, [last, from])
+            }
+        };
+        let outside = self.emit(Op::Less { signed: true }, &outside);
+        let from = self.emit(Op::Select, &[outside, lane, from]);
+        let inside = self.emit(Op::Invert, &[outside]);
+        let guard = self.guard;
+        let value = self.emit(Op::Shuffle, &[value, from, guard]);
+        self.write_predicate(instruction, Field::PredicateOut, inside);
+        self.write(instruction, &[value])
+    }
+
+    /// A denormal as zero, where the instruction says so.
+    pub(super) fn flushed(&mut self, value: Value, flush: bool) -> Value {
+        if !flush {
+            return value;
+        }
+        let zero = self.number(SIGN);
+        self.emit(Op::FloatAdd { flush }, &[value, zero])
+    }
+
+    /// The next float away from zero, or towards it.
+    fn next(&mut self, value: Value, away: Value) -> Value {
+        let more = self.with(Op::Add, value, 1);
+        let less = self.with(Op::Add, value, !0);
+        self.emit(Op::Select, &[away, more, less])
+    }
+
+    /// Turns what was rounded to the nearest into another rounding. `error` is what the nearest lacks, with its sign.
+    /// Where finite numbers gave infinity, a rounding towards zero stops at the largest number.
+    fn directed(
+        &mut self,
+        nearest: Value,
+        error: Value,
+        rounding: Rounding,
+        finite: Value,
+    ) -> Value {
+        let exact = Op::FloatLess { flush: false };
+        let (zero, no) = (self.number(0), self.truth(false));
+        let above = self.emit(exact, &[zero, error]);
+        let below = self.emit(exact, &[error, zero]);
+        let sign = self.with(Op::And, nearest, SIGN);
+        let negative = self.with(Op::Equal, sign, SIGN);
+        let positive = self.emit(Op::Invert, &[negative]);
+        let (up, down) = match rounding {
+            Rounding::Up => (above, no),
+            Rounding::Down => (no, below),
+            _ => (self.emit(Op::Both, &[above, negative]), self.emit(Op::Both, &[below, positive])),
+        };
+        let away = self.emit(Op::SelectBool, &[up, positive, negative]);
+        let moved = self.next(nearest, away);
+        let moves = self.emit(Op::Either, &[up, down]);
+        let result = self.emit(Op::Select, &[moves, moved, nearest]);
+        let size = self.with(Op::And, nearest, !SIGN);
+        let infinite = self.with(Op::Equal, size, INFINITY);
+        let over = self.emit(Op::Both, &[infinite, finite]);
+        let stops = match rounding {
+            Rounding::Up => negative,
+            Rounding::Down => positive,
+            _ => self.truth(true),
+        };
+        let over = self.emit(Op::Both, &[over, stops]);
+        let largest = self.with(Op::Or, sign, INFINITY - 1);
+        self.emit(Op::Select, &[over, largest, result])
+    }
+
+    fn are_finite(&mut self, values: [Value; 2]) -> Value {
+        let [a, b] = values.map(|value| {
+            let exponent = self.with(Op::And, value, INFINITY);
+            let special = self.with(Op::Equal, exponent, INFINITY);
+            self.emit(Op::Invert, &[special])
+        });
+        self.emit(Op::Both, &[a, b])
+    }
+
+    pub(super) fn sum_rounded(&mut self, a: Value, b: Value, to: Rounding, flush: bool) -> Value {
+        if to == Rounding::Even {
+            return self.emit(Op::FloatAdd { flush }, &[a, b]);
+        }
+        let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
+        let (sum, error) = self.sum_and_error(a, b);
+        let finite = self.are_finite([a, b]);
+        let result = self.directed(sum, error, to, finite);
+        // Down, a sum that is nothing is -0, unless both are 0.
+        let result = if to == Rounding::Down {
+            let size = self.with(Op::And, sum, !SIGN);
+            let is_zero = self.with(Op::Equal, size, 0);
+            let signs = self.emit(Op::Or, &[a, b]);
+            let zero = self.with(Op::And, signs, SIGN);
+            self.emit(Op::Select, &[is_zero, zero, result])
+        } else {
+            result
+        };
+        self.flushed(result, flush)
+    }
+
+    /// The nearest sum, and exactly what it lacks (Knuth's two-sum).
+    fn sum_and_error(&mut self, a: Value, b: Value) -> (Value, Value) {
+        let add = Op::FloatAdd { flush: false };
+        let minus = |lift: &mut Self, a: Value, b: Value| {
+            let b = lift.with(Op::Xor, b, SIGN);
+            lift.emit(add, &[a, b])
+        };
+        let sum = self.emit(add, &[a, b]);
+        let of_b = minus(self, sum, a);
+        let of_a = minus(self, sum, of_b);
+        let (rest_a, rest_b) = (minus(self, a, of_a), minus(self, b, of_b));
+        (sum, self.emit(add, &[rest_a, rest_b]))
+    }
+
+    pub(super) fn product_rounded(
+        &mut self,
+        a: Value,
+        b: Value,
+        to: Rounding,
+        flush: bool,
+    ) -> Value {
+        if to == Rounding::Even {
+            return self.emit(Op::FloatMul { flush }, &[a, b]);
+        }
+        let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
+        let exact = Op::FloatMul { flush: false };
+        let product = self.emit(exact, &[a, b]);
+        // For a small product the smaller factor grows by 2^64 first, so that what is lacking is not too small itself.
+        let [size_a, size_b, size] = [a, b, product].map(|value| self.with(Op::And, value, !SIGN));
+        let small = self.with(Op::Less { signed: false }, size, 0x3000_0000);
+        let a_is_smaller = self.emit(Op::Less { signed: false }, &[size_a, size_b]);
+        let smaller = self.emit(Op::Select, &[a_is_smaller, a, b]);
+        let other = self.emit(Op::Select, &[a_is_smaller, b, a]);
+        let (one, large) = (self.number(0x3f80_0000), self.number(0x5f80_0000));
+        let scale = self.emit(Op::Select, &[small, large, one]);
+        let smaller = self.emit(exact, &[smaller, scale]);
+        let minus = self.with(Op::Xor, product, SIGN);
+        let minus = self.emit(exact, &[minus, scale]);
+        let error = self.emit(Op::FloatFused { flush: false }, &[smaller, other, minus]);
+        // Where nothing is left of the product, all of it is lacking.
+        let sign = self.with(Op::And, product, SIGN);
+        let least = self.with(Op::Or, sign, 1);
+        let none = self.with(Op::Equal, size, 0);
+        let zeros = [size_a, size_b].map(|size| self.with(Op::Equal, size, 0));
+        let zero = self.any(&zeros);
+        let some = self.emit(Op::Invert, &[zero]);
+        let vanished = self.emit(Op::Both, &[none, some]);
+        let error = self.emit(Op::Select, &[vanished, least, error]);
+        let finite = self.are_finite([a, b]);
+        let result = self.directed(product, error, to, finite);
+        self.flushed(result, flush)
+    }
+
+    /// A whole number as a float.
+    pub(super) fn whole_rounded(&mut self, x: Value, signed: bool, to: Rounding) -> Value {
+        if to == Rounding::Even {
+            return self.emit(Op::ToFloat { signed }, &[x]);
+        }
+        let sign = if signed { self.with(Op::And, x, SIGN) } else { self.number(0) };
+        let negative = self.with(Op::Equal, sign, SIGN);
+        let zero = self.number(0);
+        let minus = self.emit(Op::Sub, &[zero, x]);
+        let size = self.emit(Op::Select, &[negative, minus, x]);
+        // The bits that a float has no place for: all but 24 from the highest one on.
+        let highest = self.emit(Op::HighestBit { signed: false }, &[size]);
+        let least = self.with(Op::Max { signed: true }, highest, 23);
+        let drop = self.with(Op::Sub, least, 23);
+        let ones = self.number(!0);
+        let mask = self.emit(Op::ShiftLeft, &[ones, drop]);
+        let kept = self.emit(Op::And, &[size, mask]);
+        let exact = self.emit(Op::Equal, &[kept, size]);
+        let lacks = self.emit(Op::Invert, &[exact]);
+        let float = self.emit(Op::ToFloat { signed: false }, &[kept]);
+        let away = match to {
+            Rounding::Up => self.emit(Op::Invert, &[negative]),
+            Rounding::Down => negative,
+            _ => self.truth(false),
+        };
+        let away = self.emit(Op::Both, &[lacks, away]);
+        let more = self.with(Op::Add, float, 1);
+        let float = self.emit(Op::Select, &[away, more, float]);
+        self.emit(Op::Or, &[float, sign])
+    }
+
+    /// The lowest 16 bits, a half, as a float of 32 bits.
+    fn unpack(&mut self, value: Value, flush: bool) -> Value {
+        let sign = self.with(Op::And, value, 0x8000);
+        let sign = self.with(Op::ShiftLeft, sign, 16);
+        let size = self.with(Op::And, value, 0x7fff);
+        let normal = self.with(Op::ShiftLeft, size, 13);
+        let normal = self.with(Op::Add, normal, 112 << 23);
+        // Infinity and what is not a number have the highest exponent on both sides.
+        let special = self.with(Op::Add, normal, 112 << 23);
+        let is_special = self.number(0x7bff);
+        let is_special = self.emit(Op::Less { signed: false }, &[is_special, size]);
+        let small = if flush {
+            self.number(0)
+        } else {
+            let whole = self.emit(Op::ToFloat { signed: false }, &[size]);
+            self.with(Op::FloatMul { flush: false }, whole, 0x3380_0000)
+        };
+        let is_small = self.with(Op::Less { signed: false }, size, 0x400);
+        let float = self.emit(Op::Select, &[is_special, special, normal]);
+        let float = self.emit(Op::Select, &[is_small, small, float]);
+        self.emit(Op::Or, &[float, sign])
+    }
+
+    /// A float of 32 bits as a half in the lowest 16.
+    pub(super) fn pack(&mut self, value: Value, to: Rounding) -> Value {
+        let below = Op::Less { signed: false };
+        let one = self.number(1);
+        let top = self.right(value, 16);
+        let sign = self.with(Op::And, top, 0x8000);
+        let size = self.with(Op::And, value, !SIGN);
+        // Normal: a smaller exponent, and 13 bits less. Denormal: the whole number in units of 2^-24.
+        let exponent = self.right(size, 23);
+        let rebased = self.with(Op::Sub, size, 112 << 23);
+        let digits = self.with(Op::And, size, 0x007f_ffff);
+        let digits = self.with(Op::Or, digits, 0x0080_0000);
+        let limit = self.number(126);
+        let drop = self.emit(Op::Sub, &[limit, exponent]);
+        // Beyond 25 nothing is left but that there was something.
+        let drop = self.with(Op::Min { signed: false }, drop, 25);
+        let is_normal = self.number(112);
+        let is_normal = self.emit(below, &[is_normal, exponent]);
+        let thirteen = self.number(13);
+        let digits = self.emit(Op::Select, &[is_normal, rebased, digits]);
+        let drop = self.emit(Op::Select, &[is_normal, thirteen, drop]);
+        let kept = self.emit(Op::ShiftRight { signed: false }, &[digits, drop]);
+        let back = self.emit(Op::ShiftLeft, &[kept, drop]);
+        let rest = self.emit(Op::Sub, &[digits, back]);
+        // Zero has no first digit, though it got one above.
+        let is_zero = self.with(Op::Equal, size, 0);
+        let is_exact = self.with(Op::Equal, rest, 0);
+        let is_exact = self.emit(Op::Either, &[is_exact, is_zero]);
+        let negative = self.with(Op::Equal, sign, 0x8000);
+        let up = match to {
+            Rounding::Even => {
+                let less = self.emit(Op::Sub, &[drop, one]);
+                let middle = self.emit(Op::ShiftLeft, &[one, less]);
+                let more = self.emit(below, &[middle, rest]);
+                let equal = self.emit(Op::Equal, &[middle, rest]);
+                let odd = self.with(Op::And, kept, 1);
+                let odd = self.with(Op::Equal, odd, 1);
+                let equal = self.emit(Op::Both, &[equal, odd]);
+                self.emit(Op::Either, &[more, equal])
+            }
+            Rounding::Up | Rounding::Down => {
+                let lacks = self.emit(Op::Invert, &[is_exact]);
+                let toward = if to == Rounding::Down {
+                    negative
+                } else {
+                    self.emit(Op::Invert, &[negative])
+                };
+                self.emit(Op::Both, &[lacks, toward])
+            }
+            Rounding::Zero => self.truth(false),
+        };
+        let more = self.one_if(up);
+        let half = self.emit(Op::Add, &[kept, more]);
+        // From 2^16 on.
+        let infinity = self.number(0x7c00);
+        let largest = self.number(0x7bff);
+        let over = match to {
+            Rounding::Even => infinity,
+            Rounding::Zero => largest,
+            Rounding::Up => self.emit(Op::Select, &[negative, largest, infinity]),
+            Rounding::Down => self.emit(Op::Select, &[negative, infinity, largest]),
+        };
+        let fits = self.with(below, size, 143 << 23);
+        let half = self.emit(Op::Select, &[fits, half, over]);
+        let finite = self.with(below, size, INFINITY);
+        let half = self.emit(Op::Select, &[finite, half, infinity]);
+        let limit = self.number(INFINITY);
+        let nan = self.emit(below, &[limit, size]);
+        let not_a_number = self.number(0x7e00);
+        let half = self.emit(Op::Or, &[half, sign]);
+        // Without its sign, as nothing says what sign that gets.
+        self.emit(Op::Select, &[nan, not_a_number, half])
+    }
+
+    /// One half of a source as a float. `lane` is which of the two results it is for.
+    pub(super) fn half(
+        &mut self,
+        instruction: &Instruction,
+        field: Field,
+        lane: u32,
+        flush: bool,
+    ) -> Result<Value, Error> {
+        let source =
+            instruction.source(field).ok_or_else(|| unsupported(self.offset, instruction))?;
+        // For pairs: 0 is each its own, 1 a float of 32 bits, 2 and 3 the low or the high one for both. A conversion
+        // has only the low and the high one.
+        let single = matches!(instruction.op(), Code::F2f | Code::F2i);
+        let high = match (single, source.part) {
+            (false, 0) => lane == 1,
+            (true, part @ (0 | 1)) => part == 1,
+            (false, part @ (2 | 3)) => part == 3,
+            _ => return Err(unsupported(self.offset, instruction)),
+        };
+        let word = self.plain(instruction, field, 0)?;
+        let word = if high { self.right(word, 16) } else { word };
+        let mut value = self.unpack(word, flush);
+        if source.absolute {
+            value = self.with(Op::And, value, !SIGN);
+        }
+        if source.negate {
+            value = self.with(Op::Xor, value, SIGN);
+        }
+        Ok(value)
+    }
+
+    /// Two halves at once. With `F32_OUT` the low one's result is a float of 32 bits.
+    pub(super) fn halves(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        let other = [Field::Bfloat, Field::Relu, Field::SwapNegate, Field::Nan, Field::XorSign];
+        if other.iter().any(|&field| instruction.flag(field)) {
+            return Err(unsupported(self.offset, instruction));
+        }
+        let zero_wins = instruction.flag(Field::ZeroWins);
+        let flush = instruction.flag(Field::FlushDenormals) || zero_wins;
+        let wide = instruction.flag(Field::Wide);
+        let plain = Op::FloatMul { flush: false };
+        let mut results = Vec::new();
+        for lane in 0..if wide { 1 } else { 2 } {
+            let a = self.half(instruction, Field::A, lane, flush)?;
+            let b = self.half(instruction, Field::B, lane, flush)?;
+            let zero = self.number(0);
+            let either_zero = |lift: &mut Self| {
+                let zeros = [a, b].map(|x| lift.emit(Op::FloatEqual { flush: false }, &[x, zero]));
+                lift.any(&zeros)
+            };
+            // Rounding a sum or a product to 24 bits and then to 11 gives the same as once.
+            let mut value = match instruction.op() {
+                Code::Hadd2 => self.emit(Op::FloatAdd { flush: false }, &[a, b]),
+                Code::Hmul2 => {
+                    let value = self.emit(plain, &[a, b]);
+                    let none = either_zero(self);
+                    if zero_wins { self.emit(Op::Select, &[none, zero, value]) } else { value }
+                }
+                Code::Hfma2 => {
+                    let c = self.half(instruction, Field::C, lane, flush)?;
+                    // The product is exact. The sum keeps in its last bit that it is not, for the second rounding.
+                    let product = self.emit(plain, &[a, b]);
+                    let none = either_zero(self);
+                    let product = if zero_wins {
+                        self.emit(Op::Select, &[none, zero, product])
+                    } else {
+                        product
+                    };
+                    let (sum, error) = self.sum_and_error(product, c);
+                    if wide { sum } else { self.odd(sum, error) }
+                }
+                _ => {
+                    let least = self.predicate(instruction, Field::PredicateIn);
+                    let min = self.emit(Op::FloatMin { flush: false }, &[a, b]);
+                    let max = self.emit(Op::FloatMax { flush: false }, &[a, b]);
+                    self.emit(Op::Select, &[least, min, max])
+                }
+            };
+            if instruction.flag(Field::Saturate) {
+                let one = self.number(0x3f80_0000);
+                value = self.emit(Op::FloatMax { flush: false }, &[value, zero]);
+                value = self.emit(Op::FloatMin { flush: false }, &[value, one]);
+            }
+            if !wide {
+                value = self.pack(value, Rounding::Even);
+                if flush {
+                    let size = self.with(Op::And, value, 0x7fff);
+                    let small = self.with(Op::Less { signed: false }, size, 0x400);
+                    let sign = self.with(Op::And, value, 0x8000);
+                    value = self.emit(Op::Select, &[small, sign, value]);
+                }
+            }
+            results.push(value);
+        }
+        let value = if let [low, high] = results[..] {
+            let high = self.with(Op::ShiftLeft, high, 16);
+            self.emit(Op::Or, &[low, high])
+        } else {
+            results[0]
+        };
+        self.write(instruction, &[value])
+    }
+
+    /// Rounds to odd: a sum that lacks something gets an odd last bit, on the side where the exact sum is.
+    fn odd(&mut self, sum: Value, error: Value) -> Value {
+        let exact = Op::FloatLess { flush: false };
+        let zero = self.number(0);
+        let above = self.emit(exact, &[zero, error]);
+        let below = self.emit(exact, &[error, zero]);
+        let lacks = self.emit(Op::Either, &[above, below]);
+        let last = self.with(Op::And, sum, 1);
+        let even = self.with(Op::Equal, last, 0);
+        let moves = self.emit(Op::Both, &[lacks, even]);
+        let negative = self.with(Op::Less { signed: true }, sum, 0);
+        let away = self.emit(Op::Differ, &[above, negative]);
+        let moved = self.next(sum, away);
+        self.emit(Op::Select, &[moves, moved, sum])
+    }
+
+    pub(super) fn compare_halves(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        if instruction.flag(Field::Bfloat) {
+            return Err(unsupported(self.offset, instruction));
+        }
+        let flush = instruction.flag(Field::FlushDenormals);
+        let mut results = Vec::new();
+        for lane in 0..2 {
+            let a = self.half(instruction, Field::A, lane, flush)?;
+            let b = self.half(instruction, Field::B, lane, flush)?;
+            results.push(self.compare(instruction, a, b, false));
+        }
+        if instruction.flag(Field::Horizontal) {
+            let both = self.emit(Op::Both, &[results[0], results[1]]);
+            self.compared(instruction, both);
+            return Ok(());
+        }
+        for (field, value) in [Field::PredicateOut, Field::PredicateOut2].into_iter().zip(results) {
+            let value = self.combine(instruction, value);
+            self.write_predicate(instruction, field, value);
+        }
+        Ok(())
+    }
+}

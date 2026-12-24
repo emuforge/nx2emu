@@ -15,6 +15,7 @@ const DENIED: ResultCode = ResultCode::new(116, 1);
 const CLOCK_MISMATCH: ResultCode = ResultCode::new(116, 102);
 const TIME_NOT_FOUND: ResultCode = ResultCode::new(116, 200);
 const NOT_IMPLEMENTED: ResultCode = ResultCode::new(116, 990);
+const NO_SUCH_ZONE: ResultCode = ResultCode::new(116, 989);
 
 const SECOND: i64 = 1_000_000_000;
 /// The number of the steady clock. A console makes one up when its battery was empty.
@@ -407,6 +408,17 @@ impl Interface for SteadyClock {
     ];
 }
 
+/// The rules of the one zone, as a game keeps them: no changes, one kind of time with an offset of 0, and its name.
+fn rules() -> Vec<u8> {
+    const NAMES: usize = 0x2b38;
+    let mut rules = vec![0; 0x4000];
+    // How many kinds of time, and how many letters of names.
+    rules[4] = 1;
+    rules[8] = 4;
+    rules[NAMES..NAMES + 3].copy_from_slice(b"UTC");
+    rules
+}
+
 /// `ITimeZoneService`, with one zone.
 pub struct TimeZones {
     clocks: Clocks,
@@ -436,6 +448,27 @@ impl TimeZones {
     fn changed(&mut self, call: &mut Call<'_>) -> Answer {
         event(self.events.get((), call.kernel).0)
     }
+    fn load(&mut self, call: &mut Call<'_>) -> Answer {
+        let name: [u8; 0x24] = call.params().bytes(1)?;
+        // A game leaves what it had there behind the zero.
+        if !name.starts_with(b"UTC\0") {
+            return Err(NO_SUCH_ZONE.into());
+        }
+        call.write(0, &rules())?;
+        done()
+    }
+    /// The game has rules from [`Self::load`] only.
+    fn ours(call: &mut Call<'_>) -> Result<(), ResultCode> {
+        if call.read(0)? == rules() { Ok(()) } else { Err(NOT_IMPLEMENTED) }
+    }
+    fn date_by(&mut self, call: &mut Call<'_>) -> Answer {
+        Self::ours(call)?;
+        self.date_of(call)
+    }
+    fn time_by(&mut self, call: &mut Call<'_>) -> Answer {
+        Self::ours(call)?;
+        self.time_of(call)
+    }
     fn date_of(&mut self, call: &mut Call<'_>) -> Answer {
         let (time, more) = calendar(call.params().i64()?)?;
         Out::new().bytes(1, &time).bytes(1, &more).reply()
@@ -463,15 +496,15 @@ impl Interface for TimeZones {
         real(1, "SetDeviceLocationName", 0x24, 0, Self::denied),
         real(2, "GetTotalLocationNameCount", 0, 4, Self::count),
         real(3, "LoadLocationNameList", 4, 4, Self::names),
-        named(4, "LoadTimeZoneRule"),
+        real(4, "LoadTimeZoneRule", 0x24, 0, Self::load),
         named(5, "GetTimeZoneRuleVersion"),
         real(6, "GetDeviceLocationNameAndUpdatedTime", 0, 0x40, Self::updated),
         real(7, "SetDeviceLocationNameWithTimeZoneRule", 0x24, 0, Self::denied),
         real(8, "ParseTimeZoneBinary", 0, 0, Self::not_implemented),
         real(20, "GetDeviceLocationNameOperationEventReadableHandle", 0, 0, Self::changed),
-        named(100, "ToCalendarTime"),
+        real(100, "ToCalendarTime", 8, 0x20, Self::date_by),
         real(101, "ToCalendarTimeWithMyRule", 8, 0x20, Self::date_of),
-        named(201, "ToPosixTime"),
+        real(201, "ToPosixTime", 8, 4, Self::time_by),
         real(202, "ToPosixTimeWithMyRule", 8, 4, Self::time_of),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
@@ -615,8 +648,22 @@ mod tests {
             &time,
             b"\xd0\x07\x0c\x1f\x17\x3b\x3a\0\0\0\0\0\x6d\x01\0\0UTC\0\0\0\0\0\0\0\0\0\0\0\0\0",
         );
+        let date = b"\xd0\x07\x0c\x1f\x17\x3b\x3a\0";
+        // With the rules that the game keeps.
+        let kept = [buffer(0x1000, 0x4000, Write, false)];
+        let mut asked = ZONE;
+        asked[4..].fill(0xa5);
+        zones.gives_with(kernel, 4, &asked, &kept, &[]);
+        assert_eq!(memory(kernel, 0x1000, 0x4000), rules());
+        let kept = buffer(0x1000, 0x4000, In, false);
+        let answer = zones.full(kernel, 100, &time, &[kept], &[]).data;
+        assert_eq!(answer, zones.call(kernel, 101, &time).data);
+        zones.gives_with(kernel, 201, date, &[buffer(0, 16, Write, true), kept], &[1, 0, 0, 0]);
+        assert_eq!(memory(kernel, 0, 8), time);
+        zones.fails(kernel, 4, &[b'A'; 0x24], NO_SUCH_ZONE);
+        zones.fails(kernel, 4, &[b"UTC+1", &[0; 0x1f][..]].concat(), NO_SUCH_ZONE);
         let out = [buffer(0, 16, Write, true)];
-        zones.gives_with(kernel, 202, b"\xd0\x07\x0c\x1f\x17\x3b\x3a\0", &out, &[1, 0, 0, 0]);
+        zones.gives_with(kernel, 202, date, &out, &[1, 0, 0, 0]);
         assert_eq!(memory(kernel, 0, 8), time);
         zones.fails(kernel, 202, &[0; 8], TIME_NOT_FOUND);
         zones.all_tried(kernel);

@@ -133,14 +133,17 @@ None: 2 TransmitHashedLog, 3 DevNotify, 11 Unknown11.
 | 1 | SetDeviceLocationName | 36 | 0 | works |
 | 2 | GetTotalLocationNameCount | 0 | 4 | works |
 | 3 | LoadLocationNameList | 4 | 4 | works |
+| 4 | LoadTimeZoneRule | 36 | 0 | works |
 | 6 | GetDeviceLocationNameAndUpdatedTime | 0 | 64 | works |
 | 7 | SetDeviceLocationNameWithTimeZoneRule | 36 | 0 | works |
 | 8 | ParseTimeZoneBinary | 0 | 0 | works |
 | 20 | GetDeviceLocationNameOperationEventReadableHandle | 0 | 0 | works |
+| 100 | ToCalendarTime | 8 | 32 | works |
 | 101 | ToCalendarTimeWithMyRule | 8 | 32 | works |
+| 201 | ToPosixTime | 8 | 4 | works |
 | 202 | ToPosixTimeWithMyRule | 8 | 4 | works |
 
-None: 4 LoadTimeZoneRule, 5 GetTimeZoneRuleVersion, 100 ToCalendarTime, 201 ToPosixTime.
+None: 5 GetTimeZoneRuleVersion.
 
 ## appletOE
 
@@ -716,6 +719,115 @@ None: 5 OperateRange, 6 OperateRangeWithBuffer.
 
 Nothing is answered yet.
 
+## hid
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | CreateAppletResource | 8 | 0 | works |
+| 11 | ActivateTouchScreen | 8 | 0 | works |
+| 66 | StartSixAxisSensor | 16 | 0 | fixed |
+| 100 | SetSupportedNpadStyleSet | 16 | 0 | works |
+| 101 | GetSupportedNpadStyleSet | 8 | 4 | works |
+| 102 | SetSupportedNpadIdType | 8 | 0 | works |
+| 103 | ActivateNpad | 8 | 0 | works |
+| 106 | AcquireNpadStyleSetUpdateEventHandle | 24 | 0 | works |
+| 109 | ActivateNpadWithRevision | 16 | 0 | works |
+| 120 | SetNpadJoyHoldType | 16 | 0 | works |
+| 121 | GetNpadJoyHoldType | 8 | 8 | works |
+| 203 | CreateActiveVibrationDeviceList | 0 | 0 | works |
+| 214 | SendVibrationValuesInMode | 16 | 0 | fixed |
+| 1004 | SetTouchScreenResolution | 16 | 0 | fixed |
+
+None: 1 ActivateDebugPad, 21 ActivateMouse, 26 ActivateDebugMouse, 31 ActivateKeyboard, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 60 ActivateSixAxisSensor, 61 DeactivateSixAxisSensor, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 67 StopSixAxisSensor, 68 IsSixAxisSensorFusionEnabled, 69 EnableSixAxisSensorFusion, 70 SetSixAxisSensorFusionParameters, 71 GetSixAxisSensorFusionParameters, 72 ResetSixAxisSensorFusionParameters, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 79 SetGyroscopeZeroDriftMode, 80 GetGyroscopeZeroDriftMode, 81 ResetGyroscopeZeroDriftMode, 82 IsSixAxisSensorAtRest, 83 IsFirmwareUpdateAvailableForSixAxisSensor, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 91 ActivateGesture, 92 SetGestureOutputRanges, 104 DeactivateNpad, 107 DisconnectNpad, 108 GetPlayerLedPattern, 122 SetNpadJoyAssignmentModeSingleByDefault, 123 SetNpadJoyAssignmentModeSingle, 124 SetNpadJoyAssignmentModeDual, 125 MergeSingleJoyAsDualJoy, 126 StartLrAssignmentMode, 127 StopLrAssignmentMode, 128 SetNpadHandheldActivationMode, 129 GetNpadHandheldActivationMode, 130 SwapNpadAssignment, 131 IsUnintendedHomeButtonInputProtectionEnabled, 132 EnableUnintendedHomeButtonInputProtection, 133 SetNpadJoyAssignmentModeSingleWithDestination, 134 SetNpadAnalogStickUseCenterClamp, 135 SetNpadCaptureButtonAssignment, 136 ClearNpadCaptureButtonAssignment, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 200 GetVibrationDeviceInfo, 201 SendVibrationValue, 202 GetActualVibrationValue, 204 PermitVibration, 205 IsVibrationPermitted, 206 SendVibrationValues, 207 SendVibrationGcErmCommand, 208 GetActualVibrationGcErmCommand, 209 BeginPermitVibrationSession, 210 EndPermitVibrationSession, 211 IsVibrationDeviceMounted, 212 SendVibrationValueInBool, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 320 EnableNpadImu, 321 DisableNpadImu, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1000 SetNpadCommunicationMode, 1001 GetNpadCommunicationMode, 1002 SetTouchScreenConfiguration, 1003 IsFirmwareUpdateNeededForNotification, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
+
+## IAppletResource
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSharedMemoryHandle | 0 | 0 | works |
+
+## IActiveVibrationDeviceList
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ActivateVibrationDevice | 4 | 0 | fixed |
+
+## aud:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 2 | GetAudioRendererManager (guessed) | 0 | 0 | guess |
+
+None: 0 GetAudioInManager, 1 GetAudioOutManager (guessed).
+
+## audren:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenAudioRenderer | 72 | 0 | works |
+| 1 | GetWorkBufferSize | 52 | 8 | works |
+| 2 | GetAudioDeviceService | 8 | 0 | works |
+| 4 | GetAudioDeviceServiceWithRevisionInfo | 16 | 0 | works |
+
+None: 3 OpenAudioRendererForManualExecution.
+
+## IAudioRenderer
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetSampleRate | 0 | 4 | works |
+| 1 | GetSampleCount | 0 | 4 | works |
+| 2 | GetMixBufferCount | 0 | 4 | works |
+| 3 | GetState | 0 | 4 | works |
+| 4 | RequestUpdate | 0 | 0 | fixed |
+| 5 | Start | 0 | 0 | works |
+| 6 | Stop | 0 | 0 | works |
+| 7 | QuerySystemEvent | 0 | 0 | works |
+| 8 | SetRenderingTimeLimit | 4 | 0 | works |
+| 9 | GetRenderingTimeLimit | 0 | 4 | works |
+| 10 | RequestUpdateAuto | 0 | 0 | fixed |
+| 12 | SetVoiceDropParameter | 4 | 0 | works |
+| 13 | GetVoiceDropParameter | 0 | 4 | works |
+
+None: 11 ExecuteAudioRendererRendering, 14 SetAsyncMemoryPoolControlEnabled.
+
+## IAudioDevice
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ListAudioDeviceName | 0 | 4 | works |
+| 1 | SetAudioDeviceOutputVolume | 4 | 0 | works |
+| 2 | GetAudioDeviceOutputVolume | 0 | 4 | works |
+| 3 | GetActiveAudioDeviceName | 0 | 0 | fixed |
+| 4 | QueryAudioDeviceSystemEvent | 0 | 0 | works |
+| 5 | GetActiveChannelCount | 0 | 4 | fixed |
+| 6 | ListAudioDeviceNameAuto | 0 | 4 | works |
+| 7 | SetAudioDeviceOutputVolumeAuto | 4 | 0 | works |
+| 8 | GetAudioDeviceOutputVolumeAuto | 0 | 4 | works |
+| 10 | GetActiveAudioDeviceNameAuto | 0 | 0 | fixed |
+| 11 | QueryAudioDeviceInputEvent | 0 | 0 | works |
+| 12 | QueryAudioDeviceOutputEvent | 0 | 0 | works |
+| 13 | GetActiveAudioOutputDeviceName | 0 | 0 | fixed |
+| 14 | ListAudioOutputDeviceName | 0 | 4 | works |
+| 15 | AcquireAudioInputDeviceNotification | 8 | 0 | works |
+| 16 | ReleaseAudioInputDeviceNotification | 8 | 0 | works |
+| 17 | AcquireAudioOutputDeviceNotification | 8 | 0 | works |
+| 18 | ReleaseAudioOutputDeviceNotification | 8 | 0 | works |
+| 19 | SetAudioDeviceOutputVolumeAutoTuneEnabled | 1 | 0 | fixed |
+| 20 | IsAudioDeviceOutputVolumeAutoTuneEnabled | 0 | 1 | fixed |
+
+None: 21 IsActiveOutputDeviceEstimatedLowLatency.
+
+## hwopus
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetWorkBufferSize | 8 | 4 | works |
+| 5 | GetWorkBufferSizeEx | 16 | 4 | works |
+| 8 | GetWorkBufferSizeExEx | 16 | 4 | works |
+
+None: 0 OpenHardwareOpusDecoder, 2 OpenOpusDecoderForMultiStream, 3 GetWorkBufferSizeForMultiStream, 4 OpenHardwareOpusDecoderEx, 6 OpenHardwareOpusDecoderForMultiStreamEx, 7 GetWorkBufferSizeForMultiStreamEx, 9 GetWorkBufferSizeForMultiStreamExEx, 100 GetClientSession.
+
 ## graphics server
 
 In the shorter form of messages (TIPC).
@@ -862,6 +974,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`aud:u`, `audin:u`, `audout:u`, `audrec:u`, `audren:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hid`, `hidbus`, `hwopus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `ectx:aw`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

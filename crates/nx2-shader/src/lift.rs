@@ -1,8 +1,8 @@
 //! Machine code into the intermediate form: blocks from branches, and values from registers.
 
-use crate::ir::{Block, End, Function, Input, Op, Program, Rounding, Value};
+use crate::ir::{Atomic, Block, End, Function, Input, Op, Program, Rounding, Space, Value, Vote};
 use crate::isa::{self, Field, Instruction, Op as Code};
-use crate::{Environment, Error};
+use crate::{Environment, Error, Stage};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Registers, uniform registers, predicates and uniform predicates in one row.
@@ -15,10 +15,28 @@ const LIMIT: usize = 1 << 17;
 
 type State = Vec<Value>;
 
+/// Where an instruction is: which calls led to it, as a number in [`Reached::calls`], and its offset. A function is there
+/// once for each way that calls it, so that each return has one place to go to.
+type Site = (usize, u32);
+
 /// Instructions without a branch between them, by where they start and end.
 struct Range {
-    start: u32,
+    start: Site,
     end: u32,
+    /// In place of instructions: goes to one of a table's targets where the register has this value.
+    case: Option<(isa::Value, u32)>,
+}
+
+/// What can be reached.
+#[derive(Default)]
+struct Reached {
+    code: BTreeMap<Site, Instruction>,
+    /// Where blocks start.
+    starts: BTreeSet<Site>,
+    /// For each number the offsets that calls return to, the innermost last.
+    calls: Vec<Vec<u32>>,
+    /// For each branch by a table: the register's possible values, and where each leads.
+    tables: BTreeMap<Site, Vec<(u32, u32)>>,
 }
 
 fn always(instruction: &Instruction) -> bool {
@@ -36,6 +54,7 @@ fn unsupported(offset: u32, instruction: &Instruction) -> Error {
     }
 }
 
+/// Where a branch leads, or for a return and a table what the register is added to.
 fn target(offset: u32, instruction: &Instruction) -> Result<u32, Error> {
     let distance = instruction.value(Field::Target).unwrap_or_default();
     u32::try_from(i64::from(offset) + 16 + distance)
@@ -44,18 +63,105 @@ fn target(offset: u32, instruction: &Instruction) -> Result<u32, Error> {
         .ok_or_else(|| Error::Other(format!("the branch at {offset:#x} leaves the program")))
 }
 
-/// Everything that can be reached from the entry, and where blocks start.
-fn discover(
+/// Calls in calls. More than this is a function that calls itself.
+const DEPTH: usize = 16;
+
+/// The place that a call or a return leads to: the numbers of the calls before it, and the offset.
+fn call(calls: &mut Vec<Vec<u32>>, site: Site, instruction: &Instruction) -> Result<Site, Error> {
+    let (at, offset) = site;
+    let mut stack = calls[at].clone();
+    let to = if instruction.op() == Code::Ret {
+        let back = stack.pop();
+        back.ok_or_else(|| Error::Other(format!("the return at {offset:#x} is in no call")))?
+    } else {
+        stack.push(offset + 16);
+        if stack.len() > DEPTH {
+            return Err(Error::Other(format!("the call at {offset:#x} is in too many others")));
+        }
+        target(offset, instruction)?
+    };
+    let number = calls.iter().position(|known| *known == stack).unwrap_or_else(|| {
+        calls.push(stack);
+        calls.len() - 1
+    });
+    Ok((number, to))
+}
+
+/// The targets of a branch by a register. They are in a constant buffer, and the index was limited before the table was
+/// read: `IMNMX.U32`, a shift by 2, `LDC` and `BRX`, with other instructions between them.
+fn table(
     environment: &mut dyn Environment,
-) -> Result<(BTreeMap<u32, Instruction>, BTreeSet<u32>), Error> {
-    let mut code = BTreeMap::new();
-    let mut starts = BTreeSet::from([0]);
-    let mut work = vec![0];
-    while let Some(mut offset) = work.pop() {
-        while !code.contains_key(&offset) {
+    reached: &Reached,
+    (calls, offset): Site,
+    instruction: &Instruction,
+) -> Option<Vec<(u32, u32)>> {
+    let mut at = offset;
+    let mut writer = |register: isa::Value| {
+        for _ in 0..64 {
+            if reached.starts.contains(&(calls, at)) && at != offset {
+                return None;
+            }
+            at = at.checked_sub(16)?;
+            let found = reached.code.get(&(calls, at))?;
+            if found.source(Field::Destination).is_some_and(|source| source.value == register) {
+                return found.guard().is_true().then_some(*found);
+            }
+        }
+        None
+    };
+    let value = |instruction: &Instruction, field| Some(instruction.source(field)?.value);
+    let load = writer(value(instruction, Field::A)?)?;
+    let isa::Value::Constant { bank, offset: start } = value(&load, Field::Constant)? else {
+        return None;
+    };
+    let mode = load.value(Field::Mode).unwrap_or_default();
+    if !matches!(load.op(), Code::Ldc | Code::Uldc)
+        || load.named(Field::Type) != Some("B32")
+        || mode != 0
+    {
+        return None;
+    }
+    let shift = writer(value(&load, Field::A)?)?;
+    let (four, two) = (isa::Value::Immediate(4), isa::Value::Immediate(2));
+    let zero = |value| matches!(value, Some(isa::Value::Register(255) | isa::Value::Uniform(63)));
+    let by_four = match shift.op() {
+        Code::Shf | Code::Ushf => {
+            value(&shift, Field::B)? == two && !shift.flag(Field::Right) && !shift.flag(Field::High)
+        }
+        Code::Imad | Code::Uimad => {
+            value(&shift, Field::B)? == four && zero(value(&shift, Field::C))
+        }
+        _ => false,
+    };
+    let limit = writer(value(&shift, Field::A)?)?;
+    let isa::Value::Immediate(last) = value(&limit, Field::B)? else { return None };
+    let least = limit.predicate(Field::PredicateIn).is_some_and(isa::Predicate::is_true);
+    let unsigned = limit.named(Field::Signed) == Some("U32");
+    if !by_four || limit.op() != Code::Imnmx || !least || !unsigned || last > 1024 {
+        return None;
+    }
+    let base = i64::from(offset) + 16 + instruction.value(Field::Target).unwrap_or_default();
+    let mut found: Vec<(u32, u32)> = Vec::new();
+    for entry in 0..=last {
+        let value = environment.constant(bank.into(), u32::from(start) + 4 * entry)?;
+        let to = u32::try_from(base + i64::from(value as i32)).ok().filter(|to| to % 16 == 0)?;
+        if !found.contains(&(value, to)) {
+            found.push((value, to));
+        }
+    }
+    Some(found)
+}
+
+/// Everything that can be reached from the entry, and where blocks start.
+fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
+    let mut reached =
+        Reached { starts: BTreeSet::from([(0, 0)]), calls: vec![Vec::new()], ..Reached::default() };
+    let mut work = vec![(0, 0)];
+    while let Some((calls, mut offset)) = work.pop() {
+        while !reached.code.contains_key(&(calls, offset)) {
             let bits = environment
                 .instruction(offset)
-                .filter(|_| code.len() < LIMIT)
+                .filter(|_| reached.code.len() < LIMIT)
                 .ok_or_else(|| Error::Other(format!("the program runs on at {offset:#x}")))?;
             let instruction = isa::decode(bits).map_err(|error| Error::Instruction {
                 offset,
@@ -63,59 +169,90 @@ fn discover(
                 name: error.name,
                 unknown: error.unknown,
             })?;
-            code.insert(offset, instruction);
+            let site = (calls, offset);
+            reached.code.insert(site, instruction);
+            let mut targets = Vec::new();
             match instruction.op() {
-                Code::Bra => {
-                    let target = target(offset, &instruction)?;
-                    starts.insert(target);
-                    work.push(target);
+                // BRA.DIV and BRA.CONV ask whether lanes run together.
+                Code::Bra if !instruction.has(Field::A) => {
+                    targets.push((calls, target(offset, &instruction)?));
+                }
+                Code::Call | Code::Ret => {
+                    targets.push(call(&mut reached.calls, site, &instruction)?);
+                }
+                Code::Brx => {
+                    let table = table(environment, &reached, site, &instruction)
+                        .ok_or_else(|| unsupported(offset, &instruction))?;
+                    targets.extend(table.iter().map(|&(_, to)| (calls, to)));
+                    reached.tables.insert(site, table);
                 }
                 Code::Exit => {}
-                Code::Brx | Code::Call | Code::Ret | Code::Kill => {
-                    return Err(unsupported(offset, &instruction));
-                }
+                Code::Bra => return Err(unsupported(offset, &instruction)),
                 _ => {
                     offset += 16;
                     continue;
                 }
             }
-            starts.insert(offset + 16);
+            reached.starts.extend(&targets);
+            work.extend(targets);
+            offset += 16;
+            reached.starts.insert((calls, offset));
             if always(&instruction) {
                 break;
             }
-            offset += 16;
         }
     }
-    Ok((code, starts))
+    Ok(reached)
 }
 
 /// Reads a program from its entry.
-pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
-    let (code, starts) = discover(environment)?;
+pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
+    let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
-    for &offset in code.keys() {
+    for &site @ (calls, offset) in reached.code.keys() {
         match ranges.last_mut() {
-            Some(range) if range.end == offset && !starts.contains(&offset) => range.end += 16,
-            _ => ranges.push(Range { start: offset, end: offset + 16 }),
+            Some(range)
+                if (range.start.0, range.end) == site && !reached.starts.contains(&site) =>
+            {
+                range.end += 16;
+            }
+            _ => ranges.push(Range { start: (calls, offset), end: offset + 16, case: None }),
         }
     }
-    let by_start: BTreeMap<u32, usize> =
+    let by_start: BTreeMap<Site, usize> =
         ranges.iter().enumerate().map(|(at, range)| (range.start, at)).collect();
 
     // Where each range goes: when its branch is taken, and when it is not. `None` is the end of the program.
     let mut ways: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    let mut cases = Vec::new();
     for range in &ranges {
-        let last = range.end - 16;
-        let instruction = &code[&last];
-        let next = by_start.get(&range.end).copied();
-        ways.push(match instruction.op() {
-            Code::Bra => {
-                let taken = Some(by_start[&target(last, instruction)?]);
-                (taken, if always(instruction) { taken } else { next })
+        let calls = range.start.0;
+        let site = (calls, range.end - 16);
+        let instruction = &reached.code[&site];
+        let next = by_start.get(&(calls, range.end)).copied();
+        let taken = match instruction.op() {
+            Code::Bra => Some(by_start[&(calls, target(site.1, instruction)?)]),
+            Code::Call | Code::Ret => Some(by_start[&call(&mut reached.calls, site, instruction)?]),
+            Code::Brx => {
+                let register = instruction.source(Field::A).expect("it has one").value;
+                let first = ranges.len() + cases.len();
+                for &(value, to) in &reached.tables[&site] {
+                    cases.push((calls, register, value, by_start[&(calls, to)]));
+                }
+                let last = cases.last_mut().expect("a table has an entry");
+                // The last one is what is left, and is not asked for.
+                last.1 = isa::Value::Register(255);
+                Some(first)
             }
-            Code::Exit => (None, if always(instruction) { None } else { next }),
-            _ => (next, next),
-        });
+            Code::Exit => None,
+            _ => next,
+        };
+        ways.push((taken, if always(instruction) { taken } else { next }));
+    }
+    for (calls, register, value, to) in cases {
+        let last = register == isa::Value::Register(255);
+        ways.push((Some(to), Some(if last { to } else { ranges.len() + 1 })));
+        ranges.push(Range { start: (calls, 0), end: 0, case: Some((register, value)) });
     }
 
     // Reverse postorder, with an entry of its own in front, as nothing may go back to that.
@@ -152,6 +289,8 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
         state: Vec::new(),
         offset: 0,
         guard: Value(0),
+        stage,
+        header: *environment.header(),
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -173,6 +312,8 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
     entry[PREDICATES..].fill(no);
     let mut ends: Vec<Option<State>> = vec![None; order.len() + 1];
     ends[0] = Some(entry);
+    // Returns: where they are, the register that says where to, and what it has to be.
+    let mut returns = Vec::new();
     // Phis whose arguments are not known yet, as the block before them comes later: block, register, phi.
     let mut open = Vec::new();
     for (at, &range) in order.iter().enumerate() {
@@ -199,14 +340,31 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
             });
         }
         lift.state = state;
-        let Range { start, end } = ranges[range];
-        let mut condition = None;
-        for (&offset, instruction) in code.range(start..end) {
+        let Range { start, end, case } = ranges[range];
+        let mut condition = case.and_then(|(register, value)| {
+            let register = lift.register(register, 0)?;
+            let value = lift.number(value);
+            Some(lift.emit(Op::Equal, &[register, value]))
+        });
+        for (&(_, offset), instruction) in reached.code.range(start..(start.0, end)) {
             lift.offset = offset;
-            if matches!(instruction.op(), Code::Bra | Code::Exit) {
-                condition = Some(lift.taken(instruction));
+            if matches!(
+                instruction.op(),
+                Code::Bra | Code::Exit | Code::Brx | Code::Call | Code::Ret
+            ) {
+                let taken = lift.taken(instruction);
+                condition = Some(taken);
+                if instruction.op() == Code::Exit && stage == Stage::Fragment {
+                    lift.colors(taken);
+                }
+                if instruction.op() == Code::Ret {
+                    let to = reached.calls[start.0].last().copied().unwrap_or_default();
+                    let base = target(offset, instruction)?;
+                    let value = lift.plain(instruction, Field::A, 0)?;
+                    returns.push((offset, value, to.wrapping_sub(base)));
+                }
             } else {
-                lift.instruction(instruction)?;
+                lift.instruction(instruction, environment)?;
             }
         }
         let (taken, not_taken) = ways[range];
@@ -235,8 +393,35 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
         let state = |&from: &usize| ends[from].as_ref().expect("every block is done")[register];
         lift.program.instructions[phi.index()].arguments = from.iter().map(state).collect();
     }
+    for (offset, value, expected) in returns {
+        if !is_always(&lift.program, value, expected) {
+            let text = format!("the return at {offset:#x} may go elsewhere than behind its call");
+            return Err(Error::Other(text));
+        }
+    }
     lift.program.clean();
     Ok(lift.program)
+}
+
+/// Whether a value is this number, however it is reached.
+fn is_always(program: &Program, value: Value, expected: u32) -> bool {
+    let mut seen = vec![value];
+    let mut next = 0;
+    while let Some(&value) = seen.get(next) {
+        next += 1;
+        match program.op(value) {
+            Op::Const(number) if number == expected => {}
+            Op::Phi { .. } => {
+                for &argument in program.arguments(value) {
+                    if !seen.contains(&argument) {
+                        seen.push(argument);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 struct Lift {
@@ -246,6 +431,8 @@ struct Lift {
     offset: u32,
     /// Whether the instruction runs. It is read once, as an instruction can write its own guard.
     guard: Value,
+    stage: Stage,
+    header: [u32; 32],
 }
 
 impl Lift {
@@ -557,6 +744,10 @@ impl Lift {
         let flush = instruction.flag(Field::FlushDenormals);
         let a = self.float(instruction, Field::A)?;
         let b = self.float(instruction, Field::B)?;
+        Ok(self.compare(instruction, a, b, flush))
+    }
+
+    fn compare(&mut self, instruction: &Instruction, a: Value, b: Value, flush: bool) -> Value {
         let nan = [a, b].map(|value| self.emit(Op::NotANumber, &[value]));
         let nan = self.any(&nan);
         let name = instruction.named(Field::Compare).unwrap_or_default();
@@ -580,7 +771,7 @@ impl Lift {
                 self.emit(Op::Invert, &[same])
             }
         };
-        Ok(if or_nan { self.emit(Op::Either, &[value, nan]) } else { value })
+        if or_nan { self.emit(Op::Either, &[value, nan]) } else { value }
     }
 
     /// Clamps to 0 and 1 where the instruction says so. Not a number becomes 0.
@@ -603,9 +794,17 @@ impl Lift {
         }
     }
 
-    /// The address of a global access: a register or a pair, a uniform register or a pair, and an offset.
+    /// The address of an access: a register or a pair, a uniform register or a pair, and an offset.
     fn address(&mut self, instruction: &Instruction) -> Result<[Value; 2], Error> {
         let mut low = self.plain(instruction, Field::A, 0)?;
+        let scale = match instruction.named(Field::Stride) {
+            Some("X4") => 2,
+            Some("X8") => 3,
+            Some("X16") => 4,
+            _ => 0,
+        };
+        let scale = self.number(scale);
+        low = self.emit(Op::ShiftLeft, &[low, scale]);
         let mut high = self.number(0);
         if instruction.flag(Field::AddressWide) || instruction.flag(Field::Descriptor) {
             high = self.plain(instruction, Field::A, 1)?;
@@ -687,7 +886,11 @@ impl Lift {
         self.emit(Op::ShiftRight { signed }, &[value, by])
     }
 
-    fn instruction(&mut self, instruction: &Instruction) -> Result<(), Error> {
+    fn instruction(
+        &mut self,
+        instruction: &Instruction,
+        environment: &mut dyn Environment,
+    ) -> Result<(), Error> {
         let offset = self.offset;
         let unsupported = || unsupported(offset, instruction);
         let refuse = |bad: bool| if bad { Err(unsupported()) } else { Ok(()) };
@@ -702,28 +905,27 @@ impl Lift {
             Code::Nop | Code::Bssy | Code::Bsync | Code::Break | Code::Warpsync => {}
 
             Code::Fadd => {
-                refuse(!nearest)?;
                 let a = self.float(instruction, Field::A)?;
                 let b = self.float(instruction, Field::B)?;
-                let value = self.emit(Op::FloatAdd { flush }, &[a, b]);
+                let value = self.sum_rounded(a, b, Self::rounding(instruction), flush);
                 let value = self.saturate(instruction, value);
                 self.write(instruction, &[value])?;
             }
             Code::Fmul | Code::Ffma => {
                 let scaled = instruction.named(Field::Scale).is_some_and(|name| !name.is_empty());
-                refuse(!nearest || scaled)?;
+                let fused = instruction.op() == Code::Ffma;
+                refuse(scaled || fused && !nearest)?;
                 // With DNZ zero times anything is zero, and denormals count as zero.
                 let zero_wins = instruction.flag(Field::ZeroWins);
                 let flush = flush || zero_wins;
                 let a = self.float(instruction, Field::A)?;
                 let b = self.float(instruction, Field::B)?;
-                let fused = instruction.op() == Code::Ffma;
                 let zero = self.number(0);
                 let c = if fused { self.float(instruction, Field::C)? } else { zero };
                 let mut value = if fused {
                     self.emit(Op::FloatFused { flush }, &[a, b, c])
                 } else {
-                    self.emit(Op::FloatMul { flush }, &[a, b])
+                    self.product_rounded(a, b, Self::rounding(instruction), flush)
                 };
                 if zero_wins {
                     let zeros = [a, b].map(|x| self.emit(Op::FloatEqual { flush }, &[x, zero]));
@@ -792,27 +994,65 @@ impl Lift {
                 self.write(instruction, &[value])?;
             }
             Code::F2i => {
-                refuse(
-                    instruction.named(Field::Format) != Some("TO_32")
-                        || instruction.named(Field::SourceFormat) != Some("FROM_F32"),
-                )?;
-                let x = self.float(instruction, Field::B)?;
+                refuse(instruction.named(Field::Format) != Some("TO_32"))?;
+                let x = match instruction.named(Field::SourceFormat) {
+                    Some("FROM_F32") => self.float(instruction, Field::B)?,
+                    Some("FROM_F16") => self.half(instruction, Field::B, 0, flush)?,
+                    _ => return Err(unsupported()),
+                };
                 let op = Op::FloatRound { to: Self::rounding(instruction), flush };
                 let whole = self.emit(op, &[x]);
                 let value = self.emit(Op::ToInteger { signed }, &[whole]);
                 self.write(instruction, &[value])?;
             }
             Code::I2f => {
-                refuse(
-                    !nearest
-                        || instruction.named(Field::Format) != Some("TO_F32")
-                        || instruction.named(Field::SourceFormat) != Some("FROM_32")
-                        || instruction.source(Field::B).is_some_and(|source| source.part != 0),
-                )?;
-                let x = self.plain(instruction, Field::B, 0)?;
-                let value = self.emit(Op::ToFloat { signed }, &[x]);
+                let mut x = self.plain(instruction, Field::B, 0)?;
+                let bits = match instruction.named(Field::SourceFormat) {
+                    Some("FROM_32") => 32,
+                    Some("FROM_16") => 16,
+                    Some("FROM_8") => 8,
+                    _ => return Err(unsupported()),
+                };
+                // The part is the number of the byte.
+                let part = instruction.source(Field::B).map_or(0, |source| u32::from(source.part));
+                refuse(bits == 32 && part != 0)?;
+                if bits < 32 {
+                    let by = self.number(part * 8);
+                    x = self.emit(Op::ShiftRight { signed: false }, &[x, by]);
+                    x = self.extend(x, bits, signed);
+                }
+                let rounding = Self::rounding(instruction);
+                let value = match instruction.named(Field::Format) {
+                    Some("TO_F32") => self.whole_rounded(x, signed, rounding),
+                    // What a 32-bit float cannot hold is too large for one of 16 bits.
+                    Some("TO_F16") if nearest => {
+                        let value = self.emit(Op::ToFloat { signed }, &[x]);
+                        self.pack(value, Rounding::Even)
+                    }
+                    _ => return Err(unsupported()),
+                };
                 self.write(instruction, &[value])?;
             }
+            Code::F2f => {
+                let from_half = instruction.named(Field::SourceFormat) == Some("FROM_F16");
+                refuse(!from_half && instruction.named(Field::SourceFormat) != Some("FROM_F32"))?;
+                let x = if from_half {
+                    self.half(instruction, Field::B, 0, flush)?
+                } else {
+                    self.float(instruction, Field::B)?
+                };
+                let value = match instruction.named(Field::Format) {
+                    Some("TO_F16") => {
+                        let value = self.flushed(x, flush);
+                        self.pack(value, Self::rounding(instruction))
+                    }
+                    Some("TO_F32") => self.flushed(x, flush),
+                    _ => return Err(unsupported()),
+                };
+                self.write(instruction, &[value])?;
+            }
+            Code::Hadd2 | Code::Hmul2 | Code::Hfma2 | Code::Hmnmx2 => self.halves(instruction)?,
+            Code::Hsetp2 => self.compare_halves(instruction)?,
 
             Code::Iadd3 | Code::Uiadd3 => {
                 let mut terms = Vec::new();
@@ -1095,12 +1335,16 @@ impl Lift {
             }
 
             Code::S2r | Code::S2ur => {
-                let input = match instruction.value(Field::Index) {
-                    Some(axis @ 33..=35) => Input::Local((axis - 33) as u8),
-                    Some(axis @ 37..=39) => Input::Group((axis - 37) as u8),
-                    _ => return Err(unsupported()),
-                };
-                let value = self.emit(Op::Input(input), &[]);
+                let index = instruction.value(Field::Index).unwrap_or_default();
+                let value = self.special(index).ok_or_else(unsupported)?;
+                self.write(instruction, &[value])?;
+            }
+            Code::Cs2r
+                if !instruction.flag(Field::Wide)
+                    && instruction.value(Field::Index) != Some(255) =>
+            {
+                let index = instruction.value(Field::Index).unwrap_or_default();
+                let value = self.special(index).ok_or_else(unsupported)?;
                 self.write(instruction, &[value])?;
             }
             // Special register 255 is zero.
@@ -1113,8 +1357,16 @@ impl Lift {
                 let values = self.load_constant(instruction)?;
                 self.write(instruction, &values)?;
             }
-            Code::Ldg | Code::Stg => {
-                refuse(Self::writes(instruction, Field::PredicateOut))?;
+            Code::Ldg | Code::Stg | Code::Lds | Code::Sts | Code::Ldl | Code::Stl => {
+                refuse(
+                    Self::writes(instruction, Field::PredicateOut)
+                        || instruction.flag(Field::ZeroDetect),
+                )?;
+                let space = match instruction.op() {
+                    Code::Ldg | Code::Stg => Space::Global,
+                    Code::Lds | Code::Sts => Space::Shared,
+                    _ => Space::Local,
+                };
                 let address = self.address(instruction)?;
                 let guard = self.guard;
                 let (bytes, words) = match instruction.named(Field::Type) {
@@ -1126,11 +1378,11 @@ impl Lift {
                     _ => return Err(unsupported()),
                 };
                 let signed = matches!(instruction.named(Field::Type), Some("S8" | "S16"));
-                if instruction.op() == Code::Stg {
+                if matches!(instruction.op(), Code::Stg | Code::Sts | Code::Stl) {
                     for word in 0..words {
                         let [low, high] = self.word_of(address, word);
                         let value = self.plain(instruction, Field::Data, word as u8)?;
-                        self.emit(Op::Store { bytes }, &[low, high, guard, value]);
+                        self.emit(Op::Store { space, bytes }, &[low, high, guard, value]);
                     }
                 } else {
                     let also = self.predicate(instruction, Field::PredicateIn);
@@ -1138,10 +1390,89 @@ impl Lift {
                     let mut values = Vec::new();
                     for word in 0..words {
                         let [low, high] = self.word_of(address, word);
-                        values.push(self.emit(Op::Load { bytes, signed }, &[low, high, when]));
+                        let load = Op::Load { space, bytes, signed };
+                        values.push(self.emit(load, &[low, high, when]));
                     }
                     self.write(instruction, &values)?;
                 }
+            }
+            Code::Atomg | Code::AtomgCas | Code::Red | Code::Atoms | Code::AtomsCas => {
+                refuse(
+                    Self::writes(instruction, Field::PredicateOut)
+                        || instruction.named(Field::Operation) == Some("SPIN"),
+                )?;
+                let kind = instruction.named(Field::Type).unwrap_or_default();
+                let signed = kind == "S32";
+                let whole = matches!(kind, "U32" | "S32");
+                let compares = matches!(instruction.op(), Code::AtomgCas | Code::AtomsCas);
+                let atomic = match instruction.named(Field::Operation) {
+                    _ if compares && whole => Atomic::CompareExchange,
+                    Some("ADD") if kind == "F32" => Atomic::FloatAdd,
+                    _ if !whole => return Err(unsupported()),
+                    Some("ADD") => Atomic::Add,
+                    Some("MIN") => Atomic::Min { signed },
+                    Some("MAX") => Atomic::Max { signed },
+                    Some("INC") => Atomic::Increment,
+                    Some("DEC") => Atomic::Decrement,
+                    Some("AND") => Atomic::And,
+                    Some("OR") => Atomic::Or,
+                    Some("XOR") => Atomic::Xor,
+                    Some("EXCH") => Atomic::Exchange,
+                    _ => return Err(unsupported()),
+                };
+                let shared = matches!(instruction.op(), Code::Atoms | Code::AtomsCas);
+                let space = if shared { Space::Shared } else { Space::Global };
+                let [low, high] = self.address(instruction)?;
+                let mut arguments = vec![low, high, self.guard];
+                if compares {
+                    arguments.push(self.plain(instruction, Field::C, 0)?);
+                    arguments.push(self.plain(instruction, Field::B, 0)?);
+                } else {
+                    arguments.push(self.plain(instruction, Field::Data, 0)?);
+                }
+                let old = self.emit(Op::Atomic { space, atomic }, &arguments);
+                if instruction.op() != Code::Red {
+                    self.write(instruction, &[old])?;
+                }
+            }
+            Code::Bar => {
+                refuse(!instruction.guard().is_true() || !self.counts_lanes())?;
+                self.emit(Op::Barrier, &[]);
+            }
+            Code::Membar => {
+                let workgroup = instruction.named(Field::Order) == Some("CTA");
+                self.emit(Op::Fence { workgroup }, &[]);
+            }
+            // Which cache a line is in changes nothing: a fence is what makes others see it.
+            Code::Cctl | Code::Errbar | Code::Depbar | Code::Ldgdepbar | Code::Nanosleep => {}
+            Code::BmovTo => {}
+            Code::BmovFrom => {
+                let value = self.emit(Op::Input(Input::Convergence), &[]);
+                self.write(instruction, &[value])?;
+            }
+
+            Code::Vote | Code::Voteu => {
+                refuse(!self.counts_lanes())?;
+                let say = self.predicate(instruction, Field::PredicateIn);
+                let guard = self.guard;
+                let vote = match instruction.named(Field::Operation) {
+                    Some("ALL") => Vote::All,
+                    Some("ANY") => Vote::Any,
+                    _ => Vote::Same,
+                };
+                let result = self.emit(Op::Vote(vote), &[say, guard]);
+                let bits = self.emit(Op::Ballot, &[say, guard]);
+                self.write_predicate(instruction, Field::PredicateOut, result);
+                self.write(instruction, &[bits])?;
+            }
+            Code::Shfl => self.shuffle(instruction)?,
+            Code::Fswzadd => self.swizzled(instruction)?,
+            Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
+            Code::Tex | Code::Tld => self.texture(instruction, environment)?,
+            Code::Kill if self.stage == Stage::Fragment => {
+                let also = self.predicate(instruction, Field::PredicateIn);
+                let when = self.emit(Op::Both, &[self.guard, also]);
+                self.emit(Op::Discard, &[when]);
             }
             _ => return Err(unsupported()),
         }
@@ -1149,5 +1480,8 @@ impl Lift {
     }
 }
 
+mod drawing;
+mod numbers;
 #[cfg(test)]
 mod tests;
+mod textures;

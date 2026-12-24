@@ -22,7 +22,7 @@ impl World {
 
     /// Runs one invocation, and gives what is at 0x1_0000_0000.
     fn run(mut self) -> u32 {
-        let program = lift(&mut self).unwrap();
+        let program = lift(Stage::Compute, &mut self).unwrap();
         run(&program, &[Place::default()], &mut self, 1000).unwrap();
         self.memory[&0x1_0000_0000]
     }
@@ -126,13 +126,10 @@ fn an_address_needs_one_pointer() {
 
 #[test]
 fn what_is_not_translated_is_named() {
-    let refused = |text: &str| lift(&mut World::new(text)).unwrap_err();
-    for text in [
-        "FADD.RM R0, R0, R0",
-        "VOTE.ALL R0, PT, PT",
-        "CALL.REL 0x0, PT",
-        "TXQ.DIMENSION R0, RZ, R2",
-    ] {
+    let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
+    for text in
+        ["FFMA.RM R0, R0, R0, R0", "S2R R0, 0x50", "BRX R2, 0x0, PT", "TXQ.DIMENSION R0, RZ, R2"]
+    {
         let Error::Instruction { offset, name, unknown, .. } =
             refused(&format!("NOP\n{text}\nEXIT PT"))
         else {
@@ -147,4 +144,150 @@ fn what_is_not_translated_is_named() {
     };
     assert_eq!(unknown, 5 << 32);
     assert!(matches!(refused("NOP"), Error::Other(_)));
+}
+
+/// Random bits, and more often those at the ends of ranges.
+fn random(state: &mut u64) -> u32 {
+    *state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+    let bits = (*state >> 33) as u32;
+    let ends = [0, 0x8000_0000, 1, 0x7f7f_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000, 0x7fc0_0000];
+    match bits & 7 {
+        0 => ends[(bits >> 3) as usize % 8],
+        // Around the exponents that a half has.
+        1..=5 => ((bits >> 3) % (45 << 23)) + (98 << 23) + ((bits & 1) << 31),
+        _ => (*state >> 20) as u32,
+    }
+}
+
+/// An exact number in units of 2^-48, or `None` for a half that is infinite or not a number.
+fn exact(half: u32) -> Option<i128> {
+    let (exponent, digits) = (half >> 10 & 31, i128::from(half & 0x3ff));
+    let size = match exponent {
+        31 => return None,
+        0 => digits << 24,
+        _ => (digits + 1024) << (23 + exponent),
+    };
+    Some(if half & 0x8000 != 0 { -size } else { size })
+}
+
+/// The half for an exact number that is not zero, found by looking at all of them.
+fn rounded(number: i128, to: &str) -> u32 {
+    let sign = if number < 0 { 0x8000 } else { 0 };
+    let size = number.abs();
+    let (mut low, mut high) = (0, 0x7c00);
+    let value = |half| if half == 0x7c00 { 1 << 64 } else { exact(half).unwrap() };
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if value(middle) <= size { low = middle } else { high = middle }
+    }
+    let up = match to {
+        "" => {
+            let twice = 2 * size;
+            let middle = value(low) + value(high);
+            twice > middle || twice == middle && low & 1 == 1
+        }
+        "RM" => sign != 0 && value(low) != size,
+        "RP" => sign == 0 && value(low) != size,
+        _ => false,
+    };
+    sign | if up { high } else { low }
+}
+
+#[test]
+fn halves_are_rounded_once() {
+    let mov = |register: u32, value: u32| format!("MOV R{register}, {value:#x}, lanes=0xf\n");
+    let mut state = 7;
+    for at in 0..0x1_0000_u32 {
+        if at % 37 != 0 && at & 0x7c00 != 0 && at & 0x7c00 != 0x7c00 {
+            continue;
+        }
+        let wide = f32::from_bits(result(&(mov(2, at) + "F2F.TO_F32.FROM_F16 R0, R2")));
+        match exact(at) {
+            Some(number) => {
+                assert_eq!(f64::from(wide), number as f64 / 2_f64.powi(48), "{at:#x}");
+                assert_eq!(wide.is_sign_negative(), at & 0x8000 != 0);
+            }
+            None => assert!(if at & 0x3ff == 0 { wide.is_infinite() } else { wide.is_nan() }),
+        }
+    }
+    for _ in 0..4000 {
+        let bits = random(&mut state);
+        let x = f64::from(f32::from_bits(bits));
+        for to in ["", "RM", "RP", "RZ"] {
+            let dot = if to.is_empty() { "" } else { "." };
+            let text = format!("F2F.TO_F16.FROM_F32{dot}{to} R0, R2");
+            let half = result(&(mov(2, bits) + &text));
+            // Units of 2^-48 cut a small number off, so what is left of it is kept as one more.
+            let units = x * 2_f64.powi(48);
+            let expected = if x.is_nan() {
+                0x7e00
+            } else if x.is_infinite() || x == 0.0 {
+                bits >> 16 & 0x8000 | if x == 0.0 { 0 } else { 0x7c00 }
+            } else if units.abs() < 1.0 {
+                rounded(units.signum() as i128, to)
+            } else {
+                rounded((units as i128).clamp(-(1 << 70), 1 << 70), to)
+            };
+            assert_eq!(half, expected, "{bits:#x} {to}: {half:#x} {expected:#x}");
+        }
+        let [a, b, c] = [0; 3].map(|_: u32| random(&mut state) >> 13 & 0xffff);
+        let values = mov(2, a) + &mov(3, b) + &mov(4, c);
+        let (Some(x), Some(y), Some(z)) = (exact(a), exact(b), exact(c)) else { continue };
+        let product = (x >> 24) * (y >> 24);
+        for (text, number) in [
+            ("HADD2 R0, R2, R3", x + y),
+            ("HMUL2 R0, R2, R3", product),
+            ("HFMA2 R0, R2, R3, R4", product + z),
+        ] {
+            let half = result(&(values.clone() + text)) & 0xffff;
+            let expected = if number == 0 { half & 0x8000 } else { rounded(number, "") };
+            assert_eq!(half, expected, "{text}: {a:#x} {b:#x} {c:#x}");
+        }
+    }
+}
+
+#[test]
+fn floats_are_rounded_as_the_instruction_says() {
+    let mov = |register: u32, value: u32| format!("MOV R{register}, {value:#x}, lanes=0xf\n");
+    let nearest = |number: f64, to: &str| {
+        let float = number as f32;
+        let wide = f64::from(float);
+        let wrong = match to {
+            "RM" => wide > number,
+            "RP" => wide < number,
+            _ => wide.abs() > number.abs(),
+        };
+        match (wrong, wide > number) {
+            (true, true) => float.next_down(),
+            (true, false) => float.next_up(),
+            _ => float,
+        }
+    };
+    let mut state = 3;
+    for _ in 0..4000 {
+        let (a, b) = (random(&mut state), random(&mut state));
+        let values = mov(2, a) + &mov(3, b);
+        let (x, y) = (f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b)));
+        for to in ["RM", "RP", "RZ"] {
+            let float = |text: String| f32::from_bits(result(&(values.clone() + &text)));
+            // A product of two floats is exact in 64 bits, and so is a sum of two that are not too far apart.
+            let product = float(format!("FMUL.{to} R0, R2, R3"));
+            let expected = nearest(x * y, to);
+            let same = product == expected || product.is_nan() && expected.is_nan();
+            assert!(same, "{a:#x} * {b:#x} {to}: {product:e} {expected:e}");
+            let far = (a >> 23 & 255).abs_diff(b >> 23 & 255) > 28;
+            if !far || x == 0.0 || y == 0.0 {
+                let sum = float(format!("FADD.{to} R0, R2, R3"));
+                let expected = nearest(x + y, to);
+                let same = sum == expected || sum.is_nan() && expected.is_nan();
+                assert!(same, "{a:#x} + {b:#x} {to}: {sum:e} {expected:e}");
+            }
+            let whole = float(format!("I2F.S.TO_F32.FROM_32.{to} R0, R2"));
+            assert_eq!(whole, nearest(f64::from(a as i32), to), "{a:#x} {to}");
+            let whole = float(format!("I2F.U.TO_F32.FROM_32.{to} R0, R2"));
+            assert_eq!(whole, nearest(f64::from(a), to), "{a:#x} {to}");
+        }
+    }
+    assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RM R0, R2, -R2")), 0x8000_0000);
+    assert_eq!(result(&(mov(2, 0x3f80_0000) + "FADD.RP R0, R2, -R2")), 0);
 }

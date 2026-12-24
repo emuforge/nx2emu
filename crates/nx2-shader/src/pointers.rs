@@ -3,7 +3,7 @@
 //! An address is followed back through sums to a pointer in a constant buffer. A program reads the low word of that
 //! pointer, and the place in the buffer is the difference of the two low words.
 
-use crate::ir::{Op, Program, Value};
+use crate::ir::{Op, Program, Space, Value};
 use crate::{Environment, Error};
 use std::collections::BTreeMap;
 
@@ -19,7 +19,13 @@ pub fn find(
     let mut known: BTreeMap<Pointer, bool> = BTreeMap::new();
     for block in &program.blocks {
         for &access in &block.instructions {
-            if !matches!(program.op(access), Op::Load { .. } | Op::Store { .. }) {
+            let global = match program.op(access) {
+                Op::Load { space, .. } | Op::Store { space, .. } | Op::Atomic { space, .. } => {
+                    space == Space::Global
+                }
+                _ => false,
+            };
+            if !global {
                 continue;
             }
             let address = program.arguments(access)[0];

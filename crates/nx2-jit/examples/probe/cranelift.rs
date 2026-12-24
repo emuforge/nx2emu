@@ -21,15 +21,15 @@ pub struct Translator {
     builder: FunctionBuilderContext,
 }
 
-const fn bits(word: u32, low: u32, count: u32) -> u32 {
+pub const fn bits(word: u32, low: u32, count: u32) -> u32 {
     word >> low & ((1 << count) - 1)
 }
 
-const fn bit(word: u32, n: u32) -> bool {
+pub const fn bit(word: u32, n: u32) -> bool {
     word >> n & 1 == 1
 }
 
-const fn sign_extend(value: u32, size: u32) -> i64 {
+pub const fn sign_extend(value: u32, size: u32) -> i64 {
     ((value as u64) << (64 - size)) as i64 >> (64 - size)
 }
 
@@ -671,7 +671,7 @@ impl Block<'_> {
 }
 
 /// The mask of a logical immediate.
-fn bit_mask(word: u32) -> u64 {
+pub fn bit_mask(word: u32) -> u64 {
     let (n, rotate, ones) = (bits(word, 22, 1), bits(word, 16, 6), bits(word, 10, 6));
     let length = 31 - (n << 6 | (!ones & 0x3f)).leading_zeros();
     let size = 1 << length;

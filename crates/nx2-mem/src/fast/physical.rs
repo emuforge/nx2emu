@@ -7,6 +7,7 @@ use nx2_types::{PAGE_SIZE, PAddr};
 
 use super::Tracker;
 use super::host::Shared;
+use crate::monitor::Monitor;
 
 /// From this size on, zeros are made by giving the pages back to the host.
 const DISCARD: u64 = 0x1_0000;
@@ -14,6 +15,7 @@ const DISCARD: u64 = 0x1_0000;
 struct Inner {
     shared: Shared,
     tracker: Tracker,
+    monitor: Monitor,
 }
 
 /// The console's main memory: a handle that is cheap to clone. Pages that were never written read as zero.
@@ -28,7 +30,11 @@ impl PhysicalMemory {
     #[must_use]
     pub fn new(size: u64) -> Self {
         assert!(size.is_multiple_of(PAGE_SIZE), "a whole number of pages");
-        Self(Arc::new(Inner { shared: Shared::new(size), tracker: Tracker::new(size / PAGE_SIZE) }))
+        Self(Arc::new(Inner {
+            shared: Shared::new(size),
+            tracker: Tracker::new(size / PAGE_SIZE),
+            monitor: Monitor::new(),
+        }))
     }
 
     /// Its size in bytes.
@@ -47,6 +53,10 @@ impl PhysicalMemory {
     #[must_use]
     pub fn tracker(&self) -> &Tracker {
         &self.0.tracker
+    }
+
+    pub(super) fn monitor(&self) -> &Monitor {
+        &self.0.monitor
     }
 
     /// Copies from guest memory. This is the graphics processor's side: it is not tracked.

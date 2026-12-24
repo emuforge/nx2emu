@@ -60,8 +60,8 @@ impl Ports {
 /// Services that applications can ask for, and that are not written yet.
 #[rustfmt::skip]
 pub(crate) const NOT_WRITTEN: &[&str] = &[
-    "aud:u", "audin:u", "audout:u", "audrec:u", "audren:u", "bcat:u", "bsd:u", "btm:u", "caps:su", "caps:u", "chat:u",
-    "csrng", "ectx:aw", "fatal:u", "hid", "hidbus", "hwopus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
+    "audin:u", "audout:u", "audrec:u", "bcat:u", "bsd:u", "btm:u", "caps:su", "caps:u", "chat:u",
+    "csrng", "ectx:aw", "fatal:u", "hidbus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
     "mnpp:app", "nfc:mf:u", "nfc:user", "nfp:user", "ngc:u", "ngct:u", "npns:u", "nsd:u", "ntc", "nvdrv",
     "pdm:qry", "pl:u", "psm", "sfdnsres", "spl:", "ssl", "stpl:u", "vi:u",
 ];
