@@ -80,6 +80,18 @@ impl PhysicalMemory {
         self.0.shared.store(address.0, value);
     }
 
+    /// Writes `new` if there is `expected`, as one operation against the guest's accesses, and returns what was there. The
+    /// address is a multiple of 4. This is the graphics processor's side: it is not tracked.
+    #[must_use]
+    pub fn compare_exchange(&self, address: PAddr, expected: u32, new: u32) -> u32 {
+        let mut held = self.0.monitor.hold(address);
+        let found = self.0.shared.compare_exchange(address.0, expected, new);
+        if found == expected {
+            held.written();
+        }
+        found
+    }
+
     /// Sets `size` bytes to `byte`.
     pub fn fill(&self, address: PAddr, size: u64, byte: u8) {
         let shared = &self.0.shared;

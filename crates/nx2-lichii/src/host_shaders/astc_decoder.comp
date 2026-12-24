@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+#define BEGIN_PUSH_CONSTANTS layout(push_constant) uniform PushConstants {
+#define END_PUSH_CONSTANTS };
+#define UNIFORM(n)
+#define BINDING_INPUT_BUFFER 0
+#define BINDING_OUTPUT_IMAGE 1
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+BEGIN_PUSH_CONSTANTS
+UNIFORM(1) uvec2 block_dims;
+UNIFORM(2) uint layer_stride;
+UNIFORM(3) uint block_size;
+UNIFORM(4) uint x_shift;
+UNIFORM(5) uint block_height;
+UNIFORM(6) uint block_height_mask;
+UNIFORM(7) uint native_tiling;
+UNIFORM(8) uvec2 level_extent; // texels of the level decoded; 0 when unset
+END_PUSH_CONSTANTS
+
+layout(binding = BINDING_INPUT_BUFFER, std430) readonly restrict buffer InputBufferU32 {
+    uvec4 astc_data[];
+};
+
+layout(binding = BINDING_OUTPUT_IMAGE) uniform writeonly restrict image2DArray dest_image;
+
+#extension GL_GOOGLE_include_directive : require
+#include "astc_decode.glsl"
+
+void main() {
+    const ivec3 coord = ivec3(gl_GlobalInvocationID * uvec3(block_dims, 1));
+    if (any(greaterThanEqual(coord, imageSize(dest_image)))) {
+        return;
+    }
+    // A decode image larger than the level (reused for several textures): the dispatch's
+    // rounded-up invocations past the level would read input past its data. 0 = unset.
+    if (level_extent.x != 0 &&
+        (uint(coord.x) >= level_extent.x || uint(coord.y) >= level_extent.y)) {
+        return;
+    }
+    const uint ds = uint((block_dims.x * 0.5f + 1024) / (block_dims.x - 1));
+    const uint dt = uint((block_dims.y * 0.5f + 1024) / (block_dims.y - 1));
+    DecodeBlock(ReadAstcBlock(gl_GlobalInvocationID), ds, dt);
+    for (uint j = 0; j < block_dims.y; j++) {
+        for (uint i = 0; i < block_dims.x; i++) {
+            imageStore(dest_image, coord + ivec3(i, j, 0), GetTexel(i, j));
+        }
+    }
+}

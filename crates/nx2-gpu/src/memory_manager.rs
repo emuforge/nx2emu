@@ -1,7 +1,8 @@
 //! `video_core/memory_manager` (.h, .cpp) of Lichii: guest memory by graphics addresses, in order with what the renderer keeps
 //! of it.
 //!
-//! The mappings are those of [`Space`] and [`Memory`]. `device` addresses are addresses of the console's memory.
+//! The mappings are those of [`Space`] and [`Memory`]. A `device` address below the end of the console's memory is that place
+//! in it, and the others are those of sparse regions, which can have no memory ([`crate::device_ranges`]).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -9,11 +10,12 @@
 //
 // Left out: the tables of pages, the TLBs, the snapshot of the mappings and the runs of big pages (memory_manager.cpp:82-350,
 // 419-470, 1115-1242), which only make the same answers faster; `WriteConstantBufferData` and what belongs to it (968-1070),
-// which only the split's fast draw calls; `Nx2BackSparseWrite` (872), as a sparse range has no memory here.
+// which only the split's fast draw calls; `WriteWordsCached` (943-960), which only the split calls; what is kept of writes to
+// pages without memory (`WriteKept`, 893), as in `device_ranges`.
 
 use std::ops::Range;
 
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::GpuVa;
 
 use crate::cache_types::CacheType;
 use crate::gpu::{Context, Shared};
@@ -22,7 +24,7 @@ use crate::space::{Memory, Space};
 
 /// An address of the graphics processor.
 pub type GPUVAddr = u64;
-/// An address of the device, which is an address of the console's memory here.
+/// An address of the device ([`crate::device_ranges`]).
 pub type DAddr = u64;
 /// An address of a process, which is an address of the console's memory here.
 pub type VAddr = u64;
@@ -211,14 +213,15 @@ impl MemoryManager<'_> {
         at < ADDRESS_SPACE_SIZE && size as u64 <= ADDRESS_SPACE_SIZE - at
     }
 
-    fn find(&self, at: GPUVAddr) -> Option<(Option<PAddr>, u64, u8)> {
-        self.memory.find(self.space?, GpuVa(at))
+    /// The device address, which is there for a sparse region without memory, too.
+    fn find(&self, at: GPUVAddr) -> Option<(Option<DAddr>, u64, u8)> {
+        self.memory.find_device(self.space?, GpuVa(at))
     }
 
     /// `GpuToCpuAddress`.
     #[must_use]
     pub fn gpu_to_cpu_address(&self, at: GPUVAddr) -> Option<DAddr> {
-        self.find(at)?.0.map(|place| place.0)
+        self.find(at)?.0
     }
 
     /// `GpuToCpuAddress` of a range: the place of the first page of it that has memory.
@@ -239,7 +242,7 @@ impl MemoryManager<'_> {
     #[must_use]
     pub fn gpu_to_cpu_span(&self, at: GPUVAddr, size: usize) -> (Option<DAddr>, usize) {
         let (place, left) = match self.find(at) {
-            Some((place, left, _)) => (place.map(|place| place.0), left),
+            Some((place, left, _)) => (place, left),
             None => (None, PAGE_SIZE - at % PAGE_SIZE),
         };
         (place, left.min(size as u64) as usize)
@@ -264,11 +267,11 @@ impl MemoryManager<'_> {
                     let end = done + left.min(size - done);
                     match runs.last_mut() {
                         Some((start, part))
-                            if part.end as u64 == done && *start + part.len() as u64 == place.0 =>
+                            if part.end as u64 == done && *start + part.len() as u64 == place =>
                         {
                             part.end = end as usize;
                         }
-                        _ => runs.push((place.0, done as usize..end as usize)),
+                        _ => runs.push((place, done as usize..end as usize)),
                     }
                     left
                 }
@@ -369,9 +372,22 @@ impl MemoryManager<'_> {
 
     /// `WriteBlockUnsafe`: the renderer's caches are not told. `false` when a part is not mapped.
     pub fn write_block_unsafe(&self, at: GPUVAddr, data: &[u8]) -> bool {
+        self.back_sparse_write(at, data);
+        self.copy_in(at, data)
+    }
+
+    /// `Nx2BackSparseWrite`: gives the pages of sparse regions that the write lands on their memory first (otherwise it is
+    /// dropped). It gets the whole write, before that is split into parts.
+    fn back_sparse_write(&self, at: GPUVAddr, data: &[u8]) {
+        self.memory.sparse_regions.back_sparse_write(at, data);
+    }
+
+    /// The copy of `WriteBlockImpl`.
+    fn copy_in(&self, at: GPUVAddr, data: &[u8]) -> bool {
         let (runs, is_mapped) = self.runs(at, data.len());
+        let device = self.memory.device_memory();
         for (place, part) in runs {
-            self.memory.physical.copy_in(PAddr(place), &data[part]);
+            device.write_block_unsafe(place, &data[part]);
         }
         is_mapped
     }
@@ -449,6 +465,7 @@ impl Context<'_> {
         if !self.shared.renderer.is_rasterizer() {
             return self.write_for_others(at, data, order, who);
         }
+        self.gpu_memory().back_sparse_write(at, data);
         let which = CacheType::ALL;
         for (place, part) in self.runs(at, data.len()) {
             let size = part.len() as u64;
@@ -471,6 +488,7 @@ impl Context<'_> {
         if !self.shared.renderer.is_rasterizer() {
             return self.write_for_others(at, data, order, who);
         }
+        self.gpu_memory().back_sparse_write(at, data);
         for (place, part) in self.runs(at, data.len()) {
             self.shared.renderer.finish_read(place, part.len() as u64);
         }
@@ -519,7 +537,7 @@ impl Context<'_> {
     }
 
     fn write_memory(&mut self, at: GPUVAddr, data: &[u8], who: &str) {
-        if !self.gpu_memory().write_block_unsafe(at, data) {
+        if !self.gpu_memory().copy_in(at, data) {
             self.shared.unmapped(at, who);
         }
     }
@@ -534,13 +552,16 @@ impl Context<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use nx2_mem::PhysicalMemory;
+    use nx2_types::PAddr;
 
     use super::*;
 
     #[test]
     fn a_submapped_range_ends_where_memory_jumps() {
-        let memory = Memory { physical: PhysicalMemory::new(0x1_0000), device: None };
+        let memory = Memory::new(PhysicalMemory::new(0x1_0000));
         let mut space = Space::default();
         space.map(GpuVa(0x1_0000), 0x4000, 0x1000, 6);
         // Behind it in memory, too, with another kind.
@@ -552,5 +573,29 @@ mod tests {
         assert_eq!(ranges, [(0x1_0800, 0x1800), (0x1_2000, 0x1000), (0x1_4000, 0x800)]);
         let places = memory.get_submapped_device_range(0x1_0800, 0x4000);
         assert_eq!(places, [(0x4800, 0x1800), (0x9000, 0x1000), (0xa000, 0x800)]);
+    }
+
+    #[test]
+    fn a_write_to_a_region_asks_for_memory_first() {
+        let physical = PhysicalMemory::new(0x4_0000);
+        let memory = Memory::new(physical.clone());
+        let device = memory.ranges.allocate(0x2000).expect("there is room");
+        let mut space = Space::default();
+        space.map(GpuVa(0x10_0000), device, 0x2000, 0);
+        let ranges = memory.ranges.clone();
+        memory.sparse_regions.set_sparse_backing(Some(Arc::new(move |at: u64, data: &[u8]| {
+            assert_eq!((at, data.len()), (0x10_0ffe, 4), "the whole write");
+            ranges.map(device, PAddr(0x5000), 0x1000);
+            ranges.map(device + 0x1000, PAddr(0x9000), 0x1000);
+        })));
+        memory.sparse_regions.add_sparse_span(0x10_0000, 0x2000);
+        let manager = MemoryManager { space: Some(&space), memory: &memory };
+        // The device address is there before the memory is, and it goes on where memory does not.
+        assert_eq!(manager.gpu_to_cpu_address(0x10_0000), Some(device));
+        assert!(manager.is_continuous_range(0x10_0000, 0x2000));
+        assert!(manager.write_block_unsafe(0x10_0ffe, &[1, 2, 3, 4]));
+        assert_eq!(physical.read::<u16>(PAddr(0x5ffe)), 0x0201);
+        assert_eq!(physical.read::<u16>(PAddr(0x9000)), 0x0403);
+        assert_eq!(manager.read_u32(0x10_0ffe), 0x0403_0201);
     }
 }

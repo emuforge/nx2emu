@@ -1,13 +1,13 @@
 //! Memory with a handle: shared memory of a service, and transfer memory of the program.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nx2_mem::{Permission, PhysicalMemory};
 use nx2_types::{PAGE_SIZE, PAddr, Table, VAddr};
 
 use crate::handles::Target;
-use crate::ipc::{MemoryId, MemoryKind};
+use crate::ipc::{MemoryId, MemoryKind, SystemMemory};
 use crate::machine::Machine;
 use crate::memory::APPLICATION_POOL;
 use crate::pages::{Holds, Pool};
@@ -34,13 +34,35 @@ struct Entry {
 pub struct Memories {
     names: Table<MemoryKind>,
     all: HashMap<MemoryId, Entry>,
-    system: Pool,
+    system: Arc<System>,
+}
+
+/// The system's part of main memory.
+struct System(Mutex<Pool>);
+
+impl System {
+    fn pool(&self) -> MutexGuard<'_, Pool> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl SystemMemory for System {
+    fn take(&self, size: u64) -> Option<Pieces> {
+        self.pool().take(size.next_multiple_of(PAGE_SIZE))
+    }
+    fn give_back(&self, pieces: &[(PAddr, u64)]) {
+        let mut pool = self.pool();
+        for &(start, size) in pieces {
+            pool.give_back(start, size.next_multiple_of(PAGE_SIZE));
+        }
+    }
 }
 
 impl Memories {
     pub fn new(memory: PhysicalMemory, holds: Arc<Holds>) -> Self {
         let end = memory.size();
         let system = Pool::new(memory, APPLICATION_POOL, end, holds);
+        let system = Arc::new(System(Mutex::new(system)));
         Self { names: Table::default(), all: HashMap::new(), system }
     }
 
@@ -61,13 +83,15 @@ impl Memories {
     }
 
     pub fn take(&mut self, size: u64) -> Result<Pieces> {
-        self.system.take(size.next_multiple_of(PAGE_SIZE)).ok_or(OUT_OF_MEMORY)
+        self.system.take(size).ok_or(OUT_OF_MEMORY)
     }
 
     pub fn give_back(&mut self, pieces: &[(PAddr, u64)]) {
-        for &(start, size) in pieces {
-            self.system.give_back(start, size.next_multiple_of(PAGE_SIZE));
-        }
+        self.system.give_back(pieces);
+    }
+
+    pub fn system(&self) -> Arc<dyn SystemMemory> {
+        self.system.clone()
     }
 }
 

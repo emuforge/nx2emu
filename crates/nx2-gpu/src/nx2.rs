@@ -7,17 +7,16 @@
 // C++ has one of each for the process, and here [`Semaphores`] has those of a console. Left out:
 // - the pages that the card wrote and those with command lists (nx2.h:46-161), which are with the buffer cache:
 //   `Renderer::may_be_gpu_written` asks it;
-// - the sparse regions (300-503), whose tiles this crate takes from the mappings;
+// - the sparse regions (300-503), which are in `sparse_regions`;
 // - `Nx2PendingWake` (511-578) and `WordStored` (672-692), as the front end's thread looks again by itself after a time.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nx2_mem::PhysicalMemory;
-use nx2_types::PAddr;
-
+use crate::device_ranges::DeviceMemory;
 use crate::memory_manager::{DAddr, GPUVAddr};
+use crate::sparse_regions::SparseRegions;
 
 /// `GpuSemaphoreOperation::AcquireEqual`.
 pub const ACQUIRE_EQUAL: u32 = 1;
@@ -209,33 +208,51 @@ impl Semaphores {
         }
     }
 
-    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:136-140): the word is changed, and nobody is told.
-    pub(crate) fn reduce(
-        memory: &PhysicalMemory,
-        device_address: DAddr,
-        combine: impl FnOnce(u32) -> u32,
-    ) {
-        let mut word = [0; 4];
-        memory.copy_out(PAddr(device_address), &mut word);
-        let value = combine(u32::from_le_bytes(word));
-        memory.copy_in(PAddr(device_address), &value.to_le_bytes());
+    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:134-137): the word is changed, and nobody is told.
+    pub(crate) fn reduce(word: &GuestWord, combine: impl FnOnce(u32) -> u32) {
+        word.write(combine(word.read()));
     }
 
     /// A release that combines with the word in memory: what the fences of `ProcessNativeMethod` do for a QMD's
-    /// (kepler_compute.cpp:521-536, 562-574).
-    pub(crate) fn combine(
-        &self,
-        memory: &PhysicalMemory,
-        (device_address, gpu_address): (DAddr, GPUVAddr),
-        combine: impl Fn(u32) -> u32,
-    ) {
-        let mut word = [0; 4];
-        memory.copy_out(PAddr(device_address), &mut word);
-        let guest = u32::from_le_bytes(word);
+    /// (kepler_compute.cpp:505-519, 543-556).
+    pub(crate) fn combine(&self, word: &GuestWord, combine: impl Fn(u32) -> u32) {
+        let guest = word.read();
         let value = combine(guest);
-        memory.copy_in(PAddr(device_address), &value.to_le_bytes());
-        let seen = self.note_combined_release(device_address, gpu_address, guest, value, combine);
-        self.on_write(device_address, seen);
+        word.write(value);
+        let seen = self.note_combined_release(
+            word.device_address,
+            word.gpu_address,
+            guest,
+            value,
+            combine,
+        );
+        self.on_write(word.device_address, seen);
+    }
+}
+
+/// A word that a fence changes: `MemoryManager::Read<u32>` and `Write<u32>` (memory_manager.cpp:490-560), with the addresses
+/// looked up before.
+pub(crate) struct GuestWord {
+    pub memory: DeviceMemory,
+    pub sparse_regions: Arc<SparseRegions>,
+    pub device_address: DAddr,
+    pub gpu_address: GPUVAddr,
+}
+
+impl GuestWord {
+    fn read(&self) -> u32 {
+        let mut word = [0; 4];
+        self.memory.read_block_unsafe(self.device_address, &mut word);
+        u32::from_le_bytes(word)
+    }
+
+    fn write(&self, value: u32) {
+        let word = value.to_le_bytes();
+        // A Switch 2 sparse block nobody wrote yet gets its memory now.
+        if self.memory.ranges.find(self.device_address, 4).0.is_none() {
+            self.sparse_regions.back_sparse_write(self.gpu_address, &word);
+        }
+        self.memory.write_block_unsafe(self.device_address, &word);
     }
 }
 

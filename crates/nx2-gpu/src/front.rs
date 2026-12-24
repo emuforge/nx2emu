@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
 
+use crate::cache_types::CacheType;
 use crate::counters::Counters;
+use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
 use crate::gpu::{Gpu, Shared, Work};
 use crate::memory_manager::{Mapping, MemoryManager};
@@ -20,6 +22,7 @@ use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitE
 use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
+use crate::sparse_regions::SparseRegions;
 
 /// How long the thread waits until it looks again at a value in memory: nobody says when the game changes it.
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
@@ -36,6 +39,10 @@ type OnRefresh = Arc<dyn Fn(u64) + Send + Sync>;
 enum Job {
     Create(u32, SpaceId),
     Change(u32, Mapping),
+    /// `Nx2SparseTile`: a device address, a size and the memory for it.
+    Tile(u64, u64, Vec<(PAddr, u64)>),
+    /// The end of a range of device addresses, for the work of a space.
+    Release(u32, u64, u64),
     Destroy(u32),
     Open(u32, u32, Arc<AtomicU64>),
     Close(u32),
@@ -120,22 +127,31 @@ pub struct FrontEnd {
     names: Mutex<Names>,
     semaphores: Arc<Semaphores>,
     counters: Arc<dyn Syncpoints>,
+    sparse_regions: Arc<SparseRegions>,
+    device_ranges: Arc<DeviceRanges>,
     clock: Arc<dyn Clock>,
     refresh: Refresh,
 }
 
 impl FrontEnd {
-    /// Starts the thread.
+    /// Starts the thread. The renderer has the same `sparse_regions` and `device_ranges`.
     #[must_use]
     pub fn new(
         clock: Arc<dyn Clock>,
         physical: PhysicalMemory,
         renderer: Box<dyn Renderer>,
+        sparse_regions: Arc<SparseRegions>,
+        device_ranges: Arc<DeviceRanges>,
     ) -> Self {
         let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
-        let renderer = Queue::with_thread(renderer, physical.clone());
-        let names = Names::new(Memory { physical: physical.clone(), device: None });
-        let memory = Memory { physical, device: None };
+        let renderer = Queue::with_thread(renderer, physical.clone(), device_ranges.clone());
+        let memory = || Memory {
+            physical: physical.clone(),
+            device: None,
+            ranges: device_ranges.clone(),
+            sparse_regions: sparse_regions.clone(),
+        };
+        let (names, memory) = (Names::new(memory()), memory());
         let worker = Worker {
             gpu: Gpu::new(memory, counters.clone(), renderer),
             moved: Instant::now(),
@@ -165,6 +181,8 @@ impl FrontEnd {
             names: Mutex::new(names),
             semaphores,
             counters,
+            sparse_regions,
+            device_ranges,
             clock,
             refresh: Refresh::default(),
         }
@@ -220,6 +238,12 @@ impl GpuPort for FrontEnd {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.counters.clone()
     }
+    fn sparse_regions(&self) -> Arc<SparseRegions> {
+        self.sparse_regions.clone()
+    }
+    fn device_ranges(&self) -> Arc<DeviceRanges> {
+        self.device_ranges.clone()
+    }
     fn create_space(&self, _bits: u32) -> SpaceId {
         let mut names = self.names();
         let (id, number) = (names.table.insert(SpaceKind), names.next());
@@ -249,6 +273,19 @@ impl GpuPort for FrontEnd {
             false => Mapping::Unmap { at: at.0, size },
         };
         self.change(space, mapping);
+    }
+    fn remap_tile(&self, _space: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>) {
+        self.send(Job::Tile(device, size, pieces));
+    }
+    fn release_range(&self, space: SpaceId, device: u64, size: u64) {
+        let number = self.names().spaces.get(&space).copied();
+        match number {
+            Some(number) => self.send(Job::Release(number, device, size)),
+            None => {
+                self.device_ranges.unmap(device, size);
+                self.device_ranges.free(device, size);
+            }
+        }
     }
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa) {
         self.change(space, Mapping::Syncpoints { at: at.0 });
@@ -327,8 +364,19 @@ struct After {
 
 enum Then {
     Call(Call),
+    /// A range of device addresses goes: where it is, and its size.
+    Release(u64, u64),
     /// The space goes.
     Destroy,
+}
+
+/// `DeviceMemoryManager::Unmap`: the caches over the range are invalidated while its memory is still there. What they hold
+/// of memory by other addresses stays.
+fn unmap_device(shared: &mut Shared, device: u64, size: u64) {
+    // A renderer with a thread of its own still has work that sees the memory.
+    shared.catch_up();
+    shared.renderer.invalidate_region(device, size, CacheType::ALL);
+    shared.memory.ranges.unmap(device, size);
 }
 
 struct Worker {
@@ -408,6 +456,19 @@ impl Worker {
                 // The space is there: it goes behind all that was asked for it.
                 let _ = shared.change_space(number, mapping);
             }
+            Job::Tile(device, size, pieces) => {
+                // `RemapSparseTile`. Unmapping first keeps the reverse map right and invalidates the caches over the tile,
+                // whose contents are now what the game's memory holds there.
+                unmap_device(shared, device, size);
+                let mut at = device;
+                for (memory, length) in pieces {
+                    shared.memory.ranges.map(at, memory, length);
+                    at += length;
+                }
+            }
+            Job::Release(space, device, size) => {
+                self.afters.push(After { space, last, then: Then::Release(device, size) });
+            }
             Job::Destroy(space) => {
                 self.spaces.retain(|_, number| *number != space);
                 self.afters.push(After { space, last, then: Then::Destroy });
@@ -442,6 +503,10 @@ impl Worker {
         for After { space, then, .. } in ready {
             match then {
                 Then::Call(f) => gpu.shared.signal_fence(f),
+                Then::Release(device, size) => {
+                    unmap_device(&mut gpu.shared, device, size);
+                    gpu.shared.memory.ranges.free(device, size);
+                }
                 Then::Destroy => _ = gpu.shared.spaces.remove(&space),
             }
         }
@@ -533,7 +598,8 @@ mod tests {
         let memory = PhysicalMemory::new(0x10000);
         let clock = Arc::new(Still);
         let renderer = NullRenderer::new(memory.clone(), drop).with_clock(clock.clone());
-        let gpu = FrontEnd::new(clock, memory.clone(), Box::new(renderer));
+        let ranges = Arc::new(DeviceRanges::new(memory.size()));
+        let gpu = FrontEnd::new(clock, memory.clone(), Box::new(renderer), Arc::default(), ranges);
         let space = gpu.create_space(40);
         gpu.map(space, GpuVa(LISTS), PAddr(0), 0x1000, MapFlags::default());
         gpu.map(space, GpuVa(VALUES), PAddr(0x1000), 0x1000, MapFlags::default());
@@ -630,6 +696,30 @@ mod tests {
         memory.write(PAddr(0x1000), 6u32);
         wait(&done);
         assert_eq!((memory.read::<u32>(PAddr(0x1004)), syncpoints.value(id)), (1, 1));
+    }
+
+    #[test]
+    fn a_region_shows_other_memory_at_the_same_addresses() {
+        let (gpu, memory, space, channel) = machine();
+        let ranges = gpu.device_ranges();
+        let device = ranges.allocate(0x2_0000).expect("there is room");
+        gpu.map(space, GpuVa(PAGE), PAddr(device), 0x2_0000, MapFlags::default());
+        let places = [Some(0x2000), None, Some(0x3000)];
+        for (n, place) in (0..).zip(places) {
+            let pieces = place.map(|place| (PAddr(place), 0x1000));
+            gpu.remap_tile(space, device + 0x1000, 0x1000, pieces.into_iter().collect());
+            let list = semaphore(PAGE + 0x1000, n + 1, RELEASE);
+            let entry = put(&memory, u64::from(n) * 0x100, &list);
+            gpu.submit(channel, &[entry], &[], &[]).unwrap();
+            wait(&after(&gpu, space));
+        }
+        // What was written while nothing was there is lost.
+        let read = |at| memory.read::<u32>(PAddr(at));
+        assert_eq!([read(0x2000), read(0x3000)], [1, 3]);
+        gpu.release_range(space, device, 0x2_0000);
+        wait(&after(&gpu, space));
+        assert!(ranges.is_unbacked(device, 0x2_0000));
+        assert_eq!(ranges.allocate(0x2_0000), Some(device));
     }
 
     #[test]
