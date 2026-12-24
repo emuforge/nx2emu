@@ -17,7 +17,7 @@ use crate::engines::kepler_compute::KeplerCompute;
 use crate::engines::maxwell_3d::Maxwell3D;
 use crate::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand, MaxwellDMA};
 use crate::log;
-use crate::memory_manager::{CachedWrites, DAddr, GPUVAddr};
+use crate::memory_manager::{CachedWrites, DAddr, GPUVAddr, MemoryManager};
 use crate::nx2::Semaphores;
 use crate::port::Layer;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
@@ -138,6 +138,11 @@ pub trait EngineState {
     /// The copy engine of the same channel.
     fn maxwell_dma(&self) -> Option<&MaxwellDMA> {
         log::missing("the copy engine of a channel (EngineState::maxwell_dma)");
+        None
+    }
+    /// The address space of the same channel, over memory.
+    fn memory_manager(&self) -> Option<MemoryManager<'_>> {
+        log::missing("the address space (EngineState::memory_manager)");
         None
     }
     /// `MemoryManager::FlushCaching`: takes the writes of the lists that the caches were not told of yet. The renderer gives
@@ -761,9 +766,23 @@ pub trait Renderer: Send {
         self.expects_no_rasterizer("UnmapMemory");
     }
     /// `ModifyGPUMemory`: a range of graphics addresses of the address space `as_id` leads somewhere else after this.
-    fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
-        let _ = (as_id, addr, size);
+    /// `memory` still has the old mappings, as in C++: an image that lies partly in the range is written back through them.
+    fn modify_gpu_memory(
+        &mut self,
+        as_id: usize,
+        memory: MemoryManager<'_>,
+        addr: GPUVAddr,
+        size: u64,
+    ) {
+        let _ = (as_id, memory, addr, size);
         self.expects_no_rasterizer("ModifyGPUMemory");
+    }
+    /// The address space `as_id` has the mappings of `memory` now. C++ has no such call, as its caches share one page table
+    /// with the front end. It is for a renderer that keeps mappings of its own, also of spaces that no bound channel has.
+    /// It comes after each change, and before `unmap_memory` of the same change.
+    fn mappings_changed(&mut self, as_id: usize, memory: MemoryManager<'_>) {
+        let _ = (as_id, memory);
+        self.expects_no_rasterizer("mappings_changed");
     }
     /// `FlushAndInvalidateRegion`.
     fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {

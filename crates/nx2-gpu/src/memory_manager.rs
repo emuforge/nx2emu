@@ -90,16 +90,20 @@ impl Shared {
                 Mapping::Unmap { at, size } => (at, size, EntryType::Free),
                 Mapping::Kind { .. } | Mapping::Syncpoints { .. } => (0, 0, EntryType::Free),
             };
+            let memory = MemoryManager { space: Some(space), memory: &self.memory };
             if matches!(mapping, Mapping::Unmap { .. }) {
-                let memory = MemoryManager { space: Some(space), memory: &self.memory };
                 gone = memory.get_submapped_device_range(at, size as usize);
             }
             for (at, size) in mapping_changes(space, at, size, entry) {
-                self.renderer.modify_gpu_memory(number as usize, at, size);
+                self.renderer.modify_gpu_memory(number as usize, memory, at, size);
             }
         }
         if let Some(space) = self.spaces.get_mut(&number) {
             mapping.apply(space);
+            if self.renderer.is_rasterizer() {
+                let memory = MemoryManager { space: Some(space), memory: &self.memory };
+                self.renderer.mappings_changed(number as usize, memory);
+            }
         }
         for (at, size) in gone {
             self.renderer.unmap_memory(at, size as u64);
@@ -190,8 +194,10 @@ pub(crate) enum Order {
 /// An address space over the console's memory. What the renderer still has to write is not in what this reads.
 #[derive(Clone, Copy)]
 pub struct MemoryManager<'a> {
-    pub(crate) space: Option<&'a Space>,
-    pub(crate) memory: &'a Memory,
+    /// The mappings, or `None` for a channel without an address space.
+    pub space: Option<&'a Space>,
+    /// What they lead to.
+    pub memory: &'a Memory,
 }
 
 impl MemoryManager<'_> {
@@ -247,7 +253,8 @@ impl MemoryManager<'_> {
 
     /// Each part of a range that has memory, joined where memory goes on (`ForEachMappedDeviceRun`), and whether all of the
     /// range is mapped or sparse.
-    pub(crate) fn runs(&self, at: GPUVAddr, size: usize) -> (Vec<(DAddr, Range<usize>)>, bool) {
+    #[must_use]
+    pub fn runs(&self, at: GPUVAddr, size: usize) -> (Vec<(DAddr, Range<usize>)>, bool) {
         let size = size as u64;
         let mut runs: Vec<(DAddr, Range<usize>)> = Vec::new();
         let (mut done, mut is_mapped) = (0, true);
@@ -285,18 +292,13 @@ impl MemoryManager<'_> {
         runs.into_iter().map(|(place, part)| (place, part.len())).collect()
     }
 
-    /// `GetSubmappedRange`: the parts of a range that have memory, by their graphics addresses.
+    /// `GetSubmappedRange`: the parts of a range that have memory, by their graphics addresses. One ends where memory does
+    /// not go on, too.
     #[must_use]
     pub fn get_submapped_range(&self, at: GPUVAddr, size: usize) -> Vec<(GPUVAddr, usize)> {
-        let mut ranges: Vec<(GPUVAddr, usize)> = Vec::new();
-        for (_, part) in self.runs(at, size.min(ADDRESS_SPACE_SIZE.saturating_sub(at) as usize)).0 {
-            let (start, length) = (at + part.start as u64, part.len());
-            match ranges.last_mut() {
-                Some(last) if last.0 + last.1 as u64 == start => last.1 += length,
-                _ => ranges.push((start, length)),
-            }
-        }
-        ranges
+        let size = size.min(ADDRESS_SPACE_SIZE.saturating_sub(at) as usize);
+        let (runs, _) = self.runs(at, size);
+        runs.into_iter().map(|(_, part)| (at + part.start as u64, part.len())).collect()
     }
 
     /// `MaxContinuousRange`: how much of a range goes on in memory from its start.
@@ -527,5 +529,28 @@ impl Context<'_> {
             Order::List => self.shared.write(self.channel.space, at, data, who),
             Order::Copy => self.shared.write_copy(self.channel.space, at, data, who),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nx2_mem::PhysicalMemory;
+
+    use super::*;
+
+    #[test]
+    fn a_submapped_range_ends_where_memory_jumps() {
+        let memory = Memory { physical: PhysicalMemory::new(0x1_0000), device: None };
+        let mut space = Space::default();
+        space.map(GpuVa(0x1_0000), 0x4000, 0x1000, 6);
+        // Behind it in memory, too, with another kind.
+        space.map(GpuVa(0x1_1000), 0x5000, 0x1000, 8);
+        space.map(GpuVa(0x1_2000), 0x9000, 0x1000, 8);
+        space.map(GpuVa(0x1_4000), 0xa000, 0x1000, 8);
+        let memory = MemoryManager { space: Some(&space), memory: &memory };
+        let ranges = memory.get_submapped_range(0x1_0800, 0x4000);
+        assert_eq!(ranges, [(0x1_0800, 0x1800), (0x1_2000, 0x1000), (0x1_4000, 0x800)]);
+        let places = memory.get_submapped_device_range(0x1_0800, 0x4000);
+        assert_eq!(places, [(0x4800, 0x1800), (0x9000, 0x1000), (0xa000, 0x800)]);
     }
 }

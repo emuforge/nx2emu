@@ -140,6 +140,18 @@ impl Space {
         }
     }
 
+    /// Has the mappings of `other` after this, by its changes when it still knows them.
+    pub fn follow(&mut self, other: &Self) {
+        if (self.id, self.changes) == (other.id, other.changes) {
+            return;
+        }
+        match other.since(self.changes).filter(|_| self.id == other.id) {
+            Some(changes) => changes.iter().for_each(|change| self.change(*change)),
+            None => *self = other.clone(),
+        }
+        self.syncpoints = other.syncpoints;
+    }
+
     fn note(&mut self, change: Change) {
         self.changes += 1;
         if self.log.len() >= REMEMBERED * 2 {
@@ -423,6 +435,20 @@ mod tests {
             assert_eq!(memory.word(&space, GpuVa(at)), Some(7));
             assert_eq!(memory.find(&space, GpuVa(at)), Some((Some(PAddr(0x10)), 0xff0, kind)));
         }
+    }
+
+    #[test]
+    fn a_follower_has_the_same_mappings_after_each_change() {
+        let mut space = Space::default();
+        space.map(GpuVa(0x1_0000), 0x8000, 0x4000, 6);
+        let mut follower = Space::default();
+        follower.follow(&space);
+        assert_eq!((follower.id, &follower.ranges), (space.id, &space.ranges));
+        space.unmap(GpuVa(0x1_1000), 0x1000);
+        space.map_syncpoints(GpuVa(0x5_0000));
+        follower.follow(&space);
+        assert_eq!((follower.changes, &follower.ranges), (space.changes, &space.ranges));
+        assert_eq!(follower.syncpoints(), Some(GpuVa(0x5_0000)));
     }
 
     #[test]

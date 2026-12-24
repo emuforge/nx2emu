@@ -23,7 +23,7 @@ use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::fermi_2d::{Config, Surface};
 use crate::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand};
 use crate::log;
-use crate::memory_manager::{DAddr, GPUVAddr};
+use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::native_qmd::{self, Descriptor};
 use crate::nx2::Semaphores;
 use crate::port::Layer;
@@ -839,9 +839,21 @@ impl Queue {
         }
     }
 
-    pub(crate) fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
+    pub(crate) fn modify_gpu_memory(
+        &mut self,
+        as_id: usize,
+        memory: MemoryManager<'_>,
+        addr: GPUVAddr,
+        size: u64,
+    ) {
         if let Some(renderer) = self.here() {
-            renderer.modify_gpu_memory(as_id, addr, size);
+            renderer.modify_gpu_memory(as_id, memory, addr, size);
+        }
+    }
+
+    pub(crate) fn mappings_changed(&mut self, as_id: usize, memory: MemoryManager<'_>) {
+        if let Some(renderer) = self.here() {
+            renderer.mappings_changed(as_id, memory);
         }
     }
 

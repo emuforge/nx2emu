@@ -129,6 +129,9 @@ impl EngineState for GpuMemory<'_> {
         let changes = self.space.map_or(0, |space| self.memory.changes(space));
         Mappings { space: self.number, changes }
     }
+    fn memory_manager(&self) -> Option<MemoryManager<'_>> {
+        Some(MemoryManager { space: self.space, memory: self.memory })
+    }
     fn flush_caching(&mut self) -> CachedWrites {
         let memory = MemoryManager { space: self.space, memory: self.memory };
         self.caching
@@ -222,6 +225,9 @@ impl EngineState for State<'_> {
     fn maxwell_dma(&self) -> Option<&MaxwellDMA> {
         let Source::Engines(engines, _) = &self.source else { return None };
         Some(&engines.maxwell_dma)
+    }
+    fn memory_manager(&self) -> Option<MemoryManager<'_>> {
+        self.gpu_memory.memory_manager()
     }
     fn flush_caching(&mut self) -> CachedWrites {
         self.gpu_memory.flush_caching()
