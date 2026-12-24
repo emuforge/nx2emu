@@ -85,7 +85,8 @@ fn settings(values: &[i32]) -> Settings {
     Settings {
         docked: value(setting::DOCKED) != 0,
         fps_limit: choice(&FPS_LIMITS, value(setting::FPS_LIMIT)),
-        resolution: choice(&Resolution::ALL, value(setting::RESOLUTION)),
+        // Not from its row, which is hidden: see `shows_setting`.
+        resolution: Resolution::Native,
         anisotropy: choice(&Anisotropy::ALL, value(setting::ANISOTROPY)),
         texture_compression: choice(&TextureCompression::ALL, value(setting::TEXTURE_COMPRESSION)),
         memory_use: choice(&MemoryUse::ALL, value(setting::MEMORY_USE)),
@@ -279,6 +280,11 @@ impl Console for Game {
     fn frame_rate(&self) -> f64 {
         60.0
     }
+    fn shows_setting(&self, setting: usize) -> bool {
+        // Away from Native, a program that reads both the scale and the render area is not built, and its draws are left
+        // out. Textures are BC3 on cards with less than 20 GiB, whatever is chosen.
+        !matches!(setting, setting::RESOLUTION | setting::TEXTURE_COMPRESSION)
+    }
     fn set(&mut self, setting: usize, value: i32) {
         let Some(live) = &self.live else { return };
         match setting {
@@ -319,10 +325,7 @@ mod tests {
             assert_eq!(setting.values.names().map(|n| n.len()), Some(count), "{}", setting.name);
         }
         let [mut small, mut large] = [[0; 7], [0; 7]];
-        (small[setting::RESOLUTION], large[setting::RESOLUTION]) = (0, 3);
         (small[setting::FPS_LIMIT], large[setting::FPS_LIMIT]) = (1, 3);
-        assert_eq!(settings(&small).resolution, Resolution::Half);
-        assert_eq!(settings(&large).resolution, Resolution::OneAndAHalf);
         assert_eq!((settings(&small).fps_limit, settings(&large).fps_limit), (30, 60));
     }
 
