@@ -10,5 +10,10 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+nx2-gpu = { path = "../nx2-gpu" }
+nx2-mem = { path = "../nx2-mem" }
+nx2-types = { path = "../nx2-types" }
+
 [lints]
 workspace = true

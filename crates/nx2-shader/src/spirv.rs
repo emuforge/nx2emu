@@ -5,8 +5,8 @@
 
 use crate::eval::edge;
 use crate::ir::{
-    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Rounding, Sampling, Space,
-    Texture, Value, Vote,
+    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Reduction, Rounding,
+    Sampling, Space, Texture, Value, Vote,
 };
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
@@ -43,6 +43,9 @@ mod op {
     pub const ImageGather: u16 = 96;
     pub const ImageDrefGather: u16 = 97;
     pub const ImageQuerySizeLod: u16 = 103;
+    pub const ImageRead: u16 = 98;
+    pub const ImageWrite: u16 = 99;
+    pub const ImageQueryLod: u16 = 105;
     pub const ImageQueryLevels: u16 = 106;
     pub const Image: u16 = 100;
     pub const TypeArray: u16 = 28;
@@ -124,6 +127,14 @@ mod op {
     pub const GroupNonUniformAllEqual: u16 = 336;
     pub const GroupNonUniformBallot: u16 = 339;
     pub const GroupNonUniformShuffle: u16 = 345;
+    pub const GroupNonUniformIAdd: u16 = 349;
+    pub const GroupNonUniformSMin: u16 = 353;
+    pub const GroupNonUniformUMin: u16 = 354;
+    pub const GroupNonUniformSMax: u16 = 356;
+    pub const GroupNonUniformUMax: u16 = 357;
+    pub const GroupNonUniformBitwiseAnd: u16 = 359;
+    pub const GroupNonUniformBitwiseOr: u16 = 360;
+    pub const GroupNonUniformBitwiseXor: u16 = 361;
     pub const GroupNonUniformQuadBroadcast: u16 = 365;
     pub const GroupNonUniformQuadSwap: u16 = 366;
     pub const DemoteToHelperInvocation: u16 = 5380;
@@ -193,6 +204,7 @@ struct Writer<'a> {
     words: BTreeMap<u32, Id>,
     /// Textures by their number.
     textures: BTreeMap<u16, Id>,
+    images: BTreeMap<u16, Id>,
     /// Inputs that come from attributes, by their place, with their type.
     attributes: BTreeMap<u8, (Id, Id)>,
     /// Outputs with their type.
@@ -274,6 +286,7 @@ pub fn write(
         variables: BTreeMap::new(),
         words: BTreeMap::new(),
         textures: BTreeMap::new(),
+        images: BTreeMap::new(),
         attributes: BTreeMap::new(),
         outputs: BTreeMap::new(),
         used: [0; 2],
@@ -380,7 +393,13 @@ impl Writer<'_> {
         let demotes = ops(Box::new(|op| op == Op::Discard));
         let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
         let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
-        let queries = ops(Box::new(|op| matches!(op, Op::TextureSize { .. })));
+        let queries =
+            ops(Box::new(|op| matches!(op, Op::TextureSize { .. } | Op::TextureLevel { .. })));
+        let loads = ops(Box::new(|op| matches!(op, Op::ImageLoad { .. })));
+        if loads && !self.host.formatless_reads {
+            let text = "the host reads no image without its format";
+            return Err(Error::Other(text.into()));
+        }
         // Hosts interpolate all components of a location in one way.
         let mut ways = BTreeMap::new();
         for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
@@ -466,6 +485,21 @@ impl Writer<'_> {
         if queries {
             capabilities.push(50);
         }
+        let images = &self.program.images;
+        if images.iter().any(|image| matches!(image.kind, TextureKind::D1 | TextureKind::D1Array)) {
+            capabilities.push(44);
+        }
+        let instructions = self.program.blocks.iter().flat_map(|block| &block.instructions);
+        let uses = |wanted: fn(Op) -> bool| {
+            instructions.clone().any(|&value| wanted(self.program.op(value)))
+        };
+        // Without a format, for reads and for writes.
+        if uses(|op| matches!(op, Op::ImageLoad { .. })) {
+            capabilities.push(55);
+        }
+        if uses(|op| matches!(op, Op::ImageStore { .. })) {
+            capabilities.push(56);
+        }
         if demotes {
             capabilities.push(5379);
         }
@@ -476,8 +510,8 @@ impl Writer<'_> {
             capabilities.extend([61, 68]);
         }
         if counts_lanes {
-            // Groups: their numbers, votes, ballots and shuffles.
-            capabilities.extend([61, 62, 64, 65]);
+            // Groups: their numbers, votes, arithmetic, ballots and shuffles.
+            capabilities.extend([61, 62, 63, 64, 65]);
         }
         let mut modes: Vec<Vec<u32>> = Vec::new();
         let only_flushes = flushes.contains(&true) && !flushes.contains(&false);
@@ -837,7 +871,10 @@ impl Writer<'_> {
             }
             let id = self.instruction(value);
             let without_result = [Op::Barrier, Op::Discard].contains(&program.op(value))
-                || matches!(program.op(value), Op::Store { .. } | Op::Fence { .. } | Op::Export(_));
+                || matches!(
+                    program.op(value),
+                    Op::Store { .. } | Op::ImageStore { .. } | Op::Fence { .. } | Op::Export(_)
+                );
             if without_result {
                 continue;
             }
@@ -1054,6 +1091,31 @@ impl Writer<'_> {
                     writer.emit(code, truth, &[group, x[0]])
                 })
             }
+            Op::SameWord => {
+                let truth = self.truth();
+                let no = self.global(op::ConstantFalse, &[truth]);
+                self.when(value, x[1], truth, no, |writer| {
+                    let group = writer.number(3);
+                    writer.emit(op::GroupNonUniformAllEqual, truth, &[group, x[0]])
+                })
+            }
+            Op::Reduce(reduction) => {
+                let code = match reduction {
+                    Reduction::Sum => op::GroupNonUniformIAdd,
+                    Reduction::Min { signed: true } => op::GroupNonUniformSMin,
+                    Reduction::Min { signed: false } => op::GroupNonUniformUMin,
+                    Reduction::Max { signed: true } => op::GroupNonUniformSMax,
+                    Reduction::Max { signed: false } => op::GroupNonUniformUMax,
+                    Reduction::And => op::GroupNonUniformBitwiseAnd,
+                    Reduction::Or => op::GroupNonUniformBitwiseOr,
+                    Reduction::Xor => op::GroupNonUniformBitwiseXor,
+                };
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[1], int, zero, |writer| {
+                    let group = writer.number(3);
+                    writer.on_ints(code, &[group, 0, x[0]])
+                })
+            }
             Op::Ballot => {
                 let (int, zero) = (self.int(), self.number(0));
                 self.when(value, x[1], int, zero, |writer| {
@@ -1078,6 +1140,21 @@ impl Writer<'_> {
             Op::Attribute { place, .. } => self.attribute(place, what),
             Op::Sample { .. } => self.sample(what, &x),
             Op::TextureSize { texture, place } => self.texture_size(texture, place, x[0]),
+            Op::ImageLoad { image, component } => {
+                let (int, zero) = (self.int(), self.number(0));
+                let guard = *x.last().expect("a guard");
+                self.when(value, guard, int, zero, |writer| writer.image_load(image, component, &x))
+            }
+            Op::ImageStore { image } => {
+                let (int, zero) = (self.int(), self.number(0));
+                let guard = *x.last().expect("a guard");
+                self.when(value, guard, int, zero, |writer| {
+                    writer.image_store(image, &x);
+                    zero
+                });
+                0
+            }
+            Op::TextureLevel { texture, is_kept } => self.texture_level(texture, is_kept, &x),
             Op::Export(output) => {
                 let (at, kind) = self.output(output);
                 self.only_where(value, x[1], |writer| {
@@ -1313,6 +1390,76 @@ impl Writer<'_> {
             self.emit(op::CompositeExtract, of, &[value, component.into()])
         };
         if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    /// An image, the type of its components, and the place that the first arguments give.
+    fn image(&mut self, number: u16, x: &[Id]) -> (Id, Id, Id) {
+        let Texture { bank, offset, kind, texel, .. } = self.program.images[usize::from(number)];
+        let of = self.kind(texel);
+        let (axes, is_array) = kind.axes();
+        let dimension = match kind {
+            TextureKind::D1 | TextureKind::D1Array => 0,
+            TextureKind::D2 | TextureKind::D2Array => 1,
+            _ => 2,
+        };
+        let image = self.global(op::TypeImage, &[of, dimension, 0, is_array.into(), 0, 2, 0]);
+        let variable = self.images.get(&number).copied().unwrap_or_else(|| {
+            let blocks = &self.program.blocks;
+            let written = blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|&value| self.program.op(value) == Op::ImageStore { image: number });
+            let (bank, offset) = (bank.into(), offset.into());
+            let resource = Resource::Image { bank, offset, count: 1, kind, written };
+            let variable = self.bind(0, image, resource);
+            self.images.insert(number, variable);
+            variable
+        });
+        let count = axes + usize::from(is_array);
+        let place = if count == 1 {
+            x[0]
+        } else {
+            let int = self.int();
+            let several = self.global(op::TypeVector, &[int, count as u32]);
+            self.emit(op::CompositeConstruct, several, &x[..count])
+        };
+        (self.emit(op::Load, image, &[variable]), of, place)
+    }
+
+    fn image_load(&mut self, number: u16, component: u8, x: &[Id]) -> Id {
+        let (image, of, place) = self.image(number, x);
+        let four = self.global(op::TypeVector, &[of, 4]);
+        let texel = self.emit(op::ImageRead, four, &[image, place]);
+        let value = self.emit(op::CompositeExtract, of, &[texel, component.into()]);
+        if of == self.int() { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    fn image_store(&mut self, number: u16, x: &[Id]) {
+        let (image, of, place) = self.image(number, x);
+        let is_int = of == self.int();
+        let parts: Vec<Id> = x[x.len() - 5..x.len() - 1]
+            .iter()
+            .map(|&part| if is_int { part } else { self.emit(op::Bitcast, of, &[part]) })
+            .collect();
+        let four = self.global(op::TypeVector, &[of, 4]);
+        let texel = self.emit(op::CompositeConstruct, four, &parts);
+        self.plain(op::ImageWrite, &[image, place, texel]);
+    }
+
+    fn texture_level(&mut self, number: u16, is_kept: bool, x: &[Id]) -> Id {
+        let float = self.float();
+        let (texture, _) = self.load_texture(number);
+        let parts: Vec<Id> = x.iter().map(|&x| self.emit(op::Bitcast, float, &[x])).collect();
+        let place = if let [one] = parts[..] {
+            one
+        } else {
+            let several = self.global(op::TypeVector, &[float, parts.len() as u32]);
+            self.emit(op::CompositeConstruct, several, &parts)
+        };
+        let two = self.global(op::TypeVector, &[float, 2]);
+        let levels = self.emit(op::ImageQueryLod, two, &[texture, place]);
+        let level = self.emit(op::CompositeExtract, float, &[levels, u32::from(!is_kept)]);
+        self.on_ints(op::Bitcast, &[level])
     }
 
     fn texture_size(&mut self, number: u16, place: u8, level: Id) -> Id {
