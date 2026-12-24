@@ -228,6 +228,7 @@ impl std::error::Error for Error {}
 /// Translates a program.
 pub fn translate(
     stage: Stage,
+    set: u32,
     environment: &mut dyn Environment,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
@@ -237,5 +238,5 @@ pub fn translate(
     let program = lift::lift(stage, environment)?;
     let pointers = pointers::find(&program, environment)?;
     let kinds = spirv::Kinds::of(stage, &program, environment);
-    spirv::write(&program, &pointers, stage, &kinds, environment.compute(), host)
+    spirv::write(&program, &pointers, stage, set, &kinds, environment.compute(), host)
 }

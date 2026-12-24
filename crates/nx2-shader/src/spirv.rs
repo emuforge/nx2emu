@@ -163,6 +163,8 @@ struct Writer<'a> {
     pointers: &'a BTreeMap<Value, Pointer>,
     host: &'a HostProfile,
     stage: Stage,
+    /// The descriptor set of all resources.
+    set: u32,
     kinds: &'a Kinds,
     sizes: ComputeSizes,
     next: Id,
@@ -235,6 +237,7 @@ pub fn write(
     program: &Program,
     pointers: &BTreeMap<Value, Pointer>,
     stage: Stage,
+    set: u32,
     kinds: &Kinds,
     sizes: ComputeSizes,
     host: &HostProfile,
@@ -244,6 +247,7 @@ pub fn write(
         pointers,
         host,
         stage,
+        set,
         kinds,
         sizes,
         next: 1,
@@ -1383,7 +1387,7 @@ impl Writer<'_> {
         let kind = self.pointer(class, kind);
         let variable = self.id();
         put(&mut self.globals, op::Variable, &[kind, variable, class]);
-        put(&mut self.decorations, op::Decorate, &[variable, 34, 0]);
+        put(&mut self.decorations, op::Decorate, &[variable, 34, self.set]);
         let binding = self.resources.len() as u32;
         put(&mut self.decorations, op::Decorate, &[variable, 33, binding]);
         self.resources.push(resource);
