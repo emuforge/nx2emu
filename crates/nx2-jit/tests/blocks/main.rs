@@ -15,8 +15,14 @@ use nx2_types::{PAddr, VAddr};
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 
+/// It makes blocks again as soon as they have run once.
 fn jit() -> Jit {
-    Jit::new(Options::default()).expect("a processor that the recompiler is for")
+    with(1, false)
+}
+
+fn with(often: u32, check: bool) -> Jit {
+    let options = Options { often, check, ..Default::default() };
+    Jit::new(options).expect("a processor that the recompiler is for")
 }
 
 /// A page of code, and one of data.
@@ -46,8 +52,10 @@ fn made_blocks_do_the_same_as_in_the_interpreter() {
 #[test]
 fn made_programs_do_the_same_as_in_the_interpreter() {
     let mut sums = made::Sums::default();
-    made::compare_programs(&jit(), &made::programs(1, 2000), &mut sums);
-    made::compare_programs(&jit(), &made::loops(1, 2000), &mut sums);
+    for often in [0, 1, 2, 7] {
+        made::compare_programs(&with(often, false), &made::programs(1, 2000), &mut sums);
+        made::compare_programs(&with(often, false), &made::loops(1, 2000), &mut sums);
+    }
     assert!(sums.wrong.is_empty(), "{sums}");
 }
 
@@ -488,11 +496,47 @@ fn full_memory_starts_again() {
     assert!(jit.counts().blocks() > 200, "it never got full: {}", jit.counts().blocks());
 }
 
+/// A loop with a jump that is taken in all rounds but every eighth, one that is never taken, and one back to the start.
+#[test]
+fn a_block_is_made_again_along_the_usual_way() {
+    let code = [
+        0x9240_0803, // and x3, x0, #7
+        0xb500_0063, // cbnz x3, +3
+        0x9100_0484, // add x4, x4, #1
+        0xb400_0060, // cbz x0, +3: to the BRK
+        0x9100_04a5, // add x5, x5, #1
+        0xd100_0400, // sub x0, x0, #1
+        0xb5ff_ff40, // cbnz x0, the start
+        0xd420_0000,
+    ];
+    let run = |cpu: &mut dyn Cpu| {
+        let mut t = at(CODE);
+        t.x[0] = 10_000;
+        (cpu.run(&mut t, u64::MAX), t.x, t.pc)
+    };
+    let space = space_with(&code);
+    let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+    assert_eq!(expected.0, Exit::Breakpoint(0));
+    let made = [0, 100].map(|often| {
+        [false, true].map(|check| {
+            let jit = with(often, check);
+            let mut core = jit.core(&space, Arc::new(Still));
+            assert_eq!(run(&mut *core), expected, "{often} {check}");
+            let blocks = jit.counts().blocks();
+            // Nothing is made again and again.
+            (0..3).for_each(|_| assert_eq!(run(&mut *core), expected, "{often} {check}"));
+            assert!(jit.counts().blocks() <= blocks + 2, "{often} {check}");
+            blocks
+        })
+    });
+    assert!(made[1][0] > made[0][0] && made[1][1] > made[0][1], "{made:?}");
+}
+
 #[test]
 fn the_checking_mode_finds_no_difference() {
     let space =
         space_with(&[0x9100_0400, 0xf900_0041, 0xf940_0043, 0xd100_0421, 0xb5ff_ff81, 0xd420_0000]);
-    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let jit = with(1, true);
     let mut t = at(CODE);
     (t.x[1], t.x[2]) = (50, DATA);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 1000), Exit::Breakpoint(0));
@@ -503,7 +547,7 @@ fn the_checking_mode_finds_no_difference() {
 #[test]
 fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     let space = space_with(&[0x1e21_1820, 0x9100_0400, 0xd420_0000]);
-    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let jit = with(1, true);
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));

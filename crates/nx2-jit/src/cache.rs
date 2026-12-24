@@ -17,17 +17,21 @@ use nx2_types::PAGE_SIZE;
 
 use nx2_cpu::ThreadContext;
 
-use crate::Counts;
 use crate::core::Core;
-use crate::trace::Trace;
+use crate::trace::{Step, Trace, Usual, jump};
 use crate::translate::{
     self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC,
     WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_STACK,
     WORD_VERSIONS, WORDS,
 };
+use crate::{Counts, Options};
 
 /// For each of the two parts of a block. Checked when one is added.
 const LONGEST_CODE: usize = 0x8000;
+/// Bytes of code for each byte of [`Tally`].
+const CODE_FOR_TALLIES: usize = 64;
+/// How often a block at an address can be made to count.
+const COUNTED: u8 = 3;
 
 /// The numbers of the pages that these are in, each once.
 fn pages_of(parts: &[(u64, u64)]) -> Vec<u64> {
@@ -117,6 +121,15 @@ struct Block {
     parts: Box<[(u64, u64)]>,
     /// The link to its own start, when it is a loop.
     again: Option<u32>,
+    tally: Option<Tally>,
+    /// For the mode that checks.
+    trace: Option<Arc<Trace>>,
+}
+
+/// Where a block counts, and the addresses of its conditional jumps, with whether it goes on where they go.
+struct Tally {
+    at: usize,
+    jumps: Box<[(u64, bool)]>,
 }
 
 struct Made {
@@ -150,6 +163,13 @@ struct State {
     /// The links that go to the block at an address.
     to: HashMap<u64, Vec<u32>>,
     tables: Vec<Arc<Table>>,
+    /// Bytes used for [`Tally`].
+    tallies: usize,
+    /// What the blocks have counted: how often a conditional jump was taken, and how often it was come to.
+    jumps: HashMap<u64, (u64, u64)>,
+    usual: Usual,
+    /// How often a block at this address has been made to count.
+    counted: HashMap<u64, u8>,
     /// The memory is full, and somebody waits until all cores have left it.
     full: bool,
 }
@@ -168,6 +188,8 @@ pub struct Cache {
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
+    /// How many runs a block counts.
+    often: u32,
     /// In the mode that checks, only one core runs at a time.
     pub turn: Mutex<()>,
 }
@@ -180,19 +202,21 @@ unsafe impl Sync for Cache {}
 impl Drop for Cache {
     fn drop(&mut self) {
         // SAFETY: it is its own mapping, and the cores, which run the code, all have a share of `self`.
-        unsafe { libc::munmap(self.memory.cast(), self.size) };
+        unsafe { libc::munmap(self.memory.cast(), self.size + self.size / CODE_FOR_TALLIES) };
     }
 }
 
 impl Cache {
-    /// `size` bytes for code. `blocks` counts those that are made.
-    pub fn new(size: usize, blocks: Arc<AtomicU64>) -> Self {
+    /// `size` bytes for code. `blocks` counts those that are made. A block is made again after `often` runs.
+    pub fn new(size: usize, blocks: Arc<AtomicU64>, often: u32) -> Self {
         // Jumps reach 2 GB.
-        assert!((4 * LONGEST_CODE..1 << 31).contains(&size));
+        assert!((4 * LONGEST_CODE..1 << 31).contains(&(size + size / CODE_FOR_TALLIES)));
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        // What blocks count is behind the code, so that they reach it.
+        let whole = size + size / CODE_FOR_TALLIES;
         // SAFETY: it is a new mapping, which replaces none.
-        let memory = unsafe { libc::mmap(std::ptr::null_mut(), size, all, flags, -1, 0) };
+        let memory = unsafe { libc::mmap(std::ptr::null_mut(), whole, all, flags, -1, 0) };
         assert!(memory != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
         let shared = translate::shared();
         let start = memory as usize;
@@ -206,6 +230,7 @@ impl Cache {
             look_up: start + shared.look_up,
             state: Mutex::default(),
             blocks,
+            often,
             turn: Mutex::default(),
         };
         let mut state = cache.lock();
@@ -277,7 +302,7 @@ impl Cache {
         table: &Table,
         pc: u64,
         mut link: Option<u32>,
-        trace: impl FnOnce() -> Trace,
+        trace: impl FnOnce(&Usual) -> Trace,
     ) -> usize {
         let mut state = self.lock();
         if state.full {
@@ -293,7 +318,10 @@ impl Cache {
             state = self.start_again(state);
         }
         let known = state.blocks.get(&pc).map(|block| block.code);
-        let code = known.unwrap_or_else(|| self.make(&mut state, pc, &trace()));
+        let code = known.unwrap_or_else(|| {
+            let trace = trace(&state.usual);
+            self.make(&mut state, pc, trace)
+        });
         if let Some(link) = link {
             self.lead(state.links[link as usize], code);
             state.to.entry(pc).or_default().push(link);
@@ -305,7 +333,70 @@ impl Cache {
         code
     }
 
-    fn make(&self, state: &mut State, pc: u64, trace: &Trace) -> usize {
+    /// Memory for a block to count in, when it has something to find out.
+    fn tally(&self, state: &mut State, pc: u64, trace: &Trace) -> Option<Tally> {
+        let counted = state.counted.entry(pc).or_default();
+        if !trace.unknown || self.often == 0 || *counted == COUNTED {
+            return None;
+        }
+        let conditional = |step: &&Step| jump(step).is_some_and(|(_, conditional)| conditional);
+        let jumps: Box<[_]> =
+            trace.steps.iter().filter(conditional).map(|step| (step.pc, step.follows)).collect();
+        let size = 4 * (jumps.len() + 1);
+        if state.tallies + size > self.size / CODE_FOR_TALLIES {
+            return None;
+        }
+        *counted += 1;
+        let tally = Tally { at: self.memory as usize + self.size + state.tallies, jumps };
+        state.tallies += size;
+        for (n, count) in self.counts(&tally).iter().enumerate() {
+            count.store(if n == 0 { self.often } else { 0 }, Relaxed);
+        }
+        Some(tally)
+    }
+
+    fn counts(&self, tally: &Tally) -> &[AtomicU32] {
+        let end = self.memory as usize + self.size + self.size / CODE_FOR_TALLIES;
+        assert!(tally.at + 4 * (tally.jumps.len() + 1) <= end);
+        // SAFETY: it is in the memory, which lives as long as `self`, and aligned. Code changes it with one access at a time.
+        unsafe { std::slice::from_raw_parts(tally.at as *const AtomicU32, tally.jumps.len() + 1) }
+    }
+
+    /// The block at `pc` has counted down its runs. It is taken away, and the next one there goes along the usual way.
+    pub fn often(&self, pc: u64) {
+        let mut state = self.lock();
+        let Some(tally) = state.blocks.get_mut(&pc).and_then(|block| block.tally.take()) else {
+            return;
+        };
+        let counts = self.counts(&tally);
+        // Another core can have done this, and the block counts for the next time.
+        if counts[0].load(Relaxed).cast_signed() >= 0 {
+            state.blocks.get_mut(&pc).expect("it was just there").tally = Some(tally);
+            return;
+        }
+        // Cores that count at the same time can lose some, which only matters where both ways are equal.
+        let mut seen = u64::from(self.often);
+        for (&(at, follows), left) in tally.jumps.iter().zip(&counts[1..]) {
+            let left = u64::from(left.load(Relaxed)).min(seen);
+            let known = state.jumps.entry(at).or_default();
+            known.0 += if follows { seen - left } else { left };
+            known.1 += seen;
+            let usual = 2 * known.0 > known.1;
+            state.usual.insert(at, usual);
+            seen -= left;
+        }
+        self.take_away(&mut state, pc);
+    }
+
+    /// What the block at `pc` was made from, in the mode that checks.
+    pub fn trace(&self, pc: u64, trace: impl FnOnce(&Usual) -> Trace) -> Arc<Trace> {
+        let state = self.lock();
+        let known = state.blocks.get(&pc).and_then(|block| block.trace.clone());
+        known.unwrap_or_else(|| Arc::new(trace(&state.usual)))
+    }
+
+    fn make(&self, state: &mut State, pc: u64, trace: Trace) -> usize {
+        let tally = self.tally(state, pc, &trace);
         let first = state.links.len();
         let start = self.memory as i64 + state.used[0] as i64;
         let around = Around {
@@ -315,8 +406,9 @@ impl Cache {
             look_up: self.look_up as i64 - start,
             outside: self.outside as i64 - start,
             atomic: self.atomic as i64 - start,
+            tally: tally.as_ref().map(|tally| tally.at as i64 - start),
         };
-        let made = translate::translate(trace, first as u32, around);
+        let made = translate::translate(&trace, first as u32, around);
         let code = self.put(state, 0, &made.code);
         self.put(state, 1, &made.far);
         let at = |position: i64| (start + position) as usize;
@@ -335,7 +427,9 @@ impl Cache {
         for page in pages_of(&trace.parts) {
             state.pages.entry(page).or_default().push(pc);
         }
-        state.blocks.insert(pc, Block { code, parts: trace.parts.as_slice().into(), again });
+        let parts = trace.parts.as_slice().into();
+        let trace = trace.exact.then(|| Arc::new(trace));
+        state.blocks.insert(pc, Block { code, parts, again, tally, trace });
         self.blocks.fetch_add(1, SeqCst);
         code
     }
@@ -355,6 +449,7 @@ impl Cache {
             state = self.wait(state);
         }
         state.used = state.start;
+        state.tallies = 0;
         state.made.clear();
         state.links.clear();
         state.to.clear();
@@ -400,7 +495,21 @@ impl Cache {
                 parts.iter().any(|&(at, size)| at < end && at + size > start)
             })
             .collect();
-        touched.into_iter().for_each(|pc| self.take_away(&mut state, pc));
+        for pc in touched {
+            state.counted.remove(&pc);
+            self.take_away(&mut state, pc);
+        }
+        // Other code can be there next.
+        let State { usual, jumps, .. } = &mut *state;
+        if size / 4 < usual.len() as u64 {
+            for at in (start & !3..end).step_by(4) {
+                usual.remove(&at);
+                jumps.remove(&at);
+            }
+        } else {
+            usual.retain(|at, _| !(start..end).contains(at));
+            jumps.retain(|at, _| !(start..end).contains(at));
+        }
     }
 
     /// What is known of the host address `code`, the address of its instruction, and the length of its block. The core has to
@@ -440,7 +549,12 @@ pub struct Caches(Mutex<Vec<(usize, Weak<Cache>)>>);
 
 impl Caches {
     /// The cache of `space`, which is made for its first core.
-    pub fn of(&self, space: &AddressSpace, size: usize, blocks: &Arc<AtomicU64>) -> Arc<Cache> {
+    pub fn of(
+        &self,
+        space: &AddressSpace,
+        options: Options,
+        blocks: &Arc<AtomicU64>,
+    ) -> Arc<Cache> {
         let view = space.host_view() as usize;
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, cache)| cache.strong_count() != 0);
@@ -448,7 +562,7 @@ impl Caches {
         if let Some(cache) = known.and_then(|(_, cache)| cache.upgrade()) {
             return cache;
         }
-        let cache = Arc::new(Cache::new(size, Arc::clone(blocks)));
+        let cache = Arc::new(Cache::new(options.code_size, Arc::clone(blocks), options.often));
         let shared = Arc::downgrade(&cache);
         space.on_change(move |at, size| {
             if let Some(cache) = shared.upgrade() {

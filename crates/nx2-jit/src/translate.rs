@@ -87,6 +87,9 @@ pub const EXIT_LATE: u64 = 5;
 /// on the length of the block.
 pub const EXIT_ATOMIC: u64 = 6;
 
+/// The block at PC has counted down its runs, and nothing of this one was done.
+pub const EXIT_OFTEN: u64 = 7;
+
 /// Does an instruction, whose operation has a number in [`ATOMIC`]. It gives 0 when it was done.
 pub type Atomic = unsafe extern "C" fn(t: *mut ThreadContext, *const Core, u32, usize) -> u32;
 pub const ATOMIC: [Op; 7] =
@@ -132,6 +135,9 @@ pub struct Around {
     pub look_up: i64,
     pub outside: i64,
     pub atomic: i64,
+    /// Where it counts, when it does: 32 bits for its runs, which go down, and then for each conditional jump how often the
+    /// block was left there.
+    pub tally: Option<i64>,
 }
 
 /// Code that can fault, up to the next place, and how to get the guest's registers back from there.
@@ -446,7 +452,7 @@ struct Cold {
 /// The code of a block. X86-64 comes to it with a jump, with RDI, RSI, RBP and R15 as they are named above. `first_link` is
 /// the number of its first link.
 pub fn translate(trace: &Trace, first_link: u32, around: Around) -> Translated {
-    let again = loops(trace).then(|| {
+    let again = (loops(trace) && around.tally.is_none()).then(|| {
         // What it holds is known when it has been translated once.
         let mut block = Block::new(trace, around);
         block.body(trace, None);
@@ -471,12 +477,11 @@ pub fn translate(trace: &Trace, first_link: u32, around: Around) -> Translated {
     Translated { code, far: block.code, links, again, places: block.places }
 }
 
-/// Whether the block's end goes to its start, where nobody needs the flags.
+/// Whether the block's end goes to its start.
 fn loops(trace: &Trace) -> bool {
     let (Some(first), Some(last)) = (trace.steps.first(), trace.steps.last()) else { return false };
     match jump(last) {
-        Some((target, true)) => target == first.pc && !last.flags,
-        Some((target, false)) => target == first.pc && !trace.flags,
+        Some((target, _)) => target == first.pc && !last.follows,
         None => false,
     }
 }
@@ -650,6 +655,12 @@ impl Block {
         let start = self.pc;
         // Time that is up: go back before anything is done.
         let late = self.count();
+        let often = self.around.tally.map(|tally| {
+            self.code.extend([0xff, 0x0d]); // DEC and JS
+            self.distance(tally);
+            self.code.extend([0x0f, 0x88, 0, 0, 0, 0]);
+            self.here()
+        });
         if let Some(Used { general, vectors }) = used {
             self.fixed = true;
             let guests = (0..64).filter(|guest| general.0 >> guest & 1 == 1);
@@ -709,13 +720,21 @@ impl Block {
             if self.fixed && next.is_none() {
                 self.side(holds ^ 1, step.pc.wrapping_add(4), trace.flags);
                 end = Some(target);
+            } else if step.follows {
+                self.side(holds ^ 1, step.pc.wrapping_add(4), step.flags);
+                end = Some(target);
             } else {
                 self.side(holds, target, step.flags);
             }
         }
         if let Some(end) = end {
             if self.fixed {
-                // Nobody needs the flags, or it would be no loop.
+                // It starts with the flags in the context.
+                let last = trace.steps.last().expect("a loop has a jump");
+                let conditional = jump(last).is_some_and(|(_, conditional)| conditional);
+                if if conditional { last.flags } else { trace.flags } {
+                    self.save_flags();
+                }
                 self.flags = Flags::Memory;
                 if !self.fixed_vectors {
                     self.write_vectors_back();
@@ -741,11 +760,15 @@ impl Block {
             self.flush();
             self.go_on(start);
         }
-        for side in std::mem::take(&mut self.sides) {
+        for (n, side) in std::mem::take(&mut self.sides).into_iter().enumerate() {
             self.arrive(side.from);
             (self.held, self.flags) = (side.held, side.flags);
             self.flush();
             self.give_back(side.left);
+            if let Some(tally) = self.around.tally {
+                self.code.extend([0xff, 0x05]); // INC
+                self.distance(tally + 4 * (n as i64 + 1));
+            }
             if let Some(next) = side.returns {
                 self.number(RAX, next);
                 self.call(RAX, next);
@@ -757,6 +780,11 @@ impl Block {
         self.arrive(late);
         self.give_back(self.length);
         self.leave(start, EXIT_LATE);
+        if let Some(often) = often {
+            self.arrive(often);
+            self.give_back(self.length);
+            self.leave(start, EXIT_OFTEN);
+        }
     }
 
     /// The host's condition for a conditional jump.

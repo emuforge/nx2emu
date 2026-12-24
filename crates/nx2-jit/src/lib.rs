@@ -28,6 +28,9 @@ use nx2_types::Clock;
 /// Room for generated code. When it is full, it starts again.
 const CODE_SIZE: usize = 512 << 20;
 
+/// Few blocks run more often than this, and they have nearly all of the runs.
+const OFTEN: u32 = 4096;
+
 /// How cores are made.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -35,11 +38,13 @@ pub struct Options {
     pub check: bool,
     /// Bytes for generated code, from 128 KB to 2 GB.
     pub code_size: usize,
+    /// How often a block runs until it is made again along the way that its jumps mostly went. 0 is never.
+    pub often: u32,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { check: false, code_size: CODE_SIZE }
+        Self { check: false, code_size: CODE_SIZE, often: OFTEN }
     }
 }
 
@@ -88,7 +93,7 @@ impl Jit {
     pub fn core(&self, space: &AddressSpace, clock: Arc<dyn Clock>) -> Box<dyn Cpu> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return {
-            let cache = self.caches.of(space, self.options.code_size, &self.counts.blocks);
+            let cache = self.caches.of(space, self.options, &self.counts.blocks);
             let counts = Arc::clone(&self.counts);
             Box::new(core::Core::new(space.clone(), clock, cache, counts, self.options.check))
         };

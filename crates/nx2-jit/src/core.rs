@@ -12,10 +12,10 @@ use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
-use crate::trace::Trace;
+use crate::trace::{Trace, Usual};
 use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_SVC, LONGEST, can,
+    EXIT_OFTEN, EXIT_SVC, LONGEST, can,
 };
 use crate::{Counts, check};
 
@@ -123,10 +123,10 @@ impl Core {
     }
 
     /// The instructions of the block at `pc`. Without any, the first one is for the interpreter.
-    pub fn trace(&self, pc: u64) -> Trace {
+    pub fn trace(&self, pc: u64, usual: &Usual) -> Trace {
         // An exclusive store works only once, and the mode that checks does everything twice.
         let once = |op| matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp);
-        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check)
+        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check, usual)
     }
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
@@ -138,8 +138,9 @@ impl Core {
         self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, self);
         let found = if link.is_none() { self.table.find(pc) } else { None };
-        let code =
-            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.trace(pc)));
+        let code = found.unwrap_or_else(|| {
+            self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))
+        });
         // The view is that of `self.space`, which lives as long as `self`.
         let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
         let running = Running {
@@ -182,6 +183,10 @@ impl Core {
             EXIT_SVC => Back::Exit(Exit::Svc(number as u16)),
             EXIT_BRK => Back::Exit(Exit::Breakpoint(number as u16)),
             EXIT_LATE => Back::Late,
+            EXIT_OFTEN => {
+                self.cache.often(t.pc);
+                Back::GoOn(None)
+            }
             EXIT_FAULT | EXIT_ATOMIC => {
                 self.counts.faults.fetch_add(1, Relaxed);
                 Back::Fault
