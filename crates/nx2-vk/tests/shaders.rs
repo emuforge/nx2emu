@@ -20,6 +20,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "shaders/lichii.rs"]
 mod lichii;
+#[path = "shaders/mesh.rs"]
+mod mesh;
 
 const LANES: usize = 32;
 /// Words that each lane reads and writes.
@@ -223,7 +225,8 @@ fn evaluate_with(world: &World, change: impl FnOnce(&mut Program)) -> Vec<u32> {
     change(&mut program);
     let place = |lane| Place { local: [lane as u32, 0, 0], group: [0; 3] };
     let places: Vec<Place> = (0..LANES).map(place).collect();
-    eval::run(&program, &places, &mut world, 1 << 20).expect("the program ends");
+    eval::run(&program, &places, &mut world, &mut eval::Words::new(), 1 << 20)
+        .expect("the program ends");
     world.output
 }
 
@@ -273,7 +276,7 @@ fn validate(spirv: &[u32]) {
     use std::process::{Command, Stdio};
     let bytes: Vec<u8> = spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
     let child = Command::new("spirv-val")
-        .args(["--target-env", "vulkan1.1", "-"])
+        .args(["--target-env", "vulkan1.3", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
@@ -302,8 +305,11 @@ struct Gpu {
     /// The device's name.
     name: String,
     is_llvmpipe: bool,
+    meshes: Option<ash::ext::mesh_shader::Device>,
     /// A driver of Mesa's that was seen to have the faults of `said_otherwise`.
     has_faults: bool,
+    /// Whether task and mesh programs can read a descriptor. On Intel, Mesa before 25.1 takes the set's address from a wrong register.
+    has_mesh_sets: bool,
 }
 
 /// Held while a device is opened or closed: the Vulkan loader (1.4.309) reads its list of instances without a lock.
@@ -384,7 +390,9 @@ impl Gpu {
             .push_next(&mut groups)
             .push_next(&mut driver);
         let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut control);
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut features =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut control).push_next(&mut mesh);
         let given;
         // SAFETY: the device is one of this instance, which is of version 1.3.
         let (families, memory) = unsafe {
@@ -399,6 +407,7 @@ impl Gpu {
         };
         let limits = properties.properties.limits;
         let version = properties.properties.api_version;
+        let driver_version = properties.properties.driver_version;
         let name = properties.properties.device_name_as_c_str().unwrap_or_default().to_owned();
         let subgroup32 = version >= vk::API_VERSION_1_3
             && control.subgroup_size_control != 0
@@ -409,6 +418,7 @@ impl Gpu {
         let wanted = vk::PhysicalDeviceFeatures {
             fragment_stores_and_atomics: given.fragment_stores_and_atomics,
             image_cube_array: given.image_cube_array,
+            large_points: given.large_points,
             shader_storage_image_read_without_format: given
                 .shader_storage_image_read_without_format,
             shader_storage_image_write_without_format: given
@@ -416,6 +426,8 @@ impl Gpu {
             ..Default::default()
         };
         let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
+        let has_mesh_sets = driver.driver_id != vk::DriverId::INTEL_OPEN_SOURCE_MESA
+            || driver_version >= vk::make_api_version(0, 25, 1, 0);
         let has_faults = is_llvmpipe || driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
         let host = HostProfile {
             subgroup32,
@@ -442,8 +454,15 @@ impl Gpu {
             .shader_demote_to_helper_invocation(true);
         let mut draws =
             vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+        let has_meshes = mesh.task_shader != 0 && mesh.mesh_shader != 0;
+        let mut mesh =
+            vk::PhysicalDeviceMeshShaderFeaturesEXT::default().task_shader(true).mesh_shader(true);
+        let extensions = [ash::ext::mesh_shader::NAME.as_ptr()];
         let mut info =
             vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&wanted);
+        if has_meshes {
+            info = info.enabled_extension_names(&extensions).push_next(&mut mesh);
+        }
         if version >= vk::API_VERSION_1_3 {
             info = info.push_next(&mut rendering).push_next(&mut demote).push_next(&mut draws);
         }
@@ -458,10 +477,13 @@ impl Gpu {
             (device.get_device_queue(family, 0), device.create_command_pool(&info, None).ok()?)
         };
         let name = name.to_string_lossy().into_owned();
+        let meshes = has_meshes.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         Some(Self {
             name,
+            meshes,
             is_llvmpipe,
             has_faults,
+            has_mesh_sets,
             _entry: entry,
             instance,
             device,
@@ -1307,7 +1329,15 @@ fn carries_and_predicates() {
             let sign = random.pick(&["U32", "S32"]);
             let (mask, byte) = (random.below(16), random.below(4));
             let byte = if byte == 0 { String::new() } else { format!(", byte={byte:#x}") };
-            text += &match random.below(6) {
+            text += &match random.below(7) {
+                6 => {
+                    let (to_test, other) = (random.below(4), random.next());
+                    let word = 0x20 + 4 * random.below(32);
+                    format!(
+                        "ULDC.B32 UR8, c[0x0][{word:#x}]\nUISETP.{sign}.AND.LT UP{to_test}, UPT, UR8, {other:#x}, UPT, UPT\n\
+                         UP2UR UR9, URZ, {mask:#x}\nMOV R{to}, UR9, lanes=0xf\n"
+                    )
+                }
                 0 => format!(
                     "IMAD.{sign}.X R{to}, PT, {a}, {b}, {minus}{c}, {}\n",
                     condition(random)
@@ -1570,6 +1600,8 @@ const KINDS: [TextureKind; 7] = [
 
 /// Texels on each side of a texture's first level. The second and last one has half of that.
 const TEXELS: usize = 4;
+/// Where the bank has the handle of an image of whole numbers.
+const COUNTS: u32 = 0x5c;
 
 /// What is in a texture. `z` is the place in depth, or the layer, where the six sides of a cube are layers.
 fn texel(level: usize, x: usize, y: usize, z: usize, component: usize) -> f32 {
@@ -1608,10 +1640,27 @@ struct Sampled {
 }
 
 impl Gpu {
-    /// Makes a texture with two levels, and what is needed to fill it.
     fn texture(&self, kind: TextureKind, is_depth: bool, is_image: bool) -> Sampled {
+        self.texture_of(kind, is_depth, is_image, false)
+    }
+
+    /// An image of whole numbers, which start as 0.
+    fn counts(&self) -> Sampled {
+        self.texture_of(TextureKind::D2, false, true, true)
+    }
+
+    /// Makes a texture with two levels, and what is needed to fill it.
+    fn texture_of(
+        &self,
+        kind: TextureKind,
+        is_depth: bool,
+        is_image: bool,
+        counts: bool,
+    ) -> Sampled {
         let device = &self.device;
-        let (format, aspect) = if is_depth {
+        let (format, aspect) = if counts {
+            (vk::Format::R32_UINT, vk::ImageAspectFlags::COLOR)
+        } else if is_depth {
             (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
         } else {
             (vk::Format::R32G32B32A32_SFLOAT, vk::ImageAspectFlags::COLOR)
@@ -1647,7 +1696,9 @@ impl Gpu {
             for z in 0..(depth * layers) as usize {
                 for y in 0..height as usize {
                     for x in 0..width as usize {
-                        if is_depth {
+                        if counts {
+                            words.push(0);
+                        } else if is_depth {
                             words.push(depth_texel(level, x, y, z).to_bits());
                         } else {
                             let all = [0, 1, 2, 3].map(|part| texel(level, x, y, z, part));
@@ -1725,6 +1776,21 @@ struct Drawn {
     bank: Vec<u32>,
     /// What the second colour holds.
     second: TexelKind,
+    /// The mesh registers, and the header for whole primitives.
+    mesh: [u32; 3],
+    of_primitives: Option<[u32; 32]>,
+}
+
+impl Memory for Drawn {
+    fn constant(&mut self, _: u8, offset: u32) -> u32 {
+        self.bank.get(offset as usize / 4).copied().unwrap_or(0)
+    }
+    fn load(&mut self, _: u64, _: u8) -> Option<u32> {
+        None
+    }
+    fn store(&mut self, _: u64, _: u8, _: u32) -> bool {
+        false
+    }
 }
 
 impl Environment for Drawn {
@@ -1738,8 +1804,11 @@ impl Environment for Drawn {
         self.bank.get(offset as usize / 4).copied()
     }
     fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
-        let kind = *KINDS.get(handle.checked_sub(HANDLES)? as usize)?;
-        Some((kind, TexelKind::Float))
+        let number = handle.checked_sub(HANDLES)? as usize;
+        if number == KINDS.len() {
+            return Some((TextureKind::D2, TexelKind::Uint));
+        }
+        Some((*KINDS.get(number)?, TexelKind::Float))
     }
     fn is_pointer(&mut self, _: u32, _: u32) -> bool {
         false
@@ -1748,7 +1817,15 @@ impl Environment for Drawn {
         ComputeSizes::default()
     }
     fn mesh(&self) -> [u32; 3] {
-        [0; 3]
+        self.mesh
+    }
+    fn primitive_header(&self) -> Option<[u32; 32]> {
+        self.of_primitives
+    }
+    fn is_of_primitive(&mut self, location: u32) -> bool {
+        let bytes: Vec<u8> =
+            self.of_primitives.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.get(54 + location as usize / 2).is_some_and(|two| two >> (location % 2 * 4) & 15 != 0)
     }
     fn attribute(&mut self, location: u32) -> TexelKind {
         if location == 2 { TexelKind::Uint } else { TexelKind::Float }
@@ -1761,13 +1838,19 @@ impl Environment for Drawn {
 /// Where a vertex is, what it brings as floats, and as whole numbers.
 type Vertex = [[u32; 4]; 3];
 
+/// What is drawn: a triangle, or as many task workgroups.
+enum What<'a> {
+    Triangle(&'a [Vertex; 3]),
+    Meshes(u32),
+}
+
 impl Gpu {
-    /// Draws one triangle to two colours and a depth. Every constant buffer has `bank`. Gives the pixels of each, four words for a colour.
+    /// Draws to two colours and a depth. Each shader's set is its place in the list. Every constant buffer has `bank`. Gives the pixels of each, four words for a colour.
     fn draw(
         &self,
-        shaders: [&Translation; 2],
+        shaders: &[(Stage, &Translation)],
         bank: &[u32],
-        vertices: &[Vertex; 3],
+        what: &What<'_>,
         second: TexelKind,
         name: &str,
     ) -> [Vec<u32>; 3] {
@@ -1781,6 +1864,8 @@ impl Gpu {
         let device = &self.device;
         let mut bank = bank.to_vec();
         bank.resize(0x1_0000 / 4, 0);
+        let vertices =
+            if let What::Triangle(vertices) = what { *vertices } else { &[[[0; 4]; 3]; 3] };
         let vertices: Vec<u32> = vertices.iter().flatten().flatten().copied().collect();
         let constants = self.buffer(&bank, vk::BufferUsageFlags::UNIFORM_BUFFER);
         let vertices = self.buffer(&vertices, vk::BufferUsageFlags::VERTEX_BUFFER);
@@ -1824,11 +1909,12 @@ impl Gpu {
             };
             let textures: Vec<Vec<Option<Sampled>>> = shaders
                 .iter()
-                .map(|shader| {
+                .map(|(_, shader)| {
                     let texture = |resource: &Resource| match *resource {
                         Resource::Texture { kind, depth, .. } => {
                             Some(self.texture(kind, depth, false))
                         }
+                        Resource::Image { offset: COUNTS, .. } => Some(self.counts()),
                         Resource::Image { kind, .. } => Some(self.texture(kind, false, true)),
                         _ => None,
                     };
@@ -1847,18 +1933,39 @@ impl Gpu {
                 image(DEPTH, depth_usage, vk::ImageAspectFlags::DEPTH),
             ];
 
-            let modules = shaders.map(|shader| {
+            let module = |(_, shader): &(Stage, &Translation)| {
                 let info = vk::ShaderModuleCreateInfo::default().code(&shader.spirv);
                 device.create_shader_module(&info, None).expect("a module")
+            };
+            let modules: Vec<_> = shaders.iter().map(module).collect();
+            let flag = |(stage, _): &(Stage, &Translation)| match stage {
+                Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+                Stage::Task => vk::ShaderStageFlags::TASK_EXT,
+                Stage::Mesh => vk::ShaderStageFlags::MESH_EXT,
+                _ => vk::ShaderStageFlags::FRAGMENT,
+            };
+            let flags: Vec<_> = shaders.iter().map(flag).collect();
+            let mut group_sizes = shaders.iter().map(|_| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(32)
             });
-            let flags = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
-            let stages = [0, 1].map(|at| {
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(flags[at])
-                    .module(modules[at])
-                    .name(c"main")
-            });
-            let kinds = shaders.map(|shader| -> Vec<vk::DescriptorType> {
+            let mut group_sizes: Vec<_> = group_sizes.by_ref().collect();
+            let stages: Vec<_> = (0..)
+                .zip(&mut group_sizes)
+                .map(|(at, group_size): (usize, _)| {
+                    let stage = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(flags[at])
+                        .module(modules[at])
+                        .name(c"main");
+                    if !shaders[at].1.needs_subgroup32 {
+                        return stage;
+                    }
+                    stage
+                        .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                        .push_next(group_size)
+                })
+                .collect();
+            let kinds_of = |(_, shader): &(Stage, &Translation)| -> Vec<vk::DescriptorType> {
                 let kind = |resource: &Resource| match resource {
                     Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
                     Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
@@ -1866,9 +1973,10 @@ impl Gpu {
                     other => panic!("{other:?} is not in a draw"),
                 };
                 shader.resources.iter().map(kind).collect()
-            });
+            };
+            let kinds: Vec<_> = shaders.iter().map(kinds_of).collect();
             // A set for each stage.
-            let layouts = [0, 1].map(|stage| {
+            let set_layout = |stage: usize| {
                 let bindings: Vec<_> = (0..)
                     .zip(&kinds[stage])
                     .map(|(binding, &kind)| {
@@ -1881,7 +1989,8 @@ impl Gpu {
                     .collect();
                 let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
                 device.create_descriptor_set_layout(&info, None).expect("a layout")
-            });
+            };
+            let layouts: Vec<_> = (0..shaders.len()).map(set_layout).collect();
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
             let layout = device.create_pipeline_layout(&info, None).expect("a pipeline layout");
             let binding = [vk::VertexInputBindingDescription {
@@ -1944,7 +2053,7 @@ impl Gpu {
             let sizes =
                 [vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::COMBINED_IMAGE_SAMPLER]
                     .map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 8 });
-            let info = vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes);
+            let info = vk::DescriptorPoolCreateInfo::default().max_sets(3).pool_sizes(&sizes);
             let descriptors = device.create_descriptor_pool(&info, None).expect("descriptors");
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(descriptors)
@@ -2038,7 +2147,12 @@ impl Gpu {
             device.cmd_bind_pipeline(list, graphics, pipeline);
             device.cmd_bind_descriptor_sets(list, graphics, layout, 0, &sets, &[]);
             device.cmd_bind_vertex_buffers(list, 0, &[vertices.buffer], &[0]);
-            device.cmd_draw(list, 3, 1, 0, 5);
+            match (what, &self.meshes) {
+                (What::Meshes(count), Some(meshes)) => {
+                    meshes.cmd_draw_mesh_tasks(list, *count, 1, 1)
+                }
+                _ => device.cmd_draw(list, 3, 1, 0, 5),
+            }
             device.cmd_end_rendering(list);
             barrier(vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
             for ((image, _, _, aspect_mask), result) in images.iter().zip(&results) {
@@ -2178,8 +2292,14 @@ fn a_triangle() {
             [place.map(f32::to_bits), brought[at].map(f32::to_bits), whole[at]]
         });
         let translated = |stage, text: &str, header| {
-            let mut drawn =
-                Drawn { code: program(text), header, bank: bank.clone(), second: TexelKind::Float };
+            let mut drawn = Drawn {
+                code: program(text),
+                header,
+                bank: bank.clone(),
+                second: TexelKind::Float,
+                mesh: [0; 3],
+                of_primitives: None,
+            };
             let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
             let translation =
                 translate(stage, set(stage), &mut drawn, &host).expect("a translation");
@@ -2192,8 +2312,13 @@ fn a_triangle() {
         assert_eq!((second.inputs, second.outputs), (0x8421, 0x3f));
         let Some(gpu) = &gpu else { continue };
         let name = format!("Triangle {round}");
-        let [color, more, depth] =
-            gpu.draw([&first, &second], &bank, &vertices, TexelKind::Float, &name);
+        let [color, more, depth] = gpu.draw(
+            &[(Stage::Vertex, &first), (Stage::Fragment, &second)],
+            &bank,
+            &What::Triangle(&vertices),
+            TexelKind::Float,
+            &name,
+        );
 
         // The first component is multiplied on its way.
         let scale = f64::from(f32::from_bits(bank[0]));
@@ -2299,7 +2424,14 @@ fn whole_colours_and_a_sample_mask() {
     let gpu = Gpu::new();
     for second in [TexelKind::Uint, TexelKind::Sint] {
         let translated = |stage, text: &str, header| {
-            let mut drawn = Drawn { code: program(text), header, bank: Vec::new(), second };
+            let mut drawn = Drawn {
+                code: program(text),
+                header,
+                bank: Vec::new(),
+                second,
+                mesh: [0; 3],
+                of_primitives: None,
+            };
             let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
             let translation = translate(stage, set(stage), &mut drawn, &host);
             let translation = translation.expect("a translation");
@@ -2307,13 +2439,14 @@ fn whole_colours_and_a_sample_mask() {
             translation
         };
         let shaders = [
-            &translated(Stage::Vertex, vertex, [0; 32]),
-            &translated(Stage::Fragment, pixel, header),
+            (Stage::Vertex, &translated(Stage::Vertex, vertex, [0; 32])),
+            (Stage::Fragment, &translated(Stage::Fragment, pixel, header)),
         ];
         let Some(gpu) = &gpu else { continue };
         let vertices = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
             .map(|[x, y]: [f32; 2]| [[x, y, 0.5, 1.0].map(f32::to_bits), [0; 4], numbers]);
-        let [color, more, depth] = gpu.draw(shaders, &[], &vertices, second, "Whole colours");
+        let [color, more, depth] =
+            gpu.draw(&shaders, &[], &What::Triangle(&vertices), second, "Whole colours");
         for at in 0..SIDE * SIDE {
             let is_drawn = at % SIDE % 2 == 1;
             let clear = CLEAR.to_bits();
@@ -2522,6 +2655,44 @@ fn textures() {
             },
         ),
         (
+            // Four pixels go to one texel, in any order.
+            "atomics on an image",
+            "IADD3 R4, PT, PT, R24, 0x64, RZ, !PT, !PT
+            SURED.2D.U32.STRONG_GPU.MAX R24, R4, c[0x0][0x5c]
+            SURED.2D.U32.STRONG_GPU.OR R24, R25, c[0x0][0x5c]
+            SUATOM.2D.U32.STRONG_GPU.ADD R0, PT, R24, RZ, c[0x0][0x5c]
+            I2F.U.TO_F32.FROM_32 R0, R0
+            SULD.P.2D R1, PT, R24, c[0x0][0x5c], mask=0x1
+            I2F.U.TO_F32.FROM_32 R1, R1
+            MOV R2, RZ, lanes=0xf
+            MOV R3, RZ, lanes=0xf
+            MOV R4, RZ, lanes=0xf",
+            |x, y| {
+                let value = ((x / 2 + 100) | (y / 2)) as f32;
+                [value, value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            },
+        ),
+        (
+            "results of 16 bits",
+            "TEX.2D.LZ.F16 R8, R9, PT, R20, RZ, c[0x0][0x48], mask=0xf
+            TEX.2D.LZ.F16 R10, RZ, PT, R20, RZ, c[0x0][0x48], mask=0x5
+            F2F.TO_F32.FROM_F16 R0, R8
+            SHF.R.U32.HI R8, RZ, 0x10, R8
+            F2F.TO_F32.FROM_F16 R1, R8
+            F2F.TO_F32.FROM_F16 R2, R9
+            SHF.R.U32.HI R9, RZ, 0x10, R9
+            F2F.TO_F32.FROM_F16 R3, R9
+            F2F.TO_F32.FROM_F16 R4, R10
+            SHF.R.U32.HI R10, RZ, 0x10, R10
+            F2F.TO_F32.FROM_F16 R5, R10
+            MOV R6, RZ, lanes=0xf
+            MOV R7, RZ, lanes=0xf",
+            |x, y| {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|part| texel(0, x / 2, y / 2, 0, part));
+                [a, b, c, d, a, c, 0.0, 0.0]
+            },
+        ),
+        (
             "the level that a sample would take: half a texel for each pixel, and then two",
             "TMML.2D R0, RZ, R20, RZ, c[0x0][0x48], mask=0x3
             FMUL.M4 R20, R20, 0x3f800000
@@ -2551,11 +2722,17 @@ fn textures() {
     let mut header = [0; 32];
     header[18] = 0xff;
     let mut bank = vec![0; 16];
-    bank.extend((0..KINDS.len() as u32).map(|at| HANDLES + at));
+    bank.extend((0..=KINDS.len() as u32).map(|at| HANDLES + at));
     let gpu = Gpu::new();
     let translated = |stage, text: &str, header| {
-        let mut drawn =
-            Drawn { code: program(text), header, bank: bank.clone(), second: TexelKind::Float };
+        let mut drawn = Drawn {
+            code: program(text),
+            header,
+            bank: bank.clone(),
+            second: TexelKind::Float,
+            mesh: [0; 3],
+            of_primitives: None,
+        };
         let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
         let translation = translate(stage, set(stage), &mut drawn, &host).expect("a translation");
         validate(&translation.spirv);
@@ -2568,8 +2745,13 @@ fn textures() {
     for (name, text, expected) in cases {
         let pixel = translated(Stage::Fragment, &format!("{start}{text}\nEXIT PT"), header);
         let Some(gpu) = &gpu else { continue };
-        let [color, more, _] =
-            gpu.draw([&vertex, &pixel], &bank, &vertices, TexelKind::Float, name);
+        let [color, more, _] = gpu.draw(
+            &[(Stage::Vertex, &vertex), (Stage::Fragment, &pixel)],
+            &bank,
+            &What::Triangle(&vertices),
+            TexelKind::Float,
+            name,
+        );
         for at in 0..SIDE * SIDE {
             let (x, y) = (at % SIDE, at / SIDE);
             let found = [&color[at * 4..][..4], &more[at * 4..][..4]].concat();

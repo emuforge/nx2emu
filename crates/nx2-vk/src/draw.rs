@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{Draw, DrawKind, EngineState, IndexFormat, ShaderStage};
@@ -85,6 +86,8 @@ struct Set {
 /// What draws keep.
 #[derive(Default)]
 pub struct Draws {
+    /// Pipelines, and the time that they took.
+    pub made: (u64, Duration),
     pipelines: HashMap<Key, Pipeline>,
     /// By the number of the program.
     launches: HashMap<u64, Pipeline>,
@@ -470,6 +473,7 @@ impl Draws {
         let pipeline = match self.launches.get(&shader.id) {
             Some(&pipeline) => pipeline,
             None => {
+                let start = Instant::now();
                 let layouts = [shader.layout];
                 let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
                 // SAFETY: the layout lives as long as the program, which goes last.
@@ -495,6 +499,7 @@ impl Draws {
                 })?;
                 let pipeline = Pipeline { handle: made[0], layout };
                 self.launches.insert(shader.id, pipeline);
+                crate::count(&mut self.made, start);
                 pipeline
             }
         };
@@ -523,6 +528,7 @@ impl Draws {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
         }
+        let start = Instant::now();
         let layouts: Vec<_> = shaders.iter().flatten().map(|shader| shader.layout).collect();
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
         // SAFETY: the layouts live as long as the programs, which go last.
@@ -534,6 +540,7 @@ impl Draws {
         });
         let pipeline = Pipeline { handle: made?, layout };
         self.pipelines.insert(key, pipeline);
+        crate::count(&mut self.made, start);
         Ok(pipeline)
     }
 

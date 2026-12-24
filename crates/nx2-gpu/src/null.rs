@@ -1,8 +1,9 @@
 //! A renderer that draws nothing and writes down what it is asked. The front end is tested with it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
-use nx2_types::{Fence, PAddr};
+use nx2_types::{COUNTER_HZ, Clock, Fence, PAddr};
 
 use crate::port::Layer;
 use crate::renderer::{
@@ -38,6 +39,7 @@ pub enum Call {
         size: usize,
     },
     Query(Query),
+    ResetCounter(QueryKind),
     Fence,
     WaitForIdle,
     Submit,
@@ -60,12 +62,20 @@ pub struct NullRenderer<F> {
     memory: nx2_mem::PhysicalMemory,
     record: F,
     clock: u64,
+    time: Option<Arc<dyn Clock>>,
 }
 
 impl<F: FnMut(Call) + Send> NullRenderer<F> {
     /// One that writes payloads and inline data to `memory` and gives each call to `record`.
     pub fn new(memory: nx2_mem::PhysicalMemory, record: F) -> Self {
-        Self { memory, record, clock: 0 }
+        Self { memory, record, clock: 0, time: None }
+    }
+
+    /// With the console's time in place of one that only counts up.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.time = Some(clock);
+        self
     }
 }
 
@@ -103,7 +113,10 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
         (self.record)(Call::InlineWrite { at, size: data.len() });
     }
     fn query(&mut self, query: &Query) {
-        self.clock += 1;
+        self.clock = match &self.time {
+            Some(clock) => clock.ticks() * (1_000_000_000 / COUNTER_HZ),
+            None => self.clock + 1,
+        };
         let value = match query.kind {
             QueryKind::Payload => query.payload,
             QueryKind::Timestamp => self.clock,
@@ -115,6 +128,9 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
             self.memory.copy_in(query.address.add(8), &self.clock.to_le_bytes());
         }
         (self.record)(Call::Query(*query));
+    }
+    fn reset_counter(&mut self, counter: QueryKind) {
+        (self.record)(Call::ResetCounter(counter));
     }
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
         (self.record)(Call::Fence);

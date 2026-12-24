@@ -19,6 +19,7 @@ mod programs;
 mod ranges;
 mod record;
 mod regs;
+mod share;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ mod tiles;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{
@@ -39,6 +41,7 @@ use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
 use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
+pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
 use clear::{Area, Pipelines};
@@ -81,6 +84,29 @@ pub struct Report {
     pub stored: BTreeMap<String, u64>,
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
+    /// How many translations and pipelines were made, and how long that took.
+    pub made: [(u64, Duration); 2],
+}
+
+/// Counts something that began at `start`.
+fn count(made: &mut (u64, Duration), start: Instant) {
+    made.0 += 1;
+    made.1 += start.elapsed();
+}
+
+/// A draw, clear or launch, for whoever looks for a fault.
+pub struct Step {
+    /// The call, in words.
+    pub what: String,
+    /// The programs, targets and textures that it used.
+    pub uses: Vec<String>,
+    /// The first colour target of the last draw or clear, after it.
+    pub target: Option<Frame>,
+}
+
+struct Telling {
+    uses: Vec<String>,
+    each: Box<dyn FnMut(Step) + Send>,
 }
 
 /// An image as a program sees it, and what its texels are.
@@ -112,12 +138,14 @@ struct Inner {
     programs: Programs,
     draws: Draws,
     shown: Option<Shown>,
+    /// How many were shown.
+    pictures: u64,
+    shares: share::Shares,
     samplers: HashMap<SamplerKey, vk::Sampler>,
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
     report: Report,
-    /// What the last draw or launch used, while somebody asks for it.
-    told: Option<Vec<String>>,
+    telling: Option<Telling>,
     /// The first colour target of the last draw or clear.
     last: Option<targets::Index>,
     log: Log,
@@ -167,10 +195,12 @@ impl VulkanRenderer {
             programs: Programs::default(),
             draws: Draws::default(),
             shown: None,
+            pictures: 0,
+            shares: share::Shares::default(),
             samplers: HashMap::new(),
             stores_wait: false,
             report: Report::default(),
-            told: None,
+            telling: None,
             last: None,
             log,
             said: HashSet::new(),
@@ -184,6 +214,12 @@ impl VulkanRenderer {
     #[must_use]
     pub fn card(&self) -> String {
         lock(&self.inner).gpu.name.clone()
+    }
+
+    /// The pictures, for whoever shows them on another thread.
+    #[must_use]
+    pub fn pictures(&self) -> Pictures {
+        Pictures(Arc::downgrade(&self.inner))
     }
 
     /// How much of the card's memory is in use.
@@ -208,33 +244,14 @@ impl VulkanRenderer {
     #[must_use]
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
-        Report { programs: inner.programs.counts(), ..inner.report.clone() }
+        let made = [inner.programs.made, inner.draws.made];
+        Report { programs: inner.programs.counts(), made, ..inner.report.clone() }
     }
 
-    /// From now on, [`VulkanRenderer::told`] has what each draw or launch uses. For finding out what goes wrong in one.
-    pub fn tell(&mut self) {
-        lock(&self.inner).told = Some(Vec::new());
-    }
-
-    /// What was used since the last call: programs, targets and textures.
-    pub fn told(&mut self) -> Vec<String> {
-        lock(&self.inner).told.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
-    /// The first colour target of the last draw or clear, as a picture shows it. It waits for the card.
-    pub fn read_target(&mut self) -> Option<Frame> {
-        let mut frame = None;
-        lock(&self.inner).run("reading a target", |inner| {
-            let Some(index) = inner.last else { return Ok(()) };
-            let shape = inner.targets.target(index).shape;
-            let corners = [0, 0, shape.width, shape.height];
-            if let Some(shown) = inner.shown_of(index, corners, false)? {
-                frame = Some(inner.read_shown(&shown)?);
-                inner.recorder.retire(Garbage::Image(shown.image, Vec::new(), shown.part));
-            }
-            Ok(())
-        });
-        frame
+    /// Calls `each` after each draw, clear and launch from now on, or no longer. For finding out what goes wrong in one: it
+    /// waits for the card each time.
+    pub fn tell(&self, each: Option<Box<dyn FnMut(Step) + Send>>) {
+        lock(&self.inner).telling = each.map(|each| Telling { uses: Vec::new(), each });
     }
 
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.
@@ -282,6 +299,25 @@ impl Inner {
             *self.report.left_out.entry(format!("{what}: {error}")).or_default() += 1;
             self.say(format!("graphics card: {what}: {error}"));
         }
+    }
+
+    /// Tells about a step that was done, when somebody asks.
+    fn step(&mut self, what: impl FnOnce() -> String) {
+        let Some(mut telling) = self.telling.take() else { return };
+        let mut target = None;
+        self.run("reading a target", |inner| {
+            let Some(index) = inner.last else { return Ok(()) };
+            let shape = inner.targets.target(index).shape;
+            let corners = [0, 0, shape.width, shape.height];
+            if let Some(shown) = inner.shown_of(index, corners, false)? {
+                target = Some(inner.read_shown(&shown)?);
+                inner.recorder.retire(Garbage::Image(shown.image, Vec::new(), shown.part));
+            }
+            Ok(())
+        });
+        let uses = std::mem::take(&mut telling.uses);
+        (telling.each)(Step { what: what(), uses, target });
+        self.telling = Some(telling);
     }
 
     /// Runs a part of the work. When it reads what only an image has, that is written back, and it starts again.
@@ -344,6 +380,7 @@ impl Inner {
                 unsafe { self.gpu.device.destroy_sampler(sampler, None) };
             }
             self.programs.close(&self.gpu);
+            std::mem::take(&mut self.shares).close(&self.gpu);
         }
     }
 
@@ -599,6 +636,7 @@ impl Inner {
             crop => crop,
         };
         self.shown = self.shown_of(index, corners, layer.flip_y)?;
+        self.pictures += u64::from(self.shown.is_some());
         self.recorder.submit()
     }
 
@@ -876,7 +914,7 @@ impl Inner {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
             }
         };
-        if let Some(told) = &mut self.told {
+        if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!("  vertex program {vertex_at:x?}, pixel program {:x?}", program(5)));
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
@@ -992,7 +1030,7 @@ impl Inner {
                 Resource::Texture { bank, offset, kind, depth, .. } => {
                     match self.word(state, stage, bank, offset)? {
                         Some(handle) => {
-                            if let Some(told) = &mut self.told {
+                            if let Some(Telling { uses: told, .. }) = &mut self.telling {
                                 told.push(format!(
                                     "  {stage:?} bank {bank} at {offset:#x}: texture {handle:#x}"
                                 ));
@@ -1121,7 +1159,7 @@ impl Inner {
             format: image,
             width: texture.width,
             height: texture.height,
-            layers: texture.first_layer + texture.layers,
+            layers: texture.layers,
             volume,
             levels: texture.levels,
             tiles: texture.tiles,
@@ -1168,7 +1206,7 @@ impl Inner {
             TextureKind::D2Array => (vk::ImageViewType::TYPE_2D_ARRAY, texture.layers),
             _ => (vk::ImageViewType::TYPE_2D, 1),
         };
-        if let Some(told) = &mut self.told {
+        if let Some(Telling { uses: told, .. }) = &mut self.telling {
             let shape = self.targets.target(index).shape;
             told.push(format!(
                 "  entry {entry_number:#x}: {texture:x?} as {view:?} from {shape:x?}"
@@ -1178,7 +1216,7 @@ impl Inner {
             format: view,
             kind,
             aspects,
-            first_layer: if volume { 0 } else { texture.first_layer },
+            first_layer: 0,
             layers,
             first_level: texture.first_level,
             levels: if is_image { 1 } else { texture.seen_levels },
@@ -1390,12 +1428,15 @@ const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 impl Renderer for VulkanRenderer {
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
-        lock(&self.inner).run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
+        let mut inner = lock(&self.inner);
+        inner.run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
+        inner.step(|| format!("{:?}, {} instances", draw.kind, draw.instances));
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
         let flags = ClearFlags(clear.flags);
-        lock(&self.inner).run("a clear", |inner| {
+        let mut inner = lock(&self.inner);
+        inner.run("a clear", |inner| {
             if flags.channels() != 0 {
                 inner.again(|inner| inner.clear_colour(state, clear))?;
             }
@@ -1404,11 +1445,13 @@ impl Renderer for VulkanRenderer {
             }
             Ok(())
         });
+        inner.step(|| format!("a clear with {:#x}", clear.flags));
     }
 
     fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
-        lock(&self.inner)
-            .run("a launch", |inner| inner.again(|inner| inner.dispatch(state, dispatch.qmd)));
+        let mut inner = lock(&self.inner);
+        inner.run("a launch", |inner| inner.again(|inner| inner.dispatch(state, dispatch.qmd)));
+        inner.step(|| "a launch".to_owned());
     }
 
     fn copy(&mut self, _state: &mut dyn EngineState, _copy: Copy2d) -> bool {

@@ -1,0 +1,112 @@
+//! The host's signal for an access that it does not allow, when generated code did it.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::translate::{EXIT_FAULT, POOL};
+
+/// Where generated code has stopped, and what it had in the host's registers.
+#[derive(Clone, Copy)]
+pub struct Stopped {
+    pub code: usize,
+    pub pool: [u64; POOL.len()],
+    pub flags: u64,
+}
+
+/// What the handler needs of the code that runs on this thread.
+pub struct Running<'a> {
+    /// The host's stack pointer where the code returns.
+    pub stack: &'a AtomicU64,
+    pub code: Range<usize>,
+    pub back: usize,
+    pub stopped: Cell<Option<Stopped>>,
+}
+
+thread_local! {
+    static RUNNING: Cell<*const Running<'static>> = const { Cell::new(std::ptr::null()) };
+}
+
+/// The host's numbers for the registers of [`POOL`].
+const POOL_NUMBERS: [i32; POOL.len()] = [
+    libc::REG_R8,
+    libc::REG_R9,
+    libc::REG_R10,
+    libc::REG_R11,
+    libc::REG_RBX,
+    libc::REG_RBP,
+    libc::REG_R12,
+    libc::REG_R13,
+    libc::REG_R14,
+];
+
+/// What handled the signal before.
+static BEFORE: OnceLock<libc::sigaction> = OnceLock::new();
+
+/// Lets generated code return when it faults. It does nothing that a signal must not: no lock and no allocation.
+extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
+    // SAFETY: the system gives it for this signal, and nobody else has it now.
+    let registers = unsafe { &mut (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs };
+    let code = registers[libc::REG_RIP as usize] as usize;
+    // SAFETY: it is null, or `with` keeps it alive on the stack of this thread, which is stopped here.
+    let running = unsafe { RUNNING.get().as_ref() };
+    let Some(running) = running.filter(|running| running.code.contains(&code)) else {
+        pass_on(signal, info, context);
+        return;
+    };
+    let pool = POOL_NUMBERS.map(|number| registers[number as usize] as u64);
+    let flags = registers[libc::REG_EFL as usize] as u64;
+    running.stopped.set(Some(Stopped { code, pool, flags }));
+    registers[libc::REG_RIP as usize] = running.back as i64;
+    registers[libc::REG_RSP as usize] = running.stack.load(Relaxed) as i64;
+    registers[libc::REG_RAX as usize] = EXIT_FAULT as i64;
+}
+
+fn pass_on(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
+    match BEFORE.get() {
+        Some(before) if before.sa_sigaction > libc::SIG_IGN => {
+            if before.sa_flags & libc::SA_SIGINFO != 0 {
+                type Handler = extern "C" fn(i32, *mut libc::siginfo_t, *mut c_void);
+                // SAFETY: a handler with this flag has this type.
+                let handler: Handler = unsafe { std::mem::transmute(before.sa_sigaction) };
+                handler(signal, info, context);
+            } else {
+                // SAFETY: and one without it has this one.
+                let handler: extern "C" fn(i32) =
+                    unsafe { std::mem::transmute(before.sa_sigaction) };
+                handler(signal);
+            }
+        }
+        // It comes again, and ends the process as it would have.
+        // SAFETY: the default is always allowed.
+        _ => unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+        },
+    }
+}
+
+/// Puts the handler in place, once for the process.
+pub fn catch() {
+    BEFORE.get_or_init(|| {
+        // SAFETY: the handler has the type that SA_SIGINFO asks for. All zeros is a valid value of the structure.
+        unsafe {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_fault as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            let result = libc::sigaction(libc::SIGSEGV, &raw const action, &raw mut before);
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            before
+        }
+    });
+}
+
+/// Calls `run`, which runs generated code, with the handler knowing of it. Gives its result, and where the code has stopped.
+pub fn with(running: &Running, run: impl FnOnce() -> u64) -> (u64, Option<Stopped>) {
+    RUNNING.set((&raw const *running).cast());
+    let exit = run();
+    RUNNING.set(std::ptr::null());
+    (exit, running.stopped.take())
+}

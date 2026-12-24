@@ -41,7 +41,7 @@ fetch. A processor that is set up to ignore that byte does the access. How the c
   A plain load or store of 16 bytes is two of 8.
 - **For a recompiler**, `AddressSpace::host_view` reserves the whole 39-bit space in the host and maps the same memory
   there, with the guest's permissions. A page that the renderer watches cannot be written there, and one that only the
-  graphics card has cannot be read, so generated code faults and does the access the slow way. Nothing uses it yet.
+  graphics card has cannot be read, so generated code faults and does the access the slow way.
 - This needs Linux on x86-64. Everywhere else a slow version with safe code runs, and the tests compare the two.
 
 ### Exclusive accesses
@@ -56,6 +56,39 @@ relies on it: others can take its head and put it back meanwhile, with another e
   2,000,000 rounds. A store of another value is noticed. To catch it, each store would have to look at the version: in the
   interpreter that is 0.3% more instructions in a game's start, and in generated code 17% more code and roughly 7% more
   time in its most frequent blocks. Dynarmic has the same difference.
+
+## The recompiler
+
+`nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It needs Linux and a
+processor with BMI1, BMI2, LZCNT, SSE4.1 and FMA. `nx2emu-dev boot FILE --jit` uses it.
+
+**Why our own emitter.** Ours and one with Cranelift ran the same blocks in the same small recompiler, on a busy
+computer, three rounds each. In a game's start, ours took 108 to 132 ns to translate an instruction, and Cranelift 7,000 to
+12,100, which decides loading and stutter. A program of our own then ran about 1.5 times as fast with ours, which kept more
+in registers and flags. The code was 19% to 26% smaller, and there is one large dependency less. The numbers are of these
+two translators, and not of what Cranelift can do at best. The risk of our own is a mistake with registers. The made blocks
+are the safety against it: an operation goes in only together with them.
+
+- **What is not translated** runs in the interpreter for that one instruction, and is counted by its name. `boot --jit`
+  shows the counts at the end.
+- **Floating point** uses the host's instructions while FPCR is 0, and the host's flags become those of FPSR. A result
+  that is NaN or the smallest normal number is done again by the interpreter: which NaN comes out, and whether the other
+  was an underflow, is not the same on both processors.
+- **One code cache for all cores of an address space.** Blocks go to the next one through a slot each, and a jump to a
+  register looks into a table that each core has.
+- **Memory** is accessed through `AddressSpace::host_view`. An address is checked before its first use in a block, as the
+  guest's 64 bits could otherwise reach memory of the host. When the host faults, the registers are brought to where they
+  were before the instruction, and the interpreter does it: it tells the renderer's tracker, or gives the guest's fault.
+- **Changed code:** IC IVAU, an unmapping and a change of permission take blocks away. No core starts such a block
+  after that. One that is in it comes to its end first, as on a console before its next ISB.
+
+**Where it differs from the interpreter:**
+
+- The budget ends at the same instruction. A request to halt is only seen between runs of generated code, so up to the
+  whole budget later (100,000 instructions). The interpreter looks at each instruction.
+- When a store of two registers crosses into a page that does not allow it, the first part can be written already. The fault
+  and the registers are the same.
+- A store is seen by other cores later than a load behind it, as Arm allows. The interpreter never shows that.
 
 ## Where the facts are from
 
@@ -80,12 +113,17 @@ Lichii. What each instruction does follows the pseudocode of Arm's manual.
   it can see a wrong message passing, load buffering or IRIW.
 - **A list without locks** under four threads, 100,000 rounds each, never has one element in two threads. A version that
   compared only the value broke it in 10 of 10 runs.
-- **Blocks for a recompiler:** the `probe` example of `nx2-jit` has two first translators, one with Cranelift and one with
-  an x86-64 emitter of our own, in the same small recompiler. `probe compare 2000` runs made blocks in the interpreter
-  and in both, compares registers, flags, memory and exits, and names the operation at which a block goes wrong.
-  `probe work` and `probe boot` run a program of our own and a game's start, to be measured with `perf stat`. The `blocks` example counts
-  what a game's start runs and records its most frequent blocks as further input. Such a file has the game's code, and
-  never goes into the repository. Blocks that end with a memory fault are not compared yet, nor are vector registers.
+- **The recompiler against the interpreter:** `crates/nx2-jit/tests/blocks` compares registers, flags, memory and exits
+  for 4,000 made blocks. Every fourth ends with an access at a random address, which mostly faults. Other tests are for
+  the budget, watched pages, addresses outside of the address space, code that changes under six cores, and full memory. The
+  32 programs and the list above run on it too. `cargo run --release -p nx2-jit --example probe -- compare 1000000` does
+  the same with more blocks, and names the operation at which one goes wrong. Made code allows no stores to itself: what a
+  block does that changes itself without IC IVAU is open, and there the two differ.
+- **In a game:** `nx2emu-dev boot FILE --check-jit` runs each block in both, and stops at the first difference in
+  registers, flags, stores or exits. Only one of the six cores runs at a time then. It does not see what depends on the
+  order between cores, nor links, as each block ends there.
+- The `blocks` example counts what a game's start runs and records its most frequent blocks as input for `probe`. Such a
+  file has the game's code, and never goes into the repository.
 
 ### One instruction at a time, against something else
 

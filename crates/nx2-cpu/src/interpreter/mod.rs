@@ -17,20 +17,23 @@ use std::sync::atomic::{Ordering, fence};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
-use crate::{Cpu, Exit, Halt, Op, ThreadContext, decode};
+pub use memory::atomic_access;
+
+use crate::{Cpu, Decoder, Exit, Halt, Op, ThreadContext};
 
 /// A core that runs one instruction after another.
 pub struct Interpreter {
     space: AddressSpace,
     clock: Arc<dyn Clock>,
     halt: Halt,
+    decoder: Decoder,
 }
 
 impl Interpreter {
     /// A core that runs code in `space`. `clock` is what the counter registers show.
     #[must_use]
     pub fn new(space: AddressSpace, clock: Arc<dyn Clock>) -> Self {
-        Self { space, clock, halt: Halt::default() }
+        Self { space, clock, halt: Halt::default(), decoder: Decoder::new() }
     }
 }
 
@@ -88,9 +91,9 @@ impl ThreadContext {
 
 impl Interpreter {
     /// Does one instruction. `t.pc` is at it, and the result is the address of the next.
-    fn step(&self, t: &mut ThreadContext, word: u32) -> Result<u64, Exit> {
+    fn step(&mut self, t: &mut ThreadContext, word: u32) -> Result<u64, Exit> {
         let next = t.pc.wrapping_add(4);
-        let op = decode(word).ok_or(Exit::Undefined(word))?;
+        let op = self.decoder.decode(word).ok_or(Exit::Undefined(word))?;
         let jump = |bits_: u32, size| t.pc.wrapping_add(sign_extend(bits_.into(), size) << 2);
         let register = bits(word, 0, 5);
         match op {

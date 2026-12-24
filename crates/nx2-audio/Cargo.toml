@@ -1,0 +1,16 @@
+[package]
+name = "nx2-audio"
+description = "The sound renderer's mixer: voices, mixes, effects and sinks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nx2-mem = { path = "../nx2-mem" }
+nx2-types = { path = "../nx2-types" }
+
+[lints]
+workspace = true

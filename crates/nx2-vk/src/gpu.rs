@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ash::{ext, vk};
+use ash::{ext, khr, vk};
 use nx2_shader::HostProfile;
 
 use crate::format;
@@ -18,6 +18,9 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 static OPENING: Mutex<()> = Mutex::new(());
 
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// The extensions for pictures that others show.
+const SHARING: [&CStr; 2] = [khr::external_memory_fd::NAME, khr::external_semaphore_fd::NAME];
 
 /// The extensions that the renderer cannot do without.
 const EXTENSIONS: [&CStr; 7] = [
@@ -220,6 +223,8 @@ pub struct Gpu {
     pub host: HostProfile,
     pub dynamic: ext::extended_dynamic_state3::Device,
     pub input: ext::vertex_input_dynamic_state::Device,
+    /// For pictures that others show, when the card can.
+    pub outside: Option<crate::share::Outside>,
     has_budget: bool,
     /// Images can have memory for a part of them.
     pub has_sparse: bool,
@@ -280,6 +285,31 @@ impl Opening {
     }
 }
 
+/// Whether buffers and semaphores can go to other programs as opaque file descriptors. The card has [`SHARING`].
+fn can_share(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let buffer = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(crate::share::USAGE)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let semaphore = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+    let mut buffers = vk::ExternalBufferProperties::default();
+    let mut semaphores = vk::ExternalSemaphoreProperties::default();
+    // SAFETY: `physical` is of this instance, and the structures live until the calls return.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &buffer, &mut buffers);
+        instance.get_physical_device_external_semaphore_properties(
+            physical,
+            &semaphore,
+            &mut semaphores,
+        );
+    }
+    let buffers = buffers.external_memory_properties.external_memory_features;
+    buffers.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        && semaphores
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+}
+
 struct Card {
     physical: vk::PhysicalDevice,
     kind: vk::PhysicalDeviceType,
@@ -291,6 +321,8 @@ struct Card {
     host: HostProfile,
     has_budget: bool,
     has_sparse: bool,
+    /// The UUIDs of the device and the driver, when it can share.
+    shares: Option<[[u8; 16]; 2]>,
     missing: Vec<String>,
 }
 
@@ -300,7 +332,9 @@ impl Card {
         let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut lanes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        let mut ids = vk::PhysicalDeviceIDProperties::default();
+        let mut properties =
+            vk::PhysicalDeviceProperties2::default().push_next(&mut driver).push_next(&mut ids);
         // SAFETY: `physical` is of this instance, and the instance is of Vulkan 1.3 (as are the calls below).
         let version = unsafe { instance.get_physical_device_properties(physical) }.api_version;
         let new = version >= vk::API_VERSION_1_3;
@@ -311,6 +345,7 @@ impl Card {
         // SAFETY: as above. The chain has only structures that this version knows.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
         let base = properties.properties;
+        let uuids = [ids.device_uuid, ids.driver_uuid];
         let mut missing = Vec::new();
         if !new {
             missing.push(format!(
@@ -402,6 +437,8 @@ impl Card {
             },
             has_budget: has(ext::memory_budget::NAME),
             has_sparse,
+            shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
+                .then_some(uuids),
             missing,
         })
     }
@@ -475,7 +512,13 @@ impl Gpu {
                         opening.instance.get_physical_device_memory_properties(card.physical),
                     )
                 };
+                let outside = card.shares.map(|uuids| crate::share::Outside {
+                    memory: khr::external_memory_fd::Device::new(&opening.instance, &device),
+                    semaphore: khr::external_semaphore_fd::Device::new(&opening.instance, &device),
+                    uuids,
+                });
                 Ok(Self {
+                    outside,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     host: card.host,
@@ -551,7 +594,9 @@ impl Gpu {
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let budget = card.has_budget.then_some(ext::memory_budget::NAME);
-        let names: Vec<_> = EXTENSIONS.into_iter().chain(budget).map(CStr::as_ptr).collect();
+        let sharing = card.shares.iter().flat_map(|_| SHARING);
+        let names: Vec<_> =
+            EXTENSIONS.into_iter().chain(budget).chain(sharing).map(CStr::as_ptr).collect();
         let mut on = Features::default();
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;

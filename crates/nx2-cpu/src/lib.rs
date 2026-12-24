@@ -17,8 +17,8 @@ use nx2_mem::Fault;
 use nx2_types::VAddr;
 
 pub use context::{Exclusive, ThreadContext};
-pub use decoder::{Op, decode, patterns};
-pub use interpreter::Interpreter;
+pub use decoder::{Decoder, Op, decode, patterns};
+pub use interpreter::{Interpreter, atomic_access};
 
 /// Why [`Cpu::run`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

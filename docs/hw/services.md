@@ -863,6 +863,16 @@ In the shorter form of messages (TIPC).
 | 494 | CheckPermission494 | 0 | 0 | fixed |
 | 497 | OpenGpuSession | 8 | 0 | guess |
 | 801 | CheckPermission801 | 0 | 0 | fixed |
+| 901 | VideoInitialize (guessed) | 0 | 0 | guess |
+| 902 | OpenVideoDecoderSession (guessed) | 0 | 0 | guess |
+| 903 | VideoFinalize (guessed) | 0 | 0 | guess |
+| 906 | OpenVideoDecoderSessionWithVersion | 0 | 0 | guess |
+| 911 | CreateDecoderImage | 72 | 4 | works |
+| 912 | DestroyDecoderImage | 4 | 0 | works |
+| 961 | GetCpuUserImageDescriptor | 4 | 128 | works |
+| 991 | CalculateDecoderImagePoolBuffer | 68 | 16 | works |
+| 1001 | VideoInitialize2 (guessed) | 0 | 0 | guess |
+| 1002 | OpenVideoDecoderSession2 (guessed) | 0 | 0 | guess |
 | 1101 | CheckPermission1101 | 0 | 0 | fixed |
 | 1102 | CheckPermission1102 | 0 | 0 | fixed |
 | 1402 | OpenNvsrvSession | 0 | 0 | guess |
@@ -872,7 +882,7 @@ In the shorter form of messages (TIPC).
 | 1510 | CalculateRequirements | 68 | 16 | works |
 | 1601 | CheckPermission1601 | 0 | 0 | fixed |
 
-None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 901 VideoInitialize (guessed), 902 OpenVideoDecoderSession (guessed), 903 VideoFinalize (guessed), 905 OpenVideoDecoderSessionWithFlag, 906 OpenVideoDecoderSessionWithVersion, 911 CreateDecoderImage, 912 DestroyDecoderImage, 961 GetCpuUserImageDescriptor, 991 CalculateDecoderImagePoolBuffer, 1001 VideoInitialize2 (guessed), 1002 OpenVideoDecoderSession2 (guessed), 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 905 OpenVideoDecoderSessionWithFlag, 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
 
 ## graphics driver server
 
@@ -971,6 +981,37 @@ In the shorter form of messages (TIPC).
 | 103 | QueryCounter | 4 | 12 | works |
 | 201 | RequestSlotEvent | 20 | 0 | guess |
 | 202 | CancelSlotEvent | 4 | 0 | guess |
+
+## nx2:vdec
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | CreateVideoDecoderService | 0 | 0 | works |
+
+## nx2:vdecsvc
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 3 | GetEvent | 0 | 0 | works |
+| 6 | Start | 0 | 0 | works |
+| 8 | Flush | 0 | 0 | works |
+| 101 | Configure | 16 | 0 | works |
+| 109 | SubmitInputBuffer | 12 | 8 | works |
+| 115 | Finalize | 0 | 0 | works |
+| 200 | Initialize | 20 | 0 | fixed |
+| 201 | InitializeWithFlag | 24 | 0 | fixed |
+| 202 | InitializeWithFlagAndValue | 32 | 0 | fixed |
+| 207 | Stop | 0 | 0 | works |
+| 210 | Unknown210 | 16 | 0 | guess |
+| 212 | UnregisterBuffer | 4 | 0 | works |
+| 213 | GetOutputInfo | 0 | 64 | works |
+| 311 | RegisterBuffer | 4 | 16 | works |
+| 314 | ReleaseBuffer | 24 | 16 | works |
+| 400 | SubmitInputBufferWithInfo | 12 | 8 | works |
 
 ## Services that are only opened
 

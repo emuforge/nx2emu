@@ -26,6 +26,7 @@ mod svc;
 mod tests;
 mod threads;
 mod waits;
+mod work;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -129,9 +130,16 @@ impl Kernel {
             return Some(Stopped::Crashed("no program is loaded".into()));
         };
         let wake = &*self.wake;
+        let nobody_waits = &AtomicBool::new(false);
         std::thread::scope(|scope| {
             for (number, cpu) in self.cores.iter_mut().enumerate() {
-                scope.spawn(move || machine::run_core(machine, wake, number, &mut **cpu, stop));
+                std::thread::Builder::new()
+                    .name(format!("core {number}"))
+                    .spawn_scoped(scope, move || {
+                        let cpu = &mut **cpu;
+                        machine::run_core(machine, wake, number, cpu, stop, nobody_waits);
+                    })
+                    .expect("the system can start a thread");
             }
         });
         machine.lock().expect("no panic under the kernel's lock").stopped.clone()

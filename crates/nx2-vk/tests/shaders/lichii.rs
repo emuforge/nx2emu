@@ -212,6 +212,8 @@ impl Machine {
             header: header.try_into().unwrap(),
             bank: vec![0; 64],
             second: TexelKind::Float,
+            mesh: [0; 3],
+            of_primitives: None,
         }
     }
 }

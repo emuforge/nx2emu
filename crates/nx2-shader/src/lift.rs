@@ -457,6 +457,30 @@ impl Lift {
         if predicate.negate { self.emit(Op::Invert, &[value]) } else { value }
     }
 
+    /// What an atomic instruction does, but for those that compare.
+    fn atomic(instruction: &Instruction) -> Option<Atomic> {
+        let signed = match instruction.named(Field::Type)? {
+            "U32" => false,
+            "S32" => true,
+            "F32" if instruction.named(Field::Operation) == Some("ADD") => {
+                return Some(Atomic::FloatAdd);
+            }
+            _ => return None,
+        };
+        Some(match instruction.named(Field::Operation)? {
+            "ADD" => Atomic::Add,
+            "MIN" => Atomic::Min { signed },
+            "MAX" => Atomic::Max { signed },
+            "INC" => Atomic::Increment,
+            "DEC" => Atomic::Decrement,
+            "AND" => Atomic::And,
+            "OR" => Atomic::Or,
+            "XOR" => Atomic::Xor,
+            "EXCH" => Atomic::Exchange,
+            _ => return None,
+        })
+    }
+
     /// A predicate operand. One that the instruction does not have holds.
     fn predicate(&mut self, instruction: &Instruction, field: Field) -> Value {
         match instruction.predicate(field) {
@@ -1152,7 +1176,9 @@ impl Lift {
                 let value = self.emit(op, &[product, c]);
                 self.write(instruction, &[value])?;
             }
-            Code::P2r | Code::R2p => {
+            Code::P2r | Code::R2p | Code::Up2ur => {
+                let is_uniform = instruction.op() == Code::Up2ur;
+                let first = if is_uniform { UNIFORM_PREDICATES } else { PREDICATES };
                 let mask = instruction.value(Field::Mask).unwrap_or_default() as u32;
                 let shift = instruction.value(Field::Byte).unwrap_or_default() as u32 * 8;
                 refuse(mask > 0x7f)?;
@@ -1171,7 +1197,7 @@ impl Lift {
                 } else {
                     word = self.with(Op::And, word, !(mask << shift));
                     for index in named {
-                        let predicate = self.state[PREDICATES + index as usize];
+                        let predicate = self.state[first + index as usize];
                         let (bit, none) = (self.number(1 << (index + shift)), self.number(0));
                         let bit = self.emit(Op::Select, &[predicate, bit, none]);
                         word = self.emit(Op::Or, &[word, bit]);
@@ -1478,23 +1504,12 @@ impl Lift {
                         || instruction.named(Field::Operation) == Some("SPIN"),
                 )?;
                 let kind = instruction.named(Field::Type).unwrap_or_default();
-                let signed = kind == "S32";
                 let whole = matches!(kind, "U32" | "S32");
                 let compares = matches!(instruction.op(), Code::AtomgCas | Code::AtomsCas);
-                let atomic = match instruction.named(Field::Operation) {
-                    _ if compares && whole => Atomic::CompareExchange,
-                    Some("ADD") if kind == "F32" => Atomic::FloatAdd,
-                    _ if !whole => return Err(unsupported()),
-                    Some("ADD") => Atomic::Add,
-                    Some("MIN") => Atomic::Min { signed },
-                    Some("MAX") => Atomic::Max { signed },
-                    Some("INC") => Atomic::Increment,
-                    Some("DEC") => Atomic::Decrement,
-                    Some("AND") => Atomic::And,
-                    Some("OR") => Atomic::Or,
-                    Some("XOR") => Atomic::Xor,
-                    Some("EXCH") => Atomic::Exchange,
-                    _ => return Err(unsupported()),
+                let atomic = if compares && whole {
+                    Atomic::CompareExchange
+                } else {
+                    Self::atomic(instruction).ok_or_else(unsupported)?
                 };
                 let shared = matches!(instruction.op(), Code::Atoms | Code::AtomsCas);
                 let space = if shared { Space::Shared } else { Space::Global };
@@ -1575,10 +1590,13 @@ impl Lift {
             Code::Shfl => self.shuffle(instruction)?,
             Code::Fswzadd => self.swizzled(instruction)?,
             Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
+            Code::Isberd | Code::Isbewr => self.stage_buffer(instruction)?,
             Code::Tex | Code::Tld | Code::Tld4 => self.texture(instruction, environment)?,
             Code::Txq => self.texture_size(instruction, environment)?,
             Code::Tmml => self.texture_level(instruction, environment)?,
-            Code::SuldFormatted | Code::SustFormatted => self.image(instruction, environment)?,
+            Code::SuldFormatted | Code::SustFormatted | Code::Suatom | Code::Sured => {
+                self.image(instruction, environment)?;
+            }
             Code::Kill if self.stage == Stage::Fragment => {
                 let also = self.predicate(instruction, Field::PredicateIn);
                 let when = self.emit(Op::Both, &[self.guard, also]);

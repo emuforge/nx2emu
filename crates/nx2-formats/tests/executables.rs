@@ -1,5 +1,7 @@
 //! NPDM and NSO files that are made here.
 
+use std::io::Read;
+
 use nx2_formats::{AddressSpaceSize, Npdm, Nso, Segment, ServiceAccess};
 use sha2::{Digest, Sha256};
 
@@ -104,6 +106,38 @@ fn module() -> Vec<u8> {
     bytes.extend(TEXT);
     bytes.extend(packed);
     bytes
+}
+
+/// The same with the constants packed by ZBIC.
+fn zbic_module() -> Vec<u8> {
+    let packed = include_bytes!("zbic/small.zbic");
+    let mut frame = &include_bytes!("zbic/small.zst")[..];
+    let mut data = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(&mut frame).unwrap().read_to_end(&mut data).unwrap();
+    let mut bytes = module();
+    bytes.truncate(0x100 + TEXT.len());
+    put32(&mut bytes, 0xc, 0b1001_1010);
+    put32(&mut bytes, 0x28, data.len() as u32);
+    put32(&mut bytes, 0x34, 0x10_0000);
+    put32(&mut bytes, 0x64, packed.len() as u32);
+    put(&mut bytes, 0xc0, &Sha256::digest(&data));
+    bytes.extend(packed);
+    bytes
+}
+
+#[test]
+fn unpacks_a_module_with_zbic() {
+    let good = zbic_module();
+    let nso = Nso::read(&good).unwrap();
+    assert_eq!(&nso.image[..TEXT.len()], TEXT);
+    // Its hash is checked, too.
+    let mut bad = good.clone();
+    bad[0xc0] ^= 1;
+    assert!(refusal(bad).contains("checksum"));
+    let mut bad = good.clone();
+    put32(&mut bad, 0x28, nso.rodata.size - 1);
+    assert!(refusal(bad).contains("more than it should"));
+    assert!((0..good.len()).all(|len| Nso::read(&good[..len].to_vec()).is_err()));
 }
 
 fn refusal(bytes: Vec<u8>) -> String {

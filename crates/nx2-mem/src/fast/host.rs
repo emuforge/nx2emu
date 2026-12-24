@@ -361,6 +361,10 @@ impl Access {
     }
 }
 
+/// Reserved on both sides of a view, where every access faults: generated code checks an address before it adds small
+/// offsets to it.
+const AROUND: u64 = 0x2_0000;
+
 /// A process's whole address space, reserved in the host's.
 pub struct View {
     base: *mut u8,
@@ -374,7 +378,9 @@ unsafe impl Sync for View {}
 impl View {
     pub fn new(size: u64) -> Self {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        Self { base: mmap(std::ptr::null_mut(), size, libc::PROT_NONE, flags, -1, 0), size }
+        let all = mmap(std::ptr::null_mut(), size + 2 * AROUND, libc::PROT_NONE, flags, -1, 0);
+        // SAFETY: it is inside of the new mapping.
+        Self { base: unsafe { all.add(AROUND as usize) }, size }
     }
 
     pub fn base(&self) -> *mut u8 {
@@ -411,6 +417,9 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         // SAFETY: whoever has the address promised to keep the address space ([`super::AddressSpace::host_view`]).
-        unsafe { libc::munmap(self.base.cast(), self.size as usize) };
+        unsafe {
+            let all = self.base.sub(AROUND as usize);
+            libc::munmap(all.cast(), (self.size + 2 * AROUND) as usize);
+        }
     }
 }

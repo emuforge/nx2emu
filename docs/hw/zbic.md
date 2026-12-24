@@ -1,8 +1,8 @@
 # ZBIC
 
 A second way to pack the segments of an NSO, which newer games use. Bit 7 of the flags in the
-NSO header says so ([game files](game-files.md)). nx2emu does not read it yet: this page is what
-a reader has to be written from.
+NSO header says so ([game files](game-files.md)). The reader in nx2emu was written from this page
+and RFC 8878 only.
 
 **ZBIC is Zstandard with one table stored in another way.** Everything about Zstandard here is in
 [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878), and is not repeated. The packed data of a
@@ -94,18 +94,21 @@ The first check and the last two are what known readers do. They do not check wh
 
 The sums are 0, 11, 11, 12, 31, 35, and the probabilities 10, -1, 0, 18, 3. They add up to 32 with the -1 as 1.
 
-## A proposal for the reader
+## How nx2emu reads it
 
-Turn the frame into a Zstandard frame and give it to the reader that nx2emu already has (`ruzstd`):
+`crates/nx2-formats/src/zbic.rs` makes a Zstandard frame of it, and gives that to the reader for Zstandard (`ruzstd`):
 
-1. Copy the frame header with the other magic number. The checksum is of the unpacked data and stays.
-2. For each compressed block, find the tables from the headers of its two sections. No stream has to be unpacked for that.
-3. Read each table as above, and write it as RFC 8878, 4.1.1 has it.
-4. Correct the sizes that count a table: that of the block, the compressed size of the literals, and the first byte of the Huffman
-   tree. The size of the literals can need the next larger form of its header. All sizes have limits. If a new one is
-   over its limit, refuse the frame.
+1. The frame header is copied with the other magic number. The checksum is of the unpacked data and stays. It is checked if the frame has one.
+2. In each compressed block, the tables are found from the headers of its two sections. No stream is unpacked for that.
+3. Each table is read as above, and written as RFC 8878, 4.1.1 has it.
+4. The sizes that count a table are corrected: that of the block, the compressed size of the literals, and the first byte of the Huffman
+   tree. The size of the literals can need the next larger form of its header.
 
-The first byte of a Huffman tree can say 127 bytes at most. A tree close to that could grow over it. That has not been seen, and nobody has shown that it cannot happen.
+A frame is refused when a new size is over its limit in Zstandard: 127 bytes for a tree, 1,023 for literals in one stream, and
+128 KiB for a block. That has not been seen, and nobody has shown that it cannot happen.
+
+A frame without a checksum can be damaged and still unpack, to wrong data. A module has a SHA-256 of each segment for that, which is checked when its flags
+say so.
 
 ## Fixtures
 
