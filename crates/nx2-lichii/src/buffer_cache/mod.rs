@@ -1,6 +1,5 @@
 //! `video_core/buffer_cache` of Lichii, with what the caches use of its `common` and `core`
-//! (`range_sets`, `slot_vector`, `lru_cache`, `device_memory_manager`, `gpu_memory`) and the small
-//! headers beside it that nobody else needs (`nx2_*`).
+//! (`range_sets`, `device_memory_manager`, `gpu_memory`) and the small headers beside it (`nx2*`).
 
 pub mod buffer_base;
 pub mod buffer_cache_;
@@ -12,6 +11,7 @@ pub mod gpu_memory;
 pub mod indirect_buffer;
 pub mod memory_tracker_base;
 pub mod multi_range_refresh;
+pub mod nx2;
 pub mod nx2_async_readback;
 pub mod nx2_fast_draw;
 pub mod nx2_list_indirect;
