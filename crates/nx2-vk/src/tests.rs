@@ -16,6 +16,7 @@ mod astc_model;
 mod copies;
 mod draws;
 mod holes;
+mod meshes;
 mod samplers;
 
 const MEMORY: u64 = 16 << 20;
