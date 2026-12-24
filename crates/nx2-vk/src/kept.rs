@@ -52,6 +52,7 @@ pub struct Entry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[expect(clippy::large_enum_variant, reason = "records are not kept in memory")]
 pub enum Record {
     Program(Entry),
     /// A pipeline that was made of the programs before it.
