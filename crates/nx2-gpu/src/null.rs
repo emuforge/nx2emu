@@ -39,6 +39,7 @@ pub enum Call {
         size: usize,
     },
     Query(Query),
+    ResetCounter(QueryKind),
     Fence,
     WaitForIdle,
     Submit,
@@ -127,6 +128,9 @@ impl<F: FnMut(Call) + Send> Renderer for NullRenderer<F> {
             self.memory.copy_in(query.address.add(8), &self.clock.to_le_bytes());
         }
         (self.record)(Call::Query(*query));
+    }
+    fn reset_counter(&mut self, counter: QueryKind) {
+        (self.record)(Call::ResetCounter(counter));
     }
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
         (self.record)(Call::Fence);

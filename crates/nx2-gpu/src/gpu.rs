@@ -20,7 +20,7 @@ use crate::renderer::{
     Renderer,
 };
 use crate::space::{Memory, SYNCPOINT_PAGE, Space};
-use crate::state::{Bound, Constants, GROUPS, SLOTS, State, groups};
+use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State, groups};
 use crate::trace::{Submit, words};
 
 /// Who writes the semaphores of the channel's own methods.
@@ -250,6 +250,8 @@ pub struct Channel {
     /// The numbers of vertices or indices may come before the begin, as in the recordings that Lichii makes itself.
     early: Option<Early>,
     constants: Box<Constants>,
+    /// `None` until a list loads one.
+    root_tables: Option<Box<RootTables>>,
     dirty: Dirty,
     /// What the channel waits for.
     pub hold: Option<Hold>,
@@ -324,6 +326,7 @@ impl Channel {
             pending: None,
             early: None,
             constants: Box::new([[None; SLOTS]; GROUPS]),
+            root_tables: None,
             dirty: Dirty::ALL,
             hold: None,
         }
@@ -425,6 +428,8 @@ impl Shared {
     fn write_copy(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
         let physical = &self.memory.physical;
         let put = |place, part: Range<usize>| {
+            // What the card is still to write there would land on top.
+            self.renderer.flush(place, part.len() as u64);
             physical.copy_in(place, &data[part.clone()]);
             self.renderer.invalidate(place, part.len() as u64);
         };
@@ -907,6 +912,7 @@ impl Context<'_> {
                 _ => Bound::None,
             },
             number: channel.space,
+            root_tables: channel.root_tables.as_deref().filter(|_| class == Class::Threed),
             space: shared.spaces.get(&channel.space),
             memory: &shared.memory,
         };
@@ -1471,8 +1477,13 @@ impl Context<'_> {
                     self.render(class, None, |renderer, state| renderer.clear(state, &clear));
                 }
             }
-            // Counters start again. No call of the renderer says so.
-            0x54c => self.shared.missing("counters that start at zero again"),
+            0x54c => match counter(value & 31) {
+                Some(counter) => {
+                    (self.shared.busy, self.shared.sent) = (true, false);
+                    self.shared.renderer.reset_counter(counter);
+                }
+                None => self.shared.unknown(format!("a reset of counter {:#x}", value & 31)),
+            },
             0x378 => self.wait_for_idle(),
             0xb2 => self.shared.increment(value & 0xfff),
             0x904 | 0x90c | 0x914 | 0x91c | 0x924 => {
@@ -1487,7 +1498,16 @@ impl Context<'_> {
                     self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
                 }
             }
-            0x141 | 0x142 => self.shared.missing("values of root tables"),
+            // The offset is in bytes and goes on with each word (from Lichii).
+            0x142 => {
+                let selector = &mut self.channel.registers[class as usize][0x141];
+                let (table, at) = ((*selector & 7) as usize, (*selector >> 8 & 0xff) as usize);
+                *selector = *selector & !0xff00 | (at as u32 + 4 & 0xff) << 8;
+                let tables = self.channel.root_tables.get_or_insert_with(|| Box::new([[0; 64]; 8]));
+                if std::mem::replace(&mut tables[table][at / 4], value) != value {
+                    self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
+                }
+            }
             // Asks the front end's own processor for something, and macros then wait for this register. Lichii's guess.
             0x8c4 => self.channel.registers[class as usize][0xd00] = 1,
             0x8e4..=0x8f3 => {
@@ -1590,6 +1610,29 @@ impl Context<'_> {
             self.shared.release(space, at, payload, size, reduction, "a copy's semaphore");
         }
     }
+}
+
+/// The counter that `CLEAR_REPORT_VALUE` means, as reports number it. The header numbers the two in other ways.
+fn counter(number: u32) -> Option<QueryKind> {
+    Some(QueryKind::Primitives(match number {
+        0x01 => return Some(QueryKind::SamplesPassed),
+        0x03 => 0x1e,
+        0x10 => 0x0b,
+        0x11 => 0x0d,
+        0x12 => 0x01,
+        0x13 => 0x03,
+        0x15 => 0x05,
+        0x16 => 0x1b,
+        0x17 => 0x1d,
+        0x18 => 0x1f,
+        0x1a => 0x07,
+        0x1b => 0x09,
+        0x1c => 0x0f,
+        0x1d => 0x11,
+        0x1e => 0x13,
+        0x1f => 0x12,
+        _ => return None,
+    }))
 }
 
 /// What a macro reaches.
@@ -1987,6 +2030,49 @@ mod tests {
         fn read_frame(&mut self) -> Option<crate::Frame> {
             None
         }
+    }
+
+    #[test]
+    fn counters_start_again_and_root_tables_fill_up() {
+        let (mut gpu, calls) = with_calls();
+        // Samples, and primitives that streaming output wrote.
+        list(&mut gpu, 1, &[bind(), send(0, 0x54c, &[1]), send(0, 0x54c, &[0x10])]);
+        let resets: Vec<_> = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(
+            resets[..2],
+            [
+                Call::ResetCounter(QueryKind::SamplesPassed),
+                Call::ResetCounter(QueryKind::Primitives(0x0b)),
+            ]
+        );
+        assert!(gpu.channels[&1].root_tables.is_none());
+        let load = |value| send(0, 0x142, &[value]);
+        list(&mut gpu, 1, &[send(0, 0x141, &[0xf8 << 8 | 3]), load(7), load(8), load(9)]);
+        let table = gpu.channels[&1].root_tables.as_ref().unwrap()[3];
+        assert_eq!((table[62], table[63], table[0]), (7, 8, 9));
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_copy_flushes_both_ranges_and_then_writes() {
+        let (mut gpu, calls) = with_calls();
+        gpu.shared.memory.physical.write(PAddr(0x100), 5u32);
+        list(
+            &mut gpu,
+            1,
+            &[
+                send(4, 0, &[0xc7b5]),
+                send(4, 0x100, &[0, AT + 0x100, 0, AT + 0x200, 0, 0, 4, 1]),
+                send(4, 0xc0, &[3 << 7 | 1]),
+            ],
+        );
+        assert_eq!(gpu.shared.memory.physical.read::<u32>(PAddr(0x200)), 5);
+        let calls = calls.lock().unwrap();
+        let at = |call| calls.iter().position(|it| *it == call).expect("it is called");
+        let flush = |at| Call::Flush { at: PAddr(at), size: 4 };
+        let order = [at(flush(0x100)), at(flush(0x200))];
+        assert!(order[0] < order[1]);
+        assert!(order[1] < at(Call::Invalidate { at: PAddr(0x200), size: 4 }));
     }
 
     #[test]
