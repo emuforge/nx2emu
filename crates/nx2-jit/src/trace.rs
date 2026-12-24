@@ -1,5 +1,7 @@
 //! Which instructions go into one block: those that follow each other when the program runs, across jumps.
 
+use std::collections::HashMap;
+
 use nx2_cpu::{Op, decode};
 
 use crate::translate::{LONGEST, bit, bits, can_fault, sign_extend, supported};
@@ -9,23 +11,32 @@ pub const JUMPS: usize = 8;
 /// How far a jump's target is looked at for whether it needs the flags.
 const AHEAD: usize = 8;
 
+/// Which way conditional jumps mostly go, by their addresses: whether they are taken.
+pub type Usual = HashMap<u64, bool>;
+
 #[derive(Clone, Copy)]
 pub struct Step {
     pub pc: u64,
     pub word: u32,
     pub op: Op,
-    /// Whether the guest's flags are needed where a conditional jump goes.
+    /// Whether the guest's flags are needed where a conditional jump leaves the block.
     pub flags: bool,
+    /// The block goes on where the conditional jump goes, and is left when it is not taken.
+    pub follows: bool,
 }
 
 /// The instructions of a block.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Trace {
     pub steps: Vec<Step>,
     /// Whether the guest's flags are needed behind it.
     pub flags: bool,
     /// The code that it depends on: addresses, and bytes.
     pub parts: Vec<(u64, u64)>,
+    /// It has a conditional jump of which nobody knows yet which way it mostly goes.
+    pub unknown: bool,
+    /// The flags are always needed.
+    pub exact: bool,
 }
 
 /// Where a jump goes whose target is in its word, and whether it has a condition.
@@ -59,20 +70,21 @@ pub fn writes_flags(op: Op, word: u32) -> bool {
 }
 
 impl Trace {
-    /// The block at `pc`. `word` reads the program, and `allowed` can leave an instruction out. With `exact`, the flags are
-    /// always needed.
+    /// The block at `pc`, along the `usual` way. `word` reads the program, and `allowed` can leave an instruction out. With
+    /// `exact`, the flags are always needed.
     pub fn new(
         pc: u64,
         word: impl Fn(u64) -> Option<u32>,
         allowed: impl Fn(Op) -> bool,
         exact: bool,
+        usual: &Usual,
     ) -> Self {
-        let mut trace = Self::default();
+        let mut trace = Self { exact, ..Self::default() };
         let (mut at, mut jumps, mut link) = (pc, 0, None);
         while trace.steps.len() < LONGEST {
             let Some(word_here) = word(at) else { break };
             let Some(op) = supported(word_here).filter(|&op| allowed(op)) else { break };
-            let mut step = Step { pc: at, word: word_here, op, flags: true };
+            let mut step = Step { pc: at, word: word_here, op, flags: true, follows: false };
             trace.depends(at, 4);
             let next = at.wrapping_add(4);
             let known = |target: u64| trace.steps.iter().any(|s| s.pc == target) || target == at;
@@ -90,15 +102,22 @@ impl Trace {
                     target
                 }
                 (_, Some((target, true))) => {
-                    step.flags = exact || trace.needs_flags(target, &word);
+                    let taken = usual.get(&at).copied();
+                    // One to the start of the block makes it a loop.
+                    let again = target == pc && taken != Some(false);
+                    step.follows = taken == Some(true) && !again;
+                    let (way, out) = if step.follows { (target, next) } else { (next, target) };
+                    let end = step.follows && known(way);
+                    trace.unknown |= taken.is_none() && !again;
+                    step.flags = exact || trace.needs_flags(out, &word);
                     trace.steps.push(step);
                     jumps += 1;
                     // One back is mostly taken, and what is behind it seldom reached.
-                    if target <= at || jumps == JUMPS {
-                        at = next;
+                    if again || end || jumps == JUMPS || taken.is_none() && target <= at {
+                        at = way;
                         break;
                     }
-                    next
+                    way
                 }
                 // RET to a call in this block.
                 (Op::BranchReg, _) if bits(word_here, 21, 2) == 2 && link.is_some() => {

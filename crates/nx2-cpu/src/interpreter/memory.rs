@@ -1,5 +1,6 @@
 //! Loads, stores and atomic operations.
 
+use std::num::NonZeroU8;
 use std::sync::atomic::{Ordering, fence};
 
 use nx2_mem::{AddressSpace, Atomic, Fault, FaultKind};
@@ -67,7 +68,8 @@ fn exchange(
 fn mark(space: &AddressSpace, address: u64, size: usize) -> Result<Exclusive, Exit> {
     fn load<T: Atomic + Into<u128>>(space: &AddressSpace, at: u64) -> Result<Exclusive, Exit> {
         let (value, mark) = space.load_exclusive::<T>(VAddr(at))?;
-        Ok(Exclusive { address: at, size: size_of::<T>() as u8, value: value.into(), mark })
+        let size = NonZeroU8::new(size_of::<T>() as u8).expect("a number has bytes");
+        Ok(Exclusive { address: at, size, value: value.into(), mark })
     }
     match size {
         1 => load::<u8>(space, address),
@@ -81,7 +83,7 @@ fn mark(space: &AddressSpace, address: u64, size: usize) -> Result<Exclusive, Ex
 fn store_marked(space: &AddressSpace, marked: Exclusive, new: u128) -> Result<bool, Exit> {
     let Exclusive { address, size, value: old, mark } = marked;
     let at = VAddr(address);
-    Ok(match size {
+    Ok(match size.get() {
         1 => space.store_exclusive(at, mark, old as u8, new as u8)?,
         2 => space.store_exclusive(at, mark, old as u16, new as u16)?,
         4 => space.store_exclusive(at, mark, old as u32, new as u32)?,
@@ -124,7 +126,7 @@ fn exclusive(space: &AddressSpace, t: &mut ThreadContext, op: Op, word: u32) -> 
     if pair {
         value |= (u128::from(t.x(second)) & mask) << half;
     }
-    let marked = t.exclusive.filter(|e| e.address == address && usize::from(e.size) == size);
+    let marked = t.exclusive.filter(|e| e.address == address && usize::from(e.size.get()) == size);
     let done = match marked {
         Some(marked) => ordered(order, || store_marked(space, marked, value))?,
         None => false,

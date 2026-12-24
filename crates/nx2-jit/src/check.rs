@@ -34,7 +34,7 @@ pub fn run(core: &mut Core, t: &mut ThreadContext, mut budget: u64) -> Exit {
     let cache = Arc::clone(&core.cache);
     while budget > 0 && !core.halted() {
         let _turn = cache.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let trace = core.trace(t.pc);
+        let trace = cache.trace(t.pc, |usual| core.trace(t.pc, usual));
         let (exit, done) = if trace.steps.is_empty() || trace.steps.len() as u64 > budget {
             (core.interpret(t), 1)
         } else {

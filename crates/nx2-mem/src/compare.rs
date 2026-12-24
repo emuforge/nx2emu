@@ -1,7 +1,7 @@
 //! What only the fast version has, and the fast version against the slow one.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
@@ -246,4 +246,169 @@ fn the_view_shows_the_mappings_and_what_the_tracker_needs() {
 
     space.unmap(BASE.add(0x1000), 0x2000).unwrap();
     assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x3000))], [both, none, both]);
+}
+
+#[test]
+fn a_page_stays_shut_until_the_guest_comes_and_then_its_block_opens() {
+    let memory = fast::PhysicalMemory::new(64 * PAGE_SIZE);
+    let space = fast::AddressSpace::new(memory.clone(), 39);
+    let tracker = memory.tracker();
+    space.map(BASE, PAddr(0), 64 * PAGE_SIZE, Permission::RW).unwrap();
+    let view = space.host_view();
+    // SAFETY: the addresses that are used are inside of the reserved range.
+    let at = |page: u64| allowed(unsafe { view.add((BASE.0 + page * PAGE_SIZE) as usize) });
+    let pages = |from: u64, to: u64| PAddr(from * PAGE_SIZE)..PAddr(to * PAGE_SIZE);
+    let (none, read, both) = ((false, false), (true, false), (true, true));
+
+    tracker.watch(pages(0, 20));
+    tracker.mark_gpu_written(pages(2, 20));
+    tracker.clear_gpu_written(pages(2, 19));
+    assert_eq!([at(1), at(2), at(18), at(19)], [read, none, none, none]);
+    // Pages 2 to 15 are in one block. Only the card has page 19.
+    space.read::<u8>(BASE.add(5 * PAGE_SIZE)).unwrap();
+    assert_eq!([at(1), at(2), at(15), at(16), at(19)], [read, read, read, none, none]);
+    // A mapping that is made now keeps to it as well, and opens with the others.
+    space.map(VAddr(0), PAddr(16 * PAGE_SIZE), PAGE_SIZE, Permission::RW).unwrap();
+    // SAFETY: as above.
+    let alias = || allowed(view);
+    assert_eq!(alias(), none);
+    space.write(BASE.add(16 * PAGE_SIZE), 1_u8).unwrap();
+    assert_eq!([alias(), at(16), at(17), at(18), at(19)], [both, both, read, read, none]);
+}
+
+/// Loads or stores a byte as generated code does: straight in the view, and with the functions after a fault.
+struct Guest<'a> {
+    space: &'a fast::AddressSpace,
+    pipe: [i32; 2],
+}
+
+impl Guest<'_> {
+    fn new(space: &fast::AddressSpace) -> Guest<'_> {
+        let mut pipe = [0; 2];
+        // SAFETY: there is room for two numbers.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        Guest { space, pipe }
+    }
+
+    fn at(&self, address: VAddr) -> *mut u8 {
+        // SAFETY: the tests only use addresses inside of the reserved range.
+        unsafe { self.space.host_view().add(address.0 as usize) }
+    }
+
+    fn load(&self, address: VAddr) -> u8 {
+        let mut value = 0_u8;
+        // SAFETY: the system checks the address in the view itself, and `value` has the byte that comes back.
+        let is_done = unsafe {
+            libc::write(self.pipe[1], self.at(address).cast(), 1) == 1
+                && libc::read(self.pipe[0], (&raw mut value).cast(), 1) == 1
+        };
+        if is_done { value } else { self.space.read(address).unwrap() }
+    }
+
+    fn store(&self, address: VAddr, value: u8) {
+        // SAFETY: as above. A byte that could not be stored stays in the pipe, and is taken out.
+        unsafe {
+            assert_eq!(libc::write(self.pipe[1], (&raw const value).cast(), 1), 1);
+            if libc::read(self.pipe[0], self.at(address).cast(), 1) != 1 {
+                let mut rest = 0_u8;
+                assert_eq!(libc::read(self.pipe[0], (&raw mut rest).cast(), 1), 1);
+                self.space.write(address, value).unwrap();
+            }
+        }
+    }
+}
+
+impl Drop for Guest<'_> {
+    fn drop(&mut self) {
+        // SAFETY: nobody else has them.
+        self.pipe.iter().for_each(|&end| assert_eq!(unsafe { libc::close(end) }, 0));
+    }
+}
+
+/// Four pages next to each other. In each a thread of the guest writes a byte, which the renderer keeps a copy of, and reads
+/// another, which the card writes. The page is mapped twice.
+#[test]
+fn no_write_and_no_picture_is_lost_between_threads() {
+    const PAGES: usize = 4;
+    const ROUNDS: usize = 4000;
+    const FROM_CARD: u64 = 0x800;
+    /// What the card has, as long as guest memory does not.
+    struct Card(Mutex<[Option<u8>; PAGES]>, fast::PhysicalMemory);
+    impl Card {
+        fn bring(&self, page: usize) {
+            let mut card = self.0.lock().unwrap();
+            if let Some(value) = card[page].take() {
+                self.1.write(PAddr(page as u64 * PAGE_SIZE + FROM_CARD), value);
+            }
+        }
+    }
+    impl ReadBack for Card {
+        fn read_back(&self, page: PAddr) {
+            self.bring(page.page_index() as usize);
+        }
+    }
+    let memory = fast::PhysicalMemory::new(16 * PAGE_SIZE);
+    let space = fast::AddressSpace::new(memory.clone(), 39);
+    space.map(BASE, PAddr(0), 16 * PAGE_SIZE, Permission::RW).unwrap();
+    space.map(VAddr(0), PAddr(0), 16 * PAGE_SIZE, Permission::RW).unwrap();
+    let _ = space.host_view();
+    let card = Arc::new(Card(Mutex::default(), memory.clone()));
+    let tracker = memory.tracker();
+    tracker.set_read_back(Some(card.clone()));
+    // How often the card has written, and what the guest may see at most.
+    let done = [const { AtomicUsize::new(0) }; PAGES];
+    let running = AtomicUsize::new(PAGES);
+    let range = |page: usize| PAddr(page as u64 * PAGE_SIZE)..PAddr((page as u64 + 1) * PAGE_SIZE);
+
+    std::thread::scope(|threads| {
+        for page in 0..PAGES {
+            let (space, done, running) = (&space, &done[page], &running);
+            threads.spawn(move || {
+                let guest = Guest::new(space);
+                let at = [BASE, VAddr(0)].map(|base| base.add(page as u64 * PAGE_SIZE));
+                for round in 1..=ROUNDS {
+                    guest.store(at[round % 2], round as u8);
+                    let before = done.load(Ordering::SeqCst);
+                    let seen = guest.load(at[round / 2 % 2].add(FROM_CARD));
+                    let after = done.load(Ordering::SeqCst);
+                    // The number that is seen has eight bits. The card can have written once more than it has said.
+                    let (more, most) = (seen.wrapping_sub(before as u8), after + 1 - before);
+                    assert!(usize::from(more) <= most, "page {page}: {seen} after {before}");
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        let mut copies = [0; PAGES];
+        let mut watched = [false; PAGES];
+        for round in 0.. {
+            let last = running.load(Ordering::SeqCst) == 0;
+            tracker.take_all_written(|at| watched[at.page_index() as usize] = false);
+            for page in 0..PAGES {
+                if !std::mem::replace(&mut watched[page], true) {
+                    tracker.watch(range(page));
+                    copies[page] = memory.read::<u8>(PAddr(page as u64 * PAGE_SIZE));
+                }
+                let number = done[page].load(Ordering::SeqCst) + 1;
+                {
+                    // Who reads back waits until the renderer has both.
+                    let mut card = card.0.lock().unwrap();
+                    tracker.mark_gpu_written(range(page));
+                    card[page] = Some(number as u8);
+                }
+                // The guest hears of it only now, as from a fence.
+                done[page].store(number, Ordering::SeqCst);
+                if (round + page) % 3 == 0 {
+                    // The renderer can bring it back on its own, too.
+                    card.bring(page);
+                    let card = card.0.lock().unwrap();
+                    assert!(card[page].is_none(), "only this thread writes on the card");
+                    tracker.clear_gpu_written(range(page));
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        assert_eq!(copies, [ROUNDS as u8; PAGES], "the renderer has the last bytes of the guest");
+    });
 }

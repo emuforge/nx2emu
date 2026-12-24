@@ -290,7 +290,7 @@ impl Inner {
     /// Whether an image has the surface with something that memory does not have.
     fn is_drawn(&self, side: &Side) -> bool {
         let part = self.targets.part(&side.shape, &side.place);
-        part.is_some_and(|(index, ..)| self.targets.is_only_here(index))
+        part.is_some_and(|(index, ..)| self.targets.is_newer(index))
     }
 
     /// The image that has a surface, up to date. For the destination, `written` is the part that is about to be written.

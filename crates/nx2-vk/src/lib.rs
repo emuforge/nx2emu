@@ -17,6 +17,8 @@ mod draw;
 mod fixed;
 mod format;
 mod gpu;
+mod kept;
+mod making;
 mod memory;
 mod mesh;
 mod moves;
@@ -24,6 +26,7 @@ mod programs;
 mod ranges;
 mod record;
 mod regs;
+mod sent;
 mod share;
 mod sparse;
 mod targets;
@@ -55,10 +58,12 @@ pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 use buffers::Buffers;
 use clear::{Area, Pipelines};
 use copies::Copies;
-use draw::{Bound, Draws, Key};
+use draw::{Bound, Draws};
 use fixed::Fixed;
 use format::Colour;
 use gpu::Gpu;
+use kept::Kept;
+use making::{Key, Makers};
 use memory::Part;
 use programs::{Programs, Scene, Shader};
 use record::{Attachments, Garbage, Recorder};
@@ -95,14 +100,20 @@ pub struct Report {
     pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// How often an image got what was drawn to another one from image to image.
+    pub shared: u64,
     /// Blits and copies from memory to memory: by the processor, and by the card.
     pub copies: [u64; 2],
     /// Images that were dropped to have room for others.
     pub dropped: u64,
+    /// How often the guest read a page that the card wrote: when a copy of it was there, and when it had to wait for all work.
+    pub read_back: [u64; 2],
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
     pub made: [(u64, Duration); 2],
+    /// The picture that waited longest for programs and pipelines, from 0, and how long. That is [`Given::programs`].
+    pub longest: (u64, Duration),
     /// What the card was given.
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
@@ -117,6 +128,9 @@ pub struct Images {
     /// The ten that have the most.
     pub largest: Vec<(String, u64)>,
 }
+
+/// More textures or targets than these are not kept of what was found before.
+const MOST_KNOWN: usize = 1 << 14;
 
 /// Counts something that began at `start`.
 fn count(made: &mut (u64, Duration), start: Instant) {
@@ -144,6 +158,30 @@ struct Telling {
 /// An image as a program sees it, and what its texels are.
 type Seen = (targets::Index, View, TexelKind);
 
+/// What a handle names: the tables with their highest indices, both indices, and how the program sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Name {
+    space: u32,
+    tables: [(GpuVa, u32); 2],
+    indices: [u32; 2],
+    kind: TextureKind,
+    compares: bool,
+}
+
+/// What it was found to be, which it is for as long as both entries and the mappings are the same, and no image was dropped.
+struct Known {
+    changes: u64,
+    dropped: u64,
+    /// Where the entries are, the stamps of their pages, and the entries.
+    entries: [(PAddr, u64, textures::Entry); 2],
+    index: targets::Index,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+}
+
+/// The same for a target: the changes, the drops, the image and its shape.
+type KnownSurface = (u64, u64, targets::Index, Shape);
+
 /// An image that a program uses.
 struct ImageUse {
     index: targets::Index,
@@ -169,12 +207,18 @@ struct Inner {
     pipelines: Pipelines,
     copies: Copies,
     programs: Programs,
+    makers: Makers,
     draws: Draws,
     shown: Option<Shown>,
     /// How many were shown.
     pictures: u64,
+    /// [`Given::programs`] when a picture was shown last.
+    waited: u64,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
+    /// Textures that were found before, and the same for targets.
+    textures: QuickMap<Name, Known>,
+    surfaces: QuickMap<(u32, Surface, vk::Format), KnownSurface>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
     places: QuickMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
@@ -200,13 +244,37 @@ impl ReadBack for Reader {
     fn read_back(&self, page: PAddr) {
         let Some(inner) = self.0.upgrade() else { return };
         lock(&inner).run("reading back for the guest", |inner| {
-            inner.buffers.download_near(&mut inner.recorder, &(page.0..page.0 + PAGE_SIZE))
+            inner.buffers.read_back(&mut inner.recorder, &(page.0..page.0 + PAGE_SIZE))
         });
     }
 }
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The programs of earlier starts, whose pipelines are made at once, and the threads for that.
+fn kept_programs(
+    gpu: &Arc<Gpu>,
+    folder: Option<&Path>,
+    log: &Log,
+) -> Result<(Makers, Programs), Error> {
+    let mut makers = Makers::new(gpu, folder.map(|folder| folder.join("pipelines")))?;
+    let mut programs = Programs::default();
+    if let Some(folder) = folder {
+        let opened = std::fs::create_dir_all(folder)
+            .and_then(|()| Kept::open(&folder.join("programs"), gpu));
+        match opened {
+            Ok((kept, records)) => {
+                programs.kept = kept;
+                for (key, shaders) in programs.load(gpu, records)? {
+                    makers.soon(key, &shaders)?;
+                }
+            }
+            Err(why) => log(&format!("graphics card: {}: {why}", folder.display())),
+        }
+    }
+    Ok((makers, programs))
 }
 
 /// Draws with Vulkan.
@@ -227,6 +295,7 @@ impl VulkanRenderer {
         log: Log,
     ) -> Result<Self, Error> {
         let gpu = Arc::new(Gpu::open(options)?);
+        let (makers, programs) = kept_programs(&gpu, options.cache.as_deref(), &log)?;
         // Half of the card, as all else has to fit too.
         let size = gpu.memory_use().size;
         let (room, limits) = (size / 2, [size / 2, size / 4 * 3]);
@@ -237,12 +306,16 @@ impl VulkanRenderer {
             targets: Targets::default(),
             pipelines: Pipelines::default(),
             copies: Copies::default(),
-            programs: Programs::default(),
+            programs,
+            makers,
             draws: Draws::default(),
             shown: None,
             pictures: 0,
+            waited: 0,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
+            textures: QuickMap::default(),
+            surfaces: QuickMap::default(),
             places: QuickMap::default(),
             room,
             limits,
@@ -294,12 +367,20 @@ impl VulkanRenderer {
     #[must_use]
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
-        let made = [inner.programs.made, inner.draws.made];
+        let made = [inner.programs.made, inner.makers.made()];
         let (draws, launches) = (inner.report.draws, inner.report.launches);
         let given = Given { draws, launches, ..inner.recorder.given };
         let by = inner.recorder.waited_by.iter();
         let waits = by.map(|(place, &count)| (place.to_string(), count)).collect();
-        Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
+        let read_back = inner.buffers.found;
+        Report {
+            programs: inner.programs.counts(),
+            made,
+            given,
+            waits,
+            read_back,
+            ..inner.report.clone()
+        }
     }
 
     /// The card's memory that images have now.
@@ -466,6 +547,7 @@ impl Inner {
 
     fn store(&mut self, index: targets::Index) -> Result<(), Error> {
         self.spread();
+        self.catch_up(index, false)?;
         let shape = self.targets.target(index).shape;
         self.targets.set_only_here(index, false);
         self.note_owners();
@@ -492,7 +574,9 @@ impl Inner {
                 self.targets.written_from(&range, is_ours.then_some(index));
             }
             self.targets.target(index).is_current();
+            self.targets.stored(&mut self.recorder, index)?;
         } else {
+            self.targets.lose(index);
             self.say(format!("graphics card: {name} is not written to guest memory yet"));
         }
         Ok(())
@@ -516,7 +600,7 @@ impl Inner {
         if self.recorder.close(rest) {
             self.pipelines.close(&self.gpu);
             self.copies.close(&self.gpu);
-            self.draws.close(&self.gpu);
+            self.makers.close();
             for (_, sampler) in self.samplers.drain() {
                 // SAFETY: the card is done with it, and it is in the list once.
                 unsafe { self.gpu.device.destroy_sampler(sampler, None) };
@@ -542,6 +626,17 @@ impl Inner {
         format: vk::Format,
         all: impl FnOnce(&Shape) -> bool,
     ) -> Result<Option<targets::Index>, Error> {
+        let mappings = state.mappings();
+        let name = (mappings.space, surface, format);
+        if Regs(state.registers()).samples() == 0
+            && let Some(&(changes, dropped, index, shape)) = self.surfaces.get(&name)
+            && (changes, dropped) == (mappings.changes, self.targets.dropped)
+        {
+            self.targets.used(index);
+            let all = all(&shape) && self.is_whole(index, &shape);
+            self.refresh(index, all)?;
+            return Ok(Some(index));
+        }
         let limits = self.gpu.limits;
         let bytes = format::pixel_bytes(format, vk::ImageAspectFlags::COLOR);
         let width = if surface.tiles.pitch != 0 { surface.width / bytes } else { surface.width };
@@ -590,8 +685,15 @@ impl Inner {
         .kept_by(&self.gpu, surface.format);
         let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
         let all = all(&shape);
-        let name = (state.mappings().space, surface.at);
-        let found = self.shaped(shape, place, Some(name), [all, true])?;
+        let place_name = (mappings.space, surface.at);
+        let found = self.shaped(shape, place, Some(place_name), [all, true])?;
+        if let Some(index) = found.filter(|&index| !self.targets.target(index).has_parts()) {
+            if self.surfaces.len() >= MOST_KNOWN {
+                self.surfaces.clear();
+            }
+            let known = (mappings.changes, self.targets.dropped, index, shape);
+            self.surfaces.insert(name, known);
+        }
         if found.is_none() {
             self.say(
                 "graphics card: a target that is mostly without memory is left out".to_owned(),
@@ -674,29 +776,41 @@ impl Inner {
         if is_written {
             self.targets.target(index).write();
         }
+        let all = all && self.is_whole(index, &shape);
         self.refresh(index, all)?;
         Ok(Some(index))
+    }
+
+    /// Whether an image that was found for a shape has nothing more: no other layers and levels, which stay as they are when
+    /// all of the shape is written.
+    fn is_whole(&mut self, index: targets::Index, shape: &Shape) -> bool {
+        let found = self.targets.target(index).shape;
+        (found.levels, found.layers) == (shape.levels, shape.layers)
     }
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
         self.buffers.look();
         self.spread();
-        for other in self.targets.newer_than(index) {
-            let place = self.targets.target(index).place.clone();
-            let target = self.targets.target(other);
-            if all && target.place.is_in(&place) {
+        if all {
+            for other in self.targets.newer_inside(index) {
                 // Nobody can see it any more.
-                target.drop_content();
-                self.targets.set_only_here(other, false);
-            } else {
-                self.store(other)?;
+                self.targets.target(other).drop_content();
+                self.targets.lose(other);
             }
+        }
+        for other in self.targets.newer_than(index) {
+            self.store(other)?;
         }
         self.note_owners();
         let was_drawn = self.targets.is_only_here(index);
         let target = self.targets.target(index);
         if !target.is_stale() {
+            if all {
+                self.targets.needs_nothing(index);
+            } else {
+                self.catch_up(index, false)?;
+            }
             return Ok(());
         }
         let place = target.place.clone();
@@ -705,13 +819,24 @@ impl Inner {
         }
         if all {
             target.forget();
+            self.targets.needs_nothing(index);
             place.memory().iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
-        self.targets.set_only_here(index, false);
+        self.targets.lose(index);
         self.note_owners();
+        if self.targets.is_covered(index) {
+            self.targets.target(index).forget();
+            place.memory().iter().for_each(|range| self.buffers.watch(range));
+            return self.catch_up(index, true);
+        }
         let target = self.targets.target(index);
-        let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
+        // What only images have still is copied from them after this.
+        let mut drawn = Vec::new();
+        self.buffers.swap_drawn(&mut drawn);
+        let is_loaded = target.load(&mut self.recorder, &mut self.buffers);
+        self.buffers.swap_drawn(&mut drawn);
+        let is_loaded = is_loaded?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
         if !is_loaded {
             place.memory().iter().for_each(|range| self.buffers.watch(range));
@@ -725,6 +850,12 @@ impl Inner {
                     .to_owned(),
             );
         }
+        self.catch_up(index, true)
+    }
+
+    /// Copies what other images have of the same pixels that is newer, from image to image.
+    fn catch_up(&mut self, index: targets::Index, every: bool) -> Result<(), Error> {
+        self.report.shared += self.targets.catch_up(&mut self.recorder, index, every)?;
         Ok(())
     }
 
@@ -844,6 +975,11 @@ impl Inner {
             crop => crop,
         };
         self.shown = self.shown_of(index, corners, layer.flip_y)?;
+        let waited = self.recorder.given.programs;
+        let wait = Duration::from_micros(waited - std::mem::replace(&mut self.waited, waited));
+        if wait > self.report.longest.1 {
+            self.report.longest = (self.pictures, wait);
+        }
         self.pictures += u64::from(self.shown.is_some());
         self.recorder.submit()
     }
@@ -1022,6 +1158,7 @@ impl Inner {
             linked,
             mesh: mesh::Setup::default(),
             of_primitives: 0,
+            written: 0,
         };
         if is_mesh {
             match mesh::setup(&mut self.recorder, &mut self.buffers, state)? {
@@ -1044,13 +1181,14 @@ impl Inner {
             (ShaderStage::Fragment, program(5)),
             (ShaderStage::Task, task),
         ];
-        let mut shaders: draw::Shaders = Default::default();
+        let mut shaders: making::Shaders = Default::default();
         for (shader, (stage, at)) in shaders.iter_mut().zip(stages) {
             let Some(at) = at else { continue };
             let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
             match self.programs.get(recorder, buffers, &scene, stage, at)? {
                 Ok(found) => {
                     scene.of_primitives |= found.primitive_outputs;
+                    scene.written |= found.outputs;
                     *shader = Some(found);
                 }
                 Err(why) => return self.refuse(&why),
@@ -1269,9 +1407,11 @@ impl Inner {
                 self.targets.target(index).set_layout(&mut self.recorder, layout)?;
             }
         }
+        let pipeline =
+            self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
         self.draws.record(
             &mut self.recorder,
-            key,
+            pipeline,
             &shaders,
             constants,
             &to,
@@ -1354,15 +1494,8 @@ impl Inner {
         bank: u32,
         offset: u32,
     ) -> Result<Option<u32>, Error> {
-        let Some((at, size)) = state.constant_buffer(stage, bank) else { return Ok(None) };
-        let Some((from, left)) = state.translate(GpuVa(at.0 + u64::from(offset))) else {
-            return Ok(None);
-        };
-        if offset + 4 > size || left < 4 || !self.buffers.has(from, 4) {
-            return Ok(None);
-        }
-        let words = self.buffers.words(&mut self.recorder, PAddr(from.0 & !31))?;
-        Ok(Some(words[(from.0 as usize & 31) / 4]))
+        let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
+        textures::word(state, recorder, buffers, (stage, bank, offset))
     }
 
     /// The memory behind a pointer in a constant buffer, from where the program counts.
@@ -1540,6 +1673,36 @@ impl Inner {
         uses: &mut Uses,
     ) -> Result<Result<Bound, String>, Error> {
         let [texture, sampler] = textures::indices(handle, linked);
+        let mappings = state.mappings();
+        let regs = Regs(state.registers());
+        let name = Name {
+            space: mappings.space,
+            tables: [Table::Textures, Table::Samplers]
+                .map(|table| (regs.address(table as usize), regs.get(table as usize + 8))),
+            indices: [texture, sampler],
+            kind,
+            compares,
+        };
+        // Who is told of each step gets all lines.
+        if self.telling.is_none()
+            && let Some(known) = self.textures.get_mut(&name)
+            && (known.changes, known.dropped) == (mappings.changes, self.targets.dropped)
+        {
+            self.buffers.look();
+            let mut is_same = true;
+            for entry in &mut known.entries {
+                is_same &= self.buffers.is_still(&mut self.recorder, entry)?;
+            }
+            if is_same {
+                let Known { index, view, sampler, .. } = *known;
+                self.targets.used(index);
+                self.refresh(index, false)?;
+                uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
+                let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                return Ok(Ok(Bound::Texture(view, sampler, layout)));
+            }
+            self.textures.remove(&name);
+        }
         let seen = match self.seen(state, texture, kind, [false; 2])? {
             Ok(seen) => seen,
             Err(why) => return Ok(Err(why)),
@@ -1552,8 +1715,10 @@ impl Inner {
         let words = words.unwrap_or_default();
         let through = seen.as_ref().map(|(_, view, texels)| (view, *texels));
         let key = SamplerKey::new(&self.gpu, words, compares, through);
+        let mut found = None;
         let view = match seen {
             Some((index, view, _)) => {
+                found = Some(index);
                 let view = self.targets.target(index).look(&self.recorder, view)?;
                 uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
                 view
@@ -1574,6 +1739,29 @@ impl Inner {
                 sampler
             }
         };
+        // Images with memory in parts can get another place under the same name.
+        if let Some(index) = found.filter(|&index| !self.targets.target(index).has_parts()) {
+            let tables = [(Table::Textures, texture), (Table::Samplers, name.indices[1])];
+            let mut entries = [(PAddr(0), 0, [0; 8]); 2];
+            let mut has_both = true;
+            for (entry, (table, at)) in entries.iter_mut().zip(tables) {
+                match textures::entry_at(state, &self.buffers, table, at) {
+                    Some(from) => {
+                        let words = self.buffers.words(&mut self.recorder, from)?;
+                        *entry = (from, self.buffers.stamp(&(from.0..from.0 + 32)), words);
+                    }
+                    None => has_both = false,
+                }
+            }
+            if has_both {
+                let (changes, dropped) = (mappings.changes, self.targets.dropped);
+                if self.textures.len() >= MOST_KNOWN {
+                    self.textures.clear();
+                }
+                let known = Known { changes, dropped, entries, index, view, sampler };
+                self.textures.insert(name, known);
+            }
+        }
         Ok(Ok(Bound::Texture(view, sampler, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)))
     }
 
@@ -1700,7 +1888,8 @@ impl Inner {
         let linked = word(11) >> 30 & 1 != 0;
         let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
         let mesh = mesh::Setup::default();
-        let scene = Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0 };
+        let scene =
+            Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0, written: 0 };
         let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
         let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
         let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {
@@ -1722,7 +1911,10 @@ impl Inner {
             return Err(Error::Drawn(0, 0));
         }
         self.arrange(&uses, bound.iter_mut(), None)?;
-        self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
+        let (key, shaders) = (Key::launch(&shader), [Some(shader.clone()), None, None]);
+        let pipeline =
+            self.makers.get(&mut self.recorder, &mut self.programs.kept, key, &shaders)?;
+        self.draws.launch(&mut self.recorder, &shader, pipeline, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);
         Ok(())
@@ -1771,6 +1963,7 @@ const SHOWN: vk::Format = vk::Format::R8G8B8A8_UNORM;
 impl Renderer for VulkanRenderer {
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
         let mut inner = lock(&self.inner);
+        inner.run("a draw", |inner| inner.recorder.keep_busy());
         inner.run("a draw", |inner| inner.again(|inner| inner.draw(state, draw)));
         inner.step(|| format!("{:?}, {} instances", draw.kind, draw.instances));
     }
@@ -1792,6 +1985,7 @@ impl Renderer for VulkanRenderer {
 
     fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
         let mut inner = lock(&self.inner);
+        inner.run("a launch", |inner| inner.recorder.keep_busy());
         inner.run("a launch", |inner| inner.again(|inner| inner.dispatch(state, dispatch.qmd)));
         inner.step(|| "a launch".to_owned());
     }
@@ -1862,8 +2056,11 @@ impl Renderer for VulkanRenderer {
 
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
         lock(&self.inner).run("a fence", |inner| {
+            // The fence comes also when these copies cannot be made.
+            let sent = inner.buffers.send_back(&mut inner.recorder);
             inner.recorder.call_after(done);
-            inner.recorder.submit()
+            inner.recorder.submit()?;
+            sent
         });
     }
 
@@ -1897,6 +2094,11 @@ impl Renderer for VulkanRenderer {
             inner.run("a wait for a report", |inner| inner.recorder.full_barrier());
         }
         true
+    }
+
+    fn newer(&mut self) -> Vec<Range<u64>> {
+        let inner = lock(&self.inner);
+        inner.buffers.newer(&inner.recorder)
     }
 
     fn invalidate(&mut self, at: PAddr, size: u64) {

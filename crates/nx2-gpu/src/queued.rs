@@ -88,12 +88,14 @@ enum Command {
     CatchUp,
     Flush(PAddr, u64),
     Latest(PAddr, usize),
+    Newer,
     ReadFrame,
 }
 
 enum Answer {
     Done(bool),
     Latest(Option<Vec<u8>>),
+    Newer(Vec<Range<u64>>),
     Frame(Option<Frame>),
 }
 
@@ -411,6 +413,10 @@ impl Worker {
                 let is_known = renderer.latest(at, &mut out);
                 self.answer(Answer::Latest(is_known.then_some(out)));
             }
+            Command::Newer => {
+                let newer = renderer.newer();
+                self.answer(Answer::Newer(newer));
+            }
             Command::ReadFrame => {
                 let frame = renderer.read_frame();
                 self.answer(Answer::Frame(frame));
@@ -635,6 +641,16 @@ impl Queue {
         })
     }
 
+    pub(crate) fn newer(&mut self) -> Vec<Range<u64>> {
+        passed_on!(self, renderer => renderer.newer(), thread => {
+            // Without the thread nothing is written any more.
+            match thread.ask(Command::Newer) {
+                Some(Answer::Newer(newer)) => newer,
+                _ => Vec::new(),
+            }
+        })
+    }
+
     pub(crate) fn invalidate(&mut self, at: PAddr, size: u64) {
         passed_on!(self, renderer => renderer.invalidate(at, size), thread => {
             thread.push(Command::Invalidate(at, size));
@@ -765,6 +781,10 @@ mod tests {
             }
             out.fill(at.0 as u8);
             at.0 & 0x100 == 0
+        }
+        fn newer(&mut self) -> Vec<Range<u64>> {
+            self.note("newer".into());
+            vec![0..1, 2..3 + u64::from(self.calls)]
         }
         fn invalidate(&mut self, at: PAddr, size: u64) {
             self.note(format!("invalidate {at:?} {size}"));
@@ -917,6 +937,7 @@ mod tests {
                     assert_eq!(wait.recv(), Ok(step));
                 }
                 9 => answers.push(format!("{:?}", queue.read_frame())),
+                12 => answers.push(format!("{:?}", queue.newer())),
                 _ => {
                     let inline_indices = &step.to_le_bytes()[..random.next(5) as usize];
                     let kind = DrawKind::Array { first: step, count: 3 };

@@ -1,26 +1,30 @@
 //! A core: runs generated code, and gives everything else to the interpreter.
 
 use std::cell::Cell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::{Arc, LazyLock};
 
 use nx2_cpu::{
     Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, arithmetic, atomic_access, patterns,
 };
-use nx2_mem::AddressSpace;
+use nx2_mem::{AddressSpace, Version};
 use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
-use crate::trace::Trace;
+use crate::trace::{Trace, Usual};
 use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_SVC, can,
+    EXIT_OFTEN, EXIT_SVC, LONGEST, can,
 };
 use crate::{Counts, check};
 
 /// No exception traps, and denormal numbers are kept.
 const MXCSR: u64 = 0x1f80;
+
+/// How many instructions generated code does before it comes back. Each can be a call that never returns, which takes 16 bytes
+/// of the host's stack until then.
+const AT_ONCE: u64 = 0x1_0000;
 
 pub struct Core {
     pub space: AddressSpace,
@@ -61,13 +65,14 @@ unsafe extern "C" fn outside(t: *mut ThreadContext, counts: *const Counts, op: u
 /// An [`Atomic`](crate::translate::Atomic).
 unsafe extern "C" fn atomic(
     t: *mut ThreadContext,
-    space: *const AddressSpace,
+    core: *const Core,
     word: u32,
     kind: usize,
 ) -> u32 {
     // SAFETY: generated code gives what it got from `run_code`, which has both while the code runs.
-    let (t, space) = unsafe { (&mut *t, &*space) };
-    atomic_access(space, t, ATOMIC[kind], word).is_err().into()
+    let (t, core) = unsafe { (&mut *t, &*core) };
+    core.counts.interpreted[ATOMIC[kind] as usize].fetch_add(1, Relaxed);
+    atomic_access(&core.space, t, ATOMIC[kind], word).is_err().into()
 }
 
 /// How generated code came back.
@@ -118,24 +123,24 @@ impl Core {
     }
 
     /// The instructions of the block at `pc`. Without any, the first one is for the interpreter.
-    pub fn trace(&self, pc: u64) -> Trace {
+    pub fn trace(&self, pc: u64, usual: &Usual) -> Trace {
         // An exclusive store works only once, and the mode that checks does everything twice.
         let once = |op| matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp);
-        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check)
+        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check, usual)
     }
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
     pub fn run_code(&self, t: &mut ThreadContext, budget: &mut u64, link: Option<u32>) -> Back {
         let pc = t.pc;
-        // Generated code takes it for a signed number.
-        let given = (*budget).min(i64::MAX as u64);
+        let given = (*budget).min(AT_ONCE);
         self.table.budget().store(given, Relaxed);
         self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);
-        self.table.atomic(atomic, &self.space);
+        self.table.atomic(atomic, self);
         let found = if link.is_none() { self.table.find(pc) } else { None };
-        let code =
-            found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.trace(pc)));
+        let code = found.unwrap_or_else(|| {
+            self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))
+        });
         // The view is that of `self.space`, which lives as long as `self`.
         let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
         let running = Running {
@@ -159,6 +164,11 @@ impl Core {
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
                 let (place, pc, length) = self.cache.place(stopped.code);
+                if place.exchanges {
+                    // SAFETY: the code has it there, and the space, which has the versions, lives as long as `self`.
+                    let version = unsafe { &*(stopped.rcx as *const Version) };
+                    version.0.fetch_sub(1, Release);
+                }
                 place.restore(t, &stopped);
                 t.pc = pc;
                 // The block has counted all of its instructions at its start.
@@ -173,6 +183,10 @@ impl Core {
             EXIT_SVC => Back::Exit(Exit::Svc(number as u16)),
             EXIT_BRK => Back::Exit(Exit::Breakpoint(number as u16)),
             EXIT_LATE => Back::Late,
+            EXIT_OFTEN => {
+                self.cache.often(t.pc);
+                Back::GoOn(None)
+            }
             EXIT_FAULT | EXIT_ATOMIC => {
                 self.counts.faults.fetch_add(1, Relaxed);
                 Back::Fault
@@ -197,6 +211,7 @@ impl Core {
 
     fn run_blocks(&mut self, t: &mut ThreadContext, budget: &mut u64) -> Exit {
         let mut link = None;
+        let all = *budget;
         while *budget > 0 && !self.halt.take() {
             // What comes after a link or a lookup that found nothing can be for the interpreter.
             let word = self.word(t.pc);
@@ -210,6 +225,9 @@ impl Core {
                         continue;
                     }
                     Back::Exit(exit) => return exit,
+                    Back::Late if *budget >= LONGEST as u64 => continue,
+                    // Up to 63 instructions early: the interpreter would take much longer for them.
+                    Back::Late if *budget < all => break,
                     Back::Late => count = *budget,
                     // The interpreter tells the tracker, or gives the guest's fault.
                     Back::Fault => {}

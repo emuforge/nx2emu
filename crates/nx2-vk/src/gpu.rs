@@ -2,6 +2,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,12 +13,16 @@ use nx2_shader::HostProfile;
 use crate::format;
 
 /// How long anything waits for the card. A longer wait means that it does not answer any more.
-pub const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(10);
+/// The same for a card in software, which needs seconds for much work on a busy machine.
+const SOFTWARE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Held while an instance or a device is made or destroyed. The Vulkan loader (1.4.309) looks through its list of instances
 /// in `vkGetDeviceProcAddr` without a lock, and crashes when another thread destroys one meanwhile.
 static OPENING: Mutex<()> = Mutex::new(());
 
+/// The maker of cards that take a place between two texels as the console does.
+const NVIDIA: u32 = 0x10de;
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 /// The extensions for pictures that others show.
@@ -151,6 +156,9 @@ pub struct Options {
     /// Textures that the card cannot read keep the exact colours of their pixels, whatever memory that takes. For comparing
     /// pictures.
     pub exact_textures: bool,
+    /// A folder for what makes the next start faster: translated programs, and the driver's pipelines. It is made when it is
+    /// not there, and can be deleted. One for each title is best, as all pipelines in it are made when the renderer starts.
+    pub cache: Option<PathBuf>,
 }
 
 /// What went wrong.
@@ -172,7 +180,7 @@ pub enum Error {
     /// Only an image has what these bytes should be. They have to be written back first, and then it goes on from the start.
     Drawn(u64, u64),
     /// The card did not finish in time.
-    NoAnswer(&'static str),
+    NoAnswer(&'static str, Duration),
     /// There is no memory of the kind that is needed.
     NoMemoryType(&'static str),
 }
@@ -209,8 +217,8 @@ impl fmt::Display for Error {
             }
             Self::Call(what, why) => write!(f, "{what} failed: {why}"),
             Self::Drawn(from, to) => write!(f, "only an image has the bytes {from:#x} to {to:#x}"),
-            Self::NoAnswer(what) => {
-                write!(f, "the graphics card did not answer in {} s ({what})", LIMIT.as_secs())
+            Self::NoAnswer(what, limit) => {
+                write!(f, "the graphics card did not answer in {} s ({what})", limit.as_secs())
             }
             Self::NoMemoryType(what) => write!(f, "the graphics card has no memory for {what}"),
         }
@@ -312,6 +320,8 @@ pub struct Gpu {
     pub name: String,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
+    /// How long anything waits for the card.
+    pub patience: Duration,
     /// The largest buffer.
     pub max_buffer: u64,
     /// What shaders are translated for.
@@ -562,6 +572,7 @@ impl Card {
         let host = HostProfile {
             subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
                 && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            blurred_edges: base.vendor_id != NVIDIA,
             // The renderer needs the feature.
             formatless_reads: true,
             denormals_kept: floats.shader_denorm_preserve_float32 != 0,
@@ -719,6 +730,11 @@ impl Gpu {
                     name: format!("{} ({})", card.name, card.driver.trim()),
                     memory,
                     limits: card.limits,
+                    patience: if card.kind == vk::PhysicalDeviceType::CPU {
+                        SOFTWARE_LIMIT
+                    } else {
+                        LIMIT
+                    },
                     max_buffer: card.max_buffer,
                     has_budget: card.has_budget,
                     physical: card.physical,
@@ -910,7 +926,7 @@ impl Gpu {
 
     /// Notes that the card cannot be used any more, when `error` means that. The first reason stays.
     pub fn check(&self, error: &Error) {
-        if matches!(error, Error::NoAnswer(_) | Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) {
+        if matches!(error, Error::NoAnswer(..) | Error::Call(_, vk::Result::ERROR_DEVICE_LOST)) {
             let _ = self.failure.set(error.clone());
         }
     }
@@ -923,7 +939,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        if matches!(self.failure(), Some(Error::NoAnswer(_))) {
+        if matches!(self.failure(), Some(Error::NoAnswer(..))) {
             // The card may still be at work. To take its memory away now is not allowed, and to wait could last forever.
             // The messenger stays too, and it has the address of the messages.
             std::mem::forget(self.messages.clone());

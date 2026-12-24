@@ -32,6 +32,9 @@ pub enum Stage {
     Compute,
 }
 
+/// A number of the sources of this crate. Translations of another version can be different.
+pub const SOURCES: &str = env!("NX2_SHADER_SOURCES");
+
 /// What kind of texture a handle names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
@@ -101,6 +104,11 @@ pub trait Environment {
     fn is_of_primitive(&mut self, _location: u32) -> bool {
         false
     }
+    /// For a pixel program: whether the vertex or mesh program writes a component, by [`Translation::outputs`]. One that it
+    /// does not write is read as 0, and as 1 for w.
+    fn is_written(&mut self, _location: u32, _component: u32) -> bool {
+        true
+    }
     /// What the vertex attribute at a location holds, by the vertex format that is bound. A host's shader has to have the
     /// same kind as the format.
     fn attribute(&mut self, _location: u32) -> TexelKind {
@@ -137,6 +145,8 @@ pub struct HostProfile {
     pub subgroup32: bool,
     /// Descriptors can be indexed with a value that differs between invocations.
     pub nonuniform_indexing: bool,
+    /// A place between two texels can belong to either of them. On the console, and on NVIDIA's cards, it is the second.
+    pub blurred_edges: bool,
     /// Images can be read without naming their format.
     pub formatless_reads: bool,
     /// 32-bit floats can keep denormals (`shaderDenormPreserveFloat32`).

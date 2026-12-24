@@ -27,7 +27,7 @@ mod types;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use fast::{AddressSpace, PhysicalMemory, Tracker};
-pub use monitor::Mark;
+pub use monitor::{Mark, Version};
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub use slow::{AddressSpace, PhysicalMemory, Tracker};
 pub use types::{Atomic, Fault, FaultKind, MapError, Permission, ReadBack, Region};

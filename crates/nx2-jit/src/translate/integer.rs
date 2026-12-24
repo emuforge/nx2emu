@@ -4,7 +4,7 @@
 
 use nx2_cpu::Op;
 
-use super::{Block, RAX, RCX, RDX, Reg, bit, bits};
+use super::{Block, RAX, RCX, Reg, bit, bits};
 
 /// The host's shifts of lanes by a number.
 const RIGHT: u8 = 2;
@@ -64,10 +64,12 @@ pub fn can(op: Op, word: u32) -> bool {
         Op::Shrn => !bit(word, 11),
         // TBL of one register.
         Op::Table => bits(word, 12, 3) == 0,
-        // LD1 and ST1.
-        Op::Structures => bits(word, 12, 4) & 2 == 2,
-        // Of one or two registers.
-        Op::StructureElement => !bit(word, 13),
+        // LD1 and ST1, and those of two and four registers. Arm has no lanes of 64 bits in half a register.
+        Op::Structures => match bits(word, 12, 4) {
+            0b0000 | 0b1000 => bits(word, 10, 2) != 3 || bit(word, 30),
+            kind => kind & 2 == 2,
+        },
+        Op::StructureElement => true,
         _ => false,
     }
 }
@@ -824,7 +826,117 @@ impl Block {
         self.set_v(d, 0);
     }
 
-    /// LD1 and ST1 of whole registers, and of one element of one or two registers, and LD1R and LD2R.
+    /// The same as [`Self::constant`] for any register, and without a change of another one but RAX.
+    fn mask(&mut self, to: Reg, (low, high): (u64, u64)) {
+        self.number(RAX, low);
+        self.sse(0x66, true, 0x0f6e, to, RAX); // MOVQ
+        self.number(RAX, high);
+        self.sse_3a(true, 0x22, to, RAX, 1); // PINSRQ
+    }
+
+    /// VPSHUFB: `reg` with its bytes in the order of `mask`.
+    fn shuffle_by(&mut self, reg: Reg, mask: Reg) {
+        self.vex(false, 1, 2, reg, mask, reg);
+        self.code.extend([0, 0xc0 | (reg & 7) << 3 | mask & 7]);
+    }
+
+    /// LD2, LD4, ST2 and ST4: element by element, `count` registers in turn.
+    fn interleaved(&mut self, word: u32, base: Reg, count: u32) {
+        let (first, scale) = (bits(word, 0, 5), bits(word, 10, 2));
+        let (load, q) = (bit(word, 22), bit(word, 30));
+        // What is in memory for one register, in each 16 bytes.
+        let (size, part) = (1 << scale, 16 / count);
+        let at = |s: u32| Self::guest(base, 16 * s as i32);
+        let parts = if q { count } else { count / 2 };
+        if !load {
+            let from: Vec<Reg> =
+                (0..count).map(|s| self.hold_vector((first + s) % 32, true)).collect();
+            let back = shuffle(|n| {
+                let (element, byte) = (n / size, n % size);
+                Some(element % count * part + element / count * size + byte)
+            });
+            for half in 0..if q { 2 } else { 1 } {
+                let upper = 8 * half as u8;
+                if count == 2 || scale == 3 {
+                    // One after the other from both.
+                    let opcode = [0x60, 0x61, 0x62, if half == 0 { 0x6c } else { 0x65 }];
+                    let opcode = opcode[scale as usize] + upper;
+                    self.three(0x66, opcode, 0, from[0], from[1]);
+                    if count == 4 {
+                        self.three(0x66, opcode, 1, from[2], from[3]);
+                    }
+                } else {
+                    self.three(0x66, 0x62 + upper, 2, from[0], from[1]);
+                    self.three(0x66, 0x62 + upper, 3, from[2], from[3]);
+                    self.three(0x66, 0x6c, 0, 2, 3);
+                    self.three(0x66, 0x6d, 1, 2, 3);
+                    if scale < 2 {
+                        self.mask(2, back);
+                        self.shuffle_by(0, 2);
+                        self.shuffle_by(1, 2);
+                    }
+                }
+                self.place();
+                for s in 0..count / 2 {
+                    self.rm(0, false, 0x0f11, s as Reg, at(half * count / 2 + s), false);
+                }
+            }
+            return;
+        }
+        // All loads come before a register changes.
+        self.place();
+        (0..parts).for_each(|s| self.load_vector(s as Reg, 16, at(s)));
+        let to: Vec<Reg> = (0..count).map(|s| self.hold_vector((first + s) % 32, false)).collect();
+        // The elements of one register next to each other.
+        if size < part {
+            let last = to[to.len() - 1];
+            self.mask(
+                last,
+                shuffle(|n| Some((n % part / size * count + n / part) * size + n % size)),
+            );
+            (0..parts).for_each(|s| self.shuffle_by(s as Reg, last));
+        }
+        match (count, q) {
+            (2, true) => {
+                self.three(0x66, 0x6c, to[0], 0, 1);
+                self.three(0x66, 0x6d, to[1], 0, 1);
+            }
+            (_, true) if scale == 3 => {
+                for (two, from) in to.chunks(2).zip(0..) {
+                    self.three(0x66, 0x6c, two[0], from, from + 2);
+                    self.three(0x66, 0x6d, two[1], from, from + 2);
+                }
+            }
+            (_, true) => {
+                self.three(0x66, 0x62, to[0], 0, 1);
+                self.three(0x66, 0x6a, to[1], 0, 1);
+                self.three(0x66, 0x62, to[2], 2, 3);
+                self.three(0x66, 0x6a, to[3], 2, 3);
+                self.three(0x66, 0x6c, 0, to[0], to[2]);
+                self.three(0x66, 0x6d, 1, to[0], to[2]);
+                self.three(0x66, 0x6c, to[2], to[1], to[3]);
+                self.three(0x66, 0x6d, to[3], to[1], to[3]);
+                self.sse(0, false, 0x0f28, to[0], 0);
+                self.sse(0, false, 0x0f28, to[1], 1);
+            }
+            _ => {
+                if count == 4 {
+                    self.three(0x66, 0x6a, 2, 0, 1);
+                    self.three(0x66, 0x62, 0, 0, 1);
+                }
+                for (two, from) in to.chunks(2).zip([0, 2]) {
+                    self.sse(0xf3, false, 0x0f7e, two[0], from);
+                    self.code.extend([0x66, 0x0f, 0x73, 0xd8 | from, 8]); // PSRLDQ
+                    self.sse(0, false, 0x0f28, two[1], from);
+                }
+            }
+        }
+        for (reg, s) in to.into_iter().zip(0..) {
+            self.is_now(reg, (first + s) % 32, if q { 16 } else { 8 });
+        }
+    }
+
+    /// LD1 to LD4 and ST1 to ST4, but for LD3 and ST3 of whole registers.
     fn structure(&mut self, op: Op, word: u32) {
         let (first, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let (load, q) = (bit(word, 22), bit(word, 30));
@@ -833,7 +945,9 @@ impl Block {
         // Before anything is in RAX.
         let change = (bit(word, 23) && m != 31).then(|| self.x(m, RAX));
         let register = |s: u32| (first + s) % 32;
-        if op == Op::Structures {
+        if op == Op::Structures && bits(word, 12, 4) & 2 == 0 {
+            self.interleaved(word, base, if bits(word, 12, 4) == 0 { 4 } else { 2 });
+        } else if op == Op::Structures {
             let size = if q { 16 } else { 8 };
             let count = total / size;
             let at = |s: u32| Self::guest(base, (s * size) as i32);
@@ -860,25 +974,30 @@ impl Block {
                 [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)][scale as usize];
             let (prefix, store) = [(0, 0x88), (0x66, 0x89), (0, 0x89), (0, 0x89)][scale as usize];
             let at = |s: u32| Self::guest(base, (s * size) as i32);
-            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
+            for s in 0..count {
                 if load {
                     self.place();
-                    self.rm(0, wide, opcode, reg, at(s), false);
+                    self.rm(0, wide, opcode, RAX, at(s), false);
+                    self.xmm_from(s as Reg, RAX);
                 } else {
-                    self.take_lane(reg, register(s), place, scale);
+                    self.take_lane(RAX, register(s), place, scale);
+                    self.place();
+                    self.rm(prefix, wide, store, RAX, at(s), false);
                 }
             }
-            for (reg, s) in [RAX, RDX].into_iter().zip(0..count) {
-                if !load {
-                    self.place();
-                    self.rm(prefix, wide, store, reg, at(s), false);
-                } else if replicate {
-                    self.xmm_from(0, reg);
-                    self.broadcast(scale, 0);
-                    self.only(if q { 16 } else { 8 }, 0);
-                    self.set_v(register(s), 0);
+            for s in (0..count).filter(|_| load) {
+                // All loads come before a register changes.
+                if replicate {
+                    let to = self.hold_vector(register(s), false);
+                    // VPBROADCASTB, VPBROADCASTW, VPBROADCASTD and VPBROADCASTQ
+                    self.vex(false, 1, 2, to, s as Reg, 0);
+                    self.byte([0x78, 0x79, 0x58, 0x59][scale as usize]);
+                    self.byte(0xc0 | (to & 7) << 3 | s as Reg);
+                    self.only(if q { 16 } else { 8 }, to);
+                    self.is_now(to, register(s), if q { 16 } else { 8 });
                 } else {
-                    self.put_lane(register(s), place, scale, reg);
+                    self.sse(0x66, true, 0x0f7e, s as Reg, RAX);
+                    self.put_lane(register(s), place, scale, RAX);
                 }
             }
         }
