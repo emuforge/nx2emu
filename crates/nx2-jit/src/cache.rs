@@ -157,12 +157,13 @@ struct State {
 pub struct Cache {
     memory: *mut u8,
     size: usize,
-    /// Where the call of the first block returns.
+    /// Where blocks go to leave.
     pub back: usize,
     /// What blocks call and jump to, as in [`translate::Shared`].
     outside: usize,
     atomic: usize,
     miss: usize,
+    look_up: usize,
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
@@ -201,6 +202,7 @@ impl Cache {
             outside: start + shared.outside,
             atomic: start + shared.atomic,
             miss: start + shared.miss,
+            look_up: start + shared.look_up,
             state: Mutex::default(),
             blocks,
             turn: Mutex::default(),
@@ -307,7 +309,9 @@ impl Cache {
         let start = self.memory as i64 + state.used[0] as i64;
         let around = Around {
             far: state.used[1] as i64 - state.used[0] as i64,
+            back: self.back as i64 - start,
             miss: self.miss as i64 - start,
+            look_up: self.look_up as i64 - start,
             outside: self.outside as i64 - start,
             atomic: self.atomic as i64 - start,
         };

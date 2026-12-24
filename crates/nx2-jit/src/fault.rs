@@ -21,7 +21,7 @@ pub struct Stopped {
 
 /// What the handler needs of the code that runs on this thread.
 pub struct Running<'a> {
-    /// The host's stack pointer where the code returns.
+    /// The host's stack pointer before the code was called.
     pub stack: &'a AtomicU64,
     pub code: Range<usize>,
     pub back: usize,

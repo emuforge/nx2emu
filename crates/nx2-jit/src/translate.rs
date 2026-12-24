@@ -16,7 +16,7 @@ use nx2_mem::AddressSpace;
 
 use crate::Counts;
 use crate::fault::Stopped;
-use crate::trace::{Trace, jump, reads_flags, writes_flags};
+use crate::trace::{Step, Trace, jump, reads_flags, writes_flags};
 
 // The guest's registers by number: X0 to X30, and these.
 const REG_SP: usize = 31;
@@ -27,7 +27,7 @@ const REG_TPIDR: usize = 34;
 
 /// The words of a core's table, eight bytes each. This one is for the instructions that may still be done.
 pub const WORD_BUDGET: usize = 0;
-/// The host's stack pointer where the call of the first block returns.
+/// The host's stack pointer before the call of the first block.
 pub const WORD_STACK: usize = 1;
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = 2;
@@ -128,7 +128,9 @@ pub struct Around {
     /// Its code that is seldom needed.
     pub far: i64,
     /// See [`Shared`].
+    pub back: i64,
     pub miss: i64,
+    pub look_up: i64,
     pub outside: i64,
     pub atomic: i64,
 }
@@ -315,6 +317,8 @@ const RDI: Reg = 7;
 const TABLES: Reg = 15;
 /// The instructions that may still be done.
 const RBP: Reg = 5;
+/// The host's stack. Each call of the guest that has not returned can have 16 bytes there, see [`Block::call`].
+const RSP: Reg = 4;
 /// Those that hold guest registers. No code around a block keeps anything in them.
 pub const POOL: [Reg; 8] = [8, 9, 10, 11, 3, 12, 13, 14];
 /// Those of vectors. XMM0 to XMM3 are for one instruction only.
@@ -405,6 +409,8 @@ struct Block {
     cold: Vec<Cold>,
     slow: Vec<atomic::Slow>,
     sides: Vec<Side>,
+    /// See [`Side`].
+    returns: Option<u64>,
     again: Option<Again>,
 }
 
@@ -424,6 +430,8 @@ struct Side {
     flags: Flags,
     target: u64,
     left: usize,
+    /// It is in a call whose return is in this block: where that goes.
+    returns: Option<u64>,
 }
 
 /// An instruction that was given up: the jumps that lead here, where it goes on, and what is held before and after it.
@@ -477,7 +485,7 @@ fn loops(trace: &Trace) -> bool {
 /// What all blocks need. The positions are of the entry, and those of [`Shared`].
 pub struct Shared {
     pub code: Vec<u8>,
-    /// Where the call of the first block returns.
+    /// Where blocks go to leave, with the number for it in RAX.
     pub back: usize,
     /// What a block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX. It keeps all
     /// registers of [`POOL`] and [`VECTORS`].
@@ -487,6 +495,8 @@ pub struct Shared {
     pub atomic: usize,
     /// For a lookup that finds nothing: the address is in RDX.
     pub miss: usize,
+    /// Goes to the block at the address in RDX.
+    pub look_up: usize,
 }
 
 /// It starts with an `extern "C" fn(context, view, table, code) -> exit`, which calls a block. The addresses of the context and
@@ -504,7 +514,12 @@ pub fn shared() -> Shared {
     table(&mut code, &[0x0f, 0xae, 0x92], WORD_MXCSR); // LDMXCSR
     table(&mut code, &[0x8b, 0xaa], WORD_BUDGET); // MOV EBP
     code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
+    let miss = code.len();
+    code.extend([0x48, 0x89, 0x97]); // MOV
+    code.extend(Block::slot(REG_PC).offset.to_le_bytes());
+    code.extend([0x31, 0xc0]); // XOR EAX, EAX, which is EXIT_GO_ON
     let back = code.len();
+    table(&mut code, &[0x49, 0x8b, 0xa7], WORD_STACK); // MOV RSP
     table(&mut code, &[0x41, 0x89, 0xaf], WORD_BUDGET); // MOV
     table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
@@ -541,11 +556,15 @@ pub fn shared() -> Shared {
     };
     let outside = calls(WORD_ARITHMETIC, WORD_COUNTS);
     let atomic = calls(WORD_ATOMIC, WORD_SPACE);
-    let miss = code.len();
-    code.extend([0x48, 0x89, 0x97]); // MOV
-    code.extend(Block::slot(REG_PC).offset.to_le_bytes());
-    code.extend([0x31, 0xc0, 0xc3]); // XOR EAX, EAX, which is EXIT_GO_ON
-    Shared { code, back, outside, atomic, miss }
+    // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
+    let look_up = code.len();
+    code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);
+    code.extend((16 * ENTRIES as u32 - 16).to_le_bytes());
+    let entry = Block::table(WORD_ENTRIES).offset as u8;
+    code.extend([0x49, 0x3b, 0x54, 0x07, entry, 0x0f, 0x85]);
+    code.extend((miss as i32 - (code.len() as i32 + 4)).to_le_bytes());
+    code.extend([0x41, 0xff, 0x64, 0x07, entry + 8]);
+    Shared { code, back, outside, atomic, miss, look_up }
 }
 
 /// ADD RDI, -[`AHEAD`]: the start of the context, for a function.
@@ -579,6 +598,7 @@ impl Block {
             cold: Vec::new(),
             slow: Vec::new(),
             sides: Vec::new(),
+            returns: None,
             again: None,
         }
     }
@@ -659,6 +679,7 @@ impl Block {
             let Some((target, conditional)) = jump(step) else {
                 if step.op == Op::BranchReg && next.is_some() {
                     // It returns to a call in this block.
+                    self.returns = None;
                 } else if self.instruction(step.op, step.word) {
                     end = None;
                 }
@@ -666,8 +687,21 @@ impl Block {
             };
             if !conditional {
                 if step.op == Op::B && bit(step.word, 31) {
-                    let link = self.result(30);
-                    self.number(link, step.pc.wrapping_add(4));
+                    let (link, next) = (self.result(30), step.pc.wrapping_add(4));
+                    self.number(link, next);
+                    // Whether the next one of these is its return, with the program going on behind it in this block.
+                    let calls = |step: &Step| match step.op {
+                        Op::B => bit(step.word, 31),
+                        op => op == Op::BranchReg,
+                    };
+                    let other = (n + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
+                    if other.is_some_and(|m| {
+                        trace.steps[m].op == Op::BranchReg && m + 1 < trace.steps.len()
+                    }) {
+                        self.returns = Some(next);
+                    } else {
+                        self.call(link, next);
+                    }
                 }
                 end = Some(target);
                 continue;
@@ -713,6 +747,10 @@ impl Block {
             (self.held, self.flags) = (side.held, side.flags);
             self.flush();
             self.give_back(side.left);
+            if let Some(next) = side.returns {
+                self.number(RAX, next);
+                self.call(RAX, next);
+            }
             self.go_on(side.target);
         }
         self.cold_code();
@@ -750,6 +788,7 @@ impl Block {
             flags: if flags { self.flags } else { Flags::Memory },
             target,
             left: self.length - self.now - 1,
+            returns: self.returns,
         });
     }
 
@@ -1544,12 +1583,15 @@ impl Block {
                 let kind = bits(word, 21, 2);
                 let target = self.x(if kind == 2 && bit(word, 11) { 30 } else { n }, RDX);
                 self.mov(true, RDX, target);
-                if kind == 1 {
-                    let link = self.result(30);
+                let call = (kind == 1).then(|| self.result(30));
+                if let Some(link) = call {
                     self.number(link, next);
                 }
                 self.flush();
-                self.look_up();
+                match kind {
+                    2 => self.go_back(),
+                    _ => self.look_up(call.map(|link| (link, next))),
+                }
                 return true;
             }
             Op::Svc | Op::Brk => {
@@ -1817,7 +1859,8 @@ impl Block {
         self.number(RAX, pc);
         self.store_pc(RAX);
         self.number(RAX, exit);
-        self.byte(0xc3);
+        self.byte(0xe9);
+        self.distance(self.around.back);
     }
 
     /// Goes to the block at `target`. The distance is changed while other cores run this, so it is one aligned number.
@@ -1830,8 +1873,33 @@ impl Block {
         self.code.extend([0; 4]);
     }
 
-    /// Goes to the block at the address in RDX when the table has it.
-    fn look_up(&mut self) {
+    /// The guest calls a function, with `next`, which `link` has, as the address to return to. It is a call of the host too, so
+    /// that the host knows where the guest's return goes. The stack gets `next` and the host's address.
+    fn call(&mut self, link: Reg, next: u64) {
+        self.push(link);
+        self.code.extend([0xe8, 0, 0, 0, 0]);
+        let from = self.code.len();
+        // The host returns to here, and the call goes behind it.
+        self.go_on(next);
+        let distance = (self.code.len() - from) as i32;
+        self.code[from - 4..from].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    fn push(&mut self, reg: Reg) {
+        self.opcode(0, false, 0x50 | u32::from(reg & 7), 0, 0, reg, false);
+    }
+
+    /// Returns to the address in RDX: with the host, when that is where the last call that is still there came from.
+    fn go_back(&mut self) {
+        let expected = Address { base: RSP, index: None, offset: 8 };
+        self.rm(0, true, 0x3b, RDX, expected, false);
+        self.code.extend([0x0f, 0x85]); // JNE
+        self.distance(self.around.look_up);
+        self.code.extend([0xc2, 8, 0]); // RET 8
+    }
+
+    /// Goes to the block at the address in RDX when the table has it. As a call, it is as in [`Block::call`].
+    fn look_up(&mut self, call: Option<(Reg, u64)>) {
         self.mov(false, RAX, RDX);
         self.shift(false, 4, RAX, 2);
         self.byte(0x25); // AND EAX
@@ -1841,6 +1909,13 @@ impl Block {
         self.rm(0, true, 0x3b, RDX, entry, false);
         self.code.extend([0x0f, 0x85]); // JNE
         self.distance(self.around.miss);
-        self.rm(0, false, 0xff, 4, Address { offset: offset + 8, ..entry }, false); // JMP
+        let code = Address { offset: offset + 8, ..entry };
+        if let Some((link, next)) = call {
+            self.push(link);
+            self.rm(0, false, 0xff, 2, code, false); // CALL
+            self.go_on(next);
+        } else {
+            self.rm(0, false, 0xff, 4, code, false); // JMP
+        }
     }
 }

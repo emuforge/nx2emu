@@ -15,12 +15,16 @@ use crate::fault::{self, Running};
 use crate::trace::Trace;
 use crate::translate::{
     ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_SVC, can,
+    EXIT_SVC, LONGEST, can,
 };
 use crate::{Counts, check};
 
 /// No exception traps, and denormal numbers are kept.
 const MXCSR: u64 = 0x1f80;
+
+/// How many instructions generated code does before it comes back. Each can be a call that never returns, which takes 16 bytes
+/// of the host's stack until then.
+const AT_ONCE: u64 = 0x1_0000;
 
 pub struct Core {
     pub space: AddressSpace,
@@ -127,8 +131,7 @@ impl Core {
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
     pub fn run_code(&self, t: &mut ThreadContext, budget: &mut u64, link: Option<u32>) -> Back {
         let pc = t.pc;
-        // Generated code takes it for a signed number of 32 bits.
-        let given = (*budget).min(i32::MAX as u64);
+        let given = (*budget).min(AT_ONCE);
         self.table.budget().store(given, Relaxed);
         self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);
@@ -215,6 +218,7 @@ impl Core {
                         continue;
                     }
                     Back::Exit(exit) => return exit,
+                    Back::Late if *budget >= LONGEST as u64 => continue,
                     Back::Late => count = *budget,
                     // The interpreter tells the tracker, or gives the guest's fault.
                     Back::Fault => {}

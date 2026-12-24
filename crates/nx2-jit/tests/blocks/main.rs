@@ -148,6 +148,42 @@ fn atomic_accesses_are_as_in_the_interpreter() {
     }
 }
 
+/// A function that calls itself 300 times, one that returns to another place, and calls that never return.
+#[test]
+fn returns_go_where_the_program_says() {
+    let code = [
+        0xd280_2580, // movz x0, #300
+        0x9400_0007, // bl f
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffa1, // b.ne the start
+        0x9400_000c, // bl g
+        0xd420_0020, // brk #1
+        0xd420_0040, // brk #2
+        0xd503_201f, // nop
+        0xb400_00c0, // f: cbz x0, the ret
+        0xd100_0400, // sub x0, x0, #1
+        0xf800_847e, // str x30, [x3], #8
+        0x97ff_fffd, // bl f
+        0xf85f_8c7e, // ldr x30, [x3, #-8]!
+        0x9100_0442, // add x2, x2, #1
+        0xd65f_03c0, // ret
+        0xd503_201f, // nop
+        0x9100_13de, // g: add x30, x30, #4
+        0xd65f_03c0, // ret
+    ];
+    let mut t = at(CODE);
+    (t.x[1], t.x[3]) = (300, DATA);
+    let exit = jit().core(&space_with(&code), Arc::new(Still)).run(&mut t, u64::MAX);
+    assert_eq!((exit, t.x[2], t.x[3]), (Exit::Breakpoint(2), 300 * 300, DATA));
+
+    // bl to the next one; subs x1, x1, #1; b.ne the start; brk #0
+    let code = [0x9400_0001, 0xf100_0421, 0x54ff_ffc1, 0xd420_0000];
+    let mut t = at(CODE);
+    t.x[1] = 500_000;
+    let exit = jit().core(&space_with(&code), Arc::new(Still)).run(&mut t, u64::MAX);
+    assert_eq!((exit, t.x[1], t.x[30]), (Exit::Breakpoint(0), 0, CODE + 4));
+}
+
 #[test]
 fn no_address_leaves_the_address_space() {
     // ldr x1, [x0]; ldr x1, [x0, x2]; str x1, [x0, #-8]!; ldp x1, x3, [x0, #-16]
