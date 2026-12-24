@@ -79,11 +79,12 @@ impl Game {
         let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
         let times = times.transpose()?;
         let sound = Arc::<Sound>::default();
+        let cache = start.folder("programs")?.join(format!("{:016x}", title.program_id));
         let live = Live::start(
             &title,
             nx2_core::Start {
                 saves: start.folder("saves")?,
-                card: Card::default(),
+                card: Card { cache: Some(cache), ..Card::default() },
                 sound: sound.clone(),
                 times: times.clone(),
                 on_picture: Arc::new(move || waker.wake()),

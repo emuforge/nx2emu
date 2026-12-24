@@ -265,6 +265,8 @@ pub struct Kinds {
     targets: BTreeMap<u8, TexelKind>,
     /// Locations that a mesh program writes for whole primitives.
     of_primitives: BTreeSet<u8>,
+    /// Places of components that a pixel program reads and nothing writes.
+    unwritten: BTreeSet<u8>,
 }
 
 impl Kinds {
@@ -278,10 +280,13 @@ impl Kinds {
                     let ask = || environment.attribute(location.into());
                     kinds.attributes.entry(location).or_insert_with(ask);
                 }
-                Op::Attribute { place: place @ 32..160, .. }
-                    if environment.is_of_primitive(u32::from(place - 32) / 4) =>
-                {
-                    kinds.of_primitives.insert((place - 32) / 4);
+                Op::Attribute { place: place @ 32..160, .. } => {
+                    let (location, component) = ((place - 32) / 4, (place - 32) % 4);
+                    if !environment.is_written(location.into(), component.into()) {
+                        kinds.unwritten.insert(place);
+                    } else if environment.is_of_primitive(location.into()) {
+                        kinds.of_primitives.insert(location);
+                    }
                 }
                 Op::Export(Output::Color(place)) => {
                     let ask = || environment.target(u32::from(place / 4));
@@ -292,6 +297,11 @@ impl Kinds {
         }
         kinds
     }
+}
+
+/// What a component of the position or an attribute is when a program does not write it: 0, 0, 0 and 1. After Lichii.
+fn unwritten(component: u32) -> u32 {
+    if component == 3 { 1.0f32.to_bits() } else { 0 }
 }
 
 /// The instruction for an atomic operation that SPIR-V has as one, and 0 for the others.
@@ -1820,6 +1830,9 @@ impl Writer<'_> {
         const LOCATION: u32 = 30;
         const COMPONENT: u32 = 31;
         const BUILT_IN: u32 = 11;
+        if self.kinds.unwritten.contains(&place) {
+            return self.number(unwritten(u32::from(place) % 4));
+        }
         let (int, float) = (self.int(), self.float());
         let is_position = (28..=31).contains(&place);
         let is_point = matches!(place, 184 | 185);
@@ -1929,12 +1942,18 @@ impl Writer<'_> {
                     (self.global(op::TypeArray, &[int, one]), vec![(11, 20)])
                 }
             };
-            // The parts of a position that a program does not write are 0, 0, 0 and 1. After Lichii.
-            let start = (key.0 == 0).then(|| {
-                let [zero, one] =
-                    [0.0f32, 1.0].map(|part| self.global(op::Constant, &[float, part.to_bits()]));
-                self.global(op::ConstantComposite, &[kind, zero, zero, zero, one])
-            });
+            let start = match output {
+                Output::Attribute(28..=31) => {
+                    let parts = [0, 1, 2, 3]
+                        .map(|part| self.global(op::Constant, &[float, unwritten(part)]));
+                    let [x, y, z, w] = parts;
+                    Some(self.global(op::ConstantComposite, &[kind, x, y, z, w]))
+                }
+                Output::Attribute(32..) => {
+                    Some(self.global(op::Constant, &[float, unwritten(key.1 % 4)]))
+                }
+                _ => None,
+            };
             let variable = self.interface_from(OUTPUT, kind, &decorations, start);
             self.outputs.insert(name, (variable, kind));
             (variable, kind)

@@ -32,6 +32,9 @@ pub enum Stage {
     Compute,
 }
 
+/// A number of the sources of this crate. Translations of another version can be different.
+pub const SOURCES: &str = env!("NX2_SHADER_SOURCES");
+
 /// What kind of texture a handle names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
@@ -100,6 +103,11 @@ pub trait Environment {
     /// [`Translation::primitive_outputs`].
     fn is_of_primitive(&mut self, _location: u32) -> bool {
         false
+    }
+    /// For a pixel program: whether the vertex or mesh program writes a component, by [`Translation::outputs`]. One that it
+    /// does not write is read as 0, and as 1 for w.
+    fn is_written(&mut self, _location: u32, _component: u32) -> bool {
+        true
     }
     /// What the vertex attribute at a location holds, by the vertex format that is bound. A host's shader has to have the
     /// same kind as the format.

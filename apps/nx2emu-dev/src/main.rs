@@ -6,7 +6,7 @@ mod pictures;
 mod replay;
 mod wav;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,7 +19,8 @@ const USAGE: &str = "\
 use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev verify FILE    reads all of it and checks every byte
      nx2emu-dev boot FILE [--strict] [--trace svc] [--seconds N] [--jit | --check-jit]
-                          [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card NAME] [--validate]]
+                          [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card NAME] [--validate]
+                                          [--cache FOLDER]]
                           [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
@@ -28,11 +29,11 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                --times writes when the clock starts and when a picture is handed over.
                                --sound writes a WAV. --threads says at the end what the game's threads wait for.
                                --steps writes each draw and launch from picture N on to steps.txt, which is slow,
-                               and all programs to the folder programs
+                               and all programs to the folder programs. --cache keeps what makes the next start faster
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:STEP]]
-                          [--no-validation] [--times] [--exact] [--strict]
+                          [--no-validation] [--times] [--exact] [--strict] [--cache FOLDER]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
                                With --times it only says when, and reads no picture. Take --no-validation with it.
                                With --exact no texture loses quality to take less memory";
@@ -71,6 +72,7 @@ fn mount(file: &Path) -> Result<(), String> {
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
     let (mut validation, mut is_timed, mut is_exact) = (true, false, false);
+    let mut cache = None;
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -91,6 +93,10 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 steps = Some((number(picture)?, number(first)?));
                 rest
             }
+            ["--cache", name, rest @ ..] => {
+                cache = Some(PathBuf::from(name));
+                rest
+            }
             ["--no-validation", rest @ ..] => {
                 validation = false;
                 rest
@@ -108,7 +114,9 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     }
     match folder {
         Some(folder) => {
-            replay::frames(file, strict, folder, card, steps, [validation, is_timed, is_exact])
+            let card = card.map(str::to_owned);
+            let options = nx2_vk::Options { card, validation, exact_textures: is_exact, cache };
+            replay::frames(file, strict, folder, options, steps, is_timed)
         }
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
@@ -161,6 +169,10 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             }
             ["--card", name, rest @ ..] => {
                 card.card = Some((*name).to_owned());
+                rest
+            }
+            ["--cache", name, rest @ ..] => {
+                card.cache = Some(PathBuf::from(name));
                 rest
             }
             ["--validate", rest @ ..] => {
