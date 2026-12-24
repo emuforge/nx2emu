@@ -266,6 +266,20 @@ mod tests {
     }
 
     #[test]
+    fn one_memory_is_at_two_addresses_with_other_page_kinds() {
+        let physical = PhysicalMemory::new(0x1000);
+        physical.write(PAddr(0x10), 7u32);
+        let memory = Memory { physical, device: None };
+        let mut space = Space::default();
+        space.map(GpuVa(0x1_0000), 0, 0x1000, 6);
+        space.map(GpuVa(0x5_0000), 0, 0x1000, 8);
+        for (at, kind) in [(0x1_0010, 6), (0x5_0010, 8)] {
+            assert_eq!(memory.word(&space, GpuVa(at)), Some(7));
+            assert_eq!(memory.find(&space, GpuVa(at)), Some((Some(PAddr(0x10)), 0xff0, kind)));
+        }
+    }
+
+    #[test]
     fn a_mapping_over_another_leaves_the_parts_around_it() {
         let mut space = Space::default();
         space.map(GpuVa(0x1_0000), 0x8000, 0x4000, 6);
