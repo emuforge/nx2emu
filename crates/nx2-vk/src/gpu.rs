@@ -296,9 +296,15 @@ unsafe extern "system" fn message(
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     user: *mut c_void,
 ) -> vk::Bool32 {
-    // SAFETY: Vulkan gives a valid structure with a text that ends in 0, and `user` is the `Messages` of `Gpu`, which
+    // SAFETY: Vulkan gives a valid structure with texts that end in 0, and `user` is the `Messages` of `Gpu`, which
     // lives until the instance is gone.
     let (text, messages) = unsafe {
+        // Programs may give colours that no target takes. Vulkan drops them, and the layer warns.
+        let name = (*data).p_message_id_name;
+        let unused = c"Undefined-Value-ShaderOutputNotConsumed-DynamicRendering";
+        if !name.is_null() && CStr::from_ptr(name) == unused {
+            return vk::FALSE;
+        }
         let text = (*data).p_message;
         let text = if text.is_null() {
             String::new()
