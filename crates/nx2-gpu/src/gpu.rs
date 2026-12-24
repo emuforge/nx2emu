@@ -1502,7 +1502,7 @@ impl Context<'_> {
             0x142 => {
                 let selector = &mut self.channel.registers[class as usize][0x141];
                 let (table, at) = ((*selector & 7) as usize, (*selector >> 8 & 0xff) as usize);
-                *selector = *selector & !0xff00 | (at as u32 + 4 & 0xff) << 8;
+                *selector = *selector & !0xff00 | ((at as u32 + 4) & 0xff) << 8;
                 let tables = self.channel.root_tables.get_or_insert_with(|| Box::new([[0; 64]; 8]));
                 if std::mem::replace(&mut tables[table][at / 4], value) != value {
                     self.channel.dirty = self.channel.dirty | Dirty::CONSTANTS;
