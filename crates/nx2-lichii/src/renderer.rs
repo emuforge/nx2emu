@@ -24,7 +24,7 @@ use nx2_gpu::nx2::Semaphores;
 use nx2_gpu::query_cache::types::QueryType;
 use nx2_gpu::{
     Clear, Copy2d, DeviceRanges, Dispatch, Draw, DrawKind, EngineState, FenceFunction, Frame,
-    GpuQuery, GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions,
+    GpuQuery, GpuWrittenList, Layer, Query, RasterizerDownloadArea, Renderer, SparseRegions, View,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
@@ -39,6 +39,7 @@ use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
 use crate::memory_manager::MemoryManagers;
+use crate::page_filter::PageFilter;
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
 };
@@ -646,9 +647,39 @@ const fn is_indexed(kind: DrawKind) -> bool {
     matches!(kind, DrawKind::Indexed { .. } | DrawKind::Inline { .. })
 }
 
+/// The pages of the caches, for the front of the split graphics thread.
+struct CacheView {
+    images: Arc<PageFilter>,
+    reports: PageFilter,
+}
+
+impl View for CacheView {
+    fn may_be_gpu_written(&self, addr: DAddr, size: u64) -> bool {
+        nx2_may_be_gpu_written(addr, size)
+    }
+
+    fn may_hold_images(&self, addr: DAddr, size: u64) -> bool {
+        self.images.any(addr, size)
+    }
+
+    fn may_hold_reports(&self, addr: DAddr, size: u64) -> bool {
+        // A report is up to 16 bytes long.
+        let begin = addr.saturating_sub(15);
+        self.reports.any(begin, addr + size - begin)
+    }
+}
+
 impl Renderer for VulkanRenderer {
     fn is_rasterizer(&self) -> bool {
         true
+    }
+
+    fn view(&self) -> Option<Arc<dyn View>> {
+        let rasterizer = &lock(&self.inner).renderer.rasterizer;
+        Some(Arc::new(CacheView {
+            images: rasterizer.texture_cache.page_filter.clone(),
+            reports: rasterizer.query_cache.page_filter.clone(),
+        }))
     }
 
     fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {

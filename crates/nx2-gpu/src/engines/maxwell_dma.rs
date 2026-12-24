@@ -354,7 +354,7 @@ const _: () = {
 };
 
 /// `LaunchDmaMethod`.
-const LAUNCH_DMA: usize = 0x300 / 4;
+pub(crate) const LAUNCH_DMA: usize = 0x300 / 4;
 const DST_ORIGIN_PACKED: usize = (0x70c + 20) / 4;
 const SRC_ORIGIN_PACKED: usize = (0x728 + 20) / 4;
 const SRC_X: usize = 0x744 / 4;
@@ -373,7 +373,7 @@ impl Regs {
 
     /// `WriteRegister`: the origins of 16 bits in one register and the ones of 32 bits stay the same. `false` when there is no
     /// such register.
-    fn write_register(&mut self, method: usize, value: u32) -> bool {
+    pub(crate) fn write_register(&mut self, method: usize, value: u32) -> bool {
         let registers = self.reg_array_mut();
         let Some(register) = registers.get_mut(method) else { return false };
         *register = value;

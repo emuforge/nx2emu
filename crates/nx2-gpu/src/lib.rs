@@ -36,6 +36,7 @@ mod renderer;
 mod replay;
 pub mod space;
 pub mod sparse_regions;
+mod split;
 mod state;
 pub mod textures;
 pub mod trace;
@@ -53,7 +54,7 @@ pub use queued::Queue;
 pub use renderer::{
     ChannelEngines, Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, FenceFunction,
     Frame, GpuQuery, GpuWrittenList, IndexFormat, Later, Mappings, Query, QueryKind,
-    RasterizerDownloadArea, Renderer, ShaderStage, Upcoming,
+    RasterizerDownloadArea, Renderer, ShaderStage, Upcoming, View,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
 pub use sparse_regions::SparseRegions;

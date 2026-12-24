@@ -85,7 +85,13 @@ impl Shared {
     /// Changes an address space, and tells the renderer of it as `PageTableOp` and `Unmap` do. `false` when there is no such
     /// space.
     pub(crate) fn change_space(&mut self, number: u32, mapping: Mapping) -> bool {
-        let Some(space) = self.spaces.get(&number) else { return false };
+        let Some(space) = self.spaces.get_mut(&number) else { return false };
+        if let Some(split) = &mut self.split {
+            mapping.apply(space);
+            split.ring.defer(move |back| _ = back.gpu.shared.change_space(number, mapping));
+            return true;
+        }
+        let space = &*space;
         let mut gone = Vec::new();
         if self.renderer.is_rasterizer() {
             let (at, size, entry) = match mapping {

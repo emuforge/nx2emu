@@ -5,9 +5,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Left out:
-// - all that is for the split graphics thread (puller.cpp:50-330: `OnBack`, `DrainBack`, `CheckWithoutDrain`,
-//   `VerifyWithoutDrain`, `NoteRelease`), and the valve of `CanResumeAcquire` that goes with it;
+// What the front of the split graphics thread does instead is in split/front.rs (puller.cpp:50-330: `CheckWithoutDrain`,
+// `NoteRelease`). Left out:
 // - the acquires and releases of the first Switch (the last branch of `ProcessSemaphoreTriggerMethod`,
 //   `ProcessSemaphoreRelease`, `ProcessSemaphoreAcquire`: 677-745);
 // - the traces.
@@ -30,7 +29,7 @@ const GF100_BIND_CLASS_MASK: u32 = 0xffff;
 const GF100_BIND_VALID_MASK: u32 = 0x1f_ffff;
 
 /// `BufferMethods`.
-mod method {
+pub(crate) mod method {
     pub const BIND_OBJECT: usize = 0x0;
     pub const NOP: usize = 0x2;
     pub const SEMAPHORE_ADDRESS_HIGH: usize = 0x4;
@@ -117,7 +116,10 @@ impl Subchannel {
 
 impl Context<'_> {
     /// `ReadSemaphoreWord`: what an acquire sees at `address`.
-    fn read_semaphore_word(&mut self, address: GPUVAddr) -> u32 {
+    pub(crate) fn read_semaphore_word(&mut self, address: GPUVAddr) -> u32 {
+        if self.is_front() {
+            return self.front_semaphore_word(address);
+        }
         let mut word = [0; 4];
         if !self.shared.renderer.is_rasterizer() {
             if !self.shared.read(self.channel.space, address, &mut word) {
@@ -141,6 +143,9 @@ impl Context<'_> {
 
     /// `acquire.Matches(ReadSemaphoreWord(..))`.
     fn is_acquired(&mut self, acquire: &PendingAcquire) -> bool {
+        if self.is_front() {
+            return self.front_is_acquired(acquire.address, acquire.operation, acquire.value);
+        }
         // A renderer that is not written after Lichii's may have to finish its work for the word. A value that only goes up
         // and is there already stays reached without that.
         if !self.shared.renderer.is_rasterizer() && acquire.operation == ACQUIRE_GEQUAL {
@@ -174,7 +179,14 @@ impl Context<'_> {
             if let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_fences = now;
             }
-            self.release_fences(true);
+            let PendingAcquire { address, operation, value, .. } = acquire;
+            if self.is_front() {
+                if self.front_kick(address, operation, value) {
+                    return true;
+                }
+            } else {
+                self.release_fences(true);
+            }
             if self.shared.semaphores.latched(owner) || self.is_acquired(&acquire) {
                 return true;
             }
@@ -270,7 +282,7 @@ impl Context<'_> {
         // written the commands this channel runs next: suspend the channel until the value is
         // met instead of reading ahead (approach from changes.patch).
         // The draws before it already ran: this ends their uniform keeps.
-        nx2_fast_draw::note_sync();
+        self.shared.note_fast_draw_sync();
         if !matches!(operation, ACQUIRE_EQUAL | ACQUIRE_GEQUAL | ACQUIRE_MASK) {
             return self.shared.unknown(format!("Invalid semaphore operation {operation}"));
         }
@@ -286,7 +298,7 @@ impl Context<'_> {
         };
         if self.is_acquired(&acquire) {
             // Found met: the CPU may have rewritten what the next draws read before it released.
-            nx2_fast_draw::note_sync();
+            self.shared.note_fast_draw_sync();
             return;
         }
         // Registered before the fences run, so a release among them that meets the value counts
@@ -299,7 +311,10 @@ impl Context<'_> {
                 "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
             ));
         }
-        self.release_fences(true);
+        // The back releases them by itself.
+        if !self.is_front() {
+            self.release_fences(true);
+        }
         if self.shared.semaphores.latched(owner) || self.is_acquired(&acquire) {
             return self.shared.semaphores.remove(owner);
         }
@@ -349,6 +364,9 @@ impl Context<'_> {
     /// `Puller::CallPullerMethod`.
     pub(crate) fn call_puller_method(&mut self, method: usize, argument: u32, subchannel: usize) {
         self.channel.engines.puller[method] = argument;
+        if self.is_front() && self.front_puller(method, argument) {
+            return;
+        }
         match method {
             method::BIND_OBJECT => self.process_bind_method(subchannel, argument),
             method::NOP

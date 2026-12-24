@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use nx2_types::GpuVa;
+use nx2_types::{Fence, GpuVa, PAddr};
 
 use crate::behind::{self, Payload};
 use crate::classes::{Class, METHODS};
@@ -19,18 +19,20 @@ use crate::dma_pusher::CommandList;
 use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::maxwell_3d::bind_stages;
 use crate::engines::puller::Subchannel;
+use crate::log;
 use crate::macro_engine::{Macros, STARTS};
 use crate::memory_manager::{Caching, GPUVAddr, MemoryManager};
 use crate::mme::{CODE_WORDS, DATA_WORDS};
 use crate::native_qmd::{self, NativeQmdScheduler};
 use crate::nx2::Semaphores;
 use crate::nx2_fast_draw::{self, Reason};
-use crate::port::{SYNCPOINTS, Syncpoints};
+use crate::port::{Layer, SYNCPOINTS, Syncpoints};
 use crate::pushbuffer::Entry;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::queued::Queue;
 use crate::renderer::{Dirty, FenceFunction, GpuQuery, QueryKind};
 use crate::space::{Memory, SYNCPOINT_PAGE, Space};
+use crate::split::{self, BackState, Split};
 use crate::state::{GpuMemory, Source, State, groups};
 use crate::trace::{Submit, words};
 
@@ -219,6 +221,10 @@ pub struct Shared {
     pub(crate) sent: bool,
     /// Set by whoever wants no more work to be begun: [`Gpu::run`] comes back soon then.
     pub(crate) ending: Arc<AtomicBool>,
+    /// The way to the back, when this is the front of the split.
+    pub(crate) split: Option<Box<Split>>,
+    /// This is the back.
+    pub(crate) is_back: bool,
 }
 
 impl Shared {
@@ -359,12 +365,27 @@ impl Shared {
 
     /// Has the renderer do all work so far, and takes over what its side has to say.
     pub(crate) fn catch_up(&mut self) {
-        self.renderer.catch_up();
+        match &mut self.split {
+            Some(split) => _ = split.ring.run(BackState::tell),
+            None => self.renderer.catch_up(),
+        }
         self.take_notes();
     }
 
     /// Takes over what the renderer's side has to say.
     pub(crate) fn take_notes(&mut self) {
+        if let Some(split) = &mut self.split {
+            let notes = split.take_notes();
+            self.counts += notes.counts;
+            for (what, count) in notes.unknown {
+                self.unknown(what.clone());
+                *self.unknown.entry(what).or_default() += count - 1;
+            }
+            for (what, count) in notes.missing {
+                *self.missing.entry(what).or_default() += count;
+            }
+            return;
+        }
         let notes = self.renderer.notes();
         self.counts += notes.counts;
         notes.unknown.into_iter().for_each(|what| self.unknown(what));
@@ -373,7 +394,59 @@ impl Shared {
     /// Calls `f` when the work before is done.
     pub(crate) fn signal_fence(&mut self, f: FenceFunction) {
         (self.busy, self.sent) = (true, false);
-        self.renderer.signal_fence(f);
+        match &mut self.split {
+            Some(split) => split.ring.defer(|back| back.gpu.shared.signal_fence(f)),
+            None => self.renderer.signal_fence(f),
+        }
+    }
+
+    /// Does something with the caches and with memory where the renderer is, in order with its work, and waits for it.
+    pub(crate) fn with_caches(&mut self, f: impl FnOnce(&mut Self) + Send + 'static) {
+        match &mut self.split {
+            Some(split) => _ = split.ring.run(|back| f(&mut back.gpu.shared)),
+            None => f(self),
+        }
+    }
+
+    /// Changes where the device addresses of a recording are, while nothing is drawn.
+    pub(crate) fn change_device(&mut self, f: impl Fn(&mut Space) + Send + 'static) {
+        if let Some(device) = &mut self.memory.device {
+            f(device);
+        }
+        if let Some(split) = &mut self.split {
+            split.ring.run(move |back| back.gpu.shared.memory.device.as_mut().map(f));
+        }
+    }
+
+    /// Has a picture shown, whose fences are reached, and calls `then` behind it. `places` are those of the layers.
+    pub(crate) fn present(
+        &mut self,
+        layers: Vec<Layer>,
+        fences: Vec<Fence>,
+        places: Vec<Option<PAddr>>,
+        then: impl FnOnce() + Send + 'static,
+    ) {
+        let show = move |shared: &mut Self| {
+            let translate = |layer: &Layer| {
+                let index = layers.iter().position(|other| other == layer)?;
+                places[index]
+            };
+            nx2_fast_draw::break_(Reason::TickWork, 0);
+            shared.renderer.present(&layers, &fences, &translate);
+            then();
+        };
+        match &mut self.split {
+            // Not behind the work for the next pictures.
+            Some(split) => split.ring.urge(0, |back| show(&mut back.gpu.shared)),
+            None => show(self),
+        }
+    }
+
+    /// `ReleaseFences` between two jobs. The back of the split does it by itself.
+    pub(crate) fn look_at_fences(&mut self) {
+        if self.renderer.has_pending_fences() {
+            self.renderer.release_fences(false);
+        }
     }
 
     /// `ReleaseFences`.
@@ -386,6 +459,16 @@ impl Shared {
 
     /// Has the renderer start what it was given.
     pub(crate) fn submit(&mut self) {
+        if let Some(split) = &mut self.split {
+            if self.busy && !std::mem::replace(&mut self.sent, true) {
+                split.ring.defer(|back| {
+                    back.gpu.shared.busy = true;
+                    back.gpu.shared.sent = false;
+                    back.gpu.shared.submit();
+                });
+            }
+            return split.ring.publish();
+        }
         if self.busy && !std::mem::replace(&mut self.sent, true) {
             self.renderer.flush_commands();
             if self.renderer.is_rasterizer() {
@@ -396,6 +479,11 @@ impl Shared {
 
     /// Waits until all of the renderer's work is done. Whether there was any.
     pub fn finish(&mut self) -> bool {
+        if let Some(split) = &mut self.split {
+            split.ring.run(BackState::finish);
+            self.take_notes();
+            return std::mem::take(&mut self.busy);
+        }
         if !std::mem::take(&mut self.busy) {
             return false;
         }
@@ -444,9 +532,54 @@ pub struct Gpu {
 impl Gpu {
     /// One without channels.
     #[must_use]
-    pub fn new(memory: Memory, syncpoints: Arc<dyn Syncpoints>, mut renderer: Queue) -> Self {
-        let ending = renderer.ending();
+    pub fn new(memory: Memory, syncpoints: Arc<dyn Syncpoints>, renderer: Queue) -> Self {
         let semaphores = Arc::<Semaphores>::default();
+        if !renderer.may_be_split() || !split::is_wanted() {
+            return Self::with(memory, syncpoints, renderer, semaphores);
+        }
+        let ending = renderer.ending();
+        let start = Split::start(
+            renderer,
+            memory.clone(),
+            syncpoints.clone(),
+            semaphores.clone(),
+            ending.clone(),
+        );
+        match start {
+            Ok(split) => {
+                let renderer = Queue::direct(Box::new(split::Elsewhere));
+                let mut gpu = Self::with(memory, syncpoints, renderer, semaphores);
+                (gpu.shared.split, gpu.shared.ending) = (Some(Box::new(split)), ending);
+                gpu
+            }
+            Err(renderer) => {
+                log::error(format_args!(
+                    "one thread does all of the graphics work: the renderer has no view of its caches"
+                ));
+                Self::with(memory, syncpoints, renderer, semaphores)
+            }
+        }
+    }
+
+    /// The back of the split.
+    pub(crate) fn back(
+        memory: Memory,
+        syncpoints: Arc<dyn Syncpoints>,
+        renderer: Queue,
+        semaphores: Arc<Semaphores>,
+    ) -> Self {
+        let mut gpu = Self::with(memory, syncpoints, renderer, semaphores);
+        gpu.shared.is_back = true;
+        gpu
+    }
+
+    fn with(
+        memory: Memory,
+        syncpoints: Arc<dyn Syncpoints>,
+        mut renderer: Queue,
+        semaphores: Arc<Semaphores>,
+    ) -> Self {
+        let ending = renderer.ending();
         renderer.set_semaphores(semaphores.clone());
         let shared = Shared {
             memory,
@@ -467,6 +600,8 @@ impl Gpu {
             busy: false,
             sent: false,
             ending,
+            split: None,
+            is_back: false,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -492,8 +627,8 @@ impl Gpu {
     fn push(&mut self, channel: i32, list: CommandList) -> bool {
         let Some(channel) = self.channels.get_mut(&channel) else { return false };
         // As for a `SubmitListCommand` (gpu_thread.cpp:253-258).
-        nx2_fast_draw::break_unsplit(Reason::Call);
-        nx2_fast_draw::note_sync();
+        self.shared.break_fast_draw();
+        self.shared.note_fast_draw_sync();
         let space = self.shared.spaces.get(&channel.space);
         channel.dma_pusher.push(MemoryManager { space, memory: &self.shared.memory }, list);
         true
@@ -629,7 +764,7 @@ impl Gpu {
             }
             9 => {
                 let values: Vec<_> = all.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
-                self.shared.syncpoints = Arc::new(Counters::new(&values));
+                self.set_syncpoints(Arc::new(Counters::new(&values)));
             }
             10 => {
                 self.shared.semaphores.clear_semaphore_regions();
@@ -639,7 +774,35 @@ impl Gpu {
             }
             _ => return Err(format!("state of the unknown kind {kind}")),
         }
+        // What both halves of the split have in common is there now.
+        if let Some(split) = self.shared.split.as_mut().filter(|_| !matches!(kind, 9 | 10)) {
+            let data = data.to_vec();
+            let result = split.ring.run(move |back| back.gpu.restore(kind, channel, &data));
+            return result.unwrap_or_else(|| Err("the thread that draws has ended".into()));
+        }
         Ok(())
+    }
+
+    fn set_syncpoints(&mut self, syncpoints: Arc<dyn Syncpoints>) {
+        self.shared.syncpoints = syncpoints.clone();
+        self.shared.with_caches(move |shared| shared.syncpoints = syncpoints);
+    }
+
+    /// Adds an address space, or empties the one with the number.
+    pub(crate) fn add_space(&mut self, number: u32) {
+        let space = Space::default();
+        if let Some(split) = &mut self.shared.split {
+            let space = space.clone();
+            split.ring.defer(move |back| _ = back.gpu.shared.spaces.insert(number, space));
+        }
+        self.shared.spaces.insert(number, space);
+    }
+
+    pub(crate) fn remove_space(&mut self, number: u32) {
+        if let Some(split) = &mut self.shared.split {
+            split.ring.defer(move |back| _ = back.gpu.shared.spaces.remove(&number));
+        }
+        self.shared.spaces.remove(&number);
     }
 }
 
@@ -679,6 +842,9 @@ impl Context<'_> {
 
     /// `WaitForIdle`.
     pub(crate) fn wait_for_idle(&mut self) {
+        if let Some(split) = &mut self.shared.split {
+            return split.defer(|context| context.wait_for_idle());
+        }
         (self.shared.busy, self.shared.sent) = (true, false);
         self.shared.renderer.wait_for_idle();
     }
@@ -690,13 +856,23 @@ impl Context<'_> {
 
     /// `SignalSyncPoint`: the syncpoint goes up once the work before is done.
     pub(crate) fn signal_sync_point(&mut self, id: u32) {
+        if let Some(split) = &mut self.shared.split {
+            return split.defer(move |context| context.signal_sync_point(id));
+        }
         self.shared.counts.increments += 1;
         if id >= SYNCPOINTS {
             return self.shared.unknown(format!("syncpoint {id}, which there is not"));
         }
         let syncpoints = self.shared.syncpoints.clone();
         (self.shared.busy, self.shared.sent) = (true, false);
-        self.shared.renderer.signal_sync_point(Box::new(move || syncpoints.increment(id)));
+        // A channel or a present of the split's front can wait for it.
+        let semaphores = self.shared.is_back.then(|| self.shared.semaphores.clone());
+        self.shared.renderer.signal_sync_point(Box::new(move || {
+            syncpoints.increment(id);
+            if let Some(semaphores) = semaphores {
+                semaphores.wake();
+            }
+        }));
     }
 
     /// How often the mappings of the channel's address space have changed (`map_serial`).
@@ -717,6 +893,9 @@ impl Context<'_> {
     ) {
         if self.shared.renderer.is_rasterizer() {
             self.shared.counts.releases += 1;
+            if query_type == QueryType::Payload {
+                self.promise(gpu_addr, payload);
+            }
             let query = GpuQuery { gpu_addr, query_type, flags, payload, subreport };
             return self.render(class, |renderer, state| renderer.query_report(state, &query));
         }
@@ -732,6 +911,15 @@ impl Context<'_> {
         match QueryKind::of(query_type) {
             None => self.shared.release(space, gpu_addr, payload, size, None, who),
             Some(kind) => self.shared.query(space, gpu_addr, kind, payload, size, who),
+        }
+    }
+
+    /// The front of the split does not wait for this release: the work that waits for it comes behind it.
+    pub(crate) fn promise(&mut self, address: GPUVAddr, payload: u32) {
+        if self.shared.is_back
+            && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
+        {
+            self.shared.semaphores.promise(device, payload);
         }
     }
 

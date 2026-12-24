@@ -7,6 +7,7 @@ use crate::dma_pusher::DmaPusher;
 use crate::engines::Engines;
 use crate::engines::puller::Puller;
 use crate::gpu::Hold;
+use crate::split::ChannelFront;
 
 /// `ChannelState`.
 pub struct Channel {
@@ -18,6 +19,8 @@ pub struct Channel {
     pub engines: Engines,
     pub(crate) dma_pusher: DmaPusher,
     pub(crate) puller: Puller,
+    /// What the front of the split keeps.
+    pub(crate) front: ChannelFront,
     /// What the channel waits for.
     pub hold: Option<Hold>,
 }
@@ -31,6 +34,7 @@ impl Channel {
             engines: Engines::default(),
             dma_pusher: DmaPusher::default(),
             puller: Puller::default(),
+            front: ChannelFront::default(),
             hold: None,
         }
     }

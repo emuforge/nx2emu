@@ -4,8 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// This is the way with the graphics thread unsplit (`EDEN_NX2_SPLIT=0`), but for the lists that the card writes, which are
-// read as with the split ([`crate::gpu_written_lists`]). `signal_sync` is left out: only the setting
+// This is for both ways, with the graphics thread split ([`crate::split`]) and without. `signal_sync` is left out: only the setting
 // `sync_memory_operations` sets it, which is off.
 
 use std::collections::VecDeque;
@@ -23,6 +22,7 @@ use crate::log;
 use crate::memory_manager::{GPUVAddr, MemoryManager};
 use crate::nx2_fast_draw::{self, Reason};
 use crate::pushbuffer::Entry;
+use crate::split::FrontList;
 use crate::trace;
 
 /// `CommandList`: what was handed in together.
@@ -256,6 +256,16 @@ impl Context<'_> {
                 self.release_fences(false);
             }
         }
+        if let Some(split) = self.shared.split.as_deref_mut() {
+            split.defer(|context| {
+                nx2_fast_draw::break_unsplit(Reason::Call);
+                context.shared.renderer.flush_commands();
+                context.release_fences(false);
+            });
+            split.ring.publish();
+            (self.shared.busy, self.shared.sent) = (true, true);
+            return;
+        }
         nx2_fast_draw::break_unsplit(Reason::Call);
         // `OnCommandListEnd`, after `FlushCommands`. Others start their work when all channels have come to a stop.
         if self.shared.renderer.is_rasterizer() {
@@ -296,7 +306,7 @@ impl Context<'_> {
         }
         // The entry behind it is read again from its start, and what was copied for it is there now.
         if let Some(Hold::List { tick }) = self.channel.hold {
-            if !self.shared.renderer.is_gpu_tick_done(tick) {
+            if !self.is_list_done(tick) {
                 return false;
             }
             self.channel.hold = None;
@@ -355,6 +365,12 @@ impl Context<'_> {
         // Lists are read ahead. Only behind such an entry they have what was written by the work before it.
         if !self.shared.renderer.is_rasterizer() && header.waits() && resume_offset == 0 {
             pusher.newer = if self.shared.busy { self.shared.renderer.newer() } else { Vec::new() };
+        }
+        if let Some(split) = self.shared.split.as_deref_mut()
+            && header.waits()
+            && resume_offset == 0
+        {
+            split.writes.note_sync(split.ring.position());
         }
         if header.conditional() {
             self.shared.unknown("a GPFIFO entry with a condition".into());
@@ -418,7 +434,7 @@ impl Context<'_> {
     }
 
     /// `IsGpuWrittenCommands`.
-    fn is_gpu_written_commands(&mut self, address: GPUVAddr, size: usize) -> bool {
+    pub(crate) fn is_gpu_written_commands(&mut self, address: GPUVAddr, size: usize) -> bool {
         self.shared.renderer.is_rasterizer()
             && self.runs(address, size).into_iter().any(|(place, part)| {
                 self.shared.renderer.may_be_gpu_written(place, part.len() as u64)
@@ -429,6 +445,18 @@ impl Context<'_> {
     /// lists waited.
     fn is_entry_dirty(&mut self, address: GPUVAddr, size: usize) -> bool {
         self.shared.is_in(self.channel.space, address, size, &self.channel.dma_pusher.newer)
+    }
+
+    /// The channel waits for the words of an entry.
+    fn hold_list(&mut self, tick: u64, subindex: usize, resume_offset: usize) {
+        self.channel.hold = Some(Hold::List { tick });
+        // `Shared::finish` waits for it.
+        self.shared.busy = true;
+        if resume_offset == 0 {
+            // `step` counts it again.
+            self.shared.counts.submits -= u64::from(subindex == 0);
+            self.shared.counts.entries -= 1;
+        }
     }
 
     /// The part of `Step` for an entry with words. `false` when the channel waits before its end.
@@ -450,7 +478,9 @@ impl Context<'_> {
         }
 
         // Resume and GPU-written entries need live words, even after a flush cleared dirty state.
-        let gpu_written = self.is_gpu_written_commands(address, size * 4);
+        // The front of the split has the back look for them.
+        let is_front = self.is_front();
+        let gpu_written = !is_front && self.is_gpu_written_commands(address, size * 4);
         let is_rasterizer = self.shared.renderer.is_rasterizer();
         let is_dirty = !is_rasterizer && self.is_entry_dirty(address, size * 4);
         let pusher = &mut self.channel.dma_pusher;
@@ -471,28 +501,32 @@ impl Context<'_> {
                 && !is_dirty
         });
 
-        let is_image_written =
-            is_rasterizer && self.flush_cached_commands(address, size * 4, submitted.is_none());
+        let is_image_written = is_rasterizer
+            && !is_front
+            && self.flush_cached_commands(address, size * 4, submitted.is_none());
         if is_image_written {
             submitted = None;
         }
 
         // `None`: they are in the snapshot.
-        let words = if submitted.is_some() {
+        let words = if is_front {
+            match self.front_list(address, size, submitted.is_some()) {
+                FrontList::Copied => None,
+                FrontList::Words(words) => Some(words),
+                FrontList::Unmapped => Some(Vec::new()),
+                FrontList::Later => {
+                    self.hold_list(0, subindex, resume_offset);
+                    return false;
+                }
+            }
+        } else if submitted.is_some() {
             None
         } else if is_rasterizer && gpu_written && !is_image_written {
             match self.read_gpu_written_commands(address, size) {
                 ListWords::Words(words) => Some(words),
                 ListWords::Unmapped => Some(Vec::new()),
                 ListWords::Later(tick) => {
-                    self.channel.hold = Some(Hold::List { tick });
-                    // `Shared::finish` waits for it.
-                    self.shared.busy = true;
-                    if resume_offset == 0 {
-                        // `step` counts it again.
-                        self.shared.counts.submits -= u64::from(subindex == 0);
-                        self.shared.counts.entries -= 1;
-                    }
+                    self.hold_list(tick, subindex, resume_offset);
                     return false;
                 }
             }
@@ -626,7 +660,9 @@ impl Context<'_> {
         let DmaState { method, subchannel, .. } = self.channel.dma_pusher.dma_state;
         let bound = self.channel.dma_pusher.subchannels[subchannel as usize];
         // Only the 3D engine ends the reuse of draws itself (`reports_fast_draw_breaks`).
-        if !matches!(bound, Subchannel::Engine(Class::Threed) | Subchannel::Unbound) {
+        if !self.is_front()
+            && !matches!(bound, Subchannel::Engine(Class::Threed) | Subchannel::Unbound)
+        {
             nx2_fast_draw::break_unsplit(Reason::OtherEngine);
         }
         match bound {
@@ -654,6 +690,9 @@ impl Context<'_> {
         }
         let Some(class) = self.bound_class(1) else { return };
         let method = method as usize;
+        if self.is_front() && !matches!(class, Class::Threed | Class::Compute) {
+            return self.front_other(class, method, &[argument], usize::from(is_last_call));
+        }
         let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
         match class {
             Class::Threed => {
@@ -682,6 +721,9 @@ impl Context<'_> {
         }
         let Some(class) = self.bound_class(words.len()) else { return };
         let (method, pending) = (method as usize, method_count as usize);
+        if self.is_front() && !matches!(class, Class::Threed | Class::Compute) {
+            return self.front_other(class, method, words, pending);
+        }
         let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
         match class {
             Class::Threed => {

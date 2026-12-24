@@ -296,6 +296,7 @@ impl Space {
 ///
 /// Spaces lead to addresses of the device. One below the end of memory is that place in memory, and the others are those of
 /// sparse regions, which [`Memory::ranges`] has memory for.
+#[derive(Clone)]
 pub struct Memory {
     /// The console's memory.
     pub physical: PhysicalMemory,

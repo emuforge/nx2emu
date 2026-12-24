@@ -12,6 +12,7 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::device_ranges::DeviceMemory;
@@ -82,6 +83,13 @@ pub struct Semaphores {
     regions: Mutex<HashSet<GPUVAddr>>,
     shadow: Mutex<MirrorShadow>,
     waiters: Mutex<Vec<Slot>>,
+    /// Releases that the back of the split gave to the card and that are not in memory yet, by the word's address: the last
+    /// value, and how many there are.
+    promises: Mutex<HashMap<DAddr, (u32, u32)>>,
+    /// Wakes the thread with the channels.
+    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// It was woken, and did not look yet.
+    is_woken: AtomicBool,
 }
 
 fn lock<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -201,11 +209,64 @@ impl Semaphores {
     /// Releases are written in bursts when fences signal, and waiters go on only between command
     /// lists, so an acquire-equal could miss its value. Writes latch the waiters they satisfy.
     pub fn on_write(&self, device_address: DAddr, value: u32) {
-        for slot in lock(&self.waiters).iter_mut() {
-            if slot.address == device_address && matches(slot.operation, slot.value, value) {
-                slot.latched = true;
+        self.latch(device_address, value, |_| true);
+        let mut promises = lock(&self.promises);
+        if let Some((_, count)) = promises.get_mut(&device_address) {
+            *count -= 1;
+            if *count == 0 {
+                promises.remove(&device_address);
             }
         }
+    }
+
+    fn latch(&self, address: DAddr, value: u32, is_meant: impl Fn(u32) -> bool) {
+        let mut has_latched = false;
+        for slot in lock(&self.waiters).iter_mut() {
+            if slot.address == address
+                && !slot.latched
+                && is_meant(slot.operation)
+                && matches(slot.operation, slot.value, value)
+            {
+                (slot.latched, has_latched) = (true, true);
+            }
+        }
+        if has_latched {
+            self.wake();
+        }
+    }
+
+    /// The card writes a value of at least `value` once it has done the work so far. A channel that waits for no more than
+    /// that goes on: its work comes behind the release for the card, too.
+    pub(crate) fn promise(&self, device_address: DAddr, value: u32) {
+        let mut promises = lock(&self.promises);
+        let promise = promises.entry(device_address).or_default();
+        *promise = (value, promise.1 + 1);
+        drop(promises);
+        self.latch(device_address, value, |operation| operation == ACQUIRE_GEQUAL);
+    }
+
+    /// The last value that is promised for a word and not in memory yet.
+    pub(crate) fn promised(&self, device_address: DAddr) -> Option<u32> {
+        lock(&self.promises).get(&device_address).map(|&(value, _)| value)
+    }
+
+    /// Who [`Self::wake`] calls.
+    pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.waker) = Some(waker);
+    }
+
+    /// Something that a channel or a present can wait for is there.
+    pub(crate) fn wake(&self) {
+        if !self.is_woken.swap(true, Ordering::SeqCst)
+            && let Some(waker) = &*lock(&self.waker)
+        {
+            waker();
+        }
+    }
+
+    /// From now on [`Self::wake`] calls again. What came before is seen by whoever looks after this.
+    pub(crate) fn hear(&self) {
+        self.is_woken.store(false, Ordering::SeqCst);
     }
 
     /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:134-137): the word is changed, and nobody is told.
@@ -289,5 +350,21 @@ mod tests {
         assert!(semaphores.latched(1) && !semaphores.latched(2));
         semaphores.remove(1);
         assert!(!semaphores.latched(1));
+    }
+
+    #[test]
+    fn a_promise_is_enough_for_who_waits_for_less_and_goes_with_the_last_write() {
+        let semaphores = Semaphores::default();
+        assert!(semaphores.add(1, 0x40, 5, ACQUIRE_GEQUAL));
+        assert!(semaphores.add(2, 0x40, 7, ACQUIRE_EQUAL));
+        assert!(semaphores.add(3, 0x40, 8, ACQUIRE_GEQUAL));
+        semaphores.promise(0x40, 6);
+        semaphores.promise(0x40, 7);
+        assert_eq!([1, 2, 3].map(|owner| semaphores.latched(owner)), [true, false, false]);
+        assert_eq!(semaphores.promised(0x40), Some(7));
+        semaphores.on_write(0x40, 6);
+        assert_eq!(semaphores.promised(0x40), Some(7));
+        semaphores.on_write(0x40, 7);
+        assert_eq!((semaphores.promised(0x40), semaphores.latched(2)), (None, true));
     }
 }

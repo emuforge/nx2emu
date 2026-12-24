@@ -15,9 +15,13 @@ use crate::nx2_fast_draw::{self, Reason};
 
 impl Context<'_> {
     /// `BindChannel`.
-    fn bind_channel(&mut self) {
-        nx2_fast_draw::break_unsplit(Reason::Call);
+    pub(crate) fn bind_channel(&mut self) {
         let id = self.channel.id;
+        if let Some(split) = self.shared.split.as_deref_mut() {
+            split.ring.select(id);
+            return self.shared.break_fast_draw();
+        }
+        nx2_fast_draw::break_unsplit(Reason::Call);
         if self.shared.renderer.is_rasterizer() && self.shared.bound_channel.replace(id) != Some(id)
         {
             self.with_renderer(Class::Threed, |renderer, state| renderer.bind_channel(id, state));
@@ -32,7 +36,17 @@ impl Context<'_> {
                 Fence { id, value }.reached(self.shared.syncpoints.value(id))
             }
             Some(Hold::Memory { .. }) => self.can_resume_acquire(),
-            Some(Hold::List { tick }) => self.shared.renderer.is_gpu_tick_done(tick),
+            Some(Hold::List { tick }) => self.is_list_done(tick),
+        }
+    }
+}
+
+impl Context<'_> {
+    /// Whether the words of the list that the channel waits for are there.
+    pub(crate) fn is_list_done(&mut self, tick: u64) -> bool {
+        match self.is_front() {
+            true => self.has_front_list(),
+            false => self.shared.renderer.is_gpu_tick_done(tick),
         }
     }
 }
@@ -47,7 +61,9 @@ impl Gpu {
     pub(crate) fn open_with(&mut self, id: i32, space: u32, suspensions: Arc<AtomicU64>) {
         let mut channel = Channel::new(id, space);
         channel.dma_pusher.suspensions = suspensions;
-        if self.shared.renderer.is_rasterizer() {
+        if let Some(split) = &mut self.shared.split {
+            split.ring.defer(move |back| back.gpu.open(id, space));
+        } else if self.shared.renderer.is_rasterizer() {
             Context { shared: &mut self.shared, channel: &mut channel }.with_renderer(
                 Class::Threed,
                 |renderer, state| {
@@ -62,6 +78,9 @@ impl Gpu {
     pub(crate) fn close(&mut self, id: i32) {
         if self.channels.remove(&id).is_some() {
             self.shared.semaphores.remove(id);
+            if let Some(split) = &mut self.shared.split {
+                return split.ring.defer(move |back| back.gpu.close(id));
+            }
             self.shared.renderer.release_channel(id);
             if self.shared.bound_channel == Some(id) {
                 self.shared.bound_channel = None;
@@ -72,6 +91,10 @@ impl Gpu {
     /// `StateAccess::Rebind` (gpu_trace/state.cpp) for each channel: tells the renderer of the constant buffers that a restored
     /// state has bound.
     pub(crate) fn rebind(&mut self) {
+        if let Some(split) = &mut self.shared.split {
+            split.ring.run(|back| back.gpu.rebind());
+            return;
+        }
         if !self.shared.renderer.is_rasterizer() {
             return;
         }

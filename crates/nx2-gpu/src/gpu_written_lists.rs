@@ -5,9 +5,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Lichii does this with its split graphics thread only, and that is its default. Here is one thread, so the renderer has
-// always recorded what came before the list, and the waits for the other half (`WaitForSync`, `WaitForListCopyWriters`) are
-// left out. `TakeGpuWrittenListWords`, which passes the words of some compute macros on unread, is not here yet.
+// Lichii does this with its split graphics thread only, and that is its default. Here it is done where the renderer is, which
+// has recorded what came before the list: without the split, or on its back, which `front_list` in split/front.rs asks. That
+// has the waits for the other half (`WaitForSync`, `WaitForListCopyWriters`). `TakeGpuWrittenListWords`, which passes the words of some compute macros on unread, is not here yet.
 
 use crate::cache_types::CacheType;
 use crate::gpu::Context;

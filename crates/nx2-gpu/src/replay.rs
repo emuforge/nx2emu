@@ -11,7 +11,6 @@ use crate::counters::Counters;
 use crate::gpu::{Channel, Counts, Gpu, Hold};
 use crate::memory_manager::Mapping;
 use crate::null::NullRenderer;
-use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{Layer, SpaceId, SpaceKind};
 use crate::queued::Queue;
 use crate::renderer::Renderer;
@@ -141,13 +140,14 @@ impl Replay {
                     let size = LAYOUTS.get(layout as usize).ok_or("an unknown memory layout")?;
                     // The first renderer goes before the second comes, as both use the same files.
                     let none = NullRenderer::new(shared.memory.physical.clone(), drop);
+                    shared.split = None;
                     shared.renderer = Queue::direct(Box::new(none));
                     self.gpu = Self::gpu(*size, shared.strict, &mut self.renderer);
                 }
                 1
             }
             Record::AddressSpace { id, .. } => {
-                shared.spaces.insert(id, Space::default());
+                self.gpu.add_space(id);
                 2
             }
             Record::Map { space, kind, at, device, size, sparse } => {
@@ -167,14 +167,13 @@ impl Replay {
                 4
             }
             Record::DeviceMap { device, physical, size } => {
-                let space = shared.memory.device.as_mut().expect("a replay has one");
+                shared.catch_up();
                 let address = shared.memory.ranges.map_fixed(device, PAddr(physical), size);
-                space.map(GpuVa(device), address, size, 0);
+                shared.change_device(move |space| space.map(GpuVa(device), address, size, 0));
                 5
             }
             Record::DeviceUnmap { device, size } => {
-                let space = shared.memory.device.as_mut().expect("a replay has one");
-                space.unmap(GpuVa(device), size);
+                shared.change_device(move |space| space.unmap(GpuVa(device), size));
                 6
             }
             Record::Channel { id, space } => {
@@ -200,8 +199,10 @@ impl Replay {
                         blob.len()
                     ));
                 }
+                // What was sent before sees the memory as it was.
+                shared.catch_up();
                 shared.memory.physical.copy_in(PAddr(physical), blob);
-                shared.renderer.invalidate(PAddr(physical), size);
+                shared.with_caches(move |shared| shared.renderer.invalidate(PAddr(physical), size));
                 10
             }
             Record::SnapshotEnd => {
@@ -288,8 +289,10 @@ impl Replay {
             // Images of a recording are at addresses of the device.
             let device = shared.memory.device.as_ref();
             let translate = |layer: &Layer| device?.find(layer.address)?.target.map(PAddr);
-            nx2_fast_draw::break_(Reason::TickWork, 0);
-            shared.renderer.present(layers, fences, &translate);
+            let places = layers.iter().map(translate).collect();
+            shared.present(layers.clone(), fences.clone(), places, || ());
+            // The picture is there when this comes back.
+            shared.catch_up();
             self.waiting.pop_front();
         }
     }

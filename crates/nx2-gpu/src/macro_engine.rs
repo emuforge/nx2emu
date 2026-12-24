@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Left out are the macros of the first Switch, and what only the front of the split graphics thread has
-// (`Maxwell3D::FrontRunMacro`), but for its masks of writes that change nothing (`FrontState::fast_skip_mask`).
+// Left out are the macros of the first Switch. With the graphics thread split, macros run on its front, whose masks of writes
+// that change nothing are here for both ways (`FrontState::fast_skip_mask`).
 
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
@@ -209,7 +209,10 @@ impl Context<'_> {
         }
     }
 
-    fn read_for_macro(&mut self, source: GPUVAddr, count: usize) -> Vec<u32> {
+    pub(crate) fn read_for_macro(&mut self, source: GPUVAddr, count: usize) -> Vec<u32> {
+        if self.is_front() {
+            return self.front_read_for_macro(source, count);
+        }
         let mut bytes = vec![0; count * 4];
         let is_mapped = if self.shared.renderer.is_rasterizer() {
             self.flush_for_macro(source, bytes.len());
@@ -252,7 +255,14 @@ impl Context<'_> {
                 if count > 0 {
                     let words = (ram..ram + count).map(|at| word(data_ram, at));
                     let bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
-                    self.write_block(address, &bytes, Order::List, "a macro");
+                    let size = bytes.len();
+                    let write = move |context: &mut Context<'_>| {
+                        context.write_block(address, &bytes, Order::List, "a macro");
+                    };
+                    match self.is_front() {
+                        true => self.front_defer_write(address, size, write),
+                        false => write(self),
+                    }
                 }
             }
             DMA_REDUCTION => {
@@ -270,14 +280,20 @@ impl Context<'_> {
                         .release(space, address, operand, size, reduction, "a macro");
                 }
                 let size = if is_64 { 8 } else { 4 };
-                self.flush_for_macro(address, size);
-                let mut current = [0; 8];
-                if !self.read_block_unsafe(address, &mut current[..size]) {
-                    self.shared.unknown("a macro reads where nothing is mapped".into());
+                let write = move |context: &mut Context<'_>| {
+                    context.flush_for_macro(address, size);
+                    let mut current = [0; 8];
+                    if !context.read_block_unsafe(address, &mut current[..size]) {
+                        context.shared.unknown("a macro reads where nothing is mapped".into());
+                    }
+                    let current = u64::from_le_bytes(current);
+                    let updated = reduce(way, is_signed, current, operand, is_64).to_le_bytes();
+                    context.write_block(address, &updated[..size], Order::List, "a macro");
+                };
+                match self.is_front() {
+                    true => self.front_defer_write(address, size, write),
+                    false => write(self),
                 }
-                let current = u64::from_le_bytes(current);
-                let updated = reduce(way, is_signed, current, operand, is_64).to_le_bytes();
-                self.write_block(address, &updated[..size], Order::List, "a macro");
             }
             DMA_SYNC => {
                 if let Some(to) = data_ram.get_mut(ram) {

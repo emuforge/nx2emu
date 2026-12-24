@@ -160,7 +160,25 @@ impl Default for Maxwell3D {
 }
 
 impl Maxwell3D {
-    fn process_shadow_ram(&mut self, method: usize, argument: u32) -> u32 {
+    /// Keeps a bind. `false` when it was the same with the same mappings.
+    pub(crate) fn is_new_bind(
+        &mut self,
+        stage: usize,
+        slot: usize,
+        buffer: ConstBufferInfo,
+        map_serial: u64,
+    ) -> bool {
+        let old = &mut self.state.shader_stages[stage].const_buffers[slot];
+        let token = &mut self.bind_tokens[stage][slot];
+        let is_same = old.enabled == buffer.enabled && (!buffer.enabled || *old == buffer);
+        if is_same && *token == map_serial {
+            return false;
+        }
+        (*old, *token) = (buffer, map_serial);
+        true
+    }
+
+    pub(crate) fn process_shadow_ram(&mut self, method: usize, argument: u32) -> u32 {
         let shadow_state = self.shadow_state.reg_array_mut();
         match ShadowRamControl(shadow_state[reg_index::SHADOW_RAM_CONTROL]) {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
@@ -251,17 +269,17 @@ pub(crate) fn bind_stages(words: &mut [u32]) {
     (2..6).for_each(|pipeline| words[0x804 + pipeline * 16] = pipeline as u32 - 1);
 }
 
-const LOAD_MME_INSTRUCTION_PTR: usize = reg_index::LOAD_MME;
-const LOAD_MME_INSTRUCTION: usize = reg_index::LOAD_MME + 1;
-const LOAD_MME_START_ADDRESS: usize = reg_index::LOAD_MME + 3;
-const FALCON_4: usize = reg_index::FALCON + 4;
-const CONST_BUFFER_DATA: usize = reg_index::CONST_BUFFER + 4;
-const CONST_BUFFER_DATA_END: usize = CONST_BUFFER_DATA + NUM_CB_DATA - 1;
-const REPORT_SEMAPHORE_QUERY: usize = reg_index::REPORT_SEMAPHORE + 3;
-const RENDER_ENABLE_MODE: usize = reg_index::RENDER_ENABLE + 2;
+pub(crate) const LOAD_MME_INSTRUCTION_PTR: usize = reg_index::LOAD_MME;
+pub(crate) const LOAD_MME_INSTRUCTION: usize = reg_index::LOAD_MME + 1;
+pub(crate) const LOAD_MME_START_ADDRESS: usize = reg_index::LOAD_MME + 3;
+pub(crate) const FALCON_4: usize = reg_index::FALCON + 4;
+pub(crate) const CONST_BUFFER_DATA: usize = reg_index::CONST_BUFFER + 4;
+pub(crate) const CONST_BUFFER_DATA_END: usize = CONST_BUFFER_DATA + NUM_CB_DATA - 1;
+pub(crate) const REPORT_SEMAPHORE_QUERY: usize = reg_index::REPORT_SEMAPHORE + 3;
+pub(crate) const RENDER_ENABLE_MODE: usize = reg_index::RENDER_ENABLE + 2;
 
 /// `bind_groups[..].raw_config`, by stage.
-const fn bind_group(method: usize) -> Option<usize> {
+pub(crate) const fn bind_group(method: usize) -> Option<usize> {
     match method {
         0x904 | 0x90c | 0x914 | 0x91c | 0x924 => Some((method - 0x904) / 8),
         _ => None,
@@ -372,6 +390,9 @@ impl Context<'_> {
                 "3D method {method:#x} before macro {executing_macro:#x} has its parameters"
             ));
         }
+        if self.is_front() {
+            return self.front_threed(method, method_argument, is_last_call);
+        }
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         let argument = maxwell_3d.process_shadow_ram(method, method_argument);
         // A state register written with the value it holds changes nothing: no dirty flags (they
@@ -400,6 +421,15 @@ impl Context<'_> {
         if method >= MACRO_REGISTERS_START {
             let is_last_call = words.len() == methods_pending;
             return self.maxwell_3d_process_macro(method, words, is_last_call, data_ram);
+        }
+        if self.is_front() {
+            if !self.front_threed_words(method, words, methods_pending) {
+                for (i, &word) in words.iter().enumerate() {
+                    let is_last_call = methods_pending - i <= 1;
+                    self.maxwell_3d_call_method(method, word, is_last_call, data_ram);
+                }
+            }
+            return;
         }
         // As in ProcessDirtyRegisters: the paths below write without it.
         if self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw()
@@ -451,7 +481,7 @@ impl Context<'_> {
             let method = std::mem::take(&mut maxwell_3d.executing_macro);
             let mut parameters = std::mem::take(&mut maxwell_3d.macro_params);
             self.execute_macro(Class::Threed, method, &mut parameters, data_ram);
-            self.draw_deferred(false);
+            self.end_of_macro();
             parameters.clear();
             self.channel.engines.maxwell_3d.macro_params = parameters;
         }
@@ -651,20 +681,16 @@ impl Context<'_> {
         if slot >= MAX_CONST_BUFFERS {
             return; // slot field is 5 bits; the state array holds 18
         }
-        let old = &mut maxwell_3d.state.shader_stages[stage_index].const_buffers[slot];
-        let token = &mut maxwell_3d.bind_tokens[stage_index][slot];
-        let is_same = old.enabled == buffer.enabled && (!buffer.enabled || *old == buffer);
-        if is_same && *token == map_serial {
+        let old = maxwell_3d.state.shader_stages[stage_index].const_buffers[slot];
+        if !maxwell_3d.is_new_bind(stage_index, slot, buffer, map_serial) {
             return;
         }
-        if *old != buffer {
+        if old != buffer {
             nx2_fast_draw::note_bind(stage_index, slot as u32);
         }
-        if !is_same {
+        if old.enabled != buffer.enabled || buffer.enabled && old != buffer {
             maxwell_3d.groups = maxwell_3d.groups | Dirty::CONSTANTS;
         }
-        *old = buffer;
-        *token = map_serial;
         self.with_renderer(Class::Threed, |renderer, state| {
             if buffer.enabled {
                 renderer.bind_graphics_uniform_buffer(

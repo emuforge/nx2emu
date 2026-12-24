@@ -12,14 +12,14 @@ use nx2_gpu::nx2::Semaphores;
 use nx2_gpu::query_cache::types::QueryType;
 use nx2_gpu::{
     Clear, Copy2d, Dispatch, Draw, EngineState, FenceFunction, Frame, GpuQuery, GpuWrittenList,
-    Later, Layer, Query, QueryKind, RasterizerDownloadArea, Renderer, Upcoming,
+    Later, Layer, Query, QueryKind, RasterizerDownloadArea, Renderer, Upcoming, View,
 };
 use nx2_lichii::VulkanRenderer;
 use nx2_types::{Fence, PAddr};
 
 use crate::Times;
 
-/// Told about a renderer. All calls come on the front end's thread.
+/// Told about a renderer. All calls after the first come on the thread that draws.
 pub trait Watcher: Send {
     /// Before anything is drawn.
     fn started(&mut self, _renderer: &VulkanRenderer) {}
@@ -125,6 +125,9 @@ impl Renderer for Watched {
     // What only a renderer after Lichii's needs.
     fn is_rasterizer(&self) -> bool {
         self.renderer.is_rasterizer()
+    }
+    fn view(&self) -> Option<Arc<dyn View>> {
+        self.renderer.view()
     }
     fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {
         self.renderer.set_semaphores(semaphores);

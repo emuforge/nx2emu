@@ -395,7 +395,18 @@ pub enum Upcoming<'a> {
     Launch(&'a Dispatch<'a>),
 }
 
-/// Draws. Called on the front end's thread only.
+/// What the front of the split graphics thread asks of a rasterizer's caches while the back draws. An answer has all that was
+/// drawn before the front knew of it. Pages only ever get into these sets, so `false` is certain, and `true` is not.
+pub trait View: Send + Sync {
+    /// [`Renderer::may_be_gpu_written`].
+    fn may_be_gpu_written(&self, addr: DAddr, size: u64) -> bool;
+    /// Whether an image can be there.
+    fn may_hold_images(&self, addr: DAddr, size: u64) -> bool;
+    /// Whether a report that is not written yet can reach into the range.
+    fn may_hold_reports(&self, addr: DAddr, size: u64) -> bool;
+}
+
+/// Draws. Called on one thread only: the front end's, or the back of its split.
 pub trait Renderer: Send {
     /// Draws with the 3D engine's state.
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>);
@@ -469,6 +480,10 @@ pub trait Renderer: Send {
     /// [`Renderer::newer`] of one.
     fn is_rasterizer(&self) -> bool {
         false
+    }
+    /// For a rasterizer that can be on a thread of its own, with the front end split in two.
+    fn view(&self) -> Option<Arc<dyn View>> {
+        None
     }
     /// The semaphores that releases are mirrored to, and the channels that wait. The query cache of a rasterizer writes with
     /// them (query_cache.h:429-449, 518-538).

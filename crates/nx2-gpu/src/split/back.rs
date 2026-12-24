@@ -1,0 +1,256 @@
+//! The back of the split: does what the front sent, in its order, with the engines and the renderer (`GpuSplit::RunBack`).
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use super::Notes;
+use super::ring::{Back, Batch, Entry, Next};
+use crate::classes::Class;
+use crate::gpu::{Context, Gpu};
+use crate::gpu_written_lists::ListWords;
+use crate::memory_manager::GPUVAddr;
+use crate::nx2_fast_draw::{self, Reason};
+
+/// How long the back sleeps at most while the card has work that somebody waits for: only asking tells that it is done.
+const LOOK_AGAIN: Duration = Duration::from_micros(50);
+
+/// The words of a list, once they are known. `None` in it is that the copy from when the list was handed in is right.
+pub(crate) type ListSlot = Arc<Mutex<Option<Option<ListWords>>>>;
+
+/// A command list that the front waits for.
+pub(crate) struct ListRead {
+    pub channel: i32,
+    pub at: GPUVAddr,
+    /// In words.
+    pub size: usize,
+    /// The front has a copy of its words that is right unless the card or an image wrote them.
+    pub is_copied: bool,
+    pub slot: ListSlot,
+    /// The card copies it until it has reached this.
+    pub tick: Option<u64>,
+}
+
+/// What the back works with.
+pub(crate) struct BackState {
+    pub gpu: Gpu,
+    /// The channel that entries are for.
+    current: i32,
+    lists: Vec<ListRead>,
+    notes: Arc<Mutex<Notes>>,
+    /// Methods are left out once it is set.
+    ending: Arc<AtomicBool>,
+}
+
+impl BackState {
+    pub fn new(gpu: Gpu, notes: Arc<Mutex<Notes>>, ending: Arc<AtomicBool>) -> Self {
+        Self { gpu, current: 0, lists: Vec::new(), notes, ending }
+    }
+
+    pub fn run(mut self, mut ring: Back<Self>) {
+        loop {
+            let has_waits = !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
+            match ring.next(has_waits.then_some(LOOK_AGAIN)) {
+                Next::Batch(mut batch) => {
+                    self.take(&mut batch);
+                    ring.done(batch);
+                }
+                Next::Nothing => {}
+                Next::End => break,
+            }
+            for call in ring.urgent() {
+                call(&mut self);
+            }
+            if self.gpu.shared.renderer.has_pending_fences() {
+                self.gpu.shared.renderer.release_fences(false);
+            }
+            self.read_lists();
+            self.tell();
+        }
+    }
+
+    /// Calls `f` with the channel that entries are for. `None` when there is none.
+    pub fn context<R>(&mut self, f: impl FnOnce(&mut Context<'_>) -> R) -> Option<R> {
+        self.context_of(self.current, f)
+    }
+
+    pub fn context_of<R>(
+        &mut self,
+        channel: i32,
+        f: impl FnOnce(&mut Context<'_>) -> R,
+    ) -> Option<R> {
+        let channel = self.gpu.channels.get_mut(&channel)?;
+        Some(f(&mut Context { shared: &mut self.gpu.shared, channel }))
+    }
+
+    fn take(&mut self, batch: &mut Batch<Self>) {
+        let is_ending = self.ending.load(Ordering::Relaxed);
+        let mut words = &batch.words[..];
+        let mut entries = batch.entries.drain(..);
+        while let Some(entry) = entries.next() {
+            match entry {
+                Entry::Call(f) => f(self),
+                Entry::Channel(id) => {
+                    self.current = id;
+                    self.context(|context| context.bind_channel());
+                }
+                first => {
+                    let Some(channel) = self.gpu.channels.get_mut(&self.current) else {
+                        if let Entry::Multi { count, .. } = first {
+                            words = &words[count as usize..];
+                        }
+                        continue;
+                    };
+                    let mut context = Context { shared: &mut self.gpu.shared, channel };
+                    let mut next = Some(first);
+                    while let Some(entry) = next {
+                        context.do_entry(&entry, &mut words, is_ending);
+                        let is_method =
+                            |entry: &Entry<_>| !matches!(entry, Entry::Call(_) | Entry::Channel(_));
+                        next = match entries.as_slice().first().is_some_and(is_method) {
+                            true => entries.next(),
+                            false => None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes on a list that the front waits for.
+    pub fn read_list(&mut self, read: ListRead) {
+        self.lists.push(read);
+    }
+
+    /// Gives the front the lists whose words are there now.
+    pub fn read_lists(&mut self) {
+        if self.lists.is_empty() {
+            return;
+        }
+        let mut lists = std::mem::take(&mut self.lists);
+        lists.retain_mut(|read| !self.is_read(read));
+        self.lists = lists;
+    }
+
+    fn is_read(&mut self, read: &mut ListRead) -> bool {
+        if let Some(tick) = read.tick
+            && !self.gpu.shared.renderer.is_gpu_tick_done(tick)
+        {
+            return false;
+        }
+        let ListRead { at, size, is_copied, .. } = *read;
+        let words = self.context_of(read.channel, |context| context.read_list(at, size, is_copied));
+        let answer = match words {
+            Some(Some(ListWords::Later(tick))) => {
+                read.tick = Some(tick);
+                return false;
+            }
+            Some(answer) => answer,
+            None => Some(ListWords::Unmapped),
+        };
+        *read.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        self.gpu.shared.semaphores.wake();
+        true
+    }
+
+    /// Lets the front have the counts, and what was not understood.
+    pub fn tell(&mut self) {
+        let shared = &mut self.gpu.shared;
+        let notes = &mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.counts += std::mem::take(&mut shared.counts);
+        for (from, to) in
+            [(&mut shared.unknown, &mut notes.unknown), (&mut shared.missing, &mut notes.missing)]
+        {
+            for (what, count) in std::mem::take(from) {
+                *to.entry(what).or_default() += count;
+            }
+        }
+    }
+
+    /// Waits until the card did all that was sent to it. The front reads its lists then.
+    pub fn finish(&mut self) {
+        self.gpu.shared.busy = true;
+        self.gpu.shared.finish();
+        self.read_lists();
+        self.tell();
+    }
+}
+
+impl Context<'_> {
+    fn do_entry(&mut self, entry: &Entry<BackState>, words: &mut &[u32], is_ending: bool) {
+        match *entry {
+            Entry::Multi { class, method, count, pending } => {
+                let (these, rest) = words.split_at(count as usize);
+                *words = rest;
+                if !is_ending {
+                    self.do_multi_method(class, method.into(), these, pending as usize);
+                }
+            }
+            _ if is_ending => {}
+            Entry::Method { class, method, argument, is_last_call } => {
+                self.do_method(class, method.into(), argument, is_last_call);
+            }
+            Entry::EndOfMacro => self.draw_deferred(false),
+            Entry::Call(_) | Entry::Channel(_) => {}
+        }
+    }
+
+    /// `CallMethod` for the class. Macros and what they keep are the front's.
+    fn do_method(&mut self, class: Class, method: usize, argument: u32, is_last_call: bool) {
+        // Only the 3D engine ends the reuse of draws itself (`reports_fast_draw_breaks`), and the puller's methods do.
+        if !matches!(class, Class::Threed | Class::Channel) {
+            nx2_fast_draw::break_unsplit(Reason::OtherEngine);
+        }
+        match class {
+            Class::Threed => self.maxwell_3d_call_method(method, argument, is_last_call, &mut []),
+            Class::Compute => {
+                self.kepler_compute_call_method(method, argument, is_last_call, &mut []);
+            }
+            Class::Upload => self.kepler_memory_call_method(method, argument, is_last_call),
+            Class::Twod => self.fermi_2d_call_method(method, argument),
+            Class::Copy => self.maxwell_dma_call_method(method, argument),
+            Class::Channel => self.call_puller_method(method, argument, 0),
+        }
+    }
+
+    /// `CallMultiMethod` for the class.
+    fn do_multi_method(&mut self, class: Class, method: usize, words: &[u32], pending: usize) {
+        if class != Class::Threed {
+            nx2_fast_draw::break_unsplit(Reason::OtherEngine);
+        }
+        match class {
+            Class::Threed => self.maxwell_3d_call_multi_method(method, words, pending, &mut []),
+            Class::Compute => {
+                self.kepler_compute_call_multi_method(method, words, pending, &mut []);
+            }
+            Class::Upload => self.kepler_memory_call_multi_method(method, words, pending),
+            Class::Twod => words.iter().for_each(|&word| self.fermi_2d_call_method(method, word)),
+            Class::Copy => {
+                words.iter().for_each(|&word| self.maxwell_dma_call_method(method, word));
+            }
+            Class::Channel => {}
+        }
+    }
+
+    /// The words of a list that the card, an image or a report may have written. `None` when nothing did, and the front's
+    /// copy is right.
+    fn read_list(&mut self, at: GPUVAddr, size: usize, is_copied: bool) -> Option<ListWords> {
+        let is_gpu_written = self.is_gpu_written_commands(at, size * 4);
+        let is_image_written =
+            self.flush_cached_commands(at, size * 4, !is_copied || is_gpu_written);
+        if is_gpu_written && !is_image_written {
+            return Some(self.read_gpu_written_commands(at, size));
+        }
+        if is_copied && !is_image_written {
+            return None;
+        }
+        let mut bytes = vec![0; size * 4];
+        Some(match self.read_block_unsafe(at, &mut bytes) {
+            true => ListWords::Words(crate::trace::words(&bytes)),
+            false => ListWords::Unmapped,
+        })
+    }
+}

@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Left out: `UploadedRange` (engine_upload.cpp:32-46), which only the split's front asks.
+// `UploadedRange` (engine_upload.cpp:32-46) is `uploaded` in split/front.rs.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use bytemuck::{Pod, Zeroable};
@@ -64,7 +64,7 @@ pub struct Registers {
 }
 
 impl Registers {
-    fn of(words: &[u32]) -> Self {
+    pub(crate) fn of(words: &[u32]) -> Self {
         *bytemuck::from_bytes(bytemuck::cast_slice(&words[UPLOAD..UPLOAD + size_of::<Self>() / 4]))
     }
 }

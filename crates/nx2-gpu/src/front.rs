@@ -1,5 +1,5 @@
 //! The front end for a console that runs: the port of the services on one side, and a renderer on the other. One thread
-//! does all of the work.
+//! has the channels. A renderer that is written after Lichii's draws on another one ([`crate::split`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
@@ -21,7 +21,6 @@ use crate::gpu::{Gpu, Shared, Work};
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
-use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
 use crate::present_pacer::{Display, PresentPacer};
 use crate::queued::Queue;
@@ -55,6 +54,8 @@ enum Job {
     After(u32, Call),
     Present(Present),
     Report(Sender<String>),
+    /// Something that is waited for may be there ([`Semaphores::wake`]).
+    Wake,
     /// To have the thread look at [`FrontEnd::ending`].
     End,
 }
@@ -178,6 +179,11 @@ impl FrontEnd {
         let ending = worker.gpu.shared.ending.clone();
         let semaphores = worker.gpu.shared.semaphores.clone();
         let (jobs, work) = channel();
+        let wake = Mutex::new(jobs.clone());
+        semaphores.set_waker(Arc::new(move || {
+            // Without the thread nobody waits.
+            let _ = wake.lock().unwrap_or_else(PoisonError::into_inner).send(Job::Wake);
+        }));
         let thread = std::thread::Builder::new()
             .name("graphics".to_owned())
             .spawn(move || worker.run(&work))
@@ -396,6 +402,26 @@ fn unmap_device(shared: &mut Shared, device: u64, size: u64) {
     shared.memory.ranges.unmap(device, size);
 }
 
+/// `RemapSparseTile`. Unmapping first keeps the reverse map right and invalidates the caches over the tile, whose contents
+/// are now what the game's memory holds there.
+fn remap_tile(
+    shared: &mut Shared,
+    device: u64,
+    size: u64,
+    pieces: Vec<(PAddr, u64)>,
+    publish: bool,
+) {
+    if publish {
+        shared.renderer.flush_region(device, size, CacheType::TEXTURE_CACHE);
+    }
+    unmap_device(shared, device, size);
+    let mut at = device;
+    for (memory, length) in pieces {
+        shared.memory.ranges.map(at, memory, length);
+        at += length;
+    }
+}
+
 struct Worker {
     gpu: Gpu,
     /// When a channel last did something, or a job came while one was held (`last_progress`).
@@ -438,16 +464,18 @@ impl Worker {
                     if look_again.is_some() {
                         self.moved = Instant::now();
                     }
-                    nx2_fast_draw::break_unsplit(Reason::Call);
+                    if matches!(job, Job::Wake) {
+                        self.gpu.shared.semaphores.hear();
+                    } else {
+                        self.gpu.shared.break_fast_draw();
+                    }
                     self.take(job);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             // With each job, too: while they come one after another there is no timeout.
-            if self.gpu.shared.renderer.has_pending_fences() {
-                self.gpu.shared.renderer.release_fences(false);
-            }
+            self.gpu.shared.look_at_fences();
             if self.gpu.run() {
                 self.moved = Instant::now();
             }
@@ -489,7 +517,7 @@ impl Worker {
         let shared = &mut self.gpu.shared;
         match job {
             Job::Create(number, id) => {
-                shared.spaces.insert(number, Space::default());
+                self.gpu.add_space(number);
                 self.spaces.insert(id, number);
             }
             Job::Change(number, mapping) => {
@@ -497,17 +525,7 @@ impl Worker {
                 let _ = shared.change_space(number, mapping);
             }
             Job::Tile(device, size, pieces, publish) => {
-                if publish {
-                    shared.renderer.flush_region(device, size, CacheType::TEXTURE_CACHE);
-                }
-                // `RemapSparseTile`. Unmapping first keeps the reverse map right and invalidates the caches over the tile,
-                // whose contents are now what the game's memory holds there.
-                unmap_device(shared, device, size);
-                let mut at = device;
-                for (memory, length) in pieces {
-                    shared.memory.ranges.map(at, memory, length);
-                    at += length;
-                }
+                shared.with_caches(move |shared| remap_tile(shared, device, size, pieces, publish));
             }
             Job::Release(space, device, size) => {
                 self.afters.push(After { space, last, then: Then::Release(device, size) });
@@ -533,7 +551,7 @@ impl Worker {
                 shared.catch_up();
                 _ = to.send(self.report());
             }
-            Job::End => {}
+            Job::Wake | Job::End => {}
         }
     }
 
@@ -544,14 +562,14 @@ impl Worker {
             |after: &mut After| gpu.oldest(after.space).is_none_or(|oldest| oldest > after.last);
         let ready: Vec<_> = self.afters.extract_if(.., ready).collect();
         for After { space, then, .. } in ready {
-            nx2_fast_draw::break_unsplit(Reason::Call);
+            gpu.shared.break_fast_draw();
             match then {
                 Then::Call(f) => gpu.shared.signal_fence(f),
-                Then::Release(device, size) => {
-                    unmap_device(&mut gpu.shared, device, size);
-                    gpu.shared.memory.ranges.free(device, size);
-                }
-                Then::Destroy => _ = gpu.shared.spaces.remove(&space),
+                Then::Release(device, size) => gpu.shared.with_caches(move |shared| {
+                    unmap_device(shared, device, size);
+                    shared.memory.ranges.free(device, size);
+                }),
+                Then::Destroy => gpu.remove_space(space),
             }
         }
         gpu.shared.submit();
@@ -600,13 +618,16 @@ impl Worker {
             let space = shared.spaces.get(self.spaces.get(&layer.space)?)?;
             shared.memory.find(space, layer.address)?.0
         };
-        nx2_fast_draw::break_(Reason::TickWork, 0);
-        shared.renderer.present(&present.layers, &present.fences, &translate);
+        let places = present.layers.iter().map(translate).collect();
         self.shown += 1;
-        (present.shown)(shown);
-        if let Some(released) = self.released.replace(present.released) {
-            released();
-        }
+        let Present { layers, fences, shown: tell, released, .. } = present;
+        let released = self.released.replace(released);
+        shared.present(layers, fences, places, move || {
+            tell(shown);
+            if let Some(released) = released {
+                released();
+            }
+        });
         true
     }
 

@@ -1,0 +1,147 @@
+//! The graphics thread in two halves (`GpuSplit` of Lichii). The front reads the command lists, runs macros and waits for
+//! semaphores, on the thread that has the channels. The back has the engines as they are for a draw and the renderer, on a
+//! thread of its own.
+//!
+//! Each half has a [`Gpu`] with all channels. The front's engines have the registers as the back's will be when it comes to the
+//! same place in the lists, and its renderer is [`Elsewhere`]. What only a renderer can do is sent to the back.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), the placeholders for words of a list that the card writes
+// (`Nx2ListIndirect`), macros that the back runs (`FrontRunOnBack`), and the view that the front has of compute launches
+// (`front_qmd.h`): the back says what it releases with [`crate::nx2::Semaphores::promise`].
+
+mod back;
+mod elsewhere;
+mod front;
+mod ring;
+mod writes;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+
+pub(crate) use back::{BackState, ListSlot};
+pub(crate) use elsewhere::Elsewhere;
+pub(crate) use front::{ChannelFront, FrontList};
+
+use crate::gpu::{Context, Counts, Gpu};
+use crate::memory_manager::{GPUVAddr, MemoryManager};
+use crate::nx2::Semaphores;
+use crate::port::Syncpoints;
+use crate::queued::Queue;
+use crate::renderer::View;
+use crate::space::Memory;
+use ring::Front;
+use writes::{SemaphoreWrite, Writes};
+
+/// What the back counted, and what it did not understand or does not do yet, with how often.
+#[derive(Default)]
+pub(crate) struct Notes {
+    pub counts: Counts,
+    pub unknown: BTreeMap<String, u64>,
+    pub missing: BTreeMap<String, u64>,
+}
+
+/// Waits for a thread when it goes.
+struct Joined(Option<JoinHandle<()>>);
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        // A panic there was printed.
+        let _ = self.0.take().map(JoinHandle::join);
+    }
+}
+
+/// What an entry that was just sent writes to memory (`GpuSplit::Writes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    /// A place, and how many bytes.
+    At(GPUVAddr, u64),
+    /// A release: where, its size, and its payload when it is known.
+    Semaphore(GPUVAddr, u64, Option<u32>),
+    /// Anywhere, as a draw does.
+    Anywhere,
+    /// Anywhere, command lists included: compute launches and copies.
+    Lists,
+}
+
+/// The front's side of the split.
+pub(crate) struct Split {
+    // The queue goes first, which ends the thread.
+    pub ring: Front<BackState>,
+    _thread: Joined,
+    pub writes: Writes,
+    /// What the front may ask of the renderer's caches itself.
+    pub view: Arc<dyn View>,
+    notes: Arc<Mutex<Notes>>,
+}
+
+impl Drop for Split {
+    fn drop(&mut self) {
+        self.ring.publish();
+    }
+}
+
+impl Split {
+    /// Starts the back.
+    ///
+    /// # Errors
+    /// Gives the renderer back when it has no [`View`].
+    pub fn start(
+        renderer: Queue,
+        memory: Memory,
+        syncpoints: Arc<dyn Syncpoints>,
+        semaphores: Arc<Semaphores>,
+        ending: Arc<AtomicBool>,
+    ) -> Result<Self, Queue> {
+        let Some(view) = renderer.view() else { return Err(renderer) };
+        let notes = Arc::<Mutex<Notes>>::default();
+        let gpu = Gpu::back(memory, syncpoints, renderer, semaphores);
+        let state = BackState::new(gpu, notes.clone(), ending);
+        let (ring, back) = ring::ring();
+        let thread = std::thread::Builder::new()
+            .name("draws".to_owned())
+            .spawn(move || state.run(back))
+            .expect("the system can start a thread");
+        Ok(Self { ring, _thread: Joined(Some(thread)), writes: Writes::default(), view, notes })
+    }
+
+    /// The back does `f` with the channel that the entries before were for.
+    pub fn defer(&mut self, f: impl FnOnce(&mut Context<'_>) + Send + 'static) {
+        self.ring.defer(move |back| _ = back.context(f));
+    }
+
+    /// Notes what the entry before writes. The mappings are those of its channel.
+    pub fn note(&mut self, memory: MemoryManager<'_>, wrote: Wrote) {
+        let position = self.ring.position();
+        match wrote {
+            Wrote::Anywhere => self.writes.note_anywhere(position),
+            Wrote::Lists => self.writes.note_writer(position),
+            Wrote::At(at, size) => {
+                let writes = &mut self.writes;
+                memory.for_each_submapped_device_range(at, size as usize, |place, size| {
+                    writes.note(place, size as u64, position);
+                });
+            }
+            Wrote::Semaphore(at, size, payload) => {
+                self.note(memory, Wrote::At(at, size));
+                if let Some(device) = memory.gpu_to_cpu_address(at) {
+                    let write = SemaphoreWrite { position, payload };
+                    self.writes.note_semaphore(device, write, self.ring.last_run());
+                }
+            }
+        }
+    }
+
+    pub fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// `EDEN_NX2_SPLIT=0`: one thread does all of the work. For comparing the two.
+pub(crate) fn is_wanted() -> bool {
+    !std::env::var("EDEN_NX2_SPLIT").is_ok_and(|value| value == "0")
+}

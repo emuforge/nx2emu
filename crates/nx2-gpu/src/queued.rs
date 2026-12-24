@@ -31,7 +31,7 @@ use crate::port::Layer;
 use crate::query_cache::types::QueryType;
 use crate::renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, GpuQuery, GpuWrittenList,
-    Later, Query, QueryKind, Renderer, Upcoming,
+    Later, Query, QueryKind, Renderer, Upcoming, View,
 };
 use crate::space::{Change, Memory, Space};
 use crate::state::{Bound, Constants, GpuMemory, RootTables, SLOTS, Source, State};
@@ -614,8 +614,9 @@ enum Way {
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
 ///
-/// One that is written after Lichii's rasterizer is always called directly, as in Lichii without its split thread.
-pub struct Queue(Way, Arc<AtomicBool>, bool);
+/// One that is written after Lichii's rasterizer is always called directly. [`crate::gpu::Gpu::new`] can split the front end for
+/// it: then this is on the back.
+pub struct Queue(Way, Arc<AtomicBool>, bool, bool);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
@@ -631,11 +632,11 @@ impl Queue {
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
         let is_rasterizer = renderer.is_rasterizer();
-        Self(Way::Direct(renderer, Box::default()), Arc::default(), is_rasterizer)
+        Self(Way::Direct(renderer, Box::default()), Arc::default(), is_rasterizer, false)
     }
 
     /// Starts a thread for the renderer, unless [`Renderer::is_rasterizer`] is true. It ends, with all work done, when this is
-    /// dropped, but for [`Queue::ending`].
+    /// dropped, but for [`Queue::ending`]. One for which it is true gets a thread with [`crate::gpu::Gpu::new`].
     #[must_use]
     pub fn with_thread(
         renderer: Box<dyn Renderer>,
@@ -643,11 +644,25 @@ impl Queue {
         ranges: Arc<DeviceRanges>,
     ) -> Self {
         if renderer.is_rasterizer() {
-            return Self::direct(renderer);
+            return Self(Way::Direct(renderer, Box::default()), Arc::default(), true, true);
         }
         let memory = Memory { physical, device: None, ranges, sparse_regions: Arc::default() };
         let ending = Arc::<AtomicBool>::default();
-        Self(Way::Thread(Box::new(Thread::new(renderer, memory, ending.clone()))), ending, false)
+        let thread = Thread::new(renderer, memory, ending.clone());
+        Self(Way::Thread(Box::new(thread)), ending, false, false)
+    }
+
+    /// Whether [`crate::gpu::Gpu::new`] may split the front end for it.
+    pub(crate) const fn may_be_split(&self) -> bool {
+        self.3
+    }
+
+    /// [`Renderer::view`].
+    pub(crate) fn view(&self) -> Option<Arc<dyn View>> {
+        match &self.0 {
+            Way::Direct(renderer, _) => renderer.view(),
+            Way::Thread(_) => None,
+        }
     }
 
     /// [`Renderer::is_rasterizer`].
@@ -760,6 +775,12 @@ impl Queue {
             thread.push(Command::Submit);
             thread.send();
         });
+    }
+
+    pub(crate) fn kick_pending_fences(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.kick_pending_fences();
+        }
     }
 
     pub(crate) fn has_pending_fences(&self) -> bool {

@@ -328,13 +328,13 @@ impl KeplerCompute {
     }
 }
 
-const EXEC_UPLOAD: usize = 0x6c;
-const DATA_UPLOAD: usize = 0x6d;
+pub(crate) const EXEC_UPLOAD: usize = 0x6c;
+pub(crate) const DATA_UPLOAD: usize = 0x6d;
 const LOAD_MME_INSTRUCTION_PTR: usize = 0x45;
 const LOAD_MME_INSTRUCTION: usize = 0x46;
 const LOAD_MME_START_ADDRESS_PTR: usize = 0x47;
 const LOAD_MME_START_ADDRESS: usize = 0x48;
-const REPORT_SEMAPHORE_D: usize = 0x6c3;
+pub(crate) const REPORT_SEMAPHORE_D: usize = 0x6c3;
 /// The last word of a QMD in the list, `LOAD_INLINE_QMD_DATA(63)`.
 const INLINE_QMD_END: usize = 0x107;
 const INLINE_QMD: usize = 0xc8;
@@ -342,6 +342,21 @@ const SEND_PCAS_A: usize = 0xad;
 const SEND_PCAS_B: usize = 0xae;
 const SEND_SIGNALING_PCAS_B: usize = 0xaf;
 const SEND_SIGNALING_PCAS2_B: usize = 0xb0;
+
+/// Whether a method can start launches, or release what they do.
+pub(crate) const fn is_launch(method: usize, argument: u32) -> bool {
+    match method {
+        INLINE_QMD_END => true,
+        SEND_SIGNALING_PCAS_B => argument & 2 != 0,
+        SEND_SIGNALING_PCAS2_B => argument & 15 > 1,
+        _ => false,
+    }
+}
+
+/// A method that only sets its register, for [`Context::named`].
+pub(crate) const fn is_plain(method: usize) -> bool {
+    !matches!(method, SEND_PCAS_B | SEND_SIGNALING_PCAS_B | SEND_SIGNALING_PCAS2_B)
+}
 
 impl Context<'_> {
     /// `KeplerCompute::CallMethod`.
@@ -357,6 +372,10 @@ impl Context<'_> {
         }
         if method >= MACRO_REGISTERS_START {
             return self.kepler_compute_process_macro(method, argument, is_last_call, data_ram);
+        }
+        if self.is_front() && !(LOAD_MME_INSTRUCTION_PTR..=LOAD_MME_START_ADDRESS).contains(&method)
+        {
+            return self.front_compute(method, argument, is_last_call);
         }
         let compute = &mut self.channel.engines.kepler_compute;
         compute.native_registers[method] = argument;
@@ -412,6 +431,9 @@ impl Context<'_> {
         data_ram: &mut [u32],
     ) {
         let Some(&last) = words.last() else { return };
+        if self.is_front() && self.front_compute_words(method, words, methods_pending) {
+            return;
+        }
         let compute = &mut self.channel.engines.kepler_compute;
         if method == DATA_UPLOAD && compute.upload_state.can_fast_linear_batch(&compute.regs.upload)
         {
@@ -501,6 +523,10 @@ impl Context<'_> {
             device_address: device,
             gpu_address: address,
         };
+        // The larger of the two: at least the payload.
+        if is_noted && (operation, is_signed) == (2, false) {
+            self.promise(address, payload);
+        }
         let semaphores = self.shared.semaphores.clone();
         let combine = move |current| reduce_semaphore(operation, is_signed, current, payload);
         self.shared.signal_fence(Box::new(move || match is_noted {
