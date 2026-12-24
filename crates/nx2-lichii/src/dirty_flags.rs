@@ -116,13 +116,7 @@ pub fn fill_block(table: &mut Table, begin: usize, num: usize, dirty_index: u8) 
 }
 
 /// `FillBlock` over both tables.
-pub fn fill_block_tables(
-    tables: &mut Tables,
-    begin: usize,
-    num: usize,
-    index_a: u8,
-    index_b: u8,
-) {
+pub fn fill_block_tables(tables: &mut Tables, begin: usize, num: usize, index_a: u8, index_b: u8) {
     fill_block(&mut tables[0], begin, num, index_a);
     fill_block(&mut tables[1], begin, num, index_b);
 }

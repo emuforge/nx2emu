@@ -315,10 +315,7 @@ fn pause_host_conditional_rendering(hcr: &mut HcrSegment, scheduler: &mut Schedu
 }
 
 fn buffer_ci(size: vk::DeviceSize, usage: vk::BufferUsageFlags) -> vk::BufferCreateInfo<'static> {
-    vk::BufferCreateInfo::default()
-        .size(size)
-        .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+    vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE)
 }
 
 fn memory_barrier(
@@ -395,7 +392,8 @@ impl SamplesQueryBank {
             });
         } else {
             scheduler.request_outside_render_pass_operation_context();
-            scheduler.record(move |cmdbuf| cmdbuf.reset_query_pool(pool, 0, Self::BANK_SIZE as u32));
+            scheduler
+                .record(move |cmdbuf| cmdbuf.reset_query_pool(pool, 0, Self::BANK_SIZE as u32));
         }
         self.host_results.fill(0);
         self.next_bank = 0;
@@ -578,9 +576,10 @@ impl SamplesStreamer {
             context.descriptor_pool,
             context.compute_pass_descriptor_queue,
         );
-        let accumulation_buffer = context
-            .memory_allocator
-            .create_buffer(&buffer_ci(8, vk::BufferUsageFlags::STORAGE_BUFFER), MemoryUsage::DeviceLocal);
+        let accumulation_buffer = context.memory_allocator.create_buffer(
+            &buffer_ci(8, vk::BufferUsageFlags::STORAGE_BUFFER),
+            MemoryUsage::DeviceLocal,
+        );
         let mut base = SimpleStreamer::new(id);
         base.state.tracks_counter_state = true;
         Self {
@@ -653,7 +652,8 @@ impl SamplesStreamer {
         for &q in queries {
             let query = self.base.slot_queries[q];
             self.bank_pool.for_each_bank_of(&query, |bank, start, amount| {
-                let current_pair = indexer.entry(bank.get_index()).or_insert((usize::MAX, usize::MIN));
+                let current_pair =
+                    indexer.entry(bank.get_index()).or_insert((usize::MAX, usize::MIN));
                 current_pair.0 = current_pair.0.min(start);
                 current_pair.1 = current_pair.1.max(amount + start);
             });
@@ -1366,9 +1366,9 @@ impl TFBCounterStreamer {
         let Some(maxwell3d) = context.maxwell3d else { return };
         tfb.buffers_count = 0;
         self.out_topology = maxwell3d.draw_manager.draw_state.topology;
-        self.patch_vertices = maxwell3d.regs().patch_vertices.max(1);
+        self.patch_vertices = maxwell3d.regs.patch_vertices.max(1);
         if self.out_topology == PrimitiveTopology::Patches {
-            match maxwell3d.regs().tessellation.params.output_primitives() {
+            match maxwell3d.regs.tessellation.params.output_primitives() {
                 OutputPrimitives::Points => self.out_topology = PrimitiveTopology::Points,
                 OutputPrimitives::Lines => self.out_topology = PrimitiveTopology::LineStrip,
                 OutputPrimitives::Triangles_CW | OutputPrimitives::Triangles_CCW => {
@@ -1378,12 +1378,12 @@ impl TFBCounterStreamer {
             }
         }
         for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
-            let buffer = maxwell3d.regs().transform_feedback.buffers[i];
+            let buffer = maxwell3d.regs.transform_feedback.buffers[i];
             if buffer.enable == 0 {
                 continue;
             }
             tfb.buffers_count = tfb.buffers_count.max(i + 1);
-            let control = maxwell3d.regs().transform_feedback.controls[i];
+            let control = maxwell3d.regs.transform_feedback.controls[i];
             let stream = control.stream as usize;
             if stream >= self.last_queries_stride.len() {
                 log_warning!("TransformFeedback stream {stream} out of range");
@@ -1501,11 +1501,13 @@ impl StreamerInterface for TFBCounterStreamer {
                 continue;
             }
             query.flags |= QueryFlagBits::IS_HOST_SYNCED;
-            sync_values_stash.entry(query.start_bank_id as usize).or_default().push(HostSyncValues {
-                address: query.guest_address,
-                size: TFBQueryBank::QUERY_SIZE,
-                offset: query.start_slot * TFBQueryBank::QUERY_SIZE,
-            });
+            sync_values_stash.entry(query.start_bank_id as usize).or_default().push(
+                HostSyncValues {
+                    address: query.guest_address,
+                    size: TFBQueryBank::QUERY_SIZE,
+                    offset: query.start_slot * TFBQueryBank::QUERY_SIZE,
+                },
+            );
         }
         for (bank_id, values) in sync_values_stash {
             let buffer = self.bank_pool.get_bank(bank_id).get_buffer();
@@ -1745,7 +1747,8 @@ impl StreamerInterface for PrimitivesSucceeded<'_> {
         subreport_: Option<u32>,
     ) -> usize {
         // C++ builds the query without the address and sets it after.
-        let index = self.streamer.base.build_query(PrimitivesQueryBase::new(has_timestamp, address));
+        let index =
+            self.streamer.base.build_query(PrimitivesQueryBase::new(has_timestamp, address));
         let new_query = &mut self.streamer.base.slot_queries[index];
         let Some(subreport) = subreport_.map(|subreport| subreport as usize) else {
             new_query.flags |= QueryFlagBits::IS_FINAL_VALUE_SYNCED;
@@ -1773,12 +1776,12 @@ impl StreamerInterface for PrimitivesSucceeded<'_> {
             }
             new_query.stride = 1;
             if let Some(maxwell3d) = context.maxwell3d {
-                new_query.patch_vertices = maxwell3d.regs().patch_vertices.max(1);
+                new_query.patch_vertices = maxwell3d.regs.patch_vertices.max(1);
                 for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
-                    if maxwell3d.regs().transform_feedback.buffers[i].enable == 0 {
+                    if maxwell3d.regs.transform_feedback.buffers[i].enable == 0 {
                         continue;
                     }
-                    let control = maxwell3d.regs().transform_feedback.controls[i];
+                    let control = maxwell3d.regs.transform_feedback.controls[i];
                     if control.stream as usize != subreport {
                         continue;
                     }
@@ -2060,7 +2063,7 @@ impl QueryCacheRuntime {
             return;
         }
         let (gpu, mode) = context.maxwell3d.map_or((0, 0), |engine| {
-            let render_enable = &engine.regs().render_enable;
+            let render_enable = &engine.regs.render_enable;
             (render_enable.address(), render_enable.mode.0)
         });
         let hcr_is_set = self.is_host_conditional_rendering_set();
@@ -2126,8 +2129,8 @@ impl QueryCacheRuntime {
         let mut is_in_bc = [false; 2];
         let mut is_in_ac = [false; 2];
         for i in 0..2 {
-            is_in_bc[i] = !is_in_qc[i]
-                && context.buffer_cache.is_region_gpu_modified(objects[i].address, 8);
+            is_in_bc[i] =
+                !is_in_qc[i] && context.buffer_cache.is_region_gpu_modified(objects[i].address, 8);
             is_in_ac[i] = is_in_qc[i] || is_in_bc[i];
         }
 
@@ -2151,11 +2154,14 @@ impl QueryCacheRuntime {
         }
 
         for i in 0..2 {
-            let is_null =
-                !is_in_ac[i] && context.device_memory.read_u64(objects[i].address) == 0;
+            let is_null = !is_in_ac[i] && context.device_memory.read_u64(objects[i].address) == 0;
             if is_null {
                 let j = (i + 1) % 2;
-                self.host_conditional_rendering_compare_value_impl(context, objects[j], equal_check);
+                self.host_conditional_rendering_compare_value_impl(
+                    context,
+                    objects[j],
+                    equal_check,
+                );
                 trace(self, context, if i == 0 { "initial-zero" } else { "current-zero" }, true);
                 return true;
             }
@@ -2311,23 +2317,20 @@ impl ValueSync {
             let little_cache = &self.little_cache;
             let buffers_to_upload_to = &mut self.buffers_to_upload_to;
             let (buffer_cache, mut runtime) = context.buffers();
-            buffer_cache.buffer_operations(
-                &mut runtime,
-                |buffer_cache, runtime| {
-                    buffers_to_upload_to.clear();
-                    for pair in little_cache {
-                        let (buffer, offset) = buffer_cache.obtain_cpu_buffer(
-                            runtime,
-                            pair.0,
-                            (pair.1 - pair.0) as u32,
-                            ObtainBufferSynchronize::FullSynchronize,
-                            ObtainBufferOperation::DoNothing,
-                        );
-                        buffers_to_upload_to
-                            .push((buffer_cache.get_buffer(buffer).handle(), u64::from(offset)));
-                    }
-                },
-            );
+            buffer_cache.buffer_operations(&mut runtime, |buffer_cache, runtime| {
+                buffers_to_upload_to.clear();
+                for pair in little_cache {
+                    let (buffer, offset) = buffer_cache.obtain_cpu_buffer(
+                        runtime,
+                        pair.0,
+                        (pair.1 - pair.0) as u32,
+                        ObtainBufferSynchronize::FullSynchronize,
+                        ObtainBufferOperation::DoNothing,
+                    );
+                    buffers_to_upload_to
+                        .push((buffer_cache.get_buffer(buffer).handle(), u64::from(offset)));
+                }
+            });
             // The copies below are GPU writes the buffer cache doesn't record: reads taken before
             // them must not keep the bytes they downloaded as the newest.
             for value in values {

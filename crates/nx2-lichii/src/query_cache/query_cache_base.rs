@@ -166,7 +166,8 @@ impl QueryCacheBase {
 
     /// The pages and slots of 16 bytes that a report at `addr` reaches.
     fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
-        let slot = |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
+        let slot =
+            |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
         let (first, second) = (slot(addr), slot(addr + 15));
         [Some(first), (first != second).then_some(second)]
     }

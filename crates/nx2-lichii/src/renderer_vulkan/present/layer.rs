@@ -231,8 +231,7 @@ impl Layer {
     }
 
     fn set_matrix_data(&self, data: &mut PresentPushConstants, layout: &FramebufferLayout) {
-        data.modelview_matrix =
-            make_orthographic_matrix(layout.width as f32, layout.height as f32);
+        data.modelview_matrix = make_orthographic_matrix(layout.width as f32, layout.height as f32);
     }
 
     fn set_vertex_data(

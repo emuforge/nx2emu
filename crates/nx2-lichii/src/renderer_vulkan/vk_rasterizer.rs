@@ -16,16 +16,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use nx2_gpu::EngineState;
-use nx2_gpu::engines::kepler_compute::KeplerCompute;
 use nx2_gpu::engines::draw_manager;
+use nx2_gpu::engines::kepler_compute::KeplerCompute;
 use nx2_gpu::engines::maxwell_3d::regs::{self as maxwell, Regs};
 use nx2_gpu::engines::maxwell_3d::{
-    MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, NUM_REGS,
-    NUM_RENDER_TARGETS, NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES,
-    NUM_VIEWPORTS,
+    MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, NUM_REGS, NUM_RENDER_TARGETS,
+    NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES, NUM_VIEWPORTS,
 };
+use nx2_gpu::{EngineState, SparseRegions};
 
+use crate::buffer_cache::buffer_cache_base::BufferCache;
 use crate::buffer_cache::buffer_cache_base::{
     Nx2ListRead, ObtainBufferOperation, ObtainBufferSynchronize,
 };
@@ -36,26 +36,24 @@ use crate::buffer_cache::nx2::{
 };
 use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
 use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
-use crate::buffer_cache::gpu_memory;
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::alignment::{align_down, align_up};
 use crate::dirty_flags::{self as common_dirty, Flags};
 use crate::fermi_2d as fermi;
+use crate::framebuffer_config::FramebufferConfig;
 use crate::maxwell_dma as dma;
+use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::rasterizer_interface::{
-    DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation,
-    OperationList, RasterizerDownloadArea,
+    DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation, OperationList, RasterizerDownloadArea,
 };
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
-use crate::renderer_vulkan::{maxwell_to_vk, vk_buffer_cache, vk_texture_cache};
-use crate::buffer_cache::buffer_cache_base::BufferCache;
 use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
-use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
 use crate::renderer_vulkan::vk_compute_pipeline::{BindCommand, ComputePipeline, ConfigureResult};
 use crate::renderer_vulkan::vk_depth_stencil_download::is_d24s8_dma_layout;
+use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
 use crate::renderer_vulkan::vk_fence_manager::FenceManager;
 use crate::renderer_vulkan::vk_graphics_pipeline::{
     DeltaBlocker, GraphicsPipeline, MeshEmulationChunk, MeshEmulationChunks,
@@ -70,14 +68,14 @@ use crate::renderer_vulkan::vk_texture_cache::{ByteAddressedShadow, TextureCache
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorBufferRing, GuestDescriptorQueue,
 };
+use crate::renderer_vulkan::{maxwell_to_vk, vk_buffer_cache, vk_texture_cache};
 use crate::shader_environment::shader_info::{TextureType, spirv};
 use crate::surface;
 use crate::texture_cache::attachmentless_render_area::scale_scissor_coordinate;
 use crate::texture_cache::clear_targets::{clear_covers_target, render_area_covers_target};
-use crate::texture_cache::texture_cache_base::TextureCache;
+use crate::texture_cache::texture_cache_base::{RasterizerFlush, TextureCache};
 use crate::texture_cache::types::{Extent3D, NULL_IMAGE_ID};
 use crate::texture_cache::util as texture_util;
-use crate::framebuffer_config::FramebufferConfig;
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
 use crate::vulkan_common::vulkan_wrapper::{
@@ -89,7 +87,117 @@ use crate::vulkan_common::vulkan_wrapper::{
 pub struct ChannelInfo<'a> {
     pub maxwell3d: &'a mut Maxwell3D,
     pub kepler_compute: &'a mut KeplerCompute,
-    pub gpu_memory: &'a mut dyn EngineState,
+    pub gpu_memory: &'a MemoryManager,
+    /// The front end's side of the memory manager, for what `FlushCaching` takes out of it.
+    pub front: &'a mut dyn EngineState,
+    /// The query cache, while a pipeline has the channel: what its texture runtime flushes with ([`CachesFlush`]).
+    pub queries: Option<QueryFlush<'a>>,
+}
+
+/// The query cache with what only it reaches, for [`CachesFlush`].
+pub struct QueryFlush<'a> {
+    pub gpu: &'a Gpu,
+    pub device_memory: &'a MaxwellDeviceMemoryManager,
+    pub device: &'a Arc<Device>,
+    pub query_cache: &'a mut QueryCache,
+    pub query_cache_runtime: &'a mut QueryCacheRuntime,
+    pub uncommitted_operations: &'a mut OperationList,
+    pub accumulated_invalidations: &'a mut Vec<(DAddr, usize)>,
+}
+
+/// `RasterizerVulkan::FlushRegion` for a read of guest memory in the middle of the texture cache's work, which holds the
+/// scheduler and the pools and lends them here. The texture cache never asks for its own images.
+///
+/// The writes of the guest's cores stay collected until the next command, as the texture cache would have to take them:
+/// a download does not write over them (`BufferCache::write_downloaded_memory`).
+pub struct CachesFlush<'a, 'q> {
+    pub buffer_cache: &'a mut BufferCache,
+    pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
+    pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
+    pub queries: Option<&'a mut QueryFlush<'q>>,
+}
+
+impl RasterizerFlush for CachesFlush<'_, '_> {
+    fn flush_region(
+        &mut self,
+        runtime: &mut vk_texture_cache::Runtime<'_>,
+        addr: DAddr,
+        size: usize,
+        which: CacheType,
+    ) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        debug_assert!(!which.contains(CacheType::TEXTURE_CACHE));
+        macro_rules! buffer_runtime {
+            () => {
+                vk_buffer_cache::Runtime {
+                    this: &mut *self.buffer_cache_runtime,
+                    memory_allocator: runtime.memory_allocator,
+                    scheduler: &mut *runtime.scheduler,
+                    state_tracker: &mut *runtime.state_tracker,
+                    staging_pool: &mut *runtime.staging_pool,
+                    guest_descriptor_queue: &mut *self.guest_descriptor_queue,
+                    compute_pass_descriptor_queue: &mut *runtime.compute_pass_descriptor_queue,
+                    descriptor_pool: &mut *runtime.descriptor_pool,
+                }
+            };
+        }
+        if which.contains(CacheType::BUFFER_CACHE) {
+            // A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect).
+            let landed = self.buffer_cache_runtime.nx2_slots().land_range(
+                &mut *runtime.scheduler,
+                &mut *runtime.state_tracker,
+                addr,
+                size as u64,
+                OwedReader::Flush,
+            );
+            for (address, value, real) in landed {
+                let device_memory = self.buffer_cache.device_memory().clone();
+                if land_owed_word(&device_memory, address, value, real) {
+                    self.buffer_cache.claim_cpu_writes(&[(address, 4)]);
+                    self.buffer_cache.write_memory(
+                        &mut buffer_runtime!(),
+                        address,
+                        4,
+                        true,
+                        true,
+                        false,
+                    );
+                    // The other caches learn of it with the next command's flush_caching.
+                    if let Some(queries) = &mut self.queries {
+                        queries.accumulated_invalidations.push((address, 4));
+                    }
+                }
+            }
+            self.buffer_cache.download_memory(&mut buffer_runtime!(), addr, size as u64);
+        }
+        if which.contains(CacheType::QUERY_CACHE)
+            && let Some(queries) = &mut self.queries
+        {
+            let mut context = QueryContext {
+                device_memory: queries.device_memory,
+                buffer_cache: &mut *self.buffer_cache,
+                buffer_cache_runtime: &mut *self.buffer_cache_runtime,
+                device: queries.device,
+                memory_allocator: runtime.memory_allocator,
+                state_tracker: &mut *runtime.state_tracker,
+                scheduler: &mut *runtime.scheduler,
+                staging_pool: &mut *runtime.staging_pool,
+                guest_descriptor_queue: &mut *self.guest_descriptor_queue,
+                compute_pass_descriptor_queue: &mut *runtime.compute_pass_descriptor_queue,
+                descriptor_pool: &mut *runtime.descriptor_pool,
+                gpu: queries.gpu,
+                maxwell3d: None,
+                uncommitted_operations: &mut *queries.uncommitted_operations,
+            };
+            let (cache, runtime) = (&mut *queries.query_cache, &mut *queries.query_cache_runtime);
+            if cache.flush_region(runtime, &mut context, addr, size) {
+                // The rasterizer's release_fences runs whole fences, which need the texture cache.
+                cache.land_async_flushes(runtime, &mut context);
+            }
+        }
+    }
 }
 
 /// The runtimes together with what their C++ classes have references to.
@@ -108,6 +216,33 @@ macro_rules! buffer_runtime {
     };
 }
 
+macro_rules! query_flush {
+    ($self:expr) => {
+        QueryFlush {
+            gpu: &$self.gpu,
+            device_memory: &$self.device_memory,
+            device: &$self.device,
+            query_cache: &mut $self.query_cache,
+            query_cache_runtime: &mut $self.query_cache_runtime,
+            uncommitted_operations: &mut $self.fence_manager.uncommitted_operations,
+            accumulated_invalidations: &mut $self.accumulated_invalidations,
+        }
+    };
+}
+
+/// A channel with the query cache, for a pipeline.
+macro_rules! with_queries {
+    ($self:expr, $channel:expr) => {
+        ChannelInfo {
+            maxwell3d: &mut *$channel.maxwell3d,
+            kepler_compute: &mut *$channel.kepler_compute,
+            gpu_memory: $channel.gpu_memory,
+            front: &mut *$channel.front,
+            queries: Some(query_flush!($self)),
+        }
+    };
+}
+
 macro_rules! texture_runtime {
     ($self:expr) => {
         vk_texture_cache::Runtime {
@@ -120,6 +255,12 @@ macro_rules! texture_runtime {
             render_pass_cache: &mut $self.render_pass_cache,
             descriptor_pool: &mut $self.descriptor_pool,
             compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+            flush: Some(&mut CachesFlush {
+                buffer_cache: &mut $self.buffer_cache,
+                buffer_cache_runtime: &mut $self.buffer_cache_runtime,
+                guest_descriptor_queue: &mut $self.guest_descriptor_queue,
+                queries: Some(&mut query_flush!($self)),
+            }),
         }
     };
 }
@@ -157,7 +298,7 @@ macro_rules! pipelines {
             &mut $self.compute_pass_descriptor_queue,
             &mut $self.descriptor_buffer_ring,
             &mut $self.render_pass_cache,
-            $channel
+            &mut with_queries!($self, $channel)
             $(, $argument)*
         )
     };
@@ -227,7 +368,10 @@ pub fn get_framebuffer_clear_layers(
         return FramebufferClearLayers::default();
     }
     let count = layer_count.min(framebuffer_layers - base_layer);
-    FramebufferClearLayers { count, covers_all_layers: base_layer == 0 && count == framebuffer_layers }
+    FramebufferClearLayers {
+        count,
+        covers_all_layers: base_layer == 0 && count == framebuffer_layers,
+    }
 }
 
 /// `mesh_fallback.h`
@@ -351,7 +495,7 @@ fn vertex_input_stride_changed(
 /// range in address order, covering all of it, and returns true. The parts are each mapped,
 /// device-contiguous run, and each unmapped or reserved gap between them.
 pub fn split_inline_write(
-    memory: &dyn EngineState,
+    memory: &MemoryManager,
     address: GPUVAddr,
     data: &[u8],
     mut piece: impl FnMut(GPUVAddr, &[u8]),
@@ -365,33 +509,28 @@ pub fn split_inline_write(
     if size > !0 - address {
         return false;
     }
-    if gpu_memory::max_continuous_range(memory, address, data.len()) == data.len() {
+    if memory.is_continuous_range(address, data.len()) {
         return false;
     }
-    // `GetSubmappedRange`: the runs in address order, walked instead of listed first.
-    let mut offset = 0;
-    while offset < size {
-        let at = nx2_types::GpuVa(address + offset);
-        let length = match memory.translate(at) {
-            Some((_, bytes)) => gpu_memory::max_continuous_range(
-                memory,
-                at.0,
-                (size - offset) as usize,
-            )
-            .max(bytes.clamp(1, size - offset) as usize) as u64,
-            None => {
-                let mut gap = 0;
-                while offset + gap < size
-                    && memory.translate(nx2_types::GpuVa(at.0 + gap)).is_none()
-                {
-                    gap += memory.gap(nx2_types::GpuVa(at.0 + gap)).max(1);
-                }
-                gap
-            }
+    let end = address + size;
+    let mut cursor = address;
+    let mut emit = |from: GPUVAddr, to: GPUVAddr| {
+        piece(from, &data[(from - address) as usize..(to - address) as usize]);
+    };
+    for (run_address, run_size) in memory.get_submapped_range(address, data.len()) {
+        // The runs come in address order inside the range; skip anything that does not.
+        if run_address < cursor || run_address >= end {
+            continue;
         }
-        .min(size - offset);
-        piece(at.0, &data[offset as usize..(offset + length) as usize]);
-        offset += length;
+        let run_end = run_address + (run_size as u64).min(end - run_address);
+        if run_address > cursor {
+            emit(cursor, run_address);
+        }
+        emit(run_address, run_end);
+        cursor = run_end;
+    }
+    if cursor < end {
+        emit(cursor, end);
     }
     true
 }
@@ -550,7 +689,11 @@ fn make_draw_params(
     let mut params = DrawParams {
         base_instance: draw_state.base_instance,
         num_instances,
-        base_vertex: if is_indexed { draw_state.base_index } else { draw_state.vertex_buffer.first },
+        base_vertex: if is_indexed {
+            draw_state.base_index
+        } else {
+            draw_state.vertex_buffer.first
+        },
         num_vertices: if is_indexed {
             draw_state.index_buffer.count
         } else {
@@ -1115,6 +1258,7 @@ impl RasterizerVulkan {
         memory_allocator: Arc<MemoryAllocator>,
         mut state_tracker: StateTracker,
         mut scheduler: Scheduler,
+        sparse_regions: Arc<SparseRegions>,
     ) -> Self {
         let mut staging_pool = StagingBufferPool::new(
             &device,
@@ -1134,12 +1278,8 @@ impl RasterizerVulkan {
             ComputePassDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
         );
         let mut descriptor_buffer_ring = DescriptorBufferRing::new(&device, &memory_allocator);
-        let mut blit_image = BlitImageHelper::new(
-            &device,
-            &mut scheduler,
-            &mut state_tracker,
-            &mut descriptor_pool,
-        );
+        let mut blit_image =
+            BlitImageHelper::new(&device, &mut scheduler, &mut state_tracker, &mut descriptor_pool);
         let mut render_pass_cache = RenderPassCache::new(&device);
         let mut texture_cache_runtime = TextureCacheRuntime::new(
             &device,
@@ -1150,6 +1290,7 @@ impl RasterizerVulkan {
             &mut render_pass_cache,
             &mut descriptor_pool,
             &mut compute_pass_descriptor_queue,
+            sparse_regions,
         );
         let mut texture_cache = TextureCache::new(
             &mut vk_texture_cache::Runtime {
@@ -1162,6 +1303,7 @@ impl RasterizerVulkan {
                 render_pass_cache: &mut render_pass_cache,
                 descriptor_pool: &mut descriptor_pool,
                 compute_pass_descriptor_queue: &mut compute_pass_descriptor_queue,
+                flush: None,
             },
             device_memory.clone(),
         );
@@ -1360,17 +1502,13 @@ impl RasterizerVulkan {
         &'a mut self,
         maxwell3d: Option<&'a Maxwell3D>,
     ) -> (&'a mut QueryCache, &'a mut QueryCacheRuntime, QueryContext<'a>) {
-        (
-            &mut self.query_cache,
-            &mut self.query_cache_runtime,
-            query_context!(self, maxwell3d),
-        )
+        (&mut self.query_cache, &mut self.query_cache_runtime, query_context!(self, maxwell3d))
     }
 
     /// `MemoryManager::FlushCaching`: the writes that the front end collected reach the caches.
     fn flush_caching(&mut self, channel: &mut ChannelInfo<'_>) {
         self.note_cpu_writes();
-        let mut writes = channel.gpu_memory.flush_caching();
+        let mut writes = channel.front.flush_caching();
         writes.inner.append(&mut self.accumulated_invalidations);
         if !writes.inner.is_empty() {
             self.inner_invalidation(&writes.inner);
@@ -1398,7 +1536,8 @@ impl RasterizerVulkan {
             }
             result
         };
-        let (mut triangles, mut unused_slots, mut outside, mut bad_index) = (0_u64, 0_u64, 0_u64, 0_u64);
+        let (mut triangles, mut unused_slots, mut outside, mut bad_index) =
+            (0_u64, 0_u64, 0_u64, 0_u64);
         let mut sample = String::new();
         let corners = probe.primitive_vertices;
         for group in 0..probe.groups {
@@ -1639,8 +1778,11 @@ impl RasterizerVulkan {
                 usage,
                 true,
             );
-            let info =
-                vk::DescriptorBufferInfo { buffer: reference.buffer, offset: reference.offset, range: size };
+            let info = vk::DescriptorBufferInfo {
+                buffer: reference.buffer,
+                offset: reference.offset,
+                range: size,
+            };
             let span = reference.mapped_span();
             let span = &span[(reference.offset as usize).min(span.len())..];
             let bytes = MappedBytes { data: span.as_ptr(), size: span.len() };
@@ -1650,11 +1792,8 @@ impl RasterizerVulkan {
 
         let mut chunks = MeshEmulationChunks::new();
         let probe_task = arena.is_some() && probe_frame && !self.mesh_task_probe.pending;
-        let (args, args_span) = if arena.is_some() {
-            request(self, args_size, probe_task)
-        } else {
-            Default::default()
-        };
+        let (args, args_span) =
+            if arena.is_some() { request(self, args_size, probe_task) } else { Default::default() };
         let mut first = 0;
         while first < groups {
             let count = (groups - first).min(groups_per_chunk);
@@ -1770,7 +1909,7 @@ impl RasterizerVulkan {
             stats.full[FullDraw::StateChanged as usize] += 1;
             return None;
         }
-        if draw.map_serial != gpu_memory::map_serial(channel.gpu_memory) {
+        if draw.map_serial != channel.gpu_memory.map_serial() {
             stats.breaks[Reason::Map as usize] += 1;
             stats.full[FullDraw::StateChanged as usize] += 1;
             return None;
@@ -1795,7 +1934,7 @@ impl RasterizerVulkan {
         }
         // Vertex attribute formats are draw parameters with dynamic vertex input (update_vertex_input
         // records them for every draw); only the type class of each attribute is in the pipeline key.
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         if maxwell3d.dirty.flags[Dirty::VertexInput as usize]
             && (!pipeline.has_dynamic_vertex_input()
                 || FixedPipelineState::dynamic_attribute_types(regs)
@@ -1907,7 +2046,7 @@ impl RasterizerVulkan {
             Some(Ineligible::NotBuilt)
         } else if resolved.writes_images() {
             Some(Ineligible::WritesImages)
-        } else if maxwell3d.regs().transform_feedback_enabled != 0 {
+        } else if maxwell3d.regs.transform_feedback_enabled != 0 {
             Some(Ineligible::TransformFeedback)
         } else if !draw_state.inline_index_draw_indexes.is_empty() {
             Some(Ineligible::InlineIndex)
@@ -2078,7 +2217,7 @@ impl RasterizerVulkan {
         for image in pipeline.sampled_images() {
             mix((u64::from(image.id.index) << 32) | u64::from(image.sampler.index));
         }
-        for (index, stream) in maxwell3d.regs().vertex_streams.iter().enumerate() {
+        for (index, stream) in maxwell3d.regs.vertex_streams.iter().enumerate() {
             if stream.is_enabled() {
                 mix(((index as u64) << 32) | u64::from(stream.stride()));
             }
@@ -2159,7 +2298,7 @@ impl RasterizerVulkan {
 
     fn report_draw_failure(&mut self, maxwell3d: &Maxwell3D, reason: &'static str) {
         self.trace_draw_failure(maxwell3d, reason);
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let program = |index: usize| {
             let reserved = &regs.pipelines[index].reserved;
             (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1])
@@ -2194,8 +2333,14 @@ impl RasterizerVulkan {
         if crate::query_cache::frame_trace::enabled() {
             self.trace_draws += 1;
         }
-        let submitted =
-            self.prepare_draw_impl(channel, is_indexed, draw_func, is_indirect, reuse_start, &mut reuse);
+        let submitted = self.prepare_draw_impl(
+            channel,
+            is_indexed,
+            draw_func,
+            is_indirect,
+            reuse_start,
+            &mut reuse,
+        );
         self.release_mesh_emulation_buffers();
         // gpu.TickWork() runs requests of other threads, which take the rasterizer's lock instead.
         let (class, path, probe_ns) = reuse;
@@ -2254,7 +2399,9 @@ impl RasterizerVulkan {
             self.trace_render_state(channel.maxwell3d, is_indexed, "no-pipeline", None);
             // Mesh emulation survey: how many task/mesh draws a device without
             // VK_EXT_mesh_shader drops, how many are indirect and how many groups they launch.
-            if channel.maxwell3d.is_mesh_enabled() && !self.device.is_ext_mesh_shader_supported() {
+            if channel.maxwell3d.regs.is_mesh_enabled()
+                && !self.device.is_ext_mesh_shader_supported()
+            {
                 static DRAWS: AtomicU64 = AtomicU64::new(0);
                 static INDIRECT: AtomicU64 = AtomicU64::new(0);
                 static GROUPS: AtomicU64 = AtomicU64::new(0);
@@ -2301,11 +2448,8 @@ impl RasterizerVulkan {
         {
             NO_MESH.store(std::path::Path::new(file).exists(), Ordering::Relaxed);
         }
-        let no_mesh = if NO_MESH_FILE.is_some() {
-            NO_MESH.load(Ordering::Relaxed)
-        } else {
-            *NO_MESH_ALWAYS
-        };
+        let no_mesh =
+            if NO_MESH_FILE.is_some() { NO_MESH.load(Ordering::Relaxed) } else { *NO_MESH_ALWAYS };
         let emulated_mesh = self.mesh_draw && pipeline.is_emulated_mesh();
         if self.mesh_draw
             && (no_mesh
@@ -2332,7 +2476,7 @@ impl RasterizerVulkan {
         // What the next draw's take_reusable_draw compares with: a
         // break from here on, this draw's own resolve included, ends the delta chain.
         let draw_serial = nx2_fast_draw::serial();
-        let draw_map_serial = gpu_memory::map_serial(channel.gpu_memory);
+        let draw_map_serial = channel.gpu_memory.map_serial();
         // SetEngine: the pipeline gets the engine with each call.
         if self.buffer_cache_runtime.has_vertex_repack_pass() {
             let dyn_vi = pipeline.has_dynamic_vertex_input();
@@ -2347,7 +2491,7 @@ impl RasterizerVulkan {
                 self.last_repack_engine = engine;
                 let repack_dirty = self
                     .buffer_cache_runtime
-                    .set_vertex_repack_layout(channel.maxwell3d.regs(), dyn_vi);
+                    .set_vertex_repack_layout(&channel.maxwell3d.regs, dyn_vi);
                 if repack_dirty != 0 {
                     let flags = &mut channel.maxwell3d.dirty.flags;
                     flags[common_dirty::VertexBuffers as usize] = true;
@@ -2368,11 +2512,8 @@ impl RasterizerVulkan {
             self.fast_draw_stats.pipeline_mismatches +=
                 u64::from(verify_pipeline != Some(pipeline_ptr));
         }
-        let path = if delta_holds && verify_pipeline.is_none() {
-            DrawPath::Delta
-        } else {
-            DrawPath::Full
-        };
+        let path =
+            if delta_holds && verify_pipeline.is_none() { DrawPath::Delta } else { DrawPath::Full };
         // EDEN_NX2_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
         let verify_kept = verify_views && delta_holds;
         self.verify_vertex_input = verify_kept;
@@ -2380,8 +2521,7 @@ impl RasterizerVulkan {
         if !self.fast_draw_on && nx2_fast_draw::uniform_delta_enabled() {
             nx2_fast_draw::take_delta(&mut self.taken_delta);
         }
-        let delta =
-            (self.fast_draw_on && !self.uniform_writes_lost).then_some(&self.taken_delta);
+        let delta = (self.fast_draw_on && !self.uniform_writes_lost).then_some(&self.taken_delta);
         self.buffer_cache.begin_graphics_uniforms(delta);
         self.uniform_writes_lost = false;
         self.taken_delta_unconsumed = false;
@@ -2449,7 +2589,7 @@ impl RasterizerVulkan {
 
         queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
         self.handle_transform_feedback(channel.maxwell3d);
-        let zpass = channel.maxwell3d.regs().zpass_pixel_count_enable != 0;
+        let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
         queries!(
             self,
             Some(&*channel.maxwell3d),
@@ -2553,7 +2693,7 @@ impl RasterizerVulkan {
             instance_count,
             is_indexed,
         );
-        if channel.maxwell3d.regs().transform_feedback_enabled == 0
+        if channel.maxwell3d.regs.transform_feedback_enabled == 0
             && (draw_params.num_vertices == 0
                 || (instance_count == 0
                     && self.current_graphics_pipeline(channel).is_some_and(|pipeline| {
@@ -2626,9 +2766,9 @@ impl RasterizerVulkan {
         if details >= 4 {
             return;
         }
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let stages: [GPUVAddr; 6] = std::array::from_fn(|i| {
-            if maxwell3d.is_shader_config_enabled(i) {
+            if maxwell3d.regs.is_shader_config_enabled(i) {
                 let reserved = &regs.pipelines[i].reserved;
                 (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1])
             } else {
@@ -2650,36 +2790,21 @@ impl RasterizerVulkan {
         self.flush_work(channel.maxwell3d, false);
 
         self.texture_cache_runtime.end_depth_feedback();
-        textures!(
-            self,
-            synchronize_descriptors(channel.maxwell3d, channel.kepler_compute, channel.gpu_memory, false)
-        );
-        textures!(self, update_render_targets(channel.maxwell3d, channel.gpu_memory, false, 1, 0));
+        textures!(self, synchronize_descriptors(channel.maxwell3d, channel.kepler_compute, false));
+        textures!(self, update_render_targets(channel.maxwell3d, false, 1, 0));
 
         self.update_dynamic_states(channel, None);
 
         queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
-        let zpass = channel.maxwell3d.regs().zpass_pixel_count_enable != 0;
+        let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
         queries!(
             self,
             Some(&*channel.maxwell3d),
             counter_enable(QueryType::ZPassPixelCount64, zpass)
         );
         let draw_texture_state = channel.maxwell3d.draw_manager.draw_texture_state;
-        let sampler = textures!(
-            self,
-            get_sampler_id(
-                channel.maxwell3d,
-                channel.kepler_compute,
-                channel.gpu_memory,
-                draw_texture_state.src_sampler,
-                false
-            )
-        );
-        let texture_id = textures!(
-            self,
-            get_image_view_index(channel.maxwell3d, channel.gpu_memory, draw_texture_state.src_texture)
-        );
+        let sampler = textures!(self, get_sampler_id(draw_texture_state.src_sampler, false));
+        let texture_id = textures!(self, get_image_view_index(draw_texture_state.src_texture));
         let framebuffer_id = textures!(self, get_framebuffer(0xff));
 
         // The resolution scale is 1, so ScaleSrc and ScaleDst are only the conversion.
@@ -2742,7 +2867,9 @@ impl RasterizerVulkan {
         let target_index = clear_surface.rt() as usize;
         let color_buffer_ids = &self.texture_cache.get_render_targets().color_buffer_ids;
         // Depth and stencil clears take the normal path, so only a colour-only clear qualifies.
-        if target_index >= color_buffer_ids.len() || clear_surface.z() != 0 || clear_surface.s() != 0
+        if target_index >= color_buffer_ids.len()
+            || clear_surface.z() != 0
+            || clear_surface.s() != 0
         {
             return false;
         }
@@ -2815,12 +2942,7 @@ impl RasterizerVulkan {
                     },
                     image_extent: vk::Extent3D { width, height, depth: 1 },
                 };
-                cmdbuf.copy_buffer_to_image(
-                    buffer,
-                    image,
-                    vk::ImageLayout::GENERAL,
-                    &[zero_slice],
-                );
+                cmdbuf.copy_buffer_to_image(buffer, image, vk::ImageLayout::GENERAL, &[zero_slice]);
             }
             let clear_finished = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2855,7 +2977,7 @@ impl RasterizerVulkan {
             AccelerateDMA::buffer_clear(self, channel, address, size / 4, 0);
             self.zero_clear_bytes.resize(size as usize, 0);
             for (device, bytes) in
-                gpu_memory::get_submapped_device_range(channel.gpu_memory, address, size)
+                channel.gpu_memory.get_submapped_device_range(address, size as usize)
             {
                 self.device_memory.write_block_unsafe(device, &self.zero_clear_bytes[..bytes]);
             }
@@ -2863,7 +2985,7 @@ impl RasterizerVulkan {
     }
 
     fn clear_impl(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
-        let clear_surface = channel.maxwell3d.regs().clear_surface;
+        let clear_surface = channel.maxwell3d.regs.clear_surface;
         let use_color = clear_surface.r() != 0
             || clear_surface.g() != 0
             || clear_surface.b() != 0
@@ -2875,11 +2997,8 @@ impl RasterizerVulkan {
         }
 
         self.texture_cache_runtime.end_depth_feedback();
-        textures!(
-            self,
-            update_render_targets(channel.maxwell3d, channel.gpu_memory, true, layer_count, 0)
-        );
-        let regs = channel.maxwell3d.regs();
+        textures!(self, update_render_targets(channel.maxwell3d, true, layer_count, 0));
+        let regs = &*channel.maxwell3d.regs;
         let mut framebuffer_id = textures!(self, get_framebuffer(0xff));
         // An unrelated attachment can shrink the Vulkan render area. Fast Fusion leaves a
         // 128x128 cubemap depth target bound when it clears the full-size lighting target.
@@ -2892,7 +3011,8 @@ impl RasterizerVulkan {
                 && !use_depth
                 && !use_stencil
                 && targets.color_buffer_ids.get(slot).is_some_and(|id| id.is_valid())
-                && (render_area.width < target_size.width || render_area.height < target_size.height)
+                && (render_area.width < target_size.width
+                    || render_area.height < target_size.height)
             {
                 framebuffer_id = textures!(self, get_color_clear_framebuffer(slot as u32));
             }
@@ -3039,7 +3159,7 @@ impl RasterizerVulkan {
             counter_enable(QueryType::ZPassPixelCount64, zpass)
         );
         self.update_viewports_state(channel.maxwell3d);
-        let regs = channel.maxwell3d.regs();
+        let regs = &*channel.maxwell3d.regs;
 
         let dst_region = [
             clear_rect.rect.offset,
@@ -3065,8 +3185,7 @@ impl RasterizerVulkan {
                     (((int_size as i64 - 1) << 1) as f32 * (value - 0.5)) as i32 as u32
                 }
             });
-            let clear_value =
-                vk::ClearValue { color: vk::ClearColorValue { uint32: clear_words } };
+            let clear_value = vk::ClearValue { color: vk::ClearColorValue { uint32: clear_words } };
 
             if color_full_channels {
                 if can_defer_clear {
@@ -3133,11 +3252,7 @@ impl RasterizerVulkan {
                 let size = texture_util::calculate_guest_size_in_bytes(&info) as u64;
                 // dma_clear and write_block_unsafe translate the range as one span of device memory.
                 if texture_util::guest_bytes_are_pixels(&info)
-                    && gpu_memory::max_continuous_range(
-                        channel.gpu_memory,
-                        rt.address(),
-                        size as usize,
-                    ) as u64
+                    && channel.gpu_memory.max_continuous_range(rt.address(), size as usize) as u64
                         == size
                 {
                     self.pending_zero_clear = Some((rt.address(), size));
@@ -3177,7 +3292,10 @@ impl RasterizerVulkan {
             return;
         }
         let ds_value = vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue { depth: clear_depth, stencil: clear_stencil },
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: clear_depth,
+                stencil: clear_stencil,
+            },
         };
         if can_defer_clear {
             self.scheduler.defer_depth_stencil_clear(
@@ -3213,17 +3331,12 @@ impl RasterizerVulkan {
         );
     }
 
-    fn prepare_compute_storage_writes(
-        &mut self,
-        gpu_memory: &mut dyn EngineState,
-        writes: &ComputeStorageWrites,
-    ) -> bool {
+    fn prepare_compute_storage_writes(&mut self, writes: &ComputeStorageWrites) -> bool {
         let mut recorded = false;
         for write in writes {
             if textures!(
                 self,
                 prepare_compute_storage_write(
-                    gpu_memory,
                     write.buffer,
                     write.buffer_offset,
                     write.device_addr,
@@ -3238,16 +3351,11 @@ impl RasterizerVulkan {
         recorded
     }
 
-    fn sync_compute_storage_writes(
-        &mut self,
-        gpu_memory: &mut dyn EngineState,
-        writes: &ComputeStorageWrites,
-    ) {
+    fn sync_compute_storage_writes(&mut self, writes: &ComputeStorageWrites) {
         for write in writes {
             textures!(
                 self,
                 sync_compute_storage_write(
-                    gpu_memory,
                     write.buffer,
                     write.buffer_offset,
                     write.device_addr,
@@ -3341,7 +3449,7 @@ impl RasterizerVulkan {
             &mut self.compute_pass_descriptor_queue,
             &mut self.descriptor_buffer_ring,
             &mut self.render_pass_cache,
-            channel,
+            &mut with_queries!(self, channel),
             &mut self.pipeline_cache,
             byte_addressed_shadow,
             if defer_bind { Some(&mut deferred_bind) } else { None },
@@ -3373,8 +3481,7 @@ impl RasterizerVulkan {
             let (indirect_buffer, indirect_offset) = slots.dispatch_arguments(list_slot);
             self.scheduler.request_outside_render_pass_operation_context();
             self.scheduler.note_compute_writes();
-            let prepared_storage =
-                self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+            let prepared_storage = self.prepare_compute_storage_writes(&written_storage_buffers);
             self.scheduler.trace_compute_pipeline(shader_hash);
             let worker = self.scheduler.worker_state();
             self.scheduler.record(move |cmdbuf| {
@@ -3410,8 +3517,7 @@ impl RasterizerVulkan {
             let indirect_offset = u64::from(offset);
             self.scheduler.request_outside_render_pass_operation_context();
             self.scheduler.note_compute_writes();
-            let prepared_storage =
-                self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+            let prepared_storage = self.prepare_compute_storage_writes(&written_storage_buffers);
             self.scheduler.trace_compute_pipeline(shader_hash);
             let worker = self.scheduler.worker_state();
             self.scheduler.record(move |cmdbuf| {
@@ -3437,8 +3543,7 @@ impl RasterizerVulkan {
         }
         self.scheduler.request_outside_render_pass_operation_context();
         self.scheduler.note_compute_writes();
-        let prepared_storage =
-            self.prepare_compute_storage_writes(channel.gpu_memory, &written_storage_buffers);
+        let prepared_storage = self.prepare_compute_storage_writes(&written_storage_buffers);
         self.scheduler.trace_compute_pipeline(shader_hash);
         let worker = self.scheduler.worker_state();
         self.scheduler.record(move |cmdbuf| {
@@ -3469,7 +3574,7 @@ impl RasterizerVulkan {
         written_storage_buffers: &ComputeStorageWrites,
         prepared_storage: bool,
     ) {
-        self.sync_compute_storage_writes(channel.gpu_memory, written_storage_buffers);
+        self.sync_compute_storage_writes(written_storage_buffers);
         if prepared_storage {
             self.scheduler.invalidate_state(&mut self.state_tracker);
         }
@@ -3500,13 +3605,13 @@ impl RasterizerVulkan {
     ) {
         // Reports and semaphore releases reach guest memory the CPU may wait on.
         nx2_fast_draw::note_sync();
-        self.query_cache_runtime.segments().set_transform_feedback_enabled(
-            channel.maxwell3d.regs().transform_feedback_enabled != 0,
-        );
+        self.query_cache_runtime
+            .segments()
+            .set_transform_feedback_enabled(channel.maxwell3d.regs.transform_feedback_enabled != 0);
         QueryCache::counter_report(
             self,
             &*channel.maxwell3d,
-            &*channel.gpu_memory,
+            channel.gpu_memory,
             gpu_addr,
             query_type,
             flags,
@@ -3517,7 +3622,7 @@ impl RasterizerVulkan {
 
     pub fn bind_graphics_uniform_buffer(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         stage: usize,
         index: u32,
         gpu_addr: GPUVAddr,
@@ -3732,7 +3837,7 @@ impl RasterizerVulkan {
 
     /// `QueryCache::FlushRegion`, with the fences it asks to be released.
     fn flush_queries(&mut self, addr: DAddr, size: u64) {
-        if queries!(self, None, flush_region(addr, size)) {
+        if queries!(self, None, flush_region(addr, size as usize)) {
             self.release_fences(true);
         }
     }
@@ -3791,7 +3896,7 @@ impl RasterizerVulkan {
         }
         if which.contains(CacheType::BUFFER_CACHE)
             && nx2_may_be_gpu_written(addr, size)
-            && self.buffer_cache.is_region_gpu_modified(addr, size)
+            && self.buffer_cache.is_region_gpu_modified(addr, size as usize)
         {
             return true;
         }
@@ -3802,15 +3907,16 @@ impl RasterizerVulkan {
     }
 
     pub fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
-        self.query_cache.is_region_gpu_modified(&mut self.query_cache_runtime, addr, size)
+        self.query_cache.is_region_gpu_modified(&mut self.query_cache_runtime, addr, size as usize)
     }
 
     pub fn holds_queries(&mut self, addr: DAddr, size: u64) -> bool {
-        self.query_cache.holds_queries(addr, size)
+        self.query_cache.holds_queries(addr, size as usize)
     }
 
     pub fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
-        self.texture_cache.page_filter.any(addr, size) || self.query_cache.holds_queries(addr, size)
+        self.texture_cache.page_filter.any(addr, size)
+            || self.query_cache.holds_queries(addr, size as usize)
     }
 
     pub fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {
@@ -3876,10 +3982,10 @@ impl RasterizerVulkan {
             buffers!(self, write_memory(addr, size, true, true, false));
         }
         if which.contains(CacheType::QUERY_CACHE) {
-            self.query_cache.invalidate_region(&mut self.query_cache_runtime, addr, size);
+            self.query_cache.invalidate_region(&mut self.query_cache_runtime, addr, size as usize);
         }
         if which.contains(CacheType::SHADER_CACHE) {
-            self.pipeline_cache.invalidate_region(addr, size);
+            self.pipeline_cache.invalidate_region(addr, size as usize);
         }
     }
 
@@ -3919,27 +4025,24 @@ impl RasterizerVulkan {
         // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
         // pages stay CPU-modified, and uniform keeps learn of the write from the draw's fast draw
         // delta (BufferCache::constant_data_reaches_buffers).
-        let applied: Vec<(DAddr, u64)> = sequences
-            .iter()
-            .map(|&(addr, size)| (addr, size as u64))
-            .filter(|&(addr, size)| {
-                !constant_buffer_data || self.buffer_cache.constant_data_reaches_buffers(addr, size)
-            })
-            .collect();
+        let mut applied: Vec<(DAddr, usize)> = Vec::with_capacity(sequences.len());
+        for &(addr, size) in sequences {
+            if !constant_buffer_data
+                || buffers!(self, constant_data_reaches_buffers(addr, size as u64))
+            {
+                applied.push((addr, size));
+            }
+        }
         if !applied.is_empty() {
             // As on_cache_invalidations: out of the GPU-written ranges first.
             self.buffer_cache.claim_cpu_writes(&applied);
             for &(addr, size) in &applied {
-                buffers!(self, write_memory(addr, size, true, true, false));
+                buffers!(self, write_memory(addr, size as u64, true, true, false));
             }
         }
         if any(&self.query_cache.page_filter) {
             for &(addr, size) in sequences {
-                self.query_cache.invalidate_region(
-                    &mut self.query_cache_runtime,
-                    addr,
-                    size as u64,
-                );
+                self.query_cache.invalidate_region(&mut self.query_cache_runtime, addr, size);
             }
         }
         if any(&self.pipeline_cache.page_filter) {
@@ -3966,7 +4069,7 @@ impl RasterizerVulkan {
         if self.texture_cache.page_filter.any(addr, size) {
             textures!(self, write_memory(addr, size));
         }
-        self.pipeline_cache.invalidate_region(addr, size);
+        self.pipeline_cache.invalidate_region(addr, size as usize);
         false
     }
 
@@ -3977,13 +4080,15 @@ impl RasterizerVulkan {
         }
         // Out of the GPU-written ranges first: applying one write downloads the GPU's bytes
         // elsewhere on its pages (write_memory), which would write over the next collected write.
-        self.buffer_cache.claim_cpu_writes(ranges);
+        let claimed: Vec<(DAddr, usize)> =
+            ranges.iter().map(|&(addr, size)| (addr, size as usize)).collect();
+        self.buffer_cache.claim_cpu_writes(&claimed);
         for &(addr, size) in ranges.iter().filter(valid) {
             // Collected HLE/host writes never faulted fastmem; keep tracked pages tracked.
             buffers!(self, write_memory(addr, size, true, true, true));
         }
         for &(addr, size) in ranges.iter().filter(valid) {
-            self.pipeline_cache.invalidate_region(addr, size);
+            self.pipeline_cache.invalidate_region(addr, size as usize);
         }
     }
 
@@ -3993,7 +4098,7 @@ impl RasterizerVulkan {
         }
         textures!(self, write_memory(addr, size));
         buffers!(self, write_memory(addr, size, true, false, false));
-        self.pipeline_cache.invalidate_region(addr, size);
+        self.pipeline_cache.invalidate_region(addr, size as usize);
     }
 
     pub fn try_cache_invalidation(&mut self, addr: DAddr, size: u64) -> bool {
@@ -4004,12 +4109,12 @@ impl RasterizerVulkan {
         // GPU thread may do: leave those pages to the fallback.
         let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
         let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
-        if self.buffer_cache.is_region_gpu_modified(page_begin, page_end - page_begin) {
+        if self.buffer_cache.is_region_gpu_modified(page_begin, (page_end - page_begin) as usize) {
             return false;
         }
         textures!(self, write_memory(addr, size));
         buffers!(self, write_memory(addr, size, true, false, false));
-        self.pipeline_cache.invalidate_region(addr, size);
+        self.pipeline_cache.invalidate_region(addr, size as usize);
         true
     }
 
@@ -4030,7 +4135,7 @@ impl RasterizerVulkan {
     pub fn unmap_memory(&mut self, addr: DAddr, size: u64) {
         textures!(self, unmap_memory(addr, size));
         buffers!(self, write_memory(addr, size, false, false, false));
-        self.pipeline_cache.on_cache_invalidation(addr, size);
+        self.pipeline_cache.on_cache_invalidation(addr, size as usize);
     }
 
     pub fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
@@ -4074,7 +4179,7 @@ impl RasterizerVulkan {
     }
 
     pub fn flush_query_results(&mut self, addr: DAddr, size: u64) {
-        if addr == 0 || size == 0 || !queries!(self, None, semi_flush_region(addr, size)) {
+        if addr == 0 || size == 0 || !queries!(self, None, semi_flush_region(addr, size as usize)) {
             return;
         }
         // C++ waits for an operation queued behind the pending report writes, which the fencing thread runs. That thread
@@ -4190,18 +4295,21 @@ impl RasterizerVulkan {
         self.render_trace_draws += 1;
         if draws >= 2048 {
             if self.render_trace_draws == 2049 {
-                log_info!("Render trace frame={} truncated after 2048 draws", self.render_trace_frame);
+                log_info!(
+                    "Render trace frame={} truncated after 2048 draws",
+                    self.render_trace_frame
+                );
             }
             return;
         }
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let draw = &maxwell3d.draw_manager.draw_state;
         let mut shaders = [0_u64; 6];
         let mut stages = 0_u32;
         for (stage, shader) in shaders.iter_mut().enumerate() {
             let reserved = &regs.pipelines[stage].reserved;
             *shader = (u64::from(reserved[0] & 0xff) << 32) | u64::from(reserved[1]);
-            stages |= u32::from(maxwell3d.is_shader_config_enabled(stage)) << stage;
+            stages |= u32::from(maxwell3d.regs.is_shader_config_enabled(stage)) << stage;
         }
         let (extent, layers) = framebuffer.unwrap_or_default();
         log_info!(
@@ -4431,7 +4539,7 @@ impl RasterizerVulkan {
         queries!(
             self,
             Some(&*channel.maxwell3d),
-            accelerate_host_conditional_rendering(&*channel.gpu_memory)
+            accelerate_host_conditional_rendering(channel.gpu_memory)
         )
     }
 
@@ -4447,7 +4555,7 @@ impl RasterizerVulkan {
         dst: &fermi::Surface,
         copy_config: &fermi::Config,
     ) -> bool {
-        textures!(self, blit_image(channel.gpu_memory, dst, src, copy_config))
+        textures!(self, blit_image(dst, src, copy_config))
     }
 
     fn trace_inline_to_memory(address: GPUVAddr, memory: &[u8]) {
@@ -4494,7 +4602,7 @@ impl RasterizerVulkan {
         }
         // Guest memory has the words now: a command list copy of the page no longer does.
         self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
-        let uploaded = buffers!(self, inline_memory(cpu_addr, copy_size, memory));
+        let uploaded = buffers!(self, inline_memory(cpu_addr, memory.len(), memory));
         if !uploaded && !defer {
             buffers!(self, write_memory(cpu_addr, copy_size, true, false, false));
         }
@@ -4536,7 +4644,7 @@ impl RasterizerVulkan {
         }
         // C++ gives an address that nothing is mapped at to MemoryManager::WriteBlock, which writes the parts that are
         // mapped: split_inline_write gives none that starts in a gap and ends outside of it.
-        if let Some(cpu_addr) = gpu_memory::gpu_to_cpu_address(channel.gpu_memory, address) {
+        if let Some(cpu_addr) = channel.gpu_memory.gpu_to_cpu_address(address) {
             self.inline_to_device_memory(cpu_addr, memory);
         }
     }
@@ -4562,7 +4670,7 @@ impl RasterizerVulkan {
             return;
         }
         textures!(self, write_memory(cpu_addr, copy_size));
-        self.pipeline_cache.invalidate_region(cpu_addr, copy_size);
+        self.pipeline_cache.invalidate_region(cpu_addr, copy_size as usize);
     }
 
     pub fn accelerate_display(
@@ -4620,7 +4728,7 @@ impl RasterizerVulkan {
         // C++ reads the register when a render pass ends, from the channel that is bound then.
         self.query_cache_runtime
             .segments()
-            .set_transform_feedback_enabled(maxwell3d.regs().transform_feedback_enabled != 0);
+            .set_transform_feedback_enabled(maxwell3d.regs.transform_feedback_enabled != 0);
         if self.descriptor_buffer_ring.needs_submit(&self.scheduler) {
             self.draw_counter = 0;
             self.scheduler.flush(&mut self.state_tracker);
@@ -4718,29 +4826,14 @@ impl AccelerateDMA {
         let mut gpu_written: Vec<(DAddr, usize)> = Vec::new();
         let copied = buffers!(
             rasterizer,
-            dma_copy(
-                channel.gpu_memory,
-                src_address,
-                dest_address,
-                amount,
-                Some(&mut gpu_written),
-            )
+            dma_copy(channel.gpu_memory, src_address, dest_address, amount, Some(&mut gpu_written),)
         );
         Self::copy_list_pages(rasterizer);
         // dma_copy copies guest memory without telling the texture cache. Images over the destination
         // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
         // contents, and stale pages would skip the upload of images made there later.
         if copied {
-            textures!(
-                rasterizer,
-                write_dma_copy(
-                    channel.gpu_memory,
-                    src_address,
-                    dest_address,
-                    amount,
-                    &gpu_written,
-                )
-            );
+            textures!(rasterizer, write_dma_copy(src_address, dest_address, amount, &gpu_written,));
         }
         copied
     }
@@ -4754,13 +4847,7 @@ impl AccelerateDMA {
     ) -> bool {
         let image_id = textures!(
             rasterizer,
-            dma_image_id(
-                channel.gpu_memory,
-                image_operand,
-                copy_info,
-                buffer_operand,
-                IS_IMAGE_UPLOAD,
-            )
+            dma_image_id(image_operand, copy_info, buffer_operand, IS_IMAGE_UPLOAD,)
         );
         if image_id == NULL_IMAGE_ID {
             return false;
@@ -4775,7 +4862,6 @@ impl AccelerateDMA {
             let (image_id, copy) = textures!(
                 rasterizer,
                 dma_buffer_image_copy(
-                    channel.gpu_memory,
                     copy_info,
                     buffer_operand,
                     image_operand,
@@ -4840,7 +4926,6 @@ impl AccelerateDMA {
             None => textures!(
                 rasterizer,
                 dma_buffer_image_copy(
-                    channel.gpu_memory,
                     copy_info,
                     buffer_operand,
                     image_operand,
@@ -4927,7 +5012,7 @@ impl AccelerateDMA {
         address: GPUVAddr,
         size: usize,
     ) -> bool {
-        rasterizer.texture_cache.uses_maxwell_gob_layout_at(channel.gpu_memory, address, size)
+        rasterizer.texture_cache.uses_maxwell_gob_layout_at(address, size)
     }
 
     pub fn mark_native_layout(
@@ -4936,7 +5021,7 @@ impl AccelerateDMA {
         address: GPUVAddr,
         size: usize,
     ) {
-        rasterizer.texture_cache.mark_native_order_at(channel.gpu_memory, address, size);
+        rasterizer.texture_cache.mark_native_order_at(address, size);
     }
 }
 
@@ -4977,7 +5062,7 @@ impl RasterizerVulkan {
             flags[Dirty::PrimitiveRestartEnable as usize] = true;
         }
         let far_plane = {
-            let regs = channel.maxwell3d.regs();
+            let regs = &*channel.maxwell3d.regs;
             pipeline.is_some_and(GraphicsPipeline::on_far_plane)
                 && !polygon_offset_enabled(regs, topology)
                 && viewport_keeps_depth(regs)
@@ -5020,7 +5105,7 @@ impl RasterizerVulkan {
 
         self.update_viewports_state(channel.maxwell3d);
         {
-            let regs = channel.maxwell3d.regs();
+            let regs = &*channel.maxwell3d.regs;
             self.update_scissors_state(regs);
             self.update_depth_bias(regs);
             self.update_blend_constants(regs);
@@ -5061,14 +5146,17 @@ impl RasterizerVulkan {
 
         if self.device.is_ext_extended_dynamic_state3_enables_supported() {
             // AMD Workaround: LogicOp incompatible with float render targets
-            if amd_logic_op && channel.maxwell3d.regs().logic_op.enable != 0 {
-                let has_float = channel.maxwell3d.regs().vertex_attrib_format.iter().any(|attrib| {
-                    attrib.r#type() == maxwell::vertex_attribute::Type::Float
-                });
-                channel.maxwell3d.regs_mut().logic_op.enable = u32::from(!has_float);
+            if amd_logic_op && channel.maxwell3d.regs.logic_op.enable != 0 {
+                let has_float = channel
+                    .maxwell3d
+                    .regs
+                    .vertex_attrib_format
+                    .iter()
+                    .any(|attrib| attrib.r#type() == maxwell::vertex_attribute::Type::Float);
+                channel.maxwell3d.regs.logic_op.enable = u32::from(!has_float);
             }
             {
-                let regs = channel.maxwell3d.regs();
+                let regs = &*channel.maxwell3d.regs;
                 self.update_logic_op_enable(regs);
                 self.update_depth_clamp_enable(regs);
                 self.update_line_rasterization_mode(regs);
@@ -5080,18 +5168,17 @@ impl RasterizerVulkan {
         }
 
         if self.device.is_ext_extended_dynamic_state3_blending_supported() {
-            self.update_blending(channel.maxwell3d.regs(), pipeline);
+            self.update_blending(&channel.maxwell3d.regs, pipeline);
         } else if self.device.is_ext_color_write_enable_supported() {
-            self.update_color_write_enable(channel.maxwell3d.regs());
+            self.update_color_write_enable(&channel.maxwell3d.regs);
         }
 
         if self.device.is_ext_vertex_input_dynamic_state_supported() && !emulated_mesh {
             // A draw passes the pipeline it looked up: a second lookup was ~2.5% of the back thread.
             let has_dynamic_vertex_input = match pipeline {
                 Some(pipeline) => pipeline.has_dynamic_vertex_input(),
-                None => self.with_current_pipeline(channel, |pipeline| {
-                    pipeline.has_dynamic_vertex_input()
-                }),
+                None => self
+                    .with_current_pipeline(channel, |pipeline| pipeline.has_dynamic_vertex_input()),
             };
             if has_dynamic_vertex_input {
                 self.update_vertex_input(channel.maxwell3d);
@@ -5112,7 +5199,7 @@ impl RasterizerVulkan {
     fn handle_transform_feedback(&mut self, maxwell3d: &Maxwell3D) {
         static WARN_UNSUPPORTED: std::sync::Once = std::sync::Once::new();
 
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         if !self.device.is_ext_transform_feedback_supported() {
             WARN_UNSUPPORTED.call_once(|| {
                 if regs.transform_feedback_enabled != 0 {
@@ -5127,21 +5214,21 @@ impl RasterizerVulkan {
             return;
         }
         let enabled = regs.transform_feedback_enabled != 0;
-        queries!(
-            self,
-            Some(maxwell3d),
-            counter_enable(QueryType::StreamingByteCount, enabled)
-        );
+        queries!(self, Some(maxwell3d), counter_enable(QueryType::StreamingByteCount, enabled));
         if enabled
-            && (maxwell3d.is_shader_config_enabled(maxwell::ShaderType::TessellationInit.0 as usize)
-                || maxwell3d.is_shader_config_enabled(maxwell::ShaderType::Tessellation.0 as usize))
+            && (maxwell3d
+                .regs
+                .is_shader_config_enabled(maxwell::ShaderType::TessellationInit.0 as usize)
+                || maxwell3d
+                    .regs
+                    .is_shader_config_enabled(maxwell::ShaderType::Tessellation.0 as usize))
         {
             log_warning!("Unimplemented: transform feedback with tessellation");
         }
     }
 
     fn update_viewports_state(&mut self, maxwell3d: &mut Maxwell3D) {
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let clip = regs.surface_clip;
         let clip_set = clip.width() != 0 && clip.height() != 0;
         let uses_rt_fallback = regs.viewport_scale_offset_enabled == 0 && !clip_set;
@@ -5154,26 +5241,26 @@ impl RasterizerVulkan {
 
         maxwell3d.dirty.flags[Dirty::Scissors as usize] = true;
 
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let num_viewports = (self.device.get_max_viewports() as usize).min(NUM_VIEWPORTS);
         let scale = 1.0;
-        let viewport_list: [vk::Viewport; NUM_VIEWPORTS] =
-            if regs.viewport_scale_offset_enabled == 0 {
-                let clip_width = if clip_set { clip.width() } else { rt_extent[0] } as f32;
-                let clip_height = if clip_set { clip.height() } else { rt_extent[1] } as f32;
-                let x = clip.x() as f32 * scale;
-                let mut y = clip.y() as f32 * scale;
-                let width = (clip_width * scale).max(1.0);
-                let mut height = (clip_height * scale).max(1.0);
-                if regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft {
-                    y += height;
-                    height = -height;
-                }
-                [vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 };
-                    NUM_VIEWPORTS]
-            } else {
-                std::array::from_fn(|index| get_viewport_state(&self.device, regs, index, scale))
-            };
+        let viewport_list: [vk::Viewport; NUM_VIEWPORTS] = if regs.viewport_scale_offset_enabled
+            == 0
+        {
+            let clip_width = if clip_set { clip.width() } else { rt_extent[0] } as f32;
+            let clip_height = if clip_set { clip.height() } else { rt_extent[1] } as f32;
+            let x = clip.x() as f32 * scale;
+            let mut y = clip.y() as f32 * scale;
+            let width = (clip_width * scale).max(1.0);
+            let mut height = (clip_height * scale).max(1.0);
+            if regs.window_origin.mode() != maxwell::window_origin::Mode::UpperLeft {
+                y += height;
+                height = -height;
+            }
+            [vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 }; NUM_VIEWPORTS]
+        } else {
+            std::array::from_fn(|index| get_viewport_state(&self.device, regs, index, scale))
+        };
         self.scheduler
             .record(move |cmdbuf| cmdbuf.set_viewport(0, &viewport_list[..num_viewports]));
     }
@@ -5220,8 +5307,8 @@ impl RasterizerVulkan {
         let mut clamp = regs.depth_bias_clamp;
         let mut factor = regs.slope_scale_depth_bias * slope_scale;
         if self.far_plane_draw {
-            let reversed = regs.viewport_scale_offset_enabled != 0
-                && regs.viewport_transform[0].scale_z < 0.0;
+            let reversed =
+                regs.viewport_scale_offset_enabled != 0 && regs.viewport_transform[0].scale_z < 0.0;
             units = if reversed { -FAR_PLANE_DEPTH_BIAS } else { FAR_PLANE_DEPTH_BIAS };
             clamp = 0.0;
             factor = 0.0;
@@ -5284,9 +5371,11 @@ impl RasterizerVulkan {
         if update_references {
             let (front, back) = (regs.stencil_front_ref, regs.stencil_back_ref);
             let front_changed = self.state_tracker.check_stencil_reference_front(front);
-            let back_changed = self
-                .state_tracker
-                .check_stencil_reference_back(if two_sided { back } else { front });
+            let back_changed = self.state_tracker.check_stencil_reference_back(if two_sided {
+                back
+            } else {
+                front
+            });
             if front_changed || back_changed {
                 let (set_back, face) = faces(front, back);
                 self.scheduler.record(move |cmdbuf| {
@@ -5301,9 +5390,11 @@ impl RasterizerVulkan {
         if update_write_mask {
             let (front, back) = (regs.stencil_front_mask, regs.stencil_back_mask);
             let front_changed = self.state_tracker.check_stencil_write_mask_front(front);
-            let back_changed = self
-                .state_tracker
-                .check_stencil_write_mask_back(if two_sided { back } else { front });
+            let back_changed = self.state_tracker.check_stencil_write_mask_back(if two_sided {
+                back
+            } else {
+                front
+            });
             if front_changed || back_changed {
                 let (set_back, face) = faces(front, back);
                 self.scheduler.record(move |cmdbuf| {
@@ -5318,9 +5409,11 @@ impl RasterizerVulkan {
         if update_compare_masks {
             let (front, back) = (regs.stencil_front_func_mask, regs.stencil_back_func_mask);
             let front_changed = self.state_tracker.check_stencil_compare_mask_front(front);
-            let back_changed = self
-                .state_tracker
-                .check_stencil_compare_mask_back(if two_sided { back } else { front });
+            let back_changed = self.state_tracker.check_stencil_compare_mask_back(if two_sided {
+                back
+            } else {
+                front
+            });
             if front_changed || back_changed {
                 let (set_back, face) = faces(front, back);
                 self.scheduler.record(move |cmdbuf| {
@@ -5534,7 +5627,7 @@ impl RasterizerVulkan {
                 self.with_current_pipeline(channel, GraphicsPipeline::supports_alpha_to_coverage)
             }
         };
-        let control = channel.maxwell3d.regs().anti_alias_alpha_control;
+        let control = channel.maxwell3d.regs.anti_alias_alpha_control;
         let enable = supported && control.alpha_to_coverage() != 0;
         self.scheduler.record(move |cmdbuf| cmdbuf.set_alpha_to_coverage_enable_ext(enable));
     }
@@ -5558,7 +5651,7 @@ impl RasterizerVulkan {
             Some(pipeline) => pipeline.supports_alpha_to_one(),
             None => self.with_current_pipeline(channel, GraphicsPipeline::supports_alpha_to_one),
         };
-        let control = channel.maxwell3d.regs().anti_alias_alpha_control;
+        let control = channel.maxwell3d.regs.anti_alias_alpha_control;
         let enable = supported && control.alpha_to_one() != 0;
         self.scheduler.record(move |cmdbuf| cmdbuf.set_alpha_to_one_enable_ext(enable));
     }
@@ -5604,13 +5697,7 @@ impl RasterizerVulkan {
             // Separate stencil op per face
             let (back_fail, back_zpass, back_zfail, back_compare) = ops(&regs.stencil_back_op);
             self.scheduler.record(move |cmdbuf| {
-                cmdbuf.set_stencil_op_ext(
-                    vk::StencilFaceFlags::FRONT,
-                    fail,
-                    zpass,
-                    zfail,
-                    compare,
-                );
+                cmdbuf.set_stencil_op_ext(vk::StencilFaceFlags::FRONT, fail, zpass, zfail, compare);
                 cmdbuf.set_stencil_op_ext(
                     vk::StencilFaceFlags::BACK,
                     back_fail,
@@ -5699,7 +5786,9 @@ impl RasterizerVulkan {
                         current |= vk::ColorComponentFlags::A;
                     }
                     current
-                        & vk::ColorComponentFlags::from_raw((color_output_mask >> (index * 4)) & 0xF)
+                        & vk::ColorComponentFlags::from_raw(
+                            (color_output_mask >> (index * 4)) & 0xF,
+                        )
                 });
             self.scheduler.record(move |cmdbuf| cmdbuf.set_color_write_mask_ext(0, &setup_masks));
         }
@@ -5758,7 +5847,7 @@ impl RasterizerVulkan {
             // strides even when extended dynamic state is supported: only vkCmdSetVertexInputEXT gives
             // the host the strides. A stride written alone raises only the vertex buffer flags, which
             // the buffer cache consumed when it bound this draw's buffers.
-            let regs = maxwell3d.regs();
+            let regs = &*maxwell3d.regs;
             record = vertex_input_stride_changed(
                 self.input_stride_streams,
                 &self.input_strides,
@@ -5777,7 +5866,7 @@ impl RasterizerVulkan {
         if !record {
             // EDEN_NX2_FAST_DRAW_VERIFY: no dirty flag asked for it, so the vertex input recorded
             // last must be what the registers give.
-            let state = self.build_vertex_input(maxwell3d.regs(), max_attributes, max_bindings);
+            let state = self.build_vertex_input(&maxwell3d.regs, max_attributes, max_bindings);
             if self.vertex_input_recorded && !state.same_state(&self.recorded_vertex_input) {
                 self.fast_draw_stats.vertex_input_mismatches += 1;
             }
@@ -5794,7 +5883,7 @@ impl RasterizerVulkan {
 
         // The state these registers built before, recorded by reference instead of built and copied
         // into the command again (jpkto/Lichii e7581fa9f6).
-        let regs = maxwell3d.regs();
+        let regs = &*maxwell3d.regs;
         let key = self.vertex_input_key_of(regs, max_attributes, max_bindings);
         self.input_strides = key.strides;
         self.input_stride_streams = 0;
@@ -5872,8 +5961,7 @@ impl RasterizerVulkan {
                 continue;
             }
             let offset = attribute.offset();
-            let repacked =
-                self.buffer_cache_runtime.is_vertex_repacked(binding) && offset >= 65;
+            let repacked = self.buffer_cache_runtime.is_vertex_repacked(binding) && offset >= 65;
             state.attributes.push(
                 vk::VertexInputAttributeDescription2EXT::default()
                     .location(index)
@@ -5889,8 +5977,7 @@ impl RasterizerVulkan {
 
         for binding in 0..max_bindings {
             let input_binding = &regs.vertex_streams[binding as usize];
-            let is_instanced =
-                regs.vertex_stream_instances.is_instancing_enabled(binding as usize);
+            let is_instanced = regs.vertex_stream_instances.is_instancing_enabled(binding as usize);
             state.bindings.push(
                 vk::VertexInputBindingDescription2EXT::default()
                     .binding(binding)
@@ -5913,8 +6000,13 @@ impl RasterizerVulkan {
 
 /// Channels. The query cache keeps nothing of its own for a channel.
 impl RasterizerVulkan {
-    pub fn initialize_channel(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
-        self.texture_cache.create_channel(channel_id);
+    pub fn initialize_channel(
+        &mut self,
+        channel_id: i32,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &Arc<MemoryManager>,
+    ) {
+        self.texture_cache.create_channel(channel_id, gpu_memory);
         self.buffer_cache.create_channel(channel_id);
         self.pipeline_cache.create_channel(channel_id);
         self.state_tracker.setup_tables(maxwell3d);

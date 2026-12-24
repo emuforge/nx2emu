@@ -5,19 +5,22 @@
 
 use std::sync::LazyLock;
 
-use nx2_gpu::EngineState;
 use nx2_gpu::engines::maxwell_3d::Maxwell3D;
 use nx2_gpu::engines::maxwell_3d::regs::render_enable;
 
-use crate::buffer_cache::gpu_memory;
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, GPUVAddr, VAddr};
+use crate::memory_manager::MemoryManager;
 use crate::query_cache::frame_trace::{self, Event};
 use crate::query_cache::query_base::{GuestQuery, QueryBase, QueryFlagBits};
 use crate::query_cache::query_cache_base::{LookupData, QueryCacheBase, QueryLocation};
 use crate::query_cache::query_stream::{SimpleStreamer, StreamerInterface, StreamerState};
 use crate::query_cache::types::{ComparisonMode, QueryPropertiesFlags, QueryType};
-use crate::rasterizer_interface::{G_SIGNALING_QUERY_REPORT_FENCE, Operation, read_downloads_may_cover};
-use crate::renderer_vulkan::vk_query_cache::{QueryCacheRuntime, QueryContext, SyncValue, ValueSync};
+use crate::rasterizer_interface::{
+    G_SIGNALING_QUERY_REPORT_FENCE, Operation, read_downloads_may_cover,
+};
+use crate::renderer_vulkan::vk_query_cache::{
+    QueryCacheRuntime, QueryContext, SyncValue, ValueSync,
+};
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 use crate::vulkan_common::vulkan_wrapper::{log_error, log_info};
 
@@ -62,7 +65,11 @@ pub struct GuestStreamer {
 
 impl GuestStreamer {
     pub fn new(id: usize) -> Self {
-        Self { base: SimpleStreamer::new(id), pending_sync: Vec::new(), sync_values_scratch: Vec::new() }
+        Self {
+            base: SimpleStreamer::new(id),
+            pending_sync: Vec::new(),
+            sync_values_scratch: Vec::new(),
+        }
     }
 }
 
@@ -230,8 +237,8 @@ impl QueryCacheBase {
     pub fn new(runtime: &mut QueryCacheRuntime) -> Self {
         let mut streamer_mask = 0;
         for i in 0..MAX_QUERY_TYPES {
-            if let Some(id) =
-                runtime.with_streamer_interface(QueryType(i as u32), |streamer, _| streamer.get_id())
+            if let Some(id) = runtime
+                .with_streamer_interface(QueryType(i as u32), |streamer, _| streamer.get_id())
             {
                 streamer_mask |= 1 << id;
             }
@@ -333,7 +340,7 @@ impl QueryCacheBase {
     pub fn counter_report(
         rasterizer: &mut RasterizerVulkan,
         maxwell3d: &Maxwell3D,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         addr: GPUVAddr,
         mut counter_type: QueryType,
         flags: QueryPropertiesFlags,
@@ -344,13 +351,13 @@ impl QueryCacheBase {
         let is_fence = flags.has(QueryPropertiesFlags::IS_A_FENCE);
         let mirrored = flags.has(QueryPropertiesFlags::NX2_MIRROR);
         let requested_type = counter_type;
-        let asid = gpu_memory::get_id(gpu_memory);
+        let asid = gpu_memory.get_id();
         if *QUERY_TRACE || (*SEM_WATCH != 0 && (addr & !0xf) == *SEM_WATCH) {
             log_info!(
                 "nx2 report addr={addr:#x} type={} flags={:#x} payload={payload:#x} as={asid} device={:#x}",
                 counter_type.0,
                 flags.0,
-                gpu_memory::gpu_to_cpu_address(gpu_memory, addr).unwrap_or(0)
+                gpu_memory.gpu_to_cpu_address(addr).unwrap_or(0)
             );
         }
         let has_streamer = {
@@ -362,7 +369,7 @@ impl QueryCacheBase {
             payload = 1;
         }
         let streamer_id = counter_type.0 as usize;
-        let cpu_addr_opt = gpu_memory::gpu_to_cpu_address(gpu_memory, addr);
+        let cpu_addr_opt = gpu_memory.gpu_to_cpu_address(addr);
         let trace = frame_trace::sample(Event::Request);
         if trace != 0 {
             log_info!(
@@ -460,6 +467,7 @@ impl QueryCacheBase {
     pub fn write_immediate(
         &mut self,
         context: &mut QueryContext<'_>,
+        addr: GPUVAddr,
         cpu_addr: DAddr,
         payload: u32,
         has_timestamp: bool,
@@ -478,16 +486,24 @@ impl QueryCacheBase {
                 self.pending_timestamps.entry(cpu_addr).or_insert(timestamp);
             }
         }
-        if has_timestamp {
+        let semaphores = context.gpu.semaphores();
+        if mirrored && semaphores.diverts(cpu_addr) {
+            let guest = context.device_memory.read_u32(cpu_addr);
+            semaphores.set(cpu_addr, payload, guest);
+        } else if has_timestamp {
             context.device_memory.write_block_unsafe(cpu_addr + 8, &timestamp.to_le_bytes());
             context.device_memory.write_block_unsafe(cpu_addr, &u64::from(payload).to_le_bytes());
         } else {
             context.device_memory.write_block_unsafe(cpu_addr, &payload.to_le_bytes());
         }
+        if !mirrored {
+            semaphores.note_direct_release(cpu_addr, addr);
+        }
+        semaphores.on_write(cpu_addr, payload);
         let trace = frame_trace::sample(Event::Write);
         if trace != 0 {
             log_info!(
-                "DKB_QUERY write n={trace} path=immediate device={cpu_addr:#x} type=0 bytes={} value={payload:#x}",
+                "DKB_QUERY write n={trace} path=immediate gpu={addr:#x} device={cpu_addr:#x} type=0 bytes={} value={payload:#x}",
                 if has_timestamp { 8 } else { 4 }
             );
         }
@@ -583,11 +599,11 @@ impl QueryCacheBase {
         &mut self,
         runtime: &mut QueryCacheRuntime,
         context: &mut QueryContext<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) -> bool {
         let mut qc_dirty = false;
         let mut gen_lookup = |runtime: &mut QueryCacheRuntime, address: GPUVAddr| {
-            let Some(cpu_addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, address) else {
+            let Some(cpu_addr) = gpu_memory.gpu_to_cpu_address(address) else {
                 return LookupData { address: 0, found_query: None };
             };
             let (cont_addr, base) = gen_caching_indexing(cpu_addr);
@@ -595,8 +611,8 @@ impl QueryCacheBase {
                 .cached_queries
                 .get(&cont_addr)
                 .and_then(|contents| contents.get(&base).or_else(|| contents.get(&(base + 4))));
-            let found_query =
-                location.and_then(|&location| Self::obtain_query(runtime, location, |query| *query));
+            let found_query = location
+                .and_then(|&location| Self::obtain_query(runtime, location, |query| *query));
             if let Some(query) = &found_query {
                 qc_dirty |= query.flags.has(QueryFlagBits::IS_HOST_MANAGED)
                     && !query.flags.has(QueryFlagBits::IS_GUEST_SYNCED);
@@ -605,9 +621,11 @@ impl QueryCacheBase {
         };
 
         let (render_enable_override, condition) = {
-            let maxwell3d =
-                context.maxwell3d.as_ref().expect("a channel is bound when it renders conditionally");
-            (maxwell3d.regs().render_enable_override, maxwell3d.regs().render_enable)
+            let maxwell3d = context
+                .maxwell3d
+                .as_ref()
+                .expect("a channel is bound when it renders conditionally");
+            (maxwell3d.regs.render_enable_override, maxwell3d.regs.render_enable)
         };
         if render_enable_override != render_enable::Override::UseRenderEnable {
             runtime.end_host_conditional_rendering(context);
@@ -723,6 +741,23 @@ impl QueryCacheBase {
         }
     }
 
+    /// What `ReleaseFences` does for the reports that have no value yet, where the fence manager cannot run: the texture
+    /// cache reads guest memory in the middle of its work (`CachesFlush`). The fences pop these flushes later, and find them
+    /// empty.
+    pub fn land_async_flushes(
+        &mut self,
+        runtime: &mut QueryCacheRuntime,
+        context: &mut QueryContext<'_>,
+    ) {
+        self.commit_async_flushes(runtime, context);
+        context.scheduler.finish(context.state_tracker);
+        let fences = self.flushes_pending.len() - 1;
+        for _ in 0..=fences {
+            self.pop_async_flushes(runtime, context);
+        }
+        self.flushes_pending.resize(fences, 0);
+    }
+
     // Invalidation
 
     pub(super) fn is_wide_query(runtime: &mut QueryCacheRuntime, location: QueryLocation) -> bool {
@@ -812,19 +847,23 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
         discard("unsynchronized", query_base.flags);
         log_error!("Query report value not synchronized. Consider increasing GPU accuracy.");
     } else {
-        runtime.with_streamer_interface(QueryType(op.location.stream_id() as u32), |streamer, _| {
-            query_base.value = query_base.value.wrapping_add(streamer.get_amend_value());
-            streamer.set_accumulation_value(query_base.value);
-            if let Some(query) = streamer.get_query(op.location.query_id()) {
-                query.value = query_base.value;
-            }
-        });
+        runtime.with_streamer_interface(
+            QueryType(op.location.stream_id() as u32),
+            |streamer, _| {
+                query_base.value = query_base.value.wrapping_add(streamer.get_amend_value());
+                streamer.set_accumulation_value(query_base.value);
+                if let Some(query) = streamer.get_query(op.location.query_id()) {
+                    query.value = query_base.value;
+                }
+            },
+        );
         let wide = query_base.flags.has(QueryFlagBits::HAS_TIMESTAMP);
         finish_reads(&mut context, op_cpu_addr, if wide { 16 } else { 4 });
-        // Mirrored releases (Nx2MirrorShadow of nx2.h, query_cache.h:432) and the waiters of semaphores
-        // (Nx2SemaphoreWaiters) are the command processor's: crates/nx2-gpu mirrors before it asks for a report, and looks
-        // at the words itself.
-        if wide {
+        let semaphores = context.gpu.semaphores();
+        if op.mirrored && semaphores.diverts(op_cpu_addr) {
+            let guest = context.device_memory.read_u32(op_cpu_addr);
+            semaphores.set(op_cpu_addr, query_base.value as u32, guest);
+        } else if wide {
             let timestamp =
                 if op.timestamp_captured { op.timestamp } else { context.gpu.get_ticks() };
             context.device_memory.write_block_unsafe(op_cpu_addr + 8, &timestamp.to_le_bytes());
@@ -833,6 +872,10 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
             let value = query_base.value as u32;
             context.device_memory.write_block_unsafe(op_cpu_addr, &value.to_le_bytes());
         }
+        if !op.mirrored && op.counter_type == QueryType::Payload {
+            semaphores.note_direct_release(op_cpu_addr, op.addr);
+        }
+        semaphores.on_write(op_cpu_addr, query_base.value as u32);
         let trace = frame_trace::sample(Event::Write);
         if trace != 0 {
             log_info!(

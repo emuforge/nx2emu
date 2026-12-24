@@ -11,11 +11,12 @@ use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use nx2_gpu::nx2::Semaphores;
 use nx2_types::{COUNTER_HZ, Clock};
 
-pub use crate::buffer_cache::nx2_async_readback::RasterizerDownloadArea;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2_async_readback::G_READ_DOWNLOADS;
+pub use crate::buffer_cache::nx2_async_readback::RasterizerDownloadArea;
 use crate::cache_types::{DAddr, DEVICE_PAGESIZE};
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 
@@ -91,18 +92,29 @@ impl CpuWrites {
 pub struct Gpu {
     clock: Arc<dyn Clock>,
     writes: Arc<Mutex<CpuWrites>>,
+    /// `Nx2MirrorShadow` and `Nx2SemaphoreWaiters`: the front's, which gives them with `set_semaphores`.
+    semaphores: Arc<Mutex<Arc<Semaphores>>>,
 }
 
 impl Gpu {
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { clock, writes: Arc::default() }
+        Self { clock, writes: Arc::default(), semaphores: Arc::default() }
     }
 
     /// `GetTicks`: nanoseconds, as an Ampere GPU counts them.
     #[must_use]
     pub fn get_ticks(&self) -> u64 {
         self.clock.ticks() * (1_000_000_000 / COUNTER_HZ)
+    }
+
+    pub fn set_semaphores(&self, semaphores: Arc<Semaphores>) {
+        *self.semaphores.lock().unwrap_or_else(PoisonError::into_inner) = semaphores;
+    }
+
+    #[must_use]
+    pub fn semaphores(&self) -> Arc<Semaphores> {
+        self.semaphores.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn writes(&self) -> MutexGuard<'_, CpuWrites> {
@@ -150,8 +162,7 @@ impl Gpu {
     ) {
         let mut writes = self.writes();
         writes.take(device_memory);
-        for &(address, size) in
-            writes.written.iter().chain(&writes.pending).chain(&writes.applying)
+        for &(address, size) in writes.written.iter().chain(&writes.pending).chain(&writes.applying)
         {
             callback(address, size as usize);
         }

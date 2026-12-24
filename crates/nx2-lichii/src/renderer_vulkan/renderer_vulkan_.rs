@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use ash::vk;
+use nx2_gpu::SparseRegions;
 
 use super::present::FramebufferLayout;
 use super::present::util::{create_wrapped_buffer, download_color_image};
@@ -206,14 +207,12 @@ impl RendererVulkan {
         options: &Options,
         gpu: Gpu,
         device_memory: Arc<MaxwellDeviceMemoryManager>,
+        sparse_regions: Arc<SparseRegions>,
     ) -> Result<Self, Error> {
         // Create raw Vulkan instance first
-        let instance = create_instance(
-            vk::API_VERSION_1_1,
-            WindowSystemType::Headless,
-            options.validation,
-        )
-        .map_err(|why| Error::NoVulkan(why.to_string()))?;
+        let instance =
+            create_instance(vk::API_VERSION_1_1, WindowSystemType::Headless, options.validation)
+                .map_err(|why| Error::NoVulkan(why.to_string()))?;
         if options.validation {
             // SAFETY: the instance's library is loaded.
             let layers = unsafe { instance.dispatch().entry.enumerate_instance_layer_properties() }
@@ -243,6 +242,7 @@ impl RendererVulkan {
             memory_allocator,
             state_tracker,
             scheduler,
+            sparse_regions,
         );
         let this = Self {
             blit_swapchain,
