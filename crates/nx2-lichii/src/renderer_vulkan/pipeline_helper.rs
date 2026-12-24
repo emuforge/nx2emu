@@ -14,6 +14,7 @@ pub mod pipeline_build;
 pub mod pipeline_build_failure;
 pub mod pipeline_build_trace;
 pub mod pipeline_statistics;
+pub mod vk_descriptor_buffer;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -22,6 +23,8 @@ use std::sync::{Arc, LazyLock};
 
 use ash::vk;
 
+use self::vk_descriptor_buffer::DescriptorBufferRing;
+use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::vk_buffer_cache::{BufferCache, BufferCacheRuntime};
 use crate::renderer_vulkan::vk_descriptor_pool::{self, DescriptorPool, PipelineLayoutCache};
@@ -32,7 +35,7 @@ use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCache, TextureCacheRuntime};
 use crate::renderer_vulkan::vk_update_descriptor::{
-    ComputePassDescriptorQueue, DescriptorBufferRing, DescriptorUpdateEntry, GuestDescriptorQueue,
+    ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
 use crate::shader_environment::cityhash::city_hash64;
 use crate::shader_environment::shader_info::spirv::{
@@ -48,7 +51,7 @@ use crate::texture_cache::texture_cache_base::ImageViewInOut;
 use crate::vulkan_common::vulkan_device::{Device, descriptor_limits};
 use crate::vulkan_common::vulkan_memory_allocator::MemoryAllocator;
 use crate::vulkan_common::vulkan_wrapper as vkw;
-use crate::vulkan_common::vulkan_wrapper::VkResult;
+use crate::vulkan_common::vulkan_wrapper::{CommandBuffer, VkResult};
 
 /// Multiplier of the hashes here
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -70,6 +73,41 @@ pub struct ConfigureContext<'a, 'c> {
     pub descriptor_buffer_ring: &'a mut DescriptorBufferRing,
     pub render_pass_cache: &'a mut RenderPassCache,
     pub channel: &'a mut ChannelInfo<'c>,
+}
+
+impl ConfigureContext<'_, '_> {
+    /// `gpu_memory` of the bound channel
+    #[must_use]
+    pub fn gpu_memory(&self) -> Arc<MemoryManager> {
+        self.texture_cache.gpu_memory()
+    }
+}
+
+/// `PushConstants(layout, flags, offset, size, values)` with the bytes of a plain value that has no padding
+pub fn push_constants_at<T: Copy>(
+    cmdbuf: CommandBuffer,
+    layout: vk::PipelineLayout,
+    flags: vk::ShaderStageFlags,
+    offset: u32,
+    data: &T,
+) {
+    // SAFETY: the bytes of a plain value, of its size.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(data).cast(), size_of::<T>()) };
+    cmdbuf.push_constants_raw(layout, flags, offset, bytes);
+}
+
+/// Descriptor entries that a recorded command reads: the queue's payload, which stays until the frame's work is done.
+#[derive(Clone, Copy)]
+pub struct DescriptorData(pub *const DescriptorUpdateEntry);
+// SAFETY: the worker thread only reads the entries, which the recording thread leaves alone until the frame comes around.
+unsafe impl Send for DescriptorData {}
+
+impl DescriptorData {
+    #[must_use]
+    pub const fn get(self) -> *const DescriptorUpdateEntry {
+        self.0
+    }
 }
 
 /// The buffer cache's runtime with what it reaches
@@ -959,7 +997,7 @@ fn push_array(
     let fill_lookup = fill_key.wrapping_mul(GOLDEN) ^ kind;
     let removal_serial = texture_cache.image_view_removal_serial();
     let scale_epoch = texture_cache.scale_epoch();
-    let sampler_table = texture_cache.graphics_sampler_table_key();
+    let sampler_table = texture_cache.graphics_sampler_table_key() as u64;
     let sampler_changes = texture_cache.graphics_sampler_table_changes();
     let fresh = |kept: &KeptArrayDescriptors| {
         kept.valid
@@ -1039,7 +1077,7 @@ fn push_array(
         kept.rescaled = is_rescaled;
         kept.removal_serial = texture_cache.image_view_removal_serial();
         kept.scale_epoch = texture_cache.scale_epoch();
-        kept.sampler_table = Some(texture_cache.graphics_sampler_table_key());
+        kept.sampler_table = Some(texture_cache.graphics_sampler_table_key() as u64);
         kept.sampler_changes = texture_cache.graphics_sampler_table_changes();
         kept.serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         kept.valid = true;
