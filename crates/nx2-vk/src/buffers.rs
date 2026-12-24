@@ -177,6 +177,26 @@ impl Buffers {
         }
     }
 
+    /// The bytes from `at` on as the next commands would see them, without waiting. Whether some of them are reports that the
+    /// card has not made yet, or `None` when nobody knows the bytes before the card is done.
+    pub fn latest(&self, recorder: &Recorder, at: PAddr, out: &mut [u8]) -> Option<bool> {
+        let range = at.0..at.0 + out.len() as u64;
+        if self.is_drawn(&range) || self.on_card.any(range.clone()) {
+            return None;
+        }
+        let is_pending = {
+            let writes = recorder.writes.lock();
+            let mut pending = writes.iter().filter(|write| !common(write, &range).is_empty());
+            let first = pending.next();
+            if first.into_iter().chain(pending).any(Write::has_time) {
+                return None;
+            }
+            first.is_some()
+        };
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Some(is_pending)
+    }
+
     /// What guest memory has now, whatever the card may have, for telling about a step.
     pub fn peek(&self, at: PAddr, out: &mut [u8]) {
         self.guest.copy_out(at, out);
@@ -482,6 +502,11 @@ impl Buffers {
             self.sync(recorder, PAddr(whole.start), whole.end - whole.start)?;
         }
         Ok(found)
+    }
+
+    /// Whether the card has something of the range that guest memory does not.
+    pub fn is_on_card(&self, range: &Range<u64>) -> bool {
+        self.on_card.any(range.clone())
     }
 
     /// The commands recorded so far wrote these bytes, and guest memory does not have them.

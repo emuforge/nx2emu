@@ -1563,6 +1563,34 @@ fn lanes_together() {
     });
 }
 
+/// Constants whose place each lane finds itself: in rows of four words, in single words, and behind the buffer's end.
+#[test]
+fn constants_by_index() {
+    compare_all(rounds(24), seed(8000), |random| {
+        let mut text = START.to_string();
+        for at in 20..36 {
+            let source = 4 + random.below(16);
+            // Most stay in the first 256 bytes, where there is something.
+            let few = random.pick(&[0x7_u32, 0xf, 0x3f, 0xffff_ffff]);
+            let shift = random.pick(&[4_u32, 4, 4, 5, 2, 0]);
+            let _ = writeln!(text, "LOP3 R40, PT, R{source}, {few:#x}, RZ, 0xc0, !PT");
+            let _ = writeln!(text, "SHF.L.U32 R40, R40, {shift:#x}, RZ");
+            // The start and the read are in different blocks.
+            if random.below(2) == 0 {
+                let _ = writeln!(text, "ISETP.U32.AND.LT P0, PT, R{source}, R4, PT, PT");
+                let _ = writeln!(text, "@P0 BRA %OTHER{at}, PT\nMOV R41, R{source}, lanes=0xf");
+                let _ = writeln!(text, "OTHER{at}:");
+            }
+            let word = random.below(12) * 4;
+            let more = random.pick(&[0, 4, 16, 20, 0u32.wrapping_sub(16), 0u32.wrapping_sub(4)]);
+            let _ = writeln!(text, "IADD3 R40, PT, PT, R40, {more:#x}, RZ, !PT, !PT");
+            let _ = writeln!(text, "LDC.B32 R{at}, R40, c[0x0][{word:#x}]");
+        }
+        text += STORE;
+        (text.clone(), World::new(program(&text), || random.word()))
+    });
+}
+
 /// Lanes that end while others still wait for each other in a loop.
 #[test]
 fn lanes_that_end_early() {

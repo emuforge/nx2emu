@@ -32,6 +32,13 @@ pub struct Write {
     time: Option<usize>,
 }
 
+impl Write {
+    /// Whether some of its bytes are only known when the card is done.
+    pub fn has_time(&self) -> bool {
+        self.time.is_some()
+    }
+}
+
 /// The writes that are not done yet, the oldest first.
 pub struct Writes {
     guest: PhysicalMemory,
@@ -176,7 +183,9 @@ pub struct Recorder {
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
     pub astc: crate::astc::Decoder,
     /// Copies between rows and blocks.
-    pub mover: crate::moves::Mover,
+    pub mover: crate::astc::Program,
+    /// What puts pixels in blocks, and takes them out.
+    pub tiler: crate::astc::Program,
     pub given: Given,
 }
 
@@ -264,7 +273,8 @@ impl Recorder {
             calls: Vec::new(),
             waiter: Some((sender, thread)),
             astc: crate::astc::Decoder::default(),
-            mover: crate::moves::Mover::default(),
+            mover: crate::astc::Program::default(),
+            tiler: crate::astc::Program::default(),
             given: Given::default(),
         })
     }
@@ -807,7 +817,9 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
-        self.mover.close(&self.gpu);
+        for program in [&mut self.mover, &mut self.tiler] {
+            std::mem::take(program).close(&self.gpu);
+        }
         for buffer in self.astc.close(&self.gpu) {
             self.destroy(buffer);
         }

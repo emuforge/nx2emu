@@ -8,23 +8,13 @@ use ash::vk;
 use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
-use crate::gpu::{Error, Gpu, Named};
+use crate::gpu::{Error, Gpu};
 use crate::memory::Purpose;
 use crate::record::{Garbage, Recorder};
 use crate::sparse::Place;
 use crate::tiles::{Rect, Tiles};
 
 const PROGRAM: &[u8] = include_bytes!("../shaders/move.comp.spv");
-/// Bytes of the push constants.
-const CONSTANTS: u32 = 72;
-
-/// The program. It is made when it is needed first.
-#[derive(Default)]
-pub struct Mover {
-    sets: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-}
 
 /// How the rows of a slice lie, and where a rectangle in it starts.
 #[derive(Clone, Copy, Debug)]
@@ -427,107 +417,21 @@ pub fn copy_here(
 /// Records the program, after everything before it and before everything after it.
 fn run(recorder: &mut Recorder, ends: [&End; 2], [wide, high]: [u32; 2]) -> Result<(), Error> {
     let gpu = recorder.gpu.clone();
-    let mut mover = std::mem::take(&mut recorder.mover);
-    let result = (|| {
-        if mover.pipeline == vk::Pipeline::null() {
-            mover.make(&gpu)?;
-        }
-        let step = gpu.limits.min_storage_buffer_offset_alignment.max(4);
-        let mut words = Vec::with_capacity(CONSTANTS as usize / 4);
-        let infos = ends.map(|end| {
-            let offset = end.span.start / step * step;
-            let range = (end.span.end - offset).next_multiple_of(4);
-            words.extend(end.rows.constants((end.base - offset.cast_signed()) as u32));
-            [vk::DescriptorBufferInfo { buffer: end.buffer, offset, range }]
-        });
-        words.extend([wide / 4, high]);
-        let set = recorder.set(mover.sets)?;
-        let writes = [0, 1].map(|at| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(at as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[at])
-        });
-        // SAFETY: the set is new, and both buffers live until the commands are done.
-        unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
-        let constants: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        recorder.full_barrier()?;
-        let commands = recorder.commands()?;
-        let (device, compute) = (&gpu.device, vk::PipelineBindPoint::COMPUTE);
-        let stage = vk::ShaderStageFlags::COMPUTE;
-        // SAFETY: no rendering is open, and the set and the constants are those of the layout. The program stays inside of the
-        // rectangle, and all of its bytes are in the ranges of the set.
-        unsafe {
-            device.cmd_bind_pipeline(commands, compute, mover.pipeline);
-            device.cmd_bind_descriptor_sets(commands, compute, mover.layout, 0, &[set], &[]);
-            device.cmd_push_constants(commands, mover.layout, stage, 0, &constants);
-            device.cmd_dispatch(commands, (wide / 4).div_ceil(16), high.div_ceil(8), 1);
-        }
-        recorder.full_barrier()
-    })();
-    recorder.mover = mover;
-    result
-}
-
-impl Mover {
-    fn make(&mut self, gpu: &Gpu) -> Result<(), Error> {
-        let device = &gpu.device;
-        let binding = |at| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(at)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        };
-        if self.sets == vk::DescriptorSetLayout::null() {
-            let bindings = [binding(0), binding(1)];
-            let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-            // SAFETY: two storage buffers are less than what every card allows.
-            self.sets = unsafe { device.create_descriptor_set_layout(&info, None) }
-                .named("vkCreateDescriptorSetLayout")?;
-        }
-        if self.layout == vk::PipelineLayout::null() {
-            let sets = [self.sets];
-            let constants = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(CONSTANTS)];
-            let info = vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(&sets)
-                .push_constant_ranges(&constants);
-            // SAFETY: the set layout is alive, and every card allows 128 bytes of constants.
-            self.layout = unsafe { device.create_pipeline_layout(&info, None) }
-                .named("vkCreatePipelineLayout")?;
-        }
-        let code: Vec<u32> =
-            PROGRAM.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-        let info = vk::ShaderModuleCreateInfo::default().code(&code);
-        // SAFETY: spirv-val passes the program.
-        let module =
-            unsafe { device.create_shader_module(&info, None) }.named("vkCreateShaderModule")?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
-        // SAFETY: the program has the bindings and constants of the layout. The pipeline does not need the module any more.
-        let made = unsafe {
-            let made = device.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
-            device.destroy_shader_module(module, None);
-            made
-        };
-        self.pipeline = made.map_err(|(_, why)| Error::Call("vkCreateComputePipelines", why))?[0];
-        Ok(())
-    }
-
-    /// Destroys it. The card is done with it.
-    pub fn close(&mut self, gpu: &Gpu) {
-        // SAFETY: the caller has waited for the card. Null is allowed.
-        unsafe {
-            gpu.device.destroy_pipeline(self.pipeline, None);
-            gpu.device.destroy_pipeline_layout(self.layout, None);
-            gpu.device.destroy_descriptor_set_layout(self.sets, None);
-        }
-        *self = Self::default();
-    }
+    let mut program = std::mem::take(&mut recorder.mover);
+    let made = program.make(&gpu, PROGRAM);
+    recorder.mover = program;
+    made?;
+    let step = gpu.limits.min_storage_buffer_offset_alignment.max(4);
+    let mut words = Vec::new();
+    let [from, to] = ends.map(|end| {
+        let offset = end.span.start / step * step;
+        let range = (end.span.end - offset).next_multiple_of(4);
+        words.extend(end.rows.constants((end.base - offset.cast_signed()) as u32));
+        vk::DescriptorBufferInfo { buffer: end.buffer, offset, range }
+    });
+    words.extend([wide / 4, high]);
+    let set = program.set(recorder, from, to)?;
+    recorder.full_barrier()?;
+    program.run(recorder, set, &words, [(wide / 4).div_ceil(16), high.div_ceil(8)])?;
+    recorder.full_barrier()
 }

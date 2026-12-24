@@ -34,6 +34,8 @@ struct Pictures {
     folder: PathBuf,
     /// The picture whose steps are told, and the folder for them.
     steps: Option<(usize, usize)>,
+    /// Only the times are wanted, and no picture is read back.
+    is_timed: bool,
 }
 
 impl Pictures {
@@ -69,13 +71,14 @@ impl Watcher for Pictures {
     }
     fn shown(&mut self, renderer: &mut VulkanRenderer) {
         let (number, at) = (self.count, self.start.elapsed().as_secs_f64());
-        match renderer.read_frame() {
+        match if self.is_timed { None } else { renderer.read_frame() } {
             Some(frame) => {
                 println!("picture {number}: after {at:.3} s");
                 let file = self.folder.join(format!("frame-{number:04}.png"));
                 // The writer has ended after an error, which `frames` gives.
                 let _ = self.files.send((file, frame));
             }
+            None if self.is_timed => println!("picture {number}: after {at:.3} s"),
             None => println!("picture {number}: after {at:.3} s, nothing is shown"),
         }
         let given = renderer.report().given;
@@ -106,7 +109,7 @@ pub fn frames(
     folder: &Path,
     card: Option<&str>,
     steps: Option<(usize, usize)>,
-    validation: bool,
+    [validation, is_timed]: [bool; 2],
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     let mut trace = super::open(file)?;
@@ -135,6 +138,7 @@ pub fn frames(
                 folder,
                 steps,
                 given: Given::default(),
+                is_timed,
             };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),

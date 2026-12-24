@@ -13,9 +13,12 @@ const ENCODE: &[u8] = include_bytes!("../shaders/bc3.comp.spv");
 /// Bytes of the buffer for pixels. A piece of a texture that is decoded at once has at most as many.
 pub const MOST: u64 = 64 << 20;
 
+/// The most constants of a [`Program`].
+const WORDS: u32 = 18;
+
 /// A program with two storage buffers and a few constants.
 #[derive(Clone, Copy, Default)]
-struct Program {
+pub struct Program {
     sets: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -40,7 +43,7 @@ pub struct Decoder {
 }
 
 impl Program {
-    fn make(&mut self, gpu: &Gpu, code: &[u8]) -> Result<(), Error> {
+    pub fn make(&mut self, gpu: &Gpu, code: &[u8]) -> Result<(), Error> {
         if self.pipeline != vk::Pipeline::null() {
             return Ok(());
         }
@@ -57,12 +60,13 @@ impl Program {
         self.sets = unsafe { gpu.device.create_descriptor_set_layout(&info, None) }
             .named("vkCreateDescriptorSetLayout")?;
         let sets = [self.sets];
-        let constants =
-            [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(24)];
+        let constants = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(WORDS * 4)];
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&sets)
             .push_constant_ranges(&constants);
-        // SAFETY: the set layout was just made, and 24 bytes are less than what every card allows.
+        // SAFETY: the set layout was just made, and the constants are less than what every card allows.
         self.layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
             .named("vkCreatePipelineLayout")?;
         let code: Vec<u32> =
@@ -87,7 +91,7 @@ impl Program {
     }
 
     /// A set for commands that are recorded now. The caller keeps the buffers alive until they are done.
-    fn set(
+    pub fn set(
         &self,
         recorder: &mut Recorder,
         from: vk::DescriptorBufferInfo,
@@ -107,16 +111,15 @@ impl Program {
         Ok(set)
     }
 
-    /// Records a run for as many blocks of a kind. The program checks its place against the size in `words`.
-    fn run(
+    /// Records a run of as many groups. The program checks its place against the size in `words`.
+    pub fn run(
         &self,
         recorder: &mut Recorder,
         set: vk::DescriptorSet,
         words: &[u32],
-        blocks: [u32; 2],
+        [across, down]: [u32; 2],
     ) -> Result<(), Error> {
         let constants: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let [across, down] = blocks.map(|count| count.div_ceil(8));
         let commands = recorder.commands()?;
         let (device, compute) = (&recorder.gpu.device, vk::PipelineBindPoint::COMPUTE);
         let stage = vk::ShaderStageFlags::COMPUTE;
@@ -131,7 +134,7 @@ impl Program {
         Ok(())
     }
 
-    fn close(self, gpu: &Gpu) {
+    pub fn close(self, gpu: &Gpu) {
         // SAFETY: the caller has waited for the card. Null is allowed.
         unsafe {
             gpu.device.destroy_pipeline(self.pipeline, None);
@@ -241,7 +244,7 @@ pub fn decode(
             };
             let first = (to / 4) as u32;
             let words = [side[0], side[1], size[0], size[1], ((offset - base) / 16) as u32, first];
-            let count = [0, 1].map(|axis| size[axis].div_ceil(side[axis]));
+            let count = [0, 1].map(|axis| size[axis].div_ceil(side[axis]).div_ceil(8));
             decoder.decode.run(recorder, set, &words, count)?;
             done.push((to, size));
         }
@@ -262,7 +265,7 @@ pub fn decode(
         };
         for &(to, size) in &done {
             let words = [size[0], size[1], (to / 4) as u32, (to / 4 / 8) as u32];
-            decoder.encode.run(recorder, set, &words, size.map(|size| size.div_ceil(4)))?;
+            decoder.encode.run(recorder, set, &words, size.map(|size| size.div_ceil(32)))?;
         }
         recorder.barrier(written, (S::COPY, A::TRANSFER_READ))?;
         Ok((encoded, done.into_iter().map(|(to, _)| to / 4).collect()))

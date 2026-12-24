@@ -30,6 +30,7 @@ mod targets;
 mod tests;
 mod textures;
 mod tiles;
+mod tiling;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -1755,6 +1756,20 @@ impl Renderer for VulkanRenderer {
             inner.bring_back(&(at.0..at.0 + size))?;
             inner.buffers.flush(&mut inner.recorder, at, size)
         });
+    }
+
+    fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
+        let mut inner = lock(&self.inner);
+        let inner = &mut *inner;
+        let size = out.len() as u64;
+        if !inner.buffers.has(at, size) {
+            return false;
+        }
+        let Some(is_pending) = inner.buffers.latest(&inner.recorder, at, out) else { return false };
+        if is_pending {
+            inner.run("a wait for a report", |inner| inner.recorder.full_barrier());
+        }
+        true
     }
 
     fn invalidate(&mut self, at: PAddr, size: u64) {

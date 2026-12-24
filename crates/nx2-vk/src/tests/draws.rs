@@ -198,6 +198,31 @@ fn the_time_in_a_report_is_in_nanoseconds() {
     });
 }
 
+#[test]
+fn a_report_that_the_card_has_not_made_is_known_without_waiting() {
+    each_card(&[], |bench| {
+        bench.guest.copy_in(PAddr(0), &[7; 64]);
+        let waits = bench.renderer.report().given.waits;
+        bench.renderer.query(&payload(0, 5));
+        bench.renderer.query(&payload(8, 6));
+        let mut out = [0; 12];
+        assert!(bench.renderer.latest(PAddr(4), &mut out));
+        let words = [out[..4].to_vec(), out[4..].to_vec()];
+        assert_eq!(
+            words,
+            [vec![0; 4], 6u64.to_le_bytes().to_vec()],
+            "and nothing of the old bytes"
+        );
+        assert_eq!(bench.renderer.report().given.waits, waits);
+        // A time is known only when the card is done.
+        bench.renderer.query(&Query { timestamp: true, ..payload(16, 5) });
+        assert!(!bench.renderer.latest(PAddr(24), &mut out[..8]));
+        // What a program or a clear wrote is only on the card.
+        bench.renderer.fill(PAddr(0x1000), 64, 9);
+        assert!(!bench.renderer.latest(PAddr(0x1000), &mut out[..4]));
+    });
+}
+
 /// An image of random bytes in blocks of 2 GOBs, and its rows.
 fn blocks(random: &mut Random, size: [u32; 2]) -> (Vec<u8>, Vec<u8>) {
     let row = size[0] as usize * 4;
