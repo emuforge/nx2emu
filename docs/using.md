@@ -9,8 +9,8 @@ nx2emu opens `.nx` and `.nup` files. The file is only read. No firmware, key fil
 
 Until the game's first picture the window shows the game's name, the seconds since the start, and how many programs were
 compiled for the graphics card. The game waits for each program that it uses for the first time. When one takes more than two
-seconds, a line under the last picture says so. The graphics driver keeps its part of this work on disk, where it
-has a cache.
+seconds, a line under the last picture says so. What was compiled is kept in the data folder for the
+next start.
 
 | Option | Effect |
 |---|---|
@@ -67,6 +67,7 @@ Besides forge-app's settings (full screen, aspect, integer scaling, VSync, FPS, 
 | `games/` | Settings that are kept for a game |
 | `saves/<program>/` | Saved games, as [Saves](hw/saves.md) says |
 | `screenshots/` | Screenshots |
+| `programs/<program>/` | Programs that were compiled for the graphics card. Without it they are compiled again |
 
 ## Platforms
 
