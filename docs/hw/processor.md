@@ -48,10 +48,11 @@ fetch. A processor that is set up to ignore that byte does the access. How the c
 STXR has to fail after another thread has written there, also when the value is the same as before. A list without locks
 relies on it: others can take its head and put it back meanwhile, with another element behind it.
 
-- Each 64 bytes of main memory have a version (`crates/nx2-mem/src/monitor.rs`). LDXR notes it. Each exchange that writes
+- Each 16 bytes of main memory have a version (`crates/nx2-mem/src/monitor.rs`). LDXR notes it. Each exchange that writes
   (STXR, CAS, SWP, LDADD and its relatives, and those of the kernel) changes it, and STXR fails when it has changed. The
   check and the write of STXR are one step for all other exchanges.
-- 65,536 versions are shared by all of memory, so an STXR can fail without a reason, which Arm allows too.
+- There are 256 versions, one for each 16 bytes of a page, and all pages share them. So generated code finds the version
+  from the address alone, whichever way the page is mapped. An STXR can fail without a reason, which Arm allows too.
 - **A known difference: a plain store of the same value is not noticed.** On an Apple M2, STXR failed after it in each of
   2,000,000 rounds. A store of another value is noticed. To catch it, each store would have to look at the version: in the
   interpreter that is 0.3% more instructions in a game's start, and in generated code 17% more code and roughly 7% more
@@ -72,21 +73,27 @@ are the safety against it: an operation goes in only together with them.
 - **A block follows the program:** over a jump to where it goes, into a function and back out of it, and on behind a
   conditional jump forward. It ends at a conditional jump back, or at the eighth conditional jump. The way out in the
   middle writes back only what has changed until there.
-- **Registers** stay in the host's from one instruction to the next: up to nine of X and SP, and up to twelve of V. They
+- **Registers** stay in the host's from one instruction to the next: up to eight of X and SP, and up to twelve of V. They
   are written back where a block ends and before the interpreter's function needs them.
 - **A loop** whose last jump goes to its start, and that uses no more registers than that, keeps them for all of its rounds.
 - **Flags** are worked out only when somebody can see them. That is looked for up to eight instructions behind each way
   out, and an access to memory there counts, as it can fault.
 - **What is not translated** is done by the interpreter's function. For arithmetic and vectors, the block calls it and goes
   on. `boot --jit` shows by name how often, at the end.
-- **Exclusive and atomic accesses** call the interpreter's function too, so that there is one monitor.
+- **Exclusive and atomic accesses** follow the same versions as the interpreter, with two locked instructions of the host
+  each. The interpreter's function does pairs, minimum and maximum, and what has to wait for another core.
 - **Floating point** uses the host's instructions, with FPCR's rounding and its small numbers as zero, and the host's flags
   become those of FPSR. The interpreter's function does it when the result is NaN, infinite or the smallest normal number:
   which NaN comes out, and whether the last was an underflow, is not the same on both processors, and the host says
   nothing of a small number times infinity. A small operand that is to be zero stops the host, and the interpreter does
   that instruction.
-- **One code cache for all cores of an address space.** Blocks go to the next one through a slot each, and a jump to a
-  register looks into a table that each core has.
+- **One code cache for all cores of an address space.** Blocks jump to the next one directly, and the distance of that jump
+  is changed when the block is made or taken away. A jump to a register looks into a table that each core has.
+- **A call of the guest is a call of the host,** which also puts the address to return to on the host's stack. When a
+  return goes to that address, the host returns, and otherwise it looks into the table. This forgets all calls when
+  generated code comes back, which it does after 65,536 instructions at the latest.
+- **What is seldom needed is apart:** ways out, and calls of the interpreter. In a game, much of the time goes into
+  fetching code: it runs so much of it that it is not in the host's first cache, and often not in the second.
 - **Memory** is accessed through `AddressSpace::host_view`. An address is checked before its first use in a block, as the
   guest's 64 bits could otherwise reach memory of the host. When the host faults, the registers are brought to where they
   were before the instruction, and the interpreter does it: it tells the renderer's tracker, or gives the guest's fault.
@@ -96,8 +103,8 @@ are the safety against it: an operation goes in only together with them.
 
 **Where it differs from the interpreter:**
 
-- The budget ends at the same instruction. A request to halt is only seen between runs of generated code, so up to the
-  whole budget later (100,000 instructions). The interpreter looks at each instruction.
+- The budget ends at the same instruction. A request to halt is only seen between runs of generated code, so up to
+  65,536 instructions later. The interpreter looks at each instruction.
 - When a store of several registers crosses into a page that does not allow it, the first ones can be written already. The
   fault and the registers are the same.
 - When FPCR wants small numbers to be zero, four flags of FPSR can differ: a result that became zero is also inexact, a
