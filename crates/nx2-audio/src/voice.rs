@@ -340,7 +340,9 @@ impl Voice {
             if state.offset == 0 && self.format == Format::Adpcm && wave.context[0] != 0 {
                 state.adpcm = Adpcm::read(&guest.read(wave.context[0], 6));
             }
-            let again = wave.looped && state.loops > 0 && wave.again[0] <= wave.again[1];
+            // A game that gives no range repeats all of it. The base plays nothing then.
+            let given = wave.again[1] != 0 && wave.again[0] <= wave.again[1];
+            let again = wave.looped && state.loops > 0 && given;
             let [from, to] = if again { wave.again } else { wave.range };
             let left = start + wanted - data.len();
             let had = data.len();

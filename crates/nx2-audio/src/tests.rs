@@ -419,6 +419,18 @@ fn a_voice_is_heard_and_the_game_is_told_how_far_it_is() {
 }
 
 #[test]
+fn data_that_repeats_without_a_range_repeats_as_a_whole() {
+    let mut game = Game::new();
+    game.mix(0, 1., NOWHERE, NO_SPLITTER);
+    game.voice(0, 1000, 100, 0, NO_SPLITTER);
+    game.voices[0x90] = 1;
+    put(&mut game.voices, 0x94, u32::MAX);
+    game.update().unwrap();
+    (0..3).for_each(|_| assert_eq!(game.frame(), [[1000; 2]; 2]));
+    assert_eq!(game.update().unwrap().voices[..2], 720_u16.to_le_bytes());
+}
+
+#[test]
 fn a_voice_that_stops_fades_away_and_does_not_click() {
     let mut game = Game::new();
     game.mix(0, 1., NOWHERE, NO_SPLITTER);
