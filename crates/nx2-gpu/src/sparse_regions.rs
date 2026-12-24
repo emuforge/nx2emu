@@ -7,29 +7,15 @@
 // C++ has one of each for the process, and here [`SparseRegions`] has those of a console. The services fill it (nx2_gsv.h),
 // and the renderer's texture cache asks it.
 //
-// In Lichii a sparse region has a range of the device's addresses, and a block gets memory behind those. Here a graphics
-// address leads straight to memory, so the block's memory goes into the [`Space`], in the parts that are still sparse there.
+// A region has a range of the device's addresses, and a block gets memory behind those: [`crate::device_ranges`].
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nx2_types::{GpuVa, PAGE_SIZE, PAddr};
-
-use crate::space::Space;
-
-/// Memory of a block, or of a part of one, at a graphics address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BackedBlock {
-    pub gpu_address: u64,
-    pub memory: PAddr,
-    pub size: u64,
-}
-
-/// `Nx2SparseBackingHandler`: gets the address and the bytes of a write, and gives the memory of all blocks that the write
-/// touches and that have some.
-pub type SparseBackingHandler = Arc<dyn Fn(u64, &[u8]) -> Vec<BackedBlock> + Send + Sync>;
+/// `Nx2SparseBackingHandler`: gets the address and the bytes of a write.
+pub type SparseBackingHandler = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
 
 /// Which blocks of each sparse region have been written (got memory), for the texture cache: an
 /// image over blocks nobody wrote is all zeros and needs no device memory.
@@ -108,14 +94,17 @@ impl SparseRegions {
             || gpu_address >= self.high.load(Ordering::Relaxed)
     }
 
-    /// `Nx2BackSparseWrite`. The caller maps what it gets: [`Space::back_sparse_write`].
-    fn back_sparse_write(&self, gpu_address: u64, data: &[u8]) -> Vec<BackedBlock> {
+    /// `Nx2BackSparseWrite`: the GPU memory manager calls it before each write, with the bytes it writes
+    /// (blocks nobody wrote that only get zeros need no memory: they read zero already).
+    pub fn back_sparse_write(&self, gpu_address: u64, data: &[u8]) {
         if self.is_outside_span(gpu_address, data.len() as u64) {
-            return Vec::new();
+            return;
         }
         // C++ calls it with its lock held, which is a recursive one.
         let handler = self.backing.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        handler.map_or_else(Vec::new, |handler| handler(gpu_address, data))
+        if let Some(handler) = handler {
+            handler(gpu_address, data);
+        }
     }
 
     /// `Nx2SparseRegionCreated`.
@@ -240,34 +229,6 @@ impl SparseRegions {
     }
 }
 
-impl Space {
-    /// `Nx2BackSparseWrite`, for the GPU memory manager before each write: sparse blocks that the write touches get memory.
-    /// Whoever has a copy of a space calls it for the copy, too: a block that has memory already comes again.
-    pub fn back_sparse_write(&mut self, regions: &SparseRegions, at: GpuVa, data: &[u8]) {
-        for block in regions.back_sparse_write(at.0, data) {
-            self.back_sparse(block);
-        }
-    }
-
-    /// Maps a block's memory where the space is sparse. What the game mapped over it stays.
-    fn back_sparse(&mut self, block: BackedBlock) {
-        let mut done = 0;
-        while done < block.size {
-            let at = GpuVa(block.gpu_address + done);
-            let (is_sparse, left) = match self.find(at) {
-                Some(found) => (found.target.is_none(), found.left),
-                None => (false, PAGE_SIZE - at.page_offset()),
-            };
-            let size = left.min(block.size - done);
-            if is_sparse {
-                // `PTEKind::PITCH`
-                self.map(at, block.memory.0 + done, size, 0);
-            }
-            done += size;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,21 +237,20 @@ mod tests {
     const BLOCK: u64 = 4 << 20;
 
     #[test]
-    fn a_block_gets_memory_where_the_space_is_sparse() {
+    fn only_writes_in_the_span_ask_for_memory() {
         let regions = SparseRegions::default();
-        let block = BackedBlock { gpu_address: START, memory: PAddr(0x10_0000), size: 0x4000 };
-        regions.set_sparse_backing(Some(Arc::new(move |_: u64, _: &[u8]| vec![block])));
-        let mut space = Space::default();
-        space.map_sparse(GpuVa(START), 0x4000);
-        space.map(GpuVa(START + 0x1000), 0x5000, 0x1000, 6);
-        // Outside of the span nobody is asked.
-        space.back_sparse_write(&regions, GpuVa(START), &[1]);
-        assert_eq!(space.find(GpuVa(START)).and_then(|found| found.target), None);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let writes = asked.clone();
+        regions.set_sparse_backing(Some(Arc::new(move |at: u64, data: &[u8]| {
+            writes.lock().unwrap().push((at, data.len()));
+        })));
+        regions.back_sparse_write(START, &[1]);
         regions.add_sparse_span(START, 0x4000);
-        space.back_sparse_write(&regions, GpuVa(START), &[1]);
-        let places = [0, 0x1000, 0x2000, 0x3000]
-            .map(|offset| space.find(GpuVa(START + offset)).and_then(|found| found.target));
-        assert_eq!(places, [Some(0x10_0000), Some(0x5000), Some(0x10_2000), Some(0x10_3000)]);
+        for at in [START - 1, START, START + 0x4000] {
+            regions.back_sparse_write(at, &[1]);
+        }
+        regions.back_sparse_write(START - 1, &[1, 2]);
+        assert_eq!(*asked.lock().unwrap(), [(START, 1), (START - 1, 2)]);
     }
 
     #[test]

@@ -5,8 +5,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use nx2_types::PAddr;
-
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS};
 
@@ -224,7 +222,7 @@ pub fn land_owed_word(
     value: u32,
     real: u32,
 ) -> bool {
-    if !memory.physical().contains(PAddr(address), 4) {
+    if memory.get_pointer(address).is_none() || memory.get_pointer(address + 3).is_none() {
         return false;
     }
     if address & 3 == 0 {

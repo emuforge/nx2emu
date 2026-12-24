@@ -1,0 +1,443 @@
+//! `core/device_memory_manager` (.h, .inc) of Lichii, the device addresses of the graphics processor (`Allocate`, `Free`, `Map`,
+//! `Unmap`, the pages behind an address and the addresses of a page).
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// In Lichii all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
+// memory is that place in memory, and only sparse regions have ranges of their own, above it. A region keeps its range from
+// 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
+//
+// Left out: `KeepWrites`, `ReadKept` and `WriteKept` (device_memory_manager.inc:548-640), `HintCold` (265-337), the processes and
+// what is only there for logs (`mapping_asid_plus1`), and the runs of pages (`TrackContinuityImpl`, `CutContinuityAt`, 438-480)
+// with the translations that a thread keeps, which only make the same answers faster.
+#![allow(missing_docs, reason = "the names are those of the C++ file")]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use nx2_mem::PhysicalMemory;
+use nx2_types::{PAGE_SIZE, PAddr};
+
+/// The size of the device's address space (`MaxwellDeviceTraits::device_virtual_bits`).
+pub const DEVICE_SPACE: u64 = 1 << 36;
+/// `Common::AlignUp(size, 0x20000)` in nvhost_as_gpu.cpp.
+const ALIGNMENT: u64 = 0x2_0000;
+/// Freed blocks are kept for the next allocation of the same size, up to this many bytes.
+const MAX_RECYCLED_BYTES: u64 = 1 << 30;
+/// Pages of a part of the table, which is made when one of them gets memory.
+const PART: usize = 1024;
+/// How many accesses without memory are logged.
+const REPORTS: u32 = 16;
+
+/// `compressed_physical_ptr` of each page: the number of the page in memory and one, or 0 without memory.
+type Part = Box<[AtomicU32]>;
+
+/// `DeviceMemoryManagerAllocator` and its `FlatAllocator`.
+struct Allocator {
+    /// Free ranges by their start, with their ends.
+    free: BTreeMap<u64, u64>,
+    current_linear_alloc_end: u64,
+    recycled: Vec<(u64, u64)>,
+    recycled_bytes: u64,
+}
+
+impl Allocator {
+    fn new(first: u64) -> Self {
+        let free = (first < DEVICE_SPACE).then_some((first, DEVICE_SPACE));
+        Self {
+            free: free.into_iter().collect(),
+            current_linear_alloc_end: first,
+            recycled: Vec::new(),
+            recycled_bytes: 0,
+        }
+    }
+
+    /// First free range of the size at or after `from`.
+    fn find_free(&self, from: u64, size: u64) -> Option<u64> {
+        self.free.iter().find_map(|(&start, &end)| {
+            let start = start.max(from);
+            (start < end && end - start >= size).then_some(start)
+        })
+    }
+
+    fn allocate_new(&mut self, size: u64) -> Option<u64> {
+        // Continue after the previous allocation, then look for a gap from the start of the space.
+        let start = self
+            .find_free(self.current_linear_alloc_end, size)
+            .or_else(|| self.find_free(0, size))?;
+        let (&from, &to) = self.free.range(..=start).next_back()?;
+        self.free.remove(&from);
+        for (from, to) in [(from, start), (start + size, to)] {
+            if from < to {
+                self.free.insert(from, to);
+            }
+        }
+        self.current_linear_alloc_end = start + size;
+        Some(start)
+    }
+
+    fn free_now(&mut self, mut start: u64, size: u64) {
+        // Freeing the newest allocation lets the next one take its place
+        if start + size == self.current_linear_alloc_end {
+            self.current_linear_alloc_end = start;
+        }
+        let mut end = start + size;
+        if let Some(after) = self.free.remove(&end) {
+            end = after;
+        }
+        if let Some((&before, &to)) = self.free.range(..start).next_back()
+            && to == start
+        {
+            start = before;
+        }
+        self.free.insert(start, end);
+    }
+
+    /// The allocator only hands out fresh space until it reaches the end of the address space,
+    /// so a range freed and mapped again every frame would climb through it, and caches keyed by
+    /// device address would see new memory each time. Freed blocks are kept for the next allocation
+    /// of the same size instead.
+    fn allocate(&mut self, size: u64) -> Option<u64> {
+        if let Some(at) = self.recycled.iter().rposition(|(_, recycled)| *recycled == size) {
+            self.recycled_bytes -= size;
+            return Some(self.recycled.remove(at).0);
+        }
+        if let Some(address) = self.allocate_new(size) {
+            return Some(address);
+        }
+        // Out of space: give the kept blocks back so the allocator can merge them.
+        for (address, size) in std::mem::take(&mut self.recycled) {
+            self.free_now(address, size);
+        }
+        self.recycled_bytes = 0;
+        self.allocate_new(size)
+    }
+
+    fn free(&mut self, address: u64, size: u64) {
+        self.recycled.push((address, size));
+        self.recycled_bytes += size;
+        while self.recycled_bytes > MAX_RECYCLED_BYTES {
+            let (address, size) = self.recycled.remove(0);
+            self.recycled_bytes -= size;
+            self.free_now(address, size);
+        }
+    }
+}
+
+/// Device addresses above the console's memory, and the memory behind their pages.
+pub struct DeviceRanges {
+    /// The size of the console's memory.
+    memory: u64,
+    /// Where the ranges start.
+    first: u64,
+    /// The end of the highest range that there was.
+    end: AtomicU64,
+    parts: Box<[OnceLock<Part>]>,
+    allocator: Mutex<Allocator>,
+    /// `compressed_device_addr`: the device pages of a page of memory. Its lock is `mapping_guard`.
+    device_pages: Mutex<HashMap<u32, Vec<u32>>>,
+    /// How many pages of memory are in `device_pages`.
+    backed: AtomicUsize,
+    /// `translation_generation`
+    generation: AtomicU64,
+}
+
+impl std::fmt::Debug for DeviceRanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRanges")
+            .field("first", &self.first)
+            .field("end", &self.end)
+            .field("backed", &self.backed)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl DeviceRanges {
+    /// For a console with `memory` bytes of memory.
+    #[must_use]
+    pub fn new(memory: u64) -> Self {
+        let first = memory.next_multiple_of(ALIGNMENT);
+        let pages = DEVICE_SPACE.saturating_sub(first) / PAGE_SIZE;
+        Self {
+            memory,
+            first,
+            end: AtomicU64::new(first),
+            parts: (0..pages.div_ceil(PART as u64)).map(|_| OnceLock::new()).collect(),
+            allocator: Mutex::new(Allocator::new(first)),
+            device_pages: Mutex::default(),
+            backed: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    /// `Allocate`: a range without memory, or `None` when the device's address space is full.
+    #[must_use]
+    pub fn allocate(&self, size: u64) -> Option<u64> {
+        let size = size.checked_next_multiple_of(ALIGNMENT)?;
+        let address = lock(&self.allocator).allocate(size)?;
+        self.end.fetch_max(address + size, Ordering::SeqCst);
+        Some(address)
+    }
+
+    /// `Free`. The range has no memory any more.
+    pub fn free(&self, address: u64, size: u64) {
+        lock(&self.allocator).free(address, size.next_multiple_of(ALIGNMENT));
+    }
+
+    /// The number of a page behind the start of the ranges.
+    const fn page_index(&self, address: u64) -> usize {
+        ((address - self.first) / PAGE_SIZE) as usize
+    }
+
+    fn entry(&self, page: usize) -> u32 {
+        let part = self.parts.get(page / PART).and_then(OnceLock::get);
+        part.map_or(0, |part| part[page % PART].load(Ordering::Acquire))
+    }
+
+    /// Gives a page other memory, or none.
+    fn set(&self, device_pages: &mut HashMap<u32, Vec<u32>>, page: usize, entry: u32) {
+        let part = match entry {
+            0 => self.parts[page / PART].get(),
+            _ => Some(
+                self.parts[page / PART]
+                    .get_or_init(|| (0..PART).map(|_| AtomicU32::new(0)).collect()),
+            ),
+        };
+        let Some(part) = part else { return };
+        let old = part[page % PART].swap(entry, Ordering::AcqRel);
+        if old == entry {
+            return;
+        }
+        if old != 0
+            && let Some(pages) = device_pages.get_mut(&(old - 1))
+        {
+            pages.retain(|other| *other != page as u32);
+            if pages.is_empty() {
+                device_pages.remove(&(old - 1));
+            }
+        }
+        if entry != 0 {
+            device_pages.entry(entry - 1).or_default().push(page as u32);
+        }
+    }
+
+    fn change(&self, address: u64, size: u64, entry: impl Fn(u32) -> u32) {
+        let pages = size.div_ceil(PAGE_SIZE) as u32;
+        let first = self.page_index(address);
+        let mut device_pages = lock(&self.device_pages);
+        for n in 0..pages {
+            self.set(&mut device_pages, first + n as usize, entry(n));
+        }
+        self.backed.store(device_pages.len(), Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// `Map`: puts memory behind a part of a range, from now on and for every thread. Whole pages.
+    pub fn map(&self, address: u64, memory: PAddr, size: u64) {
+        let first = (memory.0 / PAGE_SIZE) as u32;
+        self.change(address, size, |n| first + n + 1);
+    }
+
+    /// `Unmap`, without what C++ first tells the rasterizer: that is for the caller.
+    pub fn unmap(&self, address: u64, size: u64) {
+        self.change(address, size, |_| 0);
+    }
+
+    /// `TranslationGeneration`: changes whenever [`DeviceRanges::map`] or [`DeviceRanges::unmap`] ran.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// How many bytes there are from a device address to the end of memory, or to the end of all ranges. `None` for one that
+    /// is in neither.
+    #[must_use]
+    pub fn left(&self, address: u64) -> Option<u64> {
+        if address < self.memory {
+            return Some(self.memory - address);
+        }
+        let end = self.end.load(Ordering::Acquire);
+        (address >= self.first && address < end).then(|| end - address)
+    }
+
+    /// The memory behind a device address, or `None` when there is none, and how many bytes go on like this, up to `size`. It
+    /// can be more than what this says.
+    #[must_use]
+    pub fn find(&self, address: u64, size: u64) -> (Option<PAddr>, u64) {
+        if address < self.memory {
+            return (Some(PAddr(address)), size.min(self.memory - address));
+        }
+        if address < self.first || address >= DEVICE_SPACE {
+            let end = if address < self.first { self.first } else { u64::MAX };
+            return (None, size.min(end - address));
+        }
+        let offset = address % PAGE_SIZE;
+        let first = self.page_index(address);
+        let entry = self.entry(first);
+        // The end of its part of the table.
+        let most = PART - first % PART;
+        let has_part = self.parts.get(first / PART).is_some_and(|part| part.get().is_some());
+        let mut pages = if has_part { 1 } else { most };
+        while pages < most && (pages as u64 * PAGE_SIZE) - offset < size {
+            let next = if entry == 0 { 0 } else { entry + pages as u32 };
+            if self.entry(first + pages) != next {
+                break;
+            }
+            pages += 1;
+        }
+        let place = entry.checked_sub(1).map(|page| PAddr(u64::from(page) * PAGE_SIZE + offset));
+        (place, size.min(pages as u64 * PAGE_SIZE - offset))
+    }
+
+    /// Whether no page of the range has memory.
+    #[must_use]
+    pub fn is_unbacked(&self, address: u64, size: u64) -> bool {
+        let mut done = 0;
+        while done < size {
+            let (place, bytes) = self.find(address + done, size - done);
+            if place.is_some() {
+                return false;
+            }
+            done += bytes;
+        }
+        true
+    }
+
+    /// `ApplyOpOnPAddr`: the addresses in the ranges that lead to a place in memory. The place itself is one more.
+    #[must_use]
+    pub fn device_addresses(&self, memory: PAddr) -> Vec<u64> {
+        if self.backed.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let device_pages = lock(&self.device_pages);
+        let pages = device_pages.get(&((memory.0 / PAGE_SIZE) as u32));
+        let address = |page: &u32| self.first + u64::from(*page) * PAGE_SIZE + memory.0 % PAGE_SIZE;
+        pages.into_iter().flatten().map(address).collect()
+    }
+}
+
+/// Memory by device addresses (`MaxwellDeviceMemoryManager`). A handle that is cheap to clone.
+#[derive(Clone)]
+pub struct DeviceMemory {
+    pub physical: PhysicalMemory,
+    pub ranges: Arc<DeviceRanges>,
+}
+
+impl DeviceMemory {
+    /// `ReadBlockUnsafe`. What has no memory reads as zero.
+    pub fn read_block_unsafe(&self, address: u64, dest: &mut [u8]) {
+        let mut unmapped = None;
+        let mut done = 0;
+        while done < dest.len() {
+            let left = dest.len() - done;
+            let (place, bytes) = self.ranges.find(address + done as u64, left as u64);
+            let part = &mut dest[done..done + bytes as usize];
+            match place {
+                Some(place) => self.physical.copy_out(place, part),
+                None => {
+                    part.fill(0);
+                    unmapped = unmapped.or(Some(address + done as u64));
+                }
+            }
+            done += bytes as usize;
+        }
+        if let Some(at) = unmapped {
+            static REPORTED: AtomicU32 = AtomicU32::new(0);
+            report(&REPORTED, "ReadBlock", at, address, dest.len());
+        }
+    }
+
+    /// `WriteBlockUnsafe`. A write where there is no memory is lost: the graphics memory manager gives a sparse region's
+    /// block some before it writes there.
+    pub fn write_block_unsafe(&self, address: u64, src: &[u8]) {
+        let mut done = 0;
+        while done < src.len() {
+            let left = src.len() - done;
+            let (place, bytes) = self.ranges.find(address + done as u64, left as u64);
+            match place {
+                Some(place) => self.physical.copy_in(place, &src[done..done + bytes as usize]),
+                None => {
+                    static REPORTED: AtomicU32 = AtomicU32::new(0);
+                    report(&REPORTED, "WriteBlock", address + done as u64, address, src.len());
+                }
+            }
+            done += bytes as usize;
+        }
+    }
+}
+
+/// `ReportUnmappedRead`, and the same for a write.
+fn report(reported: &AtomicU32, what: &str, at: u64, start: u64, size: usize) {
+    if reported.fetch_add(1, Ordering::Relaxed) < REPORTS {
+        eprintln!(
+            "graphics: Unmapped Device {what} @ {at:#x} (start address = {start:#x}, size = {size})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MEMORY: u64 = 0x4_0000;
+
+    #[test]
+    fn a_range_keeps_its_address_while_memory_comes_and_goes_behind_it() {
+        let ranges = Arc::new(DeviceRanges::new(MEMORY));
+        let physical = PhysicalMemory::new(MEMORY);
+        let memory = DeviceMemory { physical: physical.clone(), ranges: ranges.clone() };
+        assert_eq!(ranges.left(MEMORY), None);
+        let at = ranges.allocate(0x80_0000).expect("there is room");
+        assert_eq!((at, ranges.left(at)), (MEMORY, Some(0x80_0000)));
+        assert!(ranges.is_unbacked(at, 0x80_0000));
+        // A device address below the end of memory is that place in it.
+        assert_eq!(ranges.find(0x1234, 0x10), (Some(PAddr(0x1234)), 0x10));
+
+        ranges.map(at + 0x1000, PAddr(0x3000), 0x2000);
+        ranges.map(at + 0x3000, PAddr(0x9000), 0x1000);
+        assert_eq!(ranges.find(at + 0x1800, 0x8000), (Some(PAddr(0x3800)), 0x1800));
+        assert_eq!(ranges.find(at + 0x800, 0x8000), (None, 0x800));
+        assert_eq!(ranges.device_addresses(PAddr(0x4010)), [at + 0x2010]);
+        physical.copy_in(PAddr(0x4ffe), &[1, 2]);
+        physical.copy_in(PAddr(0x9000), &[3, 4]);
+        let mut read = [9; 6];
+        memory.read_block_unsafe(at + 0x2ffe, &mut read);
+        assert_eq!(read, [1, 2, 3, 4, 0, 0]);
+        memory.write_block_unsafe(at + 0x3fff, &[7, 8]);
+        assert_eq!(physical.read::<u8>(PAddr(0x9fff)), 7);
+
+        ranges.unmap(at, 0x80_0000);
+        assert!(ranges.is_unbacked(at, 0x80_0000));
+        assert!(ranges.device_addresses(PAddr(0x4010)).is_empty());
+    }
+
+    #[test]
+    fn one_page_of_memory_is_at_many_addresses() {
+        let ranges = DeviceRanges::new(MEMORY);
+        let at = ranges.allocate(0x2_0000).expect("there is room");
+        ranges.map(at, PAddr(0x5000), 0x1000);
+        ranges.map(at + 0x7000, PAddr(0x5000), 0x1000);
+        assert_eq!(ranges.device_addresses(PAddr(0x5000)), [at, at + 0x7000]);
+        ranges.map(at, PAddr(0x6000), 0x1000);
+        assert_eq!(ranges.device_addresses(PAddr(0x5000)), [at + 0x7000]);
+    }
+
+    #[test]
+    fn a_freed_range_is_there_for_the_next_one_of_its_size() {
+        let ranges = DeviceRanges::new(MEMORY);
+        let [first, second] = [0x100_0000, 0x200_0000].map(|size| ranges.allocate(size));
+        let (first, second) = (first.expect("room"), second.expect("room"));
+        assert_eq!(second, first + 0x100_0000);
+        ranges.free(first, 0x100_0000);
+        assert_eq!(ranges.allocate(0x80_0000), Some(second + 0x200_0000));
+        assert_eq!(ranges.allocate(0x100_0000), Some(first));
+        assert_eq!(ranges.allocate(DEVICE_SPACE), None);
+    }
+}

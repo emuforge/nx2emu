@@ -138,10 +138,9 @@ impl GpuSession {
     /// A region of a space, for memory that the game puts there with 216. What it leaves out reads as zero: a texture of
     /// which only a part is there.
     ///
-    /// Word 5 has flags that differ between regions. Lichii gives memory of its own to those without 0x200, and leaves out
-    /// 216 there. A game was seen to give such regions memory for every page, or to make them larger than all of the
-    /// console's memory, so here they take 216 like the others. Both get memory of their own, block by block, for what the
-    /// graphics processor writes before that ([`crate::sparse`]).
+    /// Word 5 has flags that differ between regions. As in Lichii, one with 0x200 takes 216, and one without keeps memory of
+    /// its own, where 216 does nothing. A region has a range of device addresses from here to 215, and gets memory behind it,
+    /// block by block, for what the graphics processor writes there before the first tile ([`crate::sparse`]).
     fn create_region(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<10>(call)?;
         let ready = self.job(words[9], call)?;
@@ -453,18 +452,19 @@ mod tests {
         region(214, &mut s, 0..4, 1);
         assert!(s.done(1), "at once");
         assert_eq!(seen(&s), [1, 1, 1, 1, 0, 0]);
-        let reply = many(&mut s, &[(1, 4, 0xdb, memory, 0), (2, 1, 7, 0, 0), (5, 1, 0, memory, 3)]);
+        let reply = many(&mut s, &[(1, 3, 0xdb, memory, 1), (2, 1, 7, 0, 0), (5, 1, 6, memory, 3)]);
         assert_eq!((reply.result, reply.data), (ResultCode::SUCCESS, vec![3, 0, 0, 0, 0, 0, 0, 0]));
         let mut kinds = [0; 3];
         s.kernel.space.copy_out(VAddr(AT + 0x7800), &mut kinds).expect("mapped");
-        assert_eq!(kinds, [0xdb, 7, 0]);
+        assert_eq!(kinds, [0xdb, 7, 6]);
         assert!(!s.done(3), "old work can still use what was there");
-        assert_eq!(seen(&s), [1, 0xdb, 1, 0x20db, 0x30db, 0x3000]);
+        // Behind the region's addresses the kind of a tile means nothing. The last one is in no region.
+        assert_eq!(seen(&s), [1, 0x1000, 1, 0x3000, 0, 0x3006]);
         assert!(s.done(3));
         // One that is wrong, after one that is not.
         let reply = many(&mut s, &[(0, 1, 0, memory, 1), (1, 1, 0, memory, 4)]);
         assert_eq!(reply.result, BAD_SIZE);
-        assert_eq!(seen(&s)[..2], [0x1000, 0xdb]);
+        assert_eq!(seen(&s)[..2], [0x1000, 0x1000]);
 
         // The memory goes away: zeros in the region, nothing behind it.
         s.does(102, &words(&[memory, 2]));
@@ -490,23 +490,19 @@ mod tests {
         s.does(214, &[range(1, at.clone()), words(&[0x20c, 0, 0, 0, 1])].concat());
         let regions = s.port.sparse_regions();
         assert!(regions.sparse_unwritten(AT_GPU, 4 * PAGE));
-        let mut space = nx2_gpu::space::Space::default();
-        space.map_sparse(nx2_types::GpuVa(AT_GPU), 4 * PAGE);
-        let place = |space: &nx2_gpu::space::Space| {
-            space.find(nx2_types::GpuVa(AT_GPU + PAGE)).and_then(|found| found.target)
-        };
+        s.work();
+        let device = s.port.device_page(s.ids[0], AT_GPU + PAGE);
+        assert_eq!(s.page(0, AT_GPU + PAGE), Some(SPARSE.0));
         // Zeros need no memory.
-        space.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[0; 4]);
+        regions.back_sparse_write(AT_GPU, &[0; 4]);
         assert!(s.kernel.system.taken().is_empty() && regions.sparse_unwritten(AT_GPU, 4 * PAGE));
-        space.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[0, 1]);
+        regions.back_sparse_write(AT_GPU, &[0, 1]);
         let taken = [(PAddr(FakeSystem::START), 4 * PAGE)];
         assert_eq!(s.kernel.system.taken(), taken);
-        assert_eq!(place(&space), Some(FakeSystem::START + PAGE));
-        // Another copy of the space gets the same memory.
-        let mut copy = nx2_gpu::space::Space::default();
-        copy.map_sparse(nx2_types::GpuVa(AT_GPU), 4 * PAGE);
-        copy.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[1]);
-        assert_eq!((place(&copy), s.kernel.system.taken().len()), (place(&space), 1));
+        assert_eq!(s.page(0, AT_GPU + PAGE), Some(FakeSystem::START + PAGE));
+        // The next write finds the same memory.
+        regions.back_sparse_write(AT_GPU + PAGE, &[1]);
+        assert_eq!(s.kernel.system.taken(), taken);
 
         let mut request = [AT_GPU, PAGE].map(u64::to_le_bytes).concat();
         request.extend_from_slice(&[0, 1, 0, 6, 6, 0, 0, 0]);
@@ -518,13 +514,51 @@ mod tests {
         assert_eq!(s.kernel.system.taken(), taken, "old work can still use it");
         s.work();
         assert!(s.kernel.system.taken().is_empty());
-        assert_eq!(s.page(0, AT_GPU + PAGE), Some(SPARSE.0));
+        assert_eq!([s.page(0, AT_GPU), s.page(0, AT_GPU + PAGE)], [Some(0), Some(SPARSE.0)]);
+        // The mappings of the space never changed.
+        assert_eq!(s.port.device_page(s.ids[0], AT_GPU + PAGE), device);
         assert_eq!(regions.sparse_data_ranges(AT_GPU, 4 * PAGE), [(0, 4 * PAGE)]);
         s.does(215, &[range(1, at), words(&[0, 1])].concat());
         assert!(!regions.in_sparse_region(AT_GPU, PAGE));
+        s.work();
+        assert_eq!(s.page(0, AT_GPU), None);
     }
 
-    /// As games keep the targets that they draw to: one memory, once for each page kind.
+    /// The texture cache sees a region without the sparse flag as ordinary memory, and the game's tiles stay out of it.
+    #[test]
+    fn a_region_without_the_sparse_flag_keeps_its_own_memory() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 4 * PAGE);
+        let at = AT_GPU..AT_GPU + 4 * PAGE;
+        s.does(214, &[range(1, at.clone()), words(&[0xc, 0, 0, 0, 1])].concat());
+        let regions = s.port.sparse_regions();
+        assert!(!regions.in_sparse_region(AT_GPU, PAGE));
+        regions.back_sparse_write(AT_GPU, &[1]);
+        for tile in [memory, 0] {
+            let mut request = [AT_GPU, PAGE].map(u64::to_le_bytes).concat();
+            request.extend_from_slice(&[0, 1, 0, 6, 6, 0, 0, 0]);
+            request.extend_from_slice(&words(&[tile, 0, 0, 0]));
+            s.kernel.space.copy_in(VAddr(AT), &request).expect("mapped");
+            let buffers = [buffer(0, 40, In, false), buffer(0x100, 1, Write, false)];
+            let call = words(&[1, 0, 1, 40, 0, 1, 1]);
+            s.gpu.gives_with(&mut s.kernel, 216, &call, &buffers, &1_u64.to_le_bytes());
+            s.work();
+            assert_eq!(s.page(0, AT_GPU), Some(FakeSystem::START));
+        }
+        // The game's memory over it, and then the region's again.
+        s.does(211, &map((1, memory), AT_GPU..AT_GPU + PAGE, PAGE, 1));
+        s.work();
+        assert_eq!(s.page(0, AT_GPU), Some(PAGE));
+        s.does(213, &[range(1, AT_GPU..AT_GPU + PAGE), words(&[0, 1])].concat());
+        s.work();
+        assert_eq!(s.page(0, AT_GPU), Some(FakeSystem::START));
+        s.does(215, &[range(1, at), words(&[0, 1])].concat());
+        assert_eq!(s.kernel.system.taken().len(), 1, "old work can still use it");
+        s.work();
+        assert!(s.kernel.system.taken().is_empty());
+    }
+
+    /// One memory in the tiles of three regions.
     #[test]
     fn one_memory_is_in_many_regions() {
         let mut s = Setup::new();
@@ -532,7 +566,7 @@ mod tests {
         let kinds = [6_u8, 8, 0xb];
         for (n, kind) in (0..).zip(kinds) {
             let at = AT_GPU + n * 2 * PAGE;
-            let shape = [&range(1, at..at + 2 * PAGE)[..], &words(&[0xc, 1, 1, 1, 1])].concat();
+            let shape = [&range(1, at..at + 2 * PAGE)[..], &words(&[0x20c, 1, 1, 1, 1])].concat();
             s.does(214, &shape);
             let mut request = [at, 2 * PAGE].map(u64::to_le_bytes).concat();
             request.extend_from_slice(&[0, 1, 0, kind, 6, 0, 0, 0]);
@@ -544,8 +578,8 @@ mod tests {
         }
         s.work();
         let seen = |n: u64| s.port.page(s.ids[0], AT_GPU + n * PAGE).expect("mapped");
-        for (n, kind) in (0..).zip(kinds) {
-            assert_eq!([seen(2 * n), seen(2 * n + 1)], [(seen(0).0, kind), (seen(1).0, kind)]);
+        for n in 0..3 {
+            assert_eq!([seen(2 * n), seen(2 * n + 1)], [(PAddr(0), 0), (PAddr(PAGE), 0)]);
         }
 
         // One region goes, and is made again: the others keep the memory, and the new one is empty.

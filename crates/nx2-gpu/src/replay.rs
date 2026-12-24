@@ -99,8 +99,9 @@ impl Replay {
 
     fn gpu(gigabytes: u64, strict: bool, renderer: &mut MakeRenderer) -> Gpu {
         let physical = PhysicalMemory::new(gigabytes << 30);
-        let renderer = Queue::with_thread(renderer(&physical), physical.clone());
-        let memory = Memory { physical, device: Some(Space::default()) };
+        let mut memory = Memory::new(physical.clone());
+        memory.device = Some(Space::default());
+        let renderer = Queue::with_thread(renderer(&physical), physical, memory.ranges.clone());
         let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), renderer);
         gpu.shared.strict = strict;
         gpu

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use nx2_types::{Fence, GpuVa, Id, PAddr};
 
+use crate::device_ranges::DeviceRanges;
 use crate::sparse_regions::SparseRegions;
 
 /// A graphics address space, in the front end's table.
@@ -102,16 +103,25 @@ pub trait GpuPort: Send + Sync {
     fn syncpoints(&self) -> Arc<dyn Syncpoints>;
     /// The sparse regions of the console: the services say what there is, and the renderer asks.
     fn sparse_regions(&self) -> Arc<SparseRegions>;
+    /// The device addresses of the console, behind which sparse regions have their memory.
+    fn device_ranges(&self) -> Arc<DeviceRanges>;
     /// A new address space of 2^`bits` bytes.
     fn create_space(&self, bits: u32) -> SpaceId;
     /// Takes it away. Work that was handed in is still done, and its number is not used again.
     fn destroy_space(&self, space: SpaceId);
     /// Maps memory, over whatever was there. In order with the command lists of all channels. With [`MapFlags::sparse`],
-    /// `physical` means nothing.
+    /// `physical` means nothing. Else it is a device address: one below the end of memory is that place in memory, and another
+    /// is in a range of [`GpuPort::device_ranges`].
     fn map(&self, space: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags);
     /// Takes a mapping away, in order with the command lists. `sparse` leaves the range reserved, so that reads give zero.
     /// Without it the range is empty, also where it was sparse.
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool);
+    /// Has the pages of a sparse region at `device` show other memory, as far as `pieces` go, or nothing behind them, which
+    /// reads as zero. In order with the command lists, as [`GpuPort::map`] is, and with no change to the mappings of the space.
+    fn remap_tile(&self, space: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>);
+    /// Takes the memory behind a range of [`GpuPort::device_ranges`] away and frees the range, when all work that was handed in
+    /// for the space before is done.
+    fn release_range(&self, space: SpaceId, device: u64, size: u64);
     /// Puts the page of syncpoint values at `at`, read-only: a read of the 4 bytes at `4 * id` gives the value of that
     /// syncpoint at that time, and a semaphore acquire there waits for it. Writes do nothing. A space has one such page.
     fn map_syncpoints(&self, space: SpaceId, at: GpuVa);

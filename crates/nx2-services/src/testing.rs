@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nx2_gpu::{
-    GpuPort, MapFlags, Present, SpaceId, SpaceKind, SparseRegions, SubmitError, Syncpoints, Watcher,
+    DeviceRanges, GpuPort, MapFlags, Present, SpaceId, SpaceKind, SparseRegions, SubmitError,
+    Syncpoints, Watcher,
 };
 use nx2_kernel::ipc::{
     Buffer, Direction, EventId, EventKind, Give, KernelCalls, MemoryId, MemoryKind, Object,
@@ -447,6 +448,8 @@ enum Work {
     Map(GpuVa, PAddr, u64, MapFlags),
     Unmap(GpuVa, u64, bool),
     Kind(GpuVa, u64, u8),
+    Tile(u64, u64, Vec<(PAddr, u64)>),
+    Release(u64, u64),
     Call(Box<dyn FnOnce() + Send>),
 }
 
@@ -527,6 +530,16 @@ pub struct FakeGpu {
     /// Pictures that were handed in and that nobody took yet.
     pub presents: Mutex<Vec<Present>>,
     pub sparse_regions: Arc<SparseRegions>,
+    device_ranges: FakeRanges,
+}
+
+/// The device addresses of a console with 4 GiB.
+struct FakeRanges(Arc<DeviceRanges>);
+
+impl Default for FakeRanges {
+    fn default() -> Self {
+        Self(Arc::new(DeviceRanges::new(1 << 32)))
+    }
 }
 
 pub type Refresher = Arc<dyn Fn(u64) + Send + Sync>;
@@ -592,6 +605,19 @@ impl FakeGpu {
                         page.1 = kind;
                     }
                 }),
+                Work::Tile(device, size, pieces) => {
+                    let ranges = &self.device_ranges.0;
+                    ranges.unmap(device, size);
+                    let mut at = device;
+                    for (memory, length) in pieces {
+                        ranges.map(at, memory, length);
+                        at += length;
+                    }
+                }
+                Work::Release(device, size) => {
+                    self.device_ranges.0.unmap(device, size);
+                    self.device_ranges.0.free(device, size);
+                }
                 Work::Call(f) => calls.push(f),
             }
         }
@@ -602,10 +628,17 @@ impl FakeGpu {
         calls.into_iter().for_each(|call| call());
     }
 
-    /// Where a graphics address leads, and its page kind.
-    pub fn page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
+    /// The device address of a page, and its kind.
+    pub fn device_page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
         let spaces = self.spaces.lock().expect("no test failed in it");
         spaces[&id].pages.get(&(at / 0x1000)).copied()
+    }
+
+    /// Where a graphics address leads in memory, and its page kind.
+    pub fn page(&self, id: SpaceId, at: u64) -> Option<(PAddr, u8)> {
+        let (page, kind) = self.device_page(id, at)?;
+        let place = if page == SPARSE { None } else { self.device_ranges.0.find(page.0, 1).0 };
+        Some((place.unwrap_or(SPARSE), kind))
     }
 
     fn give(&self, id: SpaceId, work: Work) {
@@ -620,6 +653,15 @@ impl GpuPort for FakeGpu {
     }
     fn sparse_regions(&self) -> Arc<SparseRegions> {
         self.sparse_regions.clone()
+    }
+    fn device_ranges(&self) -> Arc<DeviceRanges> {
+        self.device_ranges.0.clone()
+    }
+    fn remap_tile(&self, id: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>) {
+        self.give(id, Work::Tile(device, size, pieces));
+    }
+    fn release_range(&self, id: SpaceId, device: u64, size: u64) {
+        self.give(id, Work::Release(device, size));
     }
     fn create_space(&self, bits: u32) -> SpaceId {
         let id = self.names.lock().expect("no test failed in it").insert(SpaceKind);

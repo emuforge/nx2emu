@@ -458,6 +458,7 @@ impl Shared {
 
     /// Writes in order with the renderer's work.
     fn write(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
+        self.memory.sparse_regions.back_sparse_write(at, data);
         (self.busy, self.sent) = (true, false);
         let put = |place, part: Range<usize>| self.renderer.inline_write(place, &data[part]);
         let mapped = self
@@ -471,6 +472,7 @@ impl Shared {
 
     /// Writes for a copy that the renderer left to the front end.
     fn write_copy(&mut self, space: u32, at: u64, data: &[u8], who: &str) {
+        self.memory.sparse_regions.back_sparse_write(at, data);
         let physical = &self.memory.physical;
         let put = |place, part: Range<usize>| {
             // What the card is still to write there would land on top.
@@ -502,6 +504,10 @@ impl Shared {
         who: &'static str,
     ) {
         (self.busy, self.sent) = (true, false);
+        // The time that comes behind a payload of four words is not zero.
+        let mut data = [1; 16];
+        data[..8].copy_from_slice(&value.to_le_bytes());
+        self.memory.sparse_regions.back_sparse_write(at, &data[..size * 4]);
         let payload = Payload { at, value, size, reduction, who };
         self.renderer.release(&self.memory, (space, self.spaces.get(&space)), payload);
     }
@@ -1760,7 +1766,7 @@ mod tests {
         let record = calls.clone();
         let null =
             NullRenderer::new(physical.clone(), move |call| record.lock().unwrap().push(call));
-        let memory = Memory { physical, device: None };
+        let memory = Memory::new(physical);
         let mut gpu =
             Gpu::new(memory, Arc::new(Counters::default()), Queue::direct(Box::new(null)));
         let mut space = Space::default();

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nx2_gpu::memory_manager as front;
 use nx2_gpu::space::{Memory, Space};
-use nx2_gpu::{EngineState, SYNCPOINTS};
+use nx2_gpu::{EngineState, SYNCPOINTS, SparseRegions};
 use nx2_types::GpuVa;
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
@@ -46,6 +46,8 @@ impl Spaces {
 pub struct MemoryManager {
     spaces: Mutex<Spaces>,
     memory: Arc<MaxwellDeviceMemoryManager>,
+    /// Those of the console, which C++ has once for the process.
+    sparse_regions: Arc<SparseRegions>,
     unique_identifier: usize,
     /// Bumped after each page table change.
     map_serial: AtomicU64,
@@ -59,22 +61,29 @@ const fn is_within_range(gpu_addr: GPUVAddr, size: usize) -> bool {
 impl MemoryManager {
     /// `unique_identifier` is the front end's number of the address space ([`nx2_gpu::Mappings::space`]), which it gives once.
     #[must_use]
-    pub fn new(memory: Arc<MaxwellDeviceMemoryManager>, unique_identifier: usize) -> Self {
-        Self::with_space(memory, unique_identifier, Space::default(), None)
+    pub fn new(
+        memory: Arc<MaxwellDeviceMemoryManager>,
+        sparse_regions: Arc<SparseRegions>,
+        unique_identifier: usize,
+    ) -> Self {
+        Self::with_space(memory, sparse_regions, unique_identifier, Space::default(), None)
     }
 
     /// An address space that has mappings already, and for a recording the one of its device.
     #[must_use]
     pub fn with_space(
         memory: Arc<MaxwellDeviceMemoryManager>,
+        sparse_regions: Arc<SparseRegions>,
         unique_identifier: usize,
         space: Space,
         device: Option<Space>,
     ) -> Self {
-        let spaces =
-            Spaces { space, memory: Memory { physical: memory.physical().clone(), device } };
-        let map_serial = AtomicU64::new(spaces.memory.changes(&spaces.space));
-        Self { spaces: Mutex::new(spaces), memory, unique_identifier, map_serial }
+        let physical = memory.physical().clone();
+        let ranges = memory.ranges().clone();
+        let its = Memory { physical, device, ranges, sparse_regions: sparse_regions.clone() };
+        let map_serial = AtomicU64::new(its.mapping_changes(&space));
+        let spaces = Mutex::new(Spaces { space, memory: its });
+        Self { spaces, memory, sparse_regions, unique_identifier, map_serial }
     }
 
     fn lock(&self) -> MutexGuard<'_, Spaces> {
@@ -84,7 +93,8 @@ impl MemoryManager {
     /// Takes over what changed in the front end's mappings. The serial is the front end's, too.
     pub fn follow(&self, front: front::MemoryManager<'_>) {
         let Some(space) = front.space else { return };
-        let map_serial = front.memory.changes(space);
+        // Other memory behind a sparse region's device addresses is no change of the page table.
+        let map_serial = front.memory.mapping_changes(space);
         if map_serial == self.map_serial() {
             return;
         }
@@ -102,7 +112,7 @@ impl MemoryManager {
         let mut spaces = self.lock();
         let Spaces { space, memory } = &mut *spaces;
         f(space, &mut memory.device);
-        self.map_serial.store(memory.changes(space), Ordering::Release);
+        self.map_serial.store(memory.mapping_changes(space), Ordering::Release);
     }
 
     pub fn map(&self, gpu_addr: GPUVAddr, dev_addr: DAddr, size: usize, kind: u8) {
@@ -142,7 +152,7 @@ impl MemoryManager {
     /// a host pointer get_pointer returned is only good while it stays the same.
     #[must_use]
     pub fn host_pointer_serial(&self) -> u64 {
-        self.map_serial()
+        self.map_serial() + self.memory.translation_generation()
     }
 
     #[must_use]
@@ -247,6 +257,7 @@ impl MemoryManager {
     }
 
     pub fn write_block_unsafe(&self, gpu_dest_addr: GPUVAddr, src_buffer: &[u8]) {
+        self.sparse_regions.back_sparse_write(gpu_dest_addr, src_buffer);
         for (dev_addr, part) in self.runs(gpu_dest_addr, src_buffer.len()) {
             self.memory.write_block_unsafe(dev_addr, &src_buffer[part]);
         }
@@ -378,22 +389,26 @@ impl BoundMemoryManager<'_> {
 /// The memory managers by the front end's numbers of the address spaces. nvdrv owns them in C++.
 pub struct MemoryManagers {
     memory: Arc<MaxwellDeviceMemoryManager>,
+    sparse_regions: Arc<SparseRegions>,
     managers: HashMap<u32, Arc<MemoryManager>>,
 }
 
 impl MemoryManagers {
     #[must_use]
-    pub fn new(memory: Arc<MaxwellDeviceMemoryManager>) -> Self {
-        Self { memory, managers: HashMap::new() }
+    pub fn new(
+        memory: Arc<MaxwellDeviceMemoryManager>,
+        sparse_regions: Arc<SparseRegions>,
+    ) -> Self {
+        Self { memory, sparse_regions, managers: HashMap::new() }
     }
 
     /// That of a command's channel, with the mappings that hold for the command.
     pub fn get(&mut self, state: &dyn EngineState) -> Arc<MemoryManager> {
         let space = state.mappings().space;
-        let manager = self
-            .managers
-            .entry(space)
-            .or_insert_with(|| Arc::new(MemoryManager::new(self.memory.clone(), space as usize)));
+        let manager = self.managers.entry(space).or_insert_with(|| {
+            let (memory, regions) = (self.memory.clone(), self.sparse_regions.clone());
+            Arc::new(MemoryManager::new(memory, regions, space as usize))
+        });
         if let Some(front) = state.memory_manager() {
             manager.follow(front);
         }
