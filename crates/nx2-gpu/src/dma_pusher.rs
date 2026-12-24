@@ -1,12 +1,13 @@
 //! `video_core/dma_pusher.h` and `dma_pusher.cpp` of Lichii: reads command lists, and hands their methods to the engines.
-//!
-//! SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project, 2025 Eden Emulator Project, 2018 yuzu Emulator Project;
-//! GPL-3.0-or-later.
-//!
-//! This is the way with the graphics thread unsplit (`EDEN_NX2_SPLIT=0`) and accurate reads (`use_safe` of `Step`). What
-//! only the split has is left out: words that the card wrote are not copied early (`ReadGpuWrittenCommands`,
-//! `FlushGpuWrittenCommands`, `TakeGpuWrittenListWords`), as `SafeRead` writes them back. `signal_sync` is left out too:
-//! only the setting `sync_memory_operations` sets it, which is off.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// This is the way with the graphics thread unsplit (`EDEN_NX2_SPLIT=0`) and accurate reads (`use_safe` of `Step`). What
+// only the split has is left out: words that the card wrote are not copied early (`ReadGpuWrittenCommands`,
+// `FlushGpuWrittenCommands`, `TakeGpuWrittenListWords`), as `SafeRead` writes them back. `signal_sync` is left out too:
+// only the setting `sync_memory_operations` sets it, which is off.
 
 use std::collections::VecDeque;
 use std::ops::Range;

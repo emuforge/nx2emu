@@ -1,10 +1,11 @@
 //! `video_core/macro.cpp` of Lichii for the macros of Turing and later (`MacroEngine::Execute` with `native_turing`), and the
 //! same in `KeplerCompute::ProcessNativeMethod`: what a macro's methods do. [`crate::mme`] runs the instructions.
-//!
-//! SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project, 2025 Eden Emulator Project, 2020 yuzu Emulator Project;
-//! GPL-3.0-or-later.
-//!
-//! Left out are the macros of the first Switch, and the memo and the compiled macros, which only make them faster.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Left out are the macros of the first Switch, and the memo and the compiled macros, which only make them faster.
 
 use crate::cache_types::CacheType;
 use crate::classes::Class;

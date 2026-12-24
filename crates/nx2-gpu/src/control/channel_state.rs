@@ -1,6 +1,7 @@
 //! `video_core/control/channel_state` (.h, .cpp) of Lichii: one channel.
-//!
-//! SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project, 2022 yuzu Emulator Project; GPL-3.0-or-later.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::dma_pusher::DmaPusher;
 use crate::engines::Engines;

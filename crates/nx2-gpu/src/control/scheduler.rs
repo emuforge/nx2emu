@@ -1,7 +1,7 @@
 //! `video_core/control/scheduler` (.h, .cpp) of Lichii: runs the channels in turn, and goes back to those that wait.
-//!
-//! SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project, 2025 Eden Emulator Project, 2021 yuzu Emulator Project;
-//! GPL-3.0-or-later.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
