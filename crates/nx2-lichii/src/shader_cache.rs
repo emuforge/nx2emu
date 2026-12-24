@@ -379,7 +379,7 @@ impl ShaderCache {
     fn mesh_state_hash(maxwell3d: &Maxwell3D, gpu_memory: &MemoryManager<'_>) -> u64 {
         let regs = &maxwell3d.regs;
         let reg_array = regs.reg_array();
-        let mut state = [0; 4 * (3 + 32)];
+        let mut state = [0; 4 * (3 + 20)];
         let registers =
             [maxwell::MESH_SHADER_A, maxwell::MESH_SHADER_B, maxwell::MESH_INIT_SHADER];
         for (word, register) in state.as_chunks_mut::<4>().0.iter_mut().zip(registers) {
@@ -417,7 +417,7 @@ impl ShaderCache {
     ) -> ShaderResult<bool> {
         let shaders_dirty = usize::from(dirty_flags::Shaders);
         let removals = self.removal_serial;
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.host_pointer_serial();
         let memory_id = Some(gpu_memory.get_id());
         let cache_valid = removals == self.seen_removal_serial
             && map_serial == self.seen_map_serial
@@ -464,8 +464,12 @@ impl ShaderCache {
                     let info = match self.try_get(cpu_shader_addr) {
                         Some(info) => info,
                         None => {
-                            let rejected =
-                                self.lookup_rejection(gpu_memory, cpu_shader_addr, shader_addr);
+                            let rejected = self.lookup_rejection(
+                                gpu_memory,
+                                cpu_shader_addr,
+                                shader_addr,
+                                self.seen_map_serial,
+                            );
                             if rejected.is_some() {
                                 // A rejected program skips draws without failing again.
                                 self.last_shaders_valid = false;
@@ -518,7 +522,13 @@ impl ShaderCache {
         match made {
             Ok(mut env) => Ok(self.make_shader_info(&mut env.generic, cpu_shader_addr)),
             Err(error) => {
-                self.remember_rejection(gpu_memory, cpu_shader_addr, shader_addr, &error);
+                self.remember_rejection(
+                    gpu_memory,
+                    cpu_shader_addr,
+                    shader_addr,
+                    self.seen_map_serial,
+                    &error,
+                );
                 // Once per program: which stage slot it is bound to, its header and the slot's
                 // registers (to tell how a pipeline with task/mesh programs is set up).
                 static DESCRIBED: LazyLock<Mutex<HashSet<GPUVAddr>>> =
@@ -605,7 +615,11 @@ impl ShaderCache {
             }
             return Ok(Some(shader));
         }
-        if self.lookup_rejection(gpu_memory, cpu_shader_addr, shader_addr).is_some() {
+        let map_serial = gpu_memory.host_pointer_serial();
+        if self
+            .lookup_rejection(gpu_memory, cpu_shader_addr, shader_addr, map_serial)
+            .is_some()
+        {
             return Ok(None);
         }
         let cache_v2 = self.shader_cache_v2.clone();
@@ -624,7 +638,13 @@ impl ShaderCache {
             // Constants can become valid on the next dispatch; do not cache this rejection.
             Err(ShaderError::TrapGuard) => Err(ShaderError::TrapGuard),
             Err(error) => {
-                self.remember_rejection(gpu_memory, cpu_shader_addr, shader_addr, &error);
+                self.remember_rejection(
+                    gpu_memory,
+                    cpu_shader_addr,
+                    shader_addr,
+                    map_serial,
+                    &error,
+                );
                 Err(error)
             }
         }
@@ -635,11 +655,12 @@ impl ShaderCache {
         gpu_memory: &MemoryManager<'_>,
         addr: VAddr,
         gpu_addr: GPUVAddr,
+        map_serial: u64,
     ) -> Option<ShaderError> {
         let rejection = self.rejected_native.get(&addr)?;
         if rejection.gpu_addr == gpu_addr
             && rejection.address_space == gpu_memory.get_id()
-            && rejection.map_serial == gpu_memory.map_serial()
+            && rejection.map_serial == map_serial
         {
             return Some(rejection.error.clone());
         }
@@ -654,6 +675,7 @@ impl ShaderCache {
         gpu_memory: &MemoryManager<'_>,
         addr: VAddr,
         gpu_addr: GPUVAddr,
+        map_serial: u64,
         error: &ShaderError,
     ) {
         const PAGE_MASK: u64 = DEVICE_PAGESIZE - 1;
@@ -677,7 +699,7 @@ impl ShaderCache {
             second_page,
             gpu_addr,
             address_space: gpu_memory.get_id(),
-            map_serial: gpu_memory.map_serial(),
+            map_serial,
         };
         self.rejected_native.insert(addr, rejection);
     }
