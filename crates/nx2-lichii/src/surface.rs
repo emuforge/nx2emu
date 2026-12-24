@@ -304,9 +304,15 @@ pub fn try_pixel_format_from_render_target_format(
     format: RenderTargetFormat,
 ) -> Option<PixelFormat> {
     match format {
-        RenderTargetFormat::R32G32B32A32_FLOAT | RenderTargetFormat::R32G32B32X32_FLOAT => Some(PixelFormat::R32G32B32A32_FLOAT),
-        RenderTargetFormat::R32G32B32A32_SINT | RenderTargetFormat::R32G32B32X32_SINT => Some(PixelFormat::R32G32B32A32_SINT),
-        RenderTargetFormat::R32G32B32A32_UINT | RenderTargetFormat::R32G32B32X32_UINT => Some(PixelFormat::R32G32B32A32_UINT),
+        RenderTargetFormat::R32G32B32A32_FLOAT | RenderTargetFormat::R32G32B32X32_FLOAT => {
+            Some(PixelFormat::R32G32B32A32_FLOAT)
+        }
+        RenderTargetFormat::R32G32B32A32_SINT | RenderTargetFormat::R32G32B32X32_SINT => {
+            Some(PixelFormat::R32G32B32A32_SINT)
+        }
+        RenderTargetFormat::R32G32B32A32_UINT | RenderTargetFormat::R32G32B32X32_UINT => {
+            Some(PixelFormat::R32G32B32A32_UINT)
+        }
         RenderTargetFormat::R16G16B16A16_UNORM => Some(PixelFormat::R16G16B16A16_UNORM),
         RenderTargetFormat::R16G16B16A16_SNORM => Some(PixelFormat::R16G16B16A16_SNORM),
         RenderTargetFormat::R16G16B16A16_SINT => Some(PixelFormat::R16G16B16A16_SINT),
@@ -316,13 +322,21 @@ pub fn try_pixel_format_from_render_target_format(
         RenderTargetFormat::R32G32_SINT => Some(PixelFormat::R32G32_SINT),
         RenderTargetFormat::R32G32_UINT => Some(PixelFormat::R32G32_UINT),
         RenderTargetFormat::R16G16B16X16_FLOAT => Some(PixelFormat::R16G16B16X16_FLOAT),
-        RenderTargetFormat::A8R8G8B8_UNORM | RenderTargetFormat::X8R8G8B8_UNORM => Some(PixelFormat::B8G8R8A8_UNORM),
-        RenderTargetFormat::A8R8G8B8_SRGB | RenderTargetFormat::X8R8G8B8_SRGB => Some(PixelFormat::B8G8R8A8_SRGB),
+        RenderTargetFormat::A8R8G8B8_UNORM | RenderTargetFormat::X8R8G8B8_UNORM => {
+            Some(PixelFormat::B8G8R8A8_UNORM)
+        }
+        RenderTargetFormat::A8R8G8B8_SRGB | RenderTargetFormat::X8R8G8B8_SRGB => {
+            Some(PixelFormat::B8G8R8A8_SRGB)
+        }
         RenderTargetFormat::A2B10G10R10_UNORM => Some(PixelFormat::A2B10G10R10_UNORM),
         RenderTargetFormat::A2B10G10R10_UINT => Some(PixelFormat::A2B10G10R10_UINT),
         RenderTargetFormat::A2R10G10B10_UNORM => Some(PixelFormat::A2R10G10B10_UNORM),
-        RenderTargetFormat::A8B8G8R8_UNORM | RenderTargetFormat::X8B8G8R8_UNORM => Some(PixelFormat::A8B8G8R8_UNORM),
-        RenderTargetFormat::A8B8G8R8_SRGB | RenderTargetFormat::X8B8G8R8_SRGB => Some(PixelFormat::A8B8G8R8_SRGB),
+        RenderTargetFormat::A8B8G8R8_UNORM | RenderTargetFormat::X8B8G8R8_UNORM => {
+            Some(PixelFormat::A8B8G8R8_UNORM)
+        }
+        RenderTargetFormat::A8B8G8R8_SRGB | RenderTargetFormat::X8B8G8R8_SRGB => {
+            Some(PixelFormat::A8B8G8R8_SRGB)
+        }
         RenderTargetFormat::A8B8G8R8_SNORM => Some(PixelFormat::A8B8G8R8_SNORM),
         RenderTargetFormat::A8B8G8R8_SINT => Some(PixelFormat::A8B8G8R8_SINT),
         RenderTargetFormat::A8B8G8R8_UINT => Some(PixelFormat::A8B8G8R8_UINT),
@@ -336,7 +350,9 @@ pub fn try_pixel_format_from_render_target_format(
         RenderTargetFormat::R32_UINT => Some(PixelFormat::R32_UINT),
         RenderTargetFormat::R32_FLOAT => Some(PixelFormat::R32_FLOAT),
         RenderTargetFormat::R5G6B5_UNORM => Some(PixelFormat::R5G6B5_UNORM),
-        RenderTargetFormat::A1R5G5B5_UNORM | RenderTargetFormat::X1R5G5B5_UNORM => Some(PixelFormat::A1R5G5B5_UNORM),
+        RenderTargetFormat::A1R5G5B5_UNORM | RenderTargetFormat::X1R5G5B5_UNORM => {
+            Some(PixelFormat::A1R5G5B5_UNORM)
+        }
         RenderTargetFormat::R8G8_UNORM => Some(PixelFormat::R8G8_UNORM),
         RenderTargetFormat::R8G8_SNORM => Some(PixelFormat::R8G8_SNORM),
         RenderTargetFormat::R8G8_SINT => Some(PixelFormat::R8G8_SINT),

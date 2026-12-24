@@ -9,8 +9,8 @@
 
 use ash::vk;
 use nx2_gpu::engines::maxwell_3d::{
-    blend, stencil_op, vertex_attribute, ComparisonOp, CullFace, FrontFace, IndexFormat,
-    PolygonMode, PrimitiveTopology, ViewportSwizzle,
+    ComparisonOp, CullFace, FrontFace, IndexFormat, PolygonMode, PrimitiveTopology,
+    ViewportSwizzle, blend, stencil_op, vertex_attribute,
 };
 use nx2_shader::shader_info::Stage;
 
@@ -101,7 +101,9 @@ pub mod sampler {
             DepthCompareFunc::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
             DepthCompareFunc::Always => vk::CompareOp::ALWAYS,
             _ => {
-                unimplemented_msg(format_args!("Unimplemented sampler depth compare function={depth_compare_func:?}"));
+                unimplemented_msg(format_args!(
+                    "Unimplemented sampler depth compare function={depth_compare_func:?}"
+                ));
                 Default::default()
             }
         }
@@ -388,10 +390,16 @@ pub fn primitive_topology(_device: &Device, topology: PrimitiveTopology) -> vk::
         PrimitiveTopology::TriangleFan => vk::PrimitiveTopology::TRIANGLE_FAN,
         PrimitiveTopology::LinesAdjacency => vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY,
         PrimitiveTopology::LineStripAdjacency => vk::PrimitiveTopology::LINE_STRIP_WITH_ADJACENCY,
-        PrimitiveTopology::TrianglesAdjacency => vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY,
-        PrimitiveTopology::TriangleStripAdjacency => vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY,
+        PrimitiveTopology::TrianglesAdjacency => {
+            vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY
+        }
+        PrimitiveTopology::TriangleStripAdjacency => {
+            vk::PrimitiveTopology::TRIANGLE_STRIP_WITH_ADJACENCY
+        }
         // TODO: Use VK_PRIMITIVE_TOPOLOGY_QUAD_LIST_EXT/VK_PRIMITIVE_TOPOLOGY_QUAD_STRIP_EXT whenever it releases
-        PrimitiveTopology::Quads | PrimitiveTopology::QuadStrip => vk::PrimitiveTopology::TRIANGLE_LIST,
+        PrimitiveTopology::Quads | PrimitiveTopology::QuadStrip => {
+            vk::PrimitiveTopology::TRIANGLE_LIST
+        }
         PrimitiveTopology::Patches => vk::PrimitiveTopology::PATCH_LIST,
         PrimitiveTopology::Polygon => {
             eprintln!(
@@ -528,11 +536,7 @@ pub fn vertex_format(
         ));
     }
 
-    device.get_supported_format(
-        format,
-        vk::FormatFeatureFlags::VERTEX_BUFFER,
-        FormatType::Buffer,
-    )
+    device.get_supported_format(format, vk::FormatFeatureFlags::VERTEX_BUFFER, FormatType::Buffer)
 }
 
 pub fn comparison_op(comparison: ComparisonOp) -> vk::CompareOp {
@@ -543,7 +547,9 @@ pub fn comparison_op(comparison: ComparisonOp) -> vk::CompareOp {
         ComparisonOp::LessEqual_D3D | ComparisonOp::LessEqual_GL => vk::CompareOp::LESS_OR_EQUAL,
         ComparisonOp::Greater_D3D | ComparisonOp::Greater_GL => vk::CompareOp::GREATER,
         ComparisonOp::NotEqual_D3D | ComparisonOp::NotEqual_GL => vk::CompareOp::NOT_EQUAL,
-        ComparisonOp::GreaterEqual_D3D | ComparisonOp::GreaterEqual_GL => vk::CompareOp::GREATER_OR_EQUAL,
+        ComparisonOp::GreaterEqual_D3D | ComparisonOp::GreaterEqual_GL => {
+            vk::CompareOp::GREATER_OR_EQUAL
+        }
         ComparisonOp::Always_D3D | ComparisonOp::Always_GL => vk::CompareOp::ALWAYS,
         _ => {
             unimplemented_msg(format_args!("Unimplemented comparison op={comparison:?}"));
@@ -569,8 +575,12 @@ pub fn stencil_op(stencil_op: stencil_op::Op) -> vk::StencilOp {
         stencil_op::Op::Keep_D3D | stencil_op::Op::Keep_GL => vk::StencilOp::KEEP,
         stencil_op::Op::Zero_D3D | stencil_op::Op::Zero_GL => vk::StencilOp::ZERO,
         stencil_op::Op::Replace_D3D | stencil_op::Op::Replace_GL => vk::StencilOp::REPLACE,
-        stencil_op::Op::IncrSaturate_D3D | stencil_op::Op::IncrSaturate_GL => vk::StencilOp::INCREMENT_AND_CLAMP,
-        stencil_op::Op::DecrSaturate_D3D | stencil_op::Op::DecrSaturate_GL => vk::StencilOp::DECREMENT_AND_CLAMP,
+        stencil_op::Op::IncrSaturate_D3D | stencil_op::Op::IncrSaturate_GL => {
+            vk::StencilOp::INCREMENT_AND_CLAMP
+        }
+        stencil_op::Op::DecrSaturate_D3D | stencil_op::Op::DecrSaturate_GL => {
+            vk::StencilOp::DECREMENT_AND_CLAMP
+        }
         stencil_op::Op::Invert_D3D | stencil_op::Op::Invert_GL => vk::StencilOp::INVERT,
         stencil_op::Op::Incr_D3D | stencil_op::Op::Incr_GL => vk::StencilOp::INCREMENT_AND_WRAP,
         stencil_op::Op::Decr_D3D | stencil_op::Op::Decr_GL => vk::StencilOp::DECREMENT_AND_WRAP,
@@ -585,7 +595,9 @@ pub fn blend_equation(equation: blend::Equation) -> vk::BlendOp {
     match equation {
         blend::Equation::Add_D3D | blend::Equation::Add_GL => vk::BlendOp::ADD,
         blend::Equation::Subtract_D3D | blend::Equation::Subtract_GL => vk::BlendOp::SUBTRACT,
-        blend::Equation::ReverseSubtract_D3D | blend::Equation::ReverseSubtract_GL => vk::BlendOp::REVERSE_SUBTRACT,
+        blend::Equation::ReverseSubtract_D3D | blend::Equation::ReverseSubtract_GL => {
+            vk::BlendOp::REVERSE_SUBTRACT
+        }
         blend::Equation::Min_D3D | blend::Equation::Min_GL => vk::BlendOp::MIN,
         blend::Equation::Max_D3D | blend::Equation::Max_GL => vk::BlendOp::MAX,
         _ => {
@@ -599,32 +611,53 @@ pub fn blend_factor(factor: blend::Factor) -> vk::BlendFactor {
     match factor {
         blend::Factor::Zero_D3D | blend::Factor::Zero_GL => vk::BlendFactor::ZERO,
         blend::Factor::One_D3D | blend::Factor::One_GL => vk::BlendFactor::ONE,
-        blend::Factor::SourceColor_D3D | blend::Factor::SourceColor_GL => vk::BlendFactor::SRC_COLOR,
-        blend::Factor::OneMinusSourceColor_D3D
-        | blend::Factor::OneMinusSourceColor_GL => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
-        blend::Factor::SourceAlpha_D3D | blend::Factor::SourceAlpha_GL => vk::BlendFactor::SRC_ALPHA,
-        blend::Factor::OneMinusSourceAlpha_D3D
-        | blend::Factor::OneMinusSourceAlpha_GL => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        blend::Factor::SourceColor_D3D | blend::Factor::SourceColor_GL => {
+            vk::BlendFactor::SRC_COLOR
+        }
+        blend::Factor::OneMinusSourceColor_D3D | blend::Factor::OneMinusSourceColor_GL => {
+            vk::BlendFactor::ONE_MINUS_SRC_COLOR
+        }
+        blend::Factor::SourceAlpha_D3D | blend::Factor::SourceAlpha_GL => {
+            vk::BlendFactor::SRC_ALPHA
+        }
+        blend::Factor::OneMinusSourceAlpha_D3D | blend::Factor::OneMinusSourceAlpha_GL => {
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+        }
         blend::Factor::DestAlpha_D3D | blend::Factor::DestAlpha_GL => vk::BlendFactor::DST_ALPHA,
-        blend::Factor::OneMinusDestAlpha_D3D
-        | blend::Factor::OneMinusDestAlpha_GL => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        blend::Factor::OneMinusDestAlpha_D3D | blend::Factor::OneMinusDestAlpha_GL => {
+            vk::BlendFactor::ONE_MINUS_DST_ALPHA
+        }
         blend::Factor::DestColor_D3D | blend::Factor::DestColor_GL => vk::BlendFactor::DST_COLOR,
-        blend::Factor::OneMinusDestColor_D3D
-        | blend::Factor::OneMinusDestColor_GL => vk::BlendFactor::ONE_MINUS_DST_COLOR,
-        blend::Factor::SourceAlphaSaturate_D3D
-        | blend::Factor::SourceAlphaSaturate_GL => vk::BlendFactor::SRC_ALPHA_SATURATE,
-        blend::Factor::Source1Color_D3D | blend::Factor::Source1Color_GL => vk::BlendFactor::SRC1_COLOR,
-        blend::Factor::OneMinusSource1Color_D3D
-        | blend::Factor::OneMinusSource1Color_GL => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
-        blend::Factor::Source1Alpha_D3D | blend::Factor::Source1Alpha_GL => vk::BlendFactor::SRC1_ALPHA,
-        blend::Factor::OneMinusSource1Alpha_D3D
-        | blend::Factor::OneMinusSource1Alpha_GL => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
-        blend::Factor::BlendFactor_D3D | blend::Factor::ConstantColor_GL => vk::BlendFactor::CONSTANT_COLOR,
-        blend::Factor::OneMinusBlendFactor_D3D
-        | blend::Factor::OneMinusConstantColor_GL => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
-        blend::Factor::BothSourceAlpha_D3D | blend::Factor::ConstantAlpha_GL => vk::BlendFactor::CONSTANT_ALPHA,
-        blend::Factor::OneMinusBothSourceAlpha_D3D
-        | blend::Factor::OneMinusConstantAlpha_GL => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+        blend::Factor::OneMinusDestColor_D3D | blend::Factor::OneMinusDestColor_GL => {
+            vk::BlendFactor::ONE_MINUS_DST_COLOR
+        }
+        blend::Factor::SourceAlphaSaturate_D3D | blend::Factor::SourceAlphaSaturate_GL => {
+            vk::BlendFactor::SRC_ALPHA_SATURATE
+        }
+        blend::Factor::Source1Color_D3D | blend::Factor::Source1Color_GL => {
+            vk::BlendFactor::SRC1_COLOR
+        }
+        blend::Factor::OneMinusSource1Color_D3D | blend::Factor::OneMinusSource1Color_GL => {
+            vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+        }
+        blend::Factor::Source1Alpha_D3D | blend::Factor::Source1Alpha_GL => {
+            vk::BlendFactor::SRC1_ALPHA
+        }
+        blend::Factor::OneMinusSource1Alpha_D3D | blend::Factor::OneMinusSource1Alpha_GL => {
+            vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+        }
+        blend::Factor::BlendFactor_D3D | blend::Factor::ConstantColor_GL => {
+            vk::BlendFactor::CONSTANT_COLOR
+        }
+        blend::Factor::OneMinusBlendFactor_D3D | blend::Factor::OneMinusConstantColor_GL => {
+            vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR
+        }
+        blend::Factor::BothSourceAlpha_D3D | blend::Factor::ConstantAlpha_GL => {
+            vk::BlendFactor::CONSTANT_ALPHA
+        }
+        blend::Factor::OneMinusBothSourceAlpha_D3D | blend::Factor::OneMinusConstantAlpha_GL => {
+            vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA
+        }
         _ => {
             unimplemented_msg(format_args!("Unimplemented blend factor={factor:?}"));
             Default::default()
@@ -715,7 +748,9 @@ pub fn msaa_mode(msaa_mode: MsaaMode) -> vk::SampleCountFlags {
     match msaa_mode {
         MsaaMode::Msaa1x1 => vk::SampleCountFlags::TYPE_1,
         MsaaMode::Msaa2x1 | MsaaMode::Msaa2x1_D3D => vk::SampleCountFlags::TYPE_2,
-        MsaaMode::Msaa2x2 | MsaaMode::Msaa2x2_VC4 | MsaaMode::Msaa2x2_VC12 => vk::SampleCountFlags::TYPE_4,
+        MsaaMode::Msaa2x2 | MsaaMode::Msaa2x2_VC4 | MsaaMode::Msaa2x2_VC12 => {
+            vk::SampleCountFlags::TYPE_4
+        }
         MsaaMode::Msaa4x2
         | MsaaMode::Msaa4x2_D3D
         | MsaaMode::Msaa4x2_VC8
