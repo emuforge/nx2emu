@@ -173,8 +173,10 @@ The references are Lichii's replays without the two filters that it puts over pi
 - In the loading map a colour's part differs by 2.5 of 255 on average. Nearly all of it is ASTC, which Lichii packs again as BC3, and
   we do only from 64 MiB on. With all of it packed, and with Lichii's decoder without our two corrections, 98% of the pixels are the same and
   the average is 0.03. The rest is not explained.
-- In the race a colour's part differs by 2.9 to 3.7 of 255 on average in the four pictures measured. How much of it is ASTC is not known. The draws with mesh programs
-  are left out there.
+- In the race a colour's part differs by 2.9 to 3.7 of 255 on average in the four pictures measured. Packing all ASTC as Lichii does takes about 0.6 off.
+- **Lichii's pictures of the race are no reference for baked light on a card of 8 GB.** Its log says that it leaves out the BC6H array of
+  8192 x 8192 x 68 for want of memory, and keeps only levels 4 and up of the two ASTC arrays beside it. We draw all three. The parts of the road that use them are
+  darker in Lichii's picture, with a step in brightness at an edge between two parts, where ours has none.
 
 ## Not there yet
 
