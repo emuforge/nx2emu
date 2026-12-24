@@ -72,7 +72,7 @@ impl Pictures {
             folder: self.folder.clone(),
             every: self.every,
             steps: self.steps,
-            card_times: self.card_times,
+            card_times: self.card_times.clone(),
             start: Instant::now(),
             shown: Vec::new(),
             ended: self.ended.clone(),
@@ -137,7 +137,7 @@ impl Watcher for Watch {
         {
             eprintln!("steps.txt: {why}");
         }
-        if let Some(times) = self.card_times {
+        if let Some(times) = &mut self.card_times {
             times.shown(renderer, number as usize);
         }
         if number % self.every != 0 {

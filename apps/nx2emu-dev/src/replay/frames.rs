@@ -1,5 +1,6 @@
 //! Draws a recording on a card and writes each picture that is shown as a PNG.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
@@ -92,7 +93,7 @@ impl Watcher for Pictures {
             "  MiB on the card: {held} held, {used} used, {buffers} of it buffers; {staging} staging; \
              {driver} for the driver"
         );
-        if let Some(times) = self.card_times {
+        if let Some(times) = &mut self.card_times {
             times.shown(renderer, number);
         }
         self.count += 1;
@@ -144,7 +145,7 @@ pub fn frames(
                 steps,
                 given: Given::default(),
                 is_timed,
-                card_times,
+                card_times: card_times.clone(),
             };
             Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
@@ -175,30 +176,47 @@ pub fn print_images(images: &Images) {
     }
 }
 
+type Waits = BTreeMap<String, (u64, std::time::Duration)>;
+
 /// The pictures while which the card's work is timed.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CardTimes {
     pub from: usize,
     pub to: usize,
+    /// The waits before the first of them.
+    before: Waits,
 }
 
 impl CardTimes {
     /// `FROM-TO`.
     pub fn parse(text: &str) -> Option<Self> {
         let (from, to) = text.split_once('-')?;
-        Some(Self { from: from.parse().ok()?, to: to.parse().ok()? })
+        Some(Self { from: from.parse().ok()?, to: to.parse().ok()?, before: Waits::new() })
     }
 
     /// After a picture was shown.
-    pub fn shown(self, renderer: &VulkanRenderer, number: usize) {
+    pub fn shown(&mut self, renderer: &VulkanRenderer, number: usize) {
         if number == self.from {
             renderer.time_card(true);
+            self.before = renderer.report().waits;
         } else if number == self.to {
             renderer.time_card(false);
             println!("pictures {} to {}:", self.from, self.to);
-            print_card(&renderer.report());
+            let mut report = renderer.report();
+            print_card(&report);
+            for (who, (count, time)) in &self.before {
+                let sum = report.waits.entry(who.clone()).or_default();
+                *sum = (sum.0 - count, sum.1.saturating_sub(*time));
+            }
+            print_waits(&report.waits);
         }
     }
+}
+
+/// Who waited for the card how often, and for how long.
+fn print_waits(waits: &Waits) {
+    println!("waits, by who asked, and their time:");
+    waits.iter().for_each(|(who, count)| println!("  {who}: {count:?}"));
 }
 
 /// What the card took the most time for.
@@ -226,8 +244,7 @@ pub fn print(report: &Report) {
     println!("the picture that waited longest for them: {:?}", report.longest);
     println!("{:?}", report.given);
     print_card(report);
-    println!("waits, by who asked, and their time:");
-    report.waits.iter().for_each(|(who, count)| println!("  {who}: {count:?}"));
+    print_waits(&report.waits);
     let mut again = report.loaded.clone();
     again.retain(|_, count| *count > 1);
     for (title, counts) in [

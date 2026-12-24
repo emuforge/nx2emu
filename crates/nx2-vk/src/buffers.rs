@@ -60,6 +60,11 @@ pub struct Buffers {
     words: QuickMap<u64, (u64, [u32; 8])>,
     /// Pages that the guest's threads read after the card wrote them. They most likely do so again.
     hot: Vec<bool>,
+    /// Pages that a [`Buffers::flush`] waited for: numbers of draws and launches that a program writes, and that the console's
+    /// front end reads right after it.
+    asked: Vec<bool>,
+    /// Whether some of what is to be sent is on one of these.
+    is_asked: bool,
     /// What the card wrote to such pages since the last [`Buffers::send_back`].
     to_send: Vec<Range<u64>>,
     /// Copies of that, each with the submission that makes it.
@@ -114,6 +119,8 @@ impl Buffers {
             stamps,
             clock: 0,
             words: QuickMap::default(),
+            asked: hot.clone(),
+            is_asked: false,
             hot,
             to_send: Vec::new(),
             sent: Sent::default(),
@@ -570,9 +577,9 @@ impl Buffers {
         let range = at.0..at.0 + size;
         self.sent.cut(&range);
         let whole = pages(&range);
-        if self.hot[(whole.start / PAGE_SIZE) as usize..(whole.end / PAGE_SIZE) as usize]
-            .contains(&true)
-        {
+        let these = (whole.start / PAGE_SIZE) as usize..(whole.end / PAGE_SIZE) as usize;
+        if self.hot[these.clone()].contains(&true) {
+            self.is_asked |= self.asked[these].contains(&true);
             self.to_send.push(range.clone());
         }
         self.on_card.add(range.clone());
@@ -677,7 +684,7 @@ impl Buffers {
 
     /// Has the card copy what it wrote to pages that the guest reads, for when that comes. Call it where the guest gets to
     /// know that the work so far is done.
-    pub fn send_back(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
+    pub fn send_back(&mut self, recorder: &mut Recorder, only_asked: bool) -> Result<(), Error> {
         /// More bytes than these are not copied at once, and more copies are not kept.
         const MOST: u64 = 16 << 20;
         const COPIES: usize = 64;
@@ -685,9 +692,16 @@ impl Buffers {
             recorder.retire(Garbage::Buffer(buffer));
         }
         let mut all = Ranges::default();
-        for range in std::mem::take(&mut self.to_send) {
+        let wanted = if only_asked { &self.asked } else { &self.hot };
+        self.is_asked = false;
+        let to_send = std::mem::take(&mut self.to_send);
+        if only_asked {
+            // The rest is still sent with the next fence.
+            self.to_send.clone_from(&to_send);
+        }
+        for range in to_send {
             for page in pages(&range).step_by(PAGE_SIZE as usize) {
-                if self.hot[(page / PAGE_SIZE) as usize] {
+                if wanted[(page / PAGE_SIZE) as usize] {
                     all.add(page.max(range.start)..(page + PAGE_SIZE).min(range.end));
                 }
             }
@@ -826,7 +840,23 @@ impl Buffers {
             recorder.finish()?;
         }
         if self.on_card.any(range.clone()) {
+            for page in pages(&range).step_by(PAGE_SIZE as usize) {
+                let page = (page / PAGE_SIZE) as usize;
+                (self.hot[page], self.asked[page]) = (true, true);
+            }
+            self.take(recorder, &range)?;
             self.download_near(recorder, &range)?;
+            self.unmark(&range);
+        }
+        Ok(())
+    }
+
+    /// After a launch: hands it in at once when it wrote what a [`Buffers::flush`] will most likely ask for, with a copy of
+    /// that. The flush then waits only for the work up to here, not for all that comes between.
+    pub fn send_asked(&mut self, recorder: &mut Recorder) -> Result<(), Error> {
+        if self.is_asked {
+            self.send_back(recorder, true)?;
+            recorder.submit()?;
         }
         Ok(())
     }

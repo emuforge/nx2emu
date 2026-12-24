@@ -1933,7 +1933,7 @@ impl Inner {
         self.draws.launch(&mut self.recorder, &shader, pipeline, &bound, grid)?;
         self.report.launches += 1;
         self.note_written(&uses);
-        Ok(())
+        self.buffers.send_asked(&mut self.recorder)
     }
 
     /// Leaves a draw out, and says why.
@@ -2073,7 +2073,7 @@ impl Renderer for VulkanRenderer {
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
         lock(&self.inner).run("a fence", |inner| {
             // The fence comes also when these copies cannot be made.
-            let sent = inner.buffers.send_back(&mut inner.recorder);
+            let sent = inner.buffers.send_back(&mut inner.recorder, false);
             inner.recorder.call_after(done);
             inner.recorder.submit()?;
             sent
