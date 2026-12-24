@@ -1,7 +1,7 @@
 //! A renderer that is looked at: each picture and the end.
 
 use nx2_gpu::{
-    Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, QueryKind, Renderer,
+    Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Later, Layer, Query, QueryKind, Renderer,
 };
 use nx2_types::{Fence, PAddr};
 use nx2_vk::VulkanRenderer;
@@ -47,6 +47,12 @@ impl Drop for Watched {
 impl Renderer for Watched {
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
         self.renderer.draw(state, draw);
+    }
+    fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
+        self.renderer.try_draw(state, draw)
+    }
+    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
+        self.renderer.prepare(state, draw, later);
     }
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
         self.renderer.clear(state, clear);
