@@ -184,7 +184,7 @@ impl Console for Game {
         data
     }
     fn about(&self) -> (&'static str, String) {
-        ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
+        ("Version", format!("{}, {:016x}", self.version, self.program_id))
     }
     fn title(&self) -> Option<String> {
         (!self.name.is_empty()).then(|| self.name.clone())
