@@ -1188,7 +1188,6 @@ fn floats() {
                 6 => ("FSET", format!("FSET.AND.{compare}{ftz} R{to}, {a}, {b}, PT")),
                 7 => ("FRND", format!("FRND.TO_F32.FROM_F32{round}{ftz} R{to}, {b}")),
                 8 => {
-                    let sign = r.pick(&["U", "S"]);
                     let kind = r.pick(&["U.TO_16", "U.TO_32", "S.TO_32"]);
                     ("F2I", format!("F2I.{kind}.FROM_F32{round}{ftz} R{to}, {b}"))
                 }
@@ -2521,6 +2520,18 @@ fn textures() {
                 let [a, b, c, d] = [1, 0, 3, 2].map(|part| of(2, part) + 1.0);
                 [a, b, c, d, a, b, of(1, 2), of(1, 3)]
             },
+        ),
+        (
+            "the level that a sample would take: half a texel for each pixel, and then two",
+            "TMML.2D R0, RZ, R20, RZ, c[0x0][0x48], mask=0x3
+            FMUL.M4 R20, R20, 0x3f800000
+            FMUL.M4 R21, R21, 0x3f800000
+            TMML.2D R2, RZ, R20, RZ, c[0x0][0x48], mask=0x3
+            I2F.U.TO_F32.FROM_32 R0, R0
+            I2F.U.TO_F32.FROM_32 R1, R1
+            I2F.U.TO_F32.FROM_32 R2, R2
+            I2F.U.TO_F32.FROM_32 R3, R3",
+            |_, _| [65280.0, 0.0, 256.0, 256.0, 0.0, 0.0, 0.0, 0.0],
         ),
         (
             "sizes",

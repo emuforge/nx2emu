@@ -220,16 +220,17 @@ trace's 1,200 rectangles with our translations and compares four pictures with L
 replays go through its filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
 neighbours. The trace is not in the repository, and without it the test says that it was skipped.
 
-**One fault of Mesa's compiler for Intel is not avoided.** For `!(a & b)`, `!(a | b)` and `!(a ^ b)` it leaves out the inner operation and reads `a` and `b`
-again where the `!` stands (`nir_op_inot` in `brw_fs_nir.cpp`). If one of them was given a new value in between, it takes the new one. Seen in Mesa 25.0.7 on
-an Arc A750, in one of 1,000 programs of `calls_and_tables`, where a `PLOP3` writes a predicate that it also reads. To see it:
-`NX2_SHADER_SEED=700000 NX2_SHADER_FIRST=174 NX2_SHADER_ROUNDS=1`. llvmpipe agrees with the evaluator there.
+**Two faults of Mesa's compilers are not avoided.** Seen in Mesa 25.0.7, and shown in both cases by a second module that means the same.
 
-**Mesa's drivers take `c ? -1.0 : 0.0` as `-(c ? 1.0 : 0.0)`, which gives -0.0 for 0.0.** The rule is in `nir_opt_algebraic.py`, and finds its numbers by their value, so
-that 0.0 counts as -0.0. It is used on any choice between these bits, also when the program only copies them. All Mesa drivers share it: seen in 25.0.7 on llvmpipe and on
-an Arc A750. It is not avoided, and it matters only where a program looks at the sign of a zero, or divides by it. When a random program differs, the test
-runs the same program with 1.0, -1.0 and -0.0 hidden from the compiler. If that one is right, the program is counted under this rule and not as different. `minus_one_or_nothing` is the
-smallest program that shows it.
+- For `!(a & b)`, `!(a | b)` and `!(a ^ b)` the compiler for Intel leaves out the inner operation and reads `a` and `b` again where the `!` stands (`nir_op_inot` in
+  `brw_fs_nir.cpp`). If one of them was given a new value in between, it takes the new one. Two of 14,500 programs of `calls_and_tables` were wrong by it on an Arc A750, and
+  none on llvmpipe. To see it: `NX2_SHADER_SEED=700000 NX2_SHADER_FIRST=174 NX2_SHADER_ROUNDS=1`.
+- `c ? -1.0 : 0.0` becomes `-(c ? 1.0 : 0.0)`, which gives -0.0 for 0.0. The rule is in `nir_opt_algebraic.py`, and finds its numbers by their value, so that 0.0 counts as
+  -0.0. It is used on any choice between these bits, also when the program only copies them, and all Mesa drivers share it. It matters only where a program looks at the sign
+  of a zero, or divides by it. `minus_one_or_nothing` is the smallest program that shows it.
+
+When a random program differs on such a driver, the test runs it again, said otherwise: 1.0, -1.0, -0.0 and each `!` go through values that the compiler cannot know. If that one is right,
+the program is counted as a fault of the compiler and not as different.
 
 llvmpipe takes `-0 + 0` as -0, though it says that it keeps the signs of zeros. The test counts those there, and lets them through on no other driver.
 
@@ -246,6 +247,9 @@ Guesses:
 - `F2I` of NaN is 0, as in Lichii.
 - Of -0 and 0, `FMNMX` takes -0 as the smaller one. Hosts do not promise that.
 - Registers that a program reads before it writes them are 0.
+- `FMUL` scales the first factor, as in Lichii. The product could also be scaled last. The two differ only at the ends of what a float can hold.
+- `FFMA` that does not round to the nearest can be one float off where the product is below about 2^-102, or too large for a float by itself.
+- `SUST.P` with fewer than four components writes 0 to the others. For formats that lack them it makes no difference.
 
 ## Missing
 
@@ -253,11 +257,12 @@ Guesses:
 - Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC`, `PIXLD`,
   and the coordinates inside of points.
 - What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
-- Of textures: buffers, several samples, results of 16 bits, a least level (`LC`), `TXD`, `TMML`, offsets that are not known numbers, a handle that is put together
-  from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have. Images.
+- Of textures: buffers, several samples, results of 16 bits, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers, a handle that is put together
+  from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have.
+- Of images: raw access (`SULD.D`, `SUST.D`), atomics, and stores that leave out a component before one that they have.
 - 64-bit floats. The A750 has none, so they need integer instructions.
-- `FFMA` that does not round to the nearest, and the scale of `FMUL`.
-- Atomics of 64 bits and of pairs of halves, `MATCH`, and `BRA.DIV` and `BRA.CONV`.
+- The scale of `FMUL` with a rounding other than to the nearest, `F2I` to 16 bits with a sign, `F2FP.MERGE_C` and `UP2UR`.
+- Atomics of 64 bits and of pairs of halves, `MATCH.ANY`, and `BRA.DIV` and `BRA.CONV`.
 - A global address that can come from several pointers, and a constant buffer that a uniform register names.
 - The ray tracing instructions.
 - Jumps and calls to an absolute address.

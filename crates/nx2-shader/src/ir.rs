@@ -414,7 +414,8 @@ impl Op {
             | Self::FloatLess { .. }
             | Self::FloatLessEqual { .. }
             | Self::NotANumber
-            | Self::Vote(_) => true,
+            | Self::Vote(_)
+            | Self::SameWord => true,
             _ => false,
         }
     }
