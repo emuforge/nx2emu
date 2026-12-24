@@ -221,6 +221,8 @@ pub struct Gpu {
     pub dynamic: ext::extended_dynamic_state3::Device,
     pub input: ext::vertex_input_dynamic_state::Device,
     has_budget: bool,
+    /// Images can have memory for a part of them.
+    pub has_sparse: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
     debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
@@ -288,6 +290,7 @@ struct Card {
     max_buffer: u64,
     host: HostProfile,
     has_budget: bool,
+    has_sparse: bool,
     missing: Vec<String>,
 }
 
@@ -367,6 +370,14 @@ impl Card {
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
         let family = families.iter().position(|family| family.queue_flags.contains(all));
+        // SAFETY: as above.
+        let features = unsafe { instance.get_physical_device_features(physical) };
+        let has_sparse = features.sparse_binding != 0
+            && features.sparse_residency_image2_d != 0
+            && base.sparse_properties.residency_non_resident_strict != 0
+            && family.is_some_and(|family| {
+                families[family].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+            });
         if family.is_none() {
             missing.push("a queue for graphics and compute".to_owned());
         }
@@ -390,6 +401,7 @@ impl Card {
                 ..HostProfile::default()
             },
             has_budget: has(ext::memory_budget::NAME),
+            has_sparse,
             missing,
         })
     }
@@ -475,6 +487,7 @@ impl Gpu {
                     limits: card.limits,
                     max_buffer: card.max_buffer,
                     has_budget: card.has_budget,
+                    has_sparse: card.has_sparse,
                     physical: card.physical,
                     instance: opening.instance,
                     debug: opening.debug,
@@ -543,6 +556,8 @@ impl Gpu {
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
         }
+        on.core.sparse_binding = card.has_sparse.into();
+        on.core.sparse_residency_image2_d = card.has_sparse.into();
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&names)
@@ -569,6 +584,66 @@ impl Gpu {
         unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
             .optimal_tiling_features
             .contains(features)
+    }
+
+    /// Whether an image can be made that has memory only for a part of it.
+    pub fn has_sparse_images(&self, info: &vk::ImageCreateInfo<'_>) -> bool {
+        if !self.has_sparse {
+            return false;
+        }
+        let extent = info.extent;
+        // SAFETY: `physical` is of this instance.
+        let found = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical,
+                info.format,
+                info.image_type,
+                info.tiling,
+                info.usage,
+                info.flags,
+            )
+        };
+        found.is_ok_and(|most| {
+            most.max_extent.width >= extent.width
+                && most.max_extent.height >= extent.height
+                && most.max_array_layers >= info.array_layers
+                && most.max_mip_levels >= info.mip_levels
+        })
+    }
+
+    /// Gives parts of a new image their memory, and waits until that is done.
+    pub fn bind_sparse(
+        &self,
+        image: vk::Image,
+        parts: &[vk::SparseImageMemoryBind],
+        tails: &[vk::SparseMemoryBind],
+    ) -> Result<(), Error> {
+        let parts = [vk::SparseImageMemoryBindInfo::default().image(image).binds(parts)];
+        let tails = [vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(tails)];
+        let mut info = vk::BindSparseInfo::default();
+        if parts[0].bind_count != 0 {
+            info = info.image_binds(&parts);
+        }
+        if tails[0].bind_count != 0 {
+            info = info.image_opaque_binds(&tails);
+        }
+        // SAFETY: the queue can do this, and is used behind the renderer's lock only. The caller has the memory for as long as
+        // the image, and the fence is destroyed after the wait.
+        unsafe {
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None);
+            let fence = fence.named("vkCreateFence")?;
+            let done = self.device.queue_bind_sparse(self.queue, &[info], fence);
+            let done = done.named("vkQueueBindSparse").and_then(|()| {
+                match self.device.wait_for_fences(&[fence], true, LIMIT.as_nanos() as u64) {
+                    Err(vk::Result::TIMEOUT) => Err(Error::NoAnswer("giving an image memory")),
+                    done => done.named("vkWaitForFences"),
+                }
+            });
+            if !matches!(done, Err(Error::NoAnswer(_))) {
+                self.device.destroy_fence(fence, None);
+            }
+            done
+        }
     }
 
     /// Whether vertices can be read in `format`.

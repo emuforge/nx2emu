@@ -116,6 +116,10 @@ struct Inner {
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
     report: Report,
+    /// What the last draw or launch used, while somebody asks for it.
+    told: Option<Vec<String>>,
+    /// The first colour target of the last draw or clear.
+    last: Option<targets::Index>,
     log: Log,
     said: HashSet<String>,
 }
@@ -166,6 +170,8 @@ impl VulkanRenderer {
             samplers: HashMap::new(),
             stores_wait: false,
             report: Report::default(),
+            told: None,
+            last: None,
             log,
             said: HashSet::new(),
         };
@@ -203,6 +209,32 @@ impl VulkanRenderer {
     pub fn report(&self) -> Report {
         let inner = lock(&self.inner);
         Report { programs: inner.programs.counts(), ..inner.report.clone() }
+    }
+
+    /// From now on, [`VulkanRenderer::told`] has what each draw or launch uses. For finding out what goes wrong in one.
+    pub fn tell(&mut self) {
+        lock(&self.inner).told = Some(Vec::new());
+    }
+
+    /// What was used since the last call: programs, targets and textures.
+    pub fn told(&mut self) -> Vec<String> {
+        lock(&self.inner).told.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The first colour target of the last draw or clear, as a picture shows it. It waits for the card.
+    pub fn read_target(&mut self) -> Option<Frame> {
+        let mut frame = None;
+        lock(&self.inner).run("reading a target", |inner| {
+            let Some(index) = inner.last else { return Ok(()) };
+            let shape = inner.targets.target(index).shape;
+            let corners = [0, 0, shape.width, shape.height];
+            if let Some(shown) = inner.shown_of(index, corners, false)? {
+                frame = Some(inner.read_shown(&shown)?);
+                inner.recorder.retire(Garbage::Image(shown.image, Vec::new(), shown.part));
+            }
+            Ok(())
+        });
+        frame
     }
 
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.
@@ -247,6 +279,7 @@ impl Inner {
         }
         if let Err(error) = work(self) {
             self.gpu.check(&error);
+            *self.report.left_out.entry(format!("{what}: {error}")).or_default() += 1;
             self.say(format!("graphics card: {what}: {error}"));
         }
     }
@@ -476,6 +509,10 @@ impl Inner {
 
     /// The next commands draw to an image that is up to date.
     fn drawn_to(&mut self, index: targets::Index) {
+        let format = self.targets.target(index).shape.format;
+        if format::aspects(format) == vk::ImageAspectFlags::COLOR {
+            self.last = Some(index);
+        }
         self.targets.draw_to(index);
         self.buffers.drawn = self.targets.only_here();
     }
@@ -557,12 +594,23 @@ impl Inner {
         let Some(index) = self.picture(layer, translate(layer))? else {
             return self.recorder.submit();
         };
-        let target = self.targets.target(index);
-        let Shape { format, width, height, volume, .. } = target.shape;
-        let [left, top, right, bottom] = match layer.crop {
+        let corners = match layer.crop {
             [0, 0, 0, 0] => [0, 0, layer.width, layer.height],
             crop => crop,
         };
+        self.shown = self.shown_of(index, corners, layer.flip_y)?;
+        self.recorder.submit()
+    }
+
+    /// A part of a target, as a display shows it. `None`, with a line in the log, when it cannot be shown.
+    fn shown_of(
+        &mut self,
+        index: targets::Index,
+        [left, top, right, bottom]: [u32; 4],
+        flip_y: bool,
+    ) -> Result<Option<Shown>, Error> {
+        let target = self.targets.target(index);
+        let Shape { format, width, height, volume, .. } = target.shape;
         let (right, bottom) = (right.min(width), bottom.min(height));
         let integer = format::colours()
             .filter_map(format::colour)
@@ -574,7 +622,7 @@ impl Inner {
             || !self.gpu.supports(format, vk::FormatFeatureFlags::BLIT_SRC)
         {
             self.say(format!("graphics card: a picture of format {format:?} cannot be shown"));
-            return self.recorder.submit();
+            return Ok(None);
         }
         let size = [right - left, bottom - top];
         let info = vk::ImageCreateInfo::default()
@@ -586,8 +634,7 @@ impl Inner {
             .samples(vk::SampleCountFlags::TYPE_1)
             .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
         let (image, part) = targets::image(&mut self.recorder, &info)?;
-        self.shown = Some(Shown { image, part, width: size[0], height: size[1] });
-
+        let shown = Shown { image, part, width: size[0], height: size[1] };
         let colour = vk::ImageAspectFlags::COLOR;
         let (from, to) =
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -595,7 +642,7 @@ impl Inner {
         target.set_layout(recorder, from)?;
         targets::change_layout(recorder, image, colour, vk::ImageLayout::UNDEFINED, to)?;
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(colour).layer_count(1);
-        let (first, last) = if layer.flip_y { (bottom, top) } else { (top, bottom) };
+        let (first, last) = if flip_y { (bottom, top) } else { (top, bottom) };
         let corner = |x: u32, y: u32, z| vk::Offset3D { x: x as i32, y: y as i32, z };
         // One pixel to one pixel, so that no filter plays a part. The image has the format without sRGB, so that the
         // bytes go to the display as they are.
@@ -618,7 +665,7 @@ impl Inner {
             );
         }
         targets::change_layout(recorder, image, colour, to, from)?;
-        recorder.submit()
+        Ok(Some(shown))
     }
 
     /// The target with a picture. One that was not drawn to is made from guest memory.
@@ -688,6 +735,7 @@ impl Inner {
                 .refuse("tessellation, geometry and two vertex programs are not supported yet");
         }
         let Some(vertex) = program(1) else { return Ok(()) };
+        let vertex_at = vertex;
         if matches!(draw.kind, DrawKind::Mesh { .. }) {
             return self.refuse("mesh shaders are not supported yet");
         }
@@ -828,6 +876,12 @@ impl Inner {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
             }
         };
+        if let Some(told) = &mut self.told {
+            told.push(format!("  vertex program {vertex_at:x?}, pixel program {:x?}", program(5)));
+            let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
+            told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
+            told.push(format!("  {fixed:?}"));
+        }
         let mut key = Key {
             programs: [Some(vertex.id), pixel.as_ref().map(|pixel| pixel.id)],
             colours: Vec::new(),
@@ -937,7 +991,14 @@ impl Inner {
                 }
                 Resource::Texture { bank, offset, kind, depth, .. } => {
                     match self.word(state, stage, bank, offset)? {
-                        Some(handle) => self.texture(state, handle, linked, kind, depth, uses)?,
+                        Some(handle) => {
+                            if let Some(told) = &mut self.told {
+                                told.push(format!(
+                                    "  {stage:?} bank {bank} at {offset:#x}: texture {handle:#x}"
+                                ));
+                            }
+                            self.texture(state, handle, linked, kind, depth, uses)?
+                        }
                         None => Err("a texture without a handle".to_owned()),
                     }
                 }
@@ -1022,6 +1083,7 @@ impl Inner {
         kind: TextureKind,
         is_image: bool,
     ) -> Result<Result<Option<Seen>, String>, Error> {
+        let entry_number = index;
         let table = Table::Textures;
         let entry = textures::entry(state, &mut self.recorder, &mut self.buffers, table, index)?;
         let Some(entry) = entry else {
@@ -1106,6 +1168,12 @@ impl Inner {
             TextureKind::D2Array => (vk::ImageViewType::TYPE_2D_ARRAY, texture.layers),
             _ => (vk::ImageViewType::TYPE_2D, 1),
         };
+        if let Some(told) = &mut self.told {
+            let shape = self.targets.target(index).shape;
+            told.push(format!(
+                "  entry {entry_number:#x}: {texture:x?} as {view:?} from {shape:x?}"
+            ));
+        }
         let view = View {
             format: view,
             kind,
@@ -1291,7 +1359,13 @@ impl Inner {
     }
 
     fn read_frame(&mut self) -> Result<Option<Frame>, Error> {
-        let Some(shown) = &self.shown else { return Ok(None) };
+        let Some(shown) = self.shown.take() else { return Ok(None) };
+        let frame = self.read_shown(&shown);
+        self.shown = Some(shown);
+        frame.map(Some)
+    }
+
+    fn read_shown(&mut self, shown: &Shown) -> Result<Frame, Error> {
         let (width, height) = (shown.width, shown.height);
         let what = (SHOWN, vk::ImageAspectFlags::COLOR);
         let mut rgba =
@@ -1300,7 +1374,7 @@ impl Inner {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[3] = 0xff;
         }
-        Ok(Some(Frame { width, height, rgba }))
+        Ok(Frame { width, height, rgba })
     }
 }
 

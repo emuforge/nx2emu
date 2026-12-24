@@ -159,14 +159,14 @@ impl Memory {
         }
         // Something large gets a block of its own, which goes when it does.
         let size = if needs.size > BLOCK / 2 { needs.size } else { BLOCK };
+        let heap = self.gpu.memory.memory_types[kind as usize].heap_index as usize;
+        if size > self.gpu.memory.memory_heaps[heap].size {
+            return Err(Error::NoMemoryType("something larger than all of its memory"));
+        }
         let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(kind);
         // SAFETY: `kind` is a memory type of this card.
-        let memory = unsafe { self.gpu.device.allocate_memory(&info, None) }
-            .inspect_err(|_| {
-                let held: u64 = self.blocks.values().map(|b| b.size).sum();
-                eprintln!("DEBUG alloc {size:#x} {purpose:?} image {image} held {held:#x}");
-            })
-            .named("vkAllocateMemory")?;
+        let memory =
+            unsafe { self.gpu.device.allocate_memory(&info, None) }.named("vkAllocateMemory")?;
         let mapped = if mapped {
             // SAFETY: the type can be mapped, and the block is mapped this one time.
             let mapped = unsafe {

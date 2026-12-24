@@ -623,3 +623,81 @@ fn a_program_reads_and_writes_images_that_the_guest_and_targets_see() {
         assert_eq!(report.launches, 60, "{report:?}");
     });
 }
+
+#[test]
+fn an_image_that_has_little_memory_takes_little_on_the_card() {
+    const TABLES: u64 = 0x24_0000;
+    const FAR: u64 = 0x1000_0000;
+    /// Two pieces of 128 x 128 pixels, with 0x20_0000 bytes from one row of blocks to the next.
+    const PIECES: [[u64; 3]; 2] =
+        [[FAR, 0x30_0000, 0x1_0000], [FAR + 0x20_0000, 0x34_0000, 0x1_0000]];
+    let size = [4096u32, 2048u32];
+    each_card(&[], |bench| {
+        let program: Vec<u8> = COPY
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .flat_map(|line| {
+                assemble(line).unwrap_or_else(|why| panic!("{why}")).bits().to_le_bytes()
+            })
+            .collect();
+        bench.guest.copy_in(PAddr(PROGRAMS[0]), &program);
+        let mut state = State::new();
+        state.1 = PIECES.to_vec();
+        let high = (VA >> 32) as u32;
+        state.set(0x2380, 0x20).set(0x2384, high).set(0x2388, (VA + CONSTANTS) as u32);
+        state.set(0x1574, high).set(0x1578, (VA + TABLES) as u32).set(0x157c, 7);
+        state.set(0x155c, high).set(0x1560, (VA + TABLES + 0x1000) as u32).set(0x1564, 7);
+        let texture = [
+            0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28,
+            (VA + FAR) as u32,
+            ((VA + FAR) >> 32) as u32 | 3 << 21,
+            4 << 3,
+            (size[0] - 1) | (1 << 23),
+            (size[1] - 1) | (1 << 31),
+            0,
+            0,
+        ];
+        let bytes: Vec<u8> = texture.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+        bench.guest.copy_in(PAddr(TABLES), &bytes);
+        let mut random = Random(5);
+        let mut memory: Vec<Vec<u8>> = Vec::new();
+        for [_, place, size] in PIECES {
+            let bytes: Vec<u8> = (0..size).map(|_| random.next(256) as u8).collect();
+            bench.guest.copy_in(PAddr(place), &bytes);
+            memory.push(bytes);
+        }
+        let mut qmd = [0u32; 64];
+        (qmd[12], qmd[13], qmd[14]) = (1, 1, 1);
+        (qmd[18], qmd[19]) = (40 << 16, 1 | 1 << 16);
+        (qmd[48], qmd[49]) = ((VA + PROGRAMS[0]) as u32, high);
+        let tiles = Tiles { height: 4, ..Tiles::default() };
+        let row = size[0] as usize * 4;
+        let place = |x, y| tiles::tests::place(x, y, 0, row, 128, tiles);
+        for step in 0..12u32 {
+            // Rows from 256 on have no memory, and are zero.
+            let from = if step % 4 == 3 { 300 } else { random.next(256) };
+            let to = random.next(256);
+            let words = [from, to, 0, 0];
+            let data: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+            bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+            bench.renderer.dispatch(&mut state, &Dispatch { qmd: &qmd });
+            for x in 0..160 {
+                let at = place(x, from as usize % 128);
+                let byte = memory.get(from as usize / 128).map_or(0, |memory| memory[at]);
+                memory[to as usize / 128][place(x, to as usize % 128)] = byte;
+            }
+            assert_eq!(bench.renderer.report().left_out.len(), 0, "{:?}", bench.renderer.report());
+        }
+        for (memory, [_, place, size]) in memory.iter().zip(PIECES) {
+            bench.renderer.flush(PAddr(place), size);
+            let mut there = vec![0; size as usize];
+            bench.guest.copy_out(PAddr(place), &mut there);
+            assert!(there == *memory);
+        }
+        assert_eq!(bench.renderer.report().launches, 12);
+        if lock(&bench.renderer.inner).gpu.has_sparse {
+            assert!(bench.renderer.memory_use().used < 16 << 20);
+        }
+    });
+}
