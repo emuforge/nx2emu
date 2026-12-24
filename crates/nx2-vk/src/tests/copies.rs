@@ -384,7 +384,6 @@ fn an_image_is_the_same_when_the_card_loads_it_as_when_the_processor_does() {
             let from = u64::from(at) + shape.bytes().end / 3 % 0x400 * 16;
             bench.renderer.fill(PAddr(from), 0x100, random.next(1 << 24));
             let card = load(bench);
-            assert!(lock(&bench.renderer.inner).buffers.is_on_card(from..from + 1), "{shape:?}");
             bench.renderer.flush(PAddr(0), MEMORY);
             {
                 let mut inner = lock(&bench.renderer.inner);

@@ -15,7 +15,6 @@ use crate::buffers::Buffers;
 use crate::format;
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::{Part, Purpose};
-use crate::moves;
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
@@ -872,12 +871,6 @@ impl Target {
             }
             return Ok(false);
         };
-        let is_on_card = self.place.memory().iter().any(|range| buffers.is_on_card(range.clone()));
-        if is_on_card && self.can_move(recorder, buffers) {
-            self.load_on_card(recorder, buffers)?;
-            self.stale = false;
-            return Ok(true);
-        }
         let memory = self.read_memory(recorder, buffers)?;
         self.stale = false;
         self.ready_to_load(recorder);
@@ -921,12 +914,22 @@ impl Target {
             let from = &memory[start as usize..];
             let slice = if self.shape.volume { layer } else { 0 };
             if format::is_decoded(self.shape.format) {
-                for rect in self.strips(level) {
+                // In strips, as there is a limit for the pixels that are made at once.
+                let [width, _, _] = self.shape.level(level);
+                let [_, tall] = format::block(self.shape.format);
+                let strip = astc::most_rows(width, tall * 8) / tall;
+                for top in (0..rows).step_by(strip as usize) {
+                    let rect = Rect { x: 0..row, y: top..(top + strip).min(rows) };
                     let bytes = rect.x.len() * rect.y.len();
                     let (buffer, offset) = recorder.upload(bytes as u64, |to| {
                         tiles.take(from, 0, to, [row, rows, slice], rect.clone());
                     })?;
-                    coded.push((buffer, self.copy_of(level, layer, &rect, offset)));
+                    let mut copy = sparse::copy(&self.shape, layer, level, &rect, offset);
+                    if self.shape.volume {
+                        copy.image_subresource.base_array_layer = 0;
+                        copy.image_offset.z = layer as i32;
+                    }
+                    coded.push((buffer, copy));
                 }
                 continue;
             }
@@ -952,124 +955,6 @@ impl Target {
         sparse::decode(recorder, self.image, &self.shape, &coded)
     }
 
-    /// The rows of a part, which starts at a byte of the image.
-    fn rows(&self, (level, layer, start): (u32, u32, u64)) -> moves::Part<'_> {
-        let (row, rows, tiles) = self.shape.rows(level);
-        let slice = if self.shape.volume { layer } else { 0 };
-        let rows = moves::Rows { tiles, size: [row, rows, slice], x: 0, y: 0 };
-        moves::Part { place: &self.place, start: start.cast_signed(), rows }
-    }
-
-    /// The size of a part in whole words: bytes of a row, and rows. A row of small pixels can take up to 3 bytes more, which
-    /// are behind the image in the same GOB, or between two rows.
-    fn words(part: &moves::Part<'_>) -> [u32; 2] {
-        [part.rows.size[0].next_multiple_of(4), part.rows.size[1]]
-    }
-
-    /// The copy between a level of a layer and rows of whole words.
-    fn copy_words(&self, level: u32, layer: u32) -> vk::BufferImageCopy {
-        let copy = self.copy(level, layer, format::aspects(self.shape.format));
-        let bytes = format::pixel_bytes(self.shape.format, vk::ImageAspectFlags::COLOR);
-        let (row, ..) = self.shape.rows(level);
-        if row.is_multiple_of(4) {
-            copy
-        } else {
-            copy.buffer_row_length(row.next_multiple_of(4) / bytes)
-        }
-    }
-
-    /// Whether the card can copy all of it between the image and memory. The bytes are the same on both sides, and no other
-    /// image has something of the pages.
-    fn can_move(&self, recorder: &Recorder, buffers: &Buffers) -> bool {
-        self.planes().is_some_and(|planes| planes.iter().all(|&(_, one)| one == 0))
-            && self.place.memory().iter().all(|range| buffers.can_sync(range))
-            && self.parts().into_iter().all(|part| {
-                let rows = self.rows(part);
-                rows.fits(&recorder.gpu, Self::words(&rows))
-            })
-    }
-
-    /// Loads it from what the card has of memory, without waiting.
-    fn load_on_card(
-        &mut self,
-        recorder: &mut Recorder,
-        buffers: &mut Buffers,
-    ) -> Result<(), Error> {
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        self.set_layout(recorder, layout)?;
-        for (level, layer, start) in self.parts() {
-            let from = self.rows((level, layer, start));
-            let [row, rows] = Self::words(&from);
-            let buffer = moves::to_rows(recorder, buffers, &from, [row, rows], row)?;
-            if !format::is_decoded(self.shape.format) {
-                let copy = [self.copy_words(level, layer)];
-                let commands = recorder.commands()?;
-                let device = &recorder.gpu.device;
-                // SAFETY: as in `load`.
-                unsafe {
-                    device.cmd_copy_buffer_to_image(commands, buffer, self.image, layout, &copy);
-                }
-                continue;
-            }
-            let strips = self.strips(level).map(|rect| {
-                let offset = u64::from(rect.y.start) * u64::from(row);
-                (buffer, self.copy_of(level, layer, &rect, offset))
-            });
-            let strips: Vec<_> = strips.collect();
-            sparse::decode(recorder, self.image, &self.shape, &strips)?;
-        }
-        Ok(())
-    }
-
-    /// Writes it to the card's copy of memory, without waiting.
-    fn store_on_card(
-        &mut self,
-        recorder: &mut Recorder,
-        buffers: &mut Buffers,
-    ) -> Result<(), Error> {
-        let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        self.set_layout(recorder, layout)?;
-        for (level, layer, start) in self.parts() {
-            let to = self.rows((level, layer, start));
-            let [row, rows] = Self::words(&to);
-            let (image, copy) = (self.image, [self.copy_words(level, layer)]);
-            moves::from_rows(
-                recorder,
-                buffers,
-                &to,
-                [row, rows],
-                (row, row != to.rows.size[0]),
-                |device, commands, buffer| {
-                    // SAFETY: the image lives until the commands are done and is in this layout, and the buffer has room.
-                    unsafe {
-                        device.cmd_copy_image_to_buffer(commands, image, layout, buffer, &copy);
-                    }
-                },
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The rows of a level in strips, as there is a limit for the pixels that are decoded at once.
-    fn strips(&self, level: u32) -> impl Iterator<Item = Rect> + use<> {
-        let (row, rows, _) = self.shape.rows(level);
-        let [_, tall] = format::block(self.shape.format);
-        let strip = astc::most_rows(self.shape.level(level)[0], tall * 8) / tall;
-        (0..rows)
-            .step_by(strip as usize)
-            .map(move |top| Rect { x: 0..row, y: top..top.saturating_add(strip).min(rows) })
-    }
-
-    /// The copy of a rectangle of a level from a buffer.
-    fn copy_of(&self, level: u32, layer: u32, rect: &Rect, offset: u64) -> vk::BufferImageCopy {
-        let mut copy = sparse::copy(&self.shape, layer, level, rect, offset);
-        if self.shape.volume {
-            copy.image_subresource.base_array_layer = 0;
-            copy.image_offset.z = layer as i32;
-        }
-        copy
-    }
-
     /// The same for one that has memory only in parts: only what may be newer.
     pub fn load_parts(
         &mut self,
@@ -1087,8 +972,7 @@ impl Target {
         self.loaded(recorder, loaded)
     }
 
-    /// Writes it to memory. It waits for the card when that cannot order the bytes as they are in memory. It gives `false`
-    /// when that is not supported.
+    /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
     pub fn store(&mut self, recorder: &mut Recorder, buffers: &mut Buffers) -> Result<bool, Error> {
         if let Some(sparse) = &self.sparse {
             let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
@@ -1102,10 +986,6 @@ impl Target {
         // What is decoded cannot be drawn to.
         let planes = self.planes().filter(|_| !format::is_decoded(self.shape.format));
         let Some(planes) = planes else { return Ok(false) };
-        if self.can_move(recorder, buffers) {
-            self.store_on_card(recorder, buffers)?;
-            return Ok(true);
-        }
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         for (level, layer, start) in self.parts() {

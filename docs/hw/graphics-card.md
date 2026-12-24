@@ -101,8 +101,8 @@ memory it reads as zeros.
 
 - Copies, remaps and fills work on bytes, between rows and blocks in any combination. What only images have of them goes to memory first,
   and an image over the destination is loaded again when it is used next.
-- `moves.rs` does this on the card when only the card has some of the bytes, so that nobody waits. `tiles.comp` copies words between
-  rows and blocks, and an image goes to memory and back the same way. Otherwise the processor copies, GOB by GOB where both sides allow it.
+- `moves.rs` does this on the card when only the card has some of the bytes, so that nobody waits. `move.comp` copies words between
+  rows and blocks. Otherwise the processor copies, GOB by GOB where both sides allow it.
 - It waits for the card when only that has the bytes and places are not multiples of 4 bytes, when both sides have memory in common, or
   when a remap changes the order of components.
 - With a remap, lengths, widths and origins count pixels, and what lies outside of an image is left out. Both are Lichii's reading.

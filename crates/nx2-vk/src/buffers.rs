@@ -101,20 +101,10 @@ impl Buffers {
         if self.is_drawn(range) { Err(Error::Drawn(range.start, range.end)) } else { Ok(()) }
     }
 
-    /// Whether the card wrote some of the range that guest memory does not have.
-    pub fn is_on_card(&self, range: Range<u64>) -> bool {
-        self.on_card.any(range)
-    }
-
     /// Whether images have something of the range that memory does not.
     pub fn is_drawn(&self, range: &Range<u64>) -> bool {
         let first = self.drawn.partition_point(|drawn| drawn.end <= range.start);
         self.drawn.get(first).is_some_and(|drawn| drawn.start < range.end)
-    }
-
-    /// Whether [`Buffers::sync`] can give the range: no image has something of its pages.
-    pub fn can_sync(&self, range: &Range<u64>) -> bool {
-        !self.is_drawn(&pages(range))
     }
 
     /// What images have that memory does not, from now on.

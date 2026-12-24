@@ -1,6 +1,6 @@
 //! Rectangles of memory that the card copies between rows and blocks, so that nobody waits for it.
 //!
-//! The program is `shaders/tiles.comp`. It copies words, so places and sizes are multiples of 4 bytes.
+//! The program is `shaders/move.comp`. It copies words, so places and sizes are multiples of 4 bytes.
 
 use std::ops::Range;
 
@@ -14,7 +14,7 @@ use crate::record::{Garbage, Recorder};
 use crate::sparse::Place;
 use crate::tiles::{Rect, Tiles};
 
-const PROGRAM: &[u8] = include_bytes!("../shaders/tiles.comp.spv");
+const PROGRAM: &[u8] = include_bytes!("../shaders/move.comp.spv");
 /// Bytes of the push constants.
 const CONSTANTS: u32 = 72;
 
@@ -127,7 +127,7 @@ impl Part<'_> {
     /// Whether only the card has some of these bytes.
     pub fn is_on_card(&self, buffers: &Buffers, size: [u32; 2]) -> bool {
         let mut pieces = self.place.pieces(self.bytes(size));
-        pieces.any(|piece| piece.at.is_some_and(|at| buffers.is_on_card(at..at + piece.size)))
+        pieces.any(|piece| piece.at.is_some_and(|at| buffers.is_on_card(&(at..at + piece.size))))
     }
 
     /// Whether the program can copy it.
@@ -341,10 +341,15 @@ pub fn fill(
     size: [u32; 2],
     word: u32,
 ) -> Result<(), Error> {
-    from_rows(recorder, buffers, to, size, (size[0], false), |device, commands, buffer| {
-        // SAFETY: the buffer is alive until the commands are done.
-        unsafe { device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, word) };
-    })
+    let target = to.open((recorder, buffers), size, true)?;
+    let whole = u64::from(size[0]) * u64::from(size[1]);
+    let buffer = plain_buffer(recorder, whole)?;
+    let commands = recorder.commands()?;
+    // SAFETY: the buffer is alive until the commands are done.
+    unsafe { recorder.gpu.device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, word) };
+    let filled = End { buffer, base: 0, span: 0..whole, rows: Rows::plain(size[0], size[1]) };
+    run(recorder, [&filled, &target], size)?;
+    to.close((recorder, buffers), &target, size)
 }
 
 /// Makes a row of bytes from one of the source.
@@ -417,46 +422,6 @@ pub fn copy_here(
         to.place.write(recorder, buffers, to.at(&written).start, &target)?;
     }
     Ok(())
-}
-
-/// Copies a rectangle into a buffer, row after row with `pitch` bytes from one to the next. Copies can read it next.
-pub fn to_rows(
-    recorder: &mut Recorder,
-    buffers: &mut Buffers,
-    from: &Part<'_>,
-    size: [u32; 2],
-    pitch: u32,
-) -> Result<vk::Buffer, Error> {
-    let source = from.open((recorder, buffers), size, false)?;
-    let whole = u64::from(pitch) * u64::from(size[1]);
-    let buffer = plain_buffer(recorder, whole)?;
-    let rows = Rows::plain(pitch, size[1]);
-    run(recorder, [&source, &End { buffer, base: 0, span: 0..whole, rows }], size)?;
-    Ok(buffer)
-}
-
-/// The other way round: lets `fill` record what writes rows to a buffer, and copies them to memory. With `keeps`, bytes that
-/// `fill` does not write stay as they are in memory.
-pub fn from_rows(
-    recorder: &mut Recorder,
-    buffers: &mut Buffers,
-    to: &Part<'_>,
-    size: [u32; 2],
-    (pitch, keeps): (u32, bool),
-    fill: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Buffer),
-) -> Result<(), Error> {
-    let target = to.open((recorder, buffers), size, !keeps)?;
-    let whole = u64::from(pitch) * u64::from(size[1]);
-    let buffer = plain_buffer(recorder, whole)?;
-    let rows = Rows::plain(pitch, size[1]);
-    let filled = End { buffer, base: 0, span: 0..whole, rows };
-    if keeps {
-        run(recorder, [&target, &filled], size)?;
-    }
-    let commands = recorder.commands()?;
-    fill(&recorder.gpu.device, commands, buffer);
-    run(recorder, [&filled, &target], size)?;
-    to.close((recorder, buffers), &target, size)
 }
 
 /// Records the program, after everything before it and before everything after it.
