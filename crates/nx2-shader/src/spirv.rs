@@ -579,8 +579,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
-    /// host has no such mode, flushing is done by hand.
+    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree and
+    /// the floats have to be exact, or the host has no such mode, flushing is done by hand.
     fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 6]) {
         let [counts_lanes, demotes, quads, depth, instances, queries] = uses;
         let mut capabilities = vec![1];
@@ -631,7 +631,8 @@ impl Writer<'_> {
             capabilities.extend([61, 62, 63, 64, 65]);
         }
         let mut modes: Vec<Vec<u32>> = Vec::new();
-        let only_flushes = flushes.contains(&true) && !flushes.contains(&false);
+        let only_flushes =
+            flushes.contains(&true) && !(self.host.exact_floats && flushes.contains(&false));
         if only_flushes && self.host.denormals_flushed {
             capabilities.push(4465);
             modes.push(vec![4460, 32]);

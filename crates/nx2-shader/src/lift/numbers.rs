@@ -173,7 +173,7 @@ impl Lift {
     }
 
     pub(super) fn sum_rounded(&mut self, a: Value, b: Value, to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatAdd { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
@@ -214,7 +214,7 @@ impl Lift {
         to: Rounding,
         flush: bool,
     ) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatMul { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
@@ -250,7 +250,7 @@ impl Lift {
     /// of the FMA". It is not exact where the product's lower half is too small for a float, which is below about 2^-102, or
     /// where the product alone is too large for one.
     pub(super) fn fused_rounded(&mut self, terms: [Value; 3], to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatFused { flush }, &terms);
         }
         let [a, b, c] = terms.map(|term| self.flushed(term, flush));
@@ -274,7 +274,7 @@ impl Lift {
 
     /// A whole number as a float.
     pub(super) fn whole_rounded(&mut self, x: Value, signed: bool, to: Rounding) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::ToFloat { signed }, &[x]);
         }
         let sign = if signed { self.with(Op::And, x, SIGN) } else { self.number(0) };

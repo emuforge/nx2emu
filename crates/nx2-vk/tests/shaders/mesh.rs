@@ -125,7 +125,7 @@ fn header(system: u8, generic: u128) -> [u32; 32] {
 
 /// Runs a workgroup in plain Rust.
 fn run(stage: Stage, drawn: &mut Drawn, group: u32, words: &mut Words) {
-    let program = lift::lift(stage, drawn).expect("the program can be lifted");
+    let program = lift::lift(stage, drawn, true).expect("the program can be lifted");
     let place = |lane| Place { local: [lane as u32, 0, 0], group: [group, 0, 0] };
     let places: Vec<Place> = (0..LANES).map(place).collect();
     eval::run(&program, &places, drawn, words, 1 << 20).expect("the program ends");

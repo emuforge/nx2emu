@@ -288,8 +288,12 @@ fn walk(
     Ok(Some(reached))
 }
 
-/// Reads a program from its entry.
-pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
+/// Reads a program from its entry. `exact` is [`crate::HostProfile::exact_floats`].
+pub fn lift(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    exact: bool,
+) -> Result<Program, Error> {
     let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
     for &site @ (calls, offset) in reached.code.keys() {
@@ -379,6 +383,7 @@ pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, 
         guard: Value(0),
         stage,
         header: *environment.header(),
+        exact,
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -522,6 +527,7 @@ struct Lift {
     guard: Value,
     stage: Stage,
     header: [u32; 32],
+    exact: bool,
 }
 
 impl Lift {

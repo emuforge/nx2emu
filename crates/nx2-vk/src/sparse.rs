@@ -476,25 +476,29 @@ pub fn copy(
         })
 }
 
-/// Records what decodes blocks from a buffer, and copies the pixels to an image that is ready for it.
+/// Records what decodes blocks from buffers, and copies the pixels to an image that is ready for it.
 pub fn decode(
     recorder: &mut Recorder,
     image: vk::Image,
     shape: &Shape,
-    (blocks, copy): (vk::Buffer, vk::BufferImageCopy),
+    mut copies: &[(vk::Buffer, vk::BufferImageCopy)],
 ) -> Result<(), Error> {
-    let size = [copy.image_extent.width, copy.image_extent.height];
-    let from = (blocks, copy.buffer_offset);
-    let (pixels, offset) = {
-        let side = format::block(shape.format);
-        crate::astc::decode(recorder, from, size, side, shape.is_encoded())?
-    };
-    let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-    let commands = recorder.commands()?;
-    let copy = [copy.buffer_offset(offset)];
-    // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
-    unsafe {
-        recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &copy);
+    let side = format::block(shape.format);
+    while !copies.is_empty() {
+        let pieces = copies.iter().map(|(blocks, copy)| {
+            let size = [copy.image_extent.width, copy.image_extent.height];
+            ((*blocks, copy.buffer_offset), size)
+        });
+        let (pixels, offsets) = crate::astc::decode(recorder, pieces, side, shape.is_encoded())?;
+        let regions: Vec<_> =
+            copies.iter().zip(&offsets).map(|(copy, at)| copy.1.buffer_offset(*at)).collect();
+        copies = &copies[offsets.len()..];
+        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let commands = recorder.commands()?;
+        // SAFETY: both live until the commands are done, the image is ready to be copied to, and the buffer has all pixels.
+        unsafe {
+            recorder.gpu.device.cmd_copy_buffer_to_image(commands, pixels, image, layout, &regions);
+        }
     }
     Ok(())
 }
@@ -569,7 +573,7 @@ impl Sparse {
             for (layer, level, rect) in grid.content(shape, block) {
                 let (buffer, offset) = recorder.upload(area(&rect) as u64, |out| out.fill(0))?;
                 let copy = copy(shape, layer, level, &rect, offset);
-                decode(recorder, image, shape, (buffer, copy))?;
+                decode(recorder, image, shape, &[(buffer, copy)])?;
             }
         } else {
             let content = grid.content(shape, block);
@@ -707,9 +711,7 @@ impl Sparse {
                 Ok((copies, loaded)) => {
                     self.bind(recorder, image, shape, &mut fresh)?;
                     if format::is_decoded(shape.format) {
-                        for (buffer, copy) in copies {
-                            decode(recorder, image, shape, (buffer, copy))?;
-                        }
+                        decode(recorder, image, shape, &copies)?;
                         break loaded;
                     }
                     let commands = recorder.commands()?;

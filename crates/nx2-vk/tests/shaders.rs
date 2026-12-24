@@ -221,7 +221,8 @@ fn evaluate(world: &World) -> Vec<u32> {
 /// The same, with a change to the program first.
 fn evaluate_with(world: &World, change: impl FnOnce(&mut Program)) -> Vec<u32> {
     let mut world = world.clone();
-    let mut program = lift::lift(Stage::Compute, &mut world).expect("the program can be lifted");
+    let mut program =
+        lift::lift(Stage::Compute, &mut world, true).expect("the program can be lifted");
     change(&mut program);
     let place = |lane| Place { local: [lane as u32, 0, 0], group: [0; 3] };
     let places: Vec<Place> = (0..LANES).map(place).collect();
@@ -440,6 +441,7 @@ impl Gpu {
             denormals_flushed: controls.shader_denorm_flush_to_zero_float32 != 0,
             formatless_reads,
             special_floats_kept: controls.shader_signed_zero_inf_nan_preserve_float32 != 0,
+            exact_floats: true,
             storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
             ..HostProfile::default()
         };

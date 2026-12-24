@@ -822,6 +822,7 @@ impl Target {
         self.stale = false;
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
+        let mut coded = Vec::new();
         for (level, layer, start) in self.parts() {
             let (row, rows, tiles) = self.shape.rows(level);
             let size = u64::from(row) * u64::from(rows);
@@ -843,7 +844,7 @@ impl Target {
                         copy.image_subresource.base_array_layer = 0;
                         copy.image_offset.z = layer as i32;
                     }
-                    sparse::decode(recorder, self.image, &self.shape, (buffer, copy))?;
+                    coded.push((buffer, copy));
                 }
                 continue;
             }
@@ -866,6 +867,7 @@ impl Target {
                 }
             }
         }
+        sparse::decode(recorder, self.image, &self.shape, &coded)?;
         Ok(true)
     }
 
