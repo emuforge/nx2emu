@@ -945,12 +945,12 @@ fn a_scratch_buffer_is_used_again_once_the_card_is_done_with_it() {
         let small = take(recorder, 16);
         assert!(small != first && small != second);
         // Only so much is kept.
-        for _ in 0..5 {
-            take(recorder, 100 << 20);
+        for _ in 0..3 {
+            take(recorder, 200 << 20);
         }
         recorder.finish().unwrap();
         recorder.clean().unwrap();
-        assert!(recorder.memory.taken >= 200 << 20 && recorder.memory.taken < 300 << 20);
+        assert!(recorder.memory.taken >= 400 << 20 && recorder.memory.taken < 500 << 20);
         recorder.drop_spare();
         assert!(recorder.memory.taken < 1 << 20);
     });
