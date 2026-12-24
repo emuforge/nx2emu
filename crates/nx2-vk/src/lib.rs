@@ -18,6 +18,7 @@ mod fixed;
 mod format;
 mod gpu;
 mod memory;
+mod mesh;
 mod moves;
 mod programs;
 mod ranges;
@@ -106,6 +107,15 @@ pub struct Report {
     pub given: Given,
     /// Who waited for the card how often, and how long that took.
     pub waits: BTreeMap<String, (u64, Duration)>,
+}
+
+/// Bytes of the card's memory that images have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Images {
+    /// By the format that they have on the card: whole images, and those with memory only in parts.
+    pub formats: BTreeMap<String, [u64; 2]>,
+    /// The ten that have the most.
+    pub largest: Vec<(String, u64)>,
 }
 
 /// Counts something that began at `start`.
@@ -292,6 +302,12 @@ impl VulkanRenderer {
         Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
     }
 
+    /// The card's memory that images have now.
+    #[must_use]
+    pub fn images(&self) -> Images {
+        lock(&self.inner).targets.images()
+    }
+
     /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
     /// finding out what goes wrong in one: it waits for the card each time.
     pub fn tell(&self, skip: usize, each: Option<Box<dyn FnMut(Step) + Send>>) {
@@ -396,6 +412,9 @@ impl Inner {
     /// Drops images that were not used for some time when the card's memory gets scarce, or when it `is_full`. The base is
     /// Lichii's `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
     fn collect(&mut self, is_full: bool) -> Result<(), Error> {
+        if is_full {
+            self.recorder.drop_spare();
+        }
         let taken = self.recorder.memory.taken;
         let (age, limit) = match self.limits {
             _ if is_full => (1, self.limits[0].min(taken / 4 * 3)),
@@ -566,6 +585,7 @@ impl Inner {
             tiles: surface.tiles,
             low_stencil: surface.format == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, surface.format);
         let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
@@ -936,6 +956,7 @@ impl Inner {
             tiles,
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let bytes = shape.bytes();
         if !self.is_memory("a picture", at, bytes.end - bytes.start) {
@@ -955,19 +976,29 @@ impl Inner {
             // The second vertex program is always on.
             (index == 1 || regs.get(base) & 1 != 0).then(|| regs.address(base + 0x14))
         };
+        let is_mesh = matches!(draw.kind, DrawKind::Mesh { .. });
         const OTHERS: [(usize, &str); 4] = [
             (0, "a first vertex program"),
             (2, "a program for the control of tessellation"),
             (3, "a program for the points of tessellation"),
             (4, "a geometry program"),
         ];
-        if let Some((_, what)) = OTHERS.iter().find(|&&(index, _)| program(index).is_some()) {
+        let mut others = OTHERS.iter().filter(|_| !is_mesh);
+        if let Some((_, what)) = others.find(|&&(index, _)| program(index).is_some()) {
             return self.refuse(&format!("{what} is not supported yet"));
         }
-        let Some(vertex) = program(1) else { return Ok(()) };
-        let vertex_at = vertex;
-        if matches!(draw.kind, DrawKind::Mesh { .. }) {
-            return self.refuse("mesh shaders are not supported yet");
+        let (task, first) =
+            if is_mesh { mesh::programs(regs) } else { (None, regs.address(0x2054)) };
+        if let DrawKind::Mesh { first, count } = draw.kind {
+            let Some(most) = self.gpu.meshes.as_ref().map(|(_, limits)| limits.groups) else {
+                return self.refuse("the card cannot run mesh programs");
+            };
+            if count > most {
+                return self.refuse("it has more groups of a mesh program than the card can run");
+            }
+            if first != 0 {
+                return self.refuse("a mesh draw that does not start with task 0 is not supported");
+            }
         }
         if draw.instances == 0 {
             return Ok(());
@@ -988,8 +1019,16 @@ impl Inner {
             attributes: [TexelKind::Float; 32],
             targets: [TexelKind::Float; 8],
             sizes: ComputeSizes::default(),
-            linked: regs.get(0x1234) & 1 != 0,
+            linked,
+            mesh: mesh::Setup::default(),
+            of_primitives: 0,
         };
+        if is_mesh {
+            match mesh::setup(&mut self.recorder, &mut self.buffers, state)? {
+                Ok(setup) => scene.mesh = setup,
+                Err(why) => return self.refuse(&why),
+            }
+        }
         for (index, kind) in scene.attributes.iter_mut().enumerate() {
             *kind = draw::kind_of_attribute(regs.get(0x1160 + index * 4));
         }
@@ -1000,19 +1039,31 @@ impl Inner {
                 _ => TexelKind::Float,
             };
         }
-        let stages = [(ShaderStage::Vertex, Some(vertex)), (ShaderStage::Fragment, program(5))];
-        let mut shaders = [None, None];
+        let stages = [
+            (if is_mesh { ShaderStage::Mesh } else { ShaderStage::Vertex }, Some(first)),
+            (ShaderStage::Fragment, program(5)),
+            (ShaderStage::Task, task),
+        ];
+        let mut shaders: draw::Shaders = Default::default();
         for (shader, (stage, at)) in shaders.iter_mut().zip(stages) {
             let Some(at) = at else { continue };
             let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
             match self.programs.get(recorder, buffers, &scene, stage, at)? {
-                Ok(found) => *shader = Some(found),
+                Ok(found) => {
+                    scene.of_primitives |= found.primitive_outputs;
+                    *shader = Some(found);
+                }
                 Err(why) => return self.refuse(&why),
             }
         }
-        let [Some(vertex), pixel] = &shaders else { return Ok(()) };
+        let [Some(vertex), pixel, _] = &shaders else { return Ok(()) };
+        let loses_points = self.gpu.meshes.as_ref().is_some_and(|(_, limits)| limits.loses_points);
+        if is_mesh && loses_points && pixel.as_ref().is_some_and(|pixel| pixel.reads_point) {
+            return self
+                .refuse("the card's driver cannot compile a mesh program with this pixel program");
+        }
 
-        if draw.topology == 0 {
+        if draw.topology == 0 && !is_mesh {
             self.say("graphics card: the size of points is not supported yet".to_owned());
         }
         if let DrawKind::Indexed { first, count, format, .. } = draw.kind {
@@ -1035,7 +1086,7 @@ impl Inner {
             Ok(found) => found,
             Err(why) => return self.refuse(&why),
         };
-        let mut constants = [Vec::new(), Vec::new()];
+        let mut constants = [Vec::new(), Vec::new(), Vec::new()];
         let mut uses = Uses::default();
         for ((bound, shader), (stage, _)) in constants.iter_mut().zip(&shaders).zip(stages) {
             let Some(shader) = shader else { continue };
@@ -1094,7 +1145,7 @@ impl Inner {
             return Err(Error::Drawn(0, 0));
         }
         let area = area.vulkan();
-        let mut fixed = match Fixed::new(regs, topology, restart, clip.vulkan(), colours.len()) {
+        let mut fixed = match Fixed::new(regs, topology, clip.vulkan(), colours.len()) {
             Ok(fixed) => fixed,
             Err((what, number)) => {
                 return self.refuse(&format!("the {what} {number:#x} is not known"));
@@ -1131,14 +1182,15 @@ impl Inner {
         }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
-                "  vertex program {} at {vertex_at:x?}, pixel program {:?} at {:x?}",
+                "  {:?} program {} at {first:x?}, pixel program {:?} at {:x?}",
+                stages[0].0,
                 vertex.id,
                 pixel.as_ref().map(|pixel| pixel.id),
                 program(5)
             ));
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
-            told.push(format!("  {fixed:?}"));
+            told.push(format!("  {topology:?}, {fixed:?}"));
             for location in (0..32).filter(|location| vertex.inputs >> (location * 4) & 0xf != 0) {
                 let register = regs.get(0x1160 + location * 4);
                 let stream = register as usize & 0x1f;
@@ -1157,7 +1209,7 @@ impl Inner {
             }
         }
         let mut key = Key {
-            programs: [Some(vertex.id), pixel.as_ref().map(|pixel| pixel.id)],
+            programs: shaders.each_ref().map(|shader| shader.as_ref().map(|shader| shader.id)),
             colours: Vec::new(),
             depth: depth.map_or(vk::Format::UNDEFINED, |(_, _, format)| format),
             class: draw::class(topology),
@@ -1224,6 +1276,7 @@ impl Inner {
             constants,
             &to,
             fixed,
+            (topology, restart),
             vertices,
             indices,
             draw,
@@ -1405,6 +1458,7 @@ impl Inner {
             tiles: texture.tiles,
             low_stencil: number == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, number);
         let most = if volume {
@@ -1645,7 +1699,8 @@ impl Inner {
         }
         let linked = word(11) >> 30 & 1 != 0;
         let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
-        let scene = Scene { state, attributes, targets, sizes, linked };
+        let mesh = mesh::Setup::default();
+        let scene = Scene { state, attributes, targets, sizes, linked, mesh, of_primitives: 0 };
         let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
         let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
         let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {

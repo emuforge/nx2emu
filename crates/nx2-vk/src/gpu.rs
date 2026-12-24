@@ -48,6 +48,8 @@ struct Features {
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     input: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
     robust: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    /// Only with [`ext::mesh_shader`].
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
     /// Only with [`ext::custom_border_color`].
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
     /// Only with [`ext::border_color_swizzle`].
@@ -146,6 +148,9 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
+    /// Textures that the card cannot read keep the exact colours of their pixels, whatever memory that takes. For comparing
+    /// pictures.
+    pub exact_textures: bool,
 }
 
 /// What went wrong.
@@ -259,6 +264,17 @@ pub struct Borders {
     pub most: usize,
 }
 
+/// What a card can do for task and mesh programs.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshLimits {
+    /// What these programs are translated for.
+    pub host: HostProfile,
+    /// The most workgroups of a draw.
+    pub groups: u32,
+    /// Mesa's compiler for Intel (25.0.7 and 26.1.6) crashes when a pixel program behind a mesh program reads `PointCoord`.
+    pub loses_points: bool,
+}
+
 /// Programs that the driver compiles or that are translated for it, for whoever shows that there is work.
 #[derive(Default)]
 pub struct Making {
@@ -302,6 +318,8 @@ pub struct Gpu {
     pub host: HostProfile,
     pub dynamic: ext::extended_dynamic_state3::Device,
     pub input: ext::vertex_input_dynamic_state::Device,
+    /// For task and mesh programs, when the card can.
+    pub meshes: Option<(ext::mesh_shader::Device, MeshLimits)>,
     /// For pictures that others show, when the card can.
     pub outside: Option<crate::share::Outside>,
     /// For images that have memory only in parts, when the card can.
@@ -310,6 +328,8 @@ pub struct Gpu {
     pub reduces: bool,
     /// For samplers with any border colour, when the card can.
     pub borders: Option<Borders>,
+    /// [`Options::exact_textures`].
+    pub exact_textures: bool,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -415,6 +435,7 @@ struct Card {
     sparse: Option<SparseLimits>,
     reduces: bool,
     borders: Option<Borders>,
+    meshes: Option<MeshLimits>,
     missing: Vec<String>,
 }
 
@@ -458,7 +479,9 @@ impl Card {
         missing.extend(lacks.map(|name| name.to_string_lossy().into_owned()));
         let has_border = has(ext::custom_border_color::NAME);
         let has_swizzle = has_border && has(ext::border_color_swizzle::NAME);
+        let has_mesh = has(ext::mesh_shader::NAME);
         let (mut parts, mut reduces, mut borders) = (false, false, None);
+        let (mut can_mesh, mut has_addresses) = (false, false);
         if missing.is_empty() {
             let mut all = Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -478,11 +501,16 @@ impl Card {
             if has_swizzle {
                 features = features.push_next(&mut all.border_swizzle);
             }
+            if has_mesh {
+                features = features.push_next(&mut all.mesh);
+            }
             // SAFETY: as above. The card has the extensions whose structures are in the chain.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
             all.core = features.features;
             parts = Features::sparse(&mut all.core).iter().all(|has| **has != vk::FALSE);
             reduces = all.v12.sampler_filter_minmax != vk::FALSE;
+            can_mesh = all.mesh.task_shader != vk::FALSE && all.mesh.mesh_shader != vk::FALSE;
+            has_addresses = all.v12.buffer_device_address != vk::FALSE;
             borders = (all.border.custom_border_colors != vk::FALSE).then_some(Borders {
                 without_format: all.border.custom_border_color_without_format != vk::FALSE,
                 swizzles: all.border_swizzle.border_color_swizzle != vk::FALSE,
@@ -531,6 +559,45 @@ impl Card {
             is_strict: base.sparse_properties.residency_non_resident_strict != vk::FALSE,
             space: limits.sparse_address_space_size,
         });
+        let host = HostProfile {
+            subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
+                && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            // The renderer needs the feature.
+            formatless_reads: true,
+            denormals_kept: floats.shader_denorm_preserve_float32 != 0,
+            denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
+            special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
+            storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
+            ..HostProfile::default()
+        };
+        let mut meshes = None;
+        if can_mesh {
+            let mut most = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut most);
+            // SAFETY: as above. The card has the extension whose structure is in the chain.
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+            let is_intel = driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA;
+            // Mesa before 25.1 takes the address of these stages' descriptor sets from a wrong register.
+            let by_address = is_intel && base.driver_version < vk::make_api_version(0, 25, 1, 0);
+            let both = vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT;
+            let has_lanes = lanes.required_subgroup_size_stages.contains(both);
+            meshes = (has_addresses || !by_address).then_some(MeshLimits {
+                host: HostProfile {
+                    subgroup32: host.subgroup32 && has_lanes,
+                    meshes_by_address: by_address,
+                    ..host
+                },
+                groups: [
+                    most.max_task_work_group_count[0],
+                    most.max_task_work_group_total_count,
+                    most.max_mesh_work_group_count[0],
+                    most.max_mesh_work_group_total_count,
+                ]
+                .into_iter()
+                .fold(u32::MAX, u32::min),
+                loses_points: is_intel,
+            });
+        }
         Ok(Self {
             physical,
             kind: base.device_type,
@@ -539,23 +606,14 @@ impl Card {
             family: family.map(|family| family as u32),
             limits,
             max_buffer: maintenance.max_buffer_size,
-            host: HostProfile {
-                subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
-                    && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
-                // The renderer needs the feature.
-                formatless_reads: true,
-                denormals_kept: floats.shader_denorm_preserve_float32 != 0,
-                denormals_flushed: floats.shader_denorm_flush_to_zero_float32 != 0,
-                special_floats_kept: floats.shader_signed_zero_inf_nan_preserve_float32 != 0,
-                storage_alignment: limits.min_storage_buffer_offset_alignment as u32,
-                ..HostProfile::default()
-            },
+            host,
             has_budget: has(ext::memory_budget::NAME),
             shares: (SHARING.iter().all(|name| has(name)) && can_share(instance, physical))
                 .then_some(uuids),
             sparse,
             reduces,
             borders,
+            meshes,
             missing,
         })
     }
@@ -648,8 +706,12 @@ impl Gpu {
                     sparse: card.sparse,
                     reduces: card.reduces,
                     borders: card.borders,
+                    exact_textures: options.exact_textures,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
+                    meshes: card.meshes.map(|limits| {
+                        (ext::mesh_shader::Device::new(&opening.instance, &device), limits)
+                    }),
                     host: card.host,
                     device,
                     queue,
@@ -730,10 +792,13 @@ impl Gpu {
         let border = card.borders.map(|_| ext::custom_border_color::NAME);
         let swizzle = card.borders.filter(|borders| borders.swizzles);
         let swizzle = swizzle.map(|_| ext::border_color_swizzle::NAME);
-        let more = budget.into_iter().chain(sharing).chain(border).chain(swizzle);
+        let mesh = card.meshes.map(|_| ext::mesh_shader::NAME);
+        let more = budget.into_iter().chain(sharing).chain(border).chain(swizzle).chain(mesh);
         let names: Vec<_> = EXTENSIONS.into_iter().chain(more).map(CStr::as_ptr).collect();
         let mut on = Features::default();
         on.v12.sampler_filter_minmax = card.reduces.into();
+        let by_address = card.meshes.is_some_and(|limits| limits.host.meshes_by_address);
+        on.v12.buffer_device_address = by_address.into();
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
         }
@@ -764,10 +829,20 @@ impl Gpu {
                 info = info.push_next(&mut on.border_swizzle);
             }
         }
+        if card.meshes.is_some() {
+            on.mesh.task_shader = vk::TRUE;
+            on.mesh.mesh_shader = vk::TRUE;
+            info = info.push_next(&mut on.mesh);
+        }
         // SAFETY: the card has the queue family, the features and the extensions, as was checked above.
         let device = unsafe { instance.create_device(card.physical, &info, None) }
             .named("vkCreateDevice")?;
         Ok((card, device, family))
+    }
+
+    /// Whether task and mesh programs read their buffers by address, so that all buffers have one.
+    pub fn has_addresses(&self) -> bool {
+        self.meshes.as_ref().is_some_and(|(_, limits)| limits.host.meshes_by_address)
     }
 
     /// Whether images of `format` can be `features` with the driver's own layout.

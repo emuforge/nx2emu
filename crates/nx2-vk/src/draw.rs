@@ -18,6 +18,7 @@ use crate::buffers::Buffers;
 use crate::fixed::{Fixed, attribute};
 use crate::gpu::{Error, Gpu, Named};
 use crate::memory::Purpose;
+use crate::mesh;
 use crate::programs::Shader;
 use crate::record::{Attachments, Buffer, Garbage, Recorder};
 use crate::regs::Regs;
@@ -25,8 +26,8 @@ use crate::regs::Regs;
 /// What makes two pipelines the same.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Key {
-    /// The numbers of the vertex and the pixel program.
-    pub programs: [Option<u64>; 2],
+    /// The numbers of the vertex or mesh program, the pixel program and the task program.
+    pub programs: [Option<u64>; 3],
     pub colours: Vec<vk::Format>,
     pub depth: vk::Format,
     /// One topology for all of its class.
@@ -78,10 +79,15 @@ pub enum Bound {
 struct Set {
     pipeline: vk::Pipeline,
     fixed: Option<Fixed>,
+    /// The topology, and whether an index can start a new primitive.
+    order: Option<(vk::PrimitiveTopology, bool)>,
     vertices: Option<Vertices>,
     /// The programs whose sets are bound, with what is in them.
-    constants: [Option<(u64, Vec<Bound>)>; 2],
+    constants: [Option<(u64, Vec<Bound>)>; 3],
 }
+
+/// The programs of a draw, in the order of their descriptor sets: vertex or mesh, pixel, and task.
+pub type Shaders = [Option<Arc<Shader>>; 3];
 
 /// What draws keep.
 #[derive(Default)]
@@ -99,6 +105,8 @@ pub struct Draws {
     joined_bytes: u64,
     /// What attributes without a buffer read, and the number of the recorder until which it can be used.
     nothing: Option<(u64, Part)>,
+    /// The layout of a set without descriptors, in the place of a program that is not there.
+    empty: Option<vk::DescriptorSetLayout>,
     set: Set,
 }
 
@@ -287,7 +295,9 @@ impl Draws {
                 recorder.retire(Garbage::Buffer(joined.buffer));
             }
         }
-        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::VERTEX_BUFFER;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER;
         let buffer = recorder.buffer(size, usage, Purpose::Card)?;
         let handle = buffer.handle;
         self.joined_bytes += size;
@@ -331,7 +341,12 @@ impl Draws {
                 (u64::from(first), count, base_vertex, format)
             }
             DrawKind::Inline { format, count } => (0, count, 0, format),
-            DrawKind::Mesh { .. } => return Ok(Err("mesh shaders are not supported yet".into())),
+            DrawKind::Mesh { .. } => {
+                let topology = mesh::topology(regs);
+                return Ok(topology
+                    .map(|topology| (topology, false, None))
+                    .ok_or_else(|| "what the mesh program makes is not known".into()));
+            }
         };
         let (bytes, last) = match format {
             IndexFormat::U8 => (1, 0xff),
@@ -340,14 +355,7 @@ impl Draws {
         };
         let size = u64::from(count) * bytes;
         let is_inline = matches!(draw.kind, DrawKind::Inline { .. });
-        let mut from = PAddr(0);
-        if !is_inline {
-            let at = GpuVa(regs.address(0x17c8).0 + first * bytes);
-            match piece(state, buffers, at, size) {
-                Ok(place) => from = place,
-                Err(why) => return Ok(Err(format!("indices {why} are not supported"))),
-            }
-        }
+        let at = GpuVa(regs.address(0x17c8).0 + first * bytes);
         if let Some(topology) = native
             && format != IndexFormat::U8
             && restart.is_none_or(|restart| restart == last)
@@ -356,7 +364,13 @@ impl Draws {
                 let data = &draw.inline_indices[..size as usize];
                 recorder.upload(size, |out| out.copy_from_slice(data))?
             } else {
-                buffers.sync(recorder, from, size)?
+                match self.whole(recorder, buffers, state, at, size)? {
+                    Ok((buffer, offset, there)) if there == size => (buffer, offset),
+                    Ok(_) => {
+                        return Ok(Err("indices partly without memory are not supported".into()));
+                    }
+                    Err(why) => return Ok(Err(format!("indices {why} are not supported"))),
+                }
             };
             let kind = if bytes == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 };
             // An index has to be at a multiple of its size, which the console wants, too.
@@ -370,7 +384,19 @@ impl Draws {
         if is_inline {
             data.copy_from_slice(&draw.inline_indices[..size as usize]);
         } else {
-            buffers.read(recorder, from, &mut data)?;
+            let mut done = 0;
+            while done < size {
+                let place = state.translate(GpuVa(at.0 + done)).filter(|&(_, left)| left != 0);
+                let Some((from, left)) = place else {
+                    return Ok(Err("indices without memory are not supported".into()));
+                };
+                let part = left.min(size - done);
+                if !buffers.has(from, part) {
+                    return Ok(Err("indices outside of main memory are not supported".into()));
+                }
+                buffers.read(recorder, from, &mut data[done as usize..(done + part) as usize])?;
+                done += part;
+            }
         }
         let wide = |bytes: &[u8]| {
             let mut word = [0; 4];
@@ -645,19 +671,29 @@ impl Draws {
         recorder.full_barrier()
     }
 
-    /// The pipeline for two programs.
-    fn pipeline(
-        &mut self,
-        gpu: &Gpu,
-        key: Key,
-        shaders: &[Option<Arc<Shader>>; 2],
-    ) -> Result<Pipeline, Error> {
+    /// The pipeline for the programs of a draw.
+    fn pipeline(&mut self, gpu: &Gpu, key: Key, shaders: &Shaders) -> Result<Pipeline, Error> {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
         }
         let (start, _making) = (Instant::now(), gpu.making.begin());
-        let layouts: Vec<_> = shaders.iter().flatten().map(|shader| shader.layout).collect();
-        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+        let empty = match self.empty {
+            Some(empty) => empty,
+            None => {
+                let info = vk::DescriptorSetLayoutCreateInfo::default();
+                // SAFETY: a plain call.
+                let empty = unsafe { gpu.device.create_descriptor_set_layout(&info, None) };
+                *self.empty.insert(empty.named("vkCreateDescriptorSetLayout")?)
+            }
+        };
+        let layouts = shaders.each_ref().map(|it| it.as_ref().map_or(empty, |it| it.layout));
+        let count = if shaders[2].is_some() { 3 } else { 2 };
+        let by_address = pushed_to(shaders);
+        let pushed = [vk::PushConstantRange::default().stage_flags(by_address).size(32)];
+        let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts[..count]);
+        if !by_address.is_empty() {
+            info = info.push_constant_ranges(&pushed);
+        }
         // SAFETY: the layouts live as long as the programs, which go last.
         let layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
             .named("vkCreatePipelineLayout")?;
@@ -674,17 +710,26 @@ impl Draws {
     fn build(
         gpu: &Gpu,
         key: &Key,
-        shaders: &[Option<Arc<Shader>>; 2],
+        shaders: &Shaders,
         layout: vk::PipelineLayout,
     ) -> Result<vk::Pipeline, Error> {
         use vk::DynamicState as D;
+        let of_meshes = vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT;
+        let is_mesh = shaders[0].as_ref().is_some_and(|it| of_meshes.contains(it.stage));
+        let can_fix_lanes = gpu.meshes.as_ref().is_some_and(|(_, it)| it.host.subgroup32);
+        let mut lanes = [vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(32); 3];
         let stages: Vec<_> = shaders
             .iter()
-            .zip([vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT])
-            .filter_map(|(shader, stage)| {
-                let module = shader.as_ref()?.module;
-                let info = vk::PipelineShaderStageCreateInfo::default();
-                Some(info.stage(stage).module(module).name(c"main"))
+            .flatten()
+            .zip(&mut lanes)
+            .map(|(shader, lanes)| {
+                let info = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(shader.stage)
+                    .module(shader.module)
+                    .name(c"main");
+                let has_lanes = of_meshes.contains(shader.stage) && shader.needs_subgroup32;
+                if has_lanes && can_fix_lanes { info.push_next(lanes) } else { info }
             })
             .collect();
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(key.class);
@@ -702,9 +747,6 @@ impl Draws {
         let mut dynamic = vec![
             D::VIEWPORT,
             D::SCISSOR,
-            D::PRIMITIVE_TOPOLOGY,
-            D::PRIMITIVE_RESTART_ENABLE,
-            D::VERTEX_INPUT_EXT,
             D::RASTERIZER_DISCARD_ENABLE,
             D::CULL_MODE,
             D::FRONT_FACE,
@@ -724,6 +766,13 @@ impl Draws {
             D::STENCIL_REFERENCE,
             D::BLEND_CONSTANTS,
         ];
+        if !is_mesh {
+            dynamic.extend([
+                D::PRIMITIVE_TOPOLOGY,
+                D::PRIMITIVE_RESTART_ENABLE,
+                D::VERTEX_INPUT_EXT,
+            ]);
+        }
         if !key.colours.is_empty() {
             dynamic.extend([
                 D::COLOR_BLEND_ENABLE_EXT,
@@ -767,10 +816,11 @@ impl Draws {
         &mut self,
         recorder: &mut Recorder,
         key: Key,
-        shaders: &[Option<Arc<Shader>>; 2],
-        constants: [Vec<Bound>; 2],
+        shaders: &Shaders,
+        constants: [Vec<Bound>; 3],
         to: &Attachments,
         fixed: Fixed,
+        order: (vk::PrimitiveTopology, bool),
         vertices: Vertices,
         indices: Option<Indices>,
         draw: &Draw<'_>,
@@ -790,13 +840,16 @@ impl Draws {
             }
             self.set.pipeline = pipeline.handle;
             // Sets that were bound with another layout do not count.
-            self.set.constants = [None, None];
+            self.set.constants = Default::default();
         }
-        let mut number = 0;
+        let mut is_moved = false;
         for (index, (shader, bound)) in shaders.iter().zip(constants).enumerate() {
             let Some(shader) = shader else { continue };
             let wanted = Some((shader.id, bound));
-            if self.set.constants[index] != wanted {
+            if self.set.constants[index] != wanted && shader.first_row.is_some() {
+                is_moved = true;
+                self.set.constants[index] = wanted;
+            } else if self.set.constants[index] != wanted {
                 let bound = wanted.as_ref().map_or(&[][..], |(_, bound)| bound);
                 let set = recorder.set(shader.layout)?;
                 write_set(device, set, bound);
@@ -807,21 +860,40 @@ impl Draws {
                         commands,
                         graphics,
                         pipeline.layout,
-                        number,
+                        index as u32,
                         &[set],
                         &[],
                     );
                 }
                 self.set.constants[index] = wanted;
             }
-            number += 1;
         }
+        if is_moved {
+            let by_address = pushed_to(shaders);
+            let all = shaders.iter().zip(&self.set.constants);
+            let all = all.filter_map(|(shader, set)| {
+                let shader = shader.as_ref().filter(|shader| shader.first_row.is_some())?;
+                Some((shader, set.as_ref().map_or(&[][..], |(_, bound)| bound)))
+            });
+            let pushed = mesh::table(recorder, all)?;
+            // SAFETY: the pipeline's layout has these bytes for these stages.
+            unsafe { device.cmd_push_constants(commands, pipeline.layout, by_address, 0, &pushed) };
+        }
+        let is_mesh = matches!(draw.kind, DrawKind::Mesh { .. });
         if self.set.fixed.as_ref() != Some(&fixed) {
             // SAFETY: the values come from `Fixed::new`, and the device has the features for these states.
             unsafe { set_fixed(&gpu, commands, &fixed) };
             self.set.fixed = Some(fixed);
         }
-        if self.set.vertices.as_ref() != Some(&vertices) {
+        if !is_mesh && self.set.order != Some(order) {
+            // SAFETY: a rendering is open.
+            unsafe {
+                device.cmd_set_primitive_topology(commands, order.0);
+                device.cmd_set_primitive_restart_enable(commands, order.1);
+            }
+            self.set.order = Some(order);
+        }
+        if !is_mesh && self.set.vertices.as_ref() != Some(&vertices) {
             // SAFETY: the buffers live until the commands are done, and the numbers are inside of the card's limits.
             unsafe { set_vertices(&gpu, commands, &vertices) };
             self.set.vertices = Some(vertices);
@@ -836,6 +908,11 @@ impl Draws {
                     let first = draw.first_instance;
                     device.cmd_draw_indexed(commands, count, draw.instances, 0, base, first);
                 }
+                (None, DrawKind::Mesh { count, .. }) => {
+                    if let Some((meshes, _)) = &gpu.meshes {
+                        meshes.cmd_draw_mesh_tasks(commands, count, 1, 1);
+                    }
+                }
                 (None, DrawKind::Array { first, count }) => {
                     device.cmd_draw(commands, count, draw.instances, first, draw.first_instance);
                 }
@@ -847,6 +924,10 @@ impl Draws {
 
     /// Destroys everything. The card is done with it.
     pub fn close(&mut self, gpu: &Gpu) {
+        if let Some(empty) = self.empty.take() {
+            // SAFETY: the caller's word.
+            unsafe { gpu.device.destroy_descriptor_set_layout(empty, None) };
+        }
         let launches = self.launches.drain().map(|(_, pipeline)| pipeline);
         for pipeline in self.pipelines.drain().map(|(_, pipeline)| pipeline).chain(launches) {
             // SAFETY: the caller's word, and each is in the list once.
@@ -861,6 +942,12 @@ impl Draws {
     pub fn buffers(&mut self) -> Vec<Garbage> {
         self.joined.drain().map(|(_, joined)| Garbage::Buffer(joined.buffer)).collect()
     }
+}
+
+/// The stages that read their buffers by address, for which its table's address is pushed.
+fn pushed_to(shaders: &Shaders) -> vk::ShaderStageFlags {
+    let by_address = shaders.iter().flatten().filter(|shader| shader.first_row.is_some());
+    by_address.fold(vk::ShaderStageFlags::empty(), |all, shader| all | shader.stage)
 }
 
 fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {
@@ -971,8 +1058,6 @@ unsafe fn set_fixed(gpu: &Gpu, commands: vk::CommandBuffer, fixed: &Fixed) {
     unsafe {
         device.cmd_set_viewport(commands, 0, &[viewport]);
         device.cmd_set_scissor(commands, 0, &[fixed.scissor]);
-        device.cmd_set_primitive_topology(commands, fixed.topology);
-        device.cmd_set_primitive_restart_enable(commands, fixed.restart);
         device.cmd_set_rasterizer_discard_enable(commands, fixed.discard);
         device.cmd_set_cull_mode(commands, fixed.cull);
         device.cmd_set_front_face(commands, fixed.front);

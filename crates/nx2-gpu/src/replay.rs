@@ -11,6 +11,7 @@ use crate::counters::Counters;
 use crate::gpu::{Counts, Gpu};
 use crate::null::NullRenderer;
 use crate::port::{Layer, SpaceId, SpaceKind};
+use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
 use crate::trace::{BlobName, Record, TraceError, TraceLayer, TraceReader};
@@ -98,7 +99,7 @@ impl Replay {
 
     fn gpu(gigabytes: u64, strict: bool, renderer: &mut MakeRenderer) -> Gpu {
         let physical = PhysicalMemory::new(gigabytes << 30);
-        let renderer = renderer(&physical);
+        let renderer = Queue::with_thread(renderer(&physical), physical.clone());
         let memory = Memory { physical, device: Some(Space::default()) };
         let mut gpu = Gpu::new(memory, Arc::new(Counters::default()), renderer);
         gpu.shared.strict = strict;

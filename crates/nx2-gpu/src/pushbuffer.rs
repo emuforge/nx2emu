@@ -24,6 +24,12 @@ impl Entry {
     pub const fn conditional(self) -> bool {
         self.0 & 1 == 1
     }
+    /// It is read only once the engines are done with what came before it (`NVC56F_GP_ENTRY1_SYNC_WAIT`). The others are read
+    /// ahead.
+    #[must_use]
+    pub const fn waits(self) -> bool {
+        self.0 >> 63 == 1
+    }
     /// What it does when it has no words: 0 is nothing.
     #[must_use]
     pub const fn opcode(self) -> u8 {

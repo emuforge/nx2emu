@@ -614,6 +614,7 @@ impl Writer<'_> {
             inputs: self.used[0],
             outputs: self.used[1],
             primitive_outputs: self.for_primitives,
+            reads_point: self.attributes.contains_key(&184),
         })
     }
 
@@ -1778,9 +1779,21 @@ impl Writer<'_> {
 
     /// A variable that another stage or a target is on the other side of.
     fn interface(&mut self, class: u32, kind: Id, decorations: &[(u32, u32)]) -> Id {
+        self.interface_from(class, kind, decorations, None)
+    }
+
+    /// The same with the constant that is in it at first.
+    fn interface_from(
+        &mut self,
+        class: u32,
+        kind: Id,
+        decorations: &[(u32, u32)],
+        start: Option<Id>,
+    ) -> Id {
         let kind = self.pointer(class, kind);
         let variable = self.id();
-        put(&mut self.globals, op::Variable, &[kind, variable, class]);
+        let words: Vec<_> = [kind, variable, class].into_iter().chain(start).collect();
+        put(&mut self.globals, op::Variable, &words);
         for &(decoration, number) in decorations {
             put(&mut self.decorations, op::Decorate, &[variable, decoration, number]);
         }
@@ -1902,7 +1915,13 @@ impl Writer<'_> {
                     (self.global(op::TypeArray, &[int, one]), vec![(11, 20)])
                 }
             };
-            let variable = self.interface(OUTPUT, kind, &decorations);
+            // The parts of a position that a program does not write are 0, 0, 0 and 1. After Lichii.
+            let start = (key.0 == 0).then(|| {
+                let [zero, one] =
+                    [0.0f32, 1.0].map(|part| self.global(op::Constant, &[float, part.to_bits()]));
+                self.global(op::ConstantComposite, &[kind, zero, zero, zero, one])
+            });
+            let variable = self.interface_from(OUTPUT, kind, &decorations, start);
             self.outputs.insert(name, (variable, kind));
             (variable, kind)
         });

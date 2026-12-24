@@ -82,9 +82,14 @@ pub struct Buffer {
     pub size: u64,
 }
 
+/// The most bytes that wait in [`Recorder::scratch`].
+const MOST_SPARE: u64 = 256 << 20;
+
 /// Something that the card may still use.
 pub enum Garbage {
     Buffer(Buffer),
+    /// From [`Recorder::scratch`], and goes back to it.
+    Scratch(Buffer),
     /// An image with its views and its memory, which can be in many parts.
     Image(vk::Image, Vec<vk::ImageView>, Vec<Part>),
     Part(Part),
@@ -177,6 +182,8 @@ pub struct Recorder {
     idle: Vec<vk::CommandBuffer>,
     flying: VecDeque<(u64, vk::CommandBuffer)>,
     garbage: VecDeque<(u64, Garbage)>,
+    /// Buffers from [`Recorder::scratch`] that nothing uses, with those that were used last at the end.
+    spare: Vec<Buffer>,
     chunk: Option<Chunk>,
     full: VecDeque<(u64, Chunk)>,
     pub writes: Arc<Writes>,
@@ -271,6 +278,7 @@ impl Recorder {
             idle: Vec::new(),
             flying: VecDeque::new(),
             garbage: VecDeque::new(),
+            spare: Vec::new(),
             chunk: None,
             full: VecDeque::new(),
             writes,
@@ -285,7 +293,7 @@ impl Recorder {
     }
 
     /// Gives back what the card is done with.
-    fn clean(&mut self) -> Result<(), Error> {
+    pub fn clean(&mut self) -> Result<(), Error> {
         // SAFETY: the semaphore is alive.
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
             .named("vkGetSemaphoreCounterValue")?;
@@ -308,6 +316,13 @@ impl Recorder {
                 // SAFETY: the submissions that used it are done, and it is destroyed once, as it was moved here.
                 unsafe { device.destroy_buffer(buffer.handle, None) };
                 self.memory.free(buffer.part);
+            }
+            Garbage::Scratch(buffer) => {
+                self.spare.push(buffer);
+                while self.spare.iter().map(|buffer| buffer.size).sum::<u64>() > MOST_SPARE {
+                    let oldest = self.spare.remove(0);
+                    self.destroy(Garbage::Buffer(oldest));
+                }
             }
             Garbage::Part(part) => self.memory.free(part),
             Garbage::Image(image, views, parts) => {
@@ -640,6 +655,32 @@ impl Recorder {
         Ok(())
     }
 
+    /// A buffer of at least `size` bytes for something between two copies. What is in it is not defined. It goes back with
+    /// [`Garbage::Scratch`]: large memory from the driver takes long, and images go to memory and back all the time.
+    pub fn scratch(&mut self, size: u64) -> Result<Buffer, Error> {
+        use vk::BufferUsageFlags as U;
+        for is_cleaned in [false, true] {
+            if is_cleaned {
+                self.clean()?;
+            }
+            // The smallest that is large enough, but none that is much too large.
+            let spare = self.spare.iter().enumerate();
+            let fits = spare.filter(|(_, it)| (size..=size * 4).contains(&it.size));
+            if let Some((index, _)) = fits.min_by_key(|(_, it)| it.size) {
+                return Ok(self.spare.remove(index));
+            }
+        }
+        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
+        self.buffer(size, usage, Purpose::Card)
+    }
+
+    /// Frees the buffers that [`Recorder::scratch`] keeps.
+    pub fn drop_spare(&mut self) {
+        for buffer in std::mem::take(&mut self.spare) {
+            self.destroy(Garbage::Buffer(buffer));
+        }
+    }
+
     /// Makes a buffer.
     pub fn buffer(
         &mut self,
@@ -647,7 +688,12 @@ impl Recorder {
         usage: vk::BufferUsageFlags,
         purpose: Purpose,
     ) -> Result<Buffer, Error> {
-        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let address = if self.gpu.has_addresses() {
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage | address);
         // SAFETY: the size is not zero, and at most what the card allows, which the callers see to.
         let handle =
             unsafe { self.gpu.device.create_buffer(&info, None) }.named("vkCreateBuffer")?;
@@ -826,6 +872,7 @@ impl Recorder {
         while let Some((_, garbage)) = self.garbage.pop_front() {
             self.destroy(garbage);
         }
+        self.drop_spare();
         let chunks = self.chunk.take().into_iter().chain(self.full.drain(..).map(|(_, c)| c));
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));

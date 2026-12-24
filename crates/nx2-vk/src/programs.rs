@@ -19,6 +19,7 @@ use nx2_types::{GpuVa, PAGE_SIZE, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
+use crate::mesh;
 use crate::record::Recorder;
 use crate::textures::{self, Table, Texture};
 
@@ -40,6 +41,7 @@ enum Question {
     IsPointer(u32, u32),
     Attribute(u32),
     Target(u32),
+    OfPrimitive(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,16 +57,24 @@ pub struct Shader {
     /// A number of its own.
     pub id: u64,
     pub module: vk::ShaderModule,
+    pub stage: vk::ShaderStageFlags,
     /// Its bindings are the places in this list.
     pub resources: Vec<Resource>,
     pub layout: vk::DescriptorSetLayout,
     pub inputs: u128,
     pub outputs: u128,
     pub needs_subgroup32: bool,
+    /// For task and mesh programs without descriptors, see [`Translation::first_row`].
+    pub first_row: Option<u32>,
+    /// Of a mesh program's outputs, those that a whole primitive has.
+    pub primitive_outputs: u128,
+    pub reads_point: bool,
 }
 
 struct Variant {
     sizes: ComputeSizes,
+    /// Only of a task or mesh program.
+    mesh: mesh::Setup,
     answers: Vec<(Question, Answer)>,
     /// The shader, or why there is none.
     shader: Result<Arc<Shader>, String>,
@@ -94,6 +104,10 @@ pub struct Scene<'a> {
     pub sizes: ComputeSizes,
     /// The index of a sampler is that of its texture.
     pub linked: bool,
+    /// Of a draw with a mesh program.
+    pub mesh: mesh::Setup,
+    /// What that program writes for whole primitives, four bits for each location.
+    pub of_primitives: u128,
 }
 
 /// Everything that answering takes.
@@ -180,6 +194,9 @@ impl Asking<'_, '_> {
                 let kinds = &self.scene.targets;
                 Answer::Kind(kinds.get(at as usize).copied().unwrap_or(TexelKind::Float))
             }
+            Question::OfPrimitive(at) => {
+                Answer::Truth(at < 32 && self.scene.of_primitives >> (at * 4) & 0xf != 0)
+            }
         }
     }
 }
@@ -256,7 +273,15 @@ impl Environment for Notes<'_, '_, '_> {
     }
 
     fn mesh(&self) -> [u32; 3] {
-        [0; 3]
+        self.asking.scene.mesh.words
+    }
+
+    fn primitive_header(&self) -> Option<[u32; 32]> {
+        self.asking.scene.mesh.header
+    }
+
+    fn is_of_primitive(&mut self, location: u32) -> bool {
+        self.ask(Question::OfPrimitive(location)) == Answer::Truth(true)
     }
 
     fn attribute(&mut self, location: u32) -> TexelKind {
@@ -289,6 +314,8 @@ fn stages(stage: ShaderStage) -> (Stage, u32, vk::ShaderStageFlags) {
     match stage {
         ShaderStage::Fragment => (Stage::Fragment, 1, vk::ShaderStageFlags::FRAGMENT),
         ShaderStage::Compute => (Stage::Compute, 0, vk::ShaderStageFlags::COMPUTE),
+        ShaderStage::Task => (Stage::Task, 2, vk::ShaderStageFlags::TASK_EXT),
+        ShaderStage::Mesh => (Stage::Mesh, 0, vk::ShaderStageFlags::MESH_EXT),
         _ => (Stage::Vertex, 0, vk::ShaderStageFlags::VERTEX),
     }
 }
@@ -341,10 +368,13 @@ impl Programs {
             program.stamp = stamp(asking.buffers, &parts);
             (program.parts, program.stale) = (parts, false);
         }
+        let is_mesh = matches!(stage, ShaderStage::Task | ShaderStage::Mesh);
+        let mesh = if is_mesh { scene.mesh } else { mesh::Setup::default() };
         for variant in &program.variants {
             let same =
                 |(question, answer): &(Question, Answer)| asking.answer(*question) == *answer;
-            if variant.sizes == scene.sizes && variant.answers.iter().all(same) {
+            let fits = variant.sizes == scene.sizes && variant.mesh == mesh;
+            if fits && variant.answers.iter().all(same) {
                 return Ok(variant.shader.clone());
             }
         }
@@ -358,7 +388,11 @@ impl Programs {
         let (kind, set, _) = stages(stage);
         let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
         let (start, _making) = (Instant::now(), gpu.making.begin());
-        let translation = translate(kind, set, &mut notes, &gpu.host);
+        let host = match &gpu.meshes {
+            Some((_, limits)) if is_mesh => &limits.host,
+            _ => &gpu.host,
+        };
+        let translation = translate(kind, set, &mut notes, host);
         crate::count(&mut self.made, start);
         let Notes { asking, answers, program, .. } = notes;
         if let Some(error) = asking.error {
@@ -384,7 +418,12 @@ impl Programs {
                 Err(format!("a {stage:?} program cannot be translated: {why}"))
             }
         };
-        program.variants.push(Variant { sizes: scene.sizes, answers, shader: shader.clone() });
+        program.variants.push(Variant {
+            sizes: scene.sizes,
+            mesh,
+            answers,
+            shader: shader.clone(),
+        });
         Ok(shader)
     }
 
@@ -429,8 +468,9 @@ fn make(
     if let Some(what) = other {
         return Ok(Err(format!("a {stage:?} program uses {what}, which are not supported yet")));
     }
+    let described = translation.resources.iter().filter(|_| translation.first_row.is_none());
     let bindings: Vec<_> = (0..)
-        .zip(&translation.resources)
+        .zip(described)
         .map(|(binding, resource)| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
@@ -455,6 +495,17 @@ fn make(
         // SAFETY: nothing uses it.
         unsafe { gpu.device.destroy_descriptor_set_layout(layout, None) };
     })?;
-    let Translation { resources, inputs, outputs, needs_subgroup32, .. } = translation;
-    Ok(Ok(Arc::new(Shader { id, module, resources, layout, inputs, outputs, needs_subgroup32 })))
+    Ok(Ok(Arc::new(Shader {
+        id,
+        module,
+        stage: stages(stage).2,
+        layout,
+        resources: translation.resources,
+        inputs: translation.inputs,
+        outputs: translation.outputs,
+        needs_subgroup32: translation.needs_subgroup32,
+        first_row: translation.first_row,
+        primitive_outputs: translation.primitive_outputs,
+        reads_point: translation.reads_point,
+    })))
 }
