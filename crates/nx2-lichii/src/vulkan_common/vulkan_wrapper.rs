@@ -16,7 +16,7 @@ use ash::prelude::VkResult;
 use ash::vk::Handle as _;
 use ash::{ext, khr, vk};
 
-use super::vulkan_memory_allocator::vma;
+use super::vma;
 
 /// `LOG_INFO(Render_Vulkan, ..)`
 macro_rules! log_info {
@@ -500,8 +500,7 @@ impl Semaphore {
         let wait = dld.vk_wait_semaphores.expect("vkWaitSemaphores");
         let semaphores = [**self];
         let values = [value];
-        let wait_info =
-            vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        let wait_info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
         // SAFETY: this is a timeline semaphore of the device, and the info lives through the call.
         match unsafe { wait(dld.device.handle(), &wait_info, timeout) } {
             vk::Result::SUCCESS => Ok(true),
@@ -815,7 +814,10 @@ impl Buffer {
 
     /// The same to write to. In C++ a `const` buffer gives it too where a copy of the span was taken, so this does not ask
     /// for `&mut self`: use [`Buffer::mapped_ptr`] where parts are written while others are read.
-    #[expect(clippy::mut_from_ref, reason = "the memory is shared with the GPU, not owned by the handle")]
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the memory is shared with the GPU, not owned by the handle"
+    )]
     pub fn mapped_mut(&self) -> &mut [u8] {
         if self.mapped.1 == 0 {
             return &mut [];
@@ -1486,7 +1488,9 @@ impl PhysicalDevice {
     ) -> VkResult<Vec<vk::PresentModeKHR>> {
         // SAFETY: the surface is alive.
         unsafe {
-            self.dld.surface.get_physical_device_surface_present_modes(self.physical_device, surface)
+            self.dld
+                .surface
+                .get_physical_device_surface_present_modes(self.physical_device, surface)
         }
     }
 
@@ -1795,7 +1799,15 @@ impl CommandBuffer {
         let draw = self.dld().vk_cmd_draw_indirect_count.expect("vkCmdDrawIndirectCount");
         // SAFETY: the buffer is recording.
         unsafe {
-            draw(self.handle, src_buffer, src_offset, count_buffer, count_offset, draw_count, stride);
+            draw(
+                self.handle,
+                src_buffer,
+                src_offset,
+                count_buffer,
+                count_offset,
+                draw_count,
+                stride,
+            );
         }
     }
 
@@ -1808,13 +1820,19 @@ impl CommandBuffer {
         draw_count: u32,
         stride: u32,
     ) {
-        let draw = self
-            .dld()
-            .vk_cmd_draw_indexed_indirect_count
-            .expect("vkCmdDrawIndexedIndirectCount");
+        let draw =
+            self.dld().vk_cmd_draw_indexed_indirect_count.expect("vkCmdDrawIndexedIndirectCount");
         // SAFETY: the buffer is recording.
         unsafe {
-            draw(self.handle, src_buffer, src_offset, count_buffer, count_offset, draw_count, stride);
+            draw(
+                self.handle,
+                src_buffer,
+                src_offset,
+                count_buffer,
+                count_offset,
+                draw_count,
+                stride,
+            );
         }
     }
 
@@ -1863,9 +1881,13 @@ impl CommandBuffer {
     ) {
         // SAFETY: the buffer is recording.
         unsafe {
-            self.dld()
-                .device
-                .cmd_clear_depth_stencil_image(self.handle, image, layout, &value, ranges);
+            self.dld().device.cmd_clear_depth_stencil_image(
+                self.handle,
+                image,
+                layout,
+                &value,
+                ranges,
+            );
         }
     }
 
@@ -2163,10 +2185,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn begin_conditional_rendering_ext(
-        &self,
-        info: &vk::ConditionalRenderingBeginInfoEXT<'_>,
-    ) {
+    pub fn begin_conditional_rendering_ext(&self, info: &vk::ConditionalRenderingBeginInfoEXT<'_>) {
         // SAFETY: the buffer is recording, and the device has the extension.
         unsafe {
             (self.dld().conditional_rendering.fp().cmd_begin_conditional_rendering_ext)(
@@ -2254,7 +2273,11 @@ pub fn get_driver_name(driver: &vk::PhysicalDeviceDriverProperties<'_>) -> Strin
         id if id.as_raw() == 26 => "HoneyKrisp",
         id if id.as_raw() == 28 => "KosmicKrisp",
         _ => {
-            return driver.driver_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
+            return driver
+                .driver_name_as_c_str()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
         }
     }
     .to_owned()

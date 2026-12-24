@@ -25,7 +25,9 @@ use self::descriptor_limits::{
     SampledDescriptorLimits, core_sampled_descriptor_limits,
     update_after_bind_sampled_descriptor_limits,
 };
-use self::device_buffer_pool::{DEFAULT_SEPARATE_POOL_BLOCK_SIZE, select_device_buffer_pool_block_size};
+use self::device_buffer_pool::{
+    DEFAULT_SEPARATE_POOL_BLOCK_SIZE, select_device_buffer_pool_block_size,
+};
 use self::graphics_pipeline_library_policy::can_use_fast_linked_graphics_pipeline_library;
 use self::integrated_vram_cap::select_integrated_vram_cap;
 use self::pipeline_binary::{
@@ -33,7 +35,7 @@ use self::pipeline_binary::{
 };
 use self::push_descriptor_policy::should_disable_push_descriptors;
 use self::settings::{ExtendedDynamicState, MeshShaderMode, VramUsageMode};
-use super::vulkan_memory_allocator::vma;
+use super::vma;
 use super::vulkan_wrapper::{
     self as vkw, DeviceDispatch, InstanceDispatch, PhysicalDevice, Queue, log_error, log_info,
     log_warning,
@@ -835,12 +837,7 @@ fn remove_extension_feature_if_unsuitable<T: vk::TaggedStructure + Default>(
             "Removing features for unsuitable extension {}",
             extension_name.to_string_lossy()
         );
-        remove_extension_feature(
-            loaded_extensions,
-            &mut { is_suitable },
-            feature,
-            extension_name,
-        );
+        remove_extension_feature(loaded_extensions, &mut { is_suitable }, feature, extension_name);
     }
 }
 
@@ -1056,7 +1053,8 @@ impl Device {
         }
         let extensions: Vec<&CStr> = info.loaded_extensions.iter().copied().collect();
         // SAFETY: the chain is made of fields of `info`, which stays where it is until after the call.
-        let logical = unsafe { vkw::Device::create(*physical, &queue_cis, &extensions, next, dld) }?;
+        let logical =
+            unsafe { vkw::Device::create(*physical, &queue_cis, &extensions, next, dld) }?;
 
         let graphics_queue = logical.get_queue(info.graphics_family);
         let present_queue = logical.get_queue(info.present_family);
@@ -1103,9 +1101,8 @@ impl Device {
     fn load_static_pipeline_cache(&mut self) -> VkResult<()> {
         let data = self.read_static_pipeline_cache();
         let create = |data: &[u8]| {
-            self.logical.create_pipeline_cache(
-                &vk::PipelineCacheCreateInfo::default().initial_data(data),
-            )
+            self.logical
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data))
         };
         self.static_pipeline_cache = match create(&data) {
             Err(error) if !data.is_empty() => {
@@ -1165,20 +1162,18 @@ impl Device {
         }
     }
 
-    /// The pool of that kind for a memory type, created on first use. `None` is never given: making a pool allocates nothing
-    /// here. It stays an option for the callers' own way without one.
+    /// The pool of that kind for a memory type, created on first use. None when it can't be made.
     pub fn get_separate_pool(&self, kind: SeparatePool, memory_type: u32) -> Option<vma::Pool> {
         let mut pools = self.separate_pools.lock().unwrap_or_else(PoisonError::into_inner);
         let pool = &mut pools[kind as usize][memory_type as usize];
-        Some(*pool.get_or_insert_with(|| {
-            self.allocator.create_pool(
-                memory_type,
-                match kind {
-                    SeparatePool::DeviceBuffers => self.info.device_buffer_pool_block_size,
-                    SeparatePool::SparsePages => SEPARATE_POOL_BLOCK_SIZE,
-                },
-            )
-        }))
+        if pool.is_none() {
+            let block_size = match kind {
+                SeparatePool::DeviceBuffers => self.info.device_buffer_pool_block_size,
+                SeparatePool::SparsePages => SEPARATE_POOL_BLOCK_SIZE,
+            };
+            *pool = self.allocator.create_pool(memory_type, block_size).ok();
+        }
+        *pool
     }
 
     /// Ends the process when submitted GPU work stopped making progress without the driver reporting a loss
@@ -1242,8 +1237,7 @@ impl Device {
             ..Default::default()
         };
         // SAFETY: both lists are as long as the counts say.
-        let result =
-            unsafe { get_device_fault_info(dld.device.handle(), &mut counts, &mut info) };
+        let result = unsafe { get_device_fault_info(dld.device.handle(), &mut counts, &mut info) };
         if result != vk::Result::SUCCESS && result != vk::Result::INCOMPLETE {
             log_error!("Device fault info: query failed ({})", result.as_raw());
             return;
@@ -1254,9 +1248,7 @@ impl Device {
             counts.address_info_count,
             counts.vendor_info_count
         );
-        for (i, address) in
-            addresses.iter().take(counts.address_info_count as usize).enumerate()
-        {
+        for (i, address) in addresses.iter().take(counts.address_info_count as usize).enumerate() {
             type Type = vk::DeviceFaultAddressTypeEXT;
             let kind = match address.address_type {
                 Type::NONE => "none",
@@ -1456,8 +1448,8 @@ impl DeviceInfo {
         let driver_id = self.properties.driver.driver_id;
 
         let is_radv = driver_id == vk::DriverId::MESA_RADV;
-        let is_amd_driver =
-            driver_id == vk::DriverId::AMD_PROPRIETARY || driver_id == vk::DriverId::AMD_OPEN_SOURCE;
+        let is_amd_driver = driver_id == vk::DriverId::AMD_PROPRIETARY
+            || driver_id == vk::DriverId::AMD_OPEN_SOURCE;
         let is_amd = is_amd_driver || is_radv;
 
         let is_intel_windows = driver_id == vk::DriverId::INTEL_PROPRIETARY_WINDOWS;
@@ -1571,10 +1563,7 @@ impl DeviceInfo {
         }
 
         if self.extensions.push_descriptor
-            && should_disable_push_descriptors(
-                driver_id,
-                self.properties.properties.driver_version,
-            )
+            && should_disable_push_descriptors(driver_id, self.properties.properties.driver_version)
         {
             if driver_id == vk::DriverId::QUALCOMM_PROPRIETARY {
                 log_warning!(
@@ -1648,7 +1637,9 @@ impl DeviceInfo {
 
             // Disable VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT on AMD GCN4 and lower as it is broken.
             if amd_gcn4_or_older {
-                log_warning!("AMD GCN4 and earlier have broken VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT");
+                log_warning!(
+                    "AMD GCN4 and earlier have broken VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT"
+                );
                 self.has_broken_cube_compatibility = true;
             }
 
@@ -2225,9 +2216,7 @@ impl DeviceInfo {
 
         // VK_EXT_depth_bias_control
         extensions.depth_bias_control = on(features.depth_bias_control.depth_bias_control)
-            && on(features
-                .depth_bias_control
-                .least_representable_value_force_unorm_representation);
+            && on(features.depth_bias_control.least_representable_value_force_unorm_representation);
         remove_extension_feature_if_unsuitable(
             loaded,
             extensions.depth_bias_control,
@@ -2364,10 +2353,9 @@ impl DeviceInfo {
         );
 
         // VK_EXT_subgroup_size_control
-        extensions.subgroup_size_control =
-            on(features.subgroup_size_control.subgroup_size_control)
-                && properties.subgroup_size_control.min_subgroup_size <= GUEST_WARP_SIZE
-                && properties.subgroup_size_control.max_subgroup_size >= GUEST_WARP_SIZE;
+        extensions.subgroup_size_control = on(features.subgroup_size_control.subgroup_size_control)
+            && properties.subgroup_size_control.min_subgroup_size <= GUEST_WARP_SIZE
+            && properties.subgroup_size_control.max_subgroup_size >= GUEST_WARP_SIZE;
         remove_extension_feature_if_unsuitable(
             loaded,
             extensions.subgroup_size_control,
@@ -2461,8 +2449,7 @@ impl DeviceInfo {
             && on(dot_product.integer_dot_product16_bit_unsigned_accelerated))
             || ((driver_id == vk::DriverId::AMD_PROPRIETARY
                 || driver_id == vk::DriverId::AMD_OPEN_SOURCE)
-                && !on(dot_product
-                    .integer_dot_product4x8_bit_packed_mixed_signedness_accelerated));
+                && !on(dot_product.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated));
         let mesh_mode = settings::MESH_SHADERS;
         if extensions.mesh_shader && mesh_mode == MeshShaderMode::Compute {
             log_info!("Mesh Shaders setting: task/mesh draws use the compute fallback");
@@ -2928,8 +2915,7 @@ impl DeviceInfo {
 
     /// 2D images whose memory can be bound in parts, on the graphics queue.
     pub fn is_sparse_residency_image_2d_supported(&self) -> bool {
-        self.is_sparse_binding_supported()
-            && on(self.features.features.sparse_residency_image2_d)
+        self.is_sparse_binding_supported() && on(self.features.features.sparse_residency_image2_d)
     }
 
     /// Whether a sparse image may bind the same memory to several of its blocks.
@@ -2955,9 +2941,7 @@ impl DeviceInfo {
         }
         !matches!(
             self.get_driver_id(),
-            vk::DriverId::AMD_PROPRIETARY
-                | vk::DriverId::AMD_OPEN_SOURCE
-                | vk::DriverId::MESA_RADV
+            vk::DriverId::AMD_PROPRIETARY | vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::MESA_RADV
         )
     }
 
@@ -3536,7 +3520,8 @@ impl DeviceInfo {
             vk::DriverId::NVIDIA_PROPRIETARY | vk::DriverId::AMD_PROPRIETARY => true,
             // RADV uses Mesa's on-disk shader cache unless the user turns it off.
             vk::DriverId::MESA_RADV => {
-                !env_flag_set("MESA_SHADER_CACHE_DISABLE") && !env_flag_set("MESA_GLSL_CACHE_DISABLE")
+                !env_flag_set("MESA_SHADER_CACHE_DISABLE")
+                    && !env_flag_set("MESA_GLSL_CACHE_DISABLE")
             }
             // MoltenVK's VkPipelineCache holds MSL, not Metal binaries. Reading one compiles every library in it, one after the
             // other, before vkCreatePipelineCache returns: with Metal's shader cache cold, Ocarina of Time's 160 MB took 90 s on an
