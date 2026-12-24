@@ -1572,6 +1572,16 @@ impl Drop for PipelineCache {
 const MAX_COMPUTE_REBUILDS: u32 = 4;
 const SAVE_USED_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The catch of `KeplerCompute`'s native launch: each error is logged once.
+fn log_rejected_compute(error: String) {
+    static LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let mut logged = lock(&LOGGED);
+    if !logged.contains(&error) {
+        log_error!("Native compute shader rejected: {error}");
+        logged.insert(error);
+    }
+}
+
 impl ComputePipelineCacheEntry {
     /// C++ throws the error of a native program without a pipeline, which the compute engine catches and logs. Here it is
     /// logged, and the dispatch gets no pipeline.
@@ -1582,7 +1592,7 @@ impl ComputePipelineCacheEntry {
         key: &ComputePipelineCacheKey,
     ) -> Option<*mut ComputePipeline> {
         if self.pipeline.is_none() && native {
-            log_error!(
+            log_rejected_compute(format!(
                 "Native compute pipeline unavailable: address={address:#x} shader={:#016x} \
                  pipeline={:#016x}: {}",
                 key.unique_hash,
@@ -1592,7 +1602,7 @@ impl ComputePipelineCacheEntry {
                 } else {
                     &self.failure
                 }
-            );
+            ));
         }
         self.pipeline.as_mut().map(|pipeline| std::ptr::from_mut(&mut **pipeline))
     }
@@ -1784,7 +1794,7 @@ impl PipelineCache {
             .compute_shader(kepler_compute, &mut bound_memory!(caches, gpu_memory))
             .unwrap_or_else(|error| {
                 // C++ throws it to the compute engine, which logs it and drops the dispatch.
-                log_error!("Compute shader unavailable: {error}");
+                log_rejected_compute(error.to_string());
                 None
             })?;
         *native_key =
