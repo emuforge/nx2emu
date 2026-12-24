@@ -2,8 +2,8 @@
 //!
 //! `NX2_VULKAN_DEVICE` is the number of the device. Without it a software device is taken when there is one, so that a
 //! test run does not compete with a game. `NX2_SHADER_ROUNDS` is how many programs each random test makes, and
-//! `NX2_SHADER_FIRST` the number of the first, to run one again. `NX2_SHADER_SEED` gives nested control flow other programs.
-//! Programs that differ are written to `NX2_SHADER_KEEP`, when that names a folder.
+//! `NX2_SHADER_FIRST` the number of the first, to run one again. `NX2_SHADER_SEED` gives all random tests other
+//! programs. Those that differ are written to `NX2_SHADER_KEEP`, when that names a folder.
 
 use ash::vk;
 use nx2_shader::eval::{self, Memory, Place};
@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+#[path = "shaders/lichii.rs"]
+mod lichii;
 
 const LANES: usize = 32;
 /// Words that each lane reads and writes.
@@ -296,6 +299,8 @@ struct Gpu {
     pool: vk::CommandPool,
     memory: vk::PhysicalDeviceMemoryProperties,
     host: HostProfile,
+    /// The device's name.
+    name: String,
     is_llvmpipe: bool,
 }
 
@@ -346,9 +351,11 @@ impl Gpu {
     ) -> Option<Self> {
         let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut groups = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut controls)
-            .push_next(&mut groups);
+            .push_next(&mut groups)
+            .push_next(&mut driver);
         let mut control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut control);
         // SAFETY: the device is one of this instance, which is of version 1.3.
@@ -369,6 +376,7 @@ impl Gpu {
             && control.compute_full_subgroups != 0
             && (groups.min_subgroup_size..=groups.max_subgroup_size).contains(&32)
             && groups.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+        let is_llvmpipe = driver.driver_id == vk::DriverId::MESA_LLVMPIPE;
         let host = HostProfile {
             subgroup32,
             denormals_kept: controls.shader_denorm_preserve_float32 != 0,
@@ -407,8 +415,8 @@ impl Gpu {
         let (queue, pool) = unsafe {
             (device.get_device_queue(family, 0), device.create_command_pool(&info, None).ok()?)
         };
-        let is_llvmpipe = name.to_string_lossy().starts_with("llvmpipe");
-        Some(Self { is_llvmpipe, _entry: entry, instance, device, queue, pool, memory, host })
+        let name = name.to_string_lossy().into_owned();
+        Some(Self { name, is_llvmpipe, _entry: entry, instance, device, queue, pool, memory, host })
     }
 
     fn buffer(&self, words: &[u32], usage: vk::BufferUsageFlags) -> Buffer {
@@ -604,6 +612,10 @@ impl Drop for Gpu {
     }
 }
 
+fn name_of(gpu: Option<&Gpu>) -> String {
+    gpu.map_or("no device".into(), |gpu| gpu.name.clone())
+}
+
 fn rounds(standard: u32) -> std::ops::Range<u32> {
     let number = |name, otherwise| {
         std::env::var(name).map_or(otherwise, |text| text.parse().expect("a number"))
@@ -619,7 +631,8 @@ fn seed(standard: u64) -> u64 {
 /// Translates, validates, and runs on both sides. `None` for the device's words where there is no device.
 fn both(gpu: Option<&Gpu>, world: &World, name: &str) -> (Translation, Vec<u32>, Option<Vec<u32>>) {
     let host = gpu.map_or(HostProfile::default(), |gpu| gpu.host);
-    let translation = translate(Stage::Compute, &mut world.clone(), &host).expect("a translation");
+    let translation =
+        translate(Stage::Compute, 0, &mut world.clone(), &host).expect("a translation");
     validate(&translation.spirv);
     one_way_back(&translation.spirv);
     let expected = evaluate(world);
@@ -765,8 +778,10 @@ fn compare_all(
     let next = AtomicU32::new(rounds.start);
     let unstructured = AtomicU32::new(0);
     let different = Mutex::new(BTreeMap::new());
+    let device = Mutex::new(String::new());
     let work = || {
         let gpu = Gpu::new();
+        *device.lock().unwrap() = name_of(gpu.as_ref());
         loop {
             let round = next.fetch_add(1, Relaxed);
             if round >= rounds.end {
@@ -795,7 +810,8 @@ fn compare_all(
     let unstructured = unstructured.into_inner();
     let different = different.into_inner().unwrap();
     eprintln!(
-        "{} programs from seed {seed}, {unstructured} without structure, {} differ",
+        "{}: {} programs from seed {seed}, {unstructured} without structure, {} differ",
+        device.into_inner().unwrap(),
         rounds.len(),
         different.len()
     );
@@ -827,7 +843,7 @@ fn keep(seed: u64, round: u32, text: &str, world: &World, made: &Translation, fo
 
 #[test]
 fn integers() {
-    compare_all(rounds(12), 1, |random| {
+    compare_all(rounds(12), seed(1), |random| {
         // An address in the input's second row, so that offsets go both ways.
         let output = "IADD3 R2, P0, PT, R1, c[0x0][0x18]";
         let row = "IADD3 R40, P0, PT, R2, 0x20, RZ, !PT, !PT
@@ -855,7 +871,7 @@ fn integers() {
 /// A counter ends every program. The test follows the same blocks itself, so lifting is checked too.
 #[test]
 fn any_control_flow() {
-    compare_all(rounds(25), 1000, |random| {
+    compare_all(rounds(25), seed(1000), |random| {
         let count = 2 + random.below(9);
         let mut text = START.to_string();
         text += "MOV R20, R4, lanes=0xf\nMOV R21, 0x28, lanes=0xf\nMOV R22, RZ, lanes=0xf\n";
@@ -991,7 +1007,7 @@ fn floats() {
     let mut twice = 0;
     let mut worst: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for round in rounds(12) {
-        let mut random = Random(3000 + u64::from(round));
+        let mut random = Random(seed(3000) + u64::from(round));
         let r = &mut random;
         let mut text = START.to_string();
         let mut names = Vec::new();
@@ -1104,7 +1120,11 @@ fn floats() {
             }
         }
     }
-    eprintln!("near enough, with the largest distance in floats: {near:?}");
+    let device = name_of(gpu.as_ref());
+    eprintln!(
+        "{device}: float programs from seed {}; near enough, with the largest distance in floats: {near:?}",
+        seed(3000)
+    );
     eprintln!("{twice} fused products were rounded before the sum");
     let mut wrong = String::new();
     for (name, (steps, line)) in &worst {
@@ -1218,7 +1238,7 @@ fn step_together(random: &mut Random, to: u32) -> String {
 
 #[test]
 fn lanes_together() {
-    compare_all(rounds(12), 4000, |random| {
+    compare_all(rounds(12), seed(4000), |random| {
         let mut text = START.to_string();
         // Shared memory holds anything at the start.
         for word in 0..16 {
@@ -1248,7 +1268,7 @@ fn lanes_together() {
 /// Functions that call each other, and a table of targets in the constant buffer.
 #[test]
 fn calls_and_tables() {
-    compare_all(rounds(12), 5000, |random| {
+    compare_all(rounds(12), seed(5000), |random| {
         let mut text = String::from("ENTRY:\n");
         // An address for random instructions that read, as in `integers`.
         let output = "IADD3 R2, P0, PT, R1, c[0x0][0x18]";
@@ -1310,7 +1330,12 @@ fn texel(level: usize, x: usize, y: usize, component: usize) -> f32 {
 /// Pixels on each side of what is drawn.
 const SIDE: usize = 8;
 
-/// A vertex or a pixel shader with its header, and bank 0.
+/// Vertex and pixel shaders have a descriptor set each.
+fn set(stage: Stage) -> u32 {
+    (stage == Stage::Fragment).into()
+}
+
+/// A vertex or a pixel shader with its header, and what is in every constant buffer.
 struct Drawn {
     code: Vec<u128>,
     header: [u32; 32],
@@ -1348,7 +1373,7 @@ impl Environment for Drawn {
 type Vertex = [[u32; 4]; 3];
 
 impl Gpu {
-    /// Draws one triangle to two colours and a depth. Gives the pixels of each, four words for a colour.
+    /// Draws one triangle to two colours and a depth. Every constant buffer has `bank`. Gives the pixels of each, four words for a colour.
     fn draw(
         &self,
         shaders: [&Translation; 2],
@@ -1439,19 +1464,29 @@ impl Gpu {
                     .module(modules[at])
                     .name(c"main")
             });
-            let bindings = [
-                vk::DescriptorSetLayoutBinding::default()
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(flags[0] | flags[1]),
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(1)
-                    .stage_flags(flags[1]),
-            ];
-            let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-            let layouts = [device.create_descriptor_set_layout(&info, None).expect("a layout")];
+            let kinds = shaders.map(|shader| -> Vec<vk::DescriptorType> {
+                let kind = |resource: &Resource| match resource {
+                    Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
+                    Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    other => panic!("{other:?} is not in a draw"),
+                };
+                shader.resources.iter().map(kind).collect()
+            });
+            // A set for each stage.
+            let layouts = [0, 1].map(|stage| {
+                let bindings: Vec<_> = (0..)
+                    .zip(&kinds[stage])
+                    .map(|(binding, &kind)| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(binding)
+                            .descriptor_type(kind)
+                            .descriptor_count(1)
+                            .stage_flags(flags[stage])
+                    })
+                    .collect();
+                let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+                device.create_descriptor_set_layout(&info, None).expect("a layout")
+            });
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
             let layout = device.create_pipeline_layout(&info, None).expect("a pipeline layout");
             let binding = [vk::VertexInputBindingDescription {
@@ -1510,42 +1545,39 @@ impl Gpu {
                 device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None);
             let pipeline = pipelines.expect("a pipeline")[0];
 
-            let sizes = [
-                vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::UNIFORM_BUFFER,
-                    descriptor_count: 1,
-                },
-                vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: 1,
-                },
-            ];
-            let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
+            let sizes =
+                [vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::COMBINED_IMAGE_SAMPLER]
+                    .map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: 8 });
+            let info = vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes);
             let descriptors = device.create_descriptor_pool(&info, None).expect("descriptors");
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(descriptors)
                 .set_layouts(&layouts);
-            let sets = device.allocate_descriptor_sets(&info).expect("a set");
-            let whole = [vk::DescriptorBufferInfo {
-                buffer: constants.buffer,
-                offset: 0,
-                range: constants.size,
-            }];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(sets[0])
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(&whole);
-            let whole = [vk::DescriptorImageInfo {
-                sampler,
-                image_view: texture.2,
-                image_layout: vk::ImageLayout::GENERAL,
-            }];
-            let sampled = vk::WriteDescriptorSet::default()
-                .dst_set(sets[0])
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&whole);
-            device.update_descriptor_sets(&[write, sampled], &[]);
+            let sets = device.allocate_descriptor_sets(&info).expect("the sets");
+            for (&set, kinds) in sets.iter().zip(&kinds) {
+                for (binding, &kind) in (0..).zip(kinds) {
+                    let buffer = [vk::DescriptorBufferInfo {
+                        buffer: constants.buffer,
+                        offset: 0,
+                        range: constants.size,
+                    }];
+                    let image = [vk::DescriptorImageInfo {
+                        sampler,
+                        image_view: texture.2,
+                        image_layout: vk::ImageLayout::GENERAL,
+                    }];
+                    let write = vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .descriptor_type(kind);
+                    let write = if kind == vk::DescriptorType::UNIFORM_BUFFER {
+                        write.buffer_info(&buffer)
+                    } else {
+                        write.image_info(&image)
+                    };
+                    device.update_descriptor_sets(&[write], &[]);
+                }
+            }
 
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
@@ -1647,7 +1679,9 @@ impl Gpu {
             device.destroy_descriptor_pool(descriptors, None);
             device.destroy_pipeline(pipeline, None);
             device.destroy_pipeline_layout(layout, None);
-            device.destroy_descriptor_set_layout(layouts[0], None);
+            for layout in layouts {
+                device.destroy_descriptor_set_layout(layout, None);
+            }
             for module in modules {
                 device.destroy_shader_module(module, None);
             }
@@ -1725,7 +1759,7 @@ fn a_triangle() {
     let mut wrong = String::new();
     let mut lost = 0;
     for round in rounds(12) {
-        let mut random = Random(6000 + u64::from(round));
+        let mut random = Random(seed(6000) + u64::from(round));
         let mut number = |low: f32, high: f32| {
             low + (high - low) * (random.next() >> 8) as f32 / (1 << 24) as f32
         };
@@ -1747,7 +1781,8 @@ fn a_triangle() {
         let translated = |stage, text: &str, header| {
             let mut drawn = Drawn { code: program(text), header, bank: bank.clone() };
             let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
-            let translation = translate(stage, &mut drawn, &host).expect("a translation");
+            let translation =
+                translate(stage, set(stage), &mut drawn, &host).expect("a translation");
             validate(&translation.spirv);
             translation
         };
@@ -1824,7 +1859,11 @@ fn a_triangle() {
             }
         }
     }
-    eprintln!("{lost} values are NaN because of llvmpipe");
+    let device = name_of(gpu.as_ref());
+    eprintln!(
+        "{device}: triangles from seed {}; {lost} values are NaN, which is only let through on llvmpipe",
+        seed(6000)
+    );
     let lines: Vec<&str> = wrong.lines().take(20).collect();
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.lines().count(), lines.join("\n"));
 }
@@ -1861,7 +1900,7 @@ fn a_texture() {
     let translated = |stage, text: &str, header| {
         let mut drawn = Drawn { code: program(text), header, bank: bank.clone() };
         let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
-        let translation = translate(stage, &mut drawn, &host).expect("a translation");
+        let translation = translate(stage, set(stage), &mut drawn, &host).expect("a translation");
         validate(&translation.spirv);
         translation
     };

@@ -138,6 +138,35 @@ sample mask and the depth. This rests on Lichii.
 a translation does not depend on the handle's value if `Environment::texture_in` is answered without it. `TEX` takes its level from the neighbouring
 pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
 
+## What a renderer sees
+
+**Bindings.** `Translation::resources` lists what a program uses. The place in the list is the binding number, and the set is what the caller gives to
+`translate`. Stages of one pipeline need different sets, as each counts its bindings from 0. Each binding has one descriptor.
+
+| Resource | Descriptor | What to bind |
+|---|---|---|
+| `ConstantBuffer { bank, size }` | Uniform buffer, an array of `uvec4` | The stage's bank, `size` bytes of it. With a computed offset, the size is 64 KiB, and the end of a smaller bank needs `robustBufferAccess` or a copy |
+| `StorageBuffer { bank, offset, written }` | Storage buffer of words | The memory at the 64-bit pointer in that bank, from its address rounded down to `HostProfile::storage_alignment` |
+| `Texture { bank, offset, .. }` | Combined image and sampler | What the handle at that place names |
+
+**Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
+decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
+them.
+
+**The entry point** is `main`. There are no push constants and no specialization constants.
+
+**`Environment`.** `header` is the 32 words in front of the program and `instruction(0)` is the first one behind them. `constant` gives a bank's word at the time of the draw: it is
+asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
+have to match the formats of the pipeline.
+
+**`HostProfile`.** What is used today is `subgroup32`, the three float controls and `storage_alignment`. The others may stay at their defaults.
+
+**Left to the pipeline's state,** as the program's position is handed on unchanged:
+
+- The console can have depths from -w to w, where Vulkan has 0 to w. `VK_EXT_depth_clip_control` is one way, and both test devices have it.
+- The direction of y, through a viewport with a negative height, and with it which side is the front.
+- The alpha test, and a fixed point size.
+
 ## The test on a device
 
 `eval.rs` runs the intermediate form in plain Rust. `crates/nx2-vk/tests/shaders.rs` makes random programs, runs them there
