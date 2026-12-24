@@ -148,6 +148,8 @@ pub struct Threads {
     /// Cores that have nothing to do and were not woken yet.
     waits: [bool; CORES],
     wake: Bells,
+    /// The cores to wake.
+    rings: [bool; CORES],
     /// What brings each core back. The loader sets them when the cores are made.
     pub halts: Vec<Halt>,
     front: i64,
@@ -169,6 +171,7 @@ impl Threads {
             waiting: Vec::new(),
             waits: [false; CORES],
             wake,
+            rings: [false; CORES],
             halts: Vec::new(),
             front: 0,
             back: 0,
@@ -251,7 +254,12 @@ impl Threads {
     /// Wakes a core for one thread. The next thread wakes another one.
     fn wake_core(&mut self, core: usize) {
         self.waits[core] = false;
-        self.wake[core].ring();
+        self.rings[core] = true;
+    }
+
+    /// The cores to wake once the kernel's lock is free. Before that they would only wait for it.
+    pub fn take_rings(&mut self) -> [bool; CORES] {
+        std::mem::take(&mut self.rings)
     }
 
     fn leave_queue(&mut self, id: ThreadId) {
@@ -281,9 +289,10 @@ impl Threads {
         self.enlist(id, on);
         if let Some(deadline) = deadline {
             self.deadlines.insert(deadline, id);
-            // A core that has nothing to do has to wait for this time now.
-            if let Some(idle) = self.waits.iter().position(|&waits| waits) {
-                self.wake[idle].ring();
+            // A core that has nothing to do has to wait for this time now, when it is the first.
+            let first = self.deadlines.first_key_value().is_some_and(|(key, _)| *key == deadline);
+            if first && let Some(idle) = self.waits.iter().position(|&waits| waits) {
+                self.rings[idle] = true;
             }
         }
     }
@@ -652,11 +661,11 @@ impl Threads {
     }
 
     /// A core that waited has a thread now, so another one has to watch the time.
-    pub fn hand_over_watch(&self) {
+    pub fn hand_over_watch(&mut self) {
         if !self.deadlines.is_empty()
             && let Some(next) = self.waits.iter().position(|&waits| waits)
         {
-            self.wake[next].ring();
+            self.rings[next] = true;
         }
     }
 
@@ -674,8 +683,7 @@ mod tests {
     /// Threads that become ready one right after another each wake a core of their own.
     #[test]
     fn as_many_cores_wake_as_threads_are_ready() {
-        let bells = Bells::default();
-        let mut threads = Threads::new(bells.clone());
+        let mut threads = Threads::new(Bells::default());
         threads.halts = (0..CORES).map(|_| Halt::default()).collect();
         let mut create = |priority| {
             let id = threads.create(ThreadContext::default(), priority, 0, VAddr(0));
@@ -693,8 +701,7 @@ mod tests {
         for id in &ids[1..] {
             threads.make_ready(*id, false);
         }
-        let rung: Vec<_> = bells.iter().map(Bell::rung).collect();
-        assert_eq!(rung, [true, true, true, true, false, false]);
+        assert_eq!(threads.take_rings(), [true, true, true, true, false, false]);
         for (core, id) in (1..).zip(&ids[1..]) {
             threads.end_wait(core, 0);
             assert_eq!(threads.schedule(core, 0), Some(*id));
@@ -704,8 +711,7 @@ mod tests {
     /// A core that was woken for one thread and gets a more urgent one on the way sees to it that another core wakes.
     #[test]
     fn a_thread_that_is_left_behind_wakes_the_next_core() {
-        let bells = Bells::default();
-        let mut threads = Threads::new(bells.clone());
+        let mut threads = Threads::new(Bells::default());
         threads.halts = (0..CORES).map(|_| Halt::default()).collect();
         let mut create = |priority, core, cores| {
             let id = threads.create(ThreadContext::default(), priority, core, VAddr(0));
@@ -721,10 +727,11 @@ mod tests {
         }
         threads.make_ready(left, false);
         threads.make_ready(urgent, false);
-        assert!(bells[1].rung() && !bells[2].rung());
+        let rings = threads.take_rings();
+        assert!(rings[1] && !rings[2]);
         threads.end_wait(1, 0);
         assert_eq!(threads.schedule(1, 0), Some(urgent));
-        assert!(bells[2].rung());
+        assert!(threads.take_rings()[2]);
         threads.end_wait(2, 0);
         assert_eq!(threads.schedule(2, 0), Some(left));
     }
