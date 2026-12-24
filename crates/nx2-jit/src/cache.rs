@@ -12,7 +12,7 @@ use nx2_mem::AddressSpace;
 
 use nx2_cpu::ThreadContext;
 
-use crate::translate::{self, ENTRIES, LONGEST, Place, WORD_BUDGET, WORD_STACK, WORDS};
+use crate::translate::{self, ENTRIES, LONGEST, Place, WORD_BUDGET, WORD_MXCSR, WORD_STACK, WORDS};
 
 /// A block has at most two.
 const LINKS: usize = 1 << 21;
@@ -59,6 +59,11 @@ impl Table {
     /// Instructions that may still be done, for generated code.
     pub fn budget(&self) -> &AtomicU64 {
         &self.entries[WORD_BUDGET]
+    }
+
+    /// MXCSR for generated code.
+    pub fn control(&self) -> &AtomicU64 {
+        &self.entries[WORD_MXCSR]
     }
 
     /// The host's stack pointer where generated code returns.

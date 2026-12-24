@@ -54,7 +54,7 @@ pub struct Jit {
 }
 
 impl Jit {
-    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2 or LZCNT.
+    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2, LZCNT, SSE4.1 or FMA.
     #[must_use]
     pub fn new(options: Options) -> Option<Self> {
         let counts = Counts {

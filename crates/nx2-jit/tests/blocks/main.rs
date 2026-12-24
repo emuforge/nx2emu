@@ -101,8 +101,8 @@ fn the_budget_ends_at_the_same_instruction() {
 
 #[test]
 fn what_is_not_translated_is_counted_by_name() {
-    // add x0, x0, #1; dmb ish; brk #3
-    let space = space_with(&[0x9100_0400, 0xd503_3bbf, 0xd420_0060]);
+    // add x0, x0, #1; isb; brk #3
+    let space = space_with(&[0x9100_0400, 0xd503_3fdf, 0xd420_0060]);
     let jit = jit();
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 9), Exit::Breakpoint(3));

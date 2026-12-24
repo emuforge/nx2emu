@@ -16,6 +16,9 @@ use crate::translate::{
 };
 use crate::{Counts, check};
 
+/// No exception traps, numbers round to the nearest, and denormal ones are kept.
+const MXCSR: u64 = 0x1f80;
+
 pub struct Core {
     pub space: AddressSpace,
     pub cache: Arc<Cache>,
@@ -94,6 +97,7 @@ impl Core {
         // Generated code takes it for a signed number.
         let given = (*budget).min(i64::MAX as u64);
         self.table.budget().store(given, Relaxed);
+        self.table.control().store(MXCSR, Relaxed);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
             found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.words(pc)));
@@ -110,6 +114,9 @@ impl Core {
             unsafe { self.cache.enter(t, view, &self.table, code) }
         });
         *budget -= given - self.table.budget().load(Relaxed);
+        // Invalid, division by zero, overflow, underflow and inexact, in the order of both. A denormal operand is not one of them.
+        let flags = self.table.control().load(Relaxed) as u32;
+        t.fpsr |= flags & 1 | flags >> 1 & 0x1e;
         let number = (exit >> 8) as u32;
         match exit & 0xff {
             // The core stays inside, so that the link's number keeps its meaning.
