@@ -179,6 +179,12 @@ pub struct Targets {
 pub struct Index(usize);
 
 impl Shape {
+    /// For reports.
+    pub fn name(&self) -> String {
+        let Self { format, width, height, at, .. } = self;
+        format!("{format:?} of {width} x {height} at {:#x}", at.0)
+    }
+
     /// The width, height and slices of a level.
     fn level(&self, level: u32) -> [u32; 3] {
         let slices = if self.volume { self.layers } else { 1 };

@@ -117,9 +117,12 @@ pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
+    let mut again = report.loaded.clone();
+    again.retain(|_, count| *count > 1);
     for (title, counts) in [
         ("left out", &report.left_out),
         ("seen as empty", &report.empty),
+        ("loaded more than once", &again),
         ("written back", &report.stored),
     ] {
         println!("{title}: {}", counts.values().sum::<u64>());
@@ -134,6 +137,7 @@ pub fn save(path: &Path, frame: &Frame) -> Result<(), String> {
     let file = File::create(path).map_err(|why| say(&why))?;
     let mut picture = png::Encoder::new(file, frame.width, frame.height);
     picture.set_color(png::ColorType::Rgba);
+    picture.set_compression(png::Compression::Fast);
     let mut picture = picture.write_header().map_err(|why| say(&why))?;
     picture.write_image_data(&frame.rgba).map_err(|why| say(&why))
 }

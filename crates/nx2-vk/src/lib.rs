@@ -81,6 +81,8 @@ pub struct Report {
     pub left_out: BTreeMap<String, u64>,
     /// What programs named that is not there, and saw as zeros.
     pub empty: BTreeMap<String, u64>,
+    /// How often an image was loaded from guest memory, by the image.
+    pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
     /// For each stage: programs that can run, and those that cannot.
@@ -347,10 +349,7 @@ impl Inner {
         self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
-        let name = format!(
-            "{:?} of {} x {} at {:#x}",
-            shape.format, shape.width, shape.height, shape.at.0
-        );
+        let name = shape.name();
         if is_stored {
             *self.report.stored.entry(name).or_default() += 1;
             self.spread();
@@ -530,6 +529,7 @@ impl Inner {
         self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
+        *self.report.loaded.entry(target.shape.name()).or_default() += 1;
         if std::mem::take(&mut target.bad_blocks) > 0 {
             self.empty("a texture with ASTC blocks that have no colours of 8 bits");
         }
