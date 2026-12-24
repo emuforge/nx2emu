@@ -79,6 +79,9 @@ pub trait EngineState {
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)>;
     /// The kind of the page that `at` is in.
     fn page_kind(&self, at: GpuVa) -> u8;
+    /// Goes up with each change of the address space's mappings. While it is the same, what [`EngineState::translate`] gave
+    /// is still true.
+    fn mapping_changes(&self) -> u64;
 }
 
 /// The size of an index.

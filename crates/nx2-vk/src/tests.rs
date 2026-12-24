@@ -72,6 +72,9 @@ impl EngineState for State {
     fn page_kind(&self, _: GpuVa) -> u8 {
         0
     }
+    fn mapping_changes(&self) -> u64 {
+        0
+    }
 }
 
 struct Bench {
