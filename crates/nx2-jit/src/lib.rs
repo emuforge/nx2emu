@@ -5,6 +5,8 @@
 //! gives nothing.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod assembler;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod cache;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod check;
