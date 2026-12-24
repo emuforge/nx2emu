@@ -34,4 +34,6 @@ pub struct Exclusive {
     pub size: u8,
     /// What was there.
     pub value: u128,
+    /// Whether anybody has written there since.
+    pub mark: nx2_mem::Mark,
 }

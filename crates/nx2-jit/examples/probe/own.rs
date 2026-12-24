@@ -1,0 +1,1034 @@
+//! A first translator with an x86-64 emitter of our own, for the same operations as the one with Cranelift.
+//!
+//! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
+//! the guest's flags stay in the host's for as long as nothing overwrites them. It needs BMI1, BMI2 and LZCNT.
+//!
+//! **A fault is not handled**, as in the other one.
+
+use nx2_cpu::{Op, decode};
+
+use crate::cranelift::{bit, bit_mask, bits, sign_extend};
+use crate::{REG_NZCV, REG_PC, REG_SP, Unsupported};
+
+/// A host register by its number.
+type Reg = u8;
+const RAX: Reg = 0;
+const RCX: Reg = 1;
+const RDX: Reg = 2;
+/// Guest memory.
+const RSI: Reg = 6;
+/// The guest's registers.
+const RDI: Reg = 7;
+/// Those that hold guest registers. The first four need not be saved.
+const POOL: [Reg; 10] = [8, 9, 10, 11, 3, 5, 12, 13, 14, 15];
+
+/// Conditions as x86 numbers them.
+const CC_ALWAYS: u8 = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Flags {
+    /// In the guest's registers.
+    Memory,
+    /// In the host's flags. `inverted`: the host's carry is the opposite of the guest's, as after a subtraction.
+    Host { inverted: bool },
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    guest: u32,
+    changed: bool,
+    used: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Address {
+    base: Reg,
+    index: Option<(Reg, u8)>,
+    offset: i32,
+}
+
+pub struct Translator;
+
+struct Block {
+    code: Vec<u8>,
+    held: [Option<Held>; 16],
+    /// Host registers that this instruction uses.
+    pinned: u16,
+    /// Host registers that were ever used.
+    touched: u16,
+    now: usize,
+    flags: Flags,
+    /// Whether the flags from before this instruction are still wanted, and those after it.
+    wanted: (bool, bool),
+    pc: u64,
+}
+
+impl Translator {
+    pub fn new() -> Self {
+        let known = is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt");
+        assert!(known, "a processor with BMI1, BMI2 and LZCNT");
+        Self
+    }
+
+    /// Code for `extern "C" fn(registers, view of guest memory) -> exit`.
+    pub fn translate(&mut self, pc: u64, words: &[u32]) -> Result<Vec<u8>, Unsupported> {
+        // Which flags are wanted, from the end.
+        let mut wanted = vec![true; words.len() + 1];
+        for (n, &word) in words.iter().enumerate().rev() {
+            let op = decode(word).ok_or(Unsupported(None))?;
+            let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel);
+            let writes = match op {
+                Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
+                Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
+                _ => op == Op::CondCmp,
+            };
+            wanted[n] = reads || wanted[n + 1] && !writes;
+        }
+        let mut block = Block {
+            code: Vec::with_capacity(words.len() * 16 + 64),
+            held: [None; 16],
+            pinned: 0,
+            touched: 0,
+            now: 0,
+            flags: Flags::Memory,
+            wanted: (true, true),
+            pc,
+        };
+        let mut ended = None;
+        for (n, &word) in words.iter().enumerate() {
+            let op = decode(word).expect("it was decoded above");
+            (block.pinned, block.now, block.wanted) = (0, n, (wanted[n], wanted[n + 1]));
+            ended = block.instruction(op, word)?;
+            block.pc += 4;
+        }
+        let exit = ended.unwrap_or_else(|| {
+            block.number(RAX, block.pc);
+            block.store_pc(RAX);
+            0
+        });
+        Ok(block.end(exit))
+    }
+}
+
+impl Block {
+    fn byte(&mut self, byte: u8) {
+        self.code.push(byte);
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    /// The prefixes and the opcode. `opcode` has 0x0f in its second byte when it is one of those.
+    fn opcode(
+        &mut self,
+        prefix: u8,
+        wide: bool,
+        opcode: u32,
+        reg: Reg,
+        index: Reg,
+        base: Reg,
+        byte: bool,
+    ) {
+        if prefix != 0 {
+            self.byte(prefix);
+        }
+        let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3) << 2 | (index >> 3) << 1 | base >> 3;
+        if rex != 0x40 || byte {
+            self.byte(rex);
+        }
+        if opcode > 0xff {
+            self.byte((opcode >> 8) as u8);
+        }
+        self.byte(opcode as u8);
+    }
+
+    /// An instruction with two registers.
+    fn rr(&mut self, wide: bool, opcode: u32, reg: Reg, rm: Reg) {
+        self.opcode(0, wide, opcode, reg, 0, rm, false);
+        self.byte(0xc0 | (reg & 7) << 3 | rm & 7);
+    }
+
+    fn at(&mut self, reg: Reg, address: Address) {
+        let Address { base, index, offset } = address;
+        let mode = match offset {
+            0 if base & 7 != 5 => 0,
+            -128..=127 => 0x40,
+            _ => 0x80,
+        };
+        if index.is_some() || base & 7 == 4 {
+            self.byte(mode | (reg & 7) << 3 | 4);
+            let (index, scale) = index.unwrap_or((4, 0));
+            self.byte(scale << 6 | (index & 7) << 3 | base & 7);
+        } else {
+            self.byte(mode | (reg & 7) << 3 | base & 7);
+        }
+        match mode {
+            0 => {}
+            0x40 => self.byte(offset as u8),
+            _ => self.code.extend(offset.to_le_bytes()),
+        }
+    }
+
+    /// An instruction with a register and memory.
+    fn rm(&mut self, prefix: u8, wide: bool, opcode: u32, reg: Reg, address: Address, byte: bool) {
+        let index = address.index.map_or(0, |(index, _)| index);
+        self.opcode(prefix, wide, opcode, reg, index, address.base, byte);
+        self.at(reg, address);
+    }
+
+    /// An instruction with a register and a number: 0 is ADD, 1 OR, 4 AND, 5 SUB, 6 XOR and 7 CMP.
+    fn ri(&mut self, wide: bool, kind: u8, rm: Reg, value: i32) {
+        let short = i8::try_from(value).is_ok();
+        self.opcode(0, wide, if short { 0x83 } else { 0x81 }, 0, 0, rm, false);
+        self.byte(0xc0 | kind << 3 | rm & 7);
+        if short {
+            self.byte(value as u8);
+        } else {
+            self.code.extend(value.to_le_bytes());
+        }
+    }
+
+    /// 0 is ROL, 1 ROR, 4 SHL, 5 SHR and 7 SAR.
+    fn shift(&mut self, wide: bool, kind: u8, rm: Reg, by: u32) {
+        if by != 0 {
+            self.opcode(0, wide, 0xc1, 0, 0, rm, false);
+            self.byte(0xc0 | kind << 3 | rm & 7);
+            self.byte(by as u8);
+        }
+    }
+
+    /// BMI2's shifts by a register: they leave the flags alone. `prefix` is 1 for SHLX, 3 for SHRX and 2 for SARX.
+    fn shift_by(&mut self, wide: bool, prefix: u8, to: Reg, from: Reg, by: Reg) {
+        self.vex(wide, prefix, 2, to, from, by);
+        self.byte(0xf7);
+        self.byte(0xc0 | (to & 7) << 3 | from & 7);
+    }
+
+    fn vex(&mut self, wide: bool, prefix: u8, map: u8, reg: Reg, rm: Reg, other: Reg) {
+        self.byte(0xc4);
+        self.byte((!reg >> 3 & 1) << 7 | 1 << 6 | (!rm >> 3 & 1) << 5 | map);
+        self.byte(u8::from(wide) << 7 | (!other & 15) << 3 | prefix);
+    }
+
+    /// RORX: it leaves the flags alone.
+    fn rotate(&mut self, wide: bool, to: Reg, from: Reg, by: u32) {
+        self.vex(wide, 3, 3, to, from, 0);
+        self.byte(0xf0);
+        self.byte(0xc0 | (to & 7) << 3 | from & 7);
+        self.byte(by as u8);
+    }
+
+    fn mov(&mut self, wide: bool, to: Reg, from: Reg) {
+        // A move of 32 bits clears the others.
+        if to != from || !wide {
+            self.rr(wide, 0x8b, to, from);
+        }
+    }
+
+    fn number(&mut self, to: Reg, value: u64) {
+        if let Ok(low) = u32::try_from(value) {
+            self.opcode(0, false, 0xb8 | u32::from(to & 7), 0, 0, to, false);
+            self.code.extend(low.to_le_bytes());
+        } else if let Ok(low) = i32::try_from(value.cast_signed()) {
+            self.opcode(0, true, 0xc7, 0, 0, to, false);
+            self.byte(0xc0 | to & 7);
+            self.code.extend(low.to_le_bytes());
+        } else {
+            self.opcode(0, true, 0xb8 | u32::from(to & 7), 0, 0, to, false);
+            self.code.extend(value.to_le_bytes());
+        }
+    }
+
+    fn lea(&mut self, wide: bool, to: Reg, address: Address) {
+        self.rm(0, wide, 0x8d, to, address, false);
+    }
+
+    fn slot(n: usize) -> Address {
+        Address { base: RDI, index: None, offset: 8 * n as i32 }
+    }
+
+    fn store_pc(&mut self, from: Reg) {
+        self.rm(0, true, 0x89, from, Self::slot(REG_PC), false);
+    }
+
+    /// The host register for a guest register. Its value is there when `load` is set.
+    fn hold(&mut self, guest: u32, load: bool, changed: bool) -> Reg {
+        let now = self.now + 1;
+        let found = POOL
+            .into_iter()
+            .find(|&r| matches!(self.held[r as usize], Some(held) if held.guest == guest));
+        let reg = found.unwrap_or_else(|| {
+            let free = POOL.into_iter().filter(|&r| self.pinned >> r & 1 == 0);
+            let oldest = |&r: &Reg| self.held[r as usize].map_or(0, |held| held.used);
+            let reg = free.min_by_key(oldest).expect("no instruction needs this many");
+            self.write_back(reg);
+            self.held[reg as usize] = Some(Held { guest, changed: false, used: now });
+            if load {
+                self.rm(0, true, 0x8b, reg, Self::slot(guest as usize), false);
+            }
+            reg
+        });
+        self.pinned |= 1 << reg;
+        self.touched |= 1 << reg;
+        let held = self.held[reg as usize].as_mut().expect("it was just set");
+        held.used = now;
+        held.changed |= changed;
+        reg
+    }
+
+    fn write_back(&mut self, reg: Reg) {
+        if let Some(Held { guest, changed: true, .. }) = self.held[reg as usize] {
+            self.rm(0, true, 0x89, reg, Self::slot(guest as usize), false);
+        }
+    }
+
+    /// Xn, or a zero in `scratch`.
+    fn x(&mut self, n: u32, scratch: Reg) -> Reg {
+        if n == 31 {
+            self.number(scratch, 0);
+            scratch
+        } else {
+            self.hold(n, true, false)
+        }
+    }
+
+    fn x_or_sp(&mut self, n: u32) -> Reg {
+        self.hold(if n == 31 { REG_SP as u32 } else { n }, true, false)
+    }
+
+    /// Where a result goes: RAX for XZR, whose value nobody wants.
+    fn result(&mut self, d: u32) -> Reg {
+        if d == 31 { RAX } else { self.hold(d, false, true) }
+    }
+
+    fn result_or_sp(&mut self, d: u32) -> Reg {
+        self.hold(if d == 31 { REG_SP as u32 } else { d }, false, true)
+    }
+
+    /// Before an instruction that changes the host's flags, and before anything is in RAX or RCX.
+    fn clobber(&mut self) {
+        if self.wanted.0 {
+            self.save_flags();
+        }
+    }
+
+    /// Changes RAX, RCX and the host's flags.
+    fn save_flags(&mut self) {
+        let Flags::Host { inverted } = self.flags else { return };
+        if inverted {
+            self.byte(0xf5); // CMC
+        }
+        // LAHF and SETO: N, Z, C and V are bits 15, 14, 8 and 0. PEXT puts them together.
+        self.code.extend([0x9f, 0x0f, 0x90, 0xc0]);
+        self.number(RCX, 0xc101);
+        self.vex(false, 2, 2, RAX, RCX, RAX);
+        self.code.extend([0xf5, 0xc0 | RAX << 3 | RCX]);
+        self.shift(false, 4, RAX, 28);
+        self.rm(0, true, 0x89, RAX, Self::slot(REG_NZCV), false);
+        self.flags = Flags::Memory;
+    }
+
+    /// The flags of the last instruction are the guest's from now on.
+    fn set_flags(&mut self, inverted: bool) {
+        self.flags = if self.wanted.1 { Flags::Host { inverted } } else { Flags::Memory };
+    }
+
+    /// Makes a condition of the host out of one of the guest. It can change RAX and RCX.
+    fn condition(&mut self, code: u32) -> u8 {
+        if code >= 14 {
+            return CC_ALWAYS;
+        }
+        match self.flags {
+            Flags::Host { mut inverted } => {
+                if code >> 1 == 4 && !inverted {
+                    self.byte(0xf5); // CMC
+                    inverted = true;
+                    self.flags = Flags::Host { inverted };
+                }
+                let direct = match code >> 1 {
+                    0 => 0x4,
+                    1 if inverted => 0x3,
+                    1 => 0x2,
+                    2 => 0x8,
+                    3 => 0x0,
+                    4 => 0x7,
+                    5 => 0xd,
+                    _ => 0xf,
+                };
+                direct ^ code as u8 & 1
+            }
+            Flags::Memory => {
+                // One bit for each value of N, Z, C and V.
+                let holds = |flags: u32| {
+                    let [v, c, z, n] = [0, 1, 2, 3].map(|bit| flags >> bit & 1 == 1);
+                    let direct = match code >> 1 {
+                        0 => z,
+                        1 => c,
+                        2 => n,
+                        3 => v,
+                        4 => c && !z,
+                        5 => n == v,
+                        _ => n == v && !z,
+                    };
+                    direct != (code & 1 == 1)
+                };
+                let table: u32 = (0..16).filter(|&n| holds(n)).map(|n| 1 << n).sum();
+                self.rm(0, false, 0x8b, RAX, Self::slot(REG_NZCV), false);
+                self.shift(false, 5, RAX, 28);
+                self.number(RCX, table.into());
+                self.rr(false, 0x0fa3, RAX, RCX); // BT: the carry is the bit.
+                0x2
+            }
+        }
+    }
+
+    /// Adds to `to` without a change of the flags.
+    fn add_number(&mut self, wide: bool, to: Reg, from: Reg, offset: i32) {
+        if offset == 0 {
+            self.mov(wide, to, from);
+        } else {
+            self.lea(wide, to, Address { base: from, index: None, offset });
+        }
+    }
+
+    /// The second operand with its shift: in its own register or in `scratch`.
+    fn shifted(&mut self, wide: bool, m: u32, kind: u32, by: u32, scratch: Reg) -> Reg {
+        let reg = self.x(m, scratch);
+        if by == 0 || m == 31 {
+            return reg;
+        }
+        if kind == 3 {
+            self.rotate(wide, scratch, reg, by);
+        } else {
+            self.clobber();
+            self.mov(wide, scratch, reg);
+            self.shift(wide, [4, 5, 7][kind as usize], scratch, by);
+        }
+        scratch
+    }
+
+    fn extended(&mut self, m: u32, option: u32, by: u32, scratch: Reg) -> Reg {
+        if by != 0 {
+            self.clobber();
+        }
+        let reg = self.x(m, scratch);
+        match option {
+            0 => self.opcode_byte(false, 0x0fb6, scratch, reg),
+            1 => self.rr(false, 0x0fb7, scratch, reg),
+            2 => self.mov(false, scratch, reg),
+            4 => self.opcode_byte(true, 0x0fbe, scratch, reg),
+            5 => self.rr(true, 0x0fbf, scratch, reg),
+            6 => self.rr(true, 0x63, scratch, reg),
+            _ if by == 0 => return reg,
+            _ => self.mov(true, scratch, reg),
+        }
+        if by != 0 {
+            self.shift(true, 4, scratch, by);
+        }
+        scratch
+    }
+
+    /// An instruction whose second register is one byte.
+    fn opcode_byte(&mut self, wide: bool, opcode: u32, reg: Reg, rm: Reg) {
+        self.opcode(0, wide, opcode, reg, 0, rm, rm >= 4);
+        self.byte(0xc0 | (reg & 7) << 3 | rm & 7);
+    }
+
+    /// The access of a load or store of one X or W register.
+    fn transfer(&mut self, word: u32, address: Address) {
+        let (register, size) = (bits(word, 0, 5), bits(word, 30, 2));
+        let kind = bits(word, 22, 2);
+        if kind == 0 {
+            self.store(size, register, address);
+            return;
+        }
+        let to = self.result(register);
+        let (wide, opcode) = match (size, kind) {
+            (0, 1) => (false, 0x0fb6),
+            (1, 1) => (false, 0x0fb7),
+            (2, 1) => (false, 0x8b),
+            (3, _) => (true, 0x8b),
+            (0, _) => (kind == 2, 0x0fbe),
+            (1, _) => (kind == 2, 0x0fbf),
+            _ => (true, 0x63),
+        };
+        self.rm(0, wide, opcode, to, address, false);
+    }
+
+    fn store(&mut self, size: u32, register: u32, address: Address) {
+        if register == 31 {
+            let (prefix, opcode) =
+                (if size == 1 { 0x66 } else { 0 }, if size == 0 { 0xc6 } else { 0xc7 });
+            self.rm(prefix, size == 3, opcode, 0, address, false);
+            self.code.extend(&[0; 4][..[1, 2, 4, 4][size as usize]]);
+            return;
+        }
+        let from = self.hold(register, true, false);
+        match size {
+            0 => self.rm(0, false, 0x88, from, address, from >= 4),
+            1 => self.rm(0x66, false, 0x89, from, address, false),
+            _ => self.rm(0, size == 3, 0x89, from, address, false),
+        }
+    }
+
+    /// Does one instruction. At the end of a block it stores where to go on, and gives the exit.
+    fn instruction(&mut self, op: Op, word: u32) -> Result<Option<u64>, Unsupported> {
+        let wide = bit(word, 31);
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let pc = self.pc;
+        let next = pc.wrapping_add(4);
+        let jump = |field, size| pc.wrapping_add_signed(sign_extend(field, size) << 2);
+        match op {
+            Op::Hint | Op::Prfm => {}
+            Op::Adr => {
+                let offset = sign_extend(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
+                let address = if wide {
+                    (pc & !0xfff).wrapping_add_signed(offset << 12)
+                } else {
+                    pc.wrapping_add_signed(offset)
+                };
+                let to = self.result(d);
+                self.number(to, address);
+            }
+            Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => self.add_or_subtract(op, word),
+            Op::LogicImm | Op::LogicShift => self.logic(op, word),
+            Op::MovWide => {
+                let by = 16 * bits(word, 21, 2);
+                let value = u64::from(bits(word, 5, 16)) << by;
+                let mask = if wide { u64::MAX } else { 0xffff_ffff };
+                match bits(word, 29, 2) {
+                    3 if d != 31 => {
+                        self.clobber();
+                        let to = self.hold(d, true, true);
+                        self.number(RAX, mask & !(0xffff << by));
+                        self.rr(true, 0x23, to, RAX);
+                        self.number(RAX, value);
+                        self.rr(true, 0x0b, to, RAX);
+                    }
+                    kind => {
+                        let to = self.result(d);
+                        self.number(to, if kind == 0 { !value & mask } else { value });
+                    }
+                }
+            }
+            Op::Bitfield => self.bitfield(word),
+            Op::Extr => {
+                let by = bits(word, 10, 6);
+                if n == m && n != 31 {
+                    let from = self.x(n, RAX);
+                    let to = self.result(d);
+                    self.rotate(wide, to, from, by);
+                } else {
+                    self.clobber();
+                    let (high, low) = (self.x(n, RCX), self.x(m, RAX));
+                    self.mov(wide, RAX, low);
+                    if by != 0 {
+                        self.rr(wide, 0x0fac, high, RAX); // SHRD
+                        self.byte(by as u8);
+                    }
+                    let to = self.result(d);
+                    self.mov(true, to, RAX);
+                }
+            }
+            Op::CondCmp => {
+                // All that needs a register comes before the jump.
+                let a = self.x(n, RDX);
+                let b = if bit(word, 11) || m == 31 { None } else { Some(self.x(m, RDX)) };
+                let number = if bit(word, 11) { m } else { 0 };
+                let holds = self.condition(bits(word, 12, 4));
+                let mut other = None;
+                if holds != CC_ALWAYS {
+                    self.code.extend([0x70 | holds ^ 1, 0]);
+                    other = Some(self.code.len());
+                }
+                let subtract = bit(word, 30);
+                match (b, subtract) {
+                    (Some(b), true) => self.rr(wide, 0x3b, a, b),
+                    (None, true) => self.ri(wide, 7, a, number as i32),
+                    (b, false) => {
+                        self.mov(true, RAX, a);
+                        match b {
+                            Some(b) => self.rr(wide, 0x03, RAX, b),
+                            None => self.ri(wide, 0, RAX, number as i32),
+                        }
+                    }
+                }
+                self.flags = Flags::Host { inverted: subtract };
+                self.save_flags();
+                if let Some(other) = other {
+                    self.code.extend([0xeb, 0]);
+                    let end = self.code.len();
+                    self.code[other - 1] = (end - other) as u8;
+                    self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
+                    self.rm(0, true, 0x89, RAX, Self::slot(REG_NZCV), false);
+                    self.code[end - 1] = (self.code.len() - end) as u8;
+                }
+            }
+            Op::CondSel => {
+                let holds = self.condition(bits(word, 12, 4));
+                let b = self.x(m, RDX);
+                self.mov(true, RDX, b);
+                if bit(word, 30) {
+                    self.rr(true, 0xf7, 2, RDX); // NOT leaves the flags alone.
+                }
+                if bit(word, 10) {
+                    self.add_number(true, RDX, RDX, 1);
+                }
+                let a = self.x(n, RCX);
+                if holds == CC_ALWAYS {
+                    self.mov(true, RDX, a);
+                } else {
+                    self.rr(true, 0x0f40 | u32::from(holds), RDX, a);
+                }
+                let to = self.result(d);
+                self.mov(wide, to, RDX);
+            }
+            Op::Div => {
+                self.clobber();
+                let (a, b) = (self.x(n, RAX), self.x(m, RCX));
+                self.mov(wide, RCX, b);
+                self.mov(wide, RAX, a);
+                let signed = bit(word, 10);
+                let mut body = Vec::new();
+                std::mem::swap(&mut body, &mut self.code);
+                if signed {
+                    // The host traps for the lowest number by -1.
+                    self.ri(wide, 7, RCX, -1);
+                    let skip = if wide { 5 } else { 4 };
+                    self.code.extend([0x75, skip]);
+                    self.rr(wide, 0xf7, 3, RAX); // NEG
+                    let division = if wide { 5 } else { 3 };
+                    self.code.extend([0xeb, division]);
+                    if wide {
+                        self.byte(0x48);
+                    }
+                    self.byte(0x99); // CDQ or CQO
+                    self.rr(wide, 0xf7, 7, RCX);
+                } else {
+                    self.rr(false, 0x33, RDX, RDX);
+                    self.rr(wide, 0xf7, 6, RCX);
+                }
+                std::mem::swap(&mut body, &mut self.code);
+                self.rr(wide, 0x85, RCX, RCX);
+                self.code.extend([0x75, 4]);
+                self.rr(false, 0x33, RAX, RAX);
+                self.code.extend([0xeb, body.len() as u8]);
+                self.code.extend(body);
+                let to = self.result(d);
+                self.mov(wide, to, RAX);
+            }
+            Op::ShiftReg => {
+                let kind = bits(word, 10, 2);
+                if kind == 3 {
+                    self.clobber();
+                }
+                let (from, by) = (self.x(n, RAX), self.x(m, RCX));
+                if kind == 3 {
+                    self.mov(true, RCX, by);
+                    self.mov(true, RAX, from);
+                    self.opcode(0, wide, 0xd3, 0, 0, RAX, false);
+                    self.byte(0xc8 | RAX);
+                    let to = self.result(d);
+                    self.mov(wide, to, RAX);
+                } else {
+                    let to = self.result(d);
+                    self.shift_by(wide, [1, 3, 2][kind as usize], to, from, by);
+                }
+            }
+            Op::Clz => {
+                self.clobber();
+                let from = self.x(n, RAX);
+                let to = self.result(d);
+                self.opcode(0xf3, wide, 0x0fbd, to, 0, from, false);
+                self.byte(0xc0 | (to & 7) << 3 | from & 7);
+            }
+            Op::Rbit => {
+                self.clobber();
+                let from = self.x(n, RAX);
+                self.mov(wide, RAX, from);
+                self.opcode(0, wide, 0x0fc8, 0, 0, RAX, false); // BSWAP
+                for (by, mask) in [
+                    (4, 0x0f0f_0f0f_0f0f_0f0f_u64),
+                    (2, 0x3333_3333_3333_3333),
+                    (1, 0x5555_5555_5555_5555),
+                ] {
+                    self.number(RCX, if wide { mask } else { mask & 0xffff_ffff });
+                    self.mov(wide, RDX, RAX);
+                    self.shift(wide, 5, RDX, by);
+                    self.rr(wide, 0x23, RDX, RCX);
+                    self.rr(wide, 0x23, RAX, RCX);
+                    self.shift(wide, 4, RAX, by);
+                    self.rr(wide, 0x0b, RAX, RDX);
+                }
+                let to = self.result(d);
+                self.mov(true, to, RAX);
+            }
+            Op::Madd | Op::MaddLong => {
+                self.clobber();
+                let long = op == Op::MaddLong;
+                let (a, b) = (self.x(n, RAX), self.x(m, RCX));
+                if long && !bit(word, 23) {
+                    self.rr(true, 0x63, RAX, a);
+                    self.rr(true, 0x63, RCX, b);
+                    self.rr(true, 0x0faf, RAX, RCX);
+                } else if long {
+                    self.mov(false, RAX, a);
+                    self.mov(false, RCX, b);
+                    self.rr(true, 0x0faf, RAX, RCX);
+                } else {
+                    self.mov(true, RAX, a);
+                    self.rr(wide, 0x0faf, RAX, b);
+                }
+                let c = bits(word, 10, 5);
+                let subtract = bit(word, 15);
+                let wide = wide || long;
+                if c == 31 {
+                    if subtract {
+                        self.rr(wide, 0xf7, 3, RAX); // NEG
+                    }
+                    let to = self.result(d);
+                    self.mov(wide, to, RAX);
+                } else {
+                    let c = self.x(c, RCX);
+                    if subtract {
+                        self.mov(true, RCX, c);
+                        self.rr(wide, 0x2b, RCX, RAX);
+                        let to = self.result(d);
+                        self.mov(wide, to, RCX);
+                    } else {
+                        let to = self.result(d);
+                        self.lea(wide, to, Address { base: c, index: Some((RAX, 0)), offset: 0 });
+                    }
+                }
+            }
+            Op::MulHigh => {
+                self.clobber();
+                let (a, b) = (self.x(n, RAX), self.x(m, RCX));
+                self.mov(true, RAX, a);
+                self.rr(true, 0xf7, if bit(word, 23) { 4 } else { 5 }, b);
+                let to = self.result(d);
+                self.mov(true, to, RDX);
+            }
+            Op::LdStUnsigned => {
+                let offset = (bits(word, 10, 12) << bits(word, 30, 2)) as i32;
+                let base = self.x_or_sp(n);
+                self.transfer(word, Address { base: RSI, index: Some((base, 0)), offset });
+            }
+            Op::LdStUnscaled | Op::LdStIndexed => {
+                if op == Op::LdStIndexed && n == d && n != 31 {
+                    return Err(Unsupported(Some(op)));
+                }
+                let change = sign_extend(bits(word, 12, 9), 9) as i32;
+                let base = self.x_or_sp(n);
+                let before = op == Op::LdStUnscaled || bit(word, 11);
+                let offset = if before { change } else { 0 };
+                self.transfer(word, Address { base: RSI, index: Some((base, 0)), offset });
+                if op == Op::LdStIndexed {
+                    let to = self.result_or_sp(n);
+                    self.add_number(true, to, base, change);
+                }
+            }
+            Op::LdStReg => {
+                let by = if bit(word, 12) { bits(word, 30, 2) } else { 0 };
+                let option = bits(word, 13, 3);
+                let base = self.x_or_sp(n);
+                let address = if option & 3 == 3 && m != 31 {
+                    let index = self.x(m, RCX);
+                    self.lea(true, RCX, Address { base: RSI, index: Some((base, 0)), offset: 0 });
+                    Address { base: RCX, index: Some((index, by as u8)), offset: 0 }
+                } else {
+                    let index = self.extended(m, option, 0, RCX);
+                    self.lea(
+                        true,
+                        RCX,
+                        Address { base, index: Some((index, by as u8)), offset: 0 },
+                    );
+                    Address { base: RSI, index: Some((RCX, 0)), offset: 0 }
+                };
+                self.transfer(word, address);
+            }
+            Op::Pair => {
+                let kind = bits(word, 30, 2);
+                let size = if kind == 2 { 3 } else { 2 };
+                let (first, second) = (d, bits(word, 10, 5));
+                let (load, mode) = (bit(word, 22), bits(word, 23, 2));
+                let write_back = mode & 1 == 1;
+                if load && first == second || write_back && n != 31 && (n == first || n == second) {
+                    return Err(Unsupported(Some(op)));
+                }
+                let change = (sign_extend(bits(word, 15, 7), 7) << size) as i32;
+                let mut base = self.x_or_sp(n);
+                let offset = if mode == 1 { 0 } else { change };
+                if load && first == n && n != 31 {
+                    // The first load would change the address of the second.
+                    self.mov(true, RCX, base);
+                    base = RCX;
+                }
+                for (register, more) in [(first, 0), (second, 1 << size)] {
+                    let address =
+                        Address { base: RSI, index: Some((base, 0)), offset: offset + more };
+                    if load {
+                        let to = self.result(register);
+                        let (wide, opcode) =
+                            [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
+                        self.rm(0, wide, opcode, to, address, false);
+                    } else {
+                        self.store(size, register, address);
+                    }
+                }
+                if write_back {
+                    let to = self.result_or_sp(n);
+                    self.add_number(true, to, base, change);
+                }
+            }
+            Op::B => {
+                if bit(word, 31) {
+                    let link = self.result(30);
+                    self.number(link, next);
+                }
+                self.number(RAX, jump(bits(word, 0, 26), 26));
+                self.store_pc(RAX);
+                return Ok(Some(0));
+            }
+            Op::BCond | Op::Cbz | Op::Tbz => {
+                let (holds, target) = match op {
+                    Op::BCond => (self.condition(bits(word, 0, 4)), jump(bits(word, 5, 19), 19)),
+                    Op::Cbz => {
+                        self.clobber();
+                        let value = self.x(d, RAX);
+                        self.rr(wide, 0x85, value, value);
+                        (0x4 | u8::from(bit(word, 24)), jump(bits(word, 5, 19), 19))
+                    }
+                    _ => {
+                        self.clobber();
+                        let value = self.x(d, RAX);
+                        self.opcode(0, wide, 0x0fba, 0, 0, value, false); // BT
+                        self.byte(0xe0 | value & 7);
+                        self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
+                        (0x3 ^ u8::from(bit(word, 24)), jump(bits(word, 5, 14), 14))
+                    }
+                };
+                if holds == CC_ALWAYS {
+                    self.number(RDX, target);
+                } else {
+                    self.number(RDX, next);
+                    let offset = target.wrapping_sub(next) as i32;
+                    self.lea(true, RCX, Address { base: RDX, index: None, offset });
+                    self.rr(true, 0x0f40 | u32::from(holds), RDX, RCX);
+                }
+                self.store_pc(RDX);
+                return Ok(Some(0));
+            }
+            Op::BranchReg => {
+                let kind = bits(word, 21, 2);
+                let target = self.x(if kind == 2 && bit(word, 11) { 30 } else { n }, RAX);
+                self.store_pc(target);
+                if kind == 1 {
+                    let link = self.result(30);
+                    self.number(link, next);
+                }
+                return Ok(Some(0));
+            }
+            Op::Svc | Op::Brk => {
+                self.number(RAX, if op == Op::Svc { next } else { pc });
+                self.store_pc(RAX);
+                let kind = if op == Op::Svc { 1 } else { 2 };
+                return Ok(Some(kind | u64::from(bits(word, 5, 16)) << 8));
+            }
+            _ => return Err(Unsupported(Some(op))),
+        }
+        Ok(None)
+    }
+
+    fn add_or_subtract(&mut self, op: Op, word: u32) {
+        let (wide, subtract, flags) = (bit(word, 31), bit(word, 30), bit(word, 29));
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let flags_wanted = flags && self.wanted.1;
+        let kind = if subtract { 0x2b } else { 0x03 };
+        if op == Op::AddSubImm {
+            let number = (bits(word, 10, 12) << (12 * bits(word, 22, 1))) as i32;
+            let a = self.x_or_sp(n);
+            if !flags_wanted {
+                let to = if flags { self.result(d) } else { self.result_or_sp(d) };
+                self.add_number(wide, to, a, if subtract { -number } else { number });
+            } else if subtract && d == 31 {
+                self.ri(wide, 7, a, number);
+            } else {
+                let to = self.result(d);
+                self.mov(true, to, a);
+                self.ri(wide, if subtract { 5 } else { 0 }, to, number);
+            }
+        } else {
+            if subtract {
+                self.clobber();
+            }
+            let (a, b) = if op == Op::AddSubShift {
+                let (kind, by) = (bits(word, 22, 2), bits(word, 10, 6));
+                if !flags_wanted && !subtract && kind == 0 && by <= 3 && n != 31 && m != 31 {
+                    // One LEA does it all.
+                    let (a, b) = (self.x(n, RAX), self.x(m, RCX));
+                    let to = self.result(d);
+                    self.lea(wide, to, Address { base: a, index: Some((b, by as u8)), offset: 0 });
+                    return;
+                }
+                let b = self.shifted(wide, m, kind, by, RCX);
+                (self.x(n, RAX), b)
+            } else {
+                let b = self.extended(m, bits(word, 13, 3), bits(word, 10, 3), RCX);
+                (self.x_or_sp(n), b)
+            };
+            if flags_wanted && subtract && d == 31 {
+                self.rr(wide, 0x3b, a, b);
+            } else if !flags_wanted && !subtract {
+                let to = if flags || op == Op::AddSubShift {
+                    self.result(d)
+                } else {
+                    self.result_or_sp(d)
+                };
+                self.lea(wide, to, Address { base: a, index: Some((b, 0)), offset: 0 });
+            } else {
+                let to = if flags || op == Op::AddSubShift {
+                    self.result(d)
+                } else {
+                    self.result_or_sp(d)
+                };
+                if to == b && to != a {
+                    self.mov(true, RAX, a);
+                    self.rr(wide, kind, RAX, b);
+                    self.mov(true, to, RAX);
+                } else {
+                    self.mov(true, to, a);
+                    self.rr(wide, kind, to, b);
+                }
+            }
+        }
+        if flags {
+            self.set_flags(subtract);
+        }
+    }
+
+    fn logic(&mut self, op: Op, word: u32) {
+        let wide = bit(word, 31);
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let opcode = bits(word, 29, 2);
+        let (rr, ri) = [(0x23, 4), (0x0b, 1), (0x33, 6), (0x23, 4)][opcode as usize];
+        if op == Op::LogicShift && n == 31 && opcode == 1 && !bit(word, 21) {
+            // MOV of a register.
+            let b = self.shifted(wide, m, bits(word, 22, 2), bits(word, 10, 6), RCX);
+            let to = self.result(d);
+            self.mov(wide, to, b);
+            return;
+        }
+        self.clobber();
+        let mut number = None;
+        let b = if op == Op::LogicImm {
+            let mask = bit_mask(word) & if wide { u64::MAX } else { 0xffff_ffff };
+            let low = if wide { i32::try_from(mask.cast_signed()).ok() } else { Some(mask as i32) };
+            number = low;
+            if low.is_none() {
+                self.number(RCX, mask);
+            }
+            RCX
+        } else {
+            let mut b = self.shifted(wide, m, bits(word, 22, 2), bits(word, 10, 6), RCX);
+            if bit(word, 21) {
+                self.mov(true, RCX, b);
+                self.rr(wide, 0xf7, 2, RCX); // NOT
+                b = RCX;
+            }
+            b
+        };
+        let a = self.x(n, RAX);
+        let to =
+            if op == Op::LogicImm && opcode != 3 { self.result_or_sp(d) } else { self.result(d) };
+        let work = if to == b && to != a { RAX } else { to };
+        self.mov(true, work, a);
+        match number {
+            Some(number) => self.ri(wide, ri, work, number),
+            None => self.rr(wide, rr, work, b),
+        }
+        if work != to {
+            self.mov(true, to, work);
+        }
+        if opcode == 3 {
+            self.set_flags(false);
+        }
+    }
+
+    fn bitfield(&mut self, word: u32) {
+        let wide = bit(word, 31);
+        let size = if wide { 64 } else { 32 };
+        let (d, n) = (bits(word, 0, 5), bits(word, 5, 5));
+        let (r, s) = (bits(word, 16, 6), bits(word, 10, 6));
+        let (length, from, to) = if s >= r { (s - r + 1, r, 0) } else { (s + 1, 0, size - r) };
+        let kind = bits(word, 29, 2);
+        // One move is enough, and changes no flags.
+        let simple = kind != 1 && from == 0 && to == 0 && matches!(length, 8 | 16 | 32);
+        if !simple {
+            self.clobber();
+        }
+        let source = self.x(n, RAX);
+        if kind == 1 {
+            let ones = u64::MAX >> (64 - length);
+            self.mov(wide, RAX, source);
+            self.shift(wide, 5, RAX, from);
+            let limit = if wide { u64::MAX } else { 0xffff_ffff };
+            if d == 31 {
+                return;
+            }
+            self.number(RCX, ones);
+            self.rr(true, 0x23, RAX, RCX);
+            self.shift(true, 4, RAX, to);
+            let reg = self.hold(d, true, true);
+            self.number(RCX, limit & !(ones << to));
+            self.rr(true, 0x23, reg, RCX);
+            self.rr(true, 0x0b, reg, RAX);
+            return;
+        }
+        let signed = kind == 0;
+        if simple {
+            let reg = self.result(d);
+            match (length, signed) {
+                (8, false) => self.opcode_byte(false, 0x0fb6, reg, source),
+                (8, true) => self.opcode_byte(wide, 0x0fbe, reg, source),
+                (16, false) => self.rr(false, 0x0fb7, reg, source),
+                (16, true) => self.rr(wide, 0x0fbf, reg, source),
+                (_, true) if wide => self.rr(true, 0x63, reg, source),
+                _ => self.mov(false, reg, source),
+            }
+            return;
+        }
+        let reg = self.result(d);
+        self.mov(wide, reg, source);
+        if !signed && to == 0 && length < 32 && from + length < size {
+            self.shift(wide, 5, reg, from);
+            self.ri(false, 4, reg, ((1_u32 << length) - 1) as i32);
+        } else {
+            // To the top, so that the bits above it go, and then down to its place.
+            self.shift(wide, 4, reg, size - length - from);
+            self.shift(wide, if signed { 7 } else { 5 }, reg, size - length - to);
+        }
+    }
+
+    /// Writes back what has changed, and puts what the caller wants to keep around the code.
+    fn end(mut self, exit: u64) -> Vec<u8> {
+        self.wanted = (true, true);
+        self.save_flags();
+        for reg in POOL {
+            self.write_back(reg);
+        }
+        let saved: Vec<Reg> =
+            POOL[4..].iter().copied().filter(|r| self.touched >> r & 1 == 1).collect();
+        for &reg in saved.iter().rev() {
+            self.opcode(0, false, 0x58 | u32::from(reg & 7), 0, 0, reg, false);
+        }
+        self.number(RAX, exit);
+        self.byte(0xc3);
+        let body = std::mem::take(&mut self.code);
+        for reg in saved {
+            self.opcode(0, false, 0x50 | u32::from(reg & 7), 0, 0, reg, false);
+        }
+        self.code.extend(body);
+        self.code
+    }
+}

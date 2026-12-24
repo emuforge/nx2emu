@@ -45,6 +45,12 @@ const LOCKED_ADD: &[u32] = &[
     0x889ffc3f,
 ];
 
+/// Marks x, says so in y, waits for a 2 there, and then stores to x. X5 is 0 when that worked.
+///
+/// mov x6, #1; ldxr x4, [x0]; stlr x6, [x1]; ldar x7, [x1]; cmp x7, #2; b.ne #-8; stxr w5, x6, [x0]
+const WAITS: &[u32] =
+    &[0xd2800026, 0xc85f7c04, 0xc89ffc26, 0xc8dffc27, 0xf10008ff, 0x54ffffc1, 0xc8057c06];
+
 pub const ALL: &[Litmus] = &[
     // Message passing: x is the message, and y says that it is there.
     Litmus {
@@ -306,13 +312,91 @@ pub const ALL: &[Litmus] = &[
         shows: LOST,
         allowed: false,
     },
+    // The second thread marks x. The first one writes there and leaves the 0 that was there.
+    Litmus {
+        name: "ABA, both with STXR (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // ldxr x5, [x0]; stxr w5, x8, [x0]; cbnz w5, #-8; ldxr x5, [x0]; stxr w5, xzr, [x0]; cbnz w5, #-8;
+            // stlr x7, [x1]
+            &[
+                0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xc85f7c05, 0xc8057c08, 0x35ffffc5,
+                0xc85f7c05, 0xc8057c1f, 0x35ffffc5, 0xc89ffc27,
+            ],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
+    Litmus {
+        name: "ABA, both with CAS (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // mov x5, #0; cas x5, x8, [x0]; cas x8, xzr, [x0];
+            // stlr x7, [x1]
+            &[
+                0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xd2800005, 0xc8a57c08, 0xc8a87c1f,
+                0xc89ffc27,
+            ],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
+    Litmus {
+        name: "ABA, both with SWP (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // swp x8, x5, [x0]; swp xzr, x5, [x0];
+            // stlr x7, [x1]
+            &[0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xf8288005, 0xf83f8005, 0xc89ffc27],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
+    Litmus {
+        name: "STXR after a SWP of the same value (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // swp xzr, x5, [x0];
+            // stlr x7, [x1]
+            &[0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xf83f8005, 0xc89ffc27],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
+    Litmus {
+        name: "STXR after a CAS of the same value (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // mov x5, #0; cas x5, xzr, [x0];
+            // stlr x7, [x1]
+            &[0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xd2800005, 0xc8a57c1f, 0xc89ffc27],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
+    Litmus {
+        name: "STXR after LDADD of 0 (atomic)",
+        threads: &[
+            // mov x7, #2; mov x8, #3; ldar x6, [x1]; cbz x6, #-4;
+            // ldadd xzr, x5, [x0];
+            // stlr x7, [x1]
+            &[0xd2800047, 0xd2800068, 0xc8dffc26, 0xb4ffffe6, 0xf83f0005, 0xc89ffc27],
+            WAITS,
+        ],
+        shows: |r| r[1][1] == 0,
+        allowed: false,
+    },
     Litmus {
         name: SAME_VALUE,
         threads: &[
             // mov x7, #2; ldar x6, [x1]; cbz x6, #-4; str xzr, [x0]; stlr x7, [x1]
             &[0xd2800047, 0xc8dffc26, 0xb4ffffe6, 0xf900001f, 0xc89ffc27],
-            // mov x6, #1; ldxr x4, [x0]; stlr x6, [x1]; ldar x7, [x1]; cmp x7, #2; b.ne #-8; stxr w5, x6, [x0]
-            &[0xd2800026, 0xc85f7c04, 0xc89ffc26, 0xc8dffc27, 0xf10008ff, 0x54ffffc1, 0xc8057c06],
+            WAITS,
         ],
         shows: |r| r[1][1] == 0,
         allowed: false,
