@@ -6,9 +6,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Different from the C++: a slot belongs to an address space, as a channel can be bound to another one. A write that changes
-// nothing is hidden from what a draw keeps on every page, where C++ does it on cached ones only, and only while whole draws
-// are reused, as `handle_memory_unchanged` learns of the processor's writes only then.
+// Two things are different from the C++. A slot belongs to an address space, as a channel can be bound to another one. And a
+// write that changes nothing is hidden from the uniforms that a draw keeps only while whole draws are reused, as only then
+// `handle_memory_unchanged` learns of the processor's writes.
 
 use nx2_types::{PAGE_SIZE, PAddr};
 
@@ -153,21 +153,20 @@ impl Context<'_> {
             None
         };
         // Data that memory already holds changes neither the texture handles nor the uniforms a delta draw
-        // keeps from the draw before.
+        // keeps from the draw before. On cached pages that the card did not write, the processor's writes
+        // notify the caches directly, so an identical write is also a no-op for the host caches.
         let matches = match place {
             Some(place) => memory.physical.matches(place, data),
             None => memory.ranges.matches(&memory.physical, device, data),
         };
         let renderer = &mut self.shared.renderer;
-        let unchanged = matches && !renderer.may_be_gpu_written(device, size as u64);
-        // The processor may have put it there after that draw. On cached pages that is flagged, and elsewhere the game has to
-        // synchronise first, which `handle_memory_unchanged` sees, too: the kept uniforms of such pages rest on the same.
-        if !(unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
+        let cached_unchanged = matches
+            && !renderer.may_be_gpu_written(device, size as u64)
+            && renderer.is_range_cached(device, size);
+        if !(cached_unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
             nx2_fast_draw::note_constant_data(begin, begin + size as u64);
             nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
         }
-        // The caches would only learn of a write by the processor to a page that is not cached from this one.
-        let cached_unchanged = unchanged && renderer.is_range_cached(device, size);
         let read_downloads = renderer.read_downloads_may_cover(device, size as u64);
         if cached_unchanged && !read_downloads {
             return true;
