@@ -143,8 +143,9 @@ pub struct HostProfile {
     /// (`shaderSignedZeroInfNanPreserveFloat32`).
     pub special_floats_kept: bool,
     /// Small numbers, and roundings other than to the nearest, are those of the console in every bit. That takes many
-    /// operations for each of the console's. Without it, a sum or a product is one operation of the host, small numbers are
-    /// zero in the whole program when any instruction says so, and roundings are to the nearest, all as in Lichii.
+    /// operations for each of the console's. Without it, a sum or a product is one operation of the host, roundings are to
+    /// the nearest (as in Lichii), and small numbers are zero in the whole program when any instruction says so (Lichii
+    /// leaves that case to the host).
     pub exact_floats: bool,
     /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
     pub storage_alignment: u32,

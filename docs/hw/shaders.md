@@ -96,6 +96,9 @@ handle is in a constant buffer. The same is true of some fields of instructions 
 - **Half floats and directed rounding.** Integer and 32-bit float instructions do both, so no host needs 16-bit floats. A half result is rounded once.
 - **Denormals.** When all float instructions of a program flush, the module's mode does it. When they differ, or the host
   has no such mode, integer instructions do it.
+- **Exact floats or fast ones.** The two lines before this one are true with `HostProfile::exact_floats`, which the tests
+  use. The renderer does without: directed rounding is rounding to the nearest, and a program with any instruction that
+  flushes does so everywhere. In the programs of a race this halves the code.
 - **Offsets in storage buffers.** The start of a binding is the pointer rounded down to the host's alignment, and the
   program adds the rest.
 
@@ -199,7 +202,7 @@ them.
 asked for branch tables, and for handles when `texture_in` is not answered. Every answer belongs to the key of a stored translation. `attribute` and `target`
 have to match the formats of the pipeline.
 
-**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
+**`HostProfile`.** What is used today is `subgroup32`, `formatless_reads`, the three float controls, `exact_floats`, `storage_alignment` and `meshes_by_address`. The others may stay at their defaults.
 
 **Task and mesh programs** need `VK_EXT_mesh_shader` with `taskShader` and `meshShader`, and SPIR-V 1.4, so Vulkan 1.2 or `VK_KHR_spirv_1_4`.
 
