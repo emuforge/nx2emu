@@ -244,7 +244,8 @@ impl Cache {
 
     /// Adds code to one of the two parts.
     fn put(&self, state: &mut State, part: usize, code: &[u8]) -> usize {
-        assert!(code.len() <= LONGEST_CODE && self.has_room(state));
+        let end = [self.half(), self.size][part];
+        assert!(code.len() <= LONGEST_CODE && state.used[part] + code.len() <= end);
         // SAFETY: there is room behind what is used, and no core runs there.
         let at = unsafe {
             let at = self.memory.add(state.used[part]);
