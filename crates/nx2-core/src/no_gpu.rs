@@ -104,7 +104,7 @@ impl GpuPort for NoGpu {
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool) {
         self.change(space, |space| space.unmap(at, size, sparse));
     }
-    fn remap_tile(&self, _: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>) {
+    fn remap_tile(&self, _: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>, _: bool) {
         self.device_ranges.unmap(device, size);
         let mut at = device;
         for (memory, length) in pieces {

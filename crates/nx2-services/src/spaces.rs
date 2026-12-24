@@ -13,7 +13,7 @@ use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::{GpuVa, PAddr, ResultCode, VAddr};
 
 use crate::saves::lock;
-use crate::sparse::{Released, Source, SparseMemory};
+use crate::sparse::{Released, Source, SparseMemory, TileRequest};
 
 /// Graphics addresses that a game may use.
 pub(crate) const FIRST: u64 = 0x800_0000;
@@ -62,7 +62,7 @@ type Maps = BTreeMap<u64, Map>;
 #[derive(Clone, Copy)]
 struct Region {
     end: u64,
-    /// `m_gpu_only_ranges`: it was made without the sparse flag, and the game's tiles are kept out of it.
+    /// `m_gpu_only_ranges`: it was made without the sparse flag, and most tiles of the game are kept out of it.
     gpu_only: bool,
     /// Its range of device addresses, if there was room for one.
     device: Option<u64>,
@@ -159,9 +159,11 @@ fn remap(
     (start, region): (u64, Region),
     part: &Range<u64>,
     pieces: Vec<(PAddr, u64)>,
+    publish: bool,
 ) {
     if let Some(device) = region.device {
-        gpu.remap_tile(id, device + (part.start - start), part.end - part.start, pieces);
+        let device = device + (part.start - start);
+        gpu.remap_tile(id, device, part.end - part.start, pieces, publish);
     }
 }
 
@@ -331,7 +333,7 @@ impl Spaces {
             // Lichii leaves tiles where they are, over pages that are free then. Here they read as zero.
             for gone in take_memory(&mut space.tiles, handle) {
                 if let Some(region) = space.region_with(&gone) {
-                    remap(&*self.gpu, *id, region, &gone, Vec::new());
+                    remap(&*self.gpu, *id, region, &gone, Vec::new(), false);
                 }
             }
         }
@@ -372,9 +374,9 @@ impl Spaces {
         &self,
         number: u32,
         (first, last): (u64, u64),
-        handle: u32,
-        (offset, kind): (u64, u8),
+        request: &TileRequest,
     ) -> Result<(), ResultCode> {
+        let &TileRequest { memory: handle, offset, kind, .. } = request;
         let range = graphics_pages(first, last)?;
         let mut state = lock(&self.state);
         let (id, space) = state.space(number)?;
@@ -382,7 +384,8 @@ impl Spaces {
             drop(state);
             return self.map(number, (first, last), handle, (offset, kind));
         };
-        if region.gpu_only {
+        let publish = self.sparse.is_published(id, &range);
+        if region.gpu_only && !publish && !self.sparse.is_whole_map(id, &range, request) {
             // `ApplyGpuOnlyRequest`: the texture cache reads an image's memory in full
             // when it uploads it, which makes the game's pages behind it resident on the host, while
             // unwritten blocks read as zero for free.
@@ -392,12 +395,12 @@ impl Spaces {
         let (_, space) = state.space(number)?;
         let Released { blocks, backings } = self.sparse.map_tiles(id, &range);
         for (device, size) in blocks {
-            self.gpu.remap_tile(id, device, size, Vec::new());
+            self.gpu.remap_tile(id, device, size, Vec::new(), false);
         }
         self.sparse.free_backings(id, backings);
         cut(&mut space.tiles, &range);
         space.tiles.insert(range.start, Map { end: range.end, memory: handle, offset });
-        remap(&*self.gpu, id, (start, region), &range, parts);
+        remap(&*self.gpu, id, (start, region), &range, parts, publish);
         Ok(())
     }
 
@@ -420,11 +423,12 @@ impl Spaces {
             drop(state);
             return self.unmap(number, (first, last));
         };
-        // `DropGpuOnlyTiles`: there are none in a region without the sparse flag.
-        if !region.gpu_only {
+        let publish = self.sparse.is_published(id, &range);
+        // `DropGpuOnlyTiles`: there are none in a region without the sparse flag that is not published.
+        if !region.gpu_only || publish {
             self.sparse.unmap_tiles(id, &range);
             cut(&mut space.tiles, &range);
-            remap(&*self.gpu, id, (start, region), &range, Vec::new());
+            remap(&*self.gpu, id, (start, region), &range, Vec::new(), publish);
         }
         Ok(())
     }
