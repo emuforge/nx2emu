@@ -29,6 +29,7 @@ pub mod vk_render_pass_cache;
 pub mod vk_resource_pool;
 pub mod vk_scheduler;
 pub mod vk_shader_cache_v2;
+pub mod vk_shader_util;
 pub mod vk_staging_buffer_pool;
 pub mod vk_state_tracker;
 pub mod vk_texture_cache;

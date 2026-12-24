@@ -30,6 +30,7 @@ use crate::renderer_vulkan::maxwell_to_vk::{self, FormatInfo};
 use crate::renderer_vulkan::vk_compute_pass::{
     ASTCDecoderPass, AstcBcPass, BcEncoderPass, BlockLinearSwizzle2DPass,
     BlockLinearUnswizzle2DPass, BlockLinearUnswizzle3DPass, DepthStencilPackPass,
+    transcode_astc_batches,
 };
 use crate::renderer_vulkan::vk_depth_stencil_download::{
     D24S8DownloadPlanes, append_d24s8_download_scatter, split_d24s8_download,
@@ -1690,7 +1691,8 @@ pub struct ResolveShadow {
     pub extent: vk::Extent2D,
     pub layers: u32,
     pub aspect_mask: vk::ImageAspectFlags,
-    pub up_to_date: bool,
+    /// Shared with the framebuffers that resolve into it, which have no pointer to the runtime.
+    pub up_to_date: Arc<AtomicBool>,
 }
 
 /// Temporary decode images, reusable once the GPU is past `tick` (or in flight via barrier).
@@ -1859,10 +1861,23 @@ pub struct TextureCacheRuntime {
     format_view_caps: HashMap<vk::Format, u8>,
 }
 
+/// The runtime with what it stores references to in C++, for the texture cache.
+pub struct Runtime<'a> {
+    pub this: &'a mut TextureCacheRuntime,
+    pub scheduler: &'a mut Scheduler,
+    pub state_tracker: &'a mut StateTracker,
+    pub memory_allocator: &'a MemoryAllocator,
+    pub staging_pool: &'a mut StagingBufferPool,
+    pub blit_image: &'a mut BlitImageHelper,
+    pub render_pass_cache: &'a mut RenderPassCache,
+    pub descriptor_pool: &'a mut DescriptorPool,
+    pub compute_pass_descriptor_queue: &'a mut ComputePassDescriptorQueue,
+}
+
 impl TextureCacheRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        device: Arc<Device>,
+        device: &Arc<Device>,
         scheduler: &mut Scheduler,
         memory_allocator: &MemoryAllocator,
         staging_buffer_pool: &mut StagingBufferPool,
@@ -1872,7 +1887,7 @@ impl TextureCacheRuntime {
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
     ) -> Self {
         // Before anything below reads astc_recompression (passes, view formats).
-        use_bc3_for_switch2_on_small_cards(&device);
+        use_bc3_for_switch2_on_small_cards(device);
         let transient_pools = Arc::new(Mutex::new(TransientPools::default()));
         // Weak, so that the pools' images go with the runtime, where C++ takes the callback back in the destructor.
         let reclaimed = Arc::downgrade(&transient_pools);
@@ -1880,7 +1895,7 @@ impl TextureCacheRuntime {
             reclaimed.upgrade().is_some_and(|pools| reclaim_transient_images(&pools))
         })));
         let mut runtime = Self {
-            device: Arc::clone(&device),
+            device: Arc::clone(device),
             fallback_sampler: SamplerBinding::default(),
             depth_stencil_pack_pass: None,
             astc_decoder_pass: None,
@@ -1910,7 +1925,7 @@ impl TextureCacheRuntime {
             || !device.is_optimal_astc_supported()
         {
             runtime.astc_decoder_pass = Some(ASTCDecoderPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_buffer_pool,
@@ -1919,14 +1934,14 @@ impl TextureCacheRuntime {
             ));
             if settings::get_astc_recompression() != AstcRecompression::Uncompressed {
                 runtime.bc_encoder_pass = Some(BcEncoderPass::new(
-                    Arc::clone(&device),
+                    Arc::clone(device),
                     scheduler,
                     descriptor_pool,
                     compute_pass_descriptor_queue,
                 ));
                 if getenv("EDEN_NX2_ASTC_FUSED").as_deref() == Some("1") {
                     runtime.astc_bc_pass = Some(AstcBcPass::new(
-                        Arc::clone(&device),
+                        Arc::clone(device),
                         scheduler,
                         descriptor_pool,
                         compute_pass_descriptor_queue,
@@ -1949,7 +1964,7 @@ impl TextureCacheRuntime {
             for &view_format in &surface::PIXEL_FORMATS[..MAX_PIXEL_FORMAT] {
                 if is_view_compatible(image_format, view_format, false, true) {
                     let view_info = maxwell_to_vk::surface_format(
-                        &device,
+                        device,
                         FormatType::Optimal,
                         true,
                         view_format,
@@ -1969,7 +1984,7 @@ impl TextureCacheRuntime {
             // own sRGB view broke VUID-VkImageViewCreateInfo-image-12397 (formerly 01762). The image's format goes in
             // too. Native formats keep sRGB in the image format and add nothing.
             let image_vk_format =
-                maxwell_to_vk::surface_format(&device, FormatType::Optimal, false, image_format)
+                maxwell_to_vk::surface_format(device, FormatType::Optimal, false, image_format)
                     .format;
             if !view_formats.contains(&image_vk_format) {
                 view_formats.push(image_vk_format);
@@ -1984,13 +1999,13 @@ impl TextureCacheRuntime {
             && max_wg_size[1] >= 8
         {
             runtime.bl2d_unswizzle_pass = Some(BlockLinearUnswizzle2DPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 compute_pass_descriptor_queue,
             ));
             runtime.bl2d_swizzle_pass = Some(BlockLinearSwizzle2DPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 compute_pass_descriptor_queue,
@@ -1998,7 +2013,7 @@ impl TextureCacheRuntime {
         }
         if settings::values.gpu_unswizzle_enabled {
             runtime.bl3d_unswizzle_pass = Some(BlockLinearUnswizzle3DPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_buffer_pool,
@@ -2012,8 +2027,8 @@ impl TextureCacheRuntime {
         self.transient_pools.lock().expect("transient_pool_mutex")
     }
 
-    pub fn finish(&self, scheduler: &mut Scheduler) {
-        scheduler.finish();
+    pub fn finish(&self, scheduler: &mut Scheduler, state_tracker: &mut StateTracker) {
+        scheduler.finish(state_tracker);
     }
 
     pub fn upload_staging_buffer(
@@ -2201,7 +2216,9 @@ impl TextureCacheRuntime {
             shadow_usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
         if shadow.image.is_some() {
+            let up_to_date = Arc::clone(&shadow.up_to_date);
             self.pending_resolve_shadows.push((scheduler.current_tick(), std::mem::take(shadow)));
+            shadow.up_to_date = up_to_date;
         }
         shadow.image = memory_allocator
             .create_image(
@@ -2241,7 +2258,7 @@ impl TextureCacheRuntime {
         shadow.extent = extent;
         shadow.layers = layers;
         shadow.aspect_mask = aspect_mask;
-        shadow.up_to_date = false;
+        shadow.up_to_date.store(false, Ordering::Relaxed);
         *shadow.view
     }
 
@@ -2249,18 +2266,18 @@ impl TextureCacheRuntime {
     pub fn get_valid_resolve_shadow(&self, msaa_image: vk::Image) -> Option<&ResolveShadow> {
         self.resolve_shadows
             .get(&msaa_image)
-            .filter(|shadow| shadow.up_to_date && shadow.image.is_some())
+            .filter(|shadow| shadow.up_to_date.load(Ordering::Relaxed) && shadow.image.is_some())
     }
 
-    pub fn mark_resolve_shadow_up_to_date(&mut self, msaa_image: vk::Image) {
-        if let Some(shadow) = self.resolve_shadows.get_mut(&msaa_image) {
-            shadow.up_to_date = true;
+    pub fn mark_resolve_shadow_up_to_date(&self, msaa_image: vk::Image) {
+        if let Some(shadow) = self.resolve_shadows.get(&msaa_image) {
+            shadow.up_to_date.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn invalidate_resolve_shadow(&mut self, msaa_image: vk::Image) {
         if let Some(shadow) = self.resolve_shadows.get_mut(&msaa_image) {
-            shadow.up_to_date = false;
+            shadow.up_to_date.store(false, Ordering::Relaxed);
         }
     }
 
@@ -4457,6 +4474,7 @@ impl TextureCacheRuntime {
             }
             return self.astc_decoder_pass.as_mut().expect("astc_decoder_pass").assemble(
                 scheduler,
+                state_tracker,
                 compute_pass_descriptor_queue,
                 image,
                 map,
@@ -4494,6 +4512,7 @@ impl TextureCacheRuntime {
     pub fn accelerate_image_upload_layers(
         &mut self,
         scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         image: &mut Image,
         map: &StagingBufferRef,
@@ -4502,6 +4521,7 @@ impl TextureCacheRuntime {
     ) {
         self.astc_decoder_pass.as_mut().expect("astc_decoder_pass").assemble_layers(
             scheduler,
+            state_tracker,
             compute_pass_descriptor_queue,
             image,
             map,
@@ -5130,6 +5150,7 @@ impl TextureCacheRuntime {
         // texture's levels are decoded and encoded.
         transcode_astc_batches(
             scheduler,
+            state_tracker,
             compute_pass_descriptor_queue,
             self.astc_decoder_pass.as_mut().expect("astc_decoder_pass"),
             self.bc_encoder_pass.as_mut().expect("bc_encoder_pass"),
@@ -5494,6 +5515,8 @@ pub struct Framebuffer {
     is_rescaled: bool,
     misses_attachment: bool,
     resolve_shadow_images: [vk::Image; 9],
+    /// `ResolveShadow::up_to_date` of each: C++ finds them through a pointer to the runtime.
+    resolve_shadow_flags: Vec<Arc<AtomicBool>>,
     num_resolve_shadows: u32,
     render_pass_key: RenderPassKey,
     discard_msaa_color: bool,
@@ -5579,6 +5602,7 @@ impl Framebuffer {
             is_rescaled: false,
             misses_attachment: false,
             resolve_shadow_images: [vk::Image::null(); 9],
+            resolve_shadow_flags: Vec::new(),
             num_resolve_shadows: 0,
             render_pass_key: Self::empty_render_pass_key(),
             discard_msaa_color: false,
@@ -5736,6 +5760,8 @@ impl Framebuffer {
                     vk::ImageAspectFlags::COLOR,
                 ));
                 self.resolve_shadow_images[self.num_resolve_shadows as usize] = msaa_image;
+                self.resolve_shadow_flags
+                    .push(Arc::clone(&runtime.resolve_shadows[&msaa_image].up_to_date));
                 self.num_resolve_shadows += 1;
             }
         }
@@ -5758,6 +5784,8 @@ impl Framebuffer {
                 depth_aspect_mask,
             ));
             self.resolve_shadow_images[self.num_resolve_shadows as usize] = depth_image;
+            self.resolve_shadow_flags
+                .push(Arc::clone(&runtime.resolve_shadows[&depth_image].up_to_date));
             self.num_resolve_shadows += 1;
         }
         self.render_pass_key = renderpass_key;
@@ -5884,9 +5912,9 @@ impl Framebuffer {
     }
 
     /// Records that a render pass has begun, so its resolve attachments will hold valid contents once it ends.
-    pub fn mark_resolve_shadows_up_to_date(&self, runtime: &mut TextureCacheRuntime) {
-        for index in 0..self.num_resolve_shadows as usize {
-            runtime.mark_resolve_shadow_up_to_date(self.resolve_shadow_images[index]);
+    pub fn mark_resolve_shadows_up_to_date(&self) {
+        for up_to_date in &self.resolve_shadow_flags {
+            up_to_date.store(true, Ordering::Relaxed);
         }
     }
 
@@ -6094,8 +6122,8 @@ impl Image {
 
     /// `Image(const VideoCommon::NullImageParams&)`.
     #[must_use]
-    pub fn new_null(params: &NullImageParams) -> Self {
-        Self::empty(ImageBase::new_null(params), None)
+    pub fn new_null(_params: &NullImageParams) -> Self {
+        Self::empty(ImageBase::null(), None)
     }
 
     #[must_use]
@@ -8585,10 +8613,10 @@ impl ImageView {
         runtime: &TextureCacheRuntime,
         scheduler: &mut Scheduler,
         memory_allocator: &MemoryAllocator,
-        params: &NullImageViewParams,
+        _params: &NullImageViewParams,
     ) -> Self {
         let device = Arc::clone(&runtime.device);
-        let mut view = Self::empty(ImageViewBase::new_null(params), Some(Arc::clone(&device)));
+        let mut view = Self::empty(ImageViewBase::null(), Some(Arc::clone(&device)));
         view.init_sampler_variant_mask();
         if device.has_null_descriptor() {
             return view;
