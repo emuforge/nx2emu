@@ -324,6 +324,14 @@ impl AddressSpace {
         let memory = &self.0.memory;
         // This can wait for the renderer, so nothing is held yet.
         memory.tracker().before_guest_access(physical);
+        // Cores that wait for a lock try again and again. While it is taken they write nothing, and need no version, for
+        // which the one that has the lock would have to wait. A read of 16 bytes can be in two parts.
+        if size_of::<T>() <= 8 {
+            let found = memory.shared().load::<T>(physical.0);
+            if found != expected {
+                return Ok(Some(found));
+            }
+        }
         let Some(mut held) = hold(memory.monitor(), physical) else { return Ok(None) };
         let found = memory.shared().compare_exchange(physical.0, expected, new);
         if found == expected {
