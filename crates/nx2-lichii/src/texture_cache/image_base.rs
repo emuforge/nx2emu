@@ -417,8 +417,7 @@ fn level_mask(range: &SubresourceRange) -> u32 {
 /// Records a shader's storage write through `range`, given the levels written before it: a write
 /// over every layer adds its levels, a partial one keeps what the other layers held.
 pub fn note_storage_write(image: &mut ImageBase, levels_before: u32, range: &SubresourceRange) {
-    let every_layer =
-        range.base.layer == 0 && range.extent.layers >= image.info.resources.layers;
+    let every_layer = range.base.layer == 0 && range.extent.layers >= image.info.resources.layers;
     image.storage_written_levels = levels_before | if every_layer { level_mask(range) } else { 0 };
 }
 
@@ -497,7 +496,8 @@ pub fn add_image_alias(
         let lhs_layers = if is_lhs_3d { 1 } else { lhs.info.resources.layers - base.layer };
         let rhs_layers = if is_rhs_3d { 1 } else { rhs.info.resources.layers };
         let num_layers = lhs_layers.min(rhs_layers);
-        let lhs_subresource = SubresourceLayers { base_level: mip_level, base_layer: 0, num_layers };
+        let lhs_subresource =
+            SubresourceLayers { base_level: mip_level, base_layer: 0, num_layers };
         let rhs_subresource = SubresourceLayers {
             base_level: base.level + mip_level,
             base_layer: if is_rhs_3d { 0 } else { base.layer },

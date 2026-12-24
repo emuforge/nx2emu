@@ -50,7 +50,8 @@ impl UnswizzleWorker {
         }
         let stride =
             align_up_log2(width, stride_alignment as usize) as usize * bytes_per_pixel as usize;
-        let band_bytes = stride.div_ceil(GOB_SIZE_X as usize) * ((GOB_SIZE as usize) << block_height);
+        let band_bytes =
+            stride.div_ceil(GOB_SIZE_X as usize) * ((GOB_SIZE as usize) << block_height);
         let guest_bytes = div_ceil(height, band_rows) as usize * band_bytes;
         if guest_bytes > 32 * 1024 * 1024
             || guest_bytes > 2 * host_bytes

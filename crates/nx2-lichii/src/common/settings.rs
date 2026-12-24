@@ -128,7 +128,8 @@ pub const fn reactive_flushing() -> bool {
 const ASTC_RECOMPRESSION: AstcRecompression = AstcRecompression::Bc3;
 
 /// 0 without an override, else the value plus one.
-static ASTC_RECOMPRESSION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ASTC_RECOMPRESSION_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 /// The ASTC recompression in effect: astc_recompression, unless the renderer picked another one
 pub fn get_astc_recompression() -> AstcRecompression {

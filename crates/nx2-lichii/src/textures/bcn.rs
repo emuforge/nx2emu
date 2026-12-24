@@ -454,21 +454,21 @@ mod stb_dxt {
     }
 
     pub static MIDPOINTS5: [f32; 32] = [
-        0.015686, 0.047059, 0.078431, 0.111765, 0.145098, 0.176471, 0.207843, 0.241176,
-        0.274510, 0.305882, 0.337255, 0.370588, 0.403922, 0.435294, 0.466667, 0.5,
-        0.533333, 0.564706, 0.596078, 0.629412, 0.662745, 0.694118, 0.725490, 0.758824,
-        0.792157, 0.823529, 0.854902, 0.888235, 0.921569, 0.952941, 0.984314, 1.0,
+        0.015686, 0.047059, 0.078431, 0.111765, 0.145098, 0.176471, 0.207843, 0.241176, 0.274510,
+        0.305882, 0.337255, 0.370588, 0.403922, 0.435294, 0.466667, 0.5, 0.533333, 0.564706,
+        0.596078, 0.629412, 0.662745, 0.694118, 0.725490, 0.758824, 0.792157, 0.823529, 0.854902,
+        0.888235, 0.921569, 0.952941, 0.984314, 1.0,
     ];
 
     pub static MIDPOINTS6: [f32; 64] = [
-        0.007843, 0.023529, 0.039216, 0.054902, 0.070588, 0.086275, 0.101961, 0.117647,
-        0.133333, 0.149020, 0.164706, 0.180392, 0.196078, 0.211765, 0.227451, 0.245098,
-        0.262745, 0.278431, 0.294118, 0.309804, 0.325490, 0.341176, 0.356863, 0.372549,
-        0.388235, 0.403922, 0.419608, 0.435294, 0.450980, 0.466667, 0.482353, 0.500000,
-        0.517647, 0.533333, 0.549020, 0.564706, 0.580392, 0.596078, 0.611765, 0.627451,
-        0.643137, 0.658824, 0.674510, 0.690196, 0.705882, 0.721569, 0.737255, 0.754902,
-        0.772549, 0.788235, 0.803922, 0.819608, 0.835294, 0.850980, 0.866667, 0.882353,
-        0.898039, 0.913725, 0.929412, 0.945098, 0.960784, 0.976471, 0.992157, 1.0,
+        0.007843, 0.023529, 0.039216, 0.054902, 0.070588, 0.086275, 0.101961, 0.117647, 0.133333,
+        0.149020, 0.164706, 0.180392, 0.196078, 0.211765, 0.227451, 0.245098, 0.262745, 0.278431,
+        0.294118, 0.309804, 0.325490, 0.341176, 0.356863, 0.372549, 0.388235, 0.403922, 0.419608,
+        0.435294, 0.450980, 0.466667, 0.482353, 0.500000, 0.517647, 0.533333, 0.549020, 0.564706,
+        0.580392, 0.596078, 0.611765, 0.627451, 0.643137, 0.658824, 0.674510, 0.690196, 0.705882,
+        0.721569, 0.737255, 0.754902, 0.772549, 0.788235, 0.803922, 0.819608, 0.835294, 0.850980,
+        0.866667, 0.882353, 0.898039, 0.913725, 0.929412, 0.945098, 0.960784, 0.976471, 0.992157,
+        1.0,
     ];
 
     fn saturate(x: f32) -> f32 {
@@ -757,8 +757,10 @@ mod fast_bc {
             }
             let mut block = [0u8; 8];
             stb_compress_bc1_block(&mut block, &pixels, false, STB_DXT_NORMAL);
-            let mut ends =
-                [u16::from_le_bytes([block[0], block[1]]), u16::from_le_bytes([block[2], block[3]])];
+            let mut ends = [
+                u16::from_le_bytes([block[0], block[1]]),
+                u16::from_le_bytes([block[2], block[3]]),
+            ];
             if block[4] == 0xFF {
                 // The encoder swapped them: index 3 instead of 2
                 ends.swap(0, 1);
@@ -926,8 +928,10 @@ mod fast_bc {
         let dots = block.dots(x, y, z);
         // The first pixel wins a tie.
         let find = |value: __m128i| {
-            let a = _mm_packs_epi32(_mm_cmpeq_epi32(dots[0], value), _mm_cmpeq_epi32(dots[1], value));
-            let b = _mm_packs_epi32(_mm_cmpeq_epi32(dots[2], value), _mm_cmpeq_epi32(dots[3], value));
+            let a =
+                _mm_packs_epi32(_mm_cmpeq_epi32(dots[0], value), _mm_cmpeq_epi32(dots[1], value));
+            let b =
+                _mm_packs_epi32(_mm_cmpeq_epi32(dots[2], value), _mm_cmpeq_epi32(dots[3], value));
             (_mm_movemask_epi8(_mm_packs_epi16(a, b)) as u32).trailing_zeros() as usize
         };
         let smallest = horizontal_min(_mm_min_epi32(
@@ -1112,10 +1116,8 @@ mod fast_bc {
             // SAFETY: `row` has 16 bytes.
             rows[i] = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
         }
-        let mut low =
-            _mm_min_epu8(_mm_min_epu8(rows[0], rows[1]), _mm_min_epu8(rows[2], rows[3]));
-        let mut high =
-            _mm_max_epu8(_mm_max_epu8(rows[0], rows[1]), _mm_max_epu8(rows[2], rows[3]));
+        let mut low = _mm_min_epu8(_mm_min_epu8(rows[0], rows[1]), _mm_min_epu8(rows[2], rows[3]));
+        let mut high = _mm_max_epu8(_mm_max_epu8(rows[0], rows[1]), _mm_max_epu8(rows[2], rows[3]));
         low = _mm_min_epu8(low, _mm_shuffle_epi32::<{ mm_shuffle(1, 0, 3, 2) }>(low));
         low = _mm_min_epu8(low, _mm_shuffle_epi32::<{ mm_shuffle(2, 3, 0, 1) }>(low));
         high = _mm_max_epu8(high, _mm_shuffle_epi32::<{ mm_shuffle(1, 0, 3, 2) }>(high));
@@ -1166,7 +1168,8 @@ fn compress_bcn<const BYTES_PER_BLOCK: usize, const THRESHOLD_ALPHA: bool>(
             let y = row * 4;
             let compress_row = move || {
                 for x in (0..width).step_by(4) {
-                    let block_output = &mut row_output[(x / 4) * BYTES_PER_BLOCK..][..BYTES_PER_BLOCK];
+                    let block_output =
+                        &mut row_output[(x / 4) * BYTES_PER_BLOCK..][..BYTES_PER_BLOCK];
                     #[cfg(target_arch = "x86_64")]
                     if width - x >= 4 && height - y >= 4 && is_x86_feature_detected!("sse4.1") {
                         let coord = (z * plane_dim + y * width + x) * BYTES_PER_PX;

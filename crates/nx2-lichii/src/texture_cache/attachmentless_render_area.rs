@@ -112,8 +112,5 @@ pub fn next_attachmentless_size(
     if targets_changed {
         return needed;
     }
-    Extent2D {
-        width: current.width.max(needed.width),
-        height: current.height.max(needed.height),
-    }
+    Extent2D { width: current.width.max(needed.width), height: current.height.max(needed.height) }
 }

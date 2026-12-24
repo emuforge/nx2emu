@@ -24,8 +24,8 @@ use crate::shader_cache::shader_cache_v2::records::{
     program_key_of, relower_program_record,
 };
 use crate::shader_environment::pipeline_cache_files::{
-    COMPATIBLE_VULKAN_PIPELINE_CACHE_VERSIONS, PIPELINE_CACHE_MAGIC,
-    VULKAN_PIPELINE_CACHE_VERSION, versioned_pipeline_cache_path,
+    COMPATIBLE_VULKAN_PIPELINE_CACHE_VERSIONS, PIPELINE_CACHE_MAGIC, VULKAN_PIPELINE_CACHE_VERSION,
+    versioned_pipeline_cache_path,
 };
 use crate::shader_environment::{
     NativeCodeReplacement, PipelineStream, check_compute_record, check_graphics_record,
@@ -696,8 +696,7 @@ pub fn relink_used_pipelines(
 
     for mut session in used_sessions(live).into_iter().take(usize::from(max_age)) {
         let graphics_changed = relink_session(&mut session.used.pipelines, &moved);
-        let compute_changed =
-            relink_session(&mut session.used.compute_pipelines, &moved_compute);
+        let compute_changed = relink_session(&mut session.used.compute_pipelines, &moved_compute);
         if graphics_changed || compute_changed {
             result.push(LogAppend {
                 kind: RecordKind::Used,

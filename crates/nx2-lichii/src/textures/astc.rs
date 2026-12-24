@@ -223,10 +223,7 @@ struct IntegerEncodedVector {
 
 impl IntegerEncodedVector {
     const fn new() -> Self {
-        Self {
-            values: [IntegerEncodedValue::new(IntegerEncoding::JustBits, 0); 256],
-            len: 0,
-        }
+        Self { values: [IntegerEncodedValue::new(IntegerEncoding::JustBits, 0); 256], len: 0 }
     }
     fn push_back(&mut self, value: IntegerEncodedValue) {
         self.values[self.len] = value;
@@ -2568,8 +2565,7 @@ mod fast_ldr {
             // 0, 1, 2 or 3: each mask that holds after the previous ones adds one.
             let m1 = _mm_and_si128(not0, not1);
             let m2 = _mm_and_si128(m1, not2);
-            let index =
-                _mm_sub_epi8(_mm_setzero_si128(), _mm_add_epi8(not0, _mm_add_epi8(m1, m2)));
+            let index = _mm_sub_epi8(_mm_setzero_si128(), _mm_add_epi8(not0, _mm_add_epi8(m1, m2)));
             store(&mut out[y * bw..], index);
             for i in 0..4 {
                 sums[i] = _mm_add_epi8(sums[i], steps[i]);
@@ -2594,8 +2590,7 @@ mod fast_ldr {
 
         // Endpoint modes. Bits between the endpoint values and the weights hold the plane
         // selector, then the rest of the endpoint modes.
-        const HDR_MODES: u32 =
-            (1 << 2) | (1 << 3) | (1 << 7) | (1 << 11) | (1 << 14) | (1 << 15);
+        const HDR_MODES: u32 = (1 << 2) | (1 << 3) | (1 << 7) | (1 << 11) | (1 << 14) | (1 << 15);
         let mut endpoint_modes = [0u32; 4];
         let mut start = 17u32;
         let mut count = 0u32;
@@ -2691,8 +2686,7 @@ mod fast_ldr {
             let full = usize::from(mode.width) == bw && usize::from(mode.height) == bh;
             // Infill reads up to one row and 16 bytes past the last row, with zero weight.
             let mut grid = [[0u8; 64 + 32]; 2];
-            let first: &mut [u8] =
-                if full && !mode.dual { &mut weights[0] } else { &mut grid[0] };
+            let first: &mut [u8] = if full && !mode.dual { &mut weights[0] } else { &mut grid[0] };
             let count = usize::from(mode.count);
             decode_values(
                 bits,
@@ -2904,11 +2898,8 @@ fn make_block_mode_infos() -> [BlockModeInfo; 2048] {
         info.void_extent_hdr = params.void_extent_hdr;
         info.error = params.error && !info.void_extent;
         info.dual_plane = params.dual_plane;
-        info.weight_bits = if info.error || info.void_extent {
-            0
-        } else {
-            params.get_packed_bit_size() as u16
-        };
+        info.weight_bits =
+            if info.error || info.void_extent { 0 } else { params.get_packed_bit_size() as u16 };
     }
     infos
 }

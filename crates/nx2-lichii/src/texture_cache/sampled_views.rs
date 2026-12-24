@@ -41,7 +41,6 @@ where
     Images::Output: Deref<Target = ImageBase>,
 {
     views.into_iter().any(|id| {
-        prepares_image(image_views, id)
-            && sampling_changes_image(&images[image_views[id].image_id])
+        prepares_image(image_views, id) && sampling_changes_image(&images[image_views[id].image_id])
     })
 }

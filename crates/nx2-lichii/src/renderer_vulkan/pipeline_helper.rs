@@ -34,7 +34,6 @@ use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCacheRuntime};
-use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
@@ -47,8 +46,9 @@ use crate::shader_environment::shader_info::{
     self, Descriptor, ImageFormat, Info, TextureDescriptor, num_descriptors,
 };
 use crate::surface::{self, PixelFormat};
-use crate::texture_cache::types::{ImageViewId, NULL_IMAGE_VIEW_ID, SamplerId};
 use crate::texture_cache::texture_cache_base::ImageViewInOut;
+use crate::texture_cache::texture_cache_base::TextureCache;
+use crate::texture_cache::types::{ImageViewId, NULL_IMAGE_VIEW_ID, SamplerId};
 use crate::vulkan_common::vulkan_device::{Device, descriptor_limits};
 use crate::vulkan_common::vulkan_memory_allocator::MemoryAllocator;
 use crate::vulkan_common::vulkan_wrapper as vkw;
@@ -284,7 +284,9 @@ pub unsafe fn write_descriptor_buffer(
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
                     vk::DescriptorDataEXT { p_combined_image_sampler: image }
                 }
-                vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT { p_storage_image: image },
+                vk::DescriptorType::STORAGE_IMAGE => {
+                    vk::DescriptorDataEXT { p_storage_image: image }
+                }
                 _ => continue,
             };
             let at = binding.offset + u64::from(index) * binding.stride;
@@ -461,8 +463,7 @@ impl DescriptorLayoutBuilder {
         if !use_push_descriptor && !use_descriptor_buffer && self.uses_update_after_bind_pool() {
             flags |= vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL;
         }
-        let binding_flags =
-            vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; self.bindings.len()];
+        let binding_flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; self.bindings.len()];
         let mut binding_flags_ci =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut ci =
@@ -620,8 +621,7 @@ impl DescriptorLayoutBuilder {
     }
 
     pub fn add(&mut self, info: &Info, stage: vk::ShaderStageFlags) {
-        self.is_compute |=
-            stage.contains(vk::ShaderStageFlags::COMPUTE) && !self.mesh_emulation;
+        self.is_compute |= stage.contains(vk::ShaderStageFlags::COMPUTE) && !self.mesh_emulation;
         self.uses_mesh |=
             stage.intersects(vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT);
 
@@ -889,8 +889,7 @@ fn resolve(
         && texture_cache.is_rescaling_view(texture_cache.get_image_view(image_view_id));
     // The fields of GetImageView and GetSampler, as a sampler makes its variant for the view.
     let image_view = &texture_cache.slot_image_views[image_view_id];
-    let sampler =
-        texture_cache.slot_samplers[sampler_id].handle_for(image_view, desc.is_depth);
+    let sampler = texture_cache.slot_samplers[sampler_id].handle_for(image_view, desc.is_depth);
     SampledEntry { view: vk_image_view, sampler, rescaled }
 }
 
@@ -1028,9 +1027,12 @@ fn push_array(
     }
     if !linked {
         pairs.clear();
-        pairs.extend(views.iter().zip(samplers).map(|(view, sampler)| {
-            u64::from(view.id.index) << 32 | u64::from(sampler.index)
-        }));
+        pairs.extend(
+            views
+                .iter()
+                .zip(samplers)
+                .map(|(view, sampler)| u64::from(view.id.index) << 32 | u64::from(sampler.index)),
+        );
         let bytes: Vec<u8> = pairs.iter().flat_map(|pair| pair.to_le_bytes()).collect();
         array_key = city_hash64(&bytes) ^ kind.wrapping_mul(GOLDEN);
         while kept_arrays
