@@ -67,7 +67,8 @@ impl Code {
             b"UUUU", b"TTTT", b"FFFF", b"TTUU", b"FFUU", b"TFUU", b"TUUU", b"FUUU", b"UUTT",
             b"UUTF", b"UUTU", b"UUFT", b"UUFF", b"UUFU", b"UUUT", b"UUUF",
         ];
-        let not = if predicate { b'F' } else { b'T' };
+        // T is left out when the predicate is true, and F when it is false.
+        let not = if predicate { b'T' } else { b'F' };
         let mode = MODES[self.mode as usize];
         (0..4).filter(|i| mode[*i] != not).map(|i| 1 << i).sum()
     }
@@ -363,7 +364,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_predicate_picks_operations_and_outputs() {
-        // UUTF: the first output when it is not zero, the second when it is.
+        // UUTF: the first output when it is zero, the second when it is not.
         let pick = Make {
             end: true,
             mode: 9,
@@ -371,8 +372,8 @@ pub(crate) mod tests {
             lanes: [(0, 24, 24, 24, 0x10), (0, 24, 24, 24, 0x20)],
             out: [(5, 5), (6, 6)],
         };
-        assert_eq!(call(&[pick, IDLE], &[1]).1, [(0x10, 0x10)]);
-        assert_eq!(call(&[pick, IDLE], &[0]).1, [(0x20, 0x20)]);
+        assert_eq!(call(&[pick, IDLE], &[0]).1, [(0x10, 0x10)]);
+        assert_eq!(call(&[pick, IDLE], &[1]).1, [(0x20, 0x20)]);
     }
 
     #[test]
