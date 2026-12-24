@@ -2,8 +2,8 @@
 //!
 //! Its numbers and meanings are Lichii's, mostly guesses.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nx2_gpu::Present;
 use nx2_kernel::ipc::{EventId, KernelCalls};
@@ -14,6 +14,7 @@ use crate::framework::{
 };
 use crate::graphics::{Graphics, Refresh, ZEROS};
 use crate::images::{Images, Releases, fence, words};
+use crate::saves::lock;
 use crate::spaces::codes;
 
 /// Events that a session has for what happens on the display.
@@ -22,12 +23,16 @@ const EVENTS: usize = 8;
 /// A bit for each buffer that a layer can have.
 const BUFFERS: u64 = 0x7fff;
 
+/// When pictures were shown: for each recorder the fence value of the last picture that names it, and the time in ticks.
+type Shown = Arc<Mutex<[(u32, Option<u64>); 15]>>;
+
 /// The display session.
 pub struct DisplaySession {
     number: u64,
     graphics: Graphics,
     images: Arc<Images>,
     releases: Option<Arc<Releases>>,
+    shown: Shown,
     refresh: Arc<Refresh>,
     events: [Option<EventId>; EVENTS],
     others: Vec<EventId>,
@@ -43,6 +48,7 @@ impl DisplaySession {
             graphics,
             images,
             releases: None,
+            shown: Shown::default(),
             refresh,
             events: [None; EVENTS],
             others: Vec::new(),
@@ -78,7 +84,7 @@ impl DisplaySession {
     }
 
     /// Shows an image. The words that are read are the image (3), the part of it that was drawn (5), flags (6), for how many
-    /// refreshes and at which rate (10), what times to note (16), and the fence of the drawing (20 and 22). The answer has
+    /// refreshes and at which rate (10), a recorder for the time when it is shown, counted from 1 (16), and the fence of the drawing (20 and 22). The answer has
     /// the buffers that the game may take, and the fence that is reached when this one is free again.
     fn present(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<23>(call)?;
@@ -89,11 +95,11 @@ impl DisplaySession {
             return Err(codes::NOT_MAPPED.into());
         };
         layer.flip_y = words[6] & FLIP != 0;
-        for (what, value) in [
-            ("other flags than to be flipped", words[6] & !FLIP),
-            ("a wish for the times of its steps", words[16] & 0xf),
+        for (what, there) in [
+            ("other flags than to be flipped", words[6] & !FLIP != 0),
+            ("another rate than 60 Hz", !matches!(words[10] & 0xffff, 0 | 60)),
         ] {
-            if value != 0 {
+            if there {
                 call.journal.once(format!("a present has {what}, which does nothing yet"));
             }
         }
@@ -103,6 +109,11 @@ impl DisplaySession {
             None => self.releases.insert(Releases::new(gpu.syncpoints())?),
         };
         let (free, released) = releases.next();
+        let recorder = (words[16] & 0xf).checked_sub(1).map(|recorder| recorder as usize);
+        if let Some(recorder) = recorder {
+            lock(&self.shown)[recorder] = (free.value, None);
+        }
+        let times = self.shown.clone();
         gpu.present(Present {
             layers: vec![layer],
             fences: fence(words[20], words[22]).into_iter().collect(),
@@ -111,9 +122,34 @@ impl DisplaySession {
                 drop(hold);
                 released();
             }),
-            shown: Box::new(|_| ()),
+            shown: Box::new(move |ticks| {
+                if let Some(recorder) = recorder {
+                    let (picture, time) = &mut lock(&times)[recorder];
+                    if *picture == free.value {
+                        *time = Some(ticks);
+                    }
+                }
+            }),
         });
         Out::new().u64(BUFFERS).u32(!free.id).u32(0).u32(free.value).u32(0).reply()
+    }
+
+    /// The times of the picture that a recorder (3) was given to, for each step in a set of bits (4), and at most so many (6).
+    /// The answer is how many bytes they have, and 1 while there are none.
+    ///
+    /// All five steps have the time when the picture was shown, as in Lichii. It is a guess for all but that one.
+    fn times(&mut self, call: &mut Call<'_>) -> Answer {
+        const STEPS: u32 = 0x1f;
+        let words = words::<8>(call)?;
+        let recorder = usize::try_from(words[3]).ok();
+        let time = recorder.and_then(|n| lock(&self.shown).get(n).copied());
+        let (_, Some(ticks)) = time.ok_or(results::UNKNOWN)? else {
+            return Out::new().u64(0).u32(1).reply();
+        };
+        let most = usize::try_from(u64::from(words[6]) | u64::from(words[7]) << 32);
+        let count = ((words[4] & STEPS).count_ones() as usize).min(most.unwrap_or(usize::MAX));
+        let count = call.write_items(0, &vec![ticks.to_le_bytes(); count])?;
+        Out::new().u64(count as u64 * 8).u32(0).reply()
     }
 
     /// A buffer that the game took and does not show. It is free at once.
@@ -184,7 +220,7 @@ impl Interface for DisplaySession {
         real(31, "AcquireNativeEvent", 4, 0, Self::native_event),
         real(32, "DuplicateNativeEvent", 4, 0, Self::native_event),
         guess(51, "Unknown51", 0, ZEROS, Self::unknown),
-        named(53, "GetRecordedTimestamps"),
+        guess(53, "GetRecordedTimestamps", 32, 12, Self::times),
         guess(101, "Unknown101", 0, ZEROS, Self::unknown),
         named(102, "Unknown102"),
         fixed(103, "QueryDisplayRefreshRate", 8, 8, Self::refresh_rate),
@@ -264,6 +300,7 @@ mod tests {
         display.gives(kernel, 212, &[0; 8], &[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);
         display.gives(kernel, 103, b"default\0", &[1, 0, 0, 0, 0, 0, 0, 0]);
         display.gives(kernel, 104, b"default\0", &[1, 0, 0, 0, 0, 0, 0, 0, 44, 1, 0, 0]);
+        display.gives(kernel, 53, &[0; 32], &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
         display.gives(kernel, 105, b"default\0", &[200, 0, 0, 0]);
         let mut free = [0; 24];
         free[..2].fill(0xff);

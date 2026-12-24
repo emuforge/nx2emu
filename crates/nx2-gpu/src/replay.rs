@@ -194,6 +194,7 @@ impl Replay {
                     ));
                 }
                 shared.memory.physical.copy_in(PAddr(physical), blob);
+                shared.renderer.invalidate(PAddr(physical), size);
                 10
             }
             Record::SnapshotEnd => {
