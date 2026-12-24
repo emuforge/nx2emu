@@ -382,6 +382,15 @@ impl Recorder {
 
     /// Hands in what is recorded.
     pub fn submit(&mut self) -> Result<(), Error> {
+        self.submit_with(None, None)
+    }
+
+    /// The same, for copies that wait for `before` and that `after` is signalled behind.
+    pub fn submit_with(
+        &mut self,
+        before: Option<vk::Semaphore>,
+        after: Option<vk::Semaphore>,
+    ) -> Result<(), Error> {
         if let Some(failure) = self.gpu.failure() {
             return Err(failure.clone());
         }
@@ -392,11 +401,18 @@ impl Recorder {
             // SAFETY: the commands are being recorded, and no rendering is open.
             unsafe { self.gpu.device.end_command_buffer(commands) }.named("vkEndCommandBuffer")?;
             let commands_info = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.timeline)
-                .value(self.next)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let at = |semaphore, stages| {
+                vk::SemaphoreSubmitInfo::default().semaphore(semaphore).stage_mask(stages)
+            };
+            let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+            let mut signals = vec![at(self.timeline, all).value(self.next)];
+            signals.extend(after.map(|after| at(after, all)));
+            let waits: Vec<_> = before
+                .map(|before| at(before, vk::PipelineStageFlags2::COPY))
+                .into_iter()
+                .collect();
             let submit = [vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
                 .command_buffer_infos(&commands_info)
                 .signal_semaphore_infos(&signals)];
             // SAFETY: the queue is used behind the renderer's lock only. What the commands use is kept until `next`.

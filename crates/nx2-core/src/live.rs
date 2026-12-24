@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
-use nx2_gpu::{Frame, Renderer};
-use nx2_vk::VulkanRenderer;
+use nx2_gpu::Frame;
+use nx2_vk::{Pictures, Shared, VulkanRenderer};
 
 use crate::{Card, Drawing, Machine, Options, Stopped, Title, Watcher, hid};
 
@@ -22,18 +22,20 @@ pub struct Start {
 
 /// The console. It is turned off when this goes.
 pub struct Live {
-    shared: Arc<Shared>,
+    shared: Arc<Common>,
     pads: hid::Pads,
     machine: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
-struct Shared {
+struct Common {
     /// Set to have the machine come back from the game.
     stop: AtomicBool,
     wish: Mutex<Wish>,
     changed: Condvar,
-    picture: Mutex<Option<Frame>>,
+    pictures: OnceLock<Pictures>,
+    /// There is a picture that nobody has read yet.
+    new: AtomicBool,
     ended: Mutex<Option<String>>,
 }
 
@@ -50,22 +52,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps the newest picture.
-struct Newest(Arc<Shared>, Arc<dyn Fn() + Send + Sync>);
+/// Says that there is a picture.
+struct Newest(Arc<Common>, Arc<dyn Fn() + Send + Sync>);
 
 impl Watcher for Newest {
-    fn shown(&mut self, renderer: &mut VulkanRenderer) {
-        if let Some(frame) = renderer.read_frame() {
-            *lock(&self.0.picture) = Some(frame);
-            (self.1)();
-        }
+    fn started(&mut self, renderer: &VulkanRenderer) {
+        // There is one renderer for a console.
+        let _ = self.0.pictures.set(renderer.pictures());
+    }
+    fn shown(&mut self, _: &mut VulkanRenderer) {
+        self.0.new.store(true, Ordering::Release);
+        (self.1)();
     }
 }
 
 impl Live {
     /// Turns the console on with a game. It is paused until [`Live::run`].
     pub fn start(title: &Title, start: Start) -> Result<Self, String> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Common::default());
         let log = Arc::new(|line: &str| eprintln!("{line}"));
         let newest = Box::new(Newest(shared.clone(), start.on_picture));
         let mut machine = Machine::load(
@@ -126,10 +130,28 @@ impl Live {
         &self.pads
     }
 
-    /// The newest picture, when there is one since the last call.
+    /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws
+    /// with the same.
+    #[must_use]
+    pub fn uuids(&self) -> Option<[[u8; 16]; 2]> {
+        self.shared.pictures.get()?.uuids()
+    }
+
+    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`].
+    pub fn shared(&self) -> Result<Shared, String> {
+        match self.shared.pictures.get() {
+            Some(pictures) => pictures.shared().map_err(|why| why.to_string()),
+            None => Ok(Shared::default()),
+        }
+    }
+
+    /// The newest picture through memory, when there is one since the last call.
     #[must_use]
     pub fn picture(&self) -> Option<Frame> {
-        lock(&self.shared.picture).take()
+        self.shared
+            .new
+            .swap(false, Ordering::Acquire)
+            .then(|| self.shared.pictures.get()?.read())?
     }
 
     /// Why the game ended, once it has.

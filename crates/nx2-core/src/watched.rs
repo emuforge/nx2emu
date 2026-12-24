@@ -8,6 +8,8 @@ use nx2_vk::VulkanRenderer;
 
 /// Told about a renderer. All calls come on the front end's thread.
 pub trait Watcher: Send {
+    /// Before anything is drawn.
+    fn started(&mut self, _renderer: &VulkanRenderer) {}
     /// A picture was handed to the display: [`Renderer::read_frame`] gives it.
     fn shown(&mut self, renderer: &mut VulkanRenderer);
     /// Nothing is drawn any more.
@@ -23,7 +25,8 @@ pub struct Watched {
 impl Watched {
     /// Looks at `renderer`.
     #[must_use]
-    pub fn new(renderer: VulkanRenderer, watcher: Box<dyn Watcher>) -> Self {
+    pub fn new(renderer: VulkanRenderer, mut watcher: Box<dyn Watcher>) -> Self {
+        watcher.started(&renderer);
         Self { renderer, watcher }
     }
 }

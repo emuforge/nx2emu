@@ -19,6 +19,7 @@ mod programs;
 mod ranges;
 mod record;
 mod regs;
+mod share;
 mod targets;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
 use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
+pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 use buffers::Buffers;
 use clear::{Area, Pipelines};
@@ -90,6 +92,9 @@ struct Inner {
     programs: Programs,
     draws: Draws,
     shown: Option<Shown>,
+    /// How many were shown.
+    pictures: u64,
+    shares: share::Shares,
     samplers: HashMap<SamplerKey, vk::Sampler>,
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
@@ -141,6 +146,8 @@ impl VulkanRenderer {
             programs: Programs::default(),
             draws: Draws::default(),
             shown: None,
+            pictures: 0,
+            shares: share::Shares::default(),
             samplers: HashMap::new(),
             stores_wait: false,
             report: Report::default(),
@@ -156,6 +163,12 @@ impl VulkanRenderer {
     #[must_use]
     pub fn card(&self) -> String {
         lock(&self.inner).gpu.name.clone()
+    }
+
+    /// The pictures, for whoever shows them on another thread.
+    #[must_use]
+    pub fn pictures(&self) -> Pictures {
+        Pictures(Arc::downgrade(&self.inner))
     }
 
     /// How much of the card's memory is in use.
@@ -289,6 +302,7 @@ impl Inner {
                 unsafe { self.gpu.device.destroy_sampler(sampler, None) };
             }
             self.programs.close(&self.gpu);
+            std::mem::take(&mut self.shares).close(&self.gpu);
         }
     }
 
@@ -565,6 +579,7 @@ impl Inner {
             .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
         let (image, part) = targets::image(&mut self.recorder, &info)?;
         self.shown = Some(Shown { image, part, width: size[0], height: size[1] });
+        self.pictures += 1;
 
         let colour = vk::ImageAspectFlags::COLOR;
         let (from, to) =

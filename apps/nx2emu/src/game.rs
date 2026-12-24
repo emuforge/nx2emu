@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use forge_app::screen::Screen;
+use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, Start};
 use nx2_core::{Card, Live, hid};
 
@@ -15,6 +15,16 @@ pub struct Game {
     plugged: [bool; PLAYERS],
     /// Width for height of the last picture.
     shape: f64,
+    sharing: Sharing,
+}
+
+/// Whether the renderer's pictures go to the window without a copy through memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sharing {
+    /// There was no window to ask yet.
+    Unknown,
+    On,
+    Off,
 }
 
 const OFF: &str = "the console is off";
@@ -51,7 +61,48 @@ impl Game {
             version: title.version.to_string(),
             plugged,
             shape: 16.0 / 9.0,
+            sharing: Sharing::Unknown,
         }))
+    }
+
+    /// Whether the window can take the renderer's buffers. A window is there from its first picture on.
+    fn shares(&mut self, screen: &Screen<'_>) -> bool {
+        if self.sharing == Sharing::Unknown
+            && let Some(window) = screen.sharing()
+            && let Some(live) = &self.live
+        {
+            let same = live.uuids().is_some_and(|[device, driver]| window.accepts(device, driver));
+            self.sharing = if same { Sharing::On } else { Sharing::Off };
+            let how = if same { "stay on the card" } else { "go through memory" };
+            eprintln!("video: the pictures {how}");
+        }
+        self.sharing == Sharing::On
+    }
+
+    /// Shows the new picture, if there is one, from the renderer's own buffer.
+    fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let shared = self.live.as_ref().ok_or(OFF)?.shared()?;
+        if !shared.buffers.is_empty() {
+            let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
+                id: buffer.id,
+                memory: buffer.memory,
+                allocation: buffer.allocation,
+                size: buffer.size,
+                dedicated: true,
+                ready: buffer.ready,
+                released: buffer.released,
+            });
+            screen.share(buffers.collect())?;
+        }
+        let Some(picture) = shared.picture else { return Ok(()) };
+        let [width, height] = picture.size;
+        self.shape = f64::from(width) / f64::from(height.max(1));
+        screen.shared(SharedPicture {
+            id: picture.id,
+            size: (width, height),
+            offset: 0,
+            stride: picture.stride,
+        })
     }
 }
 
@@ -90,6 +141,15 @@ impl Console for Game {
         live.ended().map_or(Ok(()), Err)
     }
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if self.shares(screen) {
+            match self.present_shared(screen) {
+                Ok(()) => return Ok(()),
+                Err(why) => {
+                    eprintln!("video: the pictures go through memory from now on: {why}");
+                    self.sharing = Sharing::Off;
+                }
+            }
+        }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
             self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
