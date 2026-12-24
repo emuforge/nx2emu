@@ -144,6 +144,24 @@ nothing is uploaded, draws share one rendering.
 Guesses: no draw needs to see its own pixels in a target that it reads, an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
+## Programs and pipelines before they are needed
+
+The driver takes most of the time: far more to make a pipeline than a translation takes here.
+
+- **Threads.** Three quarters of the processors, 16 at most, make pipelines. A draw always waits for its own, as what it leaves out could
+  be read much later.
+- **Looking ahead.** When a draw has to wait, the renderer's thread first goes through the draws that are still in the queue, translates
+  their programs and has their pipelines made at the same time. It takes the mappings as they are now, and the memory with
+  what the command lists write to it until then. Where that is wrong, a pipeline is made that nobody needs, and the draw waits as before. Launches and
+  draws with a mesh program are not looked at.
+- **The next start.** `Options::cache` is a folder for one title. `programs` has the translations, with a checksum of the program and
+  the answers that each depends on, and which pipelines there were. All of them are made at the start, in the background.
+  `pipelines` has the driver's own cache. A file from another version of the translator, from another card or with a
+  wrong checksum is begun anew. With two consoles for one title, only the first one keeps something.
+- The app has these folders in `programs/` of its data folder, by the title's number. `nx2emu-dev` has none without `--cache`.
+
+`nx2emu-dev replay` prints how long the draws and launches of each picture waited for programs and pipelines (`programs`, in microseconds).
+
 ## Textures that take much
 
 - **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
