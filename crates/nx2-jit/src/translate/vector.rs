@@ -10,8 +10,8 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext};
 
 use super::{
-    Address, Block, CC_ALWAYS, Cold, Flags, HeldVector, POOL, RAX, RCX, RDI, RDX, Reg, VECTORS,
-    WORD_NUMBERS, WORD_OUTSIDE, bit, bits, integer, sign_extend,
+    Address, Block, CC_ALWAYS, Cold, Flags, HeldVector, POOL, RAX, RCX, RDX, Reg, VECTORS,
+    WORD_NUMBERS, bit, bits, integer, sign_extend,
 };
 
 /// A number's format, for scalars and lanes.
@@ -41,7 +41,7 @@ impl Format {
 /// The host's conditions, for [`Block::give_up`].
 const NOT_BELOW: u8 = 3;
 const EQUAL: u8 = 4;
-const NOT_EQUAL: u8 = 5;
+pub(super) const NOT_EQUAL: u8 = 5;
 const ABOVE_OR_EQUAL: u8 = 3;
 const NEGATIVE: u8 = 8;
 const PARITY: u8 = 10;
@@ -136,13 +136,12 @@ fn modified_immediate(word: u32) -> u64 {
 
 impl Block {
     pub(super) fn fpsr() -> Address {
-        Address { base: RDI, index: None, offset: offset_of!(ThreadContext, fpsr) as i32 }
+        Self::context(offset_of!(ThreadContext, fpsr))
     }
 
     /// Vn in the context.
     pub(super) fn v(n: u32) -> Address {
-        let offset = offset_of!(ThreadContext, v) as u32 + 16 * n;
-        Address { base: RDI, index: None, offset: offset as i32 }
+        Self::context(offset_of!(ThreadContext, v) + 16 * n as usize)
     }
 
     /// An SSE instruction with two registers.
@@ -161,7 +160,7 @@ impl Block {
     }
 
     /// The host's register for Vn, whose value is there when `load` is set.
-    fn hold_vector(&mut self, guest: u32, load: bool) -> Reg {
+    pub(super) fn hold_vector(&mut self, guest: u32, load: bool) -> Reg {
         let same = |held: &HeldVector| held.guest == guest;
         let found = VECTORS
             .into_iter()
@@ -192,7 +191,7 @@ impl Block {
     }
 
     /// The host's `reg` is Vn from now on, with zeros above `size` bytes.
-    fn is_now(&mut self, reg: Reg, guest: u32, size: u32) {
+    pub(super) fn is_now(&mut self, reg: Reg, guest: u32, size: u32) {
         self.used.vectors.1 |= 1 << guest;
         self.held.vectors[reg as usize] =
             Some(HeldVector { guest, changed: true, used: self.now + 1, size });
@@ -233,7 +232,7 @@ impl Block {
     }
 
     /// An SSE instruction of the map 0x0f3a.
-    fn sse_3a(&mut self, wide: bool, opcode: u8, reg: Reg, rm: Reg, number: u32) {
+    pub(super) fn sse_3a(&mut self, wide: bool, opcode: u8, reg: Reg, rm: Reg, number: u32) {
         self.byte(0x66);
         let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3) << 2 | rm >> 3;
         self.code.extend((rex != 0x40).then_some(rex));
@@ -328,7 +327,7 @@ impl Block {
     /// The interpreter does this instruction when the host's condition holds.
     fn give_up(&mut self, condition: u8) {
         self.code.extend([0x0f, 0x80 | condition, 0, 0, 0, 0]);
-        self.given_up.push(self.code.len());
+        self.given_up.push(self.here());
     }
 
     /// Goes to the interpreter when the number in XMM0 is NaN, infinite or the smallest normal one. The host says nothing of a
@@ -366,8 +365,9 @@ impl Block {
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
     fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
-        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x87 | to << 3]);
-        self.code.extend((8 * word as i32).to_le_bytes());
+        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x47 | to << 3]);
+        let offset = Self::table(word).offset;
+        self.byte(i8::try_from(offset).expect("the numbers are near") as u8);
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.
@@ -378,7 +378,7 @@ impl Block {
     }
 
     /// An AVX instruction with a register of its own for the result. A number alone has the rest of its register from `a`.
-    fn three(&mut self, prefix: u8, opcode: u8, to: Reg, a: Reg, b: Reg) {
+    pub(super) fn three(&mut self, prefix: u8, opcode: u8, to: Reg, a: Reg, b: Reg) {
         let prefix = match prefix {
             0x66 => 1,
             0xf3 => 2,
@@ -420,7 +420,7 @@ impl Block {
         self.in_arithmetic = false;
         if !self.given_up.is_empty() {
             let from = std::mem::take(&mut self.given_up);
-            let back = self.code.len();
+            let back = self.here();
             self.cold.push(Cold { from, back, before: self.before, after: self.held, op, word });
         }
     }
@@ -429,7 +429,8 @@ impl Block {
     fn outside(&mut self, op: Op, word: u32) {
         self.number(RDX, op as u64);
         self.number(RCX, word.into());
-        self.rm(0, false, 0xff, 2, Self::table(WORD_OUTSIDE), false);
+        self.byte(0xe8); // CALL
+        self.distance(self.around.outside);
     }
 
     /// Loads Xd and Vd, whichever is held.
@@ -452,10 +453,7 @@ impl Block {
     /// What is seldom needed: the instructions that were given up.
     pub(super) fn cold_code(&mut self) {
         for cold in std::mem::take(&mut self.cold) {
-            let start = self.code.len();
-            for at in cold.from {
-                self.code[at - 4..at].copy_from_slice(&((start - at) as i32).to_le_bytes());
-            }
+            cold.from.iter().for_each(|&from| self.arrive(from));
             let word = cold.word;
             let operands = [0, 5, 10, 16].map(|field| bits(word, field, 5));
             let (before, after) = (cold.before, cold.after);
@@ -481,8 +479,7 @@ impl Block {
             self.held = after;
             self.reload(bits(word, 0, 5));
             self.byte(0xe9);
-            let distance = cold.back as i64 - (self.code.len() as i64 + 4);
-            self.code.extend((distance as i32).to_le_bytes());
+            self.distance(cold.back);
         }
     }
 
@@ -582,8 +579,8 @@ impl Block {
                     self.code.extend([0xeb, 0]);
                     let end = self.code.len();
                     self.code[start - 1] = (end - start) as u8;
-                    self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
-                    self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+                    self.number(RAX, Self::flag_bits(bits(word, 0, 4)));
+                    self.store_flags(RAX);
                     self.code[end - 1] = (self.code.len() - end) as u8;
                 }
                 self.flags = Flags::Memory;
@@ -616,13 +613,13 @@ impl Block {
         // COMISS and UCOMISS
         let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
         self.sse(f.vector(), false, opcode, a, b);
-        self.number(RAX, 2 << 28);
+        self.number(RAX, Self::flag_bits(2));
         // Equal, less and unordered, which has the flags of both others too.
         for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
-            self.number(RCX, flags << 28);
+            self.number(RCX, Self::flag_bits(flags));
             self.rr(false, 0x0f40 | condition, RAX, RCX); // CMOV
         }
-        self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+        self.store_flags(RAX);
     }
 
     /// INS, UMOV and DUP of one element: moves of 1 to 8 bytes.

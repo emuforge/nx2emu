@@ -1,7 +1,14 @@
 //! A guest thread's registers.
 
-/// The state of a guest thread between two runs. Plain data.
+use std::num::NonZeroU8;
+
+/// The size is the only field with a value that it cannot have, so `None` is in no other place.
+const _: () = assert!(size_of::<Option<Exclusive>>() == size_of::<Exclusive>());
+
+/// The state of a guest thread between two runs. Plain data. Generated code reaches what is first with shorter
+/// instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct ThreadContext {
     /// X0 to X30.
     pub x: [u64; 31],
@@ -26,12 +33,14 @@ pub struct ThreadContext {
 }
 
 /// What an exclusive load marked.
+///
+/// `None` is one whose size is 0, and generated code relies on that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exclusive {
     /// The address.
     pub address: u64,
     /// Bytes: 1, 2, 4, 8 or 16.
-    pub size: u8,
+    pub size: NonZeroU8,
     /// What was there.
     pub value: u128,
     /// Whether anybody has written there since.

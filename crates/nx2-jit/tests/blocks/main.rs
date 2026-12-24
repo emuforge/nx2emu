@@ -15,8 +15,14 @@ use nx2_types::{PAddr, VAddr};
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 
+/// It makes blocks again as soon as they have run once.
 fn jit() -> Jit {
-    Jit::new(Options::default()).expect("a processor that the recompiler is for")
+    with(1, false)
+}
+
+fn with(often: u32, check: bool) -> Jit {
+    let options = Options { often, check, ..Default::default() };
+    Jit::new(options).expect("a processor that the recompiler is for")
 }
 
 /// A page of code, and one of data.
@@ -46,8 +52,10 @@ fn made_blocks_do_the_same_as_in_the_interpreter() {
 #[test]
 fn made_programs_do_the_same_as_in_the_interpreter() {
     let mut sums = made::Sums::default();
-    made::compare_programs(&jit(), &made::programs(1, 2000), &mut sums);
-    made::compare_programs(&jit(), &made::loops(1, 2000), &mut sums);
+    for often in [0, 1, 2, 7] {
+        made::compare_programs(&with(often, false), &made::programs(1, 2000), &mut sums);
+        made::compare_programs(&with(often, false), &made::loops(1, 2000), &mut sums);
+    }
     assert!(sums.wrong.is_empty(), "{sums}");
 }
 
@@ -72,6 +80,168 @@ fn a_fault_and_a_watched_page_are_as_in_the_interpreter() {
     assert_eq!(run(&|space| jit().core(space, Arc::new(Still))), expected);
 }
 
+/// Each kind and size of atomic access: one that works, one after another exchange there, and where it is not allowed.
+#[test]
+fn atomic_accesses_are_as_in_the_interpreter() {
+    let mut words = Vec::new();
+    for size in 0..4 {
+        // CASAL w3, w1, [x0], and LDADDAL, LDCLRAL, LDEORAL, LDSETAL, LDSMAXAL and SWPAL w3, w1, [x0], and without a result
+        words.push(0x08e3_fc01 | size << 30);
+        for kind in [0, 1, 2, 3, 4, 8] {
+            words.push(0x38e3_0001 | size << 30 | kind << 12);
+            words.push(0x38e3_001f | size << 30 | kind << 12);
+        }
+    }
+    let exclusive = |size: u32| [0x085f_fc02 | size << 30, 0x0804_fc01 | size << 30];
+    let mut programs: Vec<Vec<u32>> = words.into_iter().map(|word| vec![word]).collect();
+    for size in 0..4 {
+        let [load, store] = exclusive(size);
+        programs.push(vec![load, store]);
+        programs.push(vec![load, store, store]);
+        // An exchange in between, which writes the same value, another address, and another size.
+        programs.push(vec![load, 0x38ff_1005 | size << 30, store]);
+        programs.push(vec![load, 0x9100_2000, store]);
+        // CAS w5, w1, [x0], which finds another value.
+        programs.push(vec![load, 0x08a5_7c01 | size << 30, store]);
+        programs.push(vec![load, exclusive((size + 1) % 4)[1]]);
+    }
+    let run = |core: &dyn Fn(&AddressSpace) -> Box<dyn Cpu>,
+               code: &[u32],
+               start: &dyn Fn(&mut ThreadContext),
+               watched: bool| {
+        let mut code = code.to_vec();
+        code.push(0xd420_0000);
+        let space = space_with(&code);
+        for n in 0..0x200 {
+            space.memory().write(PAddr(0x1000 + 8 * n), 0x1122_3344_5566_7788_u64);
+        }
+        let pages = PAddr(0x1000)..PAddr(0x2000);
+        if watched {
+            space.memory().tracker().watch(pages.clone());
+        }
+        let mut t = at(CODE);
+        (t.x[2], t.x[3], t.x[4], t.x[5]) = (2, 0x5566_7788, 4, 5);
+        t.x[1] = 0xfedc_ba98_7654_3210;
+        start(&mut t);
+        let mut cpu = core(&space);
+        let exit = cpu.run(&mut t, 100);
+        let mut written = 0;
+        space.memory().tracker().take_written(pages, |_| written += 1);
+        // No version is left behind as taken.
+        assert!(space.versions().iter().all(|version| version.0.load(Ordering::SeqCst) & 1 == 0));
+        let all: Vec<u64> =
+            (0..0x200).map(|n| space.memory().read(PAddr(0x1000 + 8 * n))).collect();
+        (exit, t.pc, t.x, t.nzcv, written, all)
+    };
+    let jit = jit();
+    for code in &programs {
+        for (x0, x3) in [
+            (DATA, 0x5566_7788),
+            (DATA + 8, 0x1122_3344_5566_7788),
+            (DATA + 1, 3),
+            (CODE, 0),
+            (0x9000, 0),
+        ] {
+            for watched in [false, true] {
+                let start =
+                    |t: &mut ThreadContext| (t.x[0], t.x[3], t.nzcv) = (x0, x3, 0x9000_0000);
+                let expected = run(
+                    &|space| Box::new(Interpreter::new(space.clone(), Arc::new(Still))),
+                    code,
+                    &start,
+                    watched,
+                );
+                let found = run(&|space| jit.core(space, Arc::new(Still)), code, &start, watched);
+                assert_eq!(found, expected, "{code:08x?} at {x0:x}");
+            }
+        }
+    }
+}
+
+/// LD1 to LD4 and ST1 to ST4 of whole registers and of elements, with registers that go on behind V31, and loads that end
+/// behind the last page.
+#[test]
+fn structures_are_as_in_the_interpreter() {
+    let mut words = Vec::new();
+    for q in 0..2 {
+        for load in 0..2 {
+            for low in 0..64 {
+                // The kind and the size, and for elements the kind with its number: x0 is the base, V30 the first one.
+                words.push(0x0c00_001e | q << 30 | load << 22 | low << 10);
+                words.push(0x0c9f_001e | q << 30 | load << 22 | low << 10);
+                for two in 0..2 {
+                    words.push(0x0d00_001e | q << 30 | load << 22 | two << 21 | low << 10);
+                    words.push(0x0d82_001e | q << 30 | load << 22 | two << 21 | low << 10);
+                }
+            }
+        }
+    }
+    let run = |cpu: &mut dyn Cpu, space: &AddressSpace, x0: u64| {
+        for n in 0..0x1000 {
+            space.memory().write(PAddr(0x1000 + n), (n * 7 + n / 256) as u8);
+        }
+        let mut t = at(CODE);
+        (t.x[0], t.x[2]) = (x0, 0x123);
+        (0..32).for_each(|n| t.v[n] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10 * (n as u128 + 1));
+        let exit = cpu.run(&mut t, 10);
+        let memory: Vec<u8> = (0..0x1000).map(|n| space.memory().read(PAddr(0x1000 + n))).collect();
+        (exit, t.pc, t.x, t.v, memory)
+    };
+    let mut known = 0;
+    let jit = jit();
+    for &word in words.iter().filter(|&&word| nx2_cpu::decode(word).is_some()) {
+        let space = space_with(&[word, 0xd420_0000]);
+        let mut interpreter = Interpreter::new(space.clone(), Arc::new(Still));
+        let mut core = jit.core(&space, Arc::new(Still));
+        for x0 in [DATA, DATA + 0x33, DATA + 0xffb] {
+            // What a store leaves in the page when the next one faults is open.
+            if x0 == DATA + 0xffb && word >> 22 & 1 == 0 {
+                continue;
+            }
+            let expected = run(&mut interpreter, &space, x0);
+            known += usize::from(expected.0 == Exit::Breakpoint(0));
+            assert_eq!(run(&mut *core, &space, x0), expected, "{word:08x} at {x0:x}");
+        }
+    }
+    assert!(known > 1000, "only {known} of them exist");
+}
+
+/// A function that calls itself 300 times, one that returns to another place, and calls that never return.
+#[test]
+fn returns_go_where_the_program_says() {
+    let code = [
+        0xd280_2580, // movz x0, #300
+        0x9400_0007, // bl f
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffa1, // b.ne the start
+        0x9400_000c, // bl g
+        0xd420_0020, // brk #1
+        0xd420_0040, // brk #2
+        0xd503_201f, // nop
+        0xb400_00c0, // f: cbz x0, the ret
+        0xd100_0400, // sub x0, x0, #1
+        0xf800_847e, // str x30, [x3], #8
+        0x97ff_fffd, // bl f
+        0xf85f_8c7e, // ldr x30, [x3, #-8]!
+        0x9100_0442, // add x2, x2, #1
+        0xd65f_03c0, // ret
+        0xd503_201f, // nop
+        0x9100_13de, // g: add x30, x30, #4
+        0xd65f_03c0, // ret
+    ];
+    let mut t = at(CODE);
+    (t.x[1], t.x[3]) = (300, DATA);
+    let exit = jit().core(&space_with(&code), Arc::new(Still)).run(&mut t, u64::MAX);
+    assert_eq!((exit, t.x[2], t.x[3]), (Exit::Breakpoint(2), 300 * 300, DATA));
+
+    // bl to the next one; subs x1, x1, #1; b.ne the start; brk #0
+    let code = [0x9400_0001, 0xf100_0421, 0x54ff_ffc1, 0xd420_0000];
+    let mut t = at(CODE);
+    t.x[1] = 500_000;
+    let exit = jit().core(&space_with(&code), Arc::new(Still)).run(&mut t, u64::MAX);
+    assert_eq!((exit, t.x[1], t.x[30]), (Exit::Breakpoint(0), 0, CODE + 4));
+}
+
 #[test]
 fn no_address_leaves_the_address_space() {
     // ldr x1, [x0]; ldr x1, [x0, x2]; str x1, [x0, #-8]!; ldp x1, x3, [x0, #-16]
@@ -93,17 +263,19 @@ fn no_address_leaves_the_address_space() {
     }
 }
 
+/// It can stop up to a block early, and has done something.
 #[test]
-fn the_budget_ends_at_the_same_instruction() {
+fn the_budget_is_never_exceeded() {
     // add x0, x0, #1; add x1, x1, #1; cbnz x0, #-8
     let space = space_with(&[0x9100_0400, 0x9100_0421, 0xb5ff_ffc0]);
     let mut cpu = jit().core(&space, Arc::new(Still));
     for budget in 0..200 {
         let mut t = at(CODE);
         assert_eq!(cpu.run(&mut t, budget), Exit::Preempted);
-        let done = (budget / 3, budget % 3);
-        assert_eq!(t.x[..2], [done.0 + u64::from(done.1 > 0), done.0 + u64::from(done.1 > 1)]);
-        assert_eq!(t.pc, CODE + 4 * done.1);
+        // Each round is three instructions, and x1 counts at the second one.
+        let done = t.x[0] + 2 * t.x[1] - u64::from(t.pc == CODE + 8);
+        assert!(done <= budget && done + 3 > budget, "{done} of {budget}");
+        assert_eq!(t.pc, CODE + 4 * (done % 3));
     }
 }
 
@@ -298,16 +470,17 @@ fn unmapped_code_and_changed_permissions_are_seen() {
     assert_eq!(run(), Exit::Breakpoint(2));
 }
 
-/// Four cores jump through a page of short blocks, with room for only a part of them.
+/// Four cores go through four pages of code, with room for only a part of what is made of it.
 #[test]
 fn full_memory_starts_again() {
-    // add x0, x0, #1; b.al #4 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
-    let mut code: Vec<u32> = [0x9100_0400, 0x5400_002e].repeat(500);
-    code.extend([0xd100_0421, 0xb5ff_e0c1 & !31 | 1, 0xd420_0000]);
-    let back = (-1001_i32 as u32 & 0x7_ffff) << 5;
-    code[1001] = 0xb500_0001 | back;
-    let space = space_with(&code);
-    let options = Options { code_size: 0x8000, ..Default::default() };
+    // add x0, x0, #1; fadd d0, d0, d1 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
+    let mut code: Vec<u32> = [0x9100_0400, 0x1e61_2800].repeat(2000);
+    let back = (-4001_i32 as u32 & 0x7_ffff) << 5;
+    code.extend([0xd100_0421, 0xb500_0001 | back, 0xd420_0000]);
+    let space = AddressSpace::new(PhysicalMemory::new(0x4000), 39);
+    space.map(VAddr(CODE), PAddr(0), 0x4000, Permission::RX).unwrap();
+    write(&space, 0, &code);
+    let options = Options { code_size: 0x2_0000, ..Default::default() };
     let jit = Jit::new(options).expect("as above");
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -316,18 +489,54 @@ fn full_memory_starts_again() {
                 let mut t = at(CODE);
                 t.x[1] = 20;
                 assert_eq!(cpu.run(&mut t, u64::MAX), Exit::Breakpoint(0));
-                assert_eq!(t.x[0], 20 * 500);
+                assert_eq!(t.x[0], 20 * 2000);
             });
         }
     });
-    assert!(jit.counts().blocks() > 1000, "it never got full: {}", jit.counts().blocks());
+    assert!(jit.counts().blocks() > 200, "it never got full: {}", jit.counts().blocks());
+}
+
+/// A loop with a jump that is taken in all rounds but every eighth, one that is never taken, and one back to the start.
+#[test]
+fn a_block_is_made_again_along_the_usual_way() {
+    let code = [
+        0x9240_0803, // and x3, x0, #7
+        0xb500_0063, // cbnz x3, +3
+        0x9100_0484, // add x4, x4, #1
+        0xb400_0060, // cbz x0, +3: to the BRK
+        0x9100_04a5, // add x5, x5, #1
+        0xd100_0400, // sub x0, x0, #1
+        0xb5ff_ff40, // cbnz x0, the start
+        0xd420_0000,
+    ];
+    let run = |cpu: &mut dyn Cpu| {
+        let mut t = at(CODE);
+        t.x[0] = 10_000;
+        (cpu.run(&mut t, u64::MAX), t.x, t.pc)
+    };
+    let space = space_with(&code);
+    let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+    assert_eq!(expected.0, Exit::Breakpoint(0));
+    let made = [0, 100].map(|often| {
+        [false, true].map(|check| {
+            let jit = with(often, check);
+            let mut core = jit.core(&space, Arc::new(Still));
+            assert_eq!(run(&mut *core), expected, "{often} {check}");
+            let blocks = jit.counts().blocks();
+            // Nothing is made again and again.
+            (0..3).for_each(|_| assert_eq!(run(&mut *core), expected, "{often} {check}"));
+            assert!(jit.counts().blocks() <= blocks + 2, "{often} {check}");
+            blocks
+        })
+    });
+    assert!(made[1][0] > made[0][0] && made[1][1] > made[0][1], "{made:?}");
 }
 
 #[test]
 fn the_checking_mode_finds_no_difference() {
     let space =
         space_with(&[0x9100_0400, 0xf900_0041, 0xf940_0043, 0xd100_0421, 0xb5ff_ff81, 0xd420_0000]);
-    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let jit = with(1, true);
     let mut t = at(CODE);
     (t.x[1], t.x[2]) = (50, DATA);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 1000), Exit::Breakpoint(0));
@@ -338,7 +547,7 @@ fn the_checking_mode_finds_no_difference() {
 #[test]
 fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     let space = space_with(&[0x1e21_1820, 0x9100_0400, 0xd420_0000]);
-    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let jit = with(1, true);
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));

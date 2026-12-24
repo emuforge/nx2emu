@@ -10,7 +10,7 @@ use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
 use super::PhysicalMemory;
 use super::host::{Access, Table, View};
-use crate::monitor::{Held, Mark, Monitor};
+use crate::monitor::{Held, Mark, Monitor, Version};
 use crate::types::{Atomic, Fault, FaultKind, MapError, Permission, Region};
 
 // An entry of the table is the address of the page in main memory, with these in its low bits. 0 is not mapped.
@@ -327,6 +327,14 @@ impl AddressSpace {
         let memory = &self.0.memory;
         // This can wait for the renderer, so nothing is held yet.
         memory.tracker().before_guest_access(physical);
+        // Cores that wait for a lock try again and again. While it is taken they write nothing, and need no version, for
+        // which the one that has the lock would have to wait. A read of 16 bytes can be in two parts.
+        if size_of::<T>() <= 8 {
+            let found = memory.shared().load::<T>(physical.0);
+            if found != expected {
+                return Ok(Some(found));
+            }
+        }
         let Some(mut held) = hold(memory.monitor(), physical) else { return Ok(None) };
         let found = memory.shared().compare_exchange(physical.0, expected, new);
         if found == expected {
@@ -367,6 +375,13 @@ impl AddressSpace {
             }
         }
         self.0.view.get().expect("a view").base()
+    }
+
+    /// The versions for exclusive accesses: that of an address is at its offset in its page, divided by 16. Generated code
+    /// that exchanges something has to do what [`Version`] says.
+    #[must_use]
+    pub fn versions(&self) -> &[Version] {
+        self.0.memory.monitor().versions()
     }
 
     fn pages_of(&self, at: VAddr, size: u64) -> Result<Range<u64>, MapError> {

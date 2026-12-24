@@ -16,11 +16,12 @@ pub struct Stopped {
     pub pool: [u64; POOL.len()],
     pub vectors: [u128; VECTORS.len()],
     pub flags: u64,
+    pub rcx: u64,
 }
 
 /// What the handler needs of the code that runs on this thread.
 pub struct Running<'a> {
-    /// The host's stack pointer where the code returns.
+    /// The host's stack pointer before the code was called.
     pub stack: &'a AtomicU64,
     pub code: Range<usize>,
     pub back: usize,
@@ -38,7 +39,6 @@ const POOL_NUMBERS: [i32; POOL.len()] = [
     libc::REG_R10,
     libc::REG_R11,
     libc::REG_RBX,
-    libc::REG_RBP,
     libc::REG_R12,
     libc::REG_R13,
     libc::REG_R14,
@@ -63,13 +63,14 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
     };
     let pool = POOL_NUMBERS.map(|number| registers[number as usize] as u64);
     let flags = registers[libc::REG_EFL as usize] as u64;
+    let rcx = registers[libc::REG_RCX as usize] as u64;
     // SAFETY: the kernel always gives them for a 64-bit program.
     let all = unsafe { &(*machine.fpregs)._xmm };
     let vectors = VECTORS.map(|reg| {
         let [a, b, c, d] = all[reg as usize].element.map(u128::from);
         a | b << 32 | c << 64 | d << 96
     });
-    running.stopped.set(Some(Stopped { code, pool, vectors, flags }));
+    running.stopped.set(Some(Stopped { code, pool, vectors, flags, rcx }));
     registers[libc::REG_RIP as usize] = running.back as i64;
     registers[libc::REG_RSP as usize] = running.stack.load(Relaxed) as i64;
     registers[libc::REG_RAX as usize] = EXIT_FAULT as i64;

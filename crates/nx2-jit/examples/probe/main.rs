@@ -88,7 +88,8 @@ fn work(jit: Option<&Jit>, program: &str, rounds: u64) {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let jit = Jit::new(Options::default()).expect("a processor that the recompiler is for");
+    let jit = Jit::new(Options { often: 2, ..Default::default() })
+        .expect("a processor that the recompiler is for");
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["compare", count, ref files @ ..] => {
             let (count, mut sums): (usize, _) =
