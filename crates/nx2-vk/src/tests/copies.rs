@@ -440,6 +440,7 @@ fn the_copy_engine_copies_remaps_and_fills_between_rows_and_blocks() {
     each_card(&[], |bench| {
         let mut memory = bench.fill_random(3);
         let mut random = Random(4);
+        let mut were_newer = 0;
         for round in 0..240u32 {
             // Bytes of a component, and components of a pixel on both sides.
             let kind = round % 4;
@@ -520,8 +521,18 @@ fn the_copy_engine_copies_remaps_and_fills_between_rows_and_blocks() {
                     }
                 }
             }
+            // Before memory is asked for, it is right wherever the renderer does not say otherwise.
+            let mut plain = vec![0; memory.len()];
+            bench.guest.copy_out(PAddr(0), &mut plain);
+            for range in bench.renderer.newer() {
+                let range = range.start as usize..range.end as usize;
+                were_newer += range.len();
+                plain[range.clone()].copy_from_slice(&memory[range]);
+            }
+            assert!(plain == memory, "round {round}");
             assert!(bench.memory() == memory, "round {round}");
         }
+        assert!(were_newer > 0);
         assert_eq!(bench.images(), 0);
         let [here, card] = bench.renderer.report().copies;
         assert!(here > 20 && card > 20, "{here} {card}");

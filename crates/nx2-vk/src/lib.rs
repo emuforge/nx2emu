@@ -1899,6 +1899,11 @@ impl Renderer for VulkanRenderer {
         true
     }
 
+    fn newer(&mut self) -> Vec<Range<u64>> {
+        let inner = lock(&self.inner);
+        inner.buffers.newer(&inner.recorder)
+    }
+
     fn invalidate(&mut self, at: PAddr, size: u64) {
         lock(&self.inner).run("an invalidation", |inner| {
             if size == 0 || !inner.is_memory("an invalidation", at, size) {
