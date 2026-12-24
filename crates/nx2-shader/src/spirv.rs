@@ -369,6 +369,29 @@ pub fn write(
     writer.module()
 }
 
+/// Whether all that lanes do together is to read from the lane with their number xor 1, 2 or 3. Then a host's group of lanes can
+/// have any size from four.
+fn stays_in_fours(program: &Program) -> bool {
+    let is_lane = |value: Value| program.op(value) == Op::Input(Input::Lane);
+    let is_near = |value: Value| {
+        let arguments = program.arguments(value);
+        program.op(value) == Op::Xor
+            && is_lane(arguments[0])
+            && matches!(program.op(arguments[1]), Op::Const(0..=3))
+    };
+    program.blocks.iter().flat_map(|block| &block.instructions).all(|&value| {
+        let arguments = program.arguments(value);
+        match program.op(value) {
+            Op::Shuffle => {
+                is_near(arguments[1]) && !is_lane(arguments[0]) && !is_near(arguments[0])
+            }
+            Op::Input(Input::Lane) => true,
+            op if op.counts_lanes() => false,
+            _ => is_near(value) || !arguments.iter().any(|&one| is_lane(one) || is_near(one)),
+        }
+    })
+}
+
 impl Writer<'_> {
     fn id(&mut self) -> Id {
         self.next += 1;
@@ -472,6 +495,7 @@ impl Writer<'_> {
         let is_mesh = matches!(self.stage, Stage::Task | Stage::Mesh);
         let counts_lanes =
             ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
+        let needs_subgroup32 = counts_lanes && !stays_in_fours(self.program);
         let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
         if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
             let text = "the program looks into a convergence barrier";
@@ -586,7 +610,7 @@ impl Writer<'_> {
             first_row,
             resources: self.resources,
             unstructured_blocks,
-            needs_subgroup32: counts_lanes,
+            needs_subgroup32,
             inputs: self.used[0],
             outputs: self.used[1],
             primitive_outputs: self.for_primitives,

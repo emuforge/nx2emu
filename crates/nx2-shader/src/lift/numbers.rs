@@ -101,9 +101,26 @@ impl Lift {
                 (from, [last, from])
             }
         };
-        let outside = self.emit(Op::Less { signed: true }, &outside);
-        let from = self.emit(Op::Select, &[outside, lane, from]);
-        let inside = self.emit(Op::Invert, &[outside]);
+        // Mostly the two numbers say that no lane reads outside.
+        let numbers = self.program.constant(by).zip(self.program.constant(limit));
+        let stays = match instruction.named(Field::Operation) {
+            Some("BFLY") => numbers.is_some_and(|(by, limit)| {
+                let mask = limit >> 8 & 31;
+                (0..32).all(|lane| lane ^ by <= (lane & mask | limit & !mask & 31))
+            }),
+            Some("IDX") => self.program.constant(limit).is_some_and(|limit| {
+                let rest = !(limit >> 8) & 31;
+                limit & rest == rest
+            }),
+            _ => false,
+        };
+        let (from, inside) = if stays {
+            (from, self.truth(true))
+        } else {
+            let outside = self.emit(Op::Less { signed: true }, &outside);
+            let from = self.emit(Op::Select, &[outside, lane, from]);
+            (from, self.emit(Op::Invert, &[outside]))
+        };
         let guard = self.guard;
         let value = self.emit(Op::Shuffle, &[value, from, guard]);
         self.write_predicate(instruction, Field::PredicateOut, inside);
