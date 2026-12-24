@@ -95,6 +95,13 @@ pub struct ChannelInfo<'a> {
     pub queries: Option<QueryFlush<'a>>,
 }
 
+/// List words landed while the texture cache or the pipeline cache was in use, for those two to be told of.
+#[derive(Default)]
+pub struct LandedWords {
+    texture_cache: Vec<(DAddr, usize)>,
+    pipeline_cache: Vec<(DAddr, usize)>,
+}
+
 /// The query cache with what only it reaches, for [`CachesFlush`].
 pub struct QueryFlush<'a> {
     pub gpu: &'a Gpu,
@@ -103,14 +110,15 @@ pub struct QueryFlush<'a> {
     pub query_cache: &'a mut QueryCache,
     pub query_cache_runtime: &'a mut QueryCacheRuntime,
     pub uncommitted_operations: &'a mut OperationList,
-    pub accumulated_invalidations: &'a mut Vec<(DAddr, usize)>,
+    pub landed_words: &'a mut LandedWords,
 }
 
 /// `RasterizerVulkan::FlushRegion` for a read of guest memory in the middle of the texture cache's work, which holds the
 /// scheduler and the pools and lends them here. The texture cache never asks for its own images.
 ///
-/// The writes of the guest's cores stay collected until the next command, as the texture cache would have to take them:
-/// a download does not write over them (`BufferCache::write_downloaded_memory`).
+/// C++ first applies the collected writes of the guest's cores (`InvalidateGPUCache`), which the texture cache would have to
+/// take. Here they stay pending until the next command, and no download writes over a pending one: see
+/// `Gpu::for_each_pending_cpu_write`, `BufferCache::write_downloaded_memory` and `TextureCache::keep_pending_cpu_writes`.
 pub struct CachesFlush<'a, 'q> {
     pub buffer_cache: &'a mut BufferCache,
     pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
@@ -141,10 +149,12 @@ impl CachesFlush<'_, '_> {
         );
     }
 
-    /// A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect).
+    /// A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect). The caches are told as by
+    /// `RasterizerVulkan::invalidate_inline_data`, one that is in use by `RasterizerVulkan::note_cpu_writes`.
     fn land_owed_words(
         &mut self,
         runtime: &mut vk_texture_cache::Runtime<'_>,
+        mut texture_cache: Option<&mut TextureCache>,
         addr: DAddr,
         size: usize,
     ) {
@@ -159,6 +169,13 @@ impl CachesFlush<'_, '_> {
             let device_memory = self.buffer_cache.device_memory().clone();
             if !land_owed_word(&device_memory, address, value, real) {
                 continue;
+            }
+            if let Some(texture_cache) = &mut texture_cache {
+                if texture_cache.page_filter.any(address, 4) {
+                    texture_cache.write_memory(runtime, address, 4);
+                }
+            } else if let Some(queries) = &mut self.queries {
+                queries.landed_words.texture_cache.push((address, 4));
             }
             self.buffer_cache.claim_cpu_writes(&[(address, 4)]);
             self.buffer_cache.write_memory(
@@ -178,9 +195,9 @@ impl CachesFlush<'_, '_> {
                 true,
                 false,
             );
-            // The other caches learn of it with the next command's flush_caching.
             if let Some(queries) = &mut self.queries {
-                queries.accumulated_invalidations.push((address, 4));
+                queries.query_cache.invalidate_region(queries.query_cache_runtime, address, 4);
+                queries.landed_words.pipeline_cache.push((address, 4));
             }
         }
     }
@@ -229,7 +246,7 @@ impl RasterizerFlush for CachesFlush<'_, '_> {
         }
         debug_assert!(!which.has(CacheType::TEXTURE_CACHE));
         if which.has(CacheType::BUFFER_CACHE) {
-            self.land_owed_words(runtime, addr, size);
+            self.land_owed_words(runtime, None, addr, size);
             self.download_buffers(runtime, addr, size);
         }
         if which.has(CacheType::QUERY_CACHE) {
@@ -292,9 +309,24 @@ impl LookupCaches<'_> {
         if addr == 0 || size == 0 {
             return;
         }
+        // Those landed in the middle of its work, before a download writes over them.
+        for (address, bytes) in std::mem::take(&mut self.queries.landed_words.texture_cache) {
+            if self.texture_cache.page_filter.any(address, bytes as u64) {
+                self.texture_cache.write_memory(
+                    &mut lookup_runtime!(self, None),
+                    address,
+                    bytes as u64,
+                );
+            }
+        }
         let mut caches = lookup_caches!(self);
         if which.has(CacheType::BUFFER_CACHE) {
-            caches.land_owed_words(&mut lookup_runtime!(self, None), addr, size);
+            caches.land_owed_words(
+                &mut lookup_runtime!(self, None),
+                Some(&mut *self.texture_cache),
+                addr,
+                size,
+            );
         }
         if which.has(CacheType::TEXTURE_CACHE) {
             self.texture_cache.download_memory(
@@ -351,7 +383,7 @@ macro_rules! query_flush {
             query_cache: &mut $self.query_cache,
             query_cache_runtime: &mut $self.query_cache_runtime,
             uncommitted_operations: &mut $self.fence_manager.uncommitted_operations,
-            accumulated_invalidations: &mut $self.accumulated_invalidations,
+            landed_words: &mut $self.landed_words,
         }
     };
 }
@@ -1337,6 +1369,7 @@ pub struct RasterizerVulkan {
     /// What inline_to_memory gives to `MemoryManager::AccumulateInvalidation`, as device addresses: the memory managers are
     /// the front's.
     accumulated_invalidations: Vec<(DAddr, usize)>,
+    landed_words: LandedWords,
     /// Stays all zero: only ever resized.
     zero_clear_bytes: Vec<u8>,
     depth_bias_slope_scale: f32,
@@ -1411,7 +1444,7 @@ impl RasterizerVulkan {
         let mut staging_pool = StagingBufferPool::new(
             &device,
             &memory_allocator,
-            &mut scheduler,
+            &scheduler,
             None,
             if scheduler.buffer_arena_enabled() { 2 } else { 1 },
         );
@@ -1424,6 +1457,7 @@ impl RasterizerVulkan {
         let mut compute_pass_descriptor_queue = ComputePassDescriptorQueue::new(
             &device,
             ComputePassDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
+            false,
         );
         let mut descriptor_buffer_ring = DescriptorBufferRing::new(&device, &memory_allocator);
         let mut blit_image =
@@ -1630,6 +1664,7 @@ impl RasterizerVulkan {
             vertex_input_recorded: false,
             pending_zero_clear: None,
             accumulated_invalidations: Vec::new(),
+            landed_words: LandedWords::default(),
             zero_clear_bytes: Vec::new(),
             depth_bias_slope_scale: 1.0,
             unclipped_rt_extent: [0; 2],
@@ -4178,9 +4213,24 @@ impl RasterizerVulkan {
     /// The writes of the guest's cores to pages the caches hold: what each write trap does in C++, before the command that
     /// may read them.
     pub fn note_cpu_writes(&mut self) {
+        self.note_landed_words();
         while let Some(range) = self.gpu.next_written(&self.device_memory) {
             let collect = self.on_cpu_write(range.0, range.1);
             self.gpu.noted_written(range, collect);
+        }
+    }
+
+    /// The rest of `invalidate_inline_data` for the words that `CachesFlush::land_owed_words` landed.
+    fn note_landed_words(&mut self) {
+        for (addr, size) in std::mem::take(&mut self.landed_words.texture_cache) {
+            if self.texture_cache.page_filter.any(addr, size as u64) {
+                textures!(self, write_memory(addr, size as u64));
+            }
+        }
+        let words = std::mem::take(&mut self.landed_words.pipeline_cache);
+        let page_filter = &self.pipeline_cache.page_filter;
+        if words.iter().any(|&(addr, size)| page_filter.any(addr, size as u64)) {
+            self.pipeline_cache.invalidate_regions(&words);
         }
     }
 
@@ -4635,6 +4685,7 @@ impl RasterizerVulkan {
         self.fence_manager.tick_frame();
         self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
         textures!(self, tick_frame());
+        self.scheduler.join_recorders();
     }
 
     fn tick_frame_back_full(&mut self) {
