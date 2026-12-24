@@ -12,6 +12,7 @@ use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
 use crate::counters::Counters;
 use crate::gpu::{Gpu, Shared, Work};
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
+use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
 
@@ -95,6 +96,7 @@ impl FrontEnd {
         renderer: Box<dyn Renderer>,
     ) -> Self {
         let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
+        let renderer = Queue::with_thread(renderer, physical.clone());
         let memory = Memory { physical, device: None };
         let worker = Worker {
             gpu: Gpu::new(memory, counters.clone(), renderer),

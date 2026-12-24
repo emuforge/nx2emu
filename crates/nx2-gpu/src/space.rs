@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{GpuVa, PAddr};
@@ -56,17 +57,97 @@ impl std::fmt::Debug for Near {
     }
 }
 
+/// A change of the mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// A range with memory, or a sparse one.
+    Put {
+        at: GpuVa,
+        size: u64,
+        target: Option<u64>,
+        kind: u8,
+    },
+    Unmap {
+        at: GpuVa,
+        size: u64,
+    },
+    Kind {
+        at: GpuVa,
+        size: u64,
+        kind: u8,
+    },
+}
+
+/// How many changes a space remembers at least.
+const REMEMBERED: usize = 1 << 14;
+
+/// Another one for each space that is made.
+fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The mappings of one address space. They are kept as ranges, so the size of a page does not matter.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Space {
+    /// A copy has the same.
+    id: u64,
     ranges: BTreeMap<u64, Range>,
     syncpoints: Option<GpuVa>,
     /// Goes up with each change.
     changes: u64,
+    /// The last of them.
+    log: Vec<Change>,
     near: Near,
 }
 
+impl Default for Space {
+    fn default() -> Self {
+        Self {
+            id: next_id(),
+            ranges: BTreeMap::new(),
+            syncpoints: None,
+            changes: 0,
+            log: Vec::new(),
+            near: Near::default(),
+        }
+    }
+}
+
 impl Space {
+    /// Which space this is, or is a copy of.
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// How often it changed.
+    pub(crate) const fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// The changes after the first `changes`, or `None` when they are forgotten.
+    pub(crate) fn since(&self, changes: u64) -> Option<&[Change]> {
+        let count = usize::try_from(self.changes.checked_sub(changes)?).ok()?;
+        self.log.get(self.log.len().checked_sub(count)?..)
+    }
+
+    /// Does a change of another space here, too.
+    pub(crate) fn change(&mut self, change: Change) {
+        match change {
+            Change::Put { at, size, target, kind } => self.put(at, size, target, kind),
+            Change::Unmap { at, size } => self.unmap(at, size),
+            Change::Kind { at, size, kind } => self.set_kind(at, size, kind),
+        }
+    }
+
+    fn note(&mut self, change: Change) {
+        self.changes += 1;
+        if self.log.len() >= REMEMBERED * 2 {
+            self.log.drain(..REMEMBERED);
+        }
+        self.log.push(change);
+    }
+
     /// Puts the page of syncpoint values at `at`, in place of the one that was there. It is a sparse range in itself, so
     /// that writes go nowhere.
     pub fn map_syncpoints(&mut self, at: GpuVa) {
@@ -94,7 +175,6 @@ impl Space {
     }
 
     fn clear(&mut self, at: u64, size: u64) -> u64 {
-        self.changes += 1;
         let end = at.saturating_add(size);
         self.cut(at);
         self.cut(end);
@@ -108,6 +188,7 @@ impl Space {
         if size == 0 {
             return;
         }
+        self.note(Change::Put { at, size, target, kind });
         let end = self.clear(at.0, size);
         // Neighbours that go on in memory become one range.
         if let Some((&start, range)) = self.ranges.range_mut(..at.0).next_back()
@@ -132,12 +213,13 @@ impl Space {
 
     /// Takes a range away.
     pub fn unmap(&mut self, at: GpuVa, size: u64) {
+        self.note(Change::Unmap { at, size });
         self.clear(at.0, size);
     }
 
     /// Changes the page kind of what is mapped in a range.
     pub fn set_kind(&mut self, at: GpuVa, size: u64, kind: u8) {
-        self.changes += 1;
+        self.note(Change::Kind { at, size, kind });
         let end = at.0.saturating_add(size);
         self.cut(at.0);
         self.cut(end);
