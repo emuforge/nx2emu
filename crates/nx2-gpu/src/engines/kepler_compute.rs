@@ -279,7 +279,7 @@ pub struct KeplerCompute {
     /// The macro whose parameters are collected, and those.
     native_executing_macro: Option<usize>,
     native_parameters: Vec<u32>,
-    native_bind_pointer: u32,
+    pub(crate) native_bind_pointer: u32,
     /// This channel loaded macros for the class itself, or places where they start. Until then those of the 3D class are used.
     pub(crate) native_compute_uploaded: bool,
     pub(crate) native_compute_positions_bound: bool,

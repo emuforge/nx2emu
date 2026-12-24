@@ -128,6 +128,7 @@ pub struct Values {
     pub astc_recompression: AstcRecompression,
     pub vram_usage_mode: VramUsageMode,
     pub max_anisotropy: AnisotropyMode,
+    pub use_asynchronous_shaders: bool,
     pub barrier_feedback_loops: bool,
     pub fix_bloom_effects: bool,
     pub use_reactive_flushing: bool,
@@ -143,6 +144,7 @@ static DEFAULTS: Values = Values {
     astc_recompression: AstcRecompression::Bc3,
     vram_usage_mode: VramUsageMode::Conservative,
     max_anisotropy: AnisotropyMode::Automatic,
+    use_asynchronous_shaders: true,
     barrier_feedback_loops: true,
     fix_bloom_effects: false,
     use_reactive_flushing: true,
@@ -195,6 +197,7 @@ pub fn set_values(settings: &Settings) {
             MemoryUse::Conservative => VramUsageMode::Conservative,
             MemoryUse::Aggressive => VramUsageMode::Aggressive,
         },
+        use_asynchronous_shaders: settings.asynchronous_shaders,
         ..DEFAULTS
     };
     if *values != new {

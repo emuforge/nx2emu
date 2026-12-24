@@ -558,6 +558,12 @@ impl Gpu {
                         };
                     }
                 }
+                let (tables, rest) = all[2 * count + 2160 / 4..][..2072 / 4].split_at(8 * 64);
+                let root_tables = &mut maxwell_3d.root_tables;
+                root_tables.tables.as_flattened_mut().copy_from_slice(tables);
+                (root_tables.selected, root_tables.offset) = (rest[0], rest[1]);
+                root_tables.serial = u64::from(rest[3]) << 32 | u64::from(rest[2]);
+                root_tables.loaded = rest[4] & 0xff != 0;
                 maxwell_3d.groups = Dirty::ALL;
                 maxwell_3d.dirty.flags.fill(true);
                 nx2_fast_draw::break_(Reason::TickWork, 0);
@@ -577,6 +583,7 @@ impl Gpu {
                 let own = if flags & 4 != 0 { flags } else { u32::from(flags != 0) * 3 };
                 compute.native_compute_uploaded = own & 1 != 0;
                 compute.native_compute_positions_bound = own & 2 != 0;
+                compute.native_bind_pointer = all[0xcf8 + 64 + METHODS + 1];
             }
             4 => {
                 size(0x258 * 4)?;
