@@ -688,7 +688,12 @@ impl Recorder {
         usage: vk::BufferUsageFlags,
         purpose: Purpose,
     ) -> Result<Buffer, Error> {
-        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let address = if self.gpu.has_addresses() {
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage | address);
         // SAFETY: the size is not zero, and at most what the card allows, which the callers see to.
         let handle =
             unsafe { self.gpu.device.create_buffer(&info, None) }.named("vkCreateBuffer")?;

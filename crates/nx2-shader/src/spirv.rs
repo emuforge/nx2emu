@@ -614,6 +614,7 @@ impl Writer<'_> {
             inputs: self.used[0],
             outputs: self.used[1],
             primitive_outputs: self.for_primitives,
+            reads_point: self.attributes.contains_key(&184),
         })
     }
 
