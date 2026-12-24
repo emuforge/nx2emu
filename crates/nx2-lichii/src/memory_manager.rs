@@ -6,6 +6,7 @@
 //!
 //! The front end has the mappings and changes them. The caches keep the memory manager of a channel, and their threads read
 //! through it, so a [`MemoryManager`] has the same mappings once more and follows the front end's with each command.
+//! This departs from C++, where all share one page table: each change is done twice, and each look takes a lock.
 //!
 //! nx2-mem gives out no pointer to guest memory: where C++ gives a host pointer or span, a device address (with a size)
 //! stands for it, which is read and written through [`MemoryManager::memory`]. The rasterizer that C++ binds to the memory
