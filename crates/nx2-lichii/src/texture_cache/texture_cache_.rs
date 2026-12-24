@@ -27,7 +27,8 @@ use crate::common::thread_worker::ThreadWorker;
 use crate::compatible_formats::is_view_compatible;
 use crate::dirty_flags as dirty;
 use crate::fermi_2d;
-use crate::maxwell_3d::{KeplerCompute, Maxwell3D, RtControlMap, SamplerBinding, window_origin};
+use crate::kepler_compute::KeplerCompute;
+use crate::maxwell_3d::{Maxwell3D, SamplerBinding, window_origin};
 use crate::maxwell_dma as dma;
 use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
@@ -2860,7 +2861,7 @@ impl TextureCache {
         compute: bool,
     ) {
         if compute {
-            let linked_tsc = kepler_compute.launch_description.linked_tsc() != 0;
+            let linked_tsc = kepler_compute.launch_description.linked_tsc();
             let tic_limit = kepler_compute.regs.tic.limit;
             self.synchronize_compute_descriptors(&ComputePools {
                 tic: kepler_compute.regs.tic.address(),
@@ -5861,7 +5862,6 @@ impl TextureCache {
             task.last_submitted_offset = 0;
             task.initialized = true;
         }
-        let staging_buffer = task.staging_buffer.as_mut().expect("made above");
 
         // Read data
         if task.current_offset < task.total_size {
@@ -5877,14 +5877,34 @@ impl TextureCache {
             }
 
             let offset = task.current_offset;
+            let gpu_addr = image.gpu_addr + offset as u64;
+            // The rasterizer's flush cannot reach this cache while it is at work: C++'s ReadBlock comes back to
+            // DownloadMemory here, before it asks the other caches.
+            let mut ranges = Vec::new();
+            gpu_memory.flush_region(
+                &mut |addr, size, _| ranges.push((addr, size)),
+                gpu_addr,
+                copy_amount,
+                CacheType::TEXTURE_CACHE,
+            );
+            for (addr, size) in ranges {
+                if addr != 0 && size != 0 {
+                    self.download_memory(runtime, addr, size as u64);
+                }
+            }
+            let task = self.unswizzle_queue.front_mut().expect("not empty");
+            let staging_buffer = task.staging_buffer.as_mut().expect("made above");
             gpu_memory.read_block(
                 &mut |addr, size, which| runtime.flush_region(addr, size, which),
-                image.gpu_addr + offset as u64,
+                gpu_addr,
                 &mut staging_buffer.mapped_span_mut()[offset..offset + copy_amount],
-                CacheType::ALL,
+                CacheType::NO_TEXTURE_CACHE,
             );
             task.current_offset += copy_amount;
         }
+        let task = self.unswizzle_queue.front_mut().expect("not empty");
+        let image = &mut self.slot_images[task.image_id];
+        let staging_buffer = task.staging_buffer.as_mut().expect("made above");
 
         let is_final_batch = task.current_offset >= task.total_size;
         let bytes_ready = task.current_offset - task.last_submitted_offset;

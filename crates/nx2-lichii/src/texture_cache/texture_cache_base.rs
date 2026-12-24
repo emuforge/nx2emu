@@ -1234,7 +1234,7 @@ impl TextureCache {
     }
 
     /// `gpu_memory` of the bound channel.
-    pub(super) fn gpu_memory(&self) -> Arc<MemoryManager> {
+    pub fn gpu_memory(&self) -> Arc<MemoryManager> {
         self.gpu_memory.clone().expect("a channel is bound")
     }
 }

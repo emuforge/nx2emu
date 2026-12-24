@@ -3,7 +3,7 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::maxwell_3d::{NUM_RENDER_TARGETS, Regs, RtControlMap, window_origin};
+use crate::maxwell_3d::{NUM_RENDER_TARGETS, Regs, window_origin};
 use crate::surface::{PixelFormat, SurfaceType, get_format_type};
 
 /// The slot of the depth target, after the colour targets' slots.
