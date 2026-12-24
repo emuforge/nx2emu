@@ -268,7 +268,8 @@ impl VulkanRenderer {
     /// The pictures, for whoever shows them on another thread.
     #[must_use]
     pub fn pictures(&self) -> Pictures {
-        Pictures(Arc::downgrade(&self.inner))
+        let gpu = Arc::downgrade(&lock(&self.inner).gpu);
+        Pictures { inner: Arc::downgrade(&self.inner), gpu }
     }
 
     /// How much of the card's memory is in use.

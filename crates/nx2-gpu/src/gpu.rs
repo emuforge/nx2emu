@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::{AddAssign, Range, Sub};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 
 use nx2_types::{Fence, GpuVa};
@@ -383,6 +384,8 @@ pub struct Shared {
     busy: bool,
     /// And it was told to start it.
     sent: bool,
+    /// Set by whoever wants no more work to be begun: [`Gpu::run`] comes back soon then.
+    pub(crate) ending: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -599,6 +602,7 @@ impl Gpu {
             groups: groups(),
             busy: false,
             sent: false,
+            ending: Arc::default(),
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -639,7 +643,7 @@ impl Gpu {
             for channel in self.channels.values_mut() {
                 moved |= Context { shared: &mut self.shared, channel }.run();
             }
-            if self.shared.stopped.is_some() {
+            if self.shared.stopped.is_some() || self.shared.ending.load(Ordering::Relaxed) {
                 break;
             }
             // What a channel waits for can be in the renderer's work.
@@ -865,6 +869,9 @@ impl Context<'_> {
         let behind = channel.entry.map(|entry| entry + channel.words.len() as u64 * 4);
         (channel.at, channel.entry) = (0, None);
         channel.words.clear();
+        if self.shared.ending.load(Ordering::Relaxed) {
+            return false;
+        }
         let Some(queued) = channel.queue.front_mut() else { return false };
         if let Some(Fence { id, value }) = queued.wait.pop() {
             channel.hold = Some(Hold::Syncpoint { id, value });
