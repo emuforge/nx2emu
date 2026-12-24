@@ -13,6 +13,7 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-kernel = { path = "../nx2-kernel" }
 nx2-gpu = { path = "../nx2-gpu" }
+nx2-audio = { path = "../nx2-audio" }
 nx2-formats = { path = "../nx2-formats" }
 
 [lints]

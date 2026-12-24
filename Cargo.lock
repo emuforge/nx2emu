@@ -254,6 +254,7 @@ dependencies = [
 name = "nx2-services"
 version = "0.1.0"
 dependencies = [
+ "nx2-audio",
  "nx2-formats",
  "nx2-gpu",
  "nx2-kernel",
