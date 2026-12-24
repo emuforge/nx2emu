@@ -10,8 +10,8 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext};
 
 use super::{
-    Address, Block, CC_ALWAYS, Cold, Flags, RAX, RCX, RDI, RDX, Reg, WORD_OUTSIDE, bit, bits,
-    integer, sign_extend,
+    Address, Block, CC_ALWAYS, Cold, Flags, RAX, RCX, RDI, RDX, Reg, WORD_NUMBERS, WORD_OUTSIDE,
+    bit, bits, integer, sign_extend,
 };
 
 /// A number's format, for scalars and lanes.
@@ -226,47 +226,36 @@ impl Block {
         let double = f == Double;
         self.sse(0x66, double, 0x0f7e, 0, RAX);
         self.rr(double, 0x03, RAX, RAX); // The sign goes.
-        let (smallest, infinity) = if double {
-            (0x20_0000_0000_0000, 0xffe0_0000_0000_0000)
+        if double {
+            self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 13), false);
+            self.give_up(EQUAL);
+            self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 12), false);
         } else {
-            (0x100_0000, 0xff00_0000)
-        };
-        self.number(RCX, smallest);
-        self.rr(double, 0x3b, RAX, RCX);
-        self.give_up(EQUAL);
-        self.number(RCX, infinity);
-        self.rr(double, 0x3b, RAX, RCX);
+            self.ri(false, 7, RAX, 0x0100_0000);
+            self.give_up(EQUAL);
+            self.ri(false, 7, RAX, 0xff00_0000_u32 as i32);
+        }
         self.give_up(ABOVE_OR_EQUAL);
     }
 
-    /// The same for each number in XMM0. Also changes XMM2 and XMM3.
+    /// The same for each number in XMM0. Changes XMM2 and XMM3.
     fn check_vector(&mut self, f: Format) {
         let double = f == Double;
-        self.sse(0, false, 0x0f28, 2, 0);
-        // PSLLD or PSLLQ by 1.
-        self.sse(0x66, false, if double { 0x0f73 } else { 0x0f72 }, 6, 2);
-        self.byte(1);
-        // All bits of the exponent are set when the upper 32 bits are at least this.
-        self.number(RCX, if double { 0xffe0_0000 } else { 0xff00_0000 });
-        self.sse(0x66, false, 0x0f6e, 3, RCX);
-        self.sse(0x66, false, 0x0f70, 3, 3); // PSHUFD
-        self.byte(0);
-        self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xda]); // PMAXUD
-        self.sse(0x66, false, 0x0f76, 3, 2);
-        self.sse(f.vector(), false, 0x0f50, RAX, 3);
-        self.number(RCX, if double { 0x20_0000_0000_0000 } else { 0x100_0000 });
-        self.sse(0x66, double, 0x0f6e, 3, RCX);
-        self.sse(0x66, false, 0x0f70, 3, 3); // PSHUFD
-        self.byte(if double { 0x44 } else { 0 });
-        if double {
-            // PCMPEQQ
-            self.code.extend([0x66, 0x0f, 0x38, 0x29, 0xda]);
-        } else {
-            self.sse(0x66, false, 0x0f76, 3, 2);
-        }
-        self.sse(0, false, 0x0f50, RCX, 3);
-        self.rr(false, 0x0b, RAX, RCX);
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        self.with_table(1, 0xdb, 2, 0, first); // VPAND
+        // VPCMPGTQ or VPCMPGTD, and VPCMPEQQ or VPCMPEQD
+        let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
+        self.with_table(map, greater, 3, 2, first + 2);
+        self.with_table(map, equal, 2, 2, first + 4);
+        self.sse(0x66, false, 0x0feb, 2, 3); // POR
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST
         self.give_up(NOT_EQUAL);
+    }
+
+    /// An AVX instruction for 128 bits, with two words of the core's table.
+    fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
+        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x87 | to << 3]);
+        self.code.extend((8 * word as i32).to_le_bytes());
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.

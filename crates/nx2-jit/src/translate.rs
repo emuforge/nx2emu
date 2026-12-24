@@ -37,8 +37,32 @@ pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
 pub const WORD_OUTSIDE: usize = WORD_ATOMIC + 1;
 pub const WORD_ARITHMETIC: usize = WORD_OUTSIDE + 1;
 pub const WORD_COUNTS: usize = WORD_ARITHMETIC + 1;
+/// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign, the largest number that
+/// is not infinite, and the smallest that is normal. Then the last two again for one number: the first infinite one and the
+/// smallest, both without their sign and with a zero behind.
+pub const WORD_NUMBERS: usize = WORD_COUNTS + 1;
+pub const NUMBERS: [u64; 14] = {
+    let (all, most, least) = (0x7fff_ffff, 0x7f7f_ffff, 0x0080_0000);
+    let (all_64, most_64, least_64) = (u64::MAX >> 1, 0x7fef_ffff_ffff_ffff, 1 << 52);
+    [
+        all | all << 32,
+        all | all << 32,
+        most | most << 32,
+        most | most << 32,
+        least | least << 32,
+        least | least << 32,
+        all_64,
+        all_64,
+        most_64,
+        most_64,
+        least_64,
+        least_64,
+        0x7ff << 53,
+        1 << 53,
+    ]
+};
 /// The words of a table.
-pub const WORDS: usize = WORD_COUNTS + 1;
+pub const WORDS: usize = WORD_NUMBERS + NUMBERS.len();
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
