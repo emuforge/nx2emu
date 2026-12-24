@@ -374,7 +374,32 @@ impl Block {
     fn fused(&mut self, wide: bool, opcode: u8, a: Reg, b: Reg, c: Reg) {
         self.vex(wide, 1, 2, a, c, b);
         self.byte(opcode);
-        self.byte(0xc0 | a << 3 | c);
+        self.byte(0xc0 | (a & 7) << 3 | c & 7);
+    }
+
+    /// An AVX instruction with a register of its own for the result. A number alone has the rest of its register from `a`.
+    fn three(&mut self, prefix: u8, opcode: u8, to: Reg, a: Reg, b: Reg) {
+        let prefix = match prefix {
+            0x66 => 1,
+            0xf3 => 2,
+            0xf2 => 3,
+            _ => 0,
+        };
+        self.vex(false, prefix, 1, to, b, a);
+        self.byte(opcode);
+        self.byte(0xc0 | (to & 7) << 3 | b & 7);
+    }
+
+    /// A register that has the low `size` bytes of Vn, and zeros above them if `alone`: that of Vn itself, or `scratch`. It
+    /// is only for reading.
+    fn read(&mut self, scratch: Reg, n: u32, size: u32, alone: bool) -> Reg {
+        let reg = self.hold_vector(n, true);
+        let known = self.held.vectors[reg as usize].map_or(16, |held| held.size);
+        if !alone || known <= size || size == 16 {
+            return reg;
+        }
+        self.get(scratch, n, 0, size);
+        scratch
     }
 
     /// Does one instruction, or lets the interpreter do it.
@@ -581,15 +606,16 @@ impl Block {
 
     /// Compares Vn with Vm, or with zero when bit 3 is set, and writes the flags to the context.
     fn compare(&mut self, word: u32, f: Format) {
-        self.number_of(0, bits(word, 5, 5), f);
-        if bit(word, 3) {
+        let a = self.read(0, bits(word, 5, 5), f.size(), false);
+        let b = if bit(word, 3) {
             self.sse(0, false, 0x0f57, 1, 1);
+            1
         } else {
-            self.number_of(1, bits(word, 16, 5), f);
-        }
+            self.read(1, bits(word, 16, 5), f.size(), false)
+        };
         // COMISS and UCOMISS
         let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
-        self.sse(f.vector(), false, opcode, 0, 1);
+        self.sse(f.vector(), false, opcode, a, b);
         self.number(RAX, 2 << 28);
         // Equal, less and unordered, which has the flags of both others too.
         for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
@@ -686,15 +712,15 @@ impl Block {
         self.arithmetic();
         match op {
             Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FnmulScalar | Op::FdivScalar => {
-                self.number_of(0, n, f);
-                self.number_of(1, m, f);
+                let a = self.read(0, n, f.size(), true);
+                let b = self.read(1, m, f.size(), false);
                 let opcode = match op {
-                    Op::FaddScalar => 0x0f58,
-                    Op::FsubScalar => 0x0f5c,
-                    Op::FdivScalar => 0x0f5e,
-                    _ => 0x0f59,
+                    Op::FaddScalar => 0x58,
+                    Op::FsubScalar => 0x5c,
+                    Op::FdivScalar => 0x5e,
+                    _ => 0x59,
                 };
-                self.sse(scalar, false, opcode, 0, 1);
+                self.three(scalar, opcode, 0, a, b);
                 self.check_number(f);
                 if op == Op::FnmulScalar {
                     self.sse(0x66, wide, 0x0f7e, 0, RAX);
@@ -769,15 +795,15 @@ impl Block {
             }
             Op::FmaddScalar => {
                 self.number_of(0, bits(word, 10, 5), f);
-                self.number_of(1, n, f);
-                self.number_of(2, m, f);
+                let a = self.read(1, n, f.size(), false);
+                let b = self.read(2, m, f.size(), false);
                 let opcode = match (bit(word, 21), bit(word, 15)) {
                     (false, false) => 0xb9,
                     (false, true) => 0xbd,
                     (true, false) => 0xbf,
                     (true, true) => 0xbb,
                 };
-                self.fused(wide, opcode, 0, 1, 2);
+                self.fused(wide, opcode, 0, a, b);
                 self.check_number(f);
             }
             Op::Fcvt => {
@@ -982,22 +1008,35 @@ impl Block {
             op,
             Op::FaddPair | Op::FmaxPair | Op::FmaxnmPair | Op::FminPair | Op::FminnmPair
         );
-        self.get(0, n, 0, size);
+        let fused = matches!(op, Op::Fmla | Op::Fmls | Op::FmlaFmlsElement);
+        // These need both in registers that they can change.
+        let copies = pairs
+            || matches!(op, Op::Fdiv | Op::Fsqrt | Op::Fmax | Op::Fmaxnm | Op::Fmin | Op::Fminnm);
+        let (mut a, mut b) = (0, 1);
+        if copies {
+            self.get(0, n, 0, size);
+        } else {
+            a = self.read(if fused { 2 } else { 0 }, n, size, true);
+        }
         if element {
             let index =
                 if wide { bits(word, 11, 1) } else { bits(word, 11, 1) << 1 | bits(word, 21, 1) };
             let bytes = if wide { 8 } else { 4 };
-            self.get(1, m, index * bytes, bytes);
-            if !one {
-                self.sse(0x66, false, 0x0f70, 1, 1); // PSHUFD
-                self.byte(match (wide, size) {
-                    (true, _) => 0x44,
-                    (_, 16) => 0,
-                    _ => 0xa0,
-                });
+            if size == 16 {
+                let from = self.hold_vector(m, true);
+                self.sse(0x66, false, 0x0f70, 1, from); // PSHUFD
+                self.byte(if wide { 0x44 + 0xaa * index as u8 } else { 0x55 * index as u8 });
+            } else {
+                self.get(1, m, index * bytes, bytes);
+                if !one {
+                    self.sse(0x66, false, 0x0f70, 1, 1);
+                    self.byte(0xa0);
+                }
             }
-        } else {
+        } else if copies {
             self.get(1, m, 0, size);
+        } else {
+            b = self.read(1, m, size, true);
         }
         let op = match op {
             Op::FaddPair => Op::Fadd,
@@ -1018,9 +1057,8 @@ impl Block {
         let subtract = op == Op::Fmls || op == Op::FmlaFmlsElement && bit(word, 14);
         match op {
             Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => {
-                self.sse(0, false, 0x0f28, 2, 0);
                 self.get(0, d, 0, size);
-                self.fused(wide, if subtract { 0xbc } else { 0xb8 }, 0, 2, 1);
+                self.fused(wide, if subtract { 0xbc } else { 0xb8 }, 0, a, b);
             }
             Op::Fdiv | Op::Fsqrt => {
                 if size == 8 {
@@ -1039,9 +1077,9 @@ impl Block {
                 }
                 return;
             }
-            Op::Fadd => self.sse(vector, false, 0x0f58, 0, 1),
-            Op::Fsub | Op::Fabd => self.sse(vector, false, 0x0f5c, 0, 1),
-            _ => self.sse(vector, false, 0x0f59, 0, 1),
+            Op::Fadd => self.three(vector, 0x58, 0, a, b),
+            Op::Fsub | Op::Fabd => self.three(vector, 0x5c, 0, a, b),
+            _ => self.three(vector, 0x59, 0, a, b),
         }
         self.check_vector(f);
         if op == Op::Fabd {
