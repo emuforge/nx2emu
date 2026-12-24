@@ -88,7 +88,7 @@ impl SparseRegions {
     }
 
     /// The check that comes before the locks.
-    fn is_outside_span(&self, gpu_address: u64, size: u64) -> bool {
+    pub(crate) fn is_outside_span(&self, gpu_address: u64, size: u64) -> bool {
         size == 0
             || gpu_address.saturating_add(size) <= self.low.load(Ordering::Relaxed)
             || gpu_address >= self.high.load(Ordering::Relaxed)

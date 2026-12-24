@@ -8,10 +8,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Left out: the tables of pages, the TLBs, the snapshot of the mappings and the runs of big pages (memory_manager.cpp:82-350,
-// 419-470, 1115-1242), which only make the same answers faster; `WriteConstantBufferData` and what belongs to it (968-1070),
-// which only the split's fast draw calls; `WriteWordsCached` (943-960), which only the split calls; what is kept of writes to
-// pages without memory (`WriteKept`, 893), as in `device_ranges`.
+// Lichii has tables of pages, TLBs of them, and the runs that they make (memory_manager.cpp:82-350, 1115-1242). `Space` keeps
+// the runs themselves and has the ones that were asked for last near, so each answer comes from a run here. The renderer's
+// memory manager has a TLB of them for each thread. `WriteConstantBufferData` (968-1070) is in engines/maxwell_3d.
+//
+// Left out: `WriteConstantBufferDataAndCompare` (1007-1054), which nothing calls; `WriteWordsCached` (943-960), which only the
+// split calls; what is kept of writes to pages without memory (`WriteKept`, 893), as in `device_ranges`.
 
 use std::ops::Range;
 
@@ -152,6 +154,7 @@ fn mapping_changes(
 pub(crate) struct Caching {
     accumulator: InvalidationAccumulator,
     inline_accumulator: InvalidationAccumulator,
+    constant_buffer_writes: Vec<(DAddr, usize)>,
 }
 
 /// What [`crate::EngineState::flush_caching`] takes out for the renderer, in this order.
@@ -161,6 +164,18 @@ pub struct CachedWrites {
     pub inner: Vec<(DAddr, usize)>,
     /// For `InvalidateInlineData`.
     pub inline_data: Vec<(DAddr, usize)>,
+    /// For `InvalidateConstantBufferData`.
+    pub constant_buffer_data: Vec<(DAddr, usize)>,
+}
+
+impl CachedWrites {
+    /// Forgets them and keeps the room.
+    pub fn clear(&mut self) {
+        let Self { inner, inline_data, constant_buffer_data } = self;
+        for writes in [inner, inline_data, constant_buffer_data] {
+            writes.clear();
+        }
+    }
 }
 
 impl Caching {
@@ -170,18 +185,32 @@ impl Caching {
         self.inline_accumulator.add(at, size);
     }
 
-    /// The first half of `FlushCaching`: the ranges, which the caller gives to the renderer.
-    pub fn flush(&mut self, memory: MemoryManager<'_>) -> CachedWrites {
-        let mut writes = CachedWrites::default();
+    /// `RecordConstantBufferWrite`: for the next `FlushCaching`, joined with the write before when they touch.
+    pub fn record_constant_buffer_write(&mut self, at: DAddr, size: usize) {
+        if let Some((last, last_size)) = self.constant_buffer_writes.last_mut() {
+            let (last_end, end) = (*last + *last_size as u64, at + size as u64);
+            if at <= last_end && *last <= end {
+                *last = at.min(*last);
+                *last_size = (end.max(last_end) - *last) as usize;
+                return;
+            }
+        }
+        self.constant_buffer_writes.push((at, size));
+    }
+
+    /// The first half of `FlushCaching`: adds the ranges to `writes`, which the caller gives to the renderer.
+    pub fn flush(&mut self, memory: MemoryManager<'_>, writes: &mut CachedWrites) {
         for (accumulator, out) in [
             (&mut self.accumulator, &mut writes.inner),
             (&mut self.inline_accumulator, &mut writes.inline_data),
         ] {
             accumulator.invalidate_all(|at, size| {
-                out.extend(memory.get_submapped_device_range(at, size));
+                memory.for_each_submapped_device_range(at, size, |place, size| {
+                    out.push((place, size));
+                });
             });
         }
-        writes
+        writes.constant_buffer_data.append(&mut self.constant_buffer_writes);
     }
 }
 
@@ -192,6 +221,38 @@ pub(crate) enum Order {
     List,
     /// Into memory, as part of a copy that the renderer left to the front end.
     Copy,
+}
+
+/// The parts of a range that have memory: the device address of each, and which bytes of the range it is. Nearly every range
+/// has one, for which no room is asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Runs {
+    first: Option<(DAddr, Range<usize>)>,
+    rest: Vec<(DAddr, Range<usize>)>,
+}
+
+impl Runs {
+    /// A range that goes on in memory.
+    #[must_use]
+    pub const fn one(place: DAddr, size: usize) -> Self {
+        Self { first: Some((place, 0..size)), rest: Vec::new() }
+    }
+
+    fn push(&mut self, run: (DAddr, Range<usize>)) {
+        match &mut self.first {
+            None => self.first = Some(run),
+            Some(_) => self.rest.push(run),
+        }
+    }
+}
+
+impl IntoIterator for Runs {
+    type Item = (DAddr, Range<usize>);
+    type IntoIter =
+        std::iter::Chain<std::option::IntoIter<Self::Item>, std::vec::IntoIter<Self::Item>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.first.into_iter().chain(self.rest)
+    }
 }
 
 /// An address space over the console's memory. What the renderer still has to write is not in what this reads.
@@ -255,24 +316,34 @@ impl MemoryManager<'_> {
         gap.clamp(1, ADDRESS_SPACE_SIZE)
     }
 
-    /// Each part of a range that has memory, joined where memory goes on (`ForEachMappedDeviceRun`), and whether all of the
-    /// range is mapped or sparse.
-    #[must_use]
-    pub fn runs(&self, at: GPUVAddr, size: usize) -> (Vec<(DAddr, Range<usize>)>, bool) {
+    /// `ForEachMappedDeviceRun`: calls `f` with each part of a range that has memory, joined where memory goes on, until it
+    /// says `false`. Whether all of the range that was looked at is mapped or sparse.
+    pub fn for_each_run(
+        &self,
+        at: GPUVAddr,
+        size: usize,
+        mut f: impl FnMut(DAddr, Range<usize>) -> bool,
+    ) -> bool {
         let size = size as u64;
-        let mut runs: Vec<(DAddr, Range<usize>)> = Vec::new();
+        let mut last: Option<(DAddr, Range<u64>)> = None;
         let (mut done, mut is_mapped) = (0, true);
         while done < size {
             let left = match self.find(at.wrapping_add(done)) {
                 Some((Some(place), left, _)) => {
                     let end = done + left.min(size - done);
-                    match runs.last_mut() {
+                    match &mut last {
                         Some((start, part))
-                            if part.end as u64 == done && *start + part.len() as u64 == place =>
+                            if part.end == done && *start + (done - part.start) == place =>
                         {
-                            part.end = end as usize;
+                            part.end = end;
                         }
-                        _ => runs.push((place, done as usize..end as usize)),
+                        _ => {
+                            if let Some((start, part)) = last.replace((place, done..end))
+                                && !f(start, part.start as usize..part.end as usize)
+                            {
+                                return is_mapped;
+                            }
+                        }
                     }
                     left
                 }
@@ -285,15 +356,43 @@ impl MemoryManager<'_> {
             };
             done += left.min(size - done);
         }
+        if let Some((start, part)) = last {
+            f(start, part.start as usize..part.end as usize);
+        }
+        is_mapped
+    }
+
+    /// The parts of [`MemoryManager::for_each_run`], and whether all of the range is mapped or sparse.
+    #[must_use]
+    pub fn runs(&self, at: GPUVAddr, size: usize) -> (Runs, bool) {
+        let mut runs = Runs::default();
+        let is_mapped = self.for_each_run(at, size, |place, part| {
+            runs.push((place, part));
+            true
+        });
         (runs, is_mapped)
     }
 
     /// `GetSubmappedDeviceRange`: the places of a range, as far as it lies in the address space.
+    pub fn for_each_submapped_device_range(
+        &self,
+        at: GPUVAddr,
+        size: usize,
+        mut f: impl FnMut(DAddr, usize),
+    ) {
+        let size = size.min(ADDRESS_SPACE_SIZE.saturating_sub(at) as usize);
+        self.for_each_run(at, size, |place, part| {
+            f(place, part.len());
+            true
+        });
+    }
+
+    /// The same as a list.
     #[must_use]
     pub fn get_submapped_device_range(&self, at: GPUVAddr, size: usize) -> Vec<(DAddr, usize)> {
-        let size = size.min(ADDRESS_SPACE_SIZE.saturating_sub(at) as usize);
-        let (runs, _) = self.runs(at, size);
-        runs.into_iter().map(|(place, part)| (place, part.len())).collect()
+        let mut places = Vec::new();
+        self.for_each_submapped_device_range(at, size, |place, size| places.push((place, size)));
+        places
     }
 
     /// `GetSubmappedRange`: the parts of a range that have memory, by their graphics addresses. One ends where memory does
@@ -301,18 +400,25 @@ impl MemoryManager<'_> {
     #[must_use]
     pub fn get_submapped_range(&self, at: GPUVAddr, size: usize) -> Vec<(GPUVAddr, usize)> {
         let size = size.min(ADDRESS_SPACE_SIZE.saturating_sub(at) as usize);
-        let (runs, _) = self.runs(at, size);
-        runs.into_iter().map(|(_, part)| (at + part.start as u64, part.len())).collect()
+        let mut parts = Vec::new();
+        self.for_each_run(at, size, |_, part| {
+            parts.push((at + part.start as u64, part.len()));
+            true
+        });
+        parts
     }
 
     /// `MaxContinuousRange`: how much of a range goes on in memory from its start.
     #[must_use]
     pub fn max_continuous_range(&self, at: GPUVAddr, size: usize) -> usize {
-        if !Self::is_range(at, size) {
-            return 0;
+        let mut most = 0;
+        if Self::is_range(at, size) {
+            self.for_each_run(at, size, |_, part| {
+                most = if part.start == 0 { part.end } else { 0 };
+                false
+            });
         }
-        let (runs, _) = self.runs(at, size);
-        runs.first().filter(|(_, part)| part.start == 0).map_or(0, |(_, part)| part.len())
+        most
     }
 
     /// `IsContinuousRange`.
@@ -324,8 +430,13 @@ impl MemoryManager<'_> {
     /// `IsFullyMappedRange`. A sparse range is not mapped, as with Lichii's big pages.
     #[must_use]
     pub fn is_fully_mapped_range(&self, at: GPUVAddr, size: usize) -> bool {
+        let mut mapped = 0;
         Self::is_range(at, size)
-            && self.runs(at, size).0.iter().map(|(_, part)| part.len()).sum::<usize>() == size
+            && self.for_each_run(at, size, |_, part| {
+                mapped += part.len();
+                true
+            })
+            && mapped == size
     }
 
     /// `GetMemoryLayoutSize`: how far the same page kind goes on.
@@ -385,12 +496,11 @@ impl MemoryManager<'_> {
 
     /// The copy of `WriteBlockImpl`.
     fn copy_in(&self, at: GPUVAddr, data: &[u8]) -> bool {
-        let (runs, is_mapped) = self.runs(at, data.len());
-        let device = self.memory.device_memory();
-        for (place, part) in runs {
-            device.write_block_unsafe(place, &data[part]);
-        }
-        is_mapped
+        let Memory { physical, ranges, .. } = self.memory;
+        self.for_each_run(at, data.len(), |place, part| {
+            ranges.write_block_unsafe(physical, place, &data[part]);
+            true
+        })
     }
 }
 
@@ -402,7 +512,7 @@ impl Context<'_> {
         MemoryManager { space: shared.spaces.get(&channel.space), memory: &shared.memory }
     }
 
-    pub(crate) fn runs(&self, at: GPUVAddr, size: usize) -> Vec<(DAddr, Range<usize>)> {
+    pub(crate) fn runs(&self, at: GPUVAddr, size: usize) -> Runs {
         self.gpu_memory().runs(at, size).0
     }
 
@@ -490,8 +600,10 @@ impl Context<'_> {
             return self.write_for_others(at, data, order, who);
         }
         self.gpu_memory().back_sparse_write(at, data);
-        for (place, part) in self.runs(at, data.len()) {
-            self.shared.renderer.finish_read(place, part.len() as u64);
+        if self.shared.renderer.has_read_downloads() {
+            for (place, part) in self.runs(at, data.len()) {
+                self.shared.renderer.finish_read(place, part.len() as u64);
+            }
         }
         self.write_memory(at, data, who);
     }
@@ -528,12 +640,16 @@ impl Context<'_> {
         let Self { shared, channel } = self;
         let Some(caching) = shared.caching.get_mut(&channel.space) else { return };
         let space = shared.spaces.get(&channel.space);
-        let writes = caching.flush(MemoryManager { space, memory: &shared.memory });
+        let mut writes = CachedWrites::default();
+        caching.flush(MemoryManager { space, memory: &shared.memory }, &mut writes);
         if !writes.inner.is_empty() {
             shared.renderer.inner_invalidation(&writes.inner);
         }
         if !writes.inline_data.is_empty() {
             shared.renderer.invalidate_inline_data(&writes.inline_data);
+        }
+        if !writes.constant_buffer_data.is_empty() {
+            shared.renderer.invalidate_constant_buffer_data(&writes.constant_buffer_data);
         }
     }
 

@@ -207,6 +207,15 @@ impl Renderer for Watched {
     fn finish_read(&mut self, addr: DAddr, size: u64) {
         self.renderer.finish_read(addr, size);
     }
+    fn has_read_downloads(&self) -> bool {
+        self.renderer.has_read_downloads()
+    }
+    fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
+        self.renderer.read_downloads_may_cover(addr, size)
+    }
+    fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
+        self.renderer.is_range_cached(addr, size)
+    }
     fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {
         self.renderer.note_report_pending(addr, size)
     }

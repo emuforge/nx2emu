@@ -146,10 +146,11 @@ pub trait EngineState {
         log::missing("the address space (EngineState::memory_manager)");
         None
     }
-    /// `MemoryManager::FlushCaching`: takes the writes of the lists that the caches were not told of yet. The renderer gives
-    /// them to its `inner_invalidation` and `invalidate_inline_data`, in this order, where Lichii's calls `FlushCaching`.
-    fn flush_caching(&mut self) -> CachedWrites {
-        CachedWrites::default()
+    /// `MemoryManager::FlushCaching`: adds the writes of the lists that the caches were not told of yet to `writes`. The
+    /// renderer gives them to its `inner_invalidation`, `invalidate_inline_data` and `invalidate_constant_buffer_data`, in this
+    /// order, where Lichii's calls `FlushCaching`.
+    fn flush_caching(&mut self, writes: &mut CachedWrites) {
+        let _ = writes;
     }
 }
 
@@ -597,6 +598,22 @@ pub trait Renderer: Send {
     /// `FinishRead`: what [`Renderer::flush_region_for_read`] began.
     fn finish_read(&mut self, addr: DAddr, size: u64) {
         let _ = (addr, size);
+    }
+    /// `g_read_downloads != 0`: whether [`Renderer::finish_read`] may have something to finish anywhere. One that cannot tell
+    /// says `true`.
+    fn has_read_downloads(&self) -> bool {
+        true
+    }
+    /// `ReadDownloadsMayCover`: the same for a range.
+    fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        true
+    }
+    /// `IsRangeCached`: whether the guest's writes to every page of the range reach the renderer. One that cannot tell says
+    /// `false`.
+    fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
+        let _ = (addr, size);
+        false
     }
     /// `NoteReportPending`.
     fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {

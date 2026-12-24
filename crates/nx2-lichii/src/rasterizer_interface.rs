@@ -16,6 +16,7 @@ use nx2_gpu::nx2::Semaphores;
 use nx2_types::{COUNTER_HZ, Clock};
 
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
+use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
 use crate::buffer_cache::nx2_async_readback::G_READ_DOWNLOADS;
 pub use crate::buffer_cache::nx2_async_readback::RasterizerDownloadArea;
 use crate::cache_types::{DAddr, DEVICE_PAGESIZE};
@@ -44,11 +45,16 @@ thread_local! {
     pub static G_SIGNALING_QUERY_REPORT_FENCE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `VideoCore::ReadDownloadsMayCover`. The bitmap of the pages that may hold GPU writes (`Tegra::Nx2MayBeGpuWritten`) is not
-/// asked: it only saves a look into the buffer cache.
+/// `VideoCore::g_read_downloads != 0`
 #[must_use]
-pub fn read_downloads_may_cover(_addr: DAddr, _size: u64) -> bool {
+pub fn has_read_downloads() -> bool {
     G_READ_DOWNLOADS.load(Ordering::Acquire) != 0
+}
+
+/// `VideoCore::ReadDownloadsMayCover`: the downloads take only GPU-modified bytes, whose pages are marked.
+#[must_use]
+pub fn read_downloads_may_cover(addr: DAddr, size: u64) -> bool {
+    has_read_downloads() && nx2_may_be_gpu_written(addr, size)
 }
 
 /// The guest CPU's writes to pages that a cache holds (`GPUDirtyMemoryManager` and `GPU::applying_writes`).

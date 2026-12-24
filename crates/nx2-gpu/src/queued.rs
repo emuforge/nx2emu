@@ -796,6 +796,27 @@ impl Queue {
         }
     }
 
+    pub(crate) fn has_read_downloads(&self) -> bool {
+        match &self.0 {
+            Way::Direct(renderer, _) => renderer.has_read_downloads(),
+            Way::Thread(_) => false,
+        }
+    }
+
+    pub(crate) fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
+        match &self.0 {
+            Way::Direct(renderer, _) => renderer.read_downloads_may_cover(addr, size),
+            Way::Thread(_) => false,
+        }
+    }
+
+    pub(crate) fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
+        match &self.0 {
+            Way::Direct(renderer, _) => renderer.is_range_cached(addr, size),
+            Way::Thread(_) => false,
+        }
+    }
+
     pub(crate) fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
         self.here().is_some_and(|renderer| renderer.may_hold_images_or_reports(addr, size))
     }
@@ -861,6 +882,12 @@ impl Queue {
     pub(crate) fn invalidate_inline_data(&mut self, sequences: &[(DAddr, usize)]) {
         if let Some(renderer) = self.here() {
             renderer.invalidate_inline_data(sequences);
+        }
+    }
+
+    pub(crate) fn invalidate_constant_buffer_data(&mut self, sequences: &[(DAddr, usize)]) {
+        if let Some(renderer) = self.here() {
+            renderer.invalidate_constant_buffer_data(sequences);
         }
     }
 

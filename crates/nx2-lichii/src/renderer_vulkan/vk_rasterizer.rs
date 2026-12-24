@@ -23,6 +23,7 @@ use nx2_gpu::engines::maxwell_3d::{
     MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, NUM_REGS, NUM_RENDER_TARGETS,
     NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES, NUM_VIEWPORTS,
 };
+use nx2_gpu::memory_manager::CachedWrites;
 use nx2_gpu::{EngineState, SparseRegions};
 
 use crate::buffer_cache::buffer_cache_base::Binding;
@@ -1387,6 +1388,8 @@ pub struct RasterizerVulkan {
     /// What inline_to_memory gives to `MemoryManager::AccumulateInvalidation`, as device addresses: the memory managers are
     /// the front's.
     accumulated_invalidations: Vec<(DAddr, usize)>,
+    /// The ranges of the last `flush_caching`, for their room.
+    cached_writes: CachedWrites,
     landed_words: LandedWords,
     /// Stays all zero: only ever resized.
     zero_clear_bytes: Vec<u8>,
@@ -1685,6 +1688,7 @@ impl RasterizerVulkan {
             vertex_input_recorded: false,
             pending_zero_clear: None,
             accumulated_invalidations: Vec::new(),
+            cached_writes: CachedWrites::default(),
             landed_words: LandedWords::default(),
             zero_clear_bytes: Vec::new(),
             depth_bias_slope_scale: 1.0,
@@ -1713,7 +1717,8 @@ impl RasterizerVulkan {
     /// `MemoryManager::FlushCaching`: the writes that the front end collected reach the caches.
     fn flush_caching(&mut self, channel: &mut ChannelInfo<'_>) {
         self.note_cpu_writes();
-        let mut writes = channel.front.flush_caching();
+        let mut writes = std::mem::take(&mut self.cached_writes);
+        channel.front.flush_caching(&mut writes);
         writes.inner.append(&mut self.accumulated_invalidations);
         if !writes.inner.is_empty() {
             self.inner_invalidation(&writes.inner);
@@ -1721,6 +1726,11 @@ impl RasterizerVulkan {
         if !writes.inline_data.is_empty() {
             self.invalidate_inline_data(&writes.inline_data);
         }
+        if !writes.constant_buffer_data.is_empty() {
+            self.invalidate_constant_buffer_data(&writes.constant_buffer_data);
+        }
+        writes.clear();
+        self.cached_writes = writes;
     }
 
     /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -4588,7 +4598,7 @@ impl RasterizerVulkan {
         // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
         // pages stay CPU-modified, and uniform keeps learn of the write from the draw's fast draw
         // delta (BufferCache::constant_data_reaches_buffers).
-        let mut applied: Vec<(DAddr, usize)> = Vec::with_capacity(sequences.len());
+        let mut applied: Vec<(DAddr, usize)> = Vec::new();
         for &(addr, size) in sequences {
             if !constant_buffer_data
                 || buffers!(self, constant_data_reaches_buffers(addr, size as u64))

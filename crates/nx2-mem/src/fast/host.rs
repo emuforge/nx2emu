@@ -133,6 +133,24 @@ impl Shared {
         unsafe { copy_in(at, data) }
     }
 
+    /// Whether these bytes are there.
+    pub fn matches(&self, offset: u64, data: &[u8]) -> bool {
+        let at = self.at(offset, data.len());
+        let (words, rest) = data.as_chunks::<8>();
+        let mut done = 0;
+        for word in words {
+            // SAFETY: `at` has as many bytes as `data`.
+            if unsafe { load_word(at.add(done)) } != u64::from_ne_bytes(*word) {
+                return false;
+            }
+            done += 8;
+        }
+        let mut last = [0; 8];
+        // SAFETY: as above, and `last` has room for the less than eight bytes that are left.
+        unsafe { copy_part(at.add(done), last.as_mut_ptr(), rest.len()) };
+        last[..rest.len()] == *rest
+    }
+
     pub fn fill(&self, offset: u64, size: u64, byte: u8) {
         let at = self.at(offset, usize::try_from(size).expect("a size of the host"));
         // SAFETY: there are `size` bytes at `at`, and the direction flag is clear, as it always is between functions.
@@ -232,7 +250,24 @@ fn parts(at: *const u8, size: usize) -> (usize, usize) {
     (head, (size - head) / 8)
 }
 
-/// Copies words that are aligned in guest memory, so that none of them is torn, and single bytes around them.
+/// Copies less than eight bytes. The half word that is aligned when they start or end at a whole word is not torn.
+///
+/// # Safety
+/// `count` bytes can be read at `from` and written at `to`.
+#[inline(always)]
+unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
+    if count == 4 {
+        // SAFETY: the caller's.
+        unsafe {
+            asm!("mov {v:e}, [{from}]", "mov [{to}], {v:e}", v = out(reg) _, from = in(reg) from, to = in(reg) to, options(nostack, preserves_flags));
+        }
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe { copy_bytes(from, to, count) }
+}
+
+/// Copies words that are aligned in guest memory, so that none of them is torn, and what is around them.
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `out`.
@@ -241,10 +276,10 @@ unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
     let to = out.as_mut_ptr();
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
     unsafe {
-        copy_bytes(at, to, head);
+        copy_part(at, to, head);
         copy_words(at.add(head), to.add(head), words);
         let done = head + 8 * words;
-        copy_bytes(at.add(done), to.add(done), out.len() - done);
+        copy_part(at.add(done), to.add(done), out.len() - done);
     }
 }
 
@@ -257,10 +292,10 @@ unsafe fn copy_in(at: *mut u8, data: &[u8]) {
     let from = data.as_ptr();
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
     unsafe {
-        copy_bytes(from, at, head);
+        copy_part(from, at, head);
         copy_words(from.add(head), at.add(head), words);
         let done = head + 8 * words;
-        copy_bytes(from.add(done), at.add(done), data.len() - done);
+        copy_part(from.add(done), at.add(done), data.len() - done);
     }
 }
 

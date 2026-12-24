@@ -196,12 +196,12 @@ pub(super) const fn is_fast_draw_delta_method(method: usize) -> bool {
 const FAST_DRAW_HEADER_SIZE: u64 = 0x20;
 
 /// `FastDrawHeadersSize`.
-fn fast_draw_headers_size(regs: &Regs) -> u64 {
+pub(super) fn fast_draw_headers_size(regs: &Regs) -> u64 {
     (u64::from(regs.tex_header.limit) + 1) * FAST_DRAW_HEADER_SIZE
 }
 
 /// `FastDrawSamplersSize`: as `synchronize_descriptors` of the texture cache sizes the sampler table.
-fn fast_draw_samplers_size(regs: &Regs) -> u64 {
+pub(super) fn fast_draw_samplers_size(regs: &Regs) -> u64 {
     let limit = match regs.sampler_binding {
         SamplerBinding::ViaHeaderBinding => regs.tex_header.limit,
         _ => regs.tex_sampler.limit,
@@ -210,7 +210,7 @@ fn fast_draw_samplers_size(regs: &Regs) -> u64 {
 }
 
 /// The channel's memory manager, with what tells its mappings from others.
-struct ChannelMemory<'a>(MemoryManager<'a>, (usize, u64));
+pub(super) struct ChannelMemory<'a>(pub MemoryManager<'a>, pub (usize, u64));
 
 impl SpansMemory for ChannelMemory<'_> {
     fn mappings(&self) -> (usize, u64) {

@@ -87,6 +87,14 @@ impl PhysicalMemory {
         }
     }
 
+    /// Whether guest memory has these bytes. This is the graphics processor's side: it is not tracked.
+    #[must_use]
+    pub fn matches(&self, address: PAddr, data: &[u8]) -> bool {
+        let mut found = vec![0; data.len()];
+        self.copy_out(address, &mut found);
+        found == data
+    }
+
     /// Reads one value.
     #[must_use]
     pub fn read<T: Pod>(&self, address: PAddr) -> T {

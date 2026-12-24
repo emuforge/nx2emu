@@ -418,12 +418,19 @@ impl DeviceMemory {
     /// `WriteBlockUnsafe`. A write where there is no memory is lost: the graphics memory manager gives a sparse region's
     /// block some before it writes there.
     pub fn write_block_unsafe(&self, address: u64, src: &[u8]) {
+        self.ranges.write_block_unsafe(&self.physical, address, src);
+    }
+}
+
+impl DeviceRanges {
+    /// [`DeviceMemory::write_block_unsafe`] for whoever has the two parts.
+    pub fn write_block_unsafe(&self, physical: &PhysicalMemory, address: u64, src: &[u8]) {
         let mut done = 0;
         while done < src.len() {
             let left = src.len() - done;
-            let (place, bytes) = self.ranges.find(address + done as u64, left as u64);
+            let (place, bytes) = self.find(address + done as u64, left as u64);
             match place {
-                Some(place) => self.physical.copy_in(place, &src[done..done + bytes as usize]),
+                Some(place) => physical.copy_in(place, &src[done..done + bytes as usize]),
                 None => {
                     static REPORTED: AtomicU32 = AtomicU32::new(0);
                     report(&REPORTED, "WriteBlock", address + done as u64, address, src.len());
@@ -431,6 +438,22 @@ impl DeviceMemory {
             }
             done += bytes as usize;
         }
+    }
+
+    /// `ConstantBufferDataMatches`: whether memory has these bytes. What has no memory does not match.
+    #[must_use]
+    pub fn matches(&self, physical: &PhysicalMemory, address: u64, data: &[u8]) -> bool {
+        let mut done = 0;
+        while done < data.len() {
+            let left = data.len() - done;
+            let (place, bytes) = self.find(address + done as u64, left as u64);
+            let part = &data[done..done + bytes as usize];
+            if !place.is_some_and(|place| physical.matches(place, part)) {
+                return false;
+            }
+            done += bytes as usize;
+        }
+        true
     }
 }
 

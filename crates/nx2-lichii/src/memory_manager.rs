@@ -6,18 +6,20 @@
 //!
 //! The front end has the mappings and changes them. The caches keep the memory manager of a channel, and their threads read
 //! through it, so a [`MemoryManager`] has the same mappings once more and follows the front end's with each command.
-//! This departs from C++, where all share one page table: each change is done twice, and each look takes a lock.
+//! This departs from C++, where all share one page table: each change is done twice. The lock is only taken for what is not in
+//! the thread's TLB.
 //!
 //! nx2-mem gives out no pointer to guest memory: where C++ gives a host pointer or span, a device address (with a size)
 //! stands for it, which is read and written through [`MemoryManager::memory`]. The rasterizer that C++ binds to the memory
 //! manager is an argument, or is in a [`BoundMemoryManager`]. The writes that tell the caches are the front end's.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use nx2_gpu::memory_manager as front;
+use nx2_gpu::memory_manager::{self as front, Runs};
 use nx2_gpu::space::{Memory, Space};
 use nx2_gpu::{EngineState, SYNCPOINTS, SparseRegions};
 use nx2_types::GpuVa;
@@ -30,6 +32,42 @@ const ADDRESS_SPACE_SIZE: u64 = 1 << ADDRESS_SPACE_BITS;
 
 /// `rasterizer->FlushRegion(dev_addr, size, which)`
 pub type FlushRegion<'a> = &'a mut dyn FnMut(DAddr, usize, CacheType);
+
+/// `PageTlbEntry`, with a whole run in place of a page: where [begin, end) of an address space leads.
+#[derive(Clone, Copy)]
+struct TlbEntry {
+    /// 0 is none.
+    owner_id: u64,
+    serial: u64,
+    begin: GPUVAddr,
+    end: GPUVAddr,
+    device: DAddr,
+}
+
+/// `BigTlbSize`
+const TLB_SIZE: usize = 512;
+const TLB_FIB_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+const BIG_PAGE_BITS: u32 = 16;
+/// How many ranges of the front end are joined to a run at most.
+const MAX_JOINED: usize = 32;
+
+thread_local! {
+    static TLB: [Cell<TlbEntry>; TLB_SIZE] = const {
+        [const { Cell::new(TlbEntry { owner_id: 0, serial: 0, begin: 0, end: 0, device: 0 }) }; TLB_SIZE]
+    };
+}
+
+/// `BigTlbIndex`
+const fn tlb_index(gpu_addr: GPUVAddr) -> usize {
+    ((gpu_addr >> BIG_PAGE_BITS).wrapping_mul(TLB_FIB_MUL) >> (64 - TLB_SIZE.trailing_zeros()))
+        as usize
+}
+
+/// `unique_identifier_generator`: the TLBs know a memory manager by it.
+fn next_owner_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 struct Spaces {
     space: Space,
@@ -49,6 +87,7 @@ pub struct MemoryManager {
     /// Those of the console, which C++ has once for the process.
     sparse_regions: Arc<SparseRegions>,
     unique_identifier: usize,
+    owner_id: u64,
     /// Bumped after each page table change.
     map_serial: AtomicU64,
 }
@@ -83,7 +122,8 @@ impl MemoryManager {
         let its = Memory { physical, device, ranges, sparse_regions: sparse_regions.clone() };
         let map_serial = AtomicU64::new(its.mapping_changes(&space));
         let spaces = Mutex::new(Spaces { space, memory: its });
-        Self { spaces, memory, sparse_regions, unique_identifier, map_serial }
+        let owner_id = next_owner_id();
+        Self { spaces, memory, sparse_regions, unique_identifier, owner_id, map_serial }
     }
 
     fn lock(&self) -> MutexGuard<'_, Spaces> {
@@ -172,7 +212,41 @@ impl MemoryManager {
         if !self.is_within_gpu_address_range(gpu_addr) {
             return None;
         }
-        self.lock().front().gpu_to_cpu_address(gpu_addr)
+        Some(self.find_run(gpu_addr)?.0)
+    }
+
+    /// The device address, and how many bytes go on from there, at least up to where the page kind changes.
+    #[inline]
+    fn find_run(&self, gpu_addr: GPUVAddr) -> Option<(DAddr, u64)> {
+        let serial = self.map_serial();
+        let entry = TLB.with(|tlb| tlb[tlb_index(gpu_addr)].get());
+        if entry.owner_id == self.owner_id
+            && entry.serial == serial
+            && (entry.begin..entry.end).contains(&gpu_addr)
+        {
+            return Some((entry.device + (gpu_addr - entry.begin), entry.end - gpu_addr));
+        }
+        self.find_new_run(gpu_addr)
+    }
+
+    #[cold]
+    fn find_new_run(&self, gpu_addr: GPUVAddr) -> Option<(DAddr, u64)> {
+        let spaces = self.lock();
+        // The serial changes with the lock held only.
+        let serial = self.map_serial();
+        let front = spaces.front();
+        let (Some(device), left) = front.gpu_to_cpu_span(gpu_addr, usize::MAX) else { return None };
+        let mut size = left as u64;
+        for _ in 0..MAX_JOINED {
+            match front.gpu_to_cpu_span(gpu_addr + size, usize::MAX) {
+                (Some(next), left) if next == device + size => size += left as u64,
+                _ => break,
+            }
+        }
+        let end = gpu_addr + size;
+        let entry = TlbEntry { owner_id: self.owner_id, serial, begin: gpu_addr, end, device };
+        TLB.with(|tlb| tlb[tlb_index(gpu_addr)].set(entry));
+        Some((device, size))
     }
 
     /// `GpuToCpuAddress(addr, size)`: the first page of the range that has memory.
@@ -187,7 +261,10 @@ impl MemoryManager {
     /// Translates `gpu_addr` and returns the contiguous mapped step (up to `max_size`).
     #[must_use]
     pub fn gpu_to_cpu_span(&self, gpu_addr: GPUVAddr, max_size: usize) -> (Option<DAddr>, usize) {
-        self.lock().front().gpu_to_cpu_span(gpu_addr, max_size)
+        match self.find_run(gpu_addr) {
+            Some((device, left)) => (Some(device), left.min(max_size as u64) as usize),
+            None => self.lock().front().gpu_to_cpu_span(gpu_addr, max_size),
+        }
     }
 
     /// `GetPointer`: the device address stands for the host pointer. It holds up to the end of the page.
@@ -207,9 +284,14 @@ impl MemoryManager {
 
     /// `ForEachMappedDeviceRun`: the device address of each run and which bytes of the range it is, taken under the lock so
     /// that copies are done without it. None for a range that runs past the end of the address space.
-    fn runs(&self, gpu_addr: GPUVAddr, size: usize) -> Vec<(DAddr, std::ops::Range<usize>)> {
-        if !is_within_range(gpu_addr, size) {
-            return Vec::new();
+    fn runs(&self, gpu_addr: GPUVAddr, size: usize) -> Runs {
+        if size == 0 || !is_within_range(gpu_addr, size) {
+            return Runs::default();
+        }
+        if let Some((device, left)) = self.find_run(gpu_addr)
+            && left >= size as u64
+        {
+            return Runs::one(device, size);
         }
         self.lock().front().runs(gpu_addr, size).0
     }
@@ -278,17 +360,26 @@ impl MemoryManager {
     /// Checks if a gpu region is mapped by a single range of device addresses.
     #[must_use]
     pub fn is_continuous_range(&self, gpu_addr: GPUVAddr, size: usize) -> bool {
-        self.lock().front().is_continuous_range(gpu_addr, size)
+        is_within_range(gpu_addr, size)
+            && (self.find_run(gpu_addr).is_some_and(|(_, left)| left >= size as u64)
+                || self.lock().front().is_continuous_range(gpu_addr, size))
     }
 
     /// Checks if a gpu region is mapped entirely.
     #[must_use]
     pub fn is_fully_mapped_range(&self, gpu_addr: GPUVAddr, size: usize) -> bool {
-        self.lock().front().is_fully_mapped_range(gpu_addr, size)
+        is_within_range(gpu_addr, size)
+            && (self.find_run(gpu_addr).is_some_and(|(_, left)| left >= size as u64)
+                || self.lock().front().is_fully_mapped_range(gpu_addr, size))
     }
 
     #[must_use]
     pub fn max_continuous_range(&self, gpu_addr: GPUVAddr, size: usize) -> usize {
+        if is_within_range(gpu_addr, size)
+            && self.find_run(gpu_addr).is_some_and(|(_, left)| left >= size as u64)
+        {
+            return size;
+        }
         self.lock().front().max_continuous_range(gpu_addr, size)
     }
 
@@ -426,5 +517,111 @@ impl MemoryManagers {
     /// nvdrv closes the address space.
     pub fn close(&mut self, space: u32) {
         self.managers.remove(&space);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nx2_gpu::device_ranges::DeviceRanges;
+    use nx2_mem::PhysicalMemory;
+
+    use super::*;
+
+    fn managers() -> [MemoryManager; 2] {
+        let physical = PhysicalMemory::new(0x100_0000);
+        let ranges = Arc::new(DeviceRanges::new(physical.size()));
+        let memory = Arc::new(MaxwellDeviceMemoryManager::new(physical, ranges));
+        [(); 2].map(|()| MemoryManager::new(memory.clone(), Arc::default(), 1))
+    }
+
+    #[test]
+    fn a_thread_forgets_a_run_when_the_mappings_change() {
+        let [memory, other] = managers();
+        let at = 0x4_0000_0000;
+        memory.map(at, 0x10_0000, 0x2_0000, 0);
+        // It goes on in memory with another page kind, and then elsewhere.
+        memory.map(at + 0x2_0000, 0x12_0000, 0x1_0000, 6);
+        memory.map(at + 0x3_0000, 0x50_0000, 0x1_0000, 6);
+        assert_eq!(memory.gpu_to_cpu_address(at + 0x1_8000), Some(0x11_8000));
+        assert_eq!(memory.gpu_to_cpu_span(at + 0x1_8000, 0x10_0000), (Some(0x11_8000), 0x1_8000));
+        // A place before the one that was asked for first.
+        assert_eq!(memory.gpu_to_cpu_address(at + 0x1_0010), Some(0x11_0010));
+        assert!(memory.is_continuous_range(at, 0x3_0000));
+        assert_eq!(memory.max_continuous_range(at, 0x4_0000), 0x3_0000);
+        let places = [(0x11_0000, 0x2_0000), (0x50_0000, 0x1_0000)];
+        assert_eq!(memory.get_submapped_device_range(at + 0x1_0000, 0x3_0000), places);
+        // Another address space with the same number of changes.
+        (0..3).for_each(|n| other.map(at, n * 0x1_0000, 0x4_0000, 0));
+        assert_eq!(memory.map_serial(), other.map_serial());
+        assert_eq!(other.gpu_to_cpu_address(at), Some(0x2_0000));
+        assert_eq!(memory.gpu_to_cpu_address(at), Some(0x10_0000));
+        memory.unmap(at, 0x2_0000);
+        assert_eq!(memory.gpu_to_cpu_address(at + 0x1_0010), None);
+        assert_eq!(memory.gpu_to_cpu_address(at + 0x2_0010), Some(0x12_0010));
+    }
+
+    #[test]
+    fn every_way_to_ask_agrees_with_the_mappings() {
+        let [memory, _] = managers();
+        let mut state = 0x1234_5678_u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        const PAGES: u64 = 256;
+        let at = 0x8_0000_0000;
+        let mut model = [None; PAGES as usize];
+        for _ in 0..3000 {
+            let (first, count) = (random(PAGES), 1 + random(40));
+            let count = count.min(PAGES - first);
+            let target = random(8) * 0x4_0000 + first * 0x1000;
+            let is_mapped = random(4) != 0;
+            if is_mapped {
+                memory.map(at + first * 0x1000, target, count as usize * 0x1000, random(2) as u8);
+            } else {
+                memory.unmap(at + first * 0x1000, count as usize * 0x1000);
+            }
+            for page in 0..count {
+                model[(first + page) as usize] = is_mapped.then_some(target + page * 0x1000);
+            }
+            for _ in 0..8 {
+                let start = random(PAGES * 0x1000 - 1);
+                let size = 1 + random((PAGES * 0x1000 - start).min(0x3_0000));
+                let mut runs: Vec<(u64, usize)> = Vec::new();
+                let mut before = false;
+                for byte in std::iter::once(start)
+                    .chain((start / 0x1000 + 1..PAGES).map(|page| page * 0x1000))
+                {
+                    if byte >= start + size {
+                        break;
+                    }
+                    let left = (0x1000 - byte % 0x1000).min(start + size - byte);
+                    let place = model[(byte / 0x1000) as usize].map(|place| place + byte % 0x1000);
+                    if let Some(place) = place {
+                        match runs.last_mut() {
+                            Some((run, size)) if before && *run + *size as u64 == place => {
+                                *size += left as usize
+                            }
+                            _ => runs.push((place, left as usize)),
+                        }
+                    }
+                    before = place.is_some();
+                }
+                let first = model[(start / 0x1000) as usize].map(|place| place + start % 0x1000);
+                assert_eq!(memory.gpu_to_cpu_address(at + start), first);
+                assert_eq!(memory.get_submapped_device_range(at + start, size as usize), runs);
+                let most = first.map_or(0, |_| runs[0].1);
+                assert_eq!(memory.max_continuous_range(at + start, size as usize), most);
+                let is_all = most == size as usize;
+                assert_eq!(memory.is_continuous_range(at + start, size as usize), is_all);
+                let mapped: usize = runs.iter().map(|(_, size)| size).sum();
+                assert_eq!(
+                    memory.is_fully_mapped_range(at + start, size as usize),
+                    mapped == size as usize
+                );
+            }
+        }
     }
 }

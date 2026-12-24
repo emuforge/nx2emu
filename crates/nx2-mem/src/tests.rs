@@ -27,6 +27,27 @@ macro_rules! tests {
             }
 
             #[test]
+            fn bytes_are_copied_and_compared_at_every_offset_and_size() {
+                let memory = PhysicalMemory::new(0x4000);
+                let data: Vec<u8> = (0..200u8).map(|n| n.wrapping_mul(7).wrapping_add(1)).collect();
+                for at in (0..17).chain([0xff8]) {
+                    for size in (0..40).chain([64, 127, 200]) {
+                        memory.fill(PAddr(0), 0x2000, 0);
+                        memory.copy_in(PAddr(at), &data[..size]);
+                        let mut out = vec![9; size + 2];
+                        memory.copy_out(PAddr(at), &mut out);
+                        assert_eq!((&out[..size], &out[size..]), (&data[..size], &[0, 0][..]));
+                        assert!(memory.matches(PAddr(at), &data[..size]));
+                        for n in 0..size {
+                            memory.write(PAddr(at + n as u64), data[n] ^ 1);
+                            assert!(!memory.matches(PAddr(at), &data[..size]), "{at} {size} {n}");
+                            memory.write(PAddr(at + n as u64), data[n]);
+                        }
+                    }
+                }
+            }
+
+            #[test]
             fn a_fault_names_the_first_address_that_is_not_allowed() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();

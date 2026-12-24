@@ -132,11 +132,11 @@ impl EngineState for GpuMemory<'_> {
     fn memory_manager(&self) -> Option<MemoryManager<'_>> {
         Some(MemoryManager { space: self.space, memory: self.memory })
     }
-    fn flush_caching(&mut self) -> CachedWrites {
+    fn flush_caching(&mut self, writes: &mut CachedWrites) {
         let memory = MemoryManager { space: self.space, memory: self.memory };
-        self.caching
-            .as_deref_mut()
-            .map_or_else(CachedWrites::default, |caching| caching.flush(memory))
+        if let Some(caching) = self.caching.as_deref_mut() {
+            caching.flush(memory, writes);
+        }
     }
 }
 
@@ -229,8 +229,8 @@ impl EngineState for State<'_> {
     fn memory_manager(&self) -> Option<MemoryManager<'_>> {
         self.gpu_memory.memory_manager()
     }
-    fn flush_caching(&mut self) -> CachedWrites {
-        self.gpu_memory.flush_caching()
+    fn flush_caching(&mut self, writes: &mut CachedWrites) {
+        self.gpu_memory.flush_caching(writes);
     }
 }
 

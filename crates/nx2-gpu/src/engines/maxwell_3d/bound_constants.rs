@@ -1,0 +1,361 @@
+//! `WriteBoundConstantBuffer` of `video_core/engines/maxwell_3d.cpp` (1592-1763) of Lichii, with what it calls of
+//! `memory_manager.cpp` (`WriteConstantBufferData`, 968-1002): the constants of a list go to memory by the device address of
+//! their buffer, which is looked up once, and the ones that are there already change nothing.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Two things are different from the C++. A slot belongs to an address space, as a channel can be bound to another one. And a
+// write that changes nothing is hidden from the uniforms that a draw keeps only while whole draws are reused, as only then
+// `handle_memory_unchanged` learns of the processor's writes.
+
+use nx2_types::{PAGE_SIZE, PAddr};
+
+use super::fast_draw::{ChannelMemory, fast_draw_headers_size, fast_draw_samplers_size};
+use crate::gpu::Context;
+use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
+use crate::nx2_fast_draw::{self, DeviceSpans};
+
+/// `BoundConstBufferSlots`
+const SLOTS: usize = 4;
+
+/// Addresses and sizes of the texture and sampler header tables.
+type Headers = [(GPUVAddr, u64); 2];
+
+/// What a slot was looked up with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    address: GPUVAddr,
+    size: u32,
+    space: u32,
+    /// `HostPointerSerial`
+    host_serial: u64,
+    /// `checked_headers` and those, when draws are reused.
+    headers: Option<Headers>,
+}
+
+/// `BoundConstantBuffer`
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    key: Key,
+    /// `None`: the general path writes its data.
+    device: Option<DAddr>,
+    /// The page that was written last, and where it is in memory.
+    cached_page: DAddr,
+    cached_place: Option<PAddr>,
+}
+
+/// The constant buffers that were last translated.
+#[derive(Debug, Default)]
+pub(super) struct BoundConstantBuffers {
+    slots: [Option<Slot>; SLOTS],
+    next: usize,
+}
+
+impl BoundConstantBuffers {
+    /// The slot of a buffer, which is the first one then, or a new one with the device address that `translate` gives.
+    fn get(&mut self, key: Key, translate: impl FnOnce() -> Option<DAddr>) -> &mut Slot {
+        let is_its = |slot: &Option<Slot>| slot.as_ref().is_some_and(|slot| slot.key == key);
+        let n = self.slots.iter().position(is_its).inspect(|n| self.slots.swap(0, *n)).map(|_| 0);
+        let n = n.unwrap_or_else(|| {
+            self.next = self.next.wrapping_add(1);
+            self.slots[self.next % SLOTS] = None;
+            self.next % SLOTS
+        });
+        self.slots[n].get_or_insert_with(|| {
+            let device = translate();
+            Slot { key, device, cached_page: DAddr::MAX, cached_place: None }
+        })
+    }
+}
+
+/// The device address of a buffer that is in one run of device memory and shares none with the header tables, whose writes
+/// the general path looks at one by one.
+fn translate(
+    memory: &ChannelMemory<'_>,
+    key: &Key,
+    header_spans: &mut DeviceSpans,
+    sampler_spans: &mut DeviceSpans,
+) -> Option<DAddr> {
+    let Key { address, size, headers, .. } = *key;
+    if address == 0 || size == 0 || !memory.0.is_continuous_range(address, size as usize) {
+        return None;
+    }
+    let device = memory.0.gpu_to_cpu_address(address)?;
+    if let Some(headers) = headers {
+        let end = address + u64::from(size);
+        if headers.iter().any(|&(table, size)| address < table + size && table < end) {
+            return None;
+        }
+        let device_end = device + u64::from(size);
+        for ((table, size), spans) in headers.into_iter().zip([header_spans, sampler_spans]) {
+            spans.update(memory, table, size);
+            if spans.intersects(device, device_end) {
+                return None;
+            }
+        }
+    }
+    Some(device)
+}
+
+impl Context<'_> {
+    /// `WriteBoundConstantBuffer`: writes constants to the buffer that is selected, from `offset` in it on. `false` when the
+    /// general path has to, and nothing is written then.
+    pub(super) fn write_bound_constant_buffer(&mut self, offset: u32, data: &[u8]) -> bool {
+        if !nx2_fast_draw::uniform_delta_enabled() || !self.shared.renderer.is_rasterizer() {
+            return false;
+        }
+        let full_fast_draw = nx2_fast_draw::enabled();
+        let number = self.channel.space;
+        let Some(space) = self.shared.spaces.get(&number) else { return false };
+        let memory = &self.shared.memory;
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let regs = &maxwell_3d.regs;
+        let headers = full_fast_draw.then(|| {
+            [
+                (regs.tex_header.address(), fast_draw_headers_size(regs)),
+                (regs.tex_sampler.address(), fast_draw_samplers_size(regs)),
+            ]
+        });
+        let key = Key {
+            address: regs.const_buffer.address(),
+            size: regs.const_buffer.size,
+            space: number,
+            host_serial: memory.changes(space),
+            headers,
+        };
+        let (header_spans, sampler_spans) =
+            (&mut maxwell_3d.fast_draw_header_spans, &mut maxwell_3d.fast_draw_sampler_spans);
+        let bound = maxwell_3d.bound_constant_buffers.get(key, || {
+            let serial = (number as usize, memory.mapping_changes(space));
+            let memory = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
+            translate(&memory, &key, header_spans, sampler_spans)
+        });
+        let begin = key.address + u64::from(offset);
+        let size = data.len();
+        let Some(base) = bound.device else { return false };
+        // Words on sparse memory go to who gives it memory first.
+        if !memory.sparse_regions.is_outside_span(begin, size as u64) {
+            return false;
+        }
+        let device = base + u64::from(offset);
+        let page_offset = device % PAGE_SIZE;
+        // Where it is in memory, when it is in one page.
+        let place = if size as u64 <= PAGE_SIZE - page_offset {
+            let page = device - page_offset;
+            if bound.cached_page != page {
+                bound.cached_page = page;
+                bound.cached_place = memory.ranges.place(page);
+            }
+            bound.cached_place.map(|place| PAddr(place.0 + page_offset))
+        } else {
+            None
+        };
+        // Data that memory already holds changes neither the texture handles nor the uniforms a delta draw
+        // keeps from the draw before. On cached pages that the card did not write, the processor's writes
+        // notify the caches directly, so an identical write is also a no-op for the host caches.
+        let matches = match place {
+            Some(place) => memory.physical.matches(place, data),
+            None => memory.ranges.matches(&memory.physical, device, data),
+        };
+        let renderer = &mut self.shared.renderer;
+        let cached_unchanged = matches
+            && !renderer.may_be_gpu_written(device, size as u64)
+            && renderer.is_range_cached(device, size);
+        if !(cached_unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
+            nx2_fast_draw::note_constant_data(begin, begin + size as u64);
+            nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
+        }
+        let read_downloads = renderer.read_downloads_may_cover(device, size as u64);
+        if cached_unchanged && !read_downloads {
+            return true;
+        }
+        // `WriteConstantBufferData`
+        if read_downloads {
+            renderer.finish_read(device, size as u64);
+        }
+        match place {
+            Some(place) => memory.physical.copy_in(place, data),
+            None => memory.ranges.write_block_unsafe(&memory.physical, device, data),
+        }
+        let caching = self.shared.caching.entry(number).or_default();
+        caching.record_constant_buffer_write(device, size);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nx2_mem::PhysicalMemory;
+    use nx2_types::{Fence, GpuVa, PAddr};
+
+    use crate::counters::Counters;
+    use crate::gpu::Gpu;
+    use crate::gpu::tests::{AT, bind, list, send, word};
+    use crate::memory_manager::{CachedWrites, DAddr};
+    use crate::nx2_fast_draw;
+    use crate::queued::Queue;
+    use crate::renderer::{Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Query, Renderer};
+    use crate::space::{Memory, Space};
+
+    /// Behind the lists, in memory and at two graphics addresses.
+    const PLACE: u32 = 0x2_0000;
+    const OTHER: u32 = AT + 0x20_0000;
+
+    #[derive(Default)]
+    struct Caches {
+        is_cached: bool,
+        is_gpu_written: bool,
+        writes: CachedWrites,
+    }
+
+    /// A renderer that takes the writes with each clear.
+    struct Rasterizer(Arc<Mutex<Caches>>);
+
+    impl Renderer for Rasterizer {
+        fn is_rasterizer(&self) -> bool {
+            true
+        }
+        fn clear(&mut self, state: &mut dyn EngineState, _: &Clear) {
+            state.flush_caching(&mut self.0.lock().unwrap().writes);
+        }
+        fn may_be_gpu_written(&mut self, _: DAddr, _: u64) -> bool {
+            self.0.lock().unwrap().is_gpu_written
+        }
+        fn has_read_downloads(&self) -> bool {
+            false
+        }
+        fn read_downloads_may_cover(&self, _: DAddr, _: u64) -> bool {
+            false
+        }
+        fn is_range_cached(&self, _: DAddr, _: usize) -> bool {
+            self.0.lock().unwrap().is_cached
+        }
+        fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
+            done();
+        }
+        fn draw(&mut self, _: &mut dyn EngineState, _: &Draw<'_>) {}
+        fn dispatch(&mut self, _: &mut dyn EngineState, _: &Dispatch<'_>) {}
+        fn copy(&mut self, _: &mut dyn EngineState, _: Copy2d) -> bool {
+            true
+        }
+        fn inline_write(&mut self, _: PAddr, _: &[u8]) {}
+        fn query(&mut self, _: &Query) {}
+        fn wait_for_idle(&mut self) {}
+        fn submit(&mut self) {}
+        fn newer(&mut self) -> Vec<std::ops::Range<u64>> {
+            Vec::new()
+        }
+        fn latest(&mut self, _: PAddr, _: &mut [u8]) -> bool {
+            false
+        }
+        fn flush(&mut self, _: PAddr, _: u64) {}
+        fn invalidate(&mut self, _: PAddr, _: u64) {}
+        fn present(
+            &mut self,
+            _: &[crate::Layer],
+            _: &[Fence],
+            _: &dyn Fn(&crate::Layer) -> Option<PAddr>,
+        ) {
+        }
+        fn read_frame(&mut self) -> Option<Frame> {
+            None
+        }
+    }
+
+    fn gpu() -> (Gpu, Arc<Mutex<Caches>>) {
+        let physical = PhysicalMemory::new(0x10_0000);
+        let caches = Arc::new(Mutex::new(Caches::default()));
+        let queue = Queue::direct(Box::new(Rasterizer(caches.clone())));
+        let mut gpu = Gpu::new(Memory::new(physical), Arc::new(Counters::default()), queue);
+        let mut space = Space::default();
+        space.map(GpuVa(AT.into()), 0, 0x10_0000, 0);
+        space.map(GpuVa(OTHER.into()), u64::from(PLACE) + 0x4000, 0x4000, 0);
+        gpu.shared.spaces.insert(1, space);
+        gpu.open(1, 1);
+        (gpu, caches)
+    }
+
+    /// Selects a buffer.
+    fn buffer(at: u32, size: u32) -> Vec<u32> {
+        send(0, 0x8e0, &[size, 0, at])
+    }
+
+    /// Constants from `offset` on.
+    fn constants(offset: u32, words: &[u32]) -> Vec<u32> {
+        let header = 5 << 29 | (words.len() as u32 + 1) << 16 | 0x8e3;
+        [&[header, offset], words].concat()
+    }
+
+    /// What the caches were told of since the last time, by `InnerInvalidation` and `InvalidateConstantBufferData`.
+    fn told(gpu: &mut Gpu, caches: &Mutex<Caches>) -> [Vec<(DAddr, usize)>; 2] {
+        list(gpu, 1, &[send(0, 0x674, &[1])]);
+        let writes = std::mem::take(&mut caches.lock().unwrap().writes);
+        [writes.inner, writes.constant_buffer_data]
+    }
+
+    #[test]
+    fn constants_reach_memory_and_the_caches_by_their_device_address() {
+        assert!(nx2_fast_draw::enabled());
+        let (mut gpu, caches) = gpu();
+        let at = AT + PLACE;
+        // Over the end of a page, and next to each other.
+        let words = [1, 2, 3, 4];
+        list(&mut gpu, 1, &[bind(), buffer(at, 0x2000), constants(0xff8, &words)]);
+        list(&mut gpu, 1, &[constants(0x1008, &[5])]);
+        let place = u64::from(PLACE);
+        assert_eq!([0, 4, 8, 12, 16].map(|n| word(&gpu, place + 0xff8 + n)), [1, 2, 3, 4, 5]);
+        assert_eq!(told(&mut gpu, &caches), [vec![], vec![(place + 0xff8, 0x14)]]);
+
+        // The same again changes nothing, but where the caches do not see the processor's writes, or the card wrote.
+        for (is_cached, is_gpu_written, is_told) in
+            [(true, false, false), (false, false, true), (true, true, true)]
+        {
+            {
+                let mut caches = caches.lock().unwrap();
+                (caches.is_cached, caches.is_gpu_written) = (is_cached, is_gpu_written);
+            }
+            list(&mut gpu, 1, &[constants(0xff8, &words)]);
+            let [inner, constants] = told(&mut gpu, &caches);
+            assert_eq!((inner.len(), constants.len()), (0, usize::from(is_told)));
+        }
+        assert!(gpu.shared.unknown.is_empty(), "{:?}", gpu.shared.unknown);
+    }
+
+    #[test]
+    fn a_buffer_is_looked_up_again_when_the_mappings_change() {
+        let (mut gpu, _) = gpu();
+        list(&mut gpu, 1, &[bind(), buffer(OTHER, 0x1000), constants(0, &[1])]);
+        assert_eq!(word(&gpu, u64::from(PLACE) + 0x4000), 1);
+        gpu.shared.spaces.get_mut(&1).unwrap().map(GpuVa(OTHER.into()), 0x3_0000, 0x1000, 0);
+        list(&mut gpu, 1, &[constants(0, &[2])]);
+        assert_eq!((word(&gpu, u64::from(PLACE) + 0x4000), word(&gpu, 0x3_0000)), (1, 2));
+    }
+
+    #[test]
+    fn more_buffers_than_there_are_slots_keep_their_own_addresses() {
+        let (mut gpu, _) = gpu();
+        for round in 0..3 {
+            for n in 0..super::SLOTS as u32 + 3 {
+                let at = AT + PLACE + n * 0x100;
+                list(&mut gpu, 1, &[bind(), buffer(at, 0x100), constants(8, &[round * 100 + n])]);
+                assert_eq!(word(&gpu, u64::from(PLACE + n * 0x100) + 8), round * 100 + n);
+            }
+        }
+    }
+
+    #[test]
+    fn a_buffer_over_the_header_table_goes_the_general_way() {
+        let (mut gpu, caches) = gpu();
+        // The table is at the other address of the same memory.
+        let headers = send(0, 0x55d, &[0, OTHER, 15]);
+        let parts = [bind(), headers, buffer(AT + PLACE + 0x4000, 0x1000), constants(0x20, &[7])];
+        list(&mut gpu, 1, &parts);
+        assert_eq!(word(&gpu, u64::from(PLACE) + 0x4020), 7);
+        let [inner, constants] = told(&mut gpu, &caches);
+        assert_eq!((inner, constants), (vec![(u64::from(PLACE) + 0x4020, 0x20)], vec![]));
+    }
+}

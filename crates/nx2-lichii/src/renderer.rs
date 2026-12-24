@@ -39,7 +39,9 @@ use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
 use crate::memory_manager::MemoryManagers;
-use crate::rasterizer_interface::{DiskResourceLoadCallback, Gpu, Operation};
+use crate::rasterizer_interface::{
+    DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
+};
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
 use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
 use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
@@ -413,6 +415,7 @@ const TITLE_OF_CACHE: u64 = 1;
 pub struct VulkanRenderer {
     inner: Arc<Mutex<Inner>>,
     guest: PhysicalMemory,
+    device_memory: Arc<MaxwellDeviceMemoryManager>,
 }
 
 impl VulkanRenderer {
@@ -453,7 +456,7 @@ impl VulkanRenderer {
         let side = Arc::new(Side::new(&renderer.device));
         let inner = Inner {
             renderer,
-            managers: MemoryManagers::new(device_memory, sparse_regions),
+            managers: MemoryManagers::new(Arc::clone(&device_memory), sparse_regions),
             shares: Shares::default(),
             side,
             pictures: 0,
@@ -464,7 +467,7 @@ impl VulkanRenderer {
         };
         let inner = Arc::new(Mutex::new(inner));
         guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
-        Ok(Self { inner, guest })
+        Ok(Self { inner, guest, device_memory })
     }
 
     /// The card's name with its driver.
@@ -863,6 +866,18 @@ impl Renderer for VulkanRenderer {
 
     fn finish_read(&mut self, addr: DAddr, size: u64) {
         self.inner().renderer.rasterizer.finish_read(addr, size);
+    }
+
+    fn has_read_downloads(&self) -> bool {
+        has_read_downloads()
+    }
+
+    fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
+        read_downloads_may_cover(addr, size)
+    }
+
+    fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
+        self.device_memory.is_range_cached(addr, size)
     }
 
     fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {

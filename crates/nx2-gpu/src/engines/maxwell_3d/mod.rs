@@ -10,12 +10,11 @@
 // Left out:
 // - the front half of the split graphics thread (maxwell_3d.cpp:1883-3586) and what its back half calls in place of
 //   `CallMethod` (735-1235), which do the same faster;
-// - `WriteBoundConstantBuffer` (1592-1763), a faster way for the constants that `ProcessCBMultiData` writes: all go the
-//   general way, which notes them for the fast draw too;
 // - `RefreshParameters` (278-292) and the replaced attributes (1877-1881), which the macros of the first Switch use;
 // - `StampQueryResult` (1386-1400), which nothing calls, and the traces.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
+mod bound_constants;
 mod fast_draw;
 pub mod regs;
 
@@ -125,6 +124,8 @@ pub struct Maxwell3D {
     /// Device memory of the texture and sampler header tables (`note_fast_draw_constant_data`).
     fast_draw_header_spans: DeviceSpans,
     fast_draw_sampler_spans: DeviceSpans,
+    /// The constant buffers that `write_bound_constant_buffer` last translated.
+    bound_constant_buffers: bound_constants::BoundConstantBuffers,
     /// The macro whose parameters are collected, and those.
     pub(crate) executing_macro: usize,
     pub(crate) macro_params: Vec<u32>,
@@ -150,6 +151,7 @@ impl Default for Maxwell3D {
             bind_tokens: [[u64::MAX; MAX_CONST_BUFFERS]; MAX_SHADER_STAGE],
             fast_draw_header_spans: DeviceSpans::default(),
             fast_draw_sampler_spans: DeviceSpans::default(),
+            bound_constant_buffers: bound_constants::BoundConstantBuffers::default(),
             executing_macro: 0,
             macro_params: Vec::new(),
             groups: Dirty::ALL,
@@ -707,13 +709,14 @@ impl Context<'_> {
         }
         // Don't allow writing past the end of the buffer.
         let room = size.saturating_sub(offset) as usize / 4;
-        let bytes: Vec<u8> = words.iter().take(room).flat_map(|word| word.to_le_bytes()).collect();
-        if !bytes.is_empty() {
+        const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
+        let bytes: &[u8] = bytemuck::cast_slice(&words[..words.len().min(room)]);
+        if !bytes.is_empty() && !self.write_bound_constant_buffer(offset, bytes) {
             let address = const_buffer.address() + u64::from(offset);
             if nx2_fast_draw::uniform_delta_enabled() {
                 self.note_fast_draw_constant_data(address, address + bytes.len() as u64);
             }
-            self.write_block_cached(address, &bytes, Order::List, "a constant");
+            self.write_block_cached(address, bytes, Order::List, "a constant");
         }
         if bytes.len() != words.len() * 4 {
             self.shared.unknown("constants past the end of their buffer".into());
