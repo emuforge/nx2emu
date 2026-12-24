@@ -19,6 +19,7 @@ use ash::vk;
 use nx2_gpu::cache_types::CacheType;
 use nx2_gpu::engines::fermi_2d::{Config, Surface};
 use nx2_gpu::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand};
+use nx2_gpu::memory_manager as front;
 use nx2_gpu::nx2::Semaphores;
 use nx2_gpu::query_cache::types::QueryType;
 use nx2_gpu::{
@@ -928,9 +929,21 @@ impl Renderer for VulkanRenderer {
         self.inner().renderer.rasterizer.unmap_memory(addr, size);
     }
 
-    /// The address space's [`MemoryManagers`] entry follows with the next command that is for it.
-    fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
-        self.inner().renderer.rasterizer.modify_gpu_memory(as_id, addr, size);
+    fn modify_gpu_memory(
+        &mut self,
+        as_id: usize,
+        memory: front::MemoryManager<'_>,
+        addr: GPUVAddr,
+        size: u64,
+    ) {
+        let mut inner = self.inner();
+        // An image that lies partly in the range is written back through the old mappings.
+        inner.managers.follow(as_id as u32, memory);
+        inner.renderer.rasterizer.modify_gpu_memory(as_id, addr, size);
+    }
+
+    fn mappings_changed(&mut self, as_id: usize, memory: front::MemoryManager<'_>) {
+        lock(&self.inner).managers.follow(as_id as u32, memory);
     }
 
     fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {

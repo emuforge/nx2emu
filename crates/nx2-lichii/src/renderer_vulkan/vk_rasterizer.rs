@@ -2790,7 +2790,11 @@ impl RasterizerVulkan {
         self.flush_work(channel.maxwell3d, false);
 
         self.texture_cache_runtime.end_depth_feedback();
-        textures!(self, synchronize_descriptors(channel.maxwell3d, channel.kepler_compute, false));
+        self.texture_cache.synchronize_descriptors(
+            channel.maxwell3d,
+            channel.kepler_compute,
+            false,
+        );
         textures!(self, update_render_targets(channel.maxwell3d, false, 1, 0));
 
         self.update_dynamic_states(channel, None);
