@@ -17,6 +17,8 @@ use crate::spaces::{Space, What};
 
 /// How long a thread waits until it looks again at a value in memory: nobody says when the game changes it.
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
+/// How long a channel waits for a semaphore when a dispatch was left out that may have released it.
+const PATIENCE: Duration = Duration::from_millis(5);
 /// Subchannels, and methods for each.
 const SUBCHANNELS: usize = 8;
 const METHODS: usize = 0x1000;
@@ -38,7 +40,7 @@ pub struct Job {
 struct Channel {
     jobs: VecDeque<(u64, Arc<Job>)>,
     closed: bool,
-    /// What it waits for.
+    /// What it waits for, for the report.
     waits: Option<String>,
 }
 
@@ -53,6 +55,8 @@ struct Counts {
     presents: u64,
     /// Releases to address 0.
     nowhere: u64,
+    /// Waits that ended without their value, as a dispatch that was left out may have written it.
+    let_go: u64,
     /// Results of queries, all zero.
     reports: u64,
     /// Methods that were left out, for each class, and what they would have started.
@@ -128,6 +132,8 @@ struct Reader {
     word: u64,
     group: Option<Group>,
     hold: Option<Hold>,
+    /// When it began to wait.
+    since: Option<Instant>,
     registers: Vec<u32>,
     classes: [u32; SUBCHANNELS],
 }
@@ -140,6 +146,7 @@ impl Default for Reader {
             word: 0,
             group: None,
             hold: None,
+            since: None,
             registers: vec![0; SUBCHANNELS * METHODS],
             classes: [0; SUBCHANNELS],
         }
@@ -229,11 +236,13 @@ impl Walk {
         let counts = &queue.counts;
         let mut text = format!(
             "nothing was drawn, copied or computed. {} submissions with {} lists: {} semaphores released, {} acquired, {} \
+             waits let go as a dispatch was left out, {} \
              syncpoints raised, {} query results as zero, {} releases to address 0 left out. {} pictures not shown",
             counts.jobs,
             counts.lists,
             counts.released,
             counts.acquired,
+            counts.let_go,
             counts.raised,
             counts.reports,
             counts.nowhere,
@@ -374,11 +383,18 @@ impl Walk {
                     Hold::Syncpoint(fence) => self.reached(*fence),
                     Hold::Semaphore(acquire) => self.met(job, acquire),
                 };
-                if !go {
+                // A dispatch can release semaphores of its own. Which ones is in memory that only the engine's macros write,
+                // and those do not run here. So the wait ends when it was long enough.
+                let since = *reader.since.get_or_insert_with(Instant::now);
+                let alone = matches!(hold, Hold::Semaphore(_)) && self.dispatches_left_out();
+                if go {
+                    counts.acquired += 1;
+                } else if alone && since.elapsed() >= PATIENCE {
+                    counts.let_go += 1;
+                } else {
                     break false;
                 }
-                reader.hold = None;
-                counts.acquired += 1;
+                (reader.hold, reader.since) = (None, None);
             }
             let Some(&entry) = job.entries.get(reader.entry) else {
                 reader.started = false;
@@ -406,6 +422,10 @@ impl Walk {
         };
         self.queue().counts.add(counts);
         done
+    }
+
+    fn dispatches_left_out(&self) -> bool {
+        self.queue().counts.starts.keys().any(|(_, what)| *what == "dispatches")
     }
 
     fn word(&self, job: &Job, at: GpuVa) -> Option<u32> {
@@ -662,6 +682,7 @@ impl Counts {
     fn add(&mut self, other: Self) {
         self.released += other.released;
         self.acquired += other.acquired;
+        self.let_go += other.let_go;
         self.raised += other.raised;
         self.nowhere += other.nowhere;
         self.reports += other.reports;
