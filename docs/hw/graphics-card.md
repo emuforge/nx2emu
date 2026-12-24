@@ -136,7 +136,7 @@ The references are Lichii's replays without the two filters that it puts over pi
 
 - The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
 - In the loading map every picture shows the map in step with Lichii's, and a colour's part differs by 2.5 of 255 on average, most at
-  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels. That this is the whole
+  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels of images below 64 MiB. That this is the whole
   difference is a guess: there is no reference without BC3 yet.
 
 ## Not there yet
