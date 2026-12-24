@@ -118,6 +118,7 @@ The first byte of a Huffman tree can say 127 bytes at most. A tree close to that
 ## Where this is from
 
 The facts are from reading and running an existing program for the format, `zstd.c` in
-[kinnay/zbic](https://github.com/kinnay/zbic), whose authors found out how it works. None of its code is here or in nx2emu,
+[kinnay/zbic](https://github.com/kinnay/zbic), which has it from [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere). The credit for
+finding out how the format works is theirs. None of its code is here or in nx2emu,
 as its license is not clear enough for that. The rule for the order gives the same order as that program for every P. 20,000 random tables, packed as this page says, were
 read by it with the right result.
