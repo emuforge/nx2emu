@@ -1,9 +1,9 @@
 //! Vector registers and floating point. V registers stay in the thread's context, and XMM0 to XMM3 are only used inside of
 //! an instruction.
 //!
-//! The host rounds as FPCR 0 asks for, and its flags become those of FPSR when generated code returns. Two results are for
-//! the interpreter: NaN, as the hosts' choices differ, and the smallest normal number, where it depends on the processor
-//! whether that was an underflow. So is everything with another FPCR.
+//! The host's MXCSR is set for the guest's FPCR, and its flags become those of FPSR when generated code returns. Three
+//! results are for the interpreter: NaN, as the hosts' choices differ, infinity, which [`Block::check_number`] explains, and
+//! the smallest normal number, where it depends on the processor whether that was an underflow. The interpreter's function is then called without leaving the block.
 
 use std::mem::offset_of;
 
@@ -38,7 +38,7 @@ impl Format {
 const NOT_BELOW: u8 = 3;
 const EQUAL: u8 = 4;
 const NOT_EQUAL: u8 = 5;
-const ABOVE: u8 = 7;
+const ABOVE_OR_EQUAL: u8 = 3;
 const NEGATIVE: u8 = 8;
 const PARITY: u8 = 10;
 
@@ -192,11 +192,14 @@ impl Block {
     fn arithmetic(&mut self) {
         self.clobber();
         self.before = self.held;
-        // TEST with the byte that says whether small numbers become zero.
-        let fpcr = offset_of!(ThreadContext, fpcr) as i32;
-        self.rm(0, false, 0xf6, 0, Address { base: RDI, index: None, offset: fpcr + 3 }, false);
-        self.byte(1);
-        self.give_up(NOT_EQUAL);
+        // The host can stop at a small number.
+        self.place();
+    }
+
+    /// Stops at a small number in XMM0 when FPCR wants it to be zero. Most arithmetic does that by itself. Changes XMM1.
+    fn stop_at_small(&mut self, vector: bool, f: Format) {
+        self.sse(0, false, 0x0f57, 1, 1);
+        self.sse(if vector { f.vector() } else { f.scalar() }, false, 0x0f58, 1, 0); // ADDPS or ADDSS
     }
 
     /// The interpreter does this instruction when the host's condition holds.
@@ -205,7 +208,9 @@ impl Block {
         self.given_up.push(self.code.len());
     }
 
-    /// Goes to the interpreter when the number in XMM0 is NaN or the smallest normal one. Changes RAX and RCX.
+    /// Goes to the interpreter when the number in XMM0 is NaN, infinite or the smallest normal one. The host says nothing of a
+    /// small operand next to an infinite one, whose product is NaN when FPCR wants the small one to be zero. Changes RAX and
+    /// RCX.
     fn check_number(&mut self, f: Format) {
         let double = f == Double;
         self.sse(0x66, double, 0x0f7e, 0, RAX);
@@ -220,20 +225,24 @@ impl Block {
         self.give_up(EQUAL);
         self.number(RCX, infinity);
         self.rr(double, 0x3b, RAX, RCX);
-        self.give_up(ABOVE);
+        self.give_up(ABOVE_OR_EQUAL);
     }
 
     /// The same for each number in XMM0. Also changes XMM2 and XMM3.
     fn check_vector(&mut self, f: Format) {
         let double = f == Double;
         self.sse(0, false, 0x0f28, 2, 0);
-        self.sse(f.vector(), false, 0x0fc2, 2, 2); // CMPUNORDPS
-        self.byte(3);
-        self.sse(0, false, 0x0f50, RAX, 2);
-        self.sse(0, false, 0x0f28, 2, 0);
         // PSLLD or PSLLQ by 1.
         self.sse(0x66, false, if double { 0x0f73 } else { 0x0f72 }, 6, 2);
         self.byte(1);
+        // All bits of the exponent are set when the upper 32 bits are at least this.
+        self.number(RCX, if double { 0xffe0_0000 } else { 0xff00_0000 });
+        self.sse(0x66, false, 0x0f6e, 3, RCX);
+        self.sse(0x66, false, 0x0f70, 3, 3); // PSHUFD
+        self.byte(0);
+        self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xda]); // PMAXUD
+        self.sse(0x66, false, 0x0f76, 3, 2);
+        self.sse(f.vector(), false, 0x0f50, RAX, 3);
         self.number(RCX, if double { 0x20_0000_0000_0000 } else { 0x100_0000 });
         self.sse(0x66, double, 0x0f6e, 3, RCX);
         self.sse(0x66, false, 0x0f70, 3, 3); // PSHUFD
@@ -565,6 +574,7 @@ impl Block {
             }
             Op::Fcvtzs => {
                 self.load_vector(0, if bit(word, 30) { 16 } else { 8 }, Self::v(n, 0));
+                self.stop_at_small(true, f);
                 self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
                 // What the host gives for all that does not fit.
                 self.number(RAX, 0x8000_0000_8000_0000);
@@ -620,6 +630,7 @@ impl Block {
             Op::FcvtInt => {
                 let long = bit(word, 31);
                 self.number_of(0, n, f);
+                self.stop_at_small(false, f);
                 self.sse(scalar, long, 0x0f2c, RAX, 0);
                 // What the host gives for all that does not fit.
                 self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
@@ -633,6 +644,7 @@ impl Block {
                 self.number_of(0, n, f);
                 // Even, up, down, zero, and twice the mode of FPCR. Only FRINTX says that it was not exact.
                 let mode = [8, 10, 9, 11, 0, 0, 4, 12][bits(word, 15, 3) as usize];
+                self.stop_at_small(false, f);
                 self.round(f, 0, 0, mode);
                 self.check_number(f);
             }
@@ -725,6 +737,7 @@ impl Block {
         let (long, unsigned) = (bit(word, 31), bit(word, 16));
         let (scalar, wide) = (f.scalar(), f == Double);
         self.number_of(0, n, f);
+        self.stop_at_small(false, f);
         self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
         if unsigned && long {
             self.sse(0x66, wide, 0x0f7e, 1, RAX);

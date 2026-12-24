@@ -73,13 +73,7 @@ pub fn entry(
     if left < 32 || !buffers.has(from, 32) {
         return Ok(None);
     }
-    let mut bytes = [0; 32];
-    buffers.read(recorder, from, &mut bytes)?;
-    let mut words = [0; 8];
-    for (word, bytes) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*bytes);
-    }
-    Ok(Some(words))
+    buffers.words(recorder, from).map(Some)
 }
 
 fn colour(number: u32, component: u32, srgb: bool) -> Option<(vk::Format, vk::Format)> {

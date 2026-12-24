@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext, decode, patterns};
-use nx2_jit::Jit;
+use nx2_jit::{Jit, unsure_flags};
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAGE_SIZE, PAddr, VAddr};
 
@@ -238,6 +238,41 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
         .collect()
 }
 
+/// Loops of a few instructions, which nearly all fit the registers of the host: a comparison, instructions of made blocks,
+/// and a conditional jump to the start.
+pub fn loops(seed: u64, count: usize) -> Vec<Block> {
+    let mut random = Random(seed);
+    let blocks = made(seed ^ 0xaaaa, count).into_iter();
+    blocks
+        .map(|mut block| {
+            block.words.truncate(1 + random.below(5) as usize);
+            // CMP, ADDS or SUBS with a number.
+            let register = random.below(16) as u32;
+            let to = if random.below(2) == 0 { 31 } else { register };
+            let kind = [0xf100_0000, 0xb100_0000, 0x7100_0000][random.below(3) as usize];
+            let number = random.below(4) as u32;
+            block.words.insert(0, kind | number << 10 | register << 5 | to);
+            if random.below(3) == 0 {
+                // A call of a function behind the loop.
+                block.words.insert(1, 0x9400_0000 | 60);
+            }
+            let distance = -(block.words.len() as i64) as u32 & 0x7_ffff;
+            block.words.push(match random.below(3) {
+                0 => 0xb500_0000 | distance << 5 | random.below(31) as u32,
+                _ => 0x5400_0000 | distance << 5 | random.below(16) as u32,
+            });
+            block.words.push(0xd420_0000);
+            block.words.resize(61, 0);
+            block.words.extend([0x9100_0400 | random.below(20) as u32, 0xd65f_03c0]);
+            let code = &mut block.pages[4].1;
+            for (at, word) in code.as_chunks_mut::<4>().0.iter_mut().zip(&block.words) {
+                *at = word.to_le_bytes();
+            }
+            block
+        })
+        .collect()
+}
+
 /// Programs out of the instructions of made blocks: with conditional jumps forward and back, and calls of two functions.
 /// Many never end.
 pub fn programs(seed: u64, count: usize) -> Vec<Block> {
@@ -306,13 +341,32 @@ pub fn programs(seed: u64, count: usize) -> Vec<Block> {
         .collect()
 }
 
+/// The memory after `exit`. When a pair of registers does not fit on a page, generated code has stored the first one before
+/// the second one faults, and the interpreter has not. A program cannot rely on either, so that place is left out.
+fn stored(space: &AddressSpace, exit: Exit) -> Vec<u8> {
+    let mut all = content(space);
+    if let Exit::MemoryFault(fault) = exit
+        && let Some(last) = space.translate(VAddr(fault.address.0.wrapping_sub(1)))
+        && fault.address.0 % PAGE_SIZE == 0
+    {
+        let end = last.0 as usize + 1;
+        all[end - 8..end].fill(0);
+    }
+    all
+}
+
 /// Runs programs for up to 1,500 instructions, and compares after each part. Where the time is up, the flags are not
 /// compared: generated code does not keep those that are overwritten before anybody reads them.
 pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
     sums.blocks += programs.len();
+    let mut pairs: Option<(Pair, Pair)> = None;
     for program in programs {
-        let mut one = Pair::new(jit, program);
-        let mut other = Pair::new(jit, program);
+        let (one, other) =
+            pairs.get_or_insert_with(|| (Pair::new(jit, program), Pair::new(jit, program)));
+        // They all have the same pages.
+        fill(&one.space, &program.pages);
+        fill(&other.space, &program.pages);
+        other.jit.invalidate(VAddr(program.before.pc), PAGE_SIZE);
         let (mut t, mut expected) = (program.before.clone(), program.before.clone());
         for part in [3, 20, 77, 400, 1000] {
             let exit = one.interpreter.run(&mut expected, part);
@@ -325,8 +379,11 @@ pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
                 ("SP", t.sp == expected.sp),
                 ("NZCV", t.nzcv == expected.nzcv || !ended),
                 ("V", t.v == expected.v),
-                ("FPSR", t.fpsr == expected.fpsr),
-                ("memory", content(&one.space) == content(&other.space)),
+                (
+                    "FPSR",
+                    (t.fpsr ^ expected.fpsr) & !unsure_flags(expected.fpcr, expected.fpsr) == 0,
+                ),
+                ("memory", stored(&one.space, exit) == stored(&other.space, exit)),
             ];
             let wrong: Vec<_> =
                 same.iter().filter(|(_, same)| !same).map(|(what, _)| *what).collect();
@@ -417,9 +474,10 @@ impl Pair {
             ("PC", t.pc == expected.pc),
             ("X", t.x == expected.x),
             ("SP", t.sp == expected.sp),
-            ("NZCV", t.nzcv == expected.nzcv),
+            // Generated code does not keep flags that are overwritten before anybody reads them.
+            ("NZCV", t.nzcv == expected.nzcv || exit == Exit::Preempted),
             ("V", t.v == expected.v),
-            ("FPSR", t.fpsr == expected.fpsr),
+            ("FPSR", (t.fpsr ^ expected.fpsr) & !unsure_flags(expected.fpcr, expected.fpsr) == 0),
             ("memory", memory == other_memory),
         ]
         .into_iter()
