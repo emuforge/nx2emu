@@ -21,9 +21,8 @@ use crate::trace::{Step, Trace, jump, reads_flags, writes_flags};
 // The guest's registers by number: X0 to X30, and these.
 const REG_SP: usize = 31;
 const REG_PC: usize = 32;
-const REG_NZCV: usize = 33;
 /// TPIDR, and TPIDRRO behind it.
-const REG_TPIDR: usize = 34;
+const REG_TPIDR: usize = 33;
 
 /// The words of a core's table, eight bytes each. This one is for the instructions that may still be done.
 pub const WORD_BUDGET: usize = 0;
@@ -63,6 +62,10 @@ pub const NUMBERS: [u64; 14] = {
         1 << 53,
     ]
 };
+/// The guest's flags while generated code runs, as LAHF and SETO give them: N, Z, C and V are bits 15, 14, 8 and 0, and the
+/// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
+pub const WORD_FLAGS: usize = 23;
+const FLAG_BITS: u32 = 0xc101;
 /// Behind them are the entries for the lookup, an address and its code each.
 pub const WORD_ENTRIES: usize = 24;
 pub const ENTRIES: usize = 0x1_0000;
@@ -511,19 +514,42 @@ pub fn shared() -> Shared {
         code.extend(bytes);
         code.extend(Block::table(word).offset.to_le_bytes());
     };
+    let nzcv = Block::context(offset_of!(ThreadContext, nzcv)).offset.to_le_bytes();
+    // The guest's flags from the context to the table, with R15 for it, and back. Both change RAX and RCX.
+    let flags_in = |code: &mut Vec<u8>| {
+        code.extend([0x8b, 0x87]); // MOV EAX
+        code.extend(nzcv);
+        code.extend([0xc1, 0xe8, 28, 0xb9]); // SHR, and MOV ECX
+        code.extend(FLAG_BITS.to_le_bytes());
+        code.extend([0xc4, 0xe2, 0x7b, 0xf5, 0xc1]); // PDEP EAX, EAX, ECX
+        table(code, &[0x41, 0x89, 0x87], WORD_FLAGS);
+    };
+    let flags_out = |code: &mut Vec<u8>| {
+        table(code, &[0x41, 0x8b, 0x87], WORD_FLAGS);
+        code.push(0xb9);
+        code.extend(FLAG_BITS.to_le_bytes());
+        code.extend([0xc4, 0xe2, 0x7a, 0xf5, 0xc1, 0xc1, 0xe0, 28]); // PEXT EAX, EAX, ECX, and SHL
+        code.extend([0x89, 0x87]);
+        code.extend(nzcv);
+    };
     let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
     code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
     table(&mut code, &[0x48, 0x89, 0xa2], WORD_STACK); // MOV
     table(&mut code, &[0x0f, 0xae, 0x9a], WORD_MXCSR + 1); // STMXCSR
     table(&mut code, &[0x0f, 0xae, 0x92], WORD_MXCSR); // LDMXCSR
     table(&mut code, &[0x8b, 0xaa], WORD_BUDGET); // MOV EBP
-    code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
+    code.extend([0x49, 0x89, 0xd7, 0x51]); // MOV R15, RDX and PUSH RCX
+    flags_in(&mut code);
+    code.extend([0x59, 0xff, 0xd1]); // POP and CALL RCX
     let miss = code.len();
     code.extend([0x48, 0x89, 0x97]); // MOV
     code.extend(Block::slot(REG_PC).offset.to_le_bytes());
     code.extend([0x31, 0xc0]); // XOR EAX, EAX, which is EXIT_GO_ON
     let back = code.len();
     table(&mut code, &[0x49, 0x8b, 0xa7], WORD_STACK); // MOV RSP
+    code.push(0x50); // PUSH RAX
+    flags_out(&mut code);
+    code.push(0x58);
     table(&mut code, &[0x41, 0x89, 0xaf], WORD_BUDGET); // MOV
     table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
@@ -542,24 +568,33 @@ pub fn shared() -> Shared {
             code.extend((192 + 8 * u32::from(n)).to_le_bytes());
         }
     };
-    let mut calls = |function: usize, argument: usize| {
+    let mut calls = |function: usize, argument: usize, flags: bool| {
         let start = code.len();
         code.extend([0x57, 0x56]); // PUSH RDI and RSI
         code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
         keep(&mut code, false);
         table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
         table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
+        if flags {
+            code.push(0x51); // PUSH RCX
+            flags_out(&mut code);
+            code.push(0x59);
+        }
         table(&mut code, &[0x49, 0x8b, 0xb7], argument); // MOV RSI
         code.extend(CONTEXT);
         table(&mut code, &[0x41, 0xff, 0x97], function); // CALL
         table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
         keep(&mut code, true);
         code.extend([0x48, 0x81, 0xc4, 0xe0, 0, 0, 0]); // ADD RSP, 224
-        code.extend([0x5e, 0x5f, 0xc3]);
+        code.extend([0x5e, 0x5f]);
+        if flags {
+            flags_in(&mut code);
+        }
+        code.push(0xc3);
         start
     };
-    let outside = calls(WORD_ARITHMETIC, WORD_COUNTS);
-    let atomic = calls(WORD_ATOMIC, WORD_CORE);
+    let outside = calls(WORD_ARITHMETIC, WORD_COUNTS, true);
+    let atomic = calls(WORD_ATOMIC, WORD_CORE, false);
     // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
     let look_up = code.len();
     code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);
@@ -959,7 +994,6 @@ impl Block {
         let offset = match n {
             REG_SP => offset_of!(ThreadContext, sp),
             REG_PC => offset_of!(ThreadContext, pc),
-            REG_NZCV => offset_of!(ThreadContext, nzcv),
             REG_TPIDR => offset_of!(ThreadContext, tpidr_el0),
             n if n == REG_TPIDR + 1 => offset_of!(ThreadContext, tpidrro_el0),
             _ => offset_of!(ThreadContext, x) + 8 * n,
@@ -1104,20 +1138,25 @@ impl Block {
         }
     }
 
-    /// Changes RAX, RCX and the host's flags.
+    /// Changes RAX, and the host's carry.
     fn save_flags(&mut self) {
         let Flags::Host { inverted } = self.flags else { return };
         if inverted {
             self.byte(0xf5); // CMC
         }
-        // LAHF and SETO: N, Z, C and V are bits 15, 14, 8 and 0. PEXT puts them together.
-        self.code.extend([0x9f, 0x0f, 0x90, 0xc0]);
-        self.number(RCX, 0xc101);
-        self.vex(false, 2, 2, RAX, RCX, RAX);
-        self.code.extend([0xf5, 0xc0 | RAX << 3 | RCX]);
-        self.shift(false, 4, RAX, 28);
-        self.rm(0, false, 0x89, RAX, Self::slot(REG_NZCV), false);
+        self.code.extend([0x9f, 0x0f, 0x90, 0xc0]); // LAHF and SETO AL
+        self.store_flags(RAX);
         self.flags = Flags::Memory;
+    }
+
+    /// What `from` has, in the form of [`WORD_FLAGS`], are the guest's flags.
+    fn store_flags(&mut self, from: Reg) {
+        self.rm(0, false, 0x89, from, Self::table(WORD_FLAGS), false);
+    }
+
+    /// N, Z, C and V from bit 3 to 0, in the form of [`WORD_FLAGS`].
+    const fn flag_bits(nzcv: u32) -> u64 {
+        ((nzcv >> 3 & 1) << 15 | (nzcv >> 2 & 1) << 14 | (nzcv >> 1 & 1) << 8 | nzcv & 1) as u64
     }
 
     /// The flags of the last instruction are the guest's from now on.
@@ -1125,53 +1164,37 @@ impl Block {
         self.flags = if self.wanted.1 { Flags::Host { inverted } } else { Flags::Memory };
     }
 
-    /// Makes a condition of the host out of one of the guest. It can change RAX and RCX.
+    /// Makes a condition of the host out of one of the guest. It can change RAX.
     fn condition(&mut self, code: u32) -> u8 {
         if code >= 14 {
             return CC_ALWAYS;
         }
-        match self.flags {
-            Flags::Host { mut inverted } => {
-                if code >> 1 == 4 && !inverted {
-                    self.byte(0xf5); // CMC
-                    inverted = true;
-                    self.flags = Flags::Host { inverted };
-                }
-                let direct = match code >> 1 {
-                    0 => 0x4,
-                    1 if inverted => 0x3,
-                    1 => 0x2,
-                    2 => 0x8,
-                    3 => 0x0,
-                    4 => 0x7,
-                    5 => 0xd,
-                    _ => 0xf,
-                };
-                direct ^ code as u8 & 1
-            }
+        let mut inverted = match self.flags {
+            Flags::Host { inverted } => inverted,
             Flags::Memory => {
-                // One bit for each value of N, Z, C and V.
-                let holds = |flags: u32| {
-                    let [v, c, z, n] = [0, 1, 2, 3].map(|bit| flags >> bit & 1 == 1);
-                    let direct = match code >> 1 {
-                        0 => z,
-                        1 => c,
-                        2 => n,
-                        3 => v,
-                        4 => c && !z,
-                        5 => n == v,
-                        _ => n == v && !z,
-                    };
-                    direct != (code & 1 == 1)
-                };
-                let table: u32 = (0..16).filter(|&n| holds(n)).map(|n| 1 << n).sum();
-                self.rm(0, false, 0x8b, RAX, Self::slot(REG_NZCV), false);
-                self.shift(false, 5, RAX, 28);
-                self.number(RCX, table.into());
-                self.rr(false, 0x0fa3, RAX, RCX); // BT: the carry is the bit.
-                0x2
+                self.rm(0, false, 0x8b, RAX, Self::table(WORD_FLAGS), false);
+                self.code.extend([0x04, 0x7f, 0x9e]); // ADD AL, 127 for V, and SAHF for the others
+                false
+            }
+        };
+        if code >> 1 == 4 && !inverted {
+            self.byte(0xf5); // CMC
+            inverted = true;
+            if self.flags != Flags::Memory {
+                self.flags = Flags::Host { inverted };
             }
         }
+        let direct = match code >> 1 {
+            0 => 0x4,
+            1 if inverted => 0x3,
+            1 => 0x2,
+            2 => 0x8,
+            3 => 0x0,
+            4 => 0x7,
+            5 => 0xd,
+            _ => 0xf,
+        };
+        direct ^ code as u8 & 1
     }
 
     /// Adds to `to` without a change of the flags.
@@ -1389,8 +1412,8 @@ impl Block {
                     self.code.extend([0xeb, 0]);
                     let end = self.code.len();
                     self.code[other - 1] = (end - other) as u8;
-                    self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
-                    self.rm(0, false, 0x89, RAX, Self::slot(REG_NZCV), false);
+                    self.number(RAX, Self::flag_bits(bits(word, 0, 4)));
+                    self.store_flags(RAX);
                     self.code[end - 1] = (self.code.len() - end) as u8;
                 }
             }

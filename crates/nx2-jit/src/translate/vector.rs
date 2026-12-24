@@ -579,8 +579,8 @@ impl Block {
                     self.code.extend([0xeb, 0]);
                     let end = self.code.len();
                     self.code[start - 1] = (end - start) as u8;
-                    self.number(RAX, u64::from(bits(word, 0, 4)) << 28);
-                    self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+                    self.number(RAX, Self::flag_bits(bits(word, 0, 4)));
+                    self.store_flags(RAX);
                     self.code[end - 1] = (self.code.len() - end) as u8;
                 }
                 self.flags = Flags::Memory;
@@ -613,13 +613,13 @@ impl Block {
         // COMISS and UCOMISS
         let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
         self.sse(f.vector(), false, opcode, a, b);
-        self.number(RAX, 2 << 28);
+        self.number(RAX, Self::flag_bits(2));
         // Equal, less and unordered, which has the flags of both others too.
         for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
-            self.number(RCX, flags << 28);
+            self.number(RCX, Self::flag_bits(flags));
             self.rr(false, 0x0f40 | condition, RAX, RCX); // CMOV
         }
-        self.rm(0, false, 0x89, RAX, Self::slot(super::REG_NZCV), false);
+        self.store_flags(RAX);
     }
 
     /// INS, UMOV and DUP of one element: moves of 1 to 8 bytes.
