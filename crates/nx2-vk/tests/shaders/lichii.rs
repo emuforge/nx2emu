@@ -12,7 +12,7 @@
 
 use super::{Buffer, Drawn, Gpu, set, validate};
 use ash::vk;
-use nx2_shader::{Resource, Stage, Translation, translate};
+use nx2_shader::{Resource, Stage, TexelKind, Translation, translate};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::Path;
@@ -211,6 +211,7 @@ impl Machine {
             code: code.iter().map(|&bytes| u128::from_le_bytes(bytes)).collect(),
             header: header.try_into().unwrap(),
             bank: vec![0; 64],
+            second: TexelKind::Float,
         }
     }
 }

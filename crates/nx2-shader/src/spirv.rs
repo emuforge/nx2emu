@@ -11,7 +11,8 @@ use crate::ir::{
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
 use crate::{
-    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, Translation,
+    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, TextureKind,
+    Translation,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -31,11 +32,18 @@ mod op {
     pub const TypeFloat: u16 = 22;
     pub const TypeVector: u16 = 23;
     pub const CompositeConstruct: u16 = 80;
+    pub const ConstantComposite: u16 = 44;
     pub const TypeImage: u16 = 25;
     pub const TypeSampledImage: u16 = 27;
     pub const ImageSampleImplicitLod: u16 = 87;
     pub const ImageSampleExplicitLod: u16 = 88;
+    pub const ImageSampleDrefImplicitLod: u16 = 89;
+    pub const ImageSampleDrefExplicitLod: u16 = 90;
     pub const ImageFetch: u16 = 95;
+    pub const ImageGather: u16 = 96;
+    pub const ImageDrefGather: u16 = 97;
+    pub const ImageQuerySizeLod: u16 = 103;
+    pub const ImageQueryLevels: u16 = 106;
     pub const Image: u16 = 100;
     pub const TypeArray: u16 = 28;
     pub const TypeRuntimeArray: u16 = 29;
@@ -291,7 +299,7 @@ impl Writer<'_> {
         let id = self.id();
         let mut all = vec![id];
         all.extend_from_slice(words);
-        if matches!(code, op::Constant | op::ConstantTrue | op::ConstantFalse) {
+        if (op::ConstantTrue..=op::ConstantComposite).contains(&code) {
             // A constant's type stands before its number.
             all.swap(0, 1);
         }
@@ -372,6 +380,7 @@ impl Writer<'_> {
         let demotes = ops(Box::new(|op| op == Op::Discard));
         let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
         let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
+        let queries = ops(Box::new(|op| matches!(op, Op::TextureSize { .. })));
         // Hosts interpolate all components of a location in one way.
         let mut ways = BTreeMap::new();
         for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
@@ -386,7 +395,7 @@ impl Writer<'_> {
             }
         }
         let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
-        self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances]);
+        self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances, queries]);
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
@@ -443,9 +452,20 @@ impl Writer<'_> {
 
     /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
     /// host has no such mode, flushing is done by hand.
-    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 5]) {
-        let [counts_lanes, demotes, quads, depth, instances] = uses;
+    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 6]) {
+        let [counts_lanes, demotes, quads, depth, instances, queries] = uses;
         let mut capabilities = vec![1];
+        let kinds = self.program.textures.iter().map(|texture| texture.kind);
+        let kinds: Vec<TextureKind> = kinds.collect();
+        if kinds.iter().any(|kind| matches!(kind, TextureKind::D1 | TextureKind::D1Array)) {
+            capabilities.push(43);
+        }
+        if kinds.contains(&TextureKind::CubeArray) {
+            capabilities.push(45);
+        }
+        if queries {
+            capabilities.push(50);
+        }
         if demotes {
             capabilities.push(5379);
         }
@@ -1056,7 +1076,8 @@ impl Writer<'_> {
                 })
             }
             Op::Attribute { place, .. } => self.attribute(place, what),
-            Op::Sample { texture, how, component } => self.sample(texture, how, component, &x),
+            Op::Sample { .. } => self.sample(what, &x),
+            Op::TextureSize { texture, place } => self.texture_size(texture, place, x[0]),
             Op::Export(output) => {
                 let (at, kind) = self.output(output);
                 self.only_where(value, x[1], |writer| {
@@ -1181,48 +1202,136 @@ impl Writer<'_> {
         self.start(merge);
     }
 
-    /// A component's bits. Each component is a sample of its own, and drivers make one of those that are the same.
-    fn sample(&mut self, number: u16, how: Sampling, component: u8, x: &[Id]) -> Id {
-        const TWO_DIMENSIONS: u32 = 1;
-        const BIAS: u32 = 1;
-        const LEVEL: u32 = 2;
-        let Texture { bank, offset, kind, texel } = self.program.textures[usize::from(number)];
-        let (int, float) = (self.int(), self.float());
+    /// A texture with its sampler, and the types of both and of the image alone.
+    fn load_texture(&mut self, number: u16) -> (Id, Id) {
+        let Texture { bank, offset, kind, texel, depth } =
+            self.program.textures[usize::from(number)];
         let of = self.kind(texel);
-        let image = self.global(op::TypeImage, &[of, TWO_DIMENSIONS, 0, 0, 0, 1, 0]);
+        let dimension = match kind {
+            TextureKind::D1 | TextureKind::D1Array => 0,
+            TextureKind::D2 | TextureKind::D2Array => 1,
+            TextureKind::D3 => 2,
+            TextureKind::Cube | TextureKind::CubeArray => 3,
+            TextureKind::Buffer => unreachable!("such a program is refused"),
+        };
+        let words = [of, dimension, depth.into(), kind.axes().1.into(), 0, 1, 0];
+        let image = self.global(op::TypeImage, &words);
         let sampled = self.global(op::TypeSampledImage, &[image]);
         let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
             let (bank, offset) = (bank.into(), offset.into());
-            let resource = Resource::Texture { bank, offset, count: 1, kind, depth: false };
+            let resource = Resource::Texture { bank, offset, count: 1, kind, depth };
             let variable = self.bind(0, sampled, resource);
             self.textures.insert(number, variable);
             variable
         });
-        let texture = self.emit(op::Load, sampled, &[variable]);
-        let (x, last) = x.split_at(2);
-        let axis = if how == Sampling::Texel { int } else { float };
-        let pair = self.global(op::TypeVector, &[axis, 2]);
-        let mut parts = x.to_vec();
-        if axis == float {
-            for part in &mut parts {
-                *part = self.emit(op::Bitcast, float, &[*part]);
+        (self.emit(op::Load, sampled, &[variable]), image)
+    }
+
+    /// A component's bits. Each component is a sample of its own, and drivers make one of those that are the same.
+    fn sample(&mut self, sample: Op, x: &[Id]) -> Id {
+        const BIAS: u32 = 1;
+        const LEVEL: u32 = 2;
+        const OFFSETS: u32 = 8;
+        let Op::Sample { texture: number, how, component, offsets } = sample else {
+            unreachable!("only samples come here");
+        };
+        let Texture { kind, texel, depth, .. } = self.program.textures[usize::from(number)];
+        let (int, float) = (self.int(), self.float());
+        let of = self.kind(texel);
+        let (texture, image) = self.load_texture(number);
+        let (axes, is_array) = kind.axes();
+        let (place, rest) = x.split_at(axes + usize::from(is_array));
+        let mut rest = rest.iter().copied();
+        let is_texel = how == Sampling::Texel;
+        let mut parts = place.to_vec();
+        if !is_texel {
+            for (at, part) in parts.iter_mut().enumerate() {
+                let code = if at < axes { op::Bitcast } else { op::ConvertUToF };
+                *part = self.emit(code, float, &[*part]);
             }
         }
-        let place = self.emit(op::CompositeConstruct, pair, &parts);
-        let mut level = || self.emit(op::Bitcast, float, &[last[0]]);
-        let (code, words) = match how {
-            Sampling::Automatic => (op::ImageSampleImplicitLod, vec![texture, place]),
-            Sampling::Bias => (op::ImageSampleImplicitLod, vec![texture, place, BIAS, level()]),
-            Sampling::Level => (op::ImageSampleExplicitLod, vec![texture, place, LEVEL, level()]),
-            Sampling::Texel => {
-                let texture = self.emit(op::Image, image, &[texture]);
-                (op::ImageFetch, vec![texture, place, LEVEL, last[0]])
-            }
+        let axis = if is_texel { int } else { float };
+        let place = if let [one] = parts[..] {
+            one
+        } else {
+            let several = self.global(op::TypeVector, &[axis, parts.len() as u32]);
+            self.emit(op::CompositeConstruct, several, &parts)
         };
-        let four = self.global(op::TypeVector, &[of, 4]);
-        let value = self.emit(code, four, &words);
-        let value = self.emit(op::CompositeExtract, of, &[value, component.into()]);
+        let mut options = Vec::new();
+        let mut mask = 0;
+        if matches!(how, Sampling::Bias | Sampling::Level | Sampling::Texel) {
+            let level = rest.next().expect("a level");
+            mask |= if how == Sampling::Bias { BIAS } else { LEVEL };
+            options.push(if is_texel { level } else { self.emit(op::Bitcast, float, &[level]) });
+        }
+        if offsets != [0; 3] {
+            mask |= OFFSETS;
+            let signed = self.kind(TexelKind::Sint);
+            let numbers: Vec<Id> = offsets[..axes]
+                .iter()
+                .map(|&offset| self.global(op::Constant, &[signed, i32::from(offset) as u32]))
+                .collect();
+            options.push(if let [one] = numbers[..] {
+                one
+            } else {
+                let several = self.global(op::TypeVector, &[signed, axes as u32]);
+                self.global(op::ConstantComposite, &[&[several], &numbers[..]].concat())
+            });
+        }
+        let reference = depth.then(|| {
+            let reference = rest.next().expect("a reference");
+            self.emit(op::Bitcast, float, &[reference])
+        });
+        let (code, texture, more) = match (how, reference) {
+            (Sampling::Automatic | Sampling::Bias, None) => {
+                (op::ImageSampleImplicitLod, texture, None)
+            }
+            (Sampling::Automatic | Sampling::Bias, _) => {
+                (op::ImageSampleDrefImplicitLod, texture, reference)
+            }
+            (Sampling::Level, None) => (op::ImageSampleExplicitLod, texture, None),
+            (Sampling::Level, _) => (op::ImageSampleDrefExplicitLod, texture, reference),
+            (Sampling::Texel, _) => (op::ImageFetch, self.emit(op::Image, image, &[texture]), None),
+            (Sampling::Gather(of), None) => {
+                (op::ImageGather, texture, Some(self.number(of.into())))
+            }
+            (Sampling::Gather(_), _) => (op::ImageDrefGather, texture, reference),
+        };
+        let mut words = vec![texture, place];
+        words.extend(more);
+        if mask != 0 {
+            words.push(mask);
+            words.extend(options);
+        }
+        // A comparison gives one value, and all others four.
+        let is_one = depth && !matches!(how, Sampling::Gather(_));
+        let value = if is_one {
+            self.emit(code, float, &words)
+        } else {
+            let four = self.global(op::TypeVector, &[of, 4]);
+            let value = self.emit(code, four, &words);
+            self.emit(op::CompositeExtract, of, &[value, component.into()])
+        };
         if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
+    }
+
+    fn texture_size(&mut self, number: u16, place: u8, level: Id) -> Id {
+        let kind = self.program.textures[usize::from(number)].kind;
+        let int = self.int();
+        let (texture, image) = self.load_texture(number);
+        let texture = self.emit(op::Image, image, &[texture]);
+        if place == 3 {
+            return self.emit(op::ImageQueryLevels, int, &[texture]);
+        }
+        let (axes, is_array) = kind.axes();
+        let is_cube = matches!(kind, TextureKind::Cube | TextureKind::CubeArray);
+        let count = axes - usize::from(is_cube) + usize::from(is_array);
+        if count == 1 {
+            return self.emit(op::ImageQuerySizeLod, int, &[texture, level]);
+        }
+        let several = self.global(op::TypeVector, &[int, count as u32]);
+        let size = self.emit(op::ImageQuerySizeLod, several, &[texture, level]);
+        self.emit(op::CompositeExtract, int, &[size, place.into()])
     }
 
     fn kind(&mut self, kind: TexelKind) -> Id {
