@@ -84,6 +84,8 @@ impl Game {
                 on_picture: Arc::new(move || waker.wake()),
             },
         )?;
+        // The app tells a console to run only after it told it to stop.
+        live.run(true);
         let mut plugged = [false; PLAYERS];
         plugged[0] = true;
         Ok(Box::new(Self {
