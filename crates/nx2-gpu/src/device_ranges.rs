@@ -6,7 +6,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // In Lichii all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
-// memory is that place in memory, and only sparse regions have ranges of their own, above it. A region keeps its range from
+// memory is that place in memory, and only sparse regions and the mappings of a recording
+// have ranges of their own, above it. The caches take a vertex or index buffer to go on in device addresses after its first page. A region keeps its range from
 // 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.
 //
 // Left out: `KeepWrites`, `ReadKept` and `WriteKept` (device_memory_manager.inc:548-640), `HintCold` (265-337), the processes and
@@ -243,6 +244,15 @@ impl DeviceRanges {
     pub fn map(&self, address: u64, memory: PAddr, size: u64) {
         let first = (memory.0 / PAGE_SIZE) as u32;
         self.change(address, size, |n| first + n + 1);
+    }
+
+    /// `AllocateFixed` and `Map`, for a device address of a recording. Gives the address that it has here.
+    #[must_use]
+    pub fn map_fixed(&self, device: u64, memory: PAddr, size: u64) -> u64 {
+        let address = self.first + device;
+        self.end.fetch_max(address + size, Ordering::SeqCst);
+        self.map(address, memory, size);
+        address
     }
 
     /// `Unmap`, without what C++ first tells the rasterizer: that is for the caller.

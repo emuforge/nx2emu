@@ -168,7 +168,8 @@ impl Replay {
             }
             Record::DeviceMap { device, physical, size } => {
                 let space = shared.memory.device.as_mut().expect("a replay has one");
-                space.map(GpuVa(device), physical, size, 0);
+                let address = shared.memory.ranges.map_fixed(device, PAddr(physical), size);
+                space.map(GpuVa(device), address, size, 0);
                 5
             }
             Record::DeviceUnmap { device, size } => {
