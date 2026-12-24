@@ -213,3 +213,14 @@ fn the_checking_mode_finds_no_difference() {
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 1000), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.x[3], jit.counts().checked()), (50, 1, 51));
 }
+
+/// `fdiv s0, s1, s1; add x0, x0, #1; brk #0`, for zero by zero: generated code leaves the NaN to the interpreter.
+#[test]
+fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
+    let space = space_with(&[0x1e21_1820, 0x9100_0400, 0xd420_0000]);
+    let jit = Jit::new(Options { check: true, ..Default::default() }).expect("as above");
+    let mut t = at(CODE);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
+    assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));
+    assert_eq!((jit.counts().faults(), jit.counts().checked()), (1, 1));
+}
