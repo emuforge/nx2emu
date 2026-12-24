@@ -586,7 +586,8 @@ impl Inner {
             && (changes, dropped) == (mappings.changes, self.targets.dropped)
         {
             self.targets.used(index);
-            self.refresh(index, all(&shape))?;
+            let all = all(&shape) && self.is_whole(index, &shape);
+            self.refresh(index, all)?;
             return Ok(Some(index));
         }
         let limits = self.gpu.limits;
@@ -728,11 +729,16 @@ impl Inner {
         if is_written {
             self.targets.target(index).write();
         }
-        // The image can have more than the shape: other layers and levels, which stay as they are.
-        let found = self.targets.target(index).shape;
-        let is_whole = (found.levels, found.layers) == (shape.levels, shape.layers);
-        self.refresh(index, all && is_whole)?;
+        let all = all && self.is_whole(index, &shape);
+        self.refresh(index, all)?;
         Ok(Some(index))
+    }
+
+    /// Whether an image that was found for a shape has nothing more: no other layers and levels, which stay as they are when
+    /// all of the shape is written.
+    fn is_whole(&mut self, index: targets::Index, shape: &Shape) -> bool {
+        let found = self.targets.target(index).shape;
+        (found.levels, found.layers) == (shape.levels, shape.layers)
     }
 
     /// Loads a target when memory has newer bytes.
