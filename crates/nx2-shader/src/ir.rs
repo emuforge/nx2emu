@@ -123,7 +123,7 @@ pub struct Texture {
 }
 
 /// Where memory is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Space {
     /// The graphics processor's addresses, of 64 bits.
     Global,
@@ -131,6 +131,13 @@ pub enum Space {
     Shared,
     /// Each invocation's own.
     Local,
+    /// What a task program writes, and its mesh workgroups read.
+    Payload,
+    /// The lines with the attributes of a mesh program's vertices and primitives.
+    Lines,
+    /// A mesh program's map, which has a byte for each corner of a primitive. Here it has a word for each byte, and the number
+    /// of primitives in the fourth.
+    Map,
 }
 
 /// What an atomic operation leaves in memory. Its result is what was there before.

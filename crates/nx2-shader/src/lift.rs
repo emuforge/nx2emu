@@ -1575,6 +1575,7 @@ impl Lift {
             Code::Shfl => self.shuffle(instruction)?,
             Code::Fswzadd => self.swizzled(instruction)?,
             Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
+            Code::Isberd | Code::Isbewr => self.stage_buffer(instruction)?,
             Code::Tex | Code::Tld | Code::Tld4 => self.texture(instruction, environment)?,
             Code::Txq => self.texture_size(instruction, environment)?,
             Code::Tmml => self.texture_level(instruction, environment)?,

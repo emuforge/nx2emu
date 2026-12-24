@@ -1,4 +1,4 @@
-//! The intermediate form as SPIR-V 1.3.
+//! The intermediate form as SPIR-V 1.3, or 1.4 where mesh programs are involved.
 //!
 //! A value that another block uses goes through a variable of the function, and so does a phi. Structured control flow
 //! does not keep which block dominates which, and every driver turns variables into values again.
@@ -15,6 +15,9 @@ use crate::{
     Translation,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod mesh;
+pub use mesh::Layout;
 
 /// The numbers of SPIR-V's instructions and constants that are used here, with the specification's names.
 #[expect(non_upper_case_globals, reason = "the specification's names")]
@@ -58,6 +61,7 @@ mod op {
     pub const Constant: u16 = 43;
     pub const Function: u16 = 54;
     pub const FunctionEnd: u16 = 56;
+    pub const FunctionCall: u16 = 57;
     pub const Variable: u16 = 59;
     pub const Load: u16 = 61;
     pub const Store: u16 = 62;
@@ -137,6 +141,8 @@ mod op {
     pub const GroupNonUniformBitwiseXor: u16 = 361;
     pub const GroupNonUniformQuadBroadcast: u16 = 365;
     pub const GroupNonUniformQuadSwap: u16 = 366;
+    pub const EmitMeshTasks: u16 = 5294;
+    pub const SetMeshOutputs: u16 = 5295;
     pub const DemoteToHelperInvocation: u16 = 5380;
 }
 
@@ -150,6 +156,7 @@ const INSTANCE: u8 = 190;
 const FIRST_INSTANCE: u8 = 189;
 const WORKGROUP: u32 = 4;
 const PRIVATE: u32 = 6;
+const PAYLOAD: u32 = 5402;
 const FUNCTION: u32 = 7;
 const STORAGE: u32 = 12;
 
@@ -186,6 +193,7 @@ struct Writer<'a> {
     set: u32,
     kinds: &'a Kinds,
     sizes: ComputeSizes,
+    layout: Layout,
     next: Id,
     head: Vec<u32>,
     modes: Vec<u32>,
@@ -200,8 +208,11 @@ struct Writer<'a> {
     resources: Vec<Resource>,
     banks: BTreeMap<u8, Id>,
     buffers: BTreeMap<Pointer, Id>,
-    /// Shared memory's and local memory's words, by their storage class.
-    words: BTreeMap<u32, Id>,
+    /// The words of memory that is not global.
+    words: BTreeMap<Space, Id>,
+    /// Variables that no other list for the entry point has.
+    others: Vec<Id>,
+    position_out: Option<Id>,
     /// Textures by their number.
     textures: BTreeMap<u16, Id>,
     images: BTreeMap<u16, Id>,
@@ -211,6 +222,8 @@ struct Writer<'a> {
     outputs: BTreeMap<(u32, u32), (Id, Id)>,
     /// Generic inputs and outputs, a bit for each component.
     used: [u128; 2],
+    /// Of the outputs, those that a whole primitive has.
+    for_primitives: u128,
     /// Where values are that other blocks use.
     variables: BTreeMap<Value, Id>,
     /// What the block that is written has so far.
@@ -219,6 +232,8 @@ struct Writer<'a> {
     constructs: Vec<Construct>,
     /// The number of the jump that is on its way out of several constructs. 0 is none.
     leaving: Id,
+    /// A pixel program has inputs that a mesh program writes for whole primitives.
+    reads_primitives: bool,
     /// Flush denormals with integer instructions, as the module's mode does not do it.
     flush_by_hand: bool,
 }
@@ -228,6 +243,8 @@ struct Writer<'a> {
 pub struct Kinds {
     attributes: BTreeMap<u8, TexelKind>,
     targets: BTreeMap<u8, TexelKind>,
+    /// Locations that a mesh program writes for whole primitives.
+    of_primitives: BTreeSet<u8>,
 }
 
 impl Kinds {
@@ -240,6 +257,11 @@ impl Kinds {
                     let location = (place - 32) / 4;
                     let ask = || environment.attribute(location.into());
                     kinds.attributes.entry(location).or_insert_with(ask);
+                }
+                Op::Attribute { place: place @ 32..160, .. }
+                    if environment.is_of_primitive(u32::from(place - 32) / 4) =>
+                {
+                    kinds.of_primitives.insert((place - 32) / 4);
                 }
                 Op::Export(Output::Color(place)) => {
                     let ask = || environment.target(u32::from(place / 4));
@@ -259,7 +281,7 @@ pub fn write(
     stage: Stage,
     set: u32,
     kinds: &Kinds,
-    sizes: ComputeSizes,
+    (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
 ) -> Result<Translation, Error> {
     let writer = Writer {
@@ -270,6 +292,7 @@ pub fn write(
         set,
         kinds,
         sizes,
+        layout,
         next: 1,
         head: Vec::new(),
         modes: Vec::new(),
@@ -285,15 +308,19 @@ pub fn write(
         buffers: BTreeMap::new(),
         variables: BTreeMap::new(),
         words: BTreeMap::new(),
+        others: Vec::new(),
+        position_out: None,
         textures: BTreeMap::new(),
         images: BTreeMap::new(),
         attributes: BTreeMap::new(),
         outputs: BTreeMap::new(),
         used: [0; 2],
+        for_primitives: 0,
         here: HashMap::new(),
         label: 0,
         constructs: Vec::new(),
         leaving: 0,
+        reads_primitives: !kinds.of_primitives.is_empty(),
         flush_by_hand: false,
     };
     writer.module()
@@ -384,7 +411,10 @@ impl Writer<'_> {
             let blocks = self.program.blocks.iter();
             blocks.flat_map(|block| &block.instructions).any(|&value| is(self.program.op(value)))
         };
-        let counts_lanes = ops(Box::new(Op::counts_lanes));
+        // A mesh workgroup is one group of lanes, so a lane's number is its number in the workgroup.
+        let is_mesh = matches!(self.stage, Stage::Task | Stage::Mesh);
+        let counts_lanes =
+            ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
         let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Fence { .. })));
         if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
             let text = "the program looks into a convergence barrier";
@@ -418,8 +448,9 @@ impl Writer<'_> {
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
-        let main = self.main;
-        self.plain(op::Function, &[void, main, 0, kind]);
+        // The body of a task or mesh program is a function, so that what follows it is done by lanes that ended early, too.
+        let body = if is_mesh { self.id() } else { self.main };
+        self.plain(op::Function, &[void, body, 0, kind]);
         let entry = self.id();
         self.start(entry);
         self.declare_variables();
@@ -438,6 +469,18 @@ impl Writer<'_> {
             self.dispatch()?;
         }
         self.plain(op::FunctionEnd, &[]);
+        if is_mesh {
+            let main = self.main;
+            self.plain(op::Function, &[void, main, 0, kind]);
+            let entry = self.id();
+            self.start(entry);
+            self.emit(op::FunctionCall, void, &[body]);
+            self.epilogue();
+            if self.stage == Stage::Mesh {
+                self.plain(op::Return, &[]);
+            }
+            self.plain(op::FunctionEnd, &[]);
+        }
 
         if fences {
             for &variable in self.buffers.values() {
@@ -447,6 +490,8 @@ impl Writer<'_> {
         let model = match self.stage {
             Stage::Vertex => 0,
             Stage::Fragment => 4,
+            Stage::Task => 5364,
+            Stage::Mesh => 5365,
             _ => 5,
         };
         let mut entry = vec![model, self.main];
@@ -454,8 +499,14 @@ impl Writer<'_> {
         entry.extend(self.inputs.values());
         entry.extend(self.attributes.values().map(|(variable, _)| variable));
         entry.extend(self.outputs.values().map(|(variable, _)| variable));
+        // From version 1.4 on, an entry point lists all variables. The extension for mesh programs needs that version.
+        let needs_mesh = is_mesh || self.reads_primitives;
+        if needs_mesh {
+            entry.extend(&self.others);
+        }
+        let version = if needs_mesh { 0x0001_0400 } else { 0x0001_0300 };
         put(&mut self.head, op::EntryPoint, &entry);
-        let mut spirv = vec![0x0723_0203, 0x0001_0300, 0, self.next, 0];
+        let mut spirv = vec![0x0723_0203, version, 0, self.next, 0];
         for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
             spirv.extend_from_slice(section);
         }
@@ -466,6 +517,7 @@ impl Writer<'_> {
             needs_subgroup32: counts_lanes,
             inputs: self.used[0],
             outputs: self.used[1],
+            primitive_outputs: self.for_primitives,
         })
     }
 
@@ -509,6 +561,10 @@ impl Writer<'_> {
         if quads {
             capabilities.extend([61, 68]);
         }
+        let is_mesh = matches!(self.stage, Stage::Task | Stage::Mesh);
+        if is_mesh || self.reads_primitives {
+            capabilities.push(5283);
+        }
         if counts_lanes {
             // Groups: their numbers, votes, arithmetic, ballots and shuffles.
             capabilities.extend([61, 62, 63, 64, 65]);
@@ -538,6 +594,9 @@ impl Writer<'_> {
         if demotes {
             put(&mut self.head, op::Extension, &text("SPV_EXT_demote_to_helper_invocation"));
         }
+        if is_mesh || self.reads_primitives {
+            put(&mut self.head, op::Extension, &text("SPV_EXT_mesh_shader"));
+        }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
@@ -545,6 +604,11 @@ impl Writer<'_> {
         let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
         match self.stage {
             Stage::Compute => modes.push(vec![17, x, y, z]),
+            Stage::Task => modes.push(vec![17, self.layout.threads, 1, 1]),
+            Stage::Mesh => {
+                modes.push(vec![17, self.layout.threads, 1, 1]);
+                modes.extend(self.layout.modes());
+            }
             // The first row is the upper one.
             Stage::Fragment => modes.push(vec![7]),
             _ => {}
@@ -1040,6 +1104,9 @@ impl Writer<'_> {
             Op::Input(input) => match input {
                 Input::Local(axis) => self.input(27, Some(axis)),
                 Input::Group(axis) => self.input(26, Some(axis)),
+                Input::Lane if matches!(self.stage, Stage::Task | Stage::Mesh) => {
+                    self.input(29, None)
+                }
                 Input::Lane => self.input(41, None),
                 Input::Quad => {
                     // Quads start at pixels with even numbers.
@@ -1544,12 +1611,17 @@ impl Writer<'_> {
             if let Op::Attribute { place: 32..160, between, centroid } = what
                 && self.stage == Stage::Fragment
             {
+                let of_primitive = self.kinds.of_primitives.contains(&((place - 32) / 4));
+                if of_primitive {
+                    put(&mut self.decorations, op::Decorate, &[variable, 5271]);
+                }
                 match between {
+                    _ if of_primitive => {}
                     Between::Flat => put(&mut self.decorations, op::Decorate, &[variable, 14]),
                     Between::Screen => put(&mut self.decorations, op::Decorate, &[variable, 13]),
                     Between::Space => {}
                 }
-                if centroid {
+                if centroid && !of_primitive {
                     put(&mut self.decorations, op::Decorate, &[variable, 16]);
                 }
             }
@@ -1647,6 +1719,7 @@ impl Writer<'_> {
         let binding = self.resources.len() as u32;
         put(&mut self.decorations, op::Decorate, &[variable, 33, binding]);
         self.resources.push(resource);
+        self.others.push(variable);
         variable
     }
 
@@ -1742,17 +1815,7 @@ impl Writer<'_> {
     fn word(&mut self, access: Value, space: Space, low: Id, written: bool) -> (Id, Id) {
         let Some(class) = class(space) else { return self.place(access, low, written) };
         let int = self.int();
-        let variable = if let Some(&variable) = self.words.get(&class) {
-            variable
-        } else {
-            let count = self.number(self.words_in(space));
-            let array = self.global(op::TypeArray, &[int, count]);
-            let kind = self.pointer(class, array);
-            let variable = self.id();
-            put(&mut self.globals, op::Variable, &[kind, variable, class]);
-            self.words.insert(class, variable);
-            variable
-        };
+        let variable = self.region(space);
         let (two, three, eight) = (self.number(2), self.number(3), self.number(8));
         let word = self.on_ints(op::ShiftRightLogical, &[low, two]);
         let byte = self.on_ints(op::BitwiseAnd, &[low, three]);
@@ -1761,8 +1824,28 @@ impl Writer<'_> {
         (self.emit(op::AccessChain, kind, &[variable, word]), before)
     }
 
+    /// The variable with the words of memory that is not global.
+    fn region(&mut self, space: Space) -> Id {
+        if let Some(&variable) = self.words.get(&space) {
+            return variable;
+        }
+        let class = class(space).expect("global memory has no words of its own");
+        let (int, count) = (self.int(), self.number(self.words_in(space)));
+        let array = self.global(op::TypeArray, &[int, count]);
+        let kind = self.pointer(class, array);
+        let variable = self.id();
+        put(&mut self.globals, op::Variable, &[kind, variable, class]);
+        self.words.insert(space, variable);
+        self.others.push(variable);
+        variable
+    }
+
     fn words_in(&self, space: Space) -> u32 {
-        let bytes = if space == Space::Shared { self.sizes.shared } else { self.sizes.local };
+        let bytes = match space {
+            Space::Shared => self.sizes.shared,
+            Space::Local => self.sizes.local,
+            _ => return self.layout.words_in(space),
+        };
         bytes.div_ceil(4).max(1)
     }
 
@@ -1919,7 +2002,8 @@ impl Writer<'_> {
 fn class(space: Space) -> Option<u32> {
     match space {
         Space::Global => None,
-        Space::Shared => Some(WORKGROUP),
+        Space::Shared | Space::Lines | Space::Map => Some(WORKGROUP),
+        Space::Payload => Some(PAYLOAD),
         Space::Local => Some(PRIVATE),
     }
 }
