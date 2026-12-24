@@ -6,8 +6,6 @@
 //! barrier, and the rendering stays open.
 
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::{Draw, DrawKind, EngineState, IndexFormat, ShaderStage};
@@ -16,29 +14,13 @@ use nx2_types::{GpuVa, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::fixed::{Fixed, attribute};
-use crate::gpu::{Error, Gpu, Named};
+use crate::gpu::{Error, Gpu};
+use crate::making::{Pipeline, Shaders, pushed_to};
 use crate::memory::Purpose;
 use crate::mesh;
 use crate::programs::Shader;
 use crate::record::{Attachments, Buffer, Garbage, Kept, Recorder};
 use crate::regs::Regs;
-
-/// What makes two pipelines the same.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Key {
-    /// The numbers of the vertex or mesh program, the pixel program and the task program.
-    pub programs: [Option<u64>; 3],
-    pub colours: Vec<vk::Format>,
-    pub depth: vk::Format,
-    /// One topology for all of its class.
-    pub class: vk::PrimitiveTopology,
-}
-
-#[derive(Clone, Copy)]
-struct Pipeline {
-    handle: vk::Pipeline,
-    layout: vk::PipelineLayout,
-}
 
 /// Where vertices come from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,17 +68,9 @@ struct Set {
     constants: [Option<(u64, Vec<Bound>)>; 3],
 }
 
-/// The programs of a draw, in the order of their descriptor sets: vertex or mesh, pixel, and task.
-pub type Shaders = [Option<Arc<Shader>>; 3];
-
 /// What draws keep.
 #[derive(Default)]
 pub struct Draws {
-    /// Pipelines, and the time that they took.
-    pub made: (u64, Duration),
-    pipelines: QuickMap<Key, Pipeline>,
-    /// By the number of the program.
-    launches: QuickMap<u64, Pipeline>,
     /// Copies of constant buffers by address, bound and size.
     copies: QuickMap<(u64, u64, u64), Copy>,
     /// The same for what is in several pieces of memory, by its address for the console: the pieces, and the copy.
@@ -104,8 +78,6 @@ pub struct Draws {
     joined_bytes: u64,
     /// What attributes without a buffer read, and the number of the recorder until which it can be used.
     nothing: Option<(u64, Part)>,
-    /// The layout of a set without descriptors, in the place of a program that is not there.
-    empty: Option<vk::DescriptorSetLayout>,
     set: Set,
 }
 
@@ -626,48 +598,16 @@ impl Draws {
         Ok(Ok((buffer, offset, bound)))
     }
 
-    /// The pipeline of a compute program.
+    /// Runs a compute program.
     pub fn launch(
         &mut self,
         recorder: &mut Recorder,
         shader: &Shader,
+        pipeline: Pipeline,
         bound: &[Bound],
         grid: [u32; 3],
     ) -> Result<(), Error> {
         let gpu = recorder.gpu.clone();
-        let pipeline = match self.launches.get(&shader.id) {
-            Some(&pipeline) => pipeline,
-            None => {
-                let start = Instant::now();
-                let layouts = [shader.layout];
-                let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-                // SAFETY: the layout lives as long as the program, which goes last.
-                let layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
-                    .named("vkCreatePipelineLayout")?;
-                let mut lanes = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(32);
-                let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(shader.module)
-                    .name(c"main");
-                if shader.needs_subgroup32 && gpu.host.subgroup32 {
-                    stage = stage.push_next(&mut lanes);
-                }
-                let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-                let cache = vk::PipelineCache::null();
-                // SAFETY: the module and the layout are alive, and the card can fix the lanes when it is asked to.
-                let made = unsafe { gpu.device.create_compute_pipelines(cache, &info, None) };
-                let made = made.map_err(|(_, why)| {
-                    // SAFETY: nothing uses it.
-                    unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
-                    Error::Call("vkCreateComputePipelines", why)
-                })?;
-                let pipeline = Pipeline { handle: made[0], layout };
-                self.launches.insert(shader.id, pipeline);
-                crate::count(&mut self.made, start);
-                pipeline
-            }
-        };
         let set = recorder.set(shader.layout)?;
         write_set(&gpu.device, set, bound);
         recorder.full_barrier()?;
@@ -683,151 +623,12 @@ impl Draws {
         recorder.full_barrier()
     }
 
-    /// The pipeline for the programs of a draw.
-    fn pipeline(&mut self, gpu: &Gpu, key: Key, shaders: &Shaders) -> Result<Pipeline, Error> {
-        if let Some(&pipeline) = self.pipelines.get(&key) {
-            return Ok(pipeline);
-        }
-        let start = Instant::now();
-        let empty = match self.empty {
-            Some(empty) => empty,
-            None => {
-                let info = vk::DescriptorSetLayoutCreateInfo::default();
-                // SAFETY: a plain call.
-                let empty = unsafe { gpu.device.create_descriptor_set_layout(&info, None) };
-                *self.empty.insert(empty.named("vkCreateDescriptorSetLayout")?)
-            }
-        };
-        let layouts = shaders.each_ref().map(|it| it.as_ref().map_or(empty, |it| it.layout));
-        let count = if shaders[2].is_some() { 3 } else { 2 };
-        let by_address = pushed_to(shaders);
-        let pushed = [vk::PushConstantRange::default().stage_flags(by_address).size(32)];
-        let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts[..count]);
-        if !by_address.is_empty() {
-            info = info.push_constant_ranges(&pushed);
-        }
-        // SAFETY: the layouts live as long as the programs, which go last.
-        let layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
-            .named("vkCreatePipelineLayout")?;
-        let made = Self::build(gpu, &key, shaders, layout).inspect_err(|_| {
-            // SAFETY: nothing uses it.
-            unsafe { gpu.device.destroy_pipeline_layout(layout, None) };
-        });
-        let pipeline = Pipeline { handle: made?, layout };
-        self.pipelines.insert(key, pipeline);
-        crate::count(&mut self.made, start);
-        Ok(pipeline)
-    }
-
-    fn build(
-        gpu: &Gpu,
-        key: &Key,
-        shaders: &Shaders,
-        layout: vk::PipelineLayout,
-    ) -> Result<vk::Pipeline, Error> {
-        use vk::DynamicState as D;
-        let of_meshes = vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT;
-        let is_mesh = shaders[0].as_ref().is_some_and(|it| of_meshes.contains(it.stage));
-        let can_fix_lanes = gpu.meshes.as_ref().is_some_and(|(_, it)| it.host.subgroup32);
-        let mut lanes = [vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(32); 3];
-        let stages: Vec<_> = shaders
-            .iter()
-            .flatten()
-            .zip(&mut lanes)
-            .map(|(shader, lanes)| {
-                let info = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(shader.stage)
-                    .module(shader.module)
-                    .name(c"main");
-                let has_lanes = of_meshes.contains(shader.stage) && shader.needs_subgroup32;
-                if has_lanes && can_fix_lanes { info.push_next(lanes) } else { info }
-            })
-            .collect();
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(key.class);
-        let mut clip = vk::PipelineViewportDepthClipControlCreateInfoEXT::default();
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1)
-            .push_next(&mut clip);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let test = vk::PipelineDepthStencilStateCreateInfo::default();
-        let blends = vec![vk::PipelineColorBlendAttachmentState::default(); key.colours.len()];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
-        let mut dynamic = vec![
-            D::VIEWPORT,
-            D::SCISSOR,
-            D::RASTERIZER_DISCARD_ENABLE,
-            D::CULL_MODE,
-            D::FRONT_FACE,
-            D::POLYGON_MODE_EXT,
-            D::PROVOKING_VERTEX_MODE_EXT,
-            D::DEPTH_CLAMP_ENABLE_EXT,
-            D::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
-            D::DEPTH_BIAS_ENABLE,
-            D::DEPTH_BIAS,
-            D::DEPTH_TEST_ENABLE,
-            D::DEPTH_WRITE_ENABLE,
-            D::DEPTH_COMPARE_OP,
-            D::STENCIL_TEST_ENABLE,
-            D::STENCIL_OP,
-            D::STENCIL_COMPARE_MASK,
-            D::STENCIL_WRITE_MASK,
-            D::STENCIL_REFERENCE,
-            D::BLEND_CONSTANTS,
-        ];
-        if !is_mesh {
-            dynamic.extend([
-                D::PRIMITIVE_TOPOLOGY,
-                D::PRIMITIVE_RESTART_ENABLE,
-                D::VERTEX_INPUT_EXT,
-            ]);
-        }
-        if !key.colours.is_empty() {
-            dynamic.extend([
-                D::COLOR_BLEND_ENABLE_EXT,
-                D::COLOR_BLEND_EQUATION_EXT,
-                D::COLOR_WRITE_MASK_EXT,
-            ]);
-        }
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        let mut rendering =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&key.colours);
-        if key.depth != vk::Format::UNDEFINED {
-            let aspects = crate::format::aspects(key.depth);
-            if aspects.contains(vk::ImageAspectFlags::DEPTH) {
-                rendering = rendering.depth_attachment_format(key.depth);
-            }
-            if aspects.contains(vk::ImageAspectFlags::STENCIL) {
-                rendering = rendering.stencil_attachment_format(key.depth);
-            }
-        }
-        let info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&samples)
-            .depth_stencil_state(&test)
-            .color_blend_state(&blend)
-            .dynamic_state(&dynamic)
-            .layout(layout)
-            .push_next(&mut rendering)];
-        let cache = vk::PipelineCache::null();
-        // SAFETY: the modules and the layout are alive, and the device has all features that the dynamic states need.
-        unsafe { gpu.device.create_graphics_pipelines(cache, &info, None) }
-            .map_err(|(_, why)| Error::Call("vkCreateGraphicsPipelines", why))
-            .map(|made| made[0])
-    }
-
     /// Records a draw. The images are in the layouts for `to`, and `constants` go with `shaders`.
     #[expect(clippy::too_many_arguments, reason = "each is a different part of a draw")]
     pub fn record(
         &mut self,
         recorder: &mut Recorder,
-        key: Key,
+        pipeline: Pipeline,
         shaders: &Shaders,
         constants: [Vec<Bound>; 3],
         to: &Attachments,
@@ -838,7 +639,6 @@ impl Draws {
         draw: &Draw<'_>,
     ) -> Result<(), Error> {
         let gpu = recorder.gpu.clone();
-        let pipeline = self.pipeline(&gpu, key, shaders)?;
         let (commands, is_new) = recorder.drawing(to)?;
         if is_new {
             self.set = Set::default();
@@ -934,32 +734,10 @@ impl Draws {
         Ok(())
     }
 
-    /// Destroys everything. The card is done with it.
-    pub fn close(&mut self, gpu: &Gpu) {
-        if let Some(empty) = self.empty.take() {
-            // SAFETY: the caller's word.
-            unsafe { gpu.device.destroy_descriptor_set_layout(empty, None) };
-        }
-        let launches = self.launches.drain().map(|(_, pipeline)| pipeline);
-        for pipeline in self.pipelines.drain().map(|(_, pipeline)| pipeline).chain(launches) {
-            // SAFETY: the caller's word, and each is in the list once.
-            unsafe {
-                gpu.device.destroy_pipeline(pipeline.handle, None);
-                gpu.device.destroy_pipeline_layout(pipeline.layout, None);
-            }
-        }
-    }
-
     /// Its buffers, to be destroyed.
     pub fn buffers(&mut self) -> Vec<Garbage> {
         self.joined.drain().map(|(_, joined)| Garbage::Buffer(joined.buffer)).collect()
     }
-}
-
-/// The stages that read their buffers by address, for which its table's address is pushed.
-fn pushed_to(shaders: &Shaders) -> vk::ShaderStageFlags {
-    let by_address = shaders.iter().flatten().filter(|shader| shader.first_row.is_some());
-    by_address.fold(vk::ShaderStageFlags::empty(), |all, shader| all | shader.stage)
 }
 
 fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {

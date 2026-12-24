@@ -4,6 +4,7 @@
 //! the Vulkan renderer and the [`NullRenderer`] implement. Nothing here knows Vulkan.
 #![forbid(unsafe_code)]
 
+mod behind;
 pub mod classes;
 mod counters;
 mod front;

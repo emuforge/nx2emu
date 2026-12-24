@@ -3,30 +3,37 @@
 //! An exclusive store has to fail after another thread has written there, also when that thread wrote the value that was
 //! there before. A list without locks relies on it: its head can be taken and put back, with another element behind it.
 //!
-//! So each 64 bytes of main memory have a version, and an exchange changes it. Many granules share a version. That only
-//! makes an exclusive store fail that could have worked, which a program has to expect at any time.
+//! So each 16 bytes of main memory have a version, and an exchange changes it. Those at the same place in their pages share
+//! one. That only makes an exclusive store fail that could have worked, which a program has to expect at any time. It is the
+//! same version for every address that a page has.
 //!
 //! **Plain stores do not change the version.** The exclusive store sees them by the value.
 
 use std::hint::spin_loop;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nx2_types::PAddr;
+use nx2_types::{PAGE_SIZE, PAddr};
 
-/// 2 to this many versions.
-const BITS: u32 = 16;
+/// What an exclusive load saw, for the exclusive store after it: the version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Mark(u64);
 
-/// While a thread exchanges something there. The bits above it are the version.
+/// A version. Each is in a line of its own, so that cores only wait for each other when they access the same.
+///
+/// Bit 0 is set while a thread exchanges something there, and the bits above it are the version. Generated code does the
+/// same as the functions here:
+/// - An exchange sets bit 0, waits when it was set already, does the exchange, and adds 1.
+/// - An exclusive load reads the version while bit 0 is not set, and then the value.
+/// - An exclusive store sets bit 0 if the version is still the same, and goes on as an exchange.
+#[derive(Default)]
+#[repr(align(64))]
+pub struct Version(pub AtomicU64);
+
 const HELD: u64 = 1;
 
-/// What an exclusive load saw, for the exclusive store after it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mark {
-    granule: u64,
-    version: u64,
-}
-
-pub(crate) struct Monitor(Box<[AtomicU64]>);
+/// The versions, in the order of the addresses in a page.
+pub(crate) struct Monitor(Box<[Version]>);
 
 /// A granule whose version nobody else can change, until this is dropped.
 pub(crate) struct Held<'a> {
@@ -51,11 +58,16 @@ impl Drop for Held<'_> {
 
 impl Monitor {
     pub fn new() -> Self {
-        Self((0..1 << BITS).map(|_| AtomicU64::new(0)).collect())
+        Self((0..PAGE_SIZE / 16).map(|_| Version::default()).collect())
     }
 
-    fn entry(&self, granule: u64) -> &AtomicU64 {
-        &self.0[(granule.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS)) as usize]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn versions(&self) -> &[Version] {
+        &self.0
+    }
+
+    fn entry(&self, at: PAddr) -> &AtomicU64 {
+        &self.0[(at.page_offset() / 16) as usize].0
     }
 
     /// The version when nobody holds the entry.
@@ -85,13 +97,12 @@ impl Monitor {
 
     /// For an exclusive load: has to come before the value is read.
     pub fn mark(&self, at: PAddr) -> Mark {
-        let granule = at.0 / 64;
-        Mark { granule, version: Self::version(self.entry(granule)) }
+        Mark(Self::version(self.entry(at)))
     }
 
     /// For an exchange.
     pub fn hold(&self, at: PAddr) -> Held<'_> {
-        let entry = self.entry(at.0 / 64);
+        let entry = self.entry(at);
         loop {
             if let Some(held) = Self::take(entry, Self::version(entry)) {
                 return held;
@@ -99,11 +110,11 @@ impl Monitor {
         }
     }
 
-    /// For an exclusive store: nothing when somebody has written there since the mark.
+    /// For an exclusive store at the address of the mark: nothing when somebody has written there since.
     pub fn hold_marked(&self, at: PAddr, mark: Mark) -> Option<Held<'_>> {
-        let entry = self.entry(mark.granule);
-        while at.0 / 64 == mark.granule && Self::version(entry) == mark.version {
-            if let Some(held) = Self::take(entry, mark.version) {
+        let entry = self.entry(at);
+        while Self::version(entry) == mark.0 {
+            if let Some(held) = Self::take(entry, mark.0) {
                 return Some(held);
             }
         }

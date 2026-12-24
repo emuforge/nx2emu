@@ -58,15 +58,14 @@ macro_rules! tests {
                 let before = mark();
                 assert_eq!(store(before, 0), Ok(true));
                 assert_eq!(store(before, 0), Ok(false), "it wrote there itself");
-                // The same value, a neighbour in the 64 bytes, and through another mapping.
-                for at in [0, 0x3c, 0x1000] {
+                // The same value, a neighbour in the 16 bytes, and through another mapping.
+                for at in [0, 0xc, 0x1000] {
                     let mark = mark();
                     assert_eq!(space.compare_exchange(BASE.add(at), 0_u32, 0), Ok(0));
                     assert_eq!(store(mark, 1), Ok(false));
                 }
                 let mark = mark();
                 assert_eq!(space.compare_exchange(BASE, 5_u64, 6), Ok(0), "it writes nothing");
-                assert_eq!(space.store_exclusive(BASE.add(0x40), mark, 0_u64, 1), Ok(false));
                 assert_eq!(store(mark, 1), Ok(true));
                 // Another value by an exchange, and back by a plain store.
                 space.write(BASE, 0_u64).unwrap();

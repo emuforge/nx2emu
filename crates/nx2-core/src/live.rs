@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nx2_gpu::Frame;
 use nx2_vk::{Pictures, Shared, VulkanRenderer};
@@ -26,7 +27,7 @@ pub struct Start {
     pub on_picture: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// The console. It is turned off when this goes.
+/// The console. It is turned off when this goes. Nothing here waits long for the console.
 pub struct Live {
     shared: Arc<Common>,
     pads: hid::Pads,
@@ -152,10 +153,10 @@ impl Live {
         self.shared.pictures.get()?.uuids()
     }
 
-    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`].
-    pub fn shared(&self) -> Result<Shared, String> {
+    /// The newest picture in a buffer of the card, by the protocol of [`nx2_vk::Shared`], and its pixels when asked for.
+    pub fn shared(&self, pixels: bool) -> Result<Shared, String> {
         match self.shared.pictures.get() {
-            Some(pictures) => pictures.shared().map_err(|why| why.to_string()),
+            Some(pictures) => pictures.shared(pixels).map_err(|why| why.to_string()),
             None => Ok(Shared::default()),
         }
     }
@@ -163,23 +164,57 @@ impl Live {
     /// The newest picture through memory, when there is one since the last call.
     #[must_use]
     pub fn picture(&self) -> Option<Frame> {
-        self.shared
-            .new
-            .swap(false, Ordering::Acquire)
-            .then(|| self.shared.pictures.get()?.read())?
+        if !self.shared.new.swap(false, Ordering::Acquire) {
+            return None;
+        }
+        let frame = self.shared.pictures.get()?.read();
+        // The renderer was busy.
+        if frame.is_none() {
+            self.shared.new.store(true, Ordering::Release);
+        }
+        frame
     }
 
-    /// Why the game ended, once it has.
+    /// How many programs were made for the graphics card so far, and for how long the one that is made now is in work. The
+    /// game waits for each.
+    #[must_use]
+    pub fn making(&self) -> (u64, Option<Duration>) {
+        self.shared.pictures.get().map(Pictures::making).unwrap_or_default()
+    }
+
+    /// Why the game ended, once it has, or why nothing is drawn any more.
     #[must_use]
     pub fn ended(&self) -> Option<String> {
-        lock(&self.shared.ended).clone()
+        lock(&self.shared.ended).clone().or_else(|| {
+            let why = self.shared.pictures.get()?.failure()?;
+            Some(format!("{why}: nothing can be drawn any more"))
+        })
+    }
+}
+
+impl Live {
+    /// Turns the console off, and says whether that was done within a time. The graphics driver can be compiling a program,
+    /// which nothing stops: then the console's threads end after that.
+    pub fn turn_off(&mut self, within: Duration) -> bool {
+        self.wish(Wish::End);
+        let start = Instant::now();
+        while self.machine.as_ref().is_some_and(|machine| !machine.is_finished()) {
+            if start.elapsed() > within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // A panic there was printed.
+        let _ = self.machine.take().map(JoinHandle::join);
+        true
     }
 }
 
 impl Drop for Live {
+    /// Turns the console off, and waits a second for that at most.
     fn drop(&mut self) {
-        self.wish(Wish::End);
-        // A panic there was printed.
-        let _ = self.machine.take().map(JoinHandle::join);
+        if !self.turn_off(Duration::from_secs(1)) {
+            self.machine = None;
+        }
     }
 }

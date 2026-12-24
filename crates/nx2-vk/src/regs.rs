@@ -11,7 +11,7 @@ use crate::tiles::Tiles;
 pub struct Regs<'a>(pub &'a [u32]);
 
 /// Where an image's pixels lie, and how many.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Surface {
     /// Its address.
     pub at: GpuVa,

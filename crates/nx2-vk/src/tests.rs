@@ -16,6 +16,7 @@ mod astc_model;
 mod copies;
 mod draws;
 mod holes;
+mod kept;
 mod meshes;
 mod samplers;
 
@@ -688,7 +689,7 @@ fn memory_is_the_same_for_the_guest_and_the_card_in_the_order_of_the_calls() {
                 let range = start as usize..(start + size) as usize;
                 let (at, address) = (BASE + u64::from(start), guest.add(u64::from(start)));
                 let clash = open.iter().any(|o| o.start < start + size && start < o.end);
-                let what = random.next(8);
+                let what = random.next(10);
                 if clash && matches!(what, 0 | 1 | 6) {
                     settle(&mut bench.renderer);
                     open.clear();
@@ -736,6 +737,8 @@ fn memory_is_the_same_for_the_guest_and_the_card_in_the_order_of_the_calls() {
                         renderer.invalidate(PAddr(at), u64::from(size));
                         model[range].copy_from_slice(&data);
                     }
+                    // Nobody waits for these.
+                    8 | 9 => renderer.fence(Box::new(|| {})),
                     _ => {
                         renderer.flush(PAddr(at), u64::from(size));
                         bench.guest.copy_out(PAddr(at), &mut data);
@@ -776,6 +779,28 @@ fn an_older_payload_does_not_come_after_newer_bytes_that_were_brought_back() {
             settle(&mut bench.renderer);
             assert_eq!(space.read::<u32>(VAddr(0x10_0100)), Ok(value));
         }
+    });
+}
+
+#[test]
+fn a_page_that_the_guest_reads_again_comes_back_with_the_fence() {
+    each_card(&[], |bench| {
+        let space = AddressSpace::new(bench.guest.clone(), 32);
+        space.map(VAddr(0x10_0000), PAddr(0), 4 * PAGE_SIZE, Permission::RW).unwrap();
+        for value in 1..20u32 {
+            bench.renderer.fill(PAddr(0x40), 2 * PAGE_SIZE, value);
+            settle(&mut bench.renderer);
+            // Work after the fence does not matter, as long as it is elsewhere.
+            bench.renderer.fill(PAddr(0x10_0000), PAGE_SIZE, value);
+            for at in [0x40, PAGE_SIZE + 0x100, 2 * PAGE_SIZE + 0x3c] {
+                assert_eq!(space.read::<u32>(VAddr(0x10_0000 + at)), Ok(value));
+            }
+            assert_eq!(space.read::<u32>(VAddr(0x10_003c)), Ok(0));
+        }
+        // Only the first time it had to wait. The other pages came with the first.
+        let inner = lock(&bench.renderer.inner);
+        assert_eq!(inner.buffers.found, [18, 1]);
+        assert_eq!(inner.recorder.given.waits, 1);
     });
 }
 
@@ -959,7 +984,7 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
         if pictures.uuids().is_none() {
             return;
         }
-        assert!(pictures.shared().unwrap().picture.is_none());
+        assert!(pictures.shared(false).unwrap().picture.is_none());
         let (mut before, mut ids) = (None, HashSet::new());
         for number in 0..8u32 {
             // From the sixth on they are larger, and need other buffers.
@@ -969,7 +994,7 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
             state.values([(number as f32 / 255.0).to_bits(), 0, 0, 0]);
             bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
             bench.renderer.present(&[layer(0, size, [0; 4], false)], &[], &|_| Some(PAddr(0)));
-            let Shared { buffers, picture } = pictures.shared().unwrap();
+            let Shared { buffers, picture, .. } = pictures.shared(false).unwrap();
             assert_eq!(buffers.len(), if number == 0 || number == 5 { 3 } else { 0 });
             if !buffers.is_empty() {
                 // The window drops all it had.
@@ -979,12 +1004,36 @@ fn a_window_gets_each_picture_once_in_buffers_that_it_gave_back() {
             let picture = picture.unwrap();
             assert!(ids.contains(&picture.id) && before != Some(picture.id));
             assert_eq!((picture.size, picture.stride), (size, (size[0] * 4).next_multiple_of(256)));
-            assert!(pictures.shared().unwrap().picture.is_none());
+            assert!(pictures.shared(false).unwrap().picture.is_none());
             let bytes = show(bench, picture, before.replace(picture.id));
             for row in bytes.chunks(picture.stride as usize) {
                 let pixels = row.as_chunks::<4>().0[..size[0] as usize].iter();
                 assert!(pixels.into_iter().all(|pixel| pixel[0] == number as u8));
             }
+        }
+    });
+}
+
+#[test]
+fn a_window_does_not_wait_for_a_renderer_that_is_busy() {
+    each_card(&[], |bench| {
+        let pictures = bench.renderer.pictures();
+        let mut state = State::new();
+        state.colour(0, 0, 0xd5, [16, 16, 1], false);
+        bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        bench.renderer.present(&[layer(0, [16, 16], [0; 4], false)], &[], &|_| Some(PAddr(0)));
+        let inner = lock(&bench.renderer.inner);
+        let work = inner.gpu.making.begin();
+        assert!(pictures.read().is_none() && pictures.shared(false).unwrap().picture.is_none());
+        let (made, making) = pictures.making();
+        assert!(making.is_some() && pictures.failure().is_none());
+        drop(work);
+        assert_eq!(pictures.making(), (made + 1, None));
+        drop(inner);
+        let read = pictures.read().unwrap();
+        if pictures.uuids().is_some() {
+            assert_eq!(pictures.shared(true).unwrap().pixels.unwrap().rgba, read.rgba);
+            assert!(pictures.shared(true).unwrap().pixels.is_none(), "it is the same picture");
         }
     });
 }

@@ -209,7 +209,8 @@ generation. NAK is at commit `f725b21c` of Mesa.
 | `Image { bank, offset, .. }` | Storage image | The same, without a sampler. A program with atomics needs a view with the format `R32_UINT` or `R32_SINT` |
 
 **Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
-decoration. A pixel shader's colour `n` is location `n`. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
+decoration. A pixel shader's colour `n` is location `n`. A component that the program before does not write is 0, and 1 for `w`, after Lichii: the pixel program asks `Environment::is_written`, and
+an output that a vertex program may leave out starts with that value. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
 them.
 
 **The entry point** is `main`. There are no specialization constants, and push constants only for meshes by address.
@@ -279,6 +280,19 @@ the vertex. Behind all vertices, primitives have the same with the other header.
 | `SET_MESH_SHADER_B` 0x455 | 20 to 25 | Lanes of a mesh workgroup |
 | `SET_MESH_INIT_SHADER` 0x456 | 0 to 5 | Lanes of a task workgroup |
 | | 12 to 20, 22 to 30 | Lines of 128 bytes in the task program's buffer, and those that are handed on. The larger one counts here |
+
+**The slots of the programs.** With bit 0 of `SET_MESH_CONTROL` (0x453), the slots that belong to vertices, tessellation and geometry otherwise mean something else:
+
+| Slot | What |
+|---|---|
+| 1 | The task program, or the mesh program when slot 3 is off |
+| 3 | The mesh program behind a task program |
+| 4 | No program, but a header alone: what the mesh program writes for whole primitives |
+| 5 | The pixel program, as in any draw |
+
+A draw of vertices then is a draw of workgroups: their number is `count`, of the task program when there is one. The renderer refuses one whose `first` is not 0, as
+what it means is not known (Lichii passes over it). `crates/nx2-vk/src/mesh.rs` reads this. A pixel program has to be told which of its inputs belong to whole
+primitives (`Environment::is_of_primitive`), and the renderer takes them from the mesh program's `Translation::primitive_outputs`.
 
 In Vulkan, the program becomes a function. `main` calls it, waits for all lanes, and copies what they left to the outputs. So a lane that ends early takes part in the
 copy. A primitive with a vertex that is not there is culled, as in Lichii. A location that both headers have belongs to the primitive.

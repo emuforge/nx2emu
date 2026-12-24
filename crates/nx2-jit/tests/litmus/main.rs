@@ -142,7 +142,8 @@ fn the_interpreter_shows_nothing_that_arm_does_not_allow() {
 /// Runs `test` with cores of the recompiler, and makes sure that generated code did it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn recompiler(test: impl FnOnce(&(dyn Fn(AddressSpace) -> Box<dyn Cpu> + Sync))) {
-    let jit = nx2_jit::Jit::new(nx2_jit::Options::default()).expect("BMI1, BMI2 and LZCNT");
+    let jit = nx2_jit::Jit::new(nx2_jit::Options { often: 1, ..Default::default() })
+        .expect("BMI1, BMI2 and LZCNT");
     test(&|space| jit.core(&space, Arc::new(Still)));
     let counts = jit.counts();
     println!("{counts}");

@@ -7,12 +7,13 @@
 //! that buffer out before.
 
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::{Mutex, Weak};
+use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 use ash::{khr, vk};
 
 use crate::gpu::{Error, Gpu, Named};
-use crate::{Inner, SHOWN, lock};
+use crate::{Inner, SHOWN};
 
 /// One buffer of the card, for whoever shows pictures. Whoever imports a descriptor owns it then.
 #[derive(Debug)]
@@ -49,6 +50,8 @@ pub struct Shared {
     pub buffers: Vec<SharedBuffer>,
     /// The new picture, or `None` when it is still the same.
     pub picture: Option<SharedPicture>,
+    /// The new picture's pixels, when they were asked for.
+    pub pixels: Option<nx2_gpu::Frame>,
 }
 
 const BUFFERS: usize = 3;
@@ -250,30 +253,69 @@ pub struct Outside {
     pub uuids: [[u8; 16]; 2],
 }
 
-/// The pictures of a renderer, for the thread of a window. It can outlive the renderer.
+/// For how long a window's thread waits for the renderer. The driver compiles large programs for many seconds, with the
+/// renderer's lock held, and a window has to answer all that time.
+const SOON: Duration = Duration::from_millis(4);
+
+fn lock_soon(inner: &Mutex<Inner>) -> Option<MutexGuard<'_, Inner>> {
+    let start = Instant::now();
+    loop {
+        match inner.try_lock() {
+            Ok(inner) => return Some(inner),
+            Err(TryLockError::Poisoned(inner)) => return Some(inner.into_inner()),
+            Err(TryLockError::WouldBlock) if start.elapsed() > SOON => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_micros(50)),
+        }
+    }
+}
+
+/// The pictures of a renderer, for the thread of a window. It can outlive the renderer. Nothing here waits long.
 #[derive(Clone)]
-pub struct Pictures(pub(crate) Weak<Mutex<Inner>>);
+pub struct Pictures {
+    pub(crate) inner: Weak<Mutex<Inner>>,
+    pub(crate) gpu: Weak<Gpu>,
+}
 
 impl Pictures {
     /// The UUIDs of the device and of its driver, when it can share pictures.
     #[must_use]
     pub fn uuids(&self) -> Option<[[u8; 16]; 2]> {
-        let inner = self.0.upgrade()?;
-        let inner = lock(&inner);
-        inner.gpu.outside.as_ref().map(|outside| outside.uuids)
+        self.gpu.upgrade()?.outside.as_ref().map(|outside| outside.uuids)
     }
 
-    /// The newest picture in a buffer, with the buffers when they are new. The window does what the module says.
-    pub fn shared(&self) -> Result<Shared, Error> {
-        let Some(inner) = self.0.upgrade() else { return Ok(Shared::default()) };
-        lock(&inner).share()
+    /// How many programs were made for the card, and for how long the one that is made now is in work.
+    #[must_use]
+    pub fn making(&self) -> (u64, Option<Duration>) {
+        self.gpu.upgrade().map(|gpu| gpu.making.now()).unwrap_or_default()
     }
 
-    /// The newest picture through the processor's memory. `None` without one.
+    /// Why nothing is drawn any more, once that is so.
+    #[must_use]
+    pub fn failure(&self) -> Option<Error> {
+        self.gpu.upgrade()?.failure().cloned()
+    }
+
+    /// The newest picture in a buffer, with the buffers when they are new. The window does what the module says. While the
+    /// renderer is busy there is nothing new. `pixels` asks for the new picture's pixels too, which waits for the card. After
+    /// this call the renderer can be busy again, for longer than anyone waits for [`Pictures::read`].
+    pub fn shared(&self, pixels: bool) -> Result<Shared, Error> {
+        let Some(inner) = self.inner.upgrade() else { return Ok(Shared::default()) };
+        let Some(mut inner) = lock_soon(&inner) else { return Ok(Shared::default()) };
+        let mut shared = inner.share()?;
+        if pixels && shared.picture.is_some() {
+            inner.run("reading the picture back", |inner| {
+                shared.pixels = inner.read_frame()?;
+                Ok(())
+            });
+        }
+        Ok(shared)
+    }
+
+    /// The newest picture through the processor's memory. `None` without one, or while the renderer is busy.
     pub fn read(&self) -> Option<nx2_gpu::Frame> {
-        let inner = self.0.upgrade()?;
+        let inner = self.inner.upgrade()?;
         let mut frame = None;
-        lock(&inner).run("reading the picture back", |inner| {
+        lock_soon(&inner)?.run("reading the picture back", |inner| {
             frame = inner.read_frame()?;
             Ok(())
         });
@@ -346,6 +388,6 @@ impl Inner {
             }
         }
         let buffers = std::mem::take(&mut shares.unsent);
-        Ok(Shared { buffers, picture: Some(SharedPicture { id, size, stride }) })
+        Ok(Shared { buffers, picture: Some(SharedPicture { id, size, stride }), pixels: None })
     }
 }

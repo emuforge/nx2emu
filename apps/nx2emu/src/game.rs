@@ -2,15 +2,19 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{Card, Live, SoundOut, Times, hid};
 
+use crate::notice::Notice;
+
 /// A game that runs.
 pub struct Game {
     live: Option<Live>,
     program_id: u64,
+    name: String,
     version: String,
     plugged: [bool; PLAYERS],
     /// Width for height of the last picture.
@@ -18,6 +22,7 @@ pub struct Game {
     sharing: Sharing,
     times: Option<Times>,
     sound: Arc<Sound>,
+    notice: Notice,
 }
 
 /// The app's sound, once it has opened a device.
@@ -74,27 +79,37 @@ impl Game {
         let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
         let times = times.transpose()?;
         let sound = Arc::<Sound>::default();
+        let cache = start.folder("programs")?.join(format!("{:016x}", title.program_id));
         let live = Live::start(
             &title,
             nx2_core::Start {
                 saves: start.folder("saves")?,
-                card: Card::default(),
+                card: Card { cache: Some(cache), ..Card::default() },
                 sound: sound.clone(),
                 times: times.clone(),
                 on_picture: Arc::new(move || waker.wake()),
             },
         )?;
+        // The app tells a console to run only after it told it to stop.
+        live.run(true);
         let mut plugged = [false; PLAYERS];
         plugged[0] = true;
+        let version = match title.display_version.as_str() {
+            "" => title.version.to_string(),
+            version => version.to_owned(),
+        };
+        let notice = Notice::new(&title.name);
         Ok(Box::new(Self {
             live: Some(live),
             program_id: title.program_id,
-            version: title.version.to_string(),
+            name: title.name,
+            version,
             plugged,
             shape: 16.0 / 9.0,
             sharing: Sharing::Unknown,
             times,
             sound,
+            notice,
         }))
     }
 
@@ -118,9 +133,24 @@ impl Game {
         self.sharing == Sharing::On
     }
 
+    /// Without a picture of the game, says what the console does if the player has to wait.
+    fn notify(&mut self, screen: &mut Screen<'_>) {
+        let (made, making) = self.live.as_ref().map(Live::making).unwrap_or_default();
+        if let Some((size, pixels)) = self.notice.look(made, making) {
+            screen.pixels(size.0, size.1).copy_from_slice(pixels);
+        }
+    }
+
+    /// The game has a new picture of this size, with its pixels when [`Notice::wants`] them.
+    fn came(&mut self, width: u32, height: u32, pixels: Option<Vec<u8>>) {
+        self.note_shown();
+        self.shape = f64::from(width) / f64::from(height.max(1));
+        self.notice.picture(pixels.map(|pixels| ((width, height), pixels)));
+    }
+
     /// Shows the new picture, if there is one, from the renderer's own buffer.
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        let shared = self.live.as_ref().ok_or(OFF)?.shared()?;
+        let shared = self.live.as_ref().ok_or(OFF)?.shared(self.notice.wants())?;
         if !shared.buffers.is_empty() {
             let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
                 id: buffer.id,
@@ -133,10 +163,12 @@ impl Game {
             });
             screen.share(buffers.collect())?;
         }
-        let Some(picture) = shared.picture else { return Ok(()) };
-        self.note_shown();
+        let Some(picture) = shared.picture else {
+            self.notify(screen);
+            return Ok(());
+        };
         let [width, height] = picture.size;
-        self.shape = f64::from(width) / f64::from(height.max(1));
+        self.came(width, height, shared.pixels.map(|frame| frame.rgba));
         screen.shared(SharedPicture {
             id: picture.id,
             size: (width, height),
@@ -153,7 +185,10 @@ impl Console for Game {
         data
     }
     fn about(&self) -> (&'static str, String) {
-        ("NX2", format!("{:016x}, version {}", self.program_id, self.version))
+        ("Version", format!("{}, {:016x}", self.version, self.program_id))
+    }
+    fn title(&self) -> Option<String> {
+        (!self.name.is_empty()).then(|| self.name.clone())
     }
     fn pace(&self) -> Pace {
         Pace::Own
@@ -164,7 +199,10 @@ impl Console for Game {
         }
     }
     fn turn_off(&mut self) {
-        self.live = None;
+        // It is turned on again next, and the card has no room for two.
+        if let Some(mut live) = self.live.take() {
+            live.turn_off(Duration::from_secs(10));
+        }
     }
     fn axes(&self) -> &'static [Axis] {
         &crate::AXES
@@ -192,9 +230,11 @@ impl Console for Game {
         }
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
-            self.note_shown();
-            self.shape = f64::from(frame.width) / f64::from(frame.height.max(1));
             screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
+            let pixels = self.notice.wants().then_some(frame.rgba);
+            self.came(frame.width, frame.height, pixels);
+        } else {
+            self.notify(screen);
         }
         Ok(())
     }
@@ -229,5 +269,40 @@ impl Console for Game {
     fn battery(&self) -> Option<&[u8]> {
         // Saved games are files in the data folder.
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nx2_core::hid::buttons as bit;
+
+    #[test]
+    fn a_key_presses_the_button_of_its_name() {
+        let names = [
+            ("a", bit::A),
+            ("b", bit::B),
+            ("x", bit::X),
+            ("y", bit::Y),
+            ("left_stick", bit::LEFT_STICK),
+            ("right_stick", bit::RIGHT_STICK),
+            ("l", bit::L),
+            ("r", bit::R),
+            ("zl", bit::ZL),
+            ("zr", bit::ZR),
+            ("plus", bit::PLUS),
+            ("minus", bit::MINUS),
+            ("left", bit::LEFT),
+            ("up", bit::UP),
+            ("right", bit::RIGHT),
+            ("down", bit::DOWN),
+        ];
+        assert_eq!(names.len(), crate::BUTTONS.len());
+        for (place, button) in crate::BUTTONS.iter().enumerate() {
+            let input = Input { buttons: 1 << place, axes: [1, 2, 3, 4], ..Input::default() };
+            let pad = pad(&input);
+            assert!(names.contains(&(button.name, pad.buttons)), "{}", button.name);
+            assert_eq!((pad.left, pad.right), ([1, 2], [3, 4]));
+        }
     }
 }

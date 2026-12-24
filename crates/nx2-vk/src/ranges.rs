@@ -28,6 +28,11 @@ impl Ranges {
         self.0.insert(start, end);
     }
 
+    /// All of them, in order.
+    pub fn all(&self) -> impl Iterator<Item = Range<u64>> {
+        self.0.iter().map(|(&start, &end)| start..end)
+    }
+
     /// Takes the bytes of `range` out.
     pub fn remove(&mut self, range: Range<u64>) {
         for part in self.within(range.clone()) {
@@ -136,6 +141,11 @@ impl Paged {
                 self.pages[page as usize / 64] |= 1 << (page % 64);
             }
         }
+    }
+
+    /// The set itself.
+    pub fn set(&self) -> &Ranges {
+        &self.set
     }
 
     pub fn within(&self, range: Range<u64>) -> Vec<Range<u64>> {

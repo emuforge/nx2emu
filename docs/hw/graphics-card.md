@@ -73,8 +73,8 @@ memory it reads as zeros.
 
 - For each byte, at most one image has something that memory does not have. That image is written to memory when something else reads
   the bytes: another image, a buffer, a copy, or a flush. Then the reader loads them. Between images, buffers and copies this stays on the
-  card. It waits for the card for a guest that reads, for depth and stencil, and for images that have memory only in parts.
-  `VulkanRenderer::report` counts it for each image.
+  card. It waits for the card for a guest that reads, for an image in rows, for depth with stencil, for pixels whose size is not a
+  power of two, and for memory in pieces that do not start at a multiple of 16 bytes. `VulkanRenderer::report` counts it for each image.
 - Drawing to an image makes all others over its bytes out of date.
 - A clear of all of an image drops what others inside of its bytes had.
 - A guest thread that reads memory does not see what only an image has.
@@ -176,12 +176,16 @@ The references are Lichii's replays without the two filters that it puts over pi
   the average is 0.03. The rest is not explained. From the pixels that ASTC has without packing, BC7 is 1.1 away and BC3 2.4.
 - In the race a colour's part differs by 3.3 of 255 on average over the 30 pictures. How much of it is ASTC is not known: its exact
   pixels do not fit in the A750's memory. One draw with a mesh program is left out in each picture.
+- **Lichii's pictures of the race are no reference for baked light on a card of 8 GB.** Its log says that it leaves out the BC6H array of
+  8192 x 8192 x 68 for want of memory, and keeps only levels 4 and up of the two ASTC arrays beside it. We draw all three. The parts of the road that use them are
+  darker in Lichii's picture, with a step in brightness at an edge between two parts, where ours has none.
 
 ## Not there yet
 
 Each of these has a line in the log when it is first needed.
 
-- Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
+- Mesh programs with textures on Intel's cards with Mesa before 25.1, or with points whose pixel program reads the place inside of them, on Intel's cards with any Mesa.
+- Tessellation, geometry programs, and queries other than payloads and the time.
 - Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
   Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
 - A draw that writes a target which it also uses as an image without a sampler, or one with holes.

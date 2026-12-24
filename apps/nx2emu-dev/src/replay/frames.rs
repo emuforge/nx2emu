@@ -108,13 +108,12 @@ pub fn frames(
     file: &Path,
     strict: bool,
     folder: &Path,
-    card: Option<&str>,
+    options: Options,
     steps: Option<(usize, usize)>,
-    [validation, is_timed, exact_textures]: [bool; 3],
+    is_timed: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     let mut trace = super::open(file)?;
-    let options = Options { card: card.map(str::to_owned), validation, exact_textures };
     let (files, to_write) = channel::<(PathBuf, Frame)>();
     let writer = std::thread::spawn(move || {
         to_write.iter().try_for_each(|(path, frame)| save(&path, &frame))
@@ -173,8 +172,15 @@ pub fn print_images(images: &Images) {
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("images dropped to have room: {}", report.dropped);
+    let [found, waited] = report.read_back;
+    println!(
+        "pages that the guest read back: {found} from a copy, {waited} after a wait for all work"
+    );
+
+    println!("copies from image to image of what several have: {}", report.shared);
     println!("programs that run, and that do not: {:?}", report.programs);
     println!("translations and pipelines, and their time: {:?}", report.made);
+    println!("the picture that waited longest for them: {:?}", report.longest);
     println!("{:?}", report.given);
     println!("waits, by who asked, and their time:");
     report.waits.iter().for_each(|(who, count)| println!("  {who}: {count:?}"));

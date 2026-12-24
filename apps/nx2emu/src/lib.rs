@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod game;
+mod notice;
 
 use forge_app::standalone::{Axis, Button, Core, Emulator, Opens, Setting, Values};
 
@@ -57,6 +58,7 @@ static SETTINGS: [Setting; 1] = [Setting {
 
 const HELP: &str = "\
 Games are .nx and .nup files. Saved games are in the data folder (saves/), for all titles.
+Programs compiled for the graphics card are there too (programs/), and can be deleted.
 Gamepad: by position, so A is on the right and B is below.";
 
 /// What forge-app runs.

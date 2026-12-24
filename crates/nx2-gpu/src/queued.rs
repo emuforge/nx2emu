@@ -7,20 +7,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr};
 
+use crate::behind::{Behind, Notes, Payload};
 use crate::classes::METHODS;
 use crate::port::Layer;
-use crate::qmd::Words;
-use crate::renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, Frame, Query, QueryKind, Renderer,
-};
+use crate::qmd;
+use crate::renderer::{Clear, Copy2d, Dirty, Draw, DrawKind, Frame, Query, QueryKind, Renderer};
 use crate::space::{Change, Memory, Space};
 use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State};
 
@@ -45,7 +44,8 @@ enum Work {
         indices: Range<usize>,
     },
     Clear(Clear),
-    Dispatch(Box<Words>),
+    /// An action on the launch at an address.
+    Signal(u64, u32),
     Copy(Copy2d),
 }
 
@@ -74,6 +74,10 @@ enum Command {
     Space(Option<u32>, Box<Space>),
     InlineWrite(PAddr, Range<usize>),
     Query(Query),
+    /// With the number of the space.
+    Release(u32, Payload),
+    /// A launch of a recording's snapshot.
+    Restore(u64, qmd::State),
     ResetCounter(QueryKind),
     Fence(Call),
     WaitForIdle,
@@ -81,14 +85,17 @@ enum Command {
     Invalidate(PAddr, u64),
     Present(Vec<Layer>, Vec<Fence>, Vec<Option<PAddr>>),
     // These are answered.
+    CatchUp,
     Flush(PAddr, u64),
     Latest(PAddr, usize),
+    Newer,
     ReadFrame,
 }
 
 enum Answer {
     Done(bool),
     Latest(Option<Vec<u8>>),
+    Newer(Vec<Range<u64>>),
     Frame(Option<Frame>),
 }
 
@@ -149,6 +156,7 @@ struct Thread {
     is_idle: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     chunk: Chunk,
+    notes: Arc<Mutex<Notes>>,
     /// The mirrors, by where the front end has the registers. That another channel can get the place later does no harm, as
     /// what differs is sent then.
     known: HashMap<usize, usize>,
@@ -158,17 +166,21 @@ struct Thread {
 }
 
 impl Thread {
-    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
+    fn new(renderer: Box<dyn Renderer>, physical: PhysicalMemory, ending: Arc<AtomicBool>) -> Self {
         let (chunks, work) = sync_channel(WAITING);
         let (give, empty) = channel();
         let (answer, answers) = channel();
         let is_idle = Arc::new(AtomicBool::new(true));
+        let notes = Arc::new(Mutex::new(Notes::default()));
         let worker = Worker {
             renderer,
+            behind: Behind::default(),
+            notes: notes.clone(),
             memory: Memory { physical, device: None },
             spaces: BTreeMap::new(),
             mirrors: Vec::new(),
             answer,
+            ending,
         };
         let idle = is_idle.clone();
         let thread = std::thread::Builder::new()
@@ -182,6 +194,7 @@ impl Thread {
             is_idle,
             thread: Some(thread),
             chunk: Chunk::default(),
+            notes,
             known: HashMap::new(),
             sent: Vec::new(),
             spaces: BTreeMap::new(),
@@ -232,15 +245,20 @@ impl Thread {
         });
     }
 
-    fn engine(&mut self, state: &mut State<'_>, work: Work) -> Command {
-        if let Some(device) = &state.memory.device {
+    /// The same for a space and the device behind it.
+    fn follow_both(&mut self, memory: &Memory, number: u32, space: Option<&Space>) {
+        if let Some(device) = &memory.device {
             self.follow(None, device);
         }
-        if let Some(space) = state.space {
-            self.follow(Some(state.number), space);
-        } else if self.spaces.remove(&Some(state.number)).is_some() {
-            self.chunk.commands.push(Command::Gone(state.number));
+        if let Some(space) = space {
+            self.follow(Some(number), space);
+        } else if self.spaces.remove(&Some(number)).is_some() {
+            self.chunk.commands.push(Command::Gone(number));
         }
+    }
+
+    fn engine(&mut self, state: &mut State<'_>, work: Work) -> Command {
+        self.follow_both(state.memory, state.number, state.space);
         let mirror = *self.known.entry(state.registers.as_ptr().addr()).or_insert_with(|| {
             self.sent.push(Mirror::new());
             self.sent.len() - 1
@@ -297,10 +315,13 @@ impl Drop for Thread {
 /// The renderer's side.
 struct Worker {
     renderer: Box<dyn Renderer>,
+    behind: Behind,
+    notes: Arc<Mutex<Notes>>,
     memory: Memory,
     spaces: BTreeMap<u32, Space>,
     mirrors: Vec<Mirror>,
     answer: Sender<Answer>,
+    ending: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -322,8 +343,17 @@ impl Worker {
             }
             words.clear();
             bytes.clear();
+            self.tell();
             let _ = give.send(chunk);
         }
+    }
+
+    /// Lets the front end have the notes.
+    fn tell(&mut self) {
+        let new = std::mem::take(&mut self.behind.notes);
+        let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        notes.counts += new.counts;
+        notes.unknown.extend(new.unknown);
     }
 
     fn answer(&self, answer: Answer) {
@@ -348,7 +378,22 @@ impl Worker {
             Command::InlineWrite(at, data) => renderer.inline_write(at, &bytes[data]),
             Command::Query(query) => renderer.query(&query),
             Command::ResetCounter(counter) => renderer.reset_counter(counter),
-            Command::Fence(done) => renderer.fence(done),
+            Command::Release(number, payload) => {
+                let space = self.spaces.get(&number);
+                self.behind.release(renderer.as_mut(), &self.memory, space, &payload);
+            }
+            Command::Restore(address, launch) => {
+                self.behind.launches.states.insert(address, launch);
+            }
+            Command::Fence(done) => {
+                // Who waits for this looks at the notes then.
+                self.tell();
+                self.renderer.fence(done);
+            }
+            Command::CatchUp => {
+                self.tell();
+                self.answer(Answer::Done(true));
+            }
             Command::WaitForIdle => renderer.wait_for_idle(),
             Command::Submit => renderer.submit(),
             Command::Invalidate(at, size) => renderer.invalidate(at, size),
@@ -368,6 +413,10 @@ impl Worker {
                 let is_known = renderer.latest(at, &mut out);
                 self.answer(Answer::Latest(is_known.then_some(out)));
             }
+            Command::Newer => {
+                let newer = renderer.newer();
+                self.answer(Answer::Newer(newer));
+            }
             Command::ReadFrame => {
                 let frame = renderer.read_frame();
                 self.answer(Answer::Frame(frame));
@@ -376,6 +425,12 @@ impl Worker {
     }
 
     fn engine(&mut self, it: Differences, work: Work, words: &[u32], bytes: &[u8]) {
+        if self.ending.load(Ordering::Relaxed) {
+            if let Work::Copy(_) = work {
+                self.answer(Answer::Done(true));
+            }
+            return;
+        }
         while self.mirrors.len() <= it.mirror {
             self.mirrors.push(Mirror::new());
         }
@@ -388,11 +443,7 @@ impl Worker {
         }
         renew(&words[it.tables], mirror.tables.as_flattened_mut());
         mirror.dirty = mirror.dirty | it.dirty;
-        let bound = match &work {
-            Work::Dispatch(qmd) => Bound::Compute(qmd),
-            _ if it.is_threed => Bound::Threed(&mirror.constants),
-            _ => Bound::None,
-        };
+        let bound = if it.is_threed { Bound::Threed(&mirror.constants) } else { Bound::None };
         let mut state = State {
             registers: &mirror.registers,
             dirty: &mut mirror.dirty,
@@ -414,7 +465,9 @@ impl Worker {
                 self.renderer.draw(&mut state, &draw);
             }
             Work::Clear(clear) => self.renderer.clear(&mut state, clear),
-            Work::Dispatch(qmd) => self.renderer.dispatch(&mut state, &Dispatch { qmd: &qmd[..] }),
+            Work::Signal(at, argument) => {
+                self.behind.signal(self.renderer.as_mut(), &state, *at, *argument);
+            }
             Work::Copy(copy) => {
                 let is_done = self.renderer.copy(&mut state, *copy);
                 self.answer(Answer::Done(is_done));
@@ -424,17 +477,17 @@ impl Worker {
 }
 
 enum Way {
-    Direct(Box<dyn Renderer>),
+    Direct(Box<dyn Renderer>, Box<Behind>),
     Thread(Box<Thread>),
 }
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
-pub struct Queue(Way);
+pub struct Queue(Way, Arc<AtomicBool>);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
         match &mut $self.0 {
-            Way::Direct($renderer) => $direct,
+            Way::Direct($renderer, _) => $direct,
             Way::Thread($thread) => $threaded,
         }
     };
@@ -444,13 +497,19 @@ impl Queue {
     /// Calls the renderer on the thread that the front end is on.
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
-        Self(Way::Direct(renderer))
+        Self(Way::Direct(renderer, Box::default()), Arc::default())
     }
 
-    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped.
+    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped, but for [`Queue::ending`].
     #[must_use]
     pub fn with_thread(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
-        Self(Way::Thread(Box::new(Thread::new(renderer, physical))))
+        let ending = Arc::<AtomicBool>::default();
+        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending)
+    }
+
+    /// Set by whoever turns the console off: what is not drawn yet is left out then.
+    pub(crate) fn ending(&self) -> Arc<AtomicBool> {
+        self.1.clone()
     }
 
     pub(crate) fn draw(&mut self, state: &mut State<'_>, draw: &Draw<'_>) {
@@ -470,11 +529,51 @@ impl Queue {
         });
     }
 
-    pub(crate) fn dispatch(&mut self, state: &mut State<'_>, qmd: &Words) {
-        passed_on!(self, renderer => renderer.dispatch(state, &Dispatch { qmd }), thread => {
-            let command = thread.engine(state, Work::Dispatch(Box::new(*qmd)));
-            thread.push(command);
-        });
+    /// Does an action on the compute launch at an address. What it reads and writes is in order with the work before it.
+    pub(crate) fn signal(&mut self, state: &mut State<'_>, at: u64, argument: u32) {
+        match &mut self.0 {
+            Way::Direct(renderer, behind) => behind.signal(renderer.as_mut(), state, at, argument),
+            Way::Thread(thread) => {
+                let command = thread.engine(state, Work::Signal(at, argument));
+                thread.push(command);
+            }
+        }
+    }
+
+    /// Puts a launch of a recording's snapshot back.
+    pub(crate) fn restore(&mut self, at: u64, launch: qmd::State) {
+        match &mut self.0 {
+            Way::Direct(_, behind) => _ = behind.launches.states.insert(at, launch),
+            Way::Thread(thread) => thread.push(Command::Restore(at, launch)),
+        }
+    }
+
+    /// Writes a payload that can depend on what is in memory.
+    pub(crate) fn release(
+        &mut self,
+        memory: &Memory,
+        (number, space): (u32, Option<&Space>),
+        payload: Payload,
+    ) {
+        match &mut self.0 {
+            Way::Direct(renderer, behind) => {
+                behind.release(renderer.as_mut(), memory, space, &payload);
+            }
+            Way::Thread(thread) => {
+                thread.follow_both(memory, number, space);
+                thread.push(Command::Release(number, payload));
+            }
+        }
+    }
+
+    /// What launches and semaphores left to say since the last time.
+    pub(crate) fn notes(&mut self) -> Notes {
+        match &mut self.0 {
+            Way::Direct(_, behind) => std::mem::take(&mut behind.notes),
+            Way::Thread(thread) => {
+                std::mem::take(&mut thread.notes.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+        }
     }
 
     pub(crate) fn copy(&mut self, state: &mut State<'_>, copy: Copy2d) -> bool {
@@ -509,6 +608,11 @@ impl Queue {
         });
     }
 
+    /// Waits until the renderer was given all work so far.
+    pub(crate) fn catch_up(&mut self) {
+        passed_on!(self, _renderer => (), thread => _ = thread.ask(Command::CatchUp));
+    }
+
     pub(crate) fn wait_for_idle(&mut self) {
         passed_on!(self, renderer => renderer.wait_for_idle(), thread => {
             thread.push(Command::WaitForIdle);
@@ -534,6 +638,16 @@ impl Queue {
             let Some(Answer::Latest(Some(bytes))) = answer else { return false };
             out.copy_from_slice(&bytes);
             true
+        })
+    }
+
+    pub(crate) fn newer(&mut self) -> Vec<Range<u64>> {
+        passed_on!(self, renderer => renderer.newer(), thread => {
+            // Without the thread nothing is written any more.
+            match thread.ask(Command::Newer) {
+                Some(Answer::Newer(newer)) => newer,
+                _ => Vec::new(),
+            }
         })
     }
 
@@ -574,7 +688,7 @@ mod tests {
     use nx2_types::PAGE_SIZE;
 
     use super::*;
-    use crate::renderer::{EngineState, ShaderStage};
+    use crate::renderer::{Dispatch, EngineState, ShaderStage};
 
     const STAGES: [ShaderStage; 4] =
         [ShaderStage::Vertex, ShaderStage::Geometry, ShaderStage::Fragment, ShaderStage::Compute];
@@ -661,8 +775,16 @@ mod tests {
         }
         fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
             self.note(format!("latest {at:?} {}", out.len()));
+            // Launches are in memory.
+            if out.len() == 256 {
+                return false;
+            }
             out.fill(at.0 as u8);
             at.0 & 0x100 == 0
+        }
+        fn newer(&mut self) -> Vec<Range<u64>> {
+            self.note("newer".into());
+            vec![0..1, 2..3 + u64::from(self.calls)]
         }
         fn invalidate(&mut self, at: PAddr, size: u64) {
             self.note(format!("invalidate {at:?} {size}"));
@@ -705,6 +827,16 @@ mod tests {
     ) -> Vec<String> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let physical = PhysicalMemory::new(1 << 20);
+        let mut words = Random(5);
+        for launch in 0..(1 << 20) / 256 {
+            let mut qmd: qmd::Words = std::array::from_fn(|_| words.next(1 << 32) as u32);
+            (qmd[18], qmd[4]) = (qmd[18] & !0xff | 0x30, (words.next(2) as u32) << 14);
+            if words.next(3) != 0 {
+                qmd[16] = 0;
+            }
+            let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
+            physical.copy_in(PAddr(launch * 256), &bytes);
+        }
         let looks = Looks { seen: seen.clone(), calls: 0 };
         let mut queue = make(Box::new(looks), physical.clone());
         let mut memory = Memory { physical, device: None };
@@ -751,7 +883,7 @@ mod tests {
                 let space = if random.next(5) == 0 { &mut *device } else { &mut spaces[number] };
                 let at = GpuVa(random.next(64) * PAGE_SIZE);
                 let size = random.next(5) * PAGE_SIZE;
-                match random.next(5) {
+                match random.next(12) {
                     0 => space.unmap(at, size),
                     1 => space.map_sparse(at, size),
                     2 => space.set_kind(at, size, random.next(4) as u8),
@@ -760,23 +892,32 @@ mod tests {
                 }
             }
             let is_compute = random.next(4) == 0;
-            let qmd: Words = std::array::from_fn(|_| random.next(u64::from(u32::MAX)) as u32);
             let mut state = State {
                 registers: &engine.registers,
                 dirty: &mut engine.dirty,
-                bound: if is_compute {
-                    Bound::Compute(&qmd)
-                } else {
-                    Bound::Threed(&engine.constants)
-                },
+                bound: if is_compute { Bound::None } else { Bound::Threed(&engine.constants) },
                 root_tables: engine.tables.as_deref(),
                 number: number as u32,
                 space: (number != 2 || step % 2 == 0).then_some(&spaces[number]),
                 memory: &memory,
             };
             let at = PAddr(random.next(1 << 12));
-            match random.next(16) {
-                _ if is_compute => queue.dispatch(&mut state, &qmd),
+            match random.next(20) {
+                _ if is_compute => {
+                    let at = random.next(64 * PAGE_SIZE / 256) * 256;
+                    queue.signal(&mut state, at, [2, 3, 7, 12, 5][random.next(5) as usize]);
+                }
+                10 | 11 => {
+                    let payload = Payload {
+                        at: random.next(64 * PAGE_SIZE),
+                        value: random.next(1 << 40),
+                        size: 1 << random.next(3),
+                        reduction: (random.next(2) == 0)
+                            .then(|| (random.next(8) as u32, step % 2 == 0)),
+                        who: "a test",
+                    };
+                    queue.release(&memory, (number as u32, state.space), payload);
+                }
                 0 => queue.clear(&mut state, &Clear { flags: step, layers: 1 }),
                 1 => answers.push(format!("{}", queue.copy(&mut state, Copy2d::Blit))),
                 2 => {
@@ -796,6 +937,7 @@ mod tests {
                     assert_eq!(wait.recv(), Ok(step));
                 }
                 9 => answers.push(format!("{:?}", queue.read_frame())),
+                12 => answers.push(format!("{:?}", queue.newer())),
                 _ => {
                     let inline_indices = &step.to_le_bytes()[..random.next(5) as usize];
                     let kind = DrawKind::Array { first: step, count: 3 };
@@ -805,6 +947,13 @@ mod tests {
                 }
             }
         }
+        let (done, wait) = channel();
+        queue.fence(Box::new(move || done.send(()).unwrap()));
+        queue.submit();
+        wait.recv().unwrap();
+        let notes = queue.notes();
+        assert!(notes.counts.dispatches > 20 && notes.unknown.len() > 20, "{:?}", notes.counts);
+        answers.push(format!("{notes:?}"));
         drop(queue);
         answers.append(&mut seen.lock().unwrap());
         answers
@@ -823,5 +972,33 @@ mod tests {
                 assert_eq!(direct, threaded, "seed {seed}, call {index}");
             }
         }
+    }
+
+    #[test]
+    fn nothing_is_drawn_any_more_once_it_ends_and_nobody_waits() {
+        let (seen, physical) = (Arc::new(Mutex::new(Vec::new())), PhysicalMemory::new(1 << 20));
+        let looks = Looks { seen: seen.clone(), calls: 0 };
+        let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
+        let memory = Memory { physical, device: None };
+        let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));
+        let mut dirty = Dirty::ALL;
+        let mut state = State {
+            registers: &registers,
+            dirty: &mut dirty,
+            bound: Bound::Threed(&constants),
+            root_tables: None,
+            number: 0,
+            space: None,
+            memory: &memory,
+        };
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        queue.flush(PAddr(0), 1);
+        let before = seen.lock().unwrap().len();
+        assert!(before >= 2);
+        queue.ending().store(true, Ordering::Relaxed);
+        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        assert!(queue.copy(&mut state, Copy2d::Blit));
+        drop(queue);
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }

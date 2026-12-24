@@ -1536,6 +1536,7 @@ dependencies = [
  "nx2-types",
  "png",
  "ruzstd",
+ "sha2",
 ]
 
 [[package]]
@@ -1543,6 +1544,7 @@ name = "nx2emu"
 version = "0.1.0"
 dependencies = [
  "forge-app",
+ "forge-menu",
  "nx2-core",
 ]
 

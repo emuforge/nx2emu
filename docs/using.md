@@ -1,31 +1,74 @@
 # Using nx2emu
 
-How to run games, configure controls and settings, manage savestates, and use nx2emu across supported
-platforms. Replace the placeholders below as the standalone app and core modes are implemented.
-
 ## Starting a game
 
-Document the supported game file formats, starting `nx2emu` with no arguments (file picker), and
-running from the command line (`nx2emu path/to/game [options]`), along with the shared `forge-app`
-CLI flags and exit codes.
+nx2emu opens `.nx` and `.nup` files. The file is only read. No firmware, key file or font of the console is needed.
+
+- **File dialog:** start `nx2emu` without arguments.
+- **Command line:** `nx2emu path/to/game.nx [options]`
+
+Until the game's first picture the window shows the game's name, the seconds since the start, and how many programs were
+compiled for the graphics card. The game waits for each program that it uses for the first time. When one takes more than two
+seconds, a line under the last picture says so. The graphics driver keeps its part of this work on disk, where it
+has a cache.
+
+| Option | Effect |
+|---|---|
+| `--data-dir DIR` | Another data folder |
+| `--fullscreen` | Starts in full screen and keeps the setting |
+| `--volume N` | Volume for this run, `0` to `100` |
+| `--log LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`, `trace` |
+| `--frames N` | Ends after `N` pictures |
+| `--screenshot-at N`, `--screenshot-dir DIR` | Saves a screenshot at picture `N`, and where screenshots go |
+| `--control[=PATH]` | A socket through which programs control the game |
+| `--version`, `--help` | The version, and all options |
+
+The status at the end is `0`, `1` when the game did not start, `2` when the command line is wrong, or `3` when the game
+stopped with an error. The reason is on standard error, and in the window when the game ran.
 
 ## Controls
 
-Document gamepad and keyboard support, shared emulator hotkeys (`F1`/`Escape`, `F2`/`F4`,
-`F6`/`F7`, `F11`, `F12`, fast forward, rewind if stepped), and the default console controller
-mapping table.
+The first player has the keyboard and the first gamepad, the players 2 to 4 the next gamepads. The menu's **Controls** page
+changes each button, also while a game runs.
+
+| Key | Action |
+|---|---|
+| `F1`, `Escape`, or a gamepad's Guide button | Opens or closes the menu. The game stands still behind it |
+| `F11`, `Alt+Enter`, or a double click | Full screen |
+| `F12` | Saves a screenshot |
+
+| Console | Gamepad, by position | Keyboard |
+|---|---|---|
+| A, B, X, Y | East, south, north, west | `X`, `Z`, `V`, `C` |
+| L, R | Shoulder buttons | `1`, `2` |
+| ZL, ZR | Triggers | `Q`, `E` |
+| Plus, Minus | Start, Select | `Enter`, `Backspace` |
+| Directions | D-pad | Arrow keys |
+| Left stick, right stick | Sticks | `W A S D`, `I J K L` |
+| Sticks pressed | Sticks pressed | `F`, `H` |
+
+There are no savestates, no fast forward and no reset button. **Reset game** in the menu turns the console off and on.
 
 ## Settings
 
-Document the shared `forge-app` menu settings and any console-specific settings (values, defaults,
-and whether they apply immediately or on reset).
+Besides forge-app's settings (full screen, aspect, integer scaling, VSync, FPS, volume):
 
-## Data directory and savestates
+| Setting | Values | Applies |
+|---|---|---|
+| Console in its dock | On (default): the game draws for a TV. Off: for the console's own screen | At once, for this game |
 
-Document where settings, controls, console saves, screenshots, and savestate slots live on Linux,
-macOS, Windows, and Android, and link to [Savestates](savestates.md).
+## Data folder
 
-## Platform notes and front ends
+`$XDG_DATA_HOME/nx2emu` or `~/.local/share/nx2emu`.
 
-Document platform-specific details (Linux glibc/musl, Windows, macOS, iOS, Android, WebAssembly)
-and how to use `nx2emu` as a libretro or `forge-c` core.
+| Path | Contents |
+|---|---|
+| `settings.txt`, `controls.txt` | Settings and controls. Without the file, the defaults |
+| `games/` | Settings that are kept for a game |
+| `saves/<program>/` | Saved games, as [Saves](hw/saves.md) says |
+| `screenshots/` | Screenshots |
+
+## Platforms
+
+Linux on x86-64, with a graphics card and a driver for Vulkan 1.3. When the card or the driver lacks something, nx2emu does
+not start, and names what is missing on each card.

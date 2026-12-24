@@ -1,7 +1,9 @@
 //! Images: targets and textures, by the address of their first byte.
 //!
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
-//! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
+//! at most one image has the newest that memory does not have. Another image over the same bytes gets it through guest memory,
+//! or from image to image where both have the same pixels there: a layer or level of an array that is drawn as a target of its
+//! own. Such images stay beside each other, and each knows which of the others are behind it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -83,14 +85,53 @@ pub struct Target {
     layout: vk::ImageLayout,
     /// The number of the last commands ([`Recorder::number`]) that use it.
     used: u64,
-    /// When it was last drawn to, as a count.
+    /// When it was last asked for, as a count.
     pub drawn: u64,
+    /// When something last wrote to it, as a count.
+    wrote: u64,
     /// The last picture that it was used for.
     picture: u64,
     /// Its bytes in memory are newer than the image.
     stale: bool,
     /// The others that have some of its memory.
-    near: Vec<usize>,
+    near: Vec<Near>,
+}
+
+/// Another image that has some of the memory of one.
+#[derive(Clone, Copy, Debug)]
+struct Near {
+    index: usize,
+    /// What both have pixel by pixel, when that is all that they share.
+    shared: Option<Shared>,
+    /// It has not got yet what was drawn here.
+    is_behind: bool,
+}
+
+/// Levels and layers that two images have, with the same bytes at the same places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shared {
+    /// The first level and layer in the one, and in the other.
+    ours: [u32; 2],
+    theirs: [u32; 2],
+    /// How many levels and layers.
+    count: [u32; 2],
+    /// The width and height of the first level that both have.
+    size: [u32; 2],
+}
+
+impl Shared {
+    /// The same as the other one sees it.
+    fn turned(self) -> Self {
+        Self { ours: self.theirs, theirs: self.ours, ..self }
+    }
+
+    /// Whether both write some of the same layers and levels of `theirs`.
+    fn meets(&self, other: &Self) -> bool {
+        (0..2).all(|axis| {
+            let end = |it: &Self| it.theirs[axis] + it.count[axis];
+            self.theirs[axis] < end(other) && other.theirs[axis] < end(self)
+        })
+    }
 }
 
 /// All targets.
@@ -100,8 +141,6 @@ pub struct Targets {
     /// Those that have pixels that memory does not have, and a number that is another one after each change of the set.
     owners: BTreeSet<usize>,
     pub owned: u64,
-    /// How often some were dropped, which changes the numbers of the others.
-    pub drops: u64,
     /// Which of them have memory in a block of [`BLOCK`] bytes.
     blocks: QuickMap<u64, Vec<usize>>,
     /// What [`Targets::get`] found before, by the address of the place. That is kept so that no other one gets its address.
@@ -111,6 +150,8 @@ pub struct Targets {
     names: QuickSet<(u32, GpuVa)>,
     count: u64,
     picture: u64,
+    /// How often images were dropped. An [`Index`] from before is another one's then.
+    pub dropped: u64,
 }
 
 /// From how many bytes of pixels in the first level on, ASTC becomes BC7. The number is a guess: the colours of smaller images
@@ -217,6 +258,49 @@ impl Shape {
             rest = rest.checked_sub(self.level_bytes(level))?;
         }
         None
+    }
+
+    /// The part of this image that `other` is, which starts at byte `at` of it and has the same pixels in the same order. The
+    /// sizes can differ inside of the last blocks.
+    fn shared(&self, other: &Self, at: u64) -> Option<Shared> {
+        let is_raw = |shape: &Self| !shape.volume && shape.on_card() == shape.format;
+        let colour = vk::ImageAspectFlags::COLOR;
+        let is_plain = |shape: &Self| {
+            format::aspects(shape.format) == colour && format::block(shape.format) == [1, 1]
+        };
+        let bytes = |shape: &Self| format::pixel_bytes(shape.format, colour);
+        // Copies take the bits of colours as they are.
+        let is_same = self.format == other.format && self.low_stencil == other.low_stencil
+            || is_plain(self) && is_plain(other) && bytes(self) == bytes(other);
+        if !is_raw(self) || !is_raw(other) || !is_same {
+            return None;
+        }
+        let (layer, mut rest) = ((at / self.step()) as u32, at % self.step());
+        let mut level = 0;
+        while rest != 0 {
+            if level == self.levels {
+                return None;
+            }
+            rest = rest.checked_sub(self.level_bytes(level))?;
+            level += 1;
+        }
+        let (ours, theirs) = (self.level(level), other.level(0));
+        let blocks = |shape: &Self, level| {
+            let (row, rows, tiles) = shape.rows(level);
+            let count = if tiles.pitch != 0 { [0; 2] } else { tiles.blocks([row, rows, 1]) };
+            (count, Tiles { layer: 0, ..tiles })
+        };
+        let fits = level + other.levels <= self.levels
+            && layer + other.layers <= self.layers
+            && (other.layers == 1 || self.step() == other.step())
+            && (ours == theirs || other.levels == 1 && format::block(self.format) == [1, 1])
+            && (0..other.levels).all(|more| blocks(self, level + more) == blocks(other, more));
+        fits.then(|| Shared {
+            ours: [level, layer],
+            theirs: [0, 0],
+            count: [other.levels, other.layers],
+            size: [ours[0].min(theirs[0]), ours[1].min(theirs[1])],
+        })
     }
 
     /// The format that the image has on the card. ASTC is decoded, and becomes BC7 where the pixels would take much. Lichii
@@ -335,6 +419,13 @@ impl Targets {
         Ok(Some(Index(index)))
     }
 
+    /// Counts an image as used, as [`Targets::get`] does.
+    pub fn used(&mut self, index: Index) {
+        self.count += 1;
+        let target = &mut self.list[index.0];
+        (target.drawn, target.picture) = (self.count, self.picture);
+    }
+
     /// Adds one to the list.
     fn add(&mut self, target: Target) -> usize {
         let index = self.list.len();
@@ -366,10 +457,14 @@ impl Targets {
         near.sort_unstable();
         near.dedup();
         near.retain(|&other| self.list[other].place.meets(&place));
-        for &other in &near {
-            self.list[other].near.push(index);
+        let mut all = Vec::with_capacity(near.len());
+        for other in near {
+            let shared = self.list[index].shared(&self.list[other]);
+            all.push(Near { index: other, shared, is_behind: false });
+            let shared = shared.map(Shared::turned);
+            self.list[other].near.push(Near { index, shared, is_behind: false });
         }
-        self.list[index].near = near;
+        self.list[index].near = all;
     }
 
     /// Takes back what [`Targets::link`] noted.
@@ -380,7 +475,7 @@ impl Targets {
             }
         }
         for other in std::mem::take(&mut self.list[index].near) {
-            self.list[other].near.retain(|&it| it != index);
+            self.list[other.index].near.retain(|it| it.index != index);
         }
     }
 
@@ -455,16 +550,21 @@ impl Targets {
 
     /// Destroys images, the last use of which can still be running. `kept` is the same image before and after this.
     pub fn drop_all(&mut self, recorder: &mut Recorder, gone: &[Index], kept: &mut Option<Index>) {
+        self.dropped += 1;
         let mut place = 0;
         let last = kept.take();
         let owners = std::mem::take(&mut self.owners);
         self.owned += 1;
-        self.drops += 1;
         self.names.clear();
         self.blocks.clear();
         // The new numbers of those that stay.
         let mut numbers = vec![None; self.list.len()];
         let gone: QuickSet<_> = gone.iter().map(|index| index.0).collect();
+        let behind = self.list.iter().enumerate().flat_map(|(index, target)| {
+            let behind = target.near.iter().filter(|near| near.is_behind);
+            behind.map(move |near| (index, near.index))
+        });
+        let behind: Vec<_> = behind.collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
             if gone.contains(&number) {
                 recorder.retire(target.into_garbage());
@@ -480,6 +580,11 @@ impl Targets {
             self.add(target);
             place += 1;
         }
+        for (index, other) in behind {
+            if let (Some(index), Some(other)) = (numbers[index], numbers[other]) {
+                self.set_behind(index, other, true);
+            }
+        }
         // What was found before stays found, as looking through all images for each texture takes long.
         let renumber = |index: &mut usize| numbers[*index].map(|new| *index = new).is_some();
         self.known.retain(|_, (index, _)| renumber(index));
@@ -492,25 +597,151 @@ impl Targets {
         }
     }
 
-    /// The images other than `index` that have something of its memory that memory does not have.
+    /// The images other than `index` that have something of its memory that memory does not have, and have to write it there
+    /// before `index` gets it.
     pub fn newer_than(&self, index: Index) -> Vec<Index> {
-        let near = self.list[index.0].near.iter().copied();
-        near.filter(|other| self.owners.contains(other)).map(Index).collect()
+        let near = self.list[index.0].near.iter();
+        near.filter(|near| near.shared.is_none() && self.owners.contains(&near.index))
+            .map(|near| Index(near.index))
+            .collect()
     }
 
-    /// Whether an image has all that memory and the others have, so that commands can use it. It counts as used then. The card
-    /// writes to it when `is_written`.
-    pub fn is_ready(&mut self, index: Index, is_written: bool) -> bool {
-        let target = &mut self.list[index.0];
-        if is_written {
-            target.write();
+    /// The images that nobody can see any more once all pixels of `index` are written, and that have something that memory does
+    /// not have.
+    pub fn newer_inside(&self, index: Index) -> Vec<Index> {
+        let Target { shape, place, near, .. } = &self.list[index.0];
+        // Between layers there can be levels of another image.
+        let has_gaps = shape.layers > 1 && !shape.volume && shape.step() != shape.layer();
+        let is_inside = |near: &&Near| {
+            let other = &self.list[near.index];
+            match near.shared {
+                Some(shared) => {
+                    let [width, height, _] = other.shape.level(0);
+                    shared.theirs == [0, 0]
+                        && shared.count == [other.shape.levels, other.shape.layers]
+                        && shared.size == [width, height]
+                }
+                None => !has_gaps && other.place.is_in(place),
+            }
+        };
+        near.iter()
+            .filter(|near| self.owners.contains(&near.index))
+            .filter(is_inside)
+            .map(|near| Index(near.index))
+            .collect()
+    }
+
+    /// Notes whether one image has not got yet what was drawn to another.
+    fn set_behind(&mut self, drawn: usize, other: usize, is: bool) {
+        let near = &mut self.list[drawn].near;
+        if let Some(near) = near.iter_mut().find(|near| near.index == other) {
+            near.is_behind = is && near.shared.is_some();
         }
-        if target.is_stale() || target.near.iter().any(|other| self.owners.contains(other)) {
-            return false;
+    }
+
+    /// The images that `index` has pixels in common with and that have something newer, in the order in which they were
+    /// written: those that it is behind, or `every` one.
+    fn sources(&self, index: usize, every: bool) -> Vec<(usize, Shared)> {
+        let near = self.list[index].near.iter().filter(|near| self.owners.contains(&near.index));
+        let mut all: Vec<_> = near
+            .filter_map(|near| Some((near.index, near.shared?.turned())))
+            .filter(|&(other, _)| {
+                every || self.list[other].near.iter().any(|it| it.index == index && it.is_behind)
+            })
+            .collect();
+        all.sort_by_key(|&(other, _)| self.list[other].wrote);
+        all
+    }
+
+    /// Whether other images have something newer for each pixel of an image, so that nothing of it has to come from memory.
+    pub fn is_covered(&self, index: Index) -> bool {
+        let shape = &self.list[index.0].shape;
+        let sources = self.sources(index.0, true);
+        let mut parts =
+            (0..shape.levels).flat_map(|level| (0..shape.layers).map(move |at| [level, at]));
+        !sources.is_empty()
+            && parts.all(|part| {
+                sources.iter().any(|(_, shared)| {
+                    let [first, _] = shared.theirs;
+                    let [width, height, _] = shape.level(first);
+                    let is_in = |axis: usize| {
+                        let from = shared.theirs[axis];
+                        (from..from + shared.count[axis]).contains(&part[axis])
+                    };
+                    is_in(0) && is_in(1) && shared.size == [width, height]
+                })
+            })
+    }
+
+    /// Copies what other images have that is newer from image to image: of those that it is behind, or of `every` one that
+    /// has something that memory does not have. It says how many there were.
+    pub fn catch_up(
+        &mut self,
+        recorder: &mut Recorder,
+        index: Index,
+        every: bool,
+    ) -> Result<u64, Error> {
+        let sources = self.sources(index.0, every);
+        for (at, &(other, shared)) in sources.iter().enumerate() {
+            let is_over = sources[..at].iter().any(|(_, before)| before.meets(&shared));
+            self.give(recorder, other, index.0, shared, at == 0 || is_over)?;
         }
-        self.count += 1;
-        (target.drawn, target.picture) = (self.count, self.picture);
-        true
+        Ok(sources.len() as u64)
+    }
+
+    /// Copies what `from` shares with `to`. With `waits`, after everything that wrote to `to` before.
+    fn give(
+        &mut self,
+        recorder: &mut Recorder,
+        from: usize,
+        to: usize,
+        shared: Shared,
+        waits: bool,
+    ) -> Result<(), Error> {
+        let Ok([source, target]) = self.list.get_disjoint_mut([from, to]) else { return Ok(()) };
+        source.copy_part(recorder, target, shared, waits)?;
+        self.set_behind(from, to, false);
+        Ok(())
+    }
+
+    /// Memory has what was drawn to an image. Those that are behind it get it from there when they are used, but for those
+    /// that have something newer themselves.
+    pub fn stored(&mut self, recorder: &mut Recorder, index: Index) -> Result<(), Error> {
+        for near in self.list[index.0].near.clone() {
+            if let Some(shared) = near.shared.filter(|_| near.is_behind)
+                && self.owners.contains(&near.index)
+            {
+                self.give(recorder, index.0, near.index, shared, true)?;
+            }
+        }
+        self.lose(index);
+        Ok(())
+    }
+
+    /// Nobody gets the pixels of an image from it any more.
+    pub fn lose(&mut self, index: Index) {
+        self.set_only_here(index, false);
+        let mut near = std::mem::take(&mut self.list[index.0].near);
+        for near in near.iter_mut().filter(|near| near.is_behind) {
+            near.is_behind = false;
+            if !self.owners.contains(&near.index) {
+                self.list[near.index].stale = true;
+            }
+        }
+        self.list[index.0].near = near;
+    }
+
+    /// All of an image is about to be written, whatever the others have.
+    pub fn needs_nothing(&mut self, index: Index) {
+        for (other, _) in self.sources(index.0, false) {
+            self.set_behind(other, index.0, false);
+        }
+    }
+
+    /// Whether an image has all that memory and the others have, so that it needs no refresh.
+    pub fn is_ready(&self, index: Index) -> bool {
+        let target = &self.list[index.0];
+        !target.is_stale() && !target.near.iter().any(|near| self.owners.contains(&near.index))
     }
 
     /// The memory of images that have it only in parts.
@@ -541,21 +772,34 @@ impl Targets {
     }
 
     /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
-    /// something that memory does not have, but for those that the same commands wrote.
+    /// something that memory and this image do not have, but for those that the same commands wrote.
     pub fn draw_to(&mut self, index: Index) {
         self.set_only_here(index, true);
-        let target = &self.list[index.0];
+        self.count += 1;
+        let target = &mut self.list[index.0];
+        target.wrote = self.count;
         if target.near.is_empty() {
             return;
         }
-        let (place, near) = (target.place.clone(), target.near.clone());
-        for other in near {
-            let target = &mut self.list[other];
-            let is_newer = self.owners.contains(&other);
+        let (place, mut near) = (target.place.clone(), std::mem::take(&mut target.near));
+        for near in &mut near {
+            if near.shared.is_some() {
+                near.is_behind = true;
+                continue;
+            }
+            let target = &mut self.list[near.index];
+            let is_newer = self.owners.contains(&near.index);
             if !is_newer && (target.sparse.is_some() || !target.stale) {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
+        self.list[index.0].near = near;
+    }
+
+    /// Whether an image, or another one with the same pixels, has something that memory does not have.
+    pub fn is_newer(&self, index: Index) -> bool {
+        let mut near = self.list[index.0].near.iter().filter(|near| near.shared.is_some());
+        self.is_only_here(index) || near.any(|near| self.owners.contains(&near.index))
     }
 
     /// The card's memory that images have.
@@ -633,7 +877,9 @@ impl Targets {
     /// Drops all images, for the tests.
     #[cfg(test)]
     pub fn forget_all(&mut self, recorder: &mut Recorder) {
+        let dropped = self.dropped + 1;
         self.close().into_iter().for_each(|garbage| recorder.retire(garbage));
+        self.dropped = dropped;
     }
 
     /// Everything, to be destroyed.
@@ -771,6 +1017,7 @@ impl Target {
             layout: vk::ImageLayout::UNDEFINED,
             used: 0,
             drawn: 0,
+            wrote: 0,
             picture: 0,
             stale: true,
             near: Vec::new(),
@@ -807,6 +1054,7 @@ impl Target {
             layout: vk::ImageLayout::UNDEFINED,
             used: 0,
             drawn: 0,
+            wrote: 0,
             picture: 0,
             stale: true,
             near: Vec::new(),
@@ -834,6 +1082,22 @@ impl Target {
         }
     }
 
+    /// What this image and another one have pixel by pixel. `None` when they share memory in another way.
+    fn shared(&self, other: &Self) -> Option<Shared> {
+        if self.sparse.is_some() || other.sparse.is_some() {
+            return None;
+        }
+        let inside = |all: &Self, part: &Self| {
+            let start = part.place.start()?;
+            let mut found = all.place.within(&(start..start + 1)).into_iter();
+            found.find_map(|at| {
+                let shared = all.shape.shared(&part.shape, at.start)?;
+                all.place.has_at(at.start, &part.place).then_some(shared)
+            })
+        };
+        inside(self, other).or_else(|| inside(other, self).map(Shared::turned))
+    }
+
     /// Memory of the range was written, and not from here.
     fn written(&mut self, range: &Range<u64>) {
         if self.place.touches(range) {
@@ -847,6 +1111,11 @@ impl Target {
     /// The card is about to write to it. Where it is in the guest's memory it has some of the card's after the next load.
     pub fn write(&mut self) -> bool {
         self.sparse.as_mut().is_some_and(|sparse| sparse.write(&self.place))
+    }
+
+    /// It has memory only in parts.
+    pub fn has_parts(&self) -> bool {
+        self.sparse.is_some()
     }
 
     /// Its bytes from memory.
@@ -1290,6 +1559,49 @@ impl Target {
         to.set_layout(recorder, L::SHADER_READ_ONLY_OPTIMAL)
     }
 
+    /// Copies the pixels that another image has too, as they are.
+    fn copy_part(
+        &mut self,
+        recorder: &mut Recorder,
+        to: &mut Self,
+        shared: Shared,
+        waits: bool,
+    ) -> Result<(), Error> {
+        use vk::ImageLayout as L;
+        let (from, into) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
+        self.set_layout(recorder, from)?;
+        if waits || to.layout != into {
+            to.set_layout(recorder, into)?;
+        }
+        to.used = recorder.number();
+        let aspects = format::aspects(self.shape.format);
+        let Shared { ours, theirs, count: [levels, layers], size: [width, height] } = shared;
+        let parts: Vec<_> = (0..levels)
+            .map(|level| {
+                let part = |[first, layer]: [u32; 2]| {
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(aspects)
+                        .mip_level(first + level)
+                        .base_array_layer(layer)
+                        .layer_count(layers)
+                };
+                let [width, height] = [width, height].map(|size| (size >> level).max(1));
+                vk::ImageCopy::default()
+                    .src_subresource(part(ours))
+                    .dst_subresource(part(theirs))
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+            })
+            .collect();
+        let commands = recorder.commands()?;
+        // SAFETY: both images live until the commands are done and are in these layouts. By `Shape::shared` both have these
+        // levels and layers in at least this size, and formats whose pixels have the same number of bytes.
+        unsafe {
+            let device = &recorder.gpu.device;
+            device.cmd_copy_image(commands, self.image, from, to.image, into, &parts);
+        }
+        Ok(())
+    }
+
     /// Makes it ready for a use, after all work so far.
     pub fn set_layout(
         &mut self,
@@ -1400,7 +1712,7 @@ impl Target {
 
     /// The bytes of one layer, row after row.
     #[cfg(test)]
-    fn read(
+    pub fn read(
         &mut self,
         recorder: &mut Recorder,
         layer: u32,
