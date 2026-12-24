@@ -3,6 +3,7 @@
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
 
 /// What makes two targets the same.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Shape {
     /// Where it is.
     pub at: PAddr,
@@ -83,17 +84,33 @@ pub struct Target {
     picture: u64,
     /// Its bytes in memory are newer than the image.
     stale: bool,
-    /// The image has pixels that memory does not have.
-    pub only_here: bool,
+    /// The others that have some of its memory.
+    near: Vec<usize>,
 }
 
 /// All targets.
 #[derive(Default)]
 pub struct Targets {
     list: Vec<Target>,
+    /// Those that have pixels that memory does not have, and a number that is another one after each change of the set.
+    owners: BTreeSet<usize>,
+    pub owned: u64,
+    /// Which of them have memory in a block of [`BLOCK`] bytes.
+    blocks: HashMap<u64, Vec<usize>>,
+    /// What [`Targets::get`] found before, by the address of the place. That is kept so that no other one gets its address.
+    known: HashMap<(Shape, usize), (usize, Arc<Place>)>,
+    /// The same for [`Targets::sparse`], and the names of all of them.
+    known_sparse: HashMap<(Shape, (u32, GpuVa)), usize>,
+    names: HashSet<(u32, GpuVa)>,
     count: u64,
     picture: u64,
 }
+
+/// Targets are found by the blocks of memory of this size that they are in.
+const BLOCK: u64 = 64 << 10;
+
+/// More than these are not kept of what was found before.
+const MOST: usize = 1 << 14;
 
 /// A number for a target in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,12 +227,22 @@ impl Targets {
                 && target.sparse.is_none()
                 && (Arc::ptr_eq(&target.place, &place) || target.place.starts_with(&place))
         };
-        let known = self.list.iter().position(is_it);
-        let index = match known {
-            Some(index) => index,
+        let name = (shape, Arc::as_ptr(&place) as usize);
+        let index = match self.known.get(&name) {
+            Some(&(index, _)) => index,
             None => {
-                self.list.push(Target::new(recorder, shape, place)?);
-                self.list.len() - 1
+                let index = match self.list.iter().position(is_it) {
+                    Some(index) => index,
+                    None => {
+                        let target = Target::new(recorder, shape, place.clone())?;
+                        self.add(target)
+                    }
+                };
+                if self.known.len() >= MOST {
+                    self.known.clear();
+                }
+                self.known.insert(name, (index, place));
+                index
             }
         };
         (self.list[index].drawn, self.list[index].picture) = (self.count, self.picture);
@@ -236,24 +263,105 @@ impl Targets {
             target.sparse.as_ref().is_some_and(|sparse| sparse.name == name)
                 && target.shape.has(&shape)
         };
-        let index = match self.list.iter().position(is_it) {
-            Some(index) => index,
+        let index = match self.known_sparse.get(&(shape, name)) {
+            Some(&index) => index,
             None => {
-                let Some(target) = Target::new_sparse(recorder, shape, name, place.clone())? else {
-                    return Ok(None);
+                let index = match self.list.iter().position(is_it) {
+                    Some(index) => index,
+                    None => {
+                        let target = Target::new_sparse(recorder, shape, name, place.clone())?;
+                        let Some(target) = target else { return Ok(None) };
+                        self.add(target)
+                    }
                 };
-                self.list.push(target);
-                self.list.len() - 1
+                if self.known_sparse.len() >= MOST {
+                    self.known_sparse.clear();
+                }
+                self.known_sparse.insert((shape, name), index);
+                index
             }
         };
         let target = &mut self.list[index];
         (target.drawn, target.picture) = (self.count, self.picture);
-        target.move_to(place);
+        if !Arc::ptr_eq(&target.place, &place) {
+            self.unlink(index);
+            self.list[index].move_to(place);
+            self.link(index);
+            if self.owners.contains(&index) {
+                self.owned += 1;
+            }
+        }
         Ok(Some(Index(index)))
+    }
+
+    /// Adds one to the list.
+    fn add(&mut self, target: Target) -> usize {
+        let index = self.list.len();
+        self.names.extend(target.sparse.as_ref().map(|sparse| sparse.name));
+        self.list.push(target);
+        self.link(index);
+        index
+    }
+
+    /// The blocks of memory that a place is in.
+    fn blocks_of(place: &Place) -> impl Iterator<Item = u64> + '_ {
+        let mut last = None;
+        place
+            .memory()
+            .iter()
+            .flat_map(|range| range.start / BLOCK..range.end.div_ceil(BLOCK))
+            .filter(move |&block| last.replace(block) != Some(block))
+    }
+
+    /// Notes where the memory of one is, and who else has some of it.
+    fn link(&mut self, index: usize) {
+        let place = self.list[index].place.clone();
+        let mut near = Vec::new();
+        for block in Self::blocks_of(&place) {
+            let here = self.blocks.entry(block).or_default();
+            near.extend_from_slice(here);
+            here.push(index);
+        }
+        near.sort_unstable();
+        near.dedup();
+        near.retain(|&other| self.list[other].place.meets(&place));
+        for &other in &near {
+            self.list[other].near.push(index);
+        }
+        self.list[index].near = near;
+    }
+
+    /// Takes back what [`Targets::link`] noted.
+    fn unlink(&mut self, index: usize) {
+        for block in Self::blocks_of(&self.list[index].place.clone()) {
+            if let Some(here) = self.blocks.get_mut(&block) {
+                here.retain(|&it| it != index);
+            }
+        }
+        for other in std::mem::take(&mut self.list[index].near) {
+            self.list[other].near.retain(|&it| it != index);
+        }
+    }
+
+    /// Whether a target has pixels that memory does not have.
+    pub fn is_only_here(&self, index: Index) -> bool {
+        self.owners.contains(&index.0)
+    }
+
+    /// Notes whether a target has pixels that memory does not have.
+    pub fn set_only_here(&mut self, index: Index, is: bool) {
+        let is_new = if is { self.owners.insert(index.0) } else { self.owners.remove(&index.0) };
+        self.owned += u64::from(is_new);
     }
 
     /// Whether [`Targets::sparse`] has one already.
     pub fn is_sparse(&self, shape: &Shape, name: (u32, GpuVa)) -> bool {
+        if !self.names.contains(&name) {
+            return false;
+        }
+        if self.known_sparse.contains_key(&(*shape, name)) {
+            return true;
+        }
         let has_name = |target: &&Target| target.sparse.as_ref().is_some_and(|it| it.name == name);
         self.list.iter().filter(has_name).any(|target| target.shape.has(shape))
     }
@@ -282,6 +390,12 @@ impl Targets {
     pub fn drop_all(&mut self, recorder: &mut Recorder, gone: &[Index], kept: &mut Option<Index>) {
         let mut place = 0;
         let last = kept.take();
+        let owners = std::mem::take(&mut self.owners);
+        self.owned += 1;
+        self.known.clear();
+        self.known_sparse.clear();
+        self.names.clear();
+        self.blocks.clear();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
             if gone.contains(&Index(number)) {
                 recorder.retire(target.into_garbage());
@@ -290,7 +404,10 @@ impl Targets {
             if last == Some(Index(number)) {
                 *kept = Some(Index(place));
             }
-            self.list.push(target);
+            if owners.contains(&number) {
+                self.owners.insert(place);
+            }
+            self.add(target);
             place += 1;
         }
         // Some may have been refused memory before.
@@ -303,11 +420,8 @@ impl Targets {
 
     /// The images other than `index` that have something of its memory that memory does not have.
     pub fn newer_than(&self, index: Index) -> Vec<Index> {
-        let place = &self.list[index.0].place;
-        (0..self.list.len())
-            .filter(|&i| i != index.0 && self.list[i].only_here && self.list[i].place.meets(place))
-            .map(Index)
-            .collect()
+        let near = self.list[index.0].near.iter().copied();
+        near.filter(|other| self.owners.contains(other)).map(Index).collect()
     }
 
     /// The memory of images that have it only in parts.
@@ -327,26 +441,28 @@ impl Targets {
 
     /// The images that have something in this range that memory does not have.
     pub fn newer(&self, range: &Range<u64>) -> Vec<Index> {
-        (0..self.list.len())
-            .filter(|&i| self.list[i].only_here && self.list[i].place.touches(range))
-            .map(Index)
-            .collect()
+        let all = self.owners.iter().copied();
+        all.filter(|&i| self.list[i].place.touches(range)).map(Index).collect()
     }
 
     /// The bytes that memory does not have.
     pub fn only_here(&self) -> Vec<Range<u64>> {
-        let all = self.list.iter().filter(|t| t.only_here);
+        let all = self.owners.iter().map(|&index| &self.list[index]);
         all.flat_map(|target| target.place.memory().iter().cloned()).collect()
     }
 
     /// Commands draw to an image. What others have of its bytes is out of date. The caller has seen to it that no other has
     /// something that memory does not have.
     pub fn draw_to(&mut self, index: Index) {
-        let place = self.list[index.0].place.clone();
-        for (at, target) in self.list.iter_mut().enumerate() {
-            if at == index.0 {
-                target.only_here = true;
-            } else if target.place.meets(&place) {
+        self.set_only_here(index, true);
+        let target = &self.list[index.0];
+        if target.near.is_empty() {
+            return;
+        }
+        let (place, near) = (target.place.clone(), target.near.clone());
+        for other in near {
+            let target = &mut self.list[other];
+            if target.sparse.is_some() || !target.stale {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
@@ -370,7 +486,13 @@ impl Targets {
 
     /// Memory of the range was written, and not by drawing.
     pub fn written(&mut self, range: &Range<u64>) {
-        self.list.iter_mut().for_each(|target| target.written(range));
+        for block in range.start / BLOCK..range.end.div_ceil(BLOCK) {
+            let start = range.start.max(block * BLOCK);
+            let part = start..range.end.min((block + 1) * BLOCK);
+            for &index in self.blocks.get(&block).into_iter().flatten() {
+                self.list[index].written(&part);
+            }
+        }
     }
 
     /// One layer of the target at an address, for the tests.
@@ -394,7 +516,7 @@ impl Targets {
 
     /// Everything, to be destroyed.
     pub fn close(&mut self) -> Vec<Garbage> {
-        std::mem::take(&mut self.list).into_iter().map(Target::into_garbage).collect()
+        std::mem::take(self).list.into_iter().map(Target::into_garbage).collect()
     }
 }
 
@@ -527,7 +649,7 @@ impl Target {
             drawn: 0,
             picture: 0,
             stale: true,
-            only_here: false,
+            near: Vec::new(),
         })
     }
 
@@ -562,7 +684,7 @@ impl Target {
             drawn: 0,
             picture: 0,
             stale: true,
-            only_here: false,
+            near: Vec::new(),
         };
         if gpu.sparse.is_some_and(|sparse| !sparse.is_strict)
             && let Some(sparse) = &mut target.sparse
@@ -628,7 +750,7 @@ impl Target {
 
     /// Something else is about to write all of its bytes.
     pub fn drop_content(&mut self) {
-        (self.only_here, self.stale) = (false, true);
+        self.stale = true;
         let place = self.place.clone();
         place.memory().iter().for_each(|range| self.written(range));
     }
@@ -750,7 +872,6 @@ impl Target {
             change_layout(recorder, self.image, aspects, self.layout, layout)?;
             self.layout = layout;
             sparse.store((recorder, buffers), self.image, &self.shape, &self.place)?;
-            self.only_here = false;
             return Ok(true);
         }
         // What is decoded cannot be drawn to.
@@ -776,7 +897,6 @@ impl Target {
             tiles.put_rows(&pixels, &mut memory[start as usize..], row, rows, slice);
         }
         self.place.write(recorder, buffers, 0, &memory)?;
-        self.only_here = false;
         Ok(true)
     }
 
