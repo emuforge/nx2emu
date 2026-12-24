@@ -4,6 +4,7 @@
 //! leaves the rounding of its own conversion open.
 
 use super::{Code, Error, Field, Lift, unsupported};
+use crate::Stage;
 use crate::ir::{Input, Op, Rounding, Value};
 use crate::isa::Instruction;
 
@@ -11,7 +12,7 @@ const SIGN: u32 = 0x8000_0000;
 const INFINITY: u32 = 0x7f80_0000;
 
 impl Lift {
-    fn with(&mut self, op: Op, value: Value, number: u32) -> Value {
+    pub(super) fn with(&mut self, op: Op, value: Value, number: u32) -> Value {
         let number = self.number(number);
         self.emit(op, &[value, number])
     }
@@ -22,6 +23,11 @@ impl Lift {
 
     /// A special register's value, or `None` for one that is not known here.
     pub(super) fn special(&mut self, index: i64) -> Option<Value> {
+        if matches!(index, 0 | 56..=60) && !self.counts_lanes()
+            || matches!(index, 32..=39) && self.stage != Stage::Compute
+        {
+            return None;
+        }
         let lane = self.emit(Op::Input(Input::Lane), &[]);
         Some(match index {
             0 => lane,
@@ -63,6 +69,9 @@ impl Lift {
             None => Ok(self.number(instruction.value(field).unwrap_or_default() as u32)),
         };
         let (by, limit) = (operand(Field::Lane)?, operand(Field::Limit)?);
+        if !self.counts_lanes() {
+            return self.shuffle_quad(instruction, value, by, limit);
+        }
         let by = self.with(Op::And, by, 31);
         let end = self.with(Op::And, limit, 31);
         let mask = self.right(limit, 8);

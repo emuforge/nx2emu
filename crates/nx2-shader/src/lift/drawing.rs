@@ -1,0 +1,188 @@
+//! What only vertex and pixel shaders have: attributes, colours, and values of neighbouring pixels.
+
+use super::{Code, Error, Field, Lift, isa, unsupported};
+use crate::Stage;
+use crate::ir::{Between, Input, Op, Output, Quad, Value};
+use crate::isa::Instruction;
+
+/// Places of attributes, in bytes divided by 4.
+const GENERIC: std::ops::Range<u8> = 32..160;
+const POINT_SIZE: u8 = 27;
+const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
+const INSTANCE: u8 = 190;
+const VERTEX: u8 = 191;
+const FRONT: u8 = 255;
+
+impl Lift {
+    /// Whether the host can be told to run 32 lanes together, as the console does. Other stages than compute cannot.
+    pub(super) fn counts_lanes(&self) -> bool {
+        self.stage == Stage::Compute
+    }
+
+    /// A shuffle among the four pixels of a quad, which is right for groups of any size. Others are not translated.
+    pub(super) fn shuffle_quad(
+        &mut self,
+        instruction: &Instruction,
+        value: Value,
+        by: Value,
+        limit: Value,
+    ) -> Result<(), Error> {
+        let by = self.program.constant(by).map(|by| by as u8 & 31);
+        let limit = self.program.constant(limit).map(|limit| limit & 0x1f1f);
+        let quad = match (instruction.named(Field::Operation), by, limit) {
+            _ if self.stage != Stage::Fragment => None,
+            (Some("BFLY"), Some(by @ 1..=3), Some(0x1c03)) => Some(Quad::Across(by)),
+            (Some("IDX"), Some(by @ 0..=3), Some(0x1c03)) => Some(Quad::From(by)),
+            _ => None,
+        };
+        let quad = quad.ok_or_else(|| unsupported(self.offset, instruction))?;
+        let guard = self.guard;
+        let value = self.emit(Op::Quad(quad), &[value, guard]);
+        let inside = self.truth(true);
+        self.write_predicate(instruction, Field::PredicateOut, inside);
+        self.write(instruction, &[value])
+    }
+
+    /// A sum whose signs are different for each of four pixels: two bits for each say a + b, a - b, b - a, or b.
+    pub(super) fn swizzled(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        if Self::rounding(instruction) != crate::ir::Rounding::Even {
+            return Err(unsupported(self.offset, instruction));
+        }
+        let flush = instruction.flag(Field::FlushDenormals);
+        let a = self.float(instruction, Field::A)?;
+        let b = self.float(instruction, Field::B)?;
+        let lane = match self.stage {
+            Stage::Compute => {
+                let lane = self.emit(Op::Input(Input::Lane), &[]);
+                self.with(Op::And, lane, 3)
+            }
+            Stage::Fragment => self.emit(Op::Input(Input::Quad), &[]),
+            _ => return Err(unsupported(self.offset, instruction)),
+        };
+        let table = self.number(instruction.value(Field::Table).unwrap_or_default() as u32);
+        let by = self.with(Op::ShiftLeft, lane, 1);
+        let what = self.emit(Op::ShiftRight { signed: false }, &[table, by]);
+        let what = self.with(Op::And, what, 3);
+        let minus_a = self.with(Op::Xor, a, 0x8000_0000);
+        let minus_b = self.with(Op::Xor, b, 0x8000_0000);
+        let nothing = self.number(0x8000_0000);
+        let [first, second, third] = [1, 2, 3].map(|is| self.with(Op::Equal, what, is));
+        let a = self.emit(Op::Select, &[second, minus_a, a]);
+        let a = self.emit(Op::Select, &[third, nothing, a]);
+        let b = self.emit(Op::Select, &[first, minus_b, b]);
+        let value = self.emit(Op::FloatAdd { flush }, &[a, b]);
+        self.write(instruction, &[value])
+    }
+
+    /// Reads or writes attributes at a place that the instruction names.
+    pub(super) fn attribute(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        let error = unsupported(self.offset, instruction);
+        let is_zero = |field| {
+            instruction.source(field).is_none_or(|source| source.value == isa::Value::Register(255))
+        };
+        let offset = instruction.value(Field::Offset).unwrap_or_default();
+        if instruction.op() == Code::Ipa {
+            let place = u8::try_from(offset).unwrap_or(0);
+            let refused = self.stage != Stage::Fragment
+                || instruction.has(Field::Base)
+                || !is_zero(Field::B)
+                || Self::writes(instruction, Field::PredicateOut)
+                || instruction.named(Field::Mode) == Some("SC")
+                || instruction.named(Field::Place) == Some("OFFSET");
+            if refused {
+                return Err(error);
+            }
+            let centroid = instruction.named(Field::Place) == Some("CENTROID");
+            let constant = instruction.named(Field::Mode) == Some("CONSTANT");
+            let between = if GENERIC.contains(&place) {
+                self.between(place - GENERIC.start, constant)?
+            } else if POSITION.contains(&place) || place == FRONT {
+                Between::Flat
+            } else {
+                return Err(error);
+            };
+            let centroid = centroid && between != Between::Flat;
+            let value = self.emit(Op::Attribute { place, between, centroid }, &[]);
+            return self.write(instruction, &[value]);
+        }
+        let others = [Field::Patch, Field::Physical, Field::Output];
+        if self.stage != Stage::Vertex
+            || others.iter().any(|&field| instruction.flag(field))
+            || !is_zero(Field::A)
+            || !is_zero(Field::Vertex)
+            || offset % 4 != 0
+        {
+            return Err(error);
+        }
+        let first = (offset / 4) as u8;
+        let words = 1 + instruction.value(Field::Components).unwrap_or_default() as u8;
+        let guard = self.guard;
+        let mut values = Vec::new();
+        for word in 0..words {
+            let place = first.checked_add(word);
+            let place = place.ok_or_else(|| unsupported(self.offset, instruction))?;
+            let generic = GENERIC.contains(&place);
+            if instruction.op() == Code::Ald {
+                if !generic && !matches!(place, INSTANCE | VERTEX) {
+                    return Err(error);
+                }
+                let load = Op::Attribute { place, between: Between::Flat, centroid: false };
+                values.push(self.emit(load, &[]));
+            } else {
+                if !generic && place != POINT_SIZE && !POSITION.contains(&place) {
+                    return Err(error);
+                }
+                let value = self.plain(instruction, Field::Data, word)?;
+                self.emit(Op::Export(Output::Attribute(place)), &[value, guard]);
+            }
+        }
+        if instruction.op() == Code::Ald { self.write(instruction, &values) } else { Ok(()) }
+    }
+
+    /// How the program's header says that a component is interpolated: two bits for each, from byte 24 on.
+    fn between(&self, component: u8, constant: bool) -> Result<Between, Error> {
+        let word = self.header[6 + usize::from(component / 16)];
+        match word >> (component % 16 * 2) & 3 {
+            1 => Ok(Between::Flat),
+            _ if constant => Err(Error::Other(format!(
+                "the shader at {:#x} reads one corner of input {}, and its header has it interpolated",
+                self.offset,
+                component / 4
+            ))),
+            2 => Ok(Between::Space),
+            3 => Ok(Between::Screen),
+            _ => Err(Error::Other(format!(
+                "the shader reads input {} at {:#x}, and its header does not have it",
+                component / 4,
+                self.offset
+            ))),
+        }
+    }
+
+    /// What a pixel shader leaves behind: registers from R0 on, four for each target that the header has, then the
+    /// samples and the depth. Both of these have their place also when only one is there.
+    pub(super) fn colors(&mut self, when: Value) {
+        let (targets, more) = (self.header[18], self.header[19]);
+        let mut register = 0;
+        for target in 0..8_u8 {
+            let mask = targets >> (target * 4) & 15;
+            if mask == 0 {
+                continue;
+            }
+            for component in 0..4 {
+                if mask >> component & 1 != 0 {
+                    let value = self.state[register];
+                    let color = Output::Color(target * 4 + component);
+                    self.emit(Op::Export(color), &[value, when]);
+                }
+                register += 1;
+            }
+        }
+        for (bit, output) in [(0, Output::Samples), (1, Output::Depth)] {
+            if more >> bit & 1 != 0 {
+                let value = self.state[register + bit];
+                self.emit(Op::Export(output), &[value, when]);
+            }
+        }
+    }
+}

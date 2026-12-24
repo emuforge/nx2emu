@@ -68,6 +68,15 @@ pub trait Environment {
     fn compute(&self) -> ComputeSizes;
     /// The mesh registers: SET_MESH_SHADER_A, SET_MESH_SHADER_B and SET_MESH_INIT_SHADER.
     fn mesh(&self) -> [u32; 3];
+    /// What the vertex attribute at a location holds, by the vertex format that is bound. A host's shader has to have the
+    /// same kind as the format.
+    fn attribute(&mut self, _location: u32) -> TexelKind {
+        TexelKind::Float
+    }
+    /// What the colour target at an index holds, for the same reason.
+    fn target(&mut self, _index: u32) -> TexelKind {
+        TexelKind::Float
+    }
 }
 
 /// Sizes that a compute launch sets.
@@ -216,10 +225,11 @@ pub fn translate(
     environment: &mut dyn Environment,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
-    if stage != Stage::Compute {
+    if !matches!(stage, Stage::Compute | Stage::Vertex | Stage::Fragment) {
         return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
     }
-    let program = lift::lift(environment)?;
+    let program = lift::lift(stage, environment)?;
     let pointers = pointers::find(&program, environment)?;
-    spirv::write(&program, &pointers, environment.compute(), host)
+    let kinds = spirv::Kinds::of(stage, &program, environment);
+    spirv::write(&program, &pointers, stage, &kinds, environment.compute(), host)
 }

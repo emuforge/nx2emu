@@ -22,7 +22,7 @@ impl World {
 
     /// Runs one invocation, and gives what is at 0x1_0000_0000.
     fn run(mut self) -> u32 {
-        let program = lift(&mut self).unwrap();
+        let program = lift(Stage::Compute, &mut self).unwrap();
         run(&program, &[Place::default()], &mut self, 1000).unwrap();
         self.memory[&0x1_0000_0000]
     }
@@ -126,7 +126,7 @@ fn an_address_needs_one_pointer() {
 
 #[test]
 fn what_is_not_translated_is_named() {
-    let refused = |text: &str| lift(&mut World::new(text)).unwrap_err();
+    let refused = |text: &str| lift(Stage::Compute, &mut World::new(text)).unwrap_err();
     for text in
         ["FFMA.RM R0, R0, R0, R0", "S2R R0, 0x50", "BRX R2, 0x0, PT", "TXQ.DIMENSION R0, RZ, R2"]
     {

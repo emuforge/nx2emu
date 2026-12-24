@@ -2,7 +2,7 @@
 
 use crate::ir::{Atomic, Block, End, Function, Input, Op, Program, Rounding, Space, Value, Vote};
 use crate::isa::{self, Field, Instruction, Op as Code};
-use crate::{Environment, Error};
+use crate::{Environment, Error, Stage};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Registers, uniform registers, predicates and uniform predicates in one row.
@@ -187,7 +187,7 @@ fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
                     reached.tables.insert(site, table);
                 }
                 Code::Exit => {}
-                Code::Bra | Code::Kill => return Err(unsupported(offset, &instruction)),
+                Code::Bra => return Err(unsupported(offset, &instruction)),
                 _ => {
                     offset += 16;
                     continue;
@@ -206,7 +206,7 @@ fn discover(environment: &mut dyn Environment) -> Result<Reached, Error> {
 }
 
 /// Reads a program from its entry.
-pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
+pub fn lift(stage: Stage, environment: &mut dyn Environment) -> Result<Program, Error> {
     let mut reached = discover(environment)?;
     let mut ranges: Vec<Range> = Vec::new();
     for &site @ (calls, offset) in reached.code.keys() {
@@ -289,6 +289,8 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
         state: Vec::new(),
         offset: 0,
         guard: Value(0),
+        stage,
+        header: *environment.header(),
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -350,7 +352,11 @@ pub fn lift(environment: &mut dyn Environment) -> Result<Program, Error> {
                 instruction.op(),
                 Code::Bra | Code::Exit | Code::Brx | Code::Call | Code::Ret
             ) {
-                condition = Some(lift.taken(instruction));
+                let taken = lift.taken(instruction);
+                condition = Some(taken);
+                if instruction.op() == Code::Exit && stage == Stage::Fragment {
+                    lift.colors(taken);
+                }
                 if instruction.op() == Code::Ret {
                     let to = reached.calls[start.0].last().copied().unwrap_or_default();
                     let base = target(offset, instruction)?;
@@ -425,6 +431,8 @@ struct Lift {
     offset: u32,
     /// Whether the instruction runs. It is read once, as an instruction can write its own guard.
     guard: Value,
+    stage: Stage,
+    header: [u32; 32],
 }
 
 impl Lift {
@@ -1424,7 +1432,7 @@ impl Lift {
                 }
             }
             Code::Bar => {
-                refuse(!instruction.guard().is_true())?;
+                refuse(!instruction.guard().is_true() || !self.counts_lanes())?;
                 self.emit(Op::Barrier, &[]);
             }
             Code::Membar => {
@@ -1440,6 +1448,7 @@ impl Lift {
             }
 
             Code::Vote | Code::Voteu => {
+                refuse(!self.counts_lanes())?;
                 let say = self.predicate(instruction, Field::PredicateIn);
                 let guard = self.guard;
                 let vote = match instruction.named(Field::Operation) {
@@ -1453,12 +1462,20 @@ impl Lift {
                 self.write(instruction, &[bits])?;
             }
             Code::Shfl => self.shuffle(instruction)?,
+            Code::Fswzadd => self.swizzled(instruction)?,
+            Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
+            Code::Kill if self.stage == Stage::Fragment => {
+                let also = self.predicate(instruction, Field::PredicateIn);
+                let when = self.emit(Op::Both, &[self.guard, also]);
+                self.emit(Op::Discard, &[when]);
+            }
             _ => return Err(unsupported()),
         }
         Ok(())
     }
 }
 
+mod drawing;
 mod numbers;
 #[cfg(test)]
 mod tests;

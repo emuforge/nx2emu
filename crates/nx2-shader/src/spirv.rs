@@ -4,10 +4,14 @@
 //! does not keep which block dominates which, and every driver turns variables into values again.
 
 use crate::eval::edge;
-use crate::ir::{Atomic, End, Function, Input, Op, Program, Rounding, Space, Value, Vote};
+use crate::ir::{
+    Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Rounding, Space, Value, Vote,
+};
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
-use crate::{ComputeSizes, Error, HostProfile, Resource, Translation};
+use crate::{
+    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, Translation,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The numbers of SPIR-V's instructions and constants that are used here, with the specification's names.
@@ -104,11 +108,15 @@ mod op {
     pub const GroupNonUniformAllEqual: u16 = 336;
     pub const GroupNonUniformBallot: u16 = 339;
     pub const GroupNonUniformShuffle: u16 = 345;
+    pub const GroupNonUniformQuadBroadcast: u16 = 365;
+    pub const GroupNonUniformQuadSwap: u16 = 366;
+    pub const DemoteToHelperInvocation: u16 = 5380;
 }
 
 /// Storage classes.
 const INPUT: u32 = 1;
 const UNIFORM: u32 = 2;
+const OUTPUT: u32 = 3;
 const WORKGROUP: u32 = 4;
 const PRIVATE: u32 = 6;
 const FUNCTION: u32 = 7;
@@ -142,6 +150,8 @@ struct Writer<'a> {
     program: &'a Program,
     pointers: &'a BTreeMap<Value, Pointer>,
     host: &'a HostProfile,
+    stage: Stage,
+    kinds: &'a Kinds,
     sizes: ComputeSizes,
     next: Id,
     head: Vec<u32>,
@@ -159,6 +169,12 @@ struct Writer<'a> {
     buffers: BTreeMap<Pointer, Id>,
     /// Shared memory's and local memory's words, by their storage class.
     words: BTreeMap<u32, Id>,
+    /// Inputs that come from attributes, by their place, with their type.
+    attributes: BTreeMap<u8, (Id, Id)>,
+    /// Outputs with their type.
+    outputs: BTreeMap<(u32, u32), (Id, Id)>,
+    /// Generic inputs and outputs, a bit for each component.
+    used: [u128; 2],
     /// Where values are that other blocks use.
     variables: BTreeMap<Value, Id>,
     /// What the block that is written has so far.
@@ -171,10 +187,41 @@ struct Writer<'a> {
     flush_by_hand: bool,
 }
 
-/// Writes a compute program.
+/// What the inputs and outputs that the state decides hold.
+#[derive(Default)]
+pub struct Kinds {
+    attributes: BTreeMap<u8, TexelKind>,
+    targets: BTreeMap<u8, TexelKind>,
+}
+
+impl Kinds {
+    /// Asks for those that a program uses.
+    pub fn of(stage: Stage, program: &Program, environment: &mut dyn Environment) -> Self {
+        let mut kinds = Self::default();
+        for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
+            match program.op(value) {
+                Op::Attribute { place: place @ 32..160, .. } if stage == Stage::Vertex => {
+                    let location = (place - 32) / 4;
+                    let ask = || environment.attribute(location.into());
+                    kinds.attributes.entry(location).or_insert_with(ask);
+                }
+                Op::Export(Output::Color(place)) => {
+                    let ask = || environment.target(u32::from(place / 4));
+                    kinds.targets.entry(place / 4).or_insert_with(ask);
+                }
+                _ => {}
+            }
+        }
+        kinds
+    }
+}
+
+/// Writes a program.
 pub fn write(
     program: &Program,
     pointers: &BTreeMap<Value, Pointer>,
+    stage: Stage,
+    kinds: &Kinds,
     sizes: ComputeSizes,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
@@ -182,6 +229,8 @@ pub fn write(
         program,
         pointers,
         host,
+        stage,
+        kinds,
         sizes,
         next: 1,
         head: Vec::new(),
@@ -198,6 +247,9 @@ pub fn write(
         buffers: BTreeMap::new(),
         variables: BTreeMap::new(),
         words: BTreeMap::new(),
+        attributes: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        used: [0; 2],
         here: HashMap::new(),
         label: 0,
         constructs: Vec::new(),
@@ -298,7 +350,23 @@ impl Writer<'_> {
             let text = "the program looks into a convergence barrier";
             return Err(Error::Other(text.into()));
         }
-        self.declare(&flushes, counts_lanes);
+        let demotes = ops(Box::new(|op| op == Op::Discard));
+        let quads = ops(Box::new(|op| matches!(op, Op::Quad(_))));
+        // Hosts interpolate all components of a location in one way.
+        let mut ways = BTreeMap::new();
+        for &value in self.program.blocks.iter().flat_map(|block| &block.instructions) {
+            if let Op::Attribute { place: place @ 32..160, between, centroid } =
+                self.program.op(value)
+            {
+                let input = (place - 32) / 4;
+                if *ways.entry(input).or_insert((between, centroid)) != (between, centroid) {
+                    let text = format!("input {input} is interpolated in two ways");
+                    return Err(Error::Other(text));
+                }
+            }
+        }
+        let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
+        self.declare(&flushes, [counts_lanes, demotes, quads, depth]);
 
         let void = self.global(op::TypeVoid, &[]);
         let kind = self.global(op::TypeFunction, &[void]);
@@ -328,9 +396,16 @@ impl Writer<'_> {
                 put(&mut self.decorations, op::Decorate, &[variable, 23]);
             }
         }
-        let mut entry = vec![5, self.main];
+        let model = match self.stage {
+            Stage::Vertex => 0,
+            Stage::Fragment => 4,
+            _ => 5,
+        };
+        let mut entry = vec![model, self.main];
         entry.extend(text("main"));
         entry.extend(self.inputs.values());
+        entry.extend(self.attributes.values().map(|(variable, _)| variable));
+        entry.extend(self.outputs.values().map(|(variable, _)| variable));
         put(&mut self.head, op::EntryPoint, &entry);
         let mut spirv = vec![0x0723_0203, 0x0001_0300, 0, self.next, 0];
         for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
@@ -341,14 +416,23 @@ impl Writer<'_> {
             resources: self.resources,
             unstructured_blocks,
             needs_subgroup32: counts_lanes,
+            inputs: self.used[0],
+            outputs: self.used[1],
             ..Translation::default()
         })
     }
 
     /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
     /// host has no such mode, flushing is done by hand.
-    fn declare(&mut self, flushes: &BTreeSet<bool>, counts_lanes: bool) {
+    fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 4]) {
+        let [counts_lanes, demotes, quads, depth] = uses;
         let mut capabilities = vec![1];
+        if demotes {
+            capabilities.push(5379);
+        }
+        if quads {
+            capabilities.extend([61, 68]);
+        }
         if counts_lanes {
             // Groups: their numbers, votes, ballots and shuffles.
             capabilities.extend([61, 62, 64, 65]);
@@ -375,12 +459,23 @@ impl Writer<'_> {
         if !modes.is_empty() {
             put(&mut self.head, op::Extension, &text("SPV_KHR_float_controls"));
         }
+        if demotes {
+            put(&mut self.head, op::Extension, &text("SPV_EXT_demote_to_helper_invocation"));
+        }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
         put(&mut self.head, op::MemoryModel, &[0, 1]);
         let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
-        modes.push(vec![17, x, y, z]);
+        match self.stage {
+            Stage::Compute => modes.push(vec![17, x, y, z]),
+            // The first row is the upper one.
+            Stage::Fragment => modes.push(vec![7]),
+            _ => {}
+        }
+        if depth {
+            modes.push(vec![12]);
+        }
         for mode in modes {
             let mut words = vec![self.main];
             words.extend(mode);
@@ -699,7 +794,9 @@ impl Writer<'_> {
                 continue;
             }
             let id = self.instruction(value);
-            if matches!(program.op(value), Op::Store { .. } | Op::Barrier | Op::Fence { .. }) {
+            let without_result = [Op::Barrier, Op::Discard].contains(&program.op(value))
+                || matches!(program.op(value), Op::Store { .. } | Op::Fence { .. } | Op::Export(_));
+            if without_result {
                 continue;
             }
             self.here.insert(value, id);
@@ -865,6 +962,20 @@ impl Writer<'_> {
                 Input::Local(axis) => self.input(27, Some(axis)),
                 Input::Group(axis) => self.input(26, Some(axis)),
                 Input::Lane => self.input(41, None),
+                Input::Quad => {
+                    // Quads start at pixels with even numbers.
+                    let [x, y] = [0, 1].map(|axis| {
+                        let (int, float) = (self.int(), self.float());
+                        let bits = self.attribute(28 + axis, what);
+                        let place = self.emit(op::Bitcast, float, &[bits]);
+                        let whole = self.emit(op::ConvertFToU, int, &[place]);
+                        let one = self.number(1);
+                        self.on_ints(op::BitwiseAnd, &[whole, one])
+                    });
+                    let one = self.number(1);
+                    let y = self.on_ints(op::ShiftLeftLogical, &[y, one]);
+                    self.on_ints(op::BitwiseOr, &[x, y])
+                }
                 Input::Convergence => unreachable!("such a program is refused"),
             },
             Op::LoadConstant { bank } => {
@@ -909,6 +1020,36 @@ impl Writer<'_> {
                     let bits = writer.emit(op::GroupNonUniformBallot, vector, &[group, x[0]]);
                     writer.on_ints(op::CompositeExtract, &[bits, 0])
                 })
+            }
+            Op::Quad(quad) => {
+                let (int, zero) = (self.int(), self.number(0));
+                self.when(value, x[1], int, zero, |writer| {
+                    let group = writer.number(3);
+                    let (code, which) = match quad {
+                        Quad::Across(which) => (op::GroupNonUniformQuadSwap, which - 1),
+                        Quad::From(which) => (op::GroupNonUniformQuadBroadcast, which),
+                    };
+                    let which = writer.number(which.into());
+                    writer.on_ints(code, &[group, x[0], which])
+                })
+            }
+            Op::Attribute { place, .. } => self.attribute(place, what),
+            Op::Export(output) => {
+                let (at, kind) = self.output(output);
+                self.only_where(value, x[1], |writer| {
+                    let int = writer.int();
+                    let bits = x[0];
+                    let id =
+                        if kind == int { bits } else { writer.emit(op::Bitcast, kind, &[bits]) };
+                    writer.plain(op::Store, &[at, id]);
+                });
+                0
+            }
+            Op::Discard => {
+                self.only_where(value, x[0], |writer| {
+                    writer.plain(op::DemoteToHelperInvocation, &[]);
+                });
+                0
             }
             Op::Shuffle => {
                 let (int, zero) = (self.int(), self.number(0));
@@ -1000,6 +1141,148 @@ impl Writer<'_> {
         self.branch(merge);
         self.start(merge);
         self.emit(op::Phi, kind, &[otherwise, before, result, end])
+    }
+
+    /// The same for what has no result.
+    fn only_where(&mut self, value: Value, condition: Id, what: impl FnOnce(&mut Self)) {
+        let last = self.program.arguments(value).last();
+        if last.is_some_and(|&last| self.program.op(last) == Op::Bool(true)) {
+            return what(self);
+        }
+        let (then, merge) = (self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[condition, then, merge]);
+        self.start(then);
+        what(self);
+        self.branch(merge);
+        self.start(merge);
+    }
+
+    fn kind(&mut self, kind: TexelKind) -> Id {
+        match kind {
+            TexelKind::Float => self.float(),
+            TexelKind::Uint => self.int(),
+            TexelKind::Sint => self.global(op::TypeInt, &[32, 1]),
+        }
+    }
+
+    /// A variable that another stage or a target is on the other side of.
+    fn interface(&mut self, class: u32, kind: Id, decorations: &[(u32, u32)]) -> Id {
+        let kind = self.pointer(class, kind);
+        let variable = self.id();
+        put(&mut self.globals, op::Variable, &[kind, variable, class]);
+        for &(decoration, number) in decorations {
+            put(&mut self.decorations, op::Decorate, &[variable, decoration, number]);
+        }
+        variable
+    }
+
+    /// An attribute's bits. Each component of a generic one is a variable of its own, so that each can be interpolated in
+    /// its own way and both sides match whatever they use.
+    fn attribute(&mut self, place: u8, what: Op) -> Id {
+        const LOCATION: u32 = 30;
+        const COMPONENT: u32 = 31;
+        const BUILT_IN: u32 = 11;
+        let (int, float) = (self.int(), self.float());
+        let is_position = (28..=31).contains(&place);
+        let key = if is_position { 28 } else { place };
+        let known = self.attributes.get(&key).copied();
+        let (variable, kind) = known.unwrap_or_else(|| {
+            let mut decorations = Vec::new();
+            let kind = match place {
+                32..160 => {
+                    let component = u32::from(place - 32);
+                    self.used[0] |= 1 << component;
+                    decorations.push((LOCATION, component / 4));
+                    decorations.push((COMPONENT, component % 4));
+                    let location = (component / 4) as u8;
+                    let of = self.kinds.attributes.get(&location).copied();
+                    self.kind(of.unwrap_or(TexelKind::Float))
+                }
+                28..=31 => {
+                    decorations.push((BUILT_IN, 15));
+                    self.global(op::TypeVector, &[float, 4])
+                }
+                190 | 191 => {
+                    decorations.push((BUILT_IN, if place == 190 { 43 } else { 42 }));
+                    int
+                }
+                _ => {
+                    decorations.push((BUILT_IN, 17));
+                    self.truth()
+                }
+            };
+            let variable = self.interface(INPUT, kind, &decorations);
+            if let Op::Attribute { place: 32..160, between, centroid } = what
+                && self.stage == Stage::Fragment
+            {
+                match between {
+                    Between::Flat => put(&mut self.decorations, op::Decorate, &[variable, 14]),
+                    Between::Screen => put(&mut self.decorations, op::Decorate, &[variable, 13]),
+                    Between::Space => {}
+                }
+                if centroid {
+                    put(&mut self.decorations, op::Decorate, &[variable, 16]);
+                }
+            }
+            self.attributes.insert(key, (variable, kind));
+            (variable, kind)
+        });
+        let loaded = self.emit(op::Load, kind, &[variable]);
+        if is_position {
+            let number = self.emit(op::CompositeExtract, float, &[loaded, u32::from(place - 28)]);
+            return self.on_ints(op::Bitcast, &[number]);
+        }
+        if place == 255 {
+            let (all, none) = (self.number(!0), self.number(0));
+            return self.on_ints(op::Select, &[loaded, all, none]);
+        }
+        if kind == int { loaded } else { self.on_ints(op::Bitcast, &[loaded]) }
+    }
+
+    /// Where an output goes, and its type.
+    fn output(&mut self, output: Output) -> (Id, Id) {
+        let (int, float) = (self.int(), self.float());
+        // Which kind, and which component of it.
+        let key = match output {
+            Output::Attribute(place @ 28..=31) => (0, u32::from(place - 28)),
+            Output::Attribute(27) => (1, 0),
+            Output::Attribute(place) => (2, u32::from(place) - 32),
+            Output::Color(place) => (2, place.into()),
+            Output::Depth => (3, 0),
+            Output::Samples => (4, 0),
+        };
+        let name = (key.0, if key.0 == 2 { key.1 } else { 0 });
+        let known = self.outputs.get(&name).copied();
+        let (variable, kind) = known.unwrap_or_else(|| {
+            let (kind, decorations) = match key.0 {
+                0 => (self.global(op::TypeVector, &[float, 4]), vec![(11, 0)]),
+                1 => (float, vec![(11, 1)]),
+                2 => {
+                    self.used[1] |= 1 << key.1;
+                    let of = match output {
+                        Output::Color(place) => self.kinds.targets.get(&(place / 4)).copied(),
+                        _ => None,
+                    };
+                    let kind = self.kind(of.unwrap_or(TexelKind::Float));
+                    (kind, vec![(30, key.1 / 4), (31, key.1 % 4)])
+                }
+                3 => (float, vec![(11, 22)]),
+                _ => {
+                    let one = self.number(1);
+                    (self.global(op::TypeArray, &[int, one]), vec![(11, 20)])
+                }
+            };
+            let variable = self.interface(OUTPUT, kind, &decorations);
+            self.outputs.insert(name, (variable, kind));
+            (variable, kind)
+        });
+        if !matches!(key.0, 0 | 4) {
+            return (variable, kind);
+        }
+        let part = if key.0 == 0 { float } else { int };
+        let (kind, at) = (self.pointer(OUTPUT, part), self.number(key.1));
+        (self.emit(op::AccessChain, kind, &[variable, at]), part)
     }
 
     /// An input, of three numbers where an axis is given.
