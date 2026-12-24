@@ -9,7 +9,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use crate::shader_environment::shader_info::{Info, StorageWriteExtent};
+use nx2_gpu::list_slots::is_placeholder;
+use nx2_gpu::memory_manager::MemoryManager;
+use nx2_gpu::native_qmd::Descriptor;
+
+use crate::cache_types::{DAddr, GPUVAddr};
+use crate::shader_environment::shader_info::{
+    Info, StorageWriteExtent, resolve_storage_write_extent,
+};
 
 pub const MAX_WRITTEN_SSBOS: usize = 16;
 pub const MAX_NULL_POINTER_SLOTS: usize = 8;
@@ -131,4 +138,76 @@ pub fn lookup(address_space: u64, code_addr: u64) -> Option<Schema> {
             && schema.code_addr == code_addr
     });
     found.copied()
+}
+
+/// Where the constant buffer `index` of a launch is. `None` when its address has more bits than there are.
+const fn const_buffer(qmd: &Descriptor, index: u8) -> Option<GPUVAddr> {
+    let high = qmd[33 + index as usize * 2];
+    if high & 0x1_ff00 != 0 {
+        return None;
+    }
+    Some((high as GPUVAddr & 0xff) << 32 | qmd[32 + index as usize * 2] as GPUVAddr)
+}
+
+/// `PlaceNativeQmdWrites` (kepler_compute.cpp:2743): the ranges of the storage buffers that a launch writes, for the front of
+/// the split graphics thread. `None` when its program was not looked up yet, writes elsewhere, too, or a pointer cannot be read.
+pub fn place(
+    memory: MemoryManager<'_>,
+    space: u32,
+    qmd: &Descriptor,
+    read: &dyn Fn(GPUVAddr, &mut [u8]) -> bool,
+) -> Option<Vec<(DAddr, u64)>> {
+    let program = GPUVAddr::from(qmd[49] & 0x1_ffff) << 32 | GPUVAddr::from(qmd[48]);
+    let schema = lookup(space.into(), program).filter(|schema| schema.placeable)?;
+    let pointer = |at: GPUVAddr| {
+        let mut bytes = [0; 8];
+        read(at, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    };
+    let is_bound = |index: u8| qmd[20] >> index & 1 != 0;
+    for slot in &schema.null_slots[..schema.null_count.into()] {
+        if is_bound(slot.cbuf_index) {
+            let at = const_buffer(qmd, slot.cbuf_index)? + GPUVAddr::from(slot.cbuf_offset);
+            if pointer(at)? != 0 {
+                return None;
+            }
+        }
+    }
+    let is_listed = qmd[12..15].iter().any(|&word| is_placeholder(word));
+    let block = [qmd[18] >> 16, qmd[19] & 0xffff, qmd[19] >> 16];
+    let grid = [qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff];
+    let mut places = Vec::new();
+    for slot in &schema.slots[..schema.count.into()] {
+        if !is_bound(slot.cbuf_index) {
+            continue;
+        }
+        let mut at = const_buffer(qmd, slot.cbuf_index)? + GPUVAddr::from(slot.cbuf_offset);
+        if slot.indirect_offset != !0 {
+            match pointer(at)? {
+                0 => continue,
+                holder => at = holder + GPUVAddr::from(slot.indirect_offset),
+            }
+        }
+        let (buffer, next) = (pointer(at)?, pointer(at + 8)?);
+        let aligned = buffer & !0xff;
+        let Some(device) = memory.gpu_to_cpu_address(aligned).filter(|_| buffer != 0) else {
+            continue;
+        };
+        // As the buffer cache binds it.
+        let layout_size = (memory.get_memory_layout_size(aligned) as u64).min(u32::MAX.into());
+        let bare = layout_size.min(8 << 20);
+        let is_size = next != 0 && next <= layout_size;
+        let size = match is_size && next > bare {
+            true => next.min((1 << 30) - (64 << 10)),
+            false => bare,
+        };
+        let size = memory.max_continuous_range(aligned, size as usize) as u64;
+        let grid = (!is_listed).then_some(&grid);
+        let extent = grid
+            .and_then(|grid| resolve_storage_write_extent(&slot.write_extent, &block, Some(grid)));
+        let written = extent.map_or(size, |extent| size.min((buffer - aligned) + extent));
+        if written != 0 {
+            places.push((device, written));
+        }
+    }
+    Some(places)
 }

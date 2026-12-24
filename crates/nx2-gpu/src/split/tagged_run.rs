@@ -16,7 +16,7 @@ use crate::mme::DATA_WORDS;
 
 /// A number, and whether it is one of the words that are followed, unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Word {
+pub(crate) struct Word {
     pub value: u32,
     pub is_tagged: bool,
 }
@@ -27,14 +27,14 @@ const fn plain(value: u32) -> Word {
 
 /// Where a word went: a method, or a place in the macros' memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Write {
+pub(crate) struct Write {
     pub to: u32,
     pub word: Word,
 }
 
 /// All that a call does, in its order.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct TaggedRun {
+pub(crate) struct TaggedRun {
     pub methods: Vec<Write>,
     pub data: Vec<Write>,
 }
@@ -46,7 +46,7 @@ fn last(writes: &[Write], at: u32) -> Option<Word> {
 /// `RunTagged`: follows the macro at `start` with `parameters`. `None` when a tagged word goes anywhere but into a register, the
 /// macros' memory or a method's argument, unchanged, or when the call does something that is not allowed. Otherwise the call
 /// takes the same way whatever the tagged words are.
-pub(super) fn run(
+pub(crate) fn run(
     code: &[u32],
     start: u32,
     parameters: &[Word],
@@ -276,7 +276,7 @@ pub(super) fn run(
 
 /// What a macro can read of registers and of the macros' memory. `None`: an address that it computes.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Reads {
+pub(crate) struct Reads {
     pub data: Option<Vec<u32>>,
     pub registers: Option<Vec<u32>>,
 }

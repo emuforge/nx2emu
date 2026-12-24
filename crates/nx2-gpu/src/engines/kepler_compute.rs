@@ -11,9 +11,7 @@
 // - the launch by registers of the first Switch: `ProcessLaunch` (kepler_compute.cpp:2370), the rest of `CallMethod` behind
 //   `ProcessNativeMethod` (640-680), `uploads` and `indirect_compute`;
 // - all that is there for one game, for upscalers and for DLSS: 28-79, 793-958 and 1010-2369, with `replay_constants`;
-// - the front half of the split graphics thread (2405-3387);
-// - grids of words that the card wrote (`Nx2ListIndirect`, 722-757): only the split's front makes the placeholders that they
-//   are known by;
+// - the front half of the split graphics thread (2405-3387), which is in `split`;
 // - the traces. The macros' memo and their translation to x86 (300-345) are in `macro_engine.rs`.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
@@ -363,6 +361,30 @@ pub(crate) const fn is_launch(method: usize, argument: u32) -> bool {
     }
 }
 
+/// A QMD in a list.
+pub(crate) struct InlineQmd {
+    pub address: u64,
+    pub qmd: Descriptor,
+    /// Its last word starts it, or it waits for others.
+    pub is_launched: bool,
+}
+
+/// The QMD that `method`, the last to come, completes.
+pub(crate) fn inline_qmd(registers: &[u32], method: usize) -> Option<InlineQmd> {
+    if method != INLINE_QMD_END {
+        return None;
+    }
+    let qmd: Descriptor = std::array::from_fn(|word| registers[INLINE_QMD + word]);
+    let address = (u64::from(registers[0xc6]) << 32 | u64::from(registers[0xc7])) << 8;
+    let is_launched = registers[0xa7] & 1 << 24 != 0 || qmd[4] & 1 << 12 == 0;
+    Some(InlineQmd { address, qmd, is_launched })
+}
+
+/// Where the QMD is that `SEND_SIGNALING_PCAS_B` is for.
+pub(crate) fn signalled_qmd(registers: &[u32]) -> u64 {
+    u64::from(registers[SEND_PCAS_A]) << 8
+}
+
 /// A method that only sets its register, for [`Context::named`].
 pub(crate) const fn is_plain(method: usize) -> bool {
     !matches!(method, SEND_PCAS_B | SEND_SIGNALING_PCAS_B | SEND_SIGNALING_PCAS2_B)
@@ -548,9 +570,10 @@ impl Context<'_> {
     /// The last word of a QMD that came in the list.
     fn process_inline_qmd(&mut self) {
         let registers = &self.channel.engines.kepler_compute.native_registers;
-        let address = (u64::from(registers[0xc6]) << 32 | u64::from(registers[0xc7])) << 8;
-        let control = registers[0xa7];
-        let qmd: Vec<u32> = registers[INLINE_QMD..INLINE_QMD + 64].to_vec();
+        let Some(InlineQmd { address, qmd, is_launched }) = inline_qmd(registers, INLINE_QMD_END)
+        else {
+            return;
+        };
         if !self.gpu_memory().is_fully_mapped_range(address, 256) {
             return self.shared.unmapped(address, "a compute launch in the list");
         }
@@ -563,7 +586,7 @@ impl Context<'_> {
             let renderer = &mut self.shared.renderer;
             renderer.nx2_note_inline_qmd_grid(device, qmd[12], qmd[13], qmd[14]);
         }
-        if control & 1 << 24 != 0 || qmd[4] & 1 << 12 == 0 {
+        if is_launched {
             let register = |context: &mut Self, value: u32| {
                 let registers = &mut context.channel.engines.kepler_compute.native_registers;
                 std::mem::replace(&mut registers[SEND_PCAS_A], value)
@@ -577,8 +600,7 @@ impl Context<'_> {
 
     /// `native_qmd.Signal` on the QMD that the registers name.
     fn signal_native_qmd(&mut self, argument: u32) {
-        let registers = &self.channel.engines.kepler_compute.native_registers;
-        let qmd_address = u64::from(registers[SEND_PCAS_A]) << 8;
+        let qmd_address = signalled_qmd(&self.channel.engines.kepler_compute.native_registers);
         if !self.shared.renderer.is_rasterizer() {
             return self.render(Class::Compute, |renderer, state| {
                 renderer.signal(state, qmd_address, argument);

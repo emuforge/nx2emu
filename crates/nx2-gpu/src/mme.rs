@@ -542,6 +542,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::macro_memo::Memo;
+    use crate::split::tagged_run;
 
     /// The fields of an instruction that a test needs. Registers default to 24, the zero register.
     #[derive(Clone, Copy)]
@@ -921,6 +922,78 @@ pub(crate) mod tests {
         }
         // Many wrote something and came to their end, and many were stopped.
         assert!(ends[1] > 5000 && ends[2] > 5000 && left_out > 1000, "{ends:?} {left_out}");
+    }
+
+    #[test]
+    fn a_tagged_run_does_the_same_whatever_the_tagged_words_are() {
+        const TAG: u32 = 0xf1a9_0000;
+        let mut random = Random(0x9876_5432_1abc_def1);
+        let (mut followed, mut moved) = (0, 0);
+        for _ in 0..20_000 {
+            let mut words: Vec<_> =
+                (0..2 + random.next(10)).map(|_| random.instruction()).collect();
+            let first = Make { lanes: [(0, 0, 28, 24, 0), (0, 1, 25, 24, random.next(9))], ..IDLE };
+            let second = Make { lanes: [(0, 2, 28, 24, 0), (0, 3, 25, 24, 0x1234)], ..IDLE };
+            words.splice(0..0, [first.words(), second.words()]);
+            let mut code = load(words.iter().copied());
+            let (log, data) = (Log::default(), vec![7; DATA_WORDS]);
+            let tagged = random.next(4);
+            let parameters: Vec<_> = (0..20)
+                .map(|i| match i < tagged {
+                    true => tagged_run::Word { value: TAG | i, is_tagged: true },
+                    false => tagged_run::Word { value: random.next(16), is_tagged: false },
+                })
+                .collect();
+            let real: Vec<_> = (0..tagged).map(|_| random.next(1 << 20)).collect();
+            let known = |word: tagged_run::Word| match word.is_tagged {
+                true => real[(word.value & 0xffff) as usize],
+                false => word.value,
+            };
+            let fifo: Vec<_> = parameters.iter().map(|&word| known(word)).collect();
+            let (result, ran, _, data_after) = interpret(500, &mut code, 0, &fifo, &data, &log);
+            if result == Err(Error::StepLimit) {
+                continue;
+            }
+            let plain = |value: Option<&u32>| tagged_run::Word {
+                value: value.copied().unwrap_or(0),
+                is_tagged: false,
+            };
+            let run = tagged_run::run(
+                code.words(),
+                0,
+                &parameters,
+                |at| plain(data.get(at as usize)),
+                |at| plain(log.registers.get(at as usize)),
+            );
+            let Some(run) = run else { continue };
+            assert_eq!(result, Ok(()), "{words:x?}");
+            let methods: Vec<_> =
+                run.methods.iter().map(|write| (write.to, known(write.word))).collect();
+            assert_eq!(methods, ran.writes, "{words:x?}");
+            let mut data = data;
+            run.data.iter().for_each(|write| data[write.to as usize] = known(write.word));
+            assert_eq!(data, data_after, "{words:x?}");
+            followed += 1;
+            let writes = run.methods.iter().chain(&run.data);
+            moved += u32::from(writes.clone().any(|write| write.word.is_tagged));
+        }
+        assert!(followed > 1000 && moved > 100, "{followed} {moved}");
+    }
+
+    #[test]
+    fn what_a_macro_can_read_has_all_that_it_reads() {
+        // Behind a jump: data word 3 and register 0x44. The instruction behind the end counts, and no other.
+        let jump = Make { lanes: [(24, 24, 24, 24, 2), IDLE.lanes[1]], ..IDLE };
+        let read = |op, at, end| Make { end, lanes: [(op, 0, 25, 24, at), IDLE.lanes[1]], ..IDLE };
+        let code = [jump, IDLE, read(30, 3, true), read(22, 0x44, false), read(30, 5, false)];
+        let words: Vec<u32> = code.iter().flat_map(|it| it.words()).collect();
+        let reads = tagged_run::Reads::of(&words, 0);
+        assert_eq!((reads.data, reads.registers), (Some(vec![3]), Some(vec![0x44])));
+        // An address that is a parameter.
+        let unknown =
+            Make { end: true, lanes: [(30, 0, 28, 24, 0), IDLE.lanes[1]], ..IDLE }.words();
+        let reads = tagged_run::Reads::of(&[unknown, IDLE.words()].concat(), 0);
+        assert_eq!((reads.data, reads.registers), (None, Some(vec![])));
     }
 
     #[test]

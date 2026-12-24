@@ -95,6 +95,7 @@ impl Gpu {
     /// state has bound.
     pub(crate) fn rebind(&mut self) {
         if let Some(split) = &mut self.shared.split {
+            split.lose_launches();
             split.ring.run(|back| back.gpu.rebind());
             return;
         }

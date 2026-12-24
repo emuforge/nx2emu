@@ -17,7 +17,7 @@ use crate::cache_types::CacheType;
 use crate::counters::Counters;
 use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
-use crate::gpu::{Gpu, Hold, Shared, Work};
+use crate::gpu::{Channel, Gpu, Hold, Shared, Work};
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
@@ -34,6 +34,8 @@ const LOOK_AGAIN: Duration = Duration::from_micros(300);
 /// often for a while after something was done, and then less often (gpu_thread.cpp).
 const POLL_FAST: Duration = Duration::from_micros(20);
 const POLL_SLOW: Duration = Duration::from_micros(150);
+/// The same for a thread that the back half of the graphics work wakes ([`crate::split`]): only for what the game writes.
+const POLL_FOR_GAME: Duration = Duration::from_micros(150);
 const POLLS_FAST_FOR: Duration = Duration::from_micros(500);
 
 type Call = Box<dyn FnOnce() + Send>;
@@ -461,6 +463,7 @@ impl Worker {
                 None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             self.woke_up(start.elapsed());
+            let mut is_look = false;
             match job {
                 Ok(job) => {
                     // `resumed || popped`, while something is held.
@@ -474,12 +477,15 @@ impl Worker {
                     }
                     self.take(job);
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => is_look = true,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             // With each job, too: while they come one after another there is no timeout.
             self.gpu.shared.look_at_fences();
             if self.gpu.run() {
+                if is_look && let Some(split) = &mut self.gpu.shared.split {
+                    split.waits.add("(found by looking)", self.moved.elapsed());
+                }
                 self.moved = Instant::now();
             }
             if self.gpu.shared.ending.load(Ordering::Relaxed) {
@@ -497,11 +503,17 @@ impl Worker {
     fn woke_up(&mut self, time: Duration) {
         let Some(split) = &mut self.gpu.shared.split else { return };
         split.ring.set_sleeping(false);
-        let holds = || self.gpu.channels.values().filter_map(|channel| channel.hold);
-        let what = if holds().any(|hold| matches!(hold, Hold::List { .. })) {
-            "a list"
-        } else if holds().any(|hold| matches!(hold, Hold::Memory { .. })) {
-            "a value in memory"
+        let channels = self.gpu.channels.values();
+        let holds = || channels.clone().filter_map(|channel| Some((channel.hold?, &channel.front)));
+        let list = holds().find(|(hold, _)| matches!(hold, Hold::List { .. }));
+        let mut values = holds().filter(|(hold, _)| matches!(hold, Hold::Memory { .. })).peekable();
+        let what = if let Some((_, front)) = list {
+            front.why
+        } else if values.peek().is_some() {
+            match values.any(|(_, front)| front.is_coming) {
+                true => "a value that the draws release",
+                false => "a value of the game",
+            }
         } else if holds().next().is_some() {
             "a syncpoint"
         } else if !self.presents.is_empty() {
@@ -527,7 +539,16 @@ impl Worker {
         {
             return Some(due.saturating_duration_since(Instant::now()));
         }
-        Some(match renderer.is_rasterizer() {
+        let is_split = self.gpu.shared.split.is_some();
+        // The back wakes this thread for them.
+        let is_woken = |channel: &Channel| match channel.hold {
+            None | Some(Hold::List { .. }) => true,
+            Some(Hold::Memory { .. }) => channel.front.is_coming,
+            Some(Hold::Syncpoint { .. }) => false,
+        };
+        Some(match renderer.is_rasterizer() || is_split {
+            true if is_split && self.gpu.channels.values().all(is_woken) => POLL_SLOW,
+            true if is_split && self.moved.elapsed() < POLLS_FAST_FOR => POLL_FOR_GAME,
             true if self.moved.elapsed() < POLLS_FAST_FOR => POLL_FAST,
             true => POLL_SLOW,
             false => LOOK_AGAIN,

@@ -19,6 +19,7 @@ use crate::engines::maxwell_3d::Maxwell3D;
 use crate::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand, MaxwellDMA};
 use crate::log;
 use crate::memory_manager::{CachedWrites, DAddr, GPUVAddr, MemoryManager};
+use crate::native_qmd::Descriptor;
 use crate::nx2::Semaphores;
 use crate::port::Layer;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
@@ -417,6 +418,18 @@ pub trait View: Send + Sync {
     /// [`Renderer::nx2_release_list_slot`] for one that the renderer was not told of.
     fn release_list_slot(&self, slot: u32) {
         let _ = slot;
+    }
+    /// `PlaceNativeQmdWrites`: the ranges of memory that a compute launch in address space number `space` can write, and how
+    /// many bytes each has. `read` reads memory as the launch will find it, or is `false`. `None` when it is not known.
+    fn launch_writes(
+        &self,
+        memory: MemoryManager<'_>,
+        space: u32,
+        qmd: &Descriptor,
+        read: &dyn Fn(GPUVAddr, &mut [u8]) -> bool,
+    ) -> Option<Vec<(DAddr, u64)>> {
+        let _ = (memory, space, qmd, read);
+        None
     }
     /// Whether an image can be there.
     fn may_hold_images(&self, addr: DAddr, size: u64) -> bool;

@@ -4,7 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Left out: the table of the split's front with its attempts (native_qmd.h:60-119, 157-176) and the traces.
+// Left out: the attempts of the split's front (native_qmd.h:60-119, 157-176), which `split/launches.rs` does without, and the
+// traces.
 
 use std::collections::{HashMap, VecDeque};
 

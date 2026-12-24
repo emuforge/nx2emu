@@ -20,6 +20,7 @@ use nx2_gpu::cache_types::CacheType;
 use nx2_gpu::engines::fermi_2d::{Config, Surface};
 use nx2_gpu::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand};
 use nx2_gpu::memory_manager as front;
+use nx2_gpu::native_qmd::Descriptor;
 use nx2_gpu::nx2::Semaphores;
 use nx2_gpu::query_cache::types::QueryType;
 use nx2_gpu::{
@@ -48,6 +49,7 @@ use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
 use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
 use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
+use crate::shader_cache::nx2_compute_writes;
 use crate::share::{Pictures, Shares, Side};
 use crate::surface::android::PixelFormat;
 use crate::vulkan_common::vulkan_device::SHADER_DIR;
@@ -675,6 +677,16 @@ impl View for CacheView {
 
     fn release_list_slot(&self, slot: u32) {
         self.slots.iter().for_each(|slots| slots.release(slot));
+    }
+
+    fn launch_writes(
+        &self,
+        memory: front::MemoryManager<'_>,
+        space: u32,
+        qmd: &Descriptor,
+        read: &dyn Fn(GPUVAddr, &mut [u8]) -> bool,
+    ) -> Option<Vec<(DAddr, u64)>> {
+        nx2_compute_writes::place(memory, space, qmd, read)
     }
 
     fn may_hold_images(&self, addr: DAddr, size: u64) -> bool {

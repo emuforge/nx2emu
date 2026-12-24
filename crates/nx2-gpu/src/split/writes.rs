@@ -15,8 +15,12 @@ use crate::memory_manager::DAddr;
 const FINE: (u32, u32, u64) = (8, 14, 0x4000);
 /// `CoarseGranuleBits`, `CoarseSlotBits`, `MaxCoarseNotedBytes`.
 const COARSE: (u32, u32, u64) = (16, 12, 16 << 20);
+/// The same for the places of launches ([`Writes::note_place`]) that are too large for [`FINE`].
+const PAGES: (u32, u32, u64) = (12, 12, 1 << 20);
 /// `WriteWays`.
 const WAYS: usize = 4;
+/// `NotePlacedWriter`: places of launches and of large writes there are, at most.
+const PLACES: usize = 1024;
 /// Notes of semaphores are cleared of what is done when there are more.
 const SEMAPHORES: usize = 4096;
 
@@ -92,8 +96,15 @@ pub(crate) struct SemaphoreWrite {
 pub(crate) struct Writes {
     fine: Table,
     coarse: Table,
-    /// `last_any_write`: the last work that can write anywhere.
+    /// `last_any_write`: the last work that can write anywhere, through the caches or not.
     anywhere: u64,
+    /// `last_unplaced_write`: the last that can write memory anywhere, and not through the caches.
+    unplaced: u64,
+    /// `placed_writers`: ranges that launches write through the caches, by their sizes. The last are those that no table takes,
+    /// with large writes.
+    fine_places: Table,
+    page_places: Table,
+    places: HashMap<(DAddr, DAddr), u64>,
     /// `last_writer_position`, `synced_writer_position`: compute work and copies whose place is not known, and those of them
     /// that came before the last wait.
     writer: u64,
@@ -109,6 +120,10 @@ impl Default for Writes {
             fine: Table::new(FINE),
             coarse: Table::new(COARSE),
             anywhere: 0,
+            unplaced: 0,
+            fine_places: Table::new(FINE),
+            page_places: Table::new(PAGES),
+            places: HashMap::new(),
             writer: 0,
             synced_writer: 0,
             sync: 0,
@@ -124,19 +139,49 @@ impl Writes {
             0 => {}
             _ if size <= FINE.2 => self.fine.note(at, size, position),
             _ if size <= COARSE.2 => self.coarse.note(at, size, position),
-            _ => self.note_anywhere(position),
+            _ => {
+                self.note_anywhere(position);
+                self.note_place(at, size, position, 0);
+            }
         }
     }
 
-    /// `NoteAnyWrite`, `NoteUnplacedWrite`, `NoteCacheWrite`.
-    pub fn note_anywhere(&mut self, position: u64) {
+    /// `NoteCacheWrite`: draws and launches.
+    pub fn note_caches(&mut self, position: u64) {
         self.anywhere = self.anywhere.max(position);
+    }
+
+    /// `NoteAnyWrite`, `NoteUnplacedWrite`.
+    pub fn note_anywhere(&mut self, position: u64) {
+        self.unplaced = self.unplaced.max(position);
+        self.note_caches(position);
     }
 
     /// `NoteWriter`: compute work or a copy, which can write command lists.
     pub fn note_writer(&mut self, position: u64) {
         self.writer = self.writer.max(position);
-        self.note_anywhere(position);
+    }
+
+    /// `NotePlacedWriter`: what can write command lists in one range. `ran` says how far the back is.
+    pub fn note_place(&mut self, at: DAddr, size: u64, position: u64, ran: u64) {
+        match size {
+            0 => return,
+            _ if size <= FINE.2 => return self.fine_places.note(at, size, position),
+            _ if size <= PAGES.2 => return self.page_places.note(at, size, position),
+            _ => {}
+        }
+        let range = (at, at + size);
+        if let Some(known) = self.places.get_mut(&range) {
+            *known = position;
+            return;
+        }
+        if self.places.len() >= PLACES {
+            self.places.retain(|_, position| *position > ran);
+        }
+        match self.places.len() < PLACES {
+            true => _ = self.places.insert(range, position),
+            false => self.note_writer(position),
+        }
     }
 
     /// `NoteSync`: what comes after this is fetched when the work before it is done.
@@ -149,7 +194,19 @@ impl Writes {
         if size == 0 {
             return 0;
         }
-        self.anywhere.max(self.fine.target(at, size)).max(self.coarse.target(at, size))
+        self.anywhere.max(self.placed(at, size))
+    }
+
+    fn placed(&self, at: DAddr, size: u64) -> u64 {
+        self.fine.target(at, size).max(self.coarse.target(at, size))
+    }
+
+    /// `MemoryWritesTarget`: the same without what goes through the caches.
+    pub fn memory_target(&self, at: DAddr, size: u64) -> u64 {
+        if size == 0 {
+            return 0;
+        }
+        self.unplaced.max(self.placed(at, size))
     }
 
     /// `WaitForSyncedListWrites`: the same for a command list, which only waits for writers before the last wait.
@@ -157,8 +214,21 @@ impl Writes {
         if size == 0 {
             return 0;
         }
-        let placed = self.fine.target(at, size).max(self.coarse.target(at, size));
+        let placed = self.placed(at, size).max(self.launch_target(at, size));
         self.synced_writer.max(placed.min(self.sync))
+    }
+
+    /// The last launch or large write that has the range among its places.
+    fn launch_target(&self, at: DAddr, size: u64) -> u64 {
+        let places = self.places.iter().filter(|((begin, end), _)| *begin < at + size && at < *end);
+        let small = self.fine_places.target(at, size).max(self.page_places.target(at, size));
+        places.map(|(_, &position)| position).fold(small, u64::max)
+    }
+
+    /// Whether launches that came before the last wait, and that the back did not all do, are all that a list still waits for.
+    pub fn is_launch_target(&self, at: DAddr, size: u64, ran: u64) -> bool {
+        let other = self.synced_writer.max(self.placed(at, size).min(self.sync));
+        other <= ran && self.launch_target(at, size).min(self.sync) > ran
     }
 
     /// `NoteSemaphoreWrite`. `ran` says how far the back is.
@@ -211,7 +281,38 @@ mod tests {
         writes.note(0, 0x1000_0000, 6);
         assert_eq!(writes.target(0x9000_0000, 4), 6);
         writes.note_writer(7);
-        assert_eq!(writes.target(0x9000_0000, 4), 7);
+        assert_eq!(writes.target(0x9000_0000, 4), 6);
+        writes.note_caches(8);
+        assert_eq!((writes.target(0x90, 4), writes.memory_target(0x90, 4)), (8, 6));
+        // A list in it waits for it, too, and no other.
+        writes.note_sync(9);
+        assert_eq!((writes.list_target(0xfff_fff0, 4), writes.list_target(0x9000_0000, 4)), (7, 7));
+        let mut writes = Writes::default();
+        writes.note(0, 0x1000_0000, 6);
+        writes.note_sync(9);
+        assert_eq!((writes.list_target(0xfff_fff0, 4), writes.list_target(0x9000_0000, 4)), (6, 0));
+    }
+
+    #[test]
+    fn a_launch_holds_up_lists_where_it_writes_alone() {
+        let mut writes = Writes::default();
+        writes.note_place(0x1000, 0x100, 3, 0);
+        writes.note_sync(4);
+        assert_eq!((writes.list_target(0x10f0, 0x20), writes.list_target(0x1100, 4)), (3, 0));
+        assert_eq!(writes.memory_target(0x1000, 4), 0);
+        let is_launch = |writes: &Writes, ran| writes.is_launch_target(0x1000, 4, ran);
+        assert_eq!((is_launch(&writes, 2), is_launch(&writes, 3)), (true, false));
+        writes.note(0x1000, 4, 4);
+        assert!(!is_launch(&writes, 2));
+        let mut writes = Writes::default();
+        // Those with no room for their places hold up all.
+        let large = PAGES.2 + 0x100;
+        (0..PLACES as u64).for_each(|n| writes.note_place(0x10_0000 + n * large, large, 5 + n, 3));
+        writes.note_sync(9999);
+        assert_eq!((writes.list_target(0x1000, 4), writes.list_target(0x10_0000, 4)), (0, 5));
+        writes.note_place(0, large, 7000, 0);
+        writes.note_sync(9999);
+        assert_eq!(writes.list_target(0x9000_0000, 4), 7000);
     }
 
     #[test]

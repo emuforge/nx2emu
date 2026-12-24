@@ -8,15 +8,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), macros that the back runs (`FrontRunOnBack`), and the view that the front has of compute launches
-// (`front_qmd.h`): the back says what it releases with [`crate::nx2::Semaphores::promise`].
+// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), macros that the back runs (`FrontRunOnBack`), and the values that the
+// front knows of releases of compute launches: the back says them with [`crate::nx2::Semaphores::promise`].
 
 mod back;
 mod elsewhere;
 mod front;
+mod launches;
 mod list_words;
 mod ring;
-mod tagged_run;
+pub(crate) mod tagged_run;
 mod writes;
 
 use std::collections::BTreeMap;
@@ -33,11 +34,13 @@ pub(crate) use front::{ChannelFront, FrontList};
 
 use crate::gpu::{Context, Counts, Gpu};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
+use crate::native_qmd::Descriptor;
 use crate::nx2::Semaphores;
 use crate::port::Syncpoints;
 use crate::queued::Queue;
 use crate::renderer::View;
 use crate::space::Memory;
+use launches::{Eye, Launches, Signalled};
 use ring::Front;
 use writes::{SemaphoreWrite, Writes};
 
@@ -88,9 +91,11 @@ pub(crate) enum Wrote {
     At(GPUVAddr, u64),
     /// A release: where, its size, and its payload when it is known.
     Semaphore(GPUVAddr, u64, Option<u32>),
-    /// Anywhere, as a draw does.
+    /// Anywhere through the caches, as a draw does.
+    Caches,
+    /// Anywhere in memory.
     Anywhere,
-    /// Anywhere, command lists included: compute launches and copies.
+    /// Anywhere, command lists included: copies.
     Lists,
 }
 
@@ -100,6 +105,7 @@ pub(crate) struct Split {
     pub ring: Front<BackState>,
     _thread: Joined,
     pub writes: Writes,
+    launches: Launches,
     /// What the front may ask of the renderer's caches itself.
     pub view: Arc<dyn View>,
     pages: ListPages,
@@ -141,6 +147,7 @@ impl Split {
             ring,
             _thread: Joined(Some(thread)),
             writes: Writes::default(),
+            launches: Launches::default(),
             view,
             pages,
             notes,
@@ -165,12 +172,64 @@ impl Split {
         Some(crate::trace::words(kept.bytes.get(from..from + count * 4)?))
     }
 
+    fn eye<'a>(&'a self, memory: MemoryManager<'a>, space: u32) -> Eye<'a> {
+        let ran = self.ring.last_run();
+        Eye { memory, space, writes: &self.writes, view: &*self.view, ran }
+    }
+
+    /// The back's table of launches was changed.
+    pub fn lose_launches(&mut self) {
+        self.launches.lose();
+    }
+
+    /// What the back will do for a method that is about to be sent, and signals the QMD at `address`.
+    fn signal(
+        &mut self,
+        memory: MemoryManager<'_>,
+        space: u32,
+        address: GPUVAddr,
+        argument: u32,
+        inline: Option<&Descriptor>,
+    ) -> Option<Signalled> {
+        // `MaybeTakeOver`.
+        if !self.launches.is_known()
+            && self.ring.ran(self.ring.position())
+            && let Some(table) = self.ring.run(|back| back.gpu.shared.native_qmd.clone())
+        {
+            self.launches.take_over(table);
+        }
+        let mut launches = std::mem::take(&mut self.launches);
+        let signalled = launches.signal(&self.eye(memory, space), address, argument, inline);
+        self.launches = launches;
+        signalled
+    }
+
+    /// Notes what it does, which was sent.
+    fn note_signalled(&mut self, memory: MemoryManager<'_>, signalled: Option<Signalled>) {
+        self.note(memory, Wrote::Caches);
+        let (position, ran) = (self.ring.position(), self.ring.last_run());
+        let Signalled { releases, places } = signalled.unwrap_or_default();
+        for (at, size) in releases {
+            self.note(memory, Wrote::At(at, size));
+        }
+        match places {
+            Some(places) => places.into_iter().for_each(|(place, size)| {
+                self.writes.note_place(place, size, position, ran);
+            }),
+            None => self.writes.note_writer(position),
+        }
+    }
+
     /// Notes what the entry before writes. The mappings are those of its channel.
     pub fn note(&mut self, memory: MemoryManager<'_>, wrote: Wrote) {
         let position = self.ring.position();
         match wrote {
             Wrote::Anywhere => self.writes.note_anywhere(position),
-            Wrote::Lists => self.writes.note_writer(position),
+            Wrote::Caches => self.writes.note_caches(position),
+            Wrote::Lists => {
+                self.writes.note_anywhere(position);
+                self.writes.note_writer(position);
+            }
             Wrote::At(at, size) => {
                 let writes = &mut self.writes;
                 memory.for_each_submapped_device_range(at, size as usize, |place, size| {

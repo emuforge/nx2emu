@@ -13,11 +13,13 @@
 // - `draw.begin` of the next instances is sent each time (`FrontSkipsLoopWrite`, `AddInstances`).
 
 use std::sync::PoisonError;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::back::ListRead;
+use super::launches::{Signalled, UploadKeeper};
 use super::list_words::ListWordsFront;
-use super::{ListSlot, Split, Wrote};
+use super::ring::Front;
+use super::{BackState, ListSlot, Split, Wrote};
 use crate::classes::Class;
 use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::engine_upload;
@@ -59,13 +61,26 @@ pub(crate) struct ChannelFront {
     draw_pending: bool,
     /// The words of the list that the channel waits for.
     list: Option<ListSlot>,
+    /// Why the list is waited for.
+    pub why: &'static str,
+    /// The value that is waited for is one that the back releases, which wakes the front.
+    pub is_coming: bool,
     /// Those that the card takes over.
     pub(super) list_words: ListWordsFront,
+    /// Those of the compute class.
+    upload: UploadKeeper,
 }
 
 impl Default for ChannelFront {
     fn default() -> Self {
-        Self { draw_pending: true, list: None, list_words: ListWordsFront::default() }
+        Self {
+            draw_pending: true,
+            list: None,
+            why: "a list",
+            is_coming: false,
+            list_words: ListWordsFront::default(),
+            upload: UploadKeeper::default(),
+        }
     }
 }
 
@@ -213,7 +228,7 @@ impl Context<'_> {
                 // Draws, and what the draw manager makes them of.
                 None => {
                     front.draw_pending = true;
-                    wrote = Some(Wrote::Anywhere);
+                    wrote = Some(Wrote::Caches);
                 }
             },
         }
@@ -285,9 +300,29 @@ impl Context<'_> {
                 let payload = (!is_reduction).then_some(registers[0x6c2]);
                 Some(Wrote::Semaphore(address, size, payload))
             }
-            _ if is_launch(method, argument) => Some(Wrote::Lists),
-            kepler_compute::DATA_UPLOAD => Some(uploaded(registers)),
-            kepler_compute::EXEC_UPLOAD => None,
+            _ if is_launch(method, argument) => {
+                return self.front_launch(method, argument, is_last_call);
+            }
+            kepler_compute::DATA_UPLOAD => {
+                let wrote = uploaded(registers);
+                return self.front_upload(&[argument], wrote, is_last_call, |ring| {
+                    ring.method(Class::Compute, method, argument, is_last_call);
+                });
+            }
+            kepler_compute::EXEC_UPLOAD => {
+                let upload = engine_upload::Registers::of(registers);
+                let wrote = uploaded(registers);
+                let space = self.channel.space;
+                halves!(self, split, memory);
+                let kept = &mut self.channel.front.upload;
+                match wrote {
+                    Wrote::At(at, size) if upload.line_count == 1 => {
+                        kept.begin(&split.eye(memory, space), at, size);
+                    }
+                    _ => kept.end(),
+                }
+                None
+            }
             _ if is_same => return self.named_compute(method),
             _ => None,
         };
@@ -312,8 +347,77 @@ impl Context<'_> {
         registers[method] = last;
         self.channel.front.list_words.note_upload(words.len());
         let wrote = uploaded(registers);
-        self.send_words(Class::Compute, method, words, pending, wrote);
+        self.front_upload(words, wrote, pending <= words.len(), |ring| {
+            ring.multi_method(Class::Compute, method, words, pending);
+        });
         true
+    }
+
+    /// `FrontNoteUpload`: words of the compute class's upload, which `send` sends.
+    fn front_upload(
+        &mut self,
+        words: &[u32],
+        wrote: Wrote,
+        is_last: bool,
+        send: impl FnOnce(&mut Front<BackState>),
+    ) {
+        let space = self.channel.space;
+        halves!(self, split, memory);
+        let kept = &mut self.channel.front.upload;
+        match wrote {
+            Wrote::At(at, size) => kept.check(&split.eye(memory, space), at, size),
+            _ => kept.end(),
+        }
+        send(&mut split.ring);
+        split.note(memory, wrote);
+        let mut launches = std::mem::take(&mut split.launches);
+        kept.sent(&mut launches, &split.eye(memory, space), words, is_last);
+        split.launches = launches;
+    }
+
+    /// `FrontInlineQmd`, and `Signal` for the methods that signal a QMD in memory.
+    fn front_launch(&mut self, method: usize, argument: u32, is_last_call: bool) {
+        let space = self.channel.space;
+        let registers = &self.channel.engines.kepler_compute.native_registers;
+        let inline = kepler_compute::inline_qmd(registers, method);
+        let signal = match &inline {
+            Some(inline) => inline.is_launched.then_some((inline.address, 3)),
+            None => Some((kepler_compute::signalled_qmd(registers), argument)),
+        };
+        halves!(self, split, memory);
+        let mut device = None;
+        if let Some(inline) = &inline {
+            device = memory.gpu_to_cpu_address(inline.address);
+            if !memory.is_fully_mapped_range(inline.address, 256) {
+                // The back does nothing with it either.
+                return split.ring.method(Class::Compute, method, argument, is_last_call);
+            }
+        }
+        let signalled = signal.map(|(address, argument)| {
+            let qmd = inline.as_ref().map(|inline| &inline.qmd);
+            split.signal(memory, space, address, argument, qmd)
+        });
+        split.ring.method(Class::Compute, method, argument, is_last_call);
+        if let Some(inline) = inline {
+            split.note(memory, Wrote::At(inline.address, 256));
+            if let Some(device) = device {
+                let releases = signalled.iter().flatten().flat_map(|done| &done.releases);
+                let releases: Vec<_> = releases.copied().collect();
+                let position = split.ring.position();
+                split.launches.note_inline(memory, device, inline.qmd, position, &releases);
+            }
+        }
+        if let Some(signalled) = signalled {
+            split.waits.add(
+                match &signalled {
+                    None => "(launches that the front does not know)",
+                    Some(Signalled { places: None, .. }) => "(launches that write anywhere)",
+                    Some(_) => "(launches with places)",
+                },
+                Duration::ZERO,
+            );
+            split.note_signalled(memory, signalled);
+        }
     }
 
     /// Methods of the classes that have no front in the C++: they are only noted (`NoteEngineWrites`).
@@ -419,6 +523,10 @@ impl Context<'_> {
             return true;
         }
         let (Some(device), Some(split)) = (device, self.shared.split()) else { return false };
+        let is_queued = split.writes.semaphore(device);
+        let is_queued = is_queued.is_some_and(|write| !split.ring.ran(write.position));
+        self.channel.front.is_coming = is_queued || semaphores.promised(device).is_some();
+        let Some(split) = self.shared.split() else { return false };
         if operation != ACQUIRE_GEQUAL {
             return false;
         }
@@ -533,8 +641,13 @@ impl Context<'_> {
                 split.view.may_hold_images(place, size) || split.view.may_hold_reports(place, size);
         }
         let ran = split.ring.ran(target);
-        if is_newer && !is_cached && ran {
-            let words = place.and_then(|place| split.kept_list(place, size));
+        // A launch that is still to be done writes it. The words are copied behind it, too.
+        let is_launched = !ran
+            && place.is_some_and(|place| {
+                split.writes.is_launch_target(place, size as u64 * 4, split.ring.last_run())
+            });
+        if (is_newer && ran || is_launched) && !is_cached {
+            let words = place.filter(|_| ran).and_then(|place| split.kept_list(place, size));
             let words = words.or_else(|| match is_new {
                 true => self.take_list_words(at, size),
                 false => None,
@@ -545,6 +658,12 @@ impl Context<'_> {
         }
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
         if is_newer || is_cached || !ran {
+            self.channel.front.why = match (ran, is_newer, is_cached) {
+                (false, ..) => "a list, until the back is there",
+                (true, true, _) => "a list that the card wrote",
+                (true, false, true) => "a list where an image or a report can be",
+                (true, false, false) => "a list",
+            };
             let slot = ListSlot::default();
             let read =
                 ListRead { channel: id, at, size, is_copied, slot: slot.clone(), tick: None };
