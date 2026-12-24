@@ -54,7 +54,7 @@ SETTINGS are those of the app that the renderer reads. The first of each is the 
      --anisotropy auto|game|2|4|8|16
      --textures bc3|bc1|exact  what becomes of ASTC on a card that cannot read it
      --memory conservative|aggressive
-     --wait-for-shaders        no draw is left out while its program is compiled";
+     --wait-for-shaders        no draw is left out while its program is compiled. A replay always waits";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -89,7 +89,9 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
-    let (mut validation, mut is_timed, mut settings) = (true, false, Settings::default());
+    let (mut validation, mut is_timed) = (true, false);
+    // Pictures would depend on how long programs take to compile (replay.cpp:288-289).
+    let mut settings = Settings { asynchronous_shaders: false, ..Settings::default() };
     let (mut cache, mut card_times, mut readbacks) = (None, None, Readbacks::default());
     while !options.is_empty() {
         options = match options {
