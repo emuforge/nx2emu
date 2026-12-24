@@ -1,1 +1,544 @@
 //! `video_core/fence_manager` (.h) of Lichii.
+//!
+//! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! SPDX-License-Identifier: GPL-2.0-or-later
+//!
+//! The class template is written once, for the Vulkan rasterizer. The C++ class has references to the rasterizer and its
+//! caches, and is a field of the rasterizer: here the functions that reach them take the rasterizer in place of `self`.
+//!
+//! In C++ a thread of the manager (`ReleaseThreadFunc`, fence_manager.h:502 to 620) waits for the host GPU and runs what a
+//! fence delayed. It works on the caches, which only the owner of the rasterizer can reach here. So `release_batch` does the
+//! same work in the same order on the thread that has the rasterizer: whenever it signals, kicks or waits. Where C++ asks
+//! whether that thread sleeps, this asks whether fences are left. **Nobody runs a delayed operation while that thread does
+//! nothing.** Before it sleeps it has to call [`FenceManager::wait_pending_fences`] while
+//! [`FenceManager::has_pending_fences`]: a guest that waits for a syncpoint hangs otherwise.
+//!
+//! Left out: the split's `skip_buffer_half`, `FencedHold` and `HoldUncommitted`; `SetFenceThreadSleepHookForTest`,
+//! `StopFenceThread` and the thread itself; `TryReleasePendingFences` and `ShouldWait` (fence_manager.h:472 to 500 and 622 to
+//! 626), which only a renderer without that thread has; and `SignalSyncPoint` (fence_manager.h:222 to 233), whose
+//! syncpoints are the front end's: its check of the number belongs there.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use crate::buffer_cache::nx2_async_readback::T_FINISHED_READS_ONLY;
+use crate::buffer_cache::nx2_fast_draw::{self, Reason};
+use crate::delayed_destruction_ring::DelayedDestructionRing;
+use crate::rasterizer_interface::{G_SIGNALING_QUERY_REPORT_FENCE, Operation, OperationList};
+use crate::renderer_vulkan::vk_fence_manager::Fence;
+use crate::renderer_vulkan::vk_master_semaphore::nx2_profile;
+use crate::renderer_vulkan::vk_query_cache::QueryContext;
+use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
+use crate::renderer_vulkan::{vk_buffer_cache, vk_texture_cache};
+use crate::vulkan_common::vulkan_device::Device;
+use crate::vulkan_common::vulkan_wrapper::log_info;
+
+pub struct FenceBase {
+    is_stubbed: bool,
+}
+
+impl FenceBase {
+    #[must_use]
+    pub const fn new(is_stubbed: bool) -> Self {
+        Self { is_stubbed }
+    }
+
+    #[must_use]
+    pub const fn is_stubbed(&self) -> bool {
+        self.is_stubbed
+    }
+}
+
+/// `Settings::GpuFenceBehavior`
+#[expect(dead_code, reason = "the settings that are not the default")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuFenceBehavior {
+    Default,
+    Immediate,
+    Balanced,
+    Accurate,
+}
+/// `settings.h:631`
+const GPU_FENCE_BEHAVIOR: GpuFenceBehavior = GpuFenceBehavior::Default;
+/// `Settings::IsGPULevelHigh()` with `gpu_accuracy` (settings.h:609) at its default
+const IS_GPU_LEVEL_HIGH: bool = true;
+
+/// Whether a fence runs its operation only once the host GPU has passed it.
+///
+/// A fence that writes a fence-flagged query report is never skipped as empty: a skipped
+/// fence runs its operation at once, before the host GPU has run the work the report
+/// follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
+/// at low GPU accuracy).
+fn delay_by_setting() -> bool {
+    G_SIGNALING_QUERY_REPORT_FENCE.get()
+        || match GPU_FENCE_BEHAVIOR {
+            GpuFenceBehavior::Default => IS_GPU_LEVEL_HIGH,
+            GpuFenceBehavior::Balanced | GpuFenceBehavior::Accurate => true,
+            GpuFenceBehavior::Immediate => false,
+        }
+}
+
+/// A function of the buffer cache with its runtime and what that reaches
+macro_rules! buffers {
+    ($rasterizer:expr, $function:ident()) => {
+        $rasterizer.buffer_cache.$function(&mut vk_buffer_cache::Runtime {
+            this: &mut $rasterizer.buffer_cache_runtime,
+            memory_allocator: &$rasterizer.memory_allocator,
+            scheduler: &mut $rasterizer.scheduler,
+            state_tracker: &mut $rasterizer.state_tracker,
+            staging_pool: &mut $rasterizer.staging_pool,
+            guest_descriptor_queue: &mut $rasterizer.guest_descriptor_queue,
+            compute_pass_descriptor_queue: &mut $rasterizer.compute_pass_descriptor_queue,
+            descriptor_pool: &mut $rasterizer.descriptor_pool,
+        })
+    };
+}
+
+/// A function of the texture cache with its runtime and what that reaches
+macro_rules! textures {
+    ($rasterizer:expr, $function:ident()) => {
+        $rasterizer.texture_cache.$function(&mut vk_texture_cache::Runtime {
+            this: &mut $rasterizer.texture_cache_runtime,
+            scheduler: &mut $rasterizer.scheduler,
+            state_tracker: &mut $rasterizer.state_tracker,
+            memory_allocator: &$rasterizer.memory_allocator,
+            staging_pool: &mut $rasterizer.staging_pool,
+            blit_image: &mut $rasterizer.blit_image,
+            render_pass_cache: &mut $rasterizer.render_pass_cache,
+            descriptor_pool: &mut $rasterizer.descriptor_pool,
+            compute_pass_descriptor_queue: &mut $rasterizer.compute_pass_descriptor_queue,
+            // Committing and popping downloads writes guest memory and never reads it.
+            flush: None,
+        })
+    };
+}
+
+/// A function of the query cache with its runtime and what that reaches
+macro_rules! queries {
+    ($rasterizer:expr, $function:ident()) => {
+        $rasterizer.query_cache.$function(
+            &mut $rasterizer.query_cache_runtime,
+            &mut QueryContext {
+                device_memory: &$rasterizer.device_memory,
+                buffer_cache: &mut $rasterizer.buffer_cache,
+                buffer_cache_runtime: &mut $rasterizer.buffer_cache_runtime,
+                device: &$rasterizer.device,
+                memory_allocator: &$rasterizer.memory_allocator,
+                state_tracker: &mut $rasterizer.state_tracker,
+                scheduler: &mut $rasterizer.scheduler,
+                staging_pool: &mut $rasterizer.staging_pool,
+                guest_descriptor_queue: &mut $rasterizer.guest_descriptor_queue,
+                compute_pass_descriptor_queue: &mut $rasterizer.compute_pass_descriptor_queue,
+                descriptor_pool: &mut $rasterizer.descriptor_pool,
+                gpu: &$rasterizer.gpu,
+                maxwell3d: None,
+                uncommitted_operations: &mut $rasterizer.fence_manager.uncommitted_operations,
+            },
+        )
+    };
+}
+
+const TEXTURE_FLUSHES: u8 = 1;
+const BUFFER_FLUSHES: u8 = 2;
+const MAX_SPARE_OPERATION_LISTS: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+struct CacheFlushes {
+    /// Downloads to wait for: the fence must reach the host GPU
+    should_flush: bool,
+    /// TEXTURE_FLUSHES, BUFFER_FLUSHES: the caches that committed downloads
+    committed: u8,
+}
+
+struct Released {
+    fence: Fence,
+    operations: OperationList,
+    flushes: u8,
+}
+
+/// `FenceManager::NoteFenceDecision`'s statics
+struct FenceDecisions {
+    counts: [u64; 6],
+    since: Instant,
+}
+
+pub struct FenceManager {
+    fences: VecDeque<Fence>,
+    pub uncommitted_operations: OperationList,
+    pending_operations: VecDeque<OperationList>,
+    /// Lists that ran, kept with their capacity for the next fences (a list grew
+    /// from 64 operations at most fences: ~30 a fence at Ocarina of Time's water, in bursts).
+    spare_operations: Vec<OperationList>,
+    /// Per fence: the caches that committed downloads
+    pending_flushes: VecDeque<u8>,
+    /// Empty fences skipped since the last one made
+    skipped_fences: u32,
+    decisions: Option<FenceDecisions>,
+    delayed_destruction_ring: DelayedDestructionRing<Fence, 8>,
+}
+
+impl FenceManager {
+    #[must_use]
+    pub fn new(_device: &Arc<Device>) -> Self {
+        Self {
+            fences: VecDeque::new(),
+            uncommitted_operations: OperationList::new(),
+            pending_operations: VecDeque::new(),
+            spare_operations: Vec::new(),
+            pending_flushes: VecDeque::new(),
+            skipped_fences: 0,
+            decisions: None,
+            delayed_destruction_ring: DelayedDestructionRing::default(),
+        }
+    }
+
+    /// Notify the fence manager about a new frame
+    pub fn tick_frame(&mut self) {
+        self.delayed_destruction_ring.tick();
+    }
+
+    /// Whether a fence was made whose operations did not run yet. Not in C++: see the top of this file.
+    #[must_use]
+    pub fn has_pending_fences(&self) -> bool {
+        !self.fences.is_empty()
+    }
+
+    // Unlike other fences, this one doesn't
+    pub fn signal_ordering(rasterizer: &mut RasterizerVulkan) {
+        Self::release_signaled(rasterizer);
+        rasterizer.buffer_cache.accumulate_flushes();
+    }
+
+    pub fn signal_reference(rasterizer: &mut RasterizerVulkan) {
+        Self::signal_fence(rasterizer, Box::new(|_| {}));
+    }
+
+    pub fn sync_operation(&mut self, func: Operation) {
+        self.uncommitted_operations.push(func);
+    }
+
+    pub fn signal_fence(rasterizer: &mut RasterizerVulkan, func: Operation) {
+        Self::signal_fence_impl(rasterizer, func, false);
+    }
+
+    /// `forced_wait`: the fence of wait_pending_fences(true), whose caller blocks until `func` runs.
+    /// It is always delayed: with fences that run their operation at once (Immediate, or Default
+    /// below High accuracy) `func` ran inside this call, so the forced wait returned without
+    /// waiting for anything, and the code after it read GPU results the host GPU had not made yet
+    /// (Fire Emblem: Fortune's Weave drew its lit scene black for a frame whenever the GPU ran
+    /// behind). Delayed, `func` runs once this fence and every fence before
+    /// it have retired. Only the forced waits pay for it (about 20 a second in that title).
+    fn signal_fence_impl(
+        rasterizer: &mut RasterizerVulkan,
+        mut func: Operation,
+        forced_wait: bool,
+    ) {
+        let delay_by_setting = delay_by_setting();
+        let delay_fence = delay_by_setting || forced_wait;
+        Self::release_signaled(rasterizer);
+        let CacheFlushes { mut should_flush, committed: committed_flushes } =
+            Self::commit_cache_flushes(rasterizer);
+        if nx2_profile::enabled() {
+            Self::note_fence_decision(rasterizer, delay_fence, committed_flushes);
+        }
+        if !delay_fence && committed_flushes == 0 && Self::skip_empty_fence(rasterizer) {
+            func(rasterizer);
+            rasterizer.invalidate_gpu_cache();
+            return;
+        }
+        rasterizer.fence_manager.skipped_fences = 0;
+        should_flush |=
+            rasterizer.query_cache.has_uncommitted_flushes(&mut rasterizer.query_cache_runtime);
+        queries!(rasterizer, commit_async_flushes());
+        if !should_flush
+            && committed_flushes == 0
+            && !forced_wait
+            && let Some(mut inline_ops) = rasterizer.fence_manager.take_inline_operations()
+        {
+            queries!(rasterizer, pop_async_flushes());
+            for operation in &mut inline_ops {
+                operation(rasterizer);
+            }
+            func(rasterizer);
+            nx2_fast_draw::break_(Reason::Fence, 0);
+            rasterizer.fence_manager.keep_spare(inline_ops);
+            rasterizer.invalidate_gpu_cache();
+            return;
+        }
+        let mut new_fence = Fence::new(!should_flush);
+        let mut func = Some(func);
+        let manager = &mut rasterizer.fence_manager;
+        if delay_fence {
+            manager.uncommitted_operations.extend(func.take());
+        }
+        let operations = manager.take_uncommitted();
+        manager.pending_operations.push_back(operations);
+        manager.pending_flushes.push_back(committed_flushes);
+        new_fence.queue(&mut rasterizer.scheduler, &mut rasterizer.state_tracker);
+        // Run after the fence is in the queue where C++ runs it before, under the lock: it gets the whole rasterizer here,
+        // whose lists have to match.
+        rasterizer.fence_manager.fences.push_back(new_fence);
+        if let Some(mut func) = func {
+            func(rasterizer);
+        }
+        if should_flush {
+            rasterizer.flush_commands();
+        }
+        // A forced wait's caller submits the deferred work itself right after this returns.
+        // Stubbed fences on an empty queue already returned inline above; if we reached here,
+        // either should_flush is true or an earlier real fence sits ahead of us in `fences`
+        // and may still be awaiting a deferred submit.
+        if delay_by_setting {
+            Self::submit_deferred_work(rasterizer);
+        }
+        rasterizer.invalidate_gpu_cache();
+    }
+
+    pub fn kick_pending_fences(rasterizer: &mut RasterizerVulkan) {
+        Self::release_signaled(rasterizer);
+        let has_cache_flushes = Self::has_cache_flushes(rasterizer);
+        if !delay_by_setting() && !has_cache_flushes && Self::run_inline(rasterizer) {
+            return;
+        }
+        let has_uncommitted_ops = !rasterizer.fence_manager.uncommitted_operations.is_empty();
+        if has_cache_flushes || has_uncommitted_ops {
+            Self::signal_reference(rasterizer);
+        }
+        Self::submit_deferred_work(rasterizer);
+    }
+
+    pub fn wait_pending_fences(rasterizer: &mut RasterizerVulkan, force: bool) {
+        Self::release_signaled(rasterizer);
+        if !force {
+            return;
+        }
+        // Fast path when fences are not delayed by setting and nothing is queued or pending a GPU flush.
+        if !delay_by_setting()
+            && !Self::has_cache_flushes(rasterizer)
+            && Self::run_inline(rasterizer)
+        {
+            return;
+        }
+        let wait_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&wait_finished);
+        Self::signal_fence_impl(
+            rasterizer,
+            Box::new(move |_| finished.store(true, Ordering::Relaxed)),
+            true,
+        );
+        // The fence's commands can be held back by a deferred flush that only this thread
+        // submits.
+        Self::submit_deferred_work(rasterizer);
+        while !wait_finished.load(Ordering::Relaxed) {
+            assert!(Self::release_batch(rasterizer, true), "the fence of a forced wait is gone");
+        }
+    }
+
+    /// Submits work whose submission the backend deferred (called before blocking on a fence).
+    fn submit_deferred_work(rasterizer: &mut RasterizerVulkan) {
+        rasterizer.scheduler.flush_deferred(&mut rasterizer.state_tracker);
+    }
+
+    /// The operations to run at once, when no fence is left that they would have to come after
+    fn take_inline_operations(&mut self) -> Option<OperationList> {
+        self.fences.is_empty().then(|| self.take_uncommitted())
+    }
+
+    /// Takes `uncommitted_operations`, and puts a spare list in its place.
+    fn take_uncommitted(&mut self) -> OperationList {
+        let next = self.spare_operations.pop().unwrap_or_else(|| OperationList::with_capacity(64));
+        std::mem::replace(&mut self.uncommitted_operations, next)
+    }
+
+    fn keep_spare(&mut self, mut operations: OperationList) {
+        operations.clear();
+        if operations.capacity() != 0 && self.spare_operations.len() < MAX_SPARE_OPERATION_LISTS {
+            self.spare_operations.push(operations);
+        }
+    }
+
+    /// What `KickPendingFences` and `WaitPendingFences` do in place of a fence. Whether they could.
+    fn run_inline(rasterizer: &mut RasterizerVulkan) -> bool {
+        let Some(mut inline_ops) = rasterizer.fence_manager.take_inline_operations() else {
+            return false;
+        };
+        for operation in &mut inline_ops {
+            operation(rasterizer);
+        }
+        nx2_fast_draw::break_(Reason::Fence, 0);
+        rasterizer.fence_manager.keep_spare(inline_ops);
+        Self::submit_deferred_work(rasterizer);
+        rasterizer.invalidate_gpu_cache();
+        true
+    }
+
+    /// Releases every fence that the host GPU has passed, without waiting.
+    fn release_signaled(rasterizer: &mut RasterizerVulkan) {
+        while Self::release_batch(rasterizer, false) {}
+    }
+
+    /// A turn of `ReleaseThreadFunc`'s loop. `false` when there is no fence, or without `wait` when the host GPU has not
+    /// passed the first one.
+    ///
+    /// Every fence the host GPU has already passed is released together: Switch 2 titles
+    /// signal thousands a second and the host GPU completes them in bursts.
+    /// EDEN_NX2_FENCE_BATCH=0: one fence at a time (for comparisons).
+    fn release_batch(rasterizer: &mut RasterizerVulkan, wait: bool) -> bool {
+        static MAX_BATCH: LazyLock<usize> =
+            LazyLock::new(|| match std::env::var("EDEN_NX2_FENCE_BATCH") {
+                Ok(value) if value.starts_with('0') => 1,
+                _ => 64,
+            });
+        let RasterizerVulkan { fence_manager, scheduler, state_tracker, .. } = rasterizer;
+        let Some(front) = fence_manager.fences.front() else {
+            return false;
+        };
+        if !front.is_stubbed() {
+            if wait {
+                front.wait(scheduler, state_tracker);
+            } else if !front.is_signaled(scheduler) {
+                // Only the wait asks the host GPU in C++. Nobody else does while this thread has no work.
+                scheduler.get_master_semaphore().refresh();
+                if !front.is_signaled(scheduler) {
+                    return false;
+                }
+            }
+        }
+        let mut batch = Vec::new();
+        batch.extend(fence_manager.take_front());
+        while batch.len() < *MAX_BATCH
+            && fence_manager
+                .fences
+                .front()
+                .is_some_and(|fence| fence.is_stubbed() || fence.is_signaled(scheduler))
+        {
+            batch.extend(fence_manager.take_front());
+        }
+        nx2_fast_draw::break_(Reason::Fence, 0);
+        T_FINISHED_READS_ONLY.set(true);
+        for _ in batch.iter().filter(|released| released.flushes & TEXTURE_FLUSHES != 0) {
+            textures!(rasterizer, pop_async_flushes());
+        }
+        for _ in batch.iter().filter(|released| released.flushes & BUFFER_FLUSHES != 0) {
+            buffers!(rasterizer, pop_async_flushes());
+        }
+        T_FINISHED_READS_ONLY.set(false);
+        // Queries and operations keep their per-fence order.
+        for released in &mut batch {
+            queries!(rasterizer, pop_async_flushes());
+            for operation in &mut released.operations {
+                operation(rasterizer);
+            }
+            released.operations.clear();
+        }
+        nx2_fast_draw::break_(Reason::Fence, 0);
+        let manager = &mut rasterizer.fence_manager;
+        for released in batch {
+            manager.keep_spare(released.operations);
+            manager.delayed_destruction_ring.push(released.fence);
+        }
+        true
+    }
+
+    fn take_front(&mut self) -> Option<Released> {
+        Some(Released {
+            fence: self.fences.pop_front()?,
+            operations: self.pending_operations.pop_front()?,
+            flushes: self.pending_flushes.pop_front()?,
+        })
+    }
+
+    /// Commits the texture and buffer caches' downloads for a new fence (the query cache's are
+    /// committed once a fence is made).
+    fn commit_cache_flushes(rasterizer: &mut RasterizerVulkan) -> CacheFlushes {
+        let mut flushes = CacheFlushes {
+            should_flush: rasterizer.texture_cache.has_uncommitted_flushes(),
+            committed: 0,
+        };
+        if rasterizer.texture_cache.has_async_flush_work() {
+            textures!(rasterizer, commit_async_flushes());
+            flushes.committed |= TEXTURE_FLUSHES;
+        }
+        if rasterizer.buffer_cache.has_uncommitted_flushes() {
+            buffers!(rasterizer, commit_async_flushes());
+            flushes.should_flush = true;
+            flushes.committed |= BUFFER_FLUSHES;
+        }
+        flushes
+    }
+
+    /// `has_cache_flushes` of `KickPendingFences`
+    fn has_cache_flushes(rasterizer: &mut RasterizerVulkan) -> bool {
+        Self::has_query_fence_work(rasterizer)
+            || rasterizer.texture_cache.has_uncommitted_flushes()
+            || rasterizer.texture_cache.has_async_flush_work()
+            || rasterizer.buffer_cache.has_uncommitted_flushes()
+    }
+
+    /// With the GPU profile on: why fences are made rather than skipped, logged every 5 s.
+    /// Called before skip_empty_fence, which it mirrors without changing its state.
+    fn note_fence_decision(
+        rasterizer: &mut RasterizerVulkan,
+        delay_fence: bool,
+        committed_flushes: u8,
+    ) {
+        // 5: would be skipped
+        let reason = if delay_fence {
+            0
+        } else if committed_flushes != 0 {
+            1
+        } else if rasterizer.fence_manager.skipped_fences >= 64 {
+            2
+        } else if Self::has_query_fence_work(rasterizer) {
+            3
+        } else if rasterizer.fence_manager.uncommitted_operations.is_empty() {
+            5
+        } else {
+            4
+        };
+        let now = Instant::now();
+        let decisions = rasterizer
+            .fence_manager
+            .decisions
+            .get_or_insert(FenceDecisions { counts: [0; 6], since: now });
+        decisions.counts[reason] += 1;
+        let window = (now - decisions.since).as_secs_f64();
+        if window < 5.0 {
+            return;
+        }
+        let counts = decisions.counts.map(|count| count as f64 / window);
+        log_info!(
+            "Fence decisions/s: {:.0} made (delayed fences {:.0}, committed flushes {:.0}, 64-skip cap {:.0}, query cache fence work {:.0}, uncommitted operations {:.0}), {:.0} skipped",
+            counts[..5].iter().sum::<f64>(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4],
+            counts[5]
+        );
+        *decisions = FenceDecisions { counts: [0; 6], since: now };
+    }
+
+    fn has_query_fence_work(rasterizer: &mut RasterizerVulkan) -> bool {
+        rasterizer.query_cache.has_pending_fence_work(&mut rasterizer.query_cache_runtime)
+    }
+
+    /// Whether a fence with no downloads would do nothing, so need not be made: with fast GPU
+    /// fences its callback runs at once anyway, and most of the per-dispatch fences of Switch 2
+    /// titles have no queries or queued operations either. One in 64 is still made, so
+    /// the operations fences carry along (query slot cleanup) keep running.
+    fn skip_empty_fence(rasterizer: &mut RasterizerVulkan) -> bool {
+        if rasterizer.fence_manager.skipped_fences >= 64
+            || Self::has_query_fence_work(rasterizer)
+            || !rasterizer.fence_manager.uncommitted_operations.is_empty()
+        {
+            return false;
+        }
+        rasterizer.fence_manager.skipped_fences += 1;
+        true
+    }
+}
