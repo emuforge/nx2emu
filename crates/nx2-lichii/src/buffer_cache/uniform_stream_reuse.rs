@@ -1,7 +1,7 @@
 //! `video_core/buffer_cache/uniform_stream_reuse` (.h) of Lichii.
 //!
-//! `DirectUniformPointer` is `get_span` here: a place in guest memory, which is compared and copied
-//! there. The page kept per slot is out, as looking up a place takes no longer.
+//! Guest memory gives no pointer here, so the parts that read through one (`DirectUniformPointer`
+//! and the page kept per slot) are out and every bind reads a copy, as the C++ does without one.
 //! The state of all caches lies in the buffer cache, not in a static.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -158,18 +158,10 @@ pub fn bind_small_uniform_reusing(
         return true;
     }
 
-    let place = device_memory.get_span(device_addr, u64::from(size));
-    let memory = device_memory.physical();
     let scratch = &mut reuse.scratch[..bytes];
-    if place.is_none() {
-        device_memory.read_block_unsafe(device_addr, scratch);
-    }
+    device_memory.read_block_unsafe(device_addr, scratch);
 
-    let same_bytes = slot.size >= size
-        && match place {
-            Some(place) => memory.is_same(place, &slot.bytes[..bytes]),
-            None => slot.bytes[..bytes] == *scratch,
-        };
+    let same_bytes = slot.size >= size && slot.bytes[..bytes] == *scratch;
     if same_bytes && stream_uniform_slot_alive(runtime, &slot.ref_, slot.tick) {
         slot.misses = 0;
         slot.direct_cap = DIRECT_BINDS;
@@ -180,11 +172,8 @@ pub fn bind_small_uniform_reusing(
         runtime.rebind_stream_uniform(&slot.ref_, size);
         return true;
     }
-    let copy = |to: &mut [u8]| match place {
-        Some(place) => memory.copy_out(place, to),
-        None => to.copy_from_slice(scratch),
-    };
-    copy(runtime.bind_mapped_uniform_buffer(stage, binding_index, size));
+    let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, size);
+    span.copy_from_slice(scratch);
     slot.ref_ = runtime.last_stream_uniform_ref();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.current_tick();
@@ -196,7 +185,7 @@ pub fn bind_small_uniform_reusing(
     } else {
         let enter_direct = !verify_keeps && slot.misses + 1 >= MISS_STREAK;
         if !enter_direct {
-            copy(&mut slot.bytes[..bytes]);
+            slot.bytes[..bytes].copy_from_slice(scratch);
         }
         note_miss(slot, enter_direct);
     }

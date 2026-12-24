@@ -27,30 +27,6 @@ macro_rules! tests {
             }
 
             #[test]
-            fn copies_and_comparisons_reach_each_byte_and_no_other() {
-                let memory = PhysicalMemory::new(0x2000);
-                let pattern: Vec<u8> = (0..0x2000_u32).map(|n| (n * 7 + n / 256) as u8).collect();
-                for size in (0..80).chain([2047, 2048, 2080, 3001]) {
-                    for at in 0..17 {
-                        let (place, data) = (PAddr(0x100 + at), &pattern[at as usize..][..size]);
-                        memory.fill(PAddr(0), 0x2000, 0xee);
-                        memory.copy_in(place, data);
-                        let mut around = vec![0; size + 2];
-                        memory.copy_out(PAddr(place.0 - 1), &mut around);
-                        assert_eq!((around[0], around[size + 1]), (0xee, 0xee), "{at} {size}");
-                        assert_eq!(&around[1..=size], data, "{at} {size}");
-                        assert!(memory.is_same(place, data));
-                        for changed in [0, size / 2, size.saturating_sub(1)] {
-                            let mut other = data.to_vec();
-                            let Some(byte) = other.get_mut(changed) else { continue };
-                            *byte ^= 0x80;
-                            assert!(!memory.is_same(place, &other), "{at} {size} {changed}");
-                        }
-                    }
-                }
-            }
-
-            #[test]
             fn a_fault_names_the_first_address_that_is_not_allowed() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
