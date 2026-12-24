@@ -17,8 +17,6 @@ use crate::spaces::{Space, What};
 
 /// How long a thread waits until it looks again at a value in memory: nobody says when the game changes it.
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
-/// How long a channel waits for a semaphore when a dispatch was left out that may have released it.
-const PATIENCE: Duration = Duration::from_millis(5);
 /// Subchannels, and methods for each.
 const SUBCHANNELS: usize = 8;
 const METHODS: usize = 0x1000;
@@ -40,7 +38,7 @@ pub struct Job {
 struct Channel {
     jobs: VecDeque<(u64, Arc<Job>)>,
     closed: bool,
-    /// What it waits for, for the report.
+    /// What it waits for.
     waits: Option<String>,
 }
 
@@ -55,8 +53,8 @@ struct Counts {
     presents: u64,
     /// Releases to address 0.
     nowhere: u64,
-    /// Waits that ended without their value, as a dispatch that was left out may have written it.
-    let_go: u64,
+    /// Values written in place of a dispatch.
+    copied: u64,
     /// Results of queries, all zero.
     reports: u64,
     /// Methods that were left out, for each class, and what they would have started.
@@ -73,6 +71,8 @@ struct Queue {
     presents: VecDeque<Present>,
     counts: Counts,
     unknown: HashSet<String>,
+    /// First pages' words that command lists release themselves.
+    direct: HashSet<(SpaceId, u64)>,
     changed: bool,
     stop: bool,
 }
@@ -132,8 +132,6 @@ struct Reader {
     word: u64,
     group: Option<Group>,
     hold: Option<Hold>,
-    /// When it began to wait.
-    since: Option<Instant>,
     registers: Vec<u32>,
     classes: [u32; SUBCHANNELS],
 }
@@ -146,7 +144,6 @@ impl Default for Reader {
             word: 0,
             group: None,
             hold: None,
-            since: None,
             registers: vec![0; SUBCHANNELS * METHODS],
             classes: [0; SUBCHANNELS],
         }
@@ -235,14 +232,14 @@ impl Walk {
         let queue = self.queue();
         let counts = &queue.counts;
         let mut text = format!(
-            "nothing was drawn, copied or computed. {} submissions with {} lists: {} semaphores released, {} acquired, {} \
-             waits let go as a dispatch was left out, {} \
+            "nothing was drawn, copied or computed. {} submissions with {} lists: {} semaphores released, {} written in place of dispatches, \
+             {} acquired, {} \
              syncpoints raised, {} query results as zero, {} releases to address 0 left out. {} pictures not shown",
             counts.jobs,
             counts.lists,
             counts.released,
+            counts.copied,
             counts.acquired,
-            counts.let_go,
             counts.raised,
             counts.reports,
             counts.nowhere,
@@ -383,18 +380,11 @@ impl Walk {
                     Hold::Syncpoint(fence) => self.reached(*fence),
                     Hold::Semaphore(acquire) => self.met(job, acquire),
                 };
-                // A dispatch can release semaphores of its own. Which ones is in memory that only the engine's macros write,
-                // and those do not run here. So the wait ends when it was long enough.
-                let since = *reader.since.get_or_insert_with(Instant::now);
-                let alone = matches!(hold, Hold::Semaphore(_)) && self.dispatches_left_out();
-                if go {
-                    counts.acquired += 1;
-                } else if alone && since.elapsed() >= PATIENCE {
-                    counts.let_go += 1;
-                } else {
+                if !go {
                     break false;
                 }
-                (reader.hold, reader.since) = (None, None);
+                reader.hold = None;
+                counts.acquired += 1;
             }
             let Some(&entry) = job.entries.get(reader.entry) else {
                 reader.started = false;
@@ -422,10 +412,6 @@ impl Walk {
         };
         self.queue().counts.add(counts);
         done
-    }
-
-    fn dispatches_left_out(&self) -> bool {
-        self.queue().counts.starts.keys().any(|(_, what)| *what == "dispatches")
     }
 
     fn word(&self, job: &Job, at: GpuVa) -> Option<u32> {
@@ -572,7 +558,8 @@ impl Walk {
                     2 => {
                         let word = value >> 24 & 1 == 1;
                         let shape = if word { Shape::Word } else { Shape::WithTime };
-                        return self.release(job, to, payload, &shape, counts);
+                        self.release(job, to, payload, &shape, counts);
+                        return self.release_for_dispatch(job, to, at(6), counts);
                     }
                     kind => return self.unknown(format!("semaphores of kind {kind}")),
                 };
@@ -619,6 +606,7 @@ impl Walk {
             return;
         }
         counts.released += 1;
+        self.queue().direct.insert((job.space_id, at.0));
         let write = |offset: u64, value: u32| {
             let space = job.space.lock().unwrap_or_else(PoisonError::into_inner);
             match space.find(GpuVa(at.0 + offset)) {
@@ -641,6 +629,20 @@ impl Walk {
         // Whoever sees the payload sees the rest too.
         fence(Ordering::Release);
         write(0, value as u32);
+    }
+
+    /// A queue of the game has two pages for its progress. The channel's own semaphores go into the second, and each dispatch
+    /// writes into the same place of the first when it is done (its descriptor has the address). Channels and the game wait
+    /// for the first. Dispatches are left out, so it gets the value of the second: **a guess** that Lichii makes too.
+    fn release_for_dispatch(&self, job: &Job, at: GpuVa, value: u32, counts: &mut Counts) {
+        let space = job.space.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(first) = space.first_of_two(at) else { return };
+        let Some(What::Memory { physical, .. }) = space.find(first) else { return };
+        drop(space);
+        if !self.queue().direct.contains(&(job.space_id, first.0)) {
+            self.memory.write(physical, value);
+            counts.copied += 1;
+        }
     }
 
     /// The result of a query. Nothing was drawn, so all are zero.
@@ -682,7 +684,7 @@ impl Counts {
     fn add(&mut self, other: Self) {
         self.released += other.released;
         self.acquired += other.acquired;
-        self.let_go += other.let_go;
+        self.copied += other.copied;
         self.raised += other.raised;
         self.nowhere += other.nowhere;
         self.reports += other.reports;
@@ -819,6 +821,20 @@ mod tests {
         }
         assert!(report.contains("1 clears") && report.contains("1 copies"), "{report}");
         assert!(gpu.wanted.get().is_none());
+    }
+
+    #[test]
+    fn the_first_of_two_pages_gets_the_values_that_dispatches_would_write() {
+        let (gpu, memory, space, channel) = machine();
+        gpu.map(space, GpuVa(0x4_0000), PAddr(0x4000), 0x2000, MapFlags::default());
+        let release = |at: u32, value: u32| [increasing(0, 4, 4), 0, at, value, 1 << 24 | 2];
+        // The first page's second word gets its own value first.
+        let lists = [release(0x4_1010, 3), release(0x4_0020, 1), release(0x4_1020, 7)].concat();
+        gpu.submit(channel, &[put(&memory, 0, &lists)], &[], &[]).unwrap();
+        wait(&after(&gpu, space));
+        let read = |at| memory.read::<u32>(PAddr(at));
+        assert_eq!([read(0x5010), read(0x4010)], [3, 3]);
+        assert_eq!([read(0x5020), read(0x4020)], [7, 1]);
     }
 
     #[test]

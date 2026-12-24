@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use nx2_gpu::{MapFlags, SYNCPOINTS};
 use nx2_types::{GpuVa, PAddr};
 
-/// The page of syncpoint values has one page of the graphics processor.
-const SYNCPOINT_PAGE: u64 = 0x1000;
+/// A page of the graphics processor. The syncpoint values have one.
+const PAGE: u64 = 0x1000;
 
 /// What a range of addresses is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl Space {
 
     pub fn map_syncpoints(&mut self, at: GpuVa) {
         self.0.retain(|_, (_, what)| *what != What::Syncpoints);
-        self.put(at, SYNCPOINT_PAGE, Some(What::Syncpoints));
+        self.put(at, PAGE, Some(What::Syncpoints));
     }
 
     pub fn set_kind(&mut self, at: GpuVa, size: u64, new: u8) {
@@ -76,6 +76,13 @@ impl Space {
                 *kind = new;
             }
         }
+    }
+
+    /// The first page of a range of two pages of memory, for an address in the second.
+    pub fn first_of_two(&self, at: GpuVa) -> Option<GpuVa> {
+        let (&start, &(end, what)) = self.0.range(..=at.0).next_back()?;
+        let two = end - start == 2 * PAGE && matches!(what, What::Memory { .. });
+        (two && (start + PAGE..end).contains(&at.0)).then(|| GpuVa(at.0 - PAGE))
     }
 
     /// What is at an address.
@@ -95,7 +102,7 @@ impl Space {
             What::Memory { physical, .. } => memory(physical),
             What::Sparse => 0,
             What::Syncpoints => {
-                let id = (at.0 % SYNCPOINT_PAGE / 4) as u32;
+                let id = (at.0 % PAGE / 4) as u32;
                 if id < SYNCPOINTS { value(id) } else { 0 }
             }
         })
