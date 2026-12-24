@@ -3,6 +3,8 @@
 //! It goes through the block once. Guest registers are kept in host registers until the end or until these run out, and
 //! the guest's flags stay in the host's for as long as nothing overwrites them. It needs BMI1, BMI2 and LZCNT.
 
+mod vector;
+
 use std::mem::offset_of;
 
 use nx2_cpu::{Op, ThreadContext, decode};
@@ -21,7 +23,9 @@ pub const WORD_BUDGET: usize = 2 * ENTRIES;
 /// The host's stack pointer where the call of the first block returns.
 pub const WORD_STACK: usize = WORD_BUDGET + 1;
 /// The words of a table.
-pub const WORDS: usize = WORD_STACK + 1;
+pub const WORDS: usize = WORD_STACK + 3;
+/// MXCSR for generated code, and the host's behind it.
+pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
 /// Why generated code came back: the low byte of what it returns, with a number above it. This one is to go on at PC.
 pub const EXIT_GO_ON: u64 = 0;
@@ -124,6 +128,11 @@ fn accesses_memory(op: Op) -> bool {
             | Op::Ldar
             | Op::Pair
             | Op::Stlr
+            | Op::LdStSimdIndexed
+            | Op::LdStSimdReg
+            | Op::LdStSimdUnscaled
+            | Op::LdStSimdUnsigned
+            | Op::PairSimd
     )
 }
 
@@ -135,10 +144,10 @@ pub fn supported(word: u32) -> Option<Op> {
 /// As [`supported`], for the word's operation.
 pub fn can(op: Op, word: u32) -> bool {
     use Op::{
-        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Bitfield, BranchReg, Brk, Cbz, Clz,
-        CondCmp, CondSel, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled, LdStUnsigned, Ldar,
-        LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair, Prfm, Rbit, ShiftReg,
-        Stlr, Svc, Tbz,
+        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Barrier, Bitfield, BranchReg, Brk, Cbz,
+        Clz, CondCmp, CondSel, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled, LdStUnsigned,
+        Ldar, LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair, Prfm, Rbit, Rev,
+        ShiftReg, Stlr, Svc, Tbz,
     };
     let (d, n, second) = (word & 31, word >> 5 & 31, word >> 10 & 31);
     match op {
@@ -152,7 +161,10 @@ pub fn can(op: Op, word: u32) -> bool {
         | Cbz | Clz | CondCmp | CondSel | Div | Extr | Hint | Ldar | LdStReg | LdStUnscaled
         | LdStUnsigned | LogicImm | LogicShift | Madd | MaddLong | MovWide | MulHigh | Prfm
         | Rbit | ShiftReg | Stlr | Svc | Tbz => true,
-        _ => false,
+        // DMB and DSB, and not ISB. REV16 of X registers is missing.
+        Barrier => matches!(bits(word, 5, 3), 4 | 5),
+        Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
+        _ => vector::can(op, word),
     }
 }
 
@@ -161,6 +173,8 @@ pub fn host_can() -> bool {
     is_x86_feature_detected!("bmi1")
         && is_x86_feature_detected!("bmi2")
         && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("sse4.1")
 }
 
 /// A host register by its number.
@@ -218,6 +232,8 @@ struct Block {
     places: Vec<Place>,
     /// Guest registers with an address that cannot reach past the space around the view, one bit each.
     checked: u64,
+    /// FPCR is known to be 0 in this block.
+    default_mode: bool,
 }
 
 /// The code of one block, whose words are all [`supported`]. X86-64 comes to it with a jump, with RDI, RSI and R15 as
@@ -227,12 +243,14 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
     let mut wanted = vec![true; words.len() + 1];
     for (n, &word) in words.iter().enumerate().rev() {
         let op = decode(word).expect("it is supported");
-        // A fault needs all of them.
-        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel) || accesses_memory(op);
+        // What can go to the interpreter needs all of them.
+        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel)
+            || accesses_memory(op)
+            || vector::can(op, word);
         let writes = match op {
             Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
             Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
-            _ => op == Op::CondCmp,
+            _ => matches!(op, Op::CondCmp | Op::Fcmp),
         };
         wanted[n] = reads || wanted[n + 1] && !writes;
     }
@@ -248,6 +266,7 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
         links: Vec::new(),
         places: Vec::new(),
         checked: 0,
+        default_mode: false,
     };
     // Time that is up: go back before anything is done.
     block.rm(0, true, 0x8b, RAX, Block::table(WORD_BUDGET), false);
@@ -281,12 +300,20 @@ pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Transla
 
 /// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends.
 pub fn entry() -> (Vec<u8>, usize) {
+    // An instruction with a word of the table, whose address is in RDX or R15.
+    let table = |code: &mut Vec<u8>, bytes: &[u8], word: usize| {
+        code.extend(bytes);
+        code.extend((8 * word as u32).to_le_bytes());
+    };
     let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
     code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
-    code.extend([0x48, 0x89, 0xa2]); // MOV [RDX + offset], RSP
-    code.extend((8 * WORD_STACK as u32).to_le_bytes());
+    table(&mut code, &[0x48, 0x89, 0xa2], WORD_STACK); // MOV
+    table(&mut code, &[0x0f, 0xae, 0x9a], WORD_MXCSR + 1); // STMXCSR
+    table(&mut code, &[0x0f, 0xae, 0x92], WORD_MXCSR); // LDMXCSR
     code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
     let back = code.len();
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
     (code, back)
@@ -729,6 +756,18 @@ impl Block {
         let jump = |field, size| pc.wrapping_add_signed(sign_extend(field, size) << 2);
         match op {
             Op::Hint | Op::Prfm => {}
+            Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
+            Op::Rev => {
+                let from = self.x(n, RAX);
+                let to = self.result(d);
+                self.mov(wide, to, from);
+                self.opcode(0, wide, 0x0fc8 | u32::from(to & 7), 0, 0, to, false); // BSWAP
+                match bits(word, 10, 2) {
+                    1 => self.rotate(false, to, to, 16),
+                    2 if wide => self.rotate(true, to, to, 32),
+                    _ => {}
+                }
+            }
             Op::Adr => {
                 let offset = sign_extend(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
                 let address = if wide {
@@ -1082,7 +1121,7 @@ impl Block {
                 self.leave(after, kind | u64::from(bits(word, 5, 16)) << 8);
                 return true;
             }
-            _ => unreachable!("{op:?} is not supported"),
+            _ => self.vector_instruction(op, word),
         }
         false
     }

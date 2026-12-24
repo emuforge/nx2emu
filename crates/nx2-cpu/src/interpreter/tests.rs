@@ -559,7 +559,7 @@ fn a_run_ends_with_what_the_kernel_has_to_do() {
 #[test]
 fn every_operation_is_written() {
     let space = space();
-    let cpu = Interpreter::new(space, Arc::new(Still));
+    let mut cpu = Interpreter::new(space, Arc::new(Still));
     let mut state = 1_u64;
     let mut random = || {
         state ^= state << 13;

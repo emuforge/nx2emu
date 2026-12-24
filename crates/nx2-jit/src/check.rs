@@ -138,26 +138,41 @@ fn differences(
 fn stored(t: &ThreadContext, word: u32) -> Option<(u64, usize)> {
     let x = |n: u32| t.x.get(n as usize).copied();
     let base = x(bits(word, 5, 5)).unwrap_or(t.sp);
-    let single = 1 << bits(word, 30, 2);
-    let load = bits(word, 22, 2) != 0;
-    let (offset, size) = match decode(word)? {
-        Op::LdStUnsigned if !load => (u64::from(bits(word, 10, 12)) * single, single),
-        Op::LdStUnscaled if !load => (sign_extend(bits(word, 12, 9), 9) as u64, single),
-        Op::LdStIndexed if !load => {
+    let op = decode(word)?;
+    let vector = matches!(
+        op,
+        Op::LdStSimdIndexed | Op::LdStSimdReg | Op::LdStSimdUnscaled | Op::LdStSimdUnsigned
+    );
+    let scale = bits(word, 30, 2) | if vector { bits(word, 23, 1) << 2 } else { 0 };
+    let single = 1 << scale;
+    let load = bit(word, 22) || !vector && bit(word, 23);
+    let (offset, size) = match op {
+        Op::LdStUnsigned | Op::LdStSimdUnsigned if !load => {
+            (u64::from(bits(word, 10, 12)) * single, single)
+        }
+        Op::LdStUnscaled | Op::LdStSimdUnscaled if !load => {
+            (sign_extend(bits(word, 12, 9), 9) as u64, single)
+        }
+        Op::LdStIndexed | Op::LdStSimdIndexed if !load => {
             let change = sign_extend(bits(word, 12, 9), 9) as u64;
             (if bit(word, 11) { change } else { 0 }, single)
         }
-        Op::LdStReg if !load => {
+        Op::LdStReg | Op::LdStSimdReg if !load => {
             let index = x(bits(word, 16, 5)).unwrap_or(0);
             let index = match bits(word, 13, 3) {
                 2 => index & 0xffff_ffff,
                 6 => index as i32 as u64,
                 _ => index,
             };
-            (index << if bit(word, 12) { bits(word, 30, 2) } else { 0 }, single)
+            (index << if bit(word, 12) { scale } else { 0 }, single)
         }
         Op::Pair if !bit(word, 22) => {
             let size = if bits(word, 30, 2) == 2 { 8 } else { 4 };
+            let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
+            (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
+        }
+        Op::PairSimd if !bit(word, 22) => {
+            let size = 4 << bits(word, 30, 2);
             let offset = (sign_extend(bits(word, 15, 7), 7) * size) as u64;
             (if bits(word, 23, 2) == 1 { 0 } else { offset }, 2 * size as u64)
         }
