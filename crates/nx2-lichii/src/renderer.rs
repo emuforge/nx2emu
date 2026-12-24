@@ -865,10 +865,6 @@ impl Renderer for VulkanRenderer {
         }
     }
 
-    fn gpu_written_image_ranges(&mut self, ranges: &[(DAddr, u64)]) -> Vec<(DAddr, u64)> {
-        self.inner().renderer.rasterizer.gpu_written_image_ranges(ranges)
-    }
-
     fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
         self.inner().renderer.rasterizer.has_pending_queries(addr, size)
     }
