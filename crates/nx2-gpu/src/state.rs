@@ -80,6 +80,9 @@ impl EngineState for State<'_> {
         let (place, left, _) = self.memory.find(self.space?, at)?;
         Some((place?, left))
     }
+    fn gap(&self, at: GpuVa) -> u64 {
+        self.space.map_or(u64::MAX - at.0, |space| self.memory.gap(space, at))
+    }
     fn page_kind(&self, at: GpuVa) -> u8 {
         self.space.and_then(|space| space.find(at)).map_or(0, |found| found.kind)
     }
