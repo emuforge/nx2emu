@@ -150,7 +150,9 @@ impl Game {
 
     /// Shows the new picture, if there is one, from the renderer's own buffer.
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        let shared = self.live.as_ref().ok_or(OFF)?.shared(self.notice.wants())?;
+        let live = self.live.as_ref().ok_or(OFF)?;
+        let wants = self.notice.wants(live.making().0);
+        let shared = live.shared(wants)?;
         if !shared.buffers.is_empty() {
             let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
                 id: buffer.id,
@@ -231,7 +233,7 @@ impl Console for Game {
         let live = self.live.as_ref().ok_or(OFF)?;
         if let Some(frame) = live.picture() {
             screen.pixels(frame.width, frame.height).copy_from_slice(&frame.rgba);
-            let pixels = self.notice.wants().then_some(frame.rgba);
+            let pixels = self.notice.wants(live.making().0).then_some(frame.rgba);
             self.came(frame.width, frame.height, pixels);
         } else {
             self.notify(screen);

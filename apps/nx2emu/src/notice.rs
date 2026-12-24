@@ -14,8 +14,8 @@ const FAINT: Color = [0x98, 0xa0, 0xa8, 0xff];
 
 /// How long the game's last picture stays as it is when programs are compiled and no other comes.
 const STILL: Duration = Duration::from_secs(2);
-/// Behind a pause of this length the next one is likely, and it needs the picture.
-const SLOW: Duration = Duration::from_millis(500);
+/// Programs are compiled in groups: for so long after one, each picture of the game is kept for the next pause.
+const GROUP: Duration = Duration::from_secs(5);
 /// A new number is drawn after this time at the soonest.
 const OFTEN: Duration = Duration::from_millis(250);
 
@@ -29,6 +29,8 @@ pub struct Notice {
     under: Option<((u32, u32), Vec<u8>)>,
     /// When it was drawn last, while it is there, and what it said.
     drawn: Option<(Instant, String)>,
+    /// How many programs there were, and when the last one came.
+    made: (u64, Instant),
     pixels: Vec<u8>,
 }
 
@@ -37,16 +39,28 @@ impl Notice {
     pub fn new(title: &str) -> Self {
         let title = title.to_owned();
         let start = Instant::now();
-        Self { title, start, last: None, under: None, drawn: None, pixels: Vec::new() }
+        Self {
+            title,
+            start,
+            last: None,
+            under: None,
+            drawn: None,
+            made: (0, start),
+            pixels: Vec::new(),
+        }
     }
 
     /// Whether the next picture of the game should come with its size and pixels.
-    pub fn wants(&self) -> bool {
-        self.wants_at(Instant::now())
+    /// `made` is as in [`Notice::look`].
+    pub fn wants(&mut self, made: u64) -> bool {
+        self.wants_at(Instant::now(), made)
     }
 
-    fn wants_at(&self, now: Instant) -> bool {
-        self.last.is_none_or(|last| now.duration_since(last) > SLOW)
+    fn wants_at(&mut self, now: Instant, made: u64) -> bool {
+        if self.made.0 != made {
+            self.made = (made, now);
+        }
+        now.duration_since(self.made.1) < GROUP
     }
 
     /// The game has a new picture.
@@ -129,18 +143,25 @@ mod tests {
         assert!(notice.look_at(at(910), 1, None).is_some());
         assert!(notice.look_at(at(920), 2, None).is_none(), "not that often");
         assert!(notice.look_at(at(2000), 2, None).is_some(), "the time goes on");
-        assert!(notice.wants_at(at(5000)), "the first can be needed");
-        notice.picture_at(at(5000), None);
-        assert!(!notice.wants_at(at(5100)));
         notice.picture_at(at(5100), None);
         assert!(notice.look_at(at(6000), 2, work).is_none(), "a short wait");
         assert!(notice.look_at(at(9000), 2, None).is_none(), "the game shows nothing new");
         assert_eq!(notice.look_at(at(9000), 2, work).unwrap().0, SIZE);
         assert!(notice.look_at(at(9500), 3, None).is_some(), "between two programs");
-        assert!(notice.wants_at(at(9600)), "it is slow now");
         notice.picture_at(at(9600), Some(((320, 180), vec![7; 320 * 180 * 4])));
         let (size, pixels) = notice.look_at(at(12_000), 4, work).unwrap();
         assert_eq!((size, pixels[0], pixels.len()), ((320, 180), 7, 320 * 180 * 4));
         assert_eq!(pixels[pixels.len() - 4..], BACK);
+    }
+
+    #[test]
+    fn a_picture_is_kept_while_programs_are_compiled() {
+        let mut notice = Notice::new("A game");
+        let start = notice.start;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(notice.wants_at(at(1000), 3));
+        assert!(notice.wants_at(at(5900), 3));
+        assert!(!notice.wants_at(at(6100), 3), "nothing was compiled for some time");
+        assert!(notice.wants_at(at(6200), 4));
     }
 }
