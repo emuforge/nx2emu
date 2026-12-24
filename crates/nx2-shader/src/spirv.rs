@@ -506,6 +506,8 @@ impl Writer<'_> {
         let instances = ops(Box::new(|op| matches!(op, Op::Attribute { place: INSTANCE, .. })));
         let queries =
             ops(Box::new(|op| matches!(op, Op::TextureSize { .. } | Op::TextureLevel { .. })));
+        let gathers = |op| matches!(op, Op::Sample { how: Sampling::Gather(_), .. });
+        let queries = queries || self.host.blurred_edges && ops(Box::new(gathers));
         let loads = ops(Box::new(|op| matches!(op, Op::ImageLoad { .. })));
         if loads && !self.host.formatless_reads {
             let text = "the host reads no image without its format";
@@ -1584,6 +1586,18 @@ impl Writer<'_> {
             for (at, part) in parts.iter_mut().enumerate() {
                 let code = if at < axes { op::Bitcast } else { op::ConvertUToF };
                 *part = self.emit(code, float, &[*part]);
+            }
+        }
+        // Four texels at the middle of one begin with it. After Lichii, a 512th of a texel makes sure of that.
+        let is_flat = matches!(kind, TextureKind::D2 | TextureKind::D2Array);
+        if self.host.blurred_edges && is_flat && matches!(how, Sampling::Gather(_)) {
+            let first = self.number(0);
+            for (at, part) in (0..).zip(&mut parts[..2]) {
+                let size = self.texture_size(number, at, first);
+                let size = self.emit(op::ConvertUToF, float, &[size]);
+                let little = self.global(op::Constant, &[float, (1.0f32 / 512.0).to_bits()]);
+                let little = self.emit(op::FDiv, float, &[little, size]);
+                *part = self.emit(op::FAdd, float, &[*part, little]);
             }
         }
         let axis = if is_texel { int } else { float };

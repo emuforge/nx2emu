@@ -18,6 +18,8 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 /// in `vkGetDeviceProcAddr` without a lock, and crashes when another thread destroys one meanwhile.
 static OPENING: Mutex<()> = Mutex::new(());
 
+/// The maker of cards that take a place between two texels as the console does.
+const NVIDIA: u32 = 0x10de;
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 /// The extensions for pictures that others show.
@@ -559,6 +561,7 @@ impl Card {
         let host = HostProfile {
             subgroup32: (lanes.min_subgroup_size..=lanes.max_subgroup_size).contains(&32)
                 && lanes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE),
+            blurred_edges: base.vendor_id != NVIDIA,
             // The renderer needs the feature.
             formatless_reads: true,
             denormals_kept: floats.shader_denorm_preserve_float32 != 0,
