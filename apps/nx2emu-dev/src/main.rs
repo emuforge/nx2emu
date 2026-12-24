@@ -32,9 +32,10 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:STEP]]
-                          [--no-validation] [--times] [--strict]
+                          [--no-validation] [--times] [--exact] [--strict]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
-                               With --times it only says when, and reads no picture. Take --no-validation with it";
+                               With --times it only says when, and reads no picture. Take --no-validation with it.
+                               With --exact no texture loses quality to take less memory";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -69,7 +70,7 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
-    let (mut validation, mut is_timed) = (true, false);
+    let (mut validation, mut is_timed, mut is_exact) = (true, false, false);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {
@@ -98,11 +99,17 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 is_timed = true;
                 rest
             }
+            ["--exact", rest @ ..] => {
+                is_exact = true;
+                rest
+            }
             _ => return Err(USAGE.into()),
         };
     }
     match folder {
-        Some(folder) => replay::frames(file, strict, folder, card, steps, [validation, is_timed]),
+        Some(folder) => {
+            replay::frames(file, strict, folder, card, steps, [validation, is_timed, is_exact])
+        }
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
     }

@@ -109,6 +109,15 @@ pub struct Report {
     pub waits: BTreeMap<String, (u64, Duration)>,
 }
 
+/// Bytes of the card's memory that images have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Images {
+    /// By the format that they have on the card: whole images, and those with memory only in parts.
+    pub formats: BTreeMap<String, [u64; 2]>,
+    /// The ten that have the most.
+    pub largest: Vec<(String, u64)>,
+}
+
 /// Counts something that began at `start`.
 fn count(made: &mut (u64, Duration), start: Instant) {
     made.0 += 1;
@@ -259,7 +268,8 @@ impl VulkanRenderer {
     /// The pictures, for whoever shows them on another thread.
     #[must_use]
     pub fn pictures(&self) -> Pictures {
-        Pictures(Arc::downgrade(&self.inner))
+        let gpu = Arc::downgrade(&lock(&self.inner).gpu);
+        Pictures { inner: Arc::downgrade(&self.inner), gpu }
     }
 
     /// How much of the card's memory is in use.
@@ -290,6 +300,12 @@ impl VulkanRenderer {
         let by = inner.recorder.waited_by.iter();
         let waits = by.map(|(place, &count)| (place.to_string(), count)).collect();
         Report { programs: inner.programs.counts(), made, given, waits, ..inner.report.clone() }
+    }
+
+    /// The card's memory that images have now.
+    #[must_use]
+    pub fn images(&self) -> Images {
+        lock(&self.inner).targets.images()
     }
 
     /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For
@@ -569,6 +585,7 @@ impl Inner {
             tiles: surface.tiles,
             low_stencil: surface.format == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, surface.format);
         let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
@@ -939,6 +956,7 @@ impl Inner {
             tiles,
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let bytes = shape.bytes();
         if !self.is_memory("a picture", at, bytes.end - bytes.start) {
@@ -1440,6 +1458,7 @@ impl Inner {
             tiles: texture.tiles,
             low_stencil: number == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, number);
         let most = if volume {

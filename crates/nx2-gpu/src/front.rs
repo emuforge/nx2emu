@@ -2,8 +2,10 @@
 //! does all of the work.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nx2_mem::PhysicalMemory;
@@ -12,6 +14,7 @@ use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
 use crate::counters::Counters;
 use crate::gpu::{Gpu, Shared, Work};
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
+use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
 
@@ -32,6 +35,8 @@ enum Job {
     After(u32, Call),
     Present(Present),
     Report(Sender<String>),
+    /// To have the thread look at [`FrontEnd::ending`].
+    End,
 }
 
 /// Calls a function at each refresh of the display.
@@ -77,8 +82,11 @@ impl Names {
     }
 }
 
-/// The graphics processor for the services. Its thread ends when it is dropped.
+/// The graphics processor for the services. Dropping it ends its thread and waits for that: what waits is not begun any
+/// more, but a program that the renderer compiles is done first.
 pub struct FrontEnd {
+    ending: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
     jobs: Sender<Job>,
     names: Mutex<Names>,
     counters: Arc<dyn Syncpoints>,
@@ -95,6 +103,7 @@ impl FrontEnd {
         renderer: Box<dyn Renderer>,
     ) -> Self {
         let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
+        let renderer = Queue::with_thread(renderer, physical.clone());
         let memory = Memory { physical, device: None };
         let worker = Worker {
             gpu: Gpu::new(memory, counters.clone(), renderer),
@@ -110,12 +119,21 @@ impl FrontEnd {
             until: 0,
             released: None,
         };
+        let ending = worker.gpu.shared.ending.clone();
         let (jobs, work) = channel();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("graphics".to_owned())
             .spawn(move || worker.run(&work))
             .expect("the system can start a thread");
-        Self { jobs, names: Mutex::default(), counters, clock, refresh: Refresh::default() }
+        Self {
+            ending,
+            thread: Some(thread),
+            jobs,
+            names: Mutex::default(),
+            counters,
+            clock,
+            refresh: Refresh::default(),
+        }
     }
 
     fn names(&self) -> MutexGuard<'_, Names> {
@@ -144,6 +162,19 @@ impl FrontEnd {
         let (send, report) = channel();
         self.send(Job::Report(send));
         report.recv().unwrap_or_else(|_| "the front end's thread has ended".into())
+    }
+}
+
+impl Drop for FrontEnd {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::Relaxed);
+        self.send(Job::End);
+        // A function that the thread itself calls can have been the last with this.
+        let other = |thread: &JoinHandle<()>| thread.thread().id() != std::thread::current().id();
+        if let Some(thread) = self.thread.take().filter(other) {
+            // A panic there was printed.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -282,6 +313,9 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.gpu.run();
+            if self.gpu.shared.ending.load(Ordering::Relaxed) {
+                break;
+            }
             self.settle();
             while self.show() {}
         }
@@ -318,7 +352,11 @@ impl Worker {
                 self.afters.push(After { space, last, then: Then::Call(f) });
             }
             Job::Present(present) => self.presents.push_back(present),
-            Job::Report(to) => _ = to.send(self.report()),
+            Job::Report(to) => {
+                shared.catch_up();
+                _ = to.send(self.report());
+            }
+            Job::End => {}
         }
     }
 
@@ -593,5 +631,19 @@ mod tests {
         assert_eq!(order, [(1, "shown"), (0, "released"), (2, "shown"), (1, "released")]);
         drop(gpu);
         assert_eq!(next(), (2, "released"));
+    }
+
+    #[test]
+    fn turning_it_off_waits_for_the_thread_and_not_for_the_lists() {
+        let (gpu, memory, _, channel) = machine();
+        let entries = [
+            put(&memory, 0, &semaphore(VALUES, 5, REACHED)),
+            put(&memory, 0x100, &semaphore(VALUES + 4, 1, RELEASE)),
+        ];
+        gpu.submit(channel, &entries, &[], &[]).unwrap();
+        let syncpoints = gpu.syncpoints();
+        drop(gpu);
+        assert_eq!(Arc::strong_count(&syncpoints), 1, "the thread has the others");
+        assert_eq!(memory.read::<u32>(PAddr(0x1004)), 0);
     }
 }

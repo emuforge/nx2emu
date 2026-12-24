@@ -959,6 +959,51 @@ fn an_image_that_has_little_memory_takes_little_on_the_card() {
 }
 
 #[test]
+fn indices_can_be_in_several_pieces_of_memory() {
+    const FAR: u64 = 0x4000_0000;
+    // The first two of the four are in one piece.
+    const PLACES: [u64; 2] = [0x30_0000, 0x34_0000];
+    each_card(&[], |bench| {
+        for (format, bytes) in
+            [(IndexFormat::U8, 1), (IndexFormat::U16, 2), (IndexFormat::U32, 4_usize)]
+        {
+            let half = bytes as u64 * 2;
+            let mut state = drawing(&bench.guest);
+            state.1 = vec![[FAR, PLACES[0], half], [FAR + half, PLACES[1], half]];
+            state.set(0x17c8, ((VA + FAR) >> 32) as u32).set(0x17cc, (VA + FAR) as u32);
+            state.set(0x17d0, ((VA + FAR) >> 32) as u32).set(0x17d4, (VA + FAR) as u32 + 0xffff);
+            bench.guest.copy_in(PAddr(CONSTANTS + 0x10), &bytes_of(&[1.0, 0.0, 0.0, 1.0]));
+            for (size, base) in [(16, 0_u32), (32, 4), (48, 1)] {
+                let corners = bytes_of(&corners([0, 0, size, size], 0.0).concat());
+                bench.renderer.inline_write(PAddr(VERTICES + u64::from(base) * 16), &corners);
+                let list: Vec<u8> = (base..base + 4)
+                    .flat_map(|index| index.to_le_bytes()[..bytes].to_vec())
+                    .collect();
+                bench.renderer.inline_write(PAddr(PLACES[0]), &list[..bytes * 2]);
+                bench.renderer.inline_write(PAddr(PLACES[1]), &list[bytes * 2..]);
+                let kind = DrawKind::Indexed { first: 0, count: 4, base_vertex: 0, format };
+                let draw = Draw {
+                    kind,
+                    topology: 7,
+                    first_instance: 0,
+                    instances: 1,
+                    inline_indices: &[],
+                };
+                bench.renderer.draw(&mut state, &draw);
+            }
+            let seen = bench.target(COLOURS, 0, COLOUR);
+            for (at, pixel) in seen.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (at as u32 % SIZE[0], at as u32 / SIZE[0]);
+                let expected = if x < 48 && y < 48 { [255, 0, 0, 255] } else { [0; 4] };
+                assert_eq!(*pixel, expected, "{format:?} {x}, {y}");
+            }
+            let report = bench.renderer.report();
+            assert!(report.left_out.is_empty(), "{report:?}");
+        }
+    });
+}
+
+#[test]
 fn vertices_can_be_in_several_pieces_of_memory() {
     // The first three corners are in one piece, the last is in another, and behind it is nothing.
     const FAR: u64 = 0x4000_0000;

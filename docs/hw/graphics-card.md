@@ -149,10 +149,11 @@ reading.
 - **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
   that have the guest's and are not all zeros. The rest reads as zeros. A card that does not promise that has one block of zeros
   for all of them. Where the card cannot have such an image, all of it gets memory, or reads as zeros when it is too large.
-- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. From 64 MiB of pixels on, a second program makes
-  BC3 of them, which takes a quarter and has colours of 5, 6 and 5 bits with two more between. The 64 MiB are a guess. Lichii does
-  the same with all ASTC on cards with less than 20 GiB. The decoder is Lichii's with two corrections, for weights of 4 and 5 bits
-  and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. The decoder is Lichii's with two corrections, for
+  weights of 4 and 5 bits and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **ASTC that takes much** becomes BC7, which takes a quarter: from 1 MiB of pixels in the first level on, a guess. The program for
+  that is our own. It writes mode 6 only, two ends with 16 steps between them, so blocks with more than two colours lose most.
+  Lichii makes BC3 of all ASTC on cards with less than 20 GiB. `replay --exact` keeps the pixels.
 - **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
   oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
 
@@ -170,10 +171,11 @@ The references are Lichii's replays without the two filters that it puts over pi
 | A race of Mario Kart World | not run | 0 of 30 are the same |
 
 - The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
-- In the loading map a colour's part differs by 2.5 of 255 on average. Nearly all of it is ASTC, which Lichii packs again as BC3, and
-  we do only from 64 MiB on. With all of it packed, and with Lichii's decoder without our two corrections, 98% of the pixels are the same and
-  the average is 0.03. The rest is not explained.
-- In the race a colour's part differs by 2.9 to 3.7 of 255 on average in the four pictures measured. Packing all ASTC as Lichii does takes about 0.6 off.
+- In the loading map a colour's part differs by 2.3 of 255 on average. Nearly all of it is ASTC, which Lichii packs again as BC3 and
+  we as BC7. With all of it packed as BC3, and with Lichii's decoder without our two corrections, 98% of the pixels are the same and
+  the average is 0.03. The rest is not explained. From the pixels that ASTC has without packing, BC7 is 1.1 away and BC3 2.4.
+- In the race a colour's part differs by 3.3 of 255 on average over the 30 pictures. How much of it is ASTC is not known: its exact
+  pixels do not fit in the A750's memory. One draw with a mesh program is left out in each picture.
 - **Lichii's pictures of the race are no reference for baked light on a card of 8 GB.** Its log says that it leaves out the BC6H array of
   8192 x 8192 x 68 for want of memory, and keeps only levels 4 and up of the two ASTC arrays beside it. We draw all three. The parts of the road that use them are
   darker in Lichii's picture, with a step in brightness at an edge between two parts, where ours has none.
@@ -182,7 +184,8 @@ The references are Lichii's replays without the two filters that it puts over pi
 
 Each of these has a line in the log when it is first needed.
 
-- Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
+- Mesh programs with textures on Intel's cards with Mesa before 25.1, or with points whose pixel program reads the place inside of them, on Intel's cards with any Mesa.
+- Tessellation, geometry programs, and queries other than payloads and the time.
 - Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
   Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
 - A draw that writes a target which it also uses as an image without a sampler, or one with holes.

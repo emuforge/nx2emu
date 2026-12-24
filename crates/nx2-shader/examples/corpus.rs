@@ -6,7 +6,7 @@
 //! with the program. Each program counts once for each stage and content. Modules go to `spirv-val`, when it is there, and
 //! to FOLDER, which has to be outside of the repository, as they come from a game.
 //! The name of a module has the program's address, and `list.txt` has for each the instructions read, the nanoseconds, and the lanes
-//! that its subgroups need, or 0. `--by-address` is `HostProfile::meshes_by_address`.
+//! that its subgroups need, or 0. A `.txt` file has what each binding is, and `.bankN` files have the constant buffers. `--by-address` is `HostProfile::meshes_by_address`.
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
@@ -25,7 +25,8 @@ use nx2_gpu::{
 };
 use nx2_mem::PhysicalMemory;
 use nx2_shader::{
-    ComputeSizes, Environment, Error, HostProfile, Stage, TexelKind, TextureKind, isa, translate,
+    ComputeSizes, Environment, Error, HostProfile, Resource, Stage, TexelKind, TextureKind, isa,
+    translate,
 };
 use nx2_types::{Fence, GpuVa, PAddr};
 
@@ -273,6 +274,19 @@ impl Corpus {
                     made.spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
                 let name = format!("{stage:?}-{at:x}-{content:016x}");
                 std::fs::write(folder.join(format!("{name}.spv")), bytes)
+                    .map_err(|why| why.to_string())?;
+                // What each binding is, and what its constant buffers have now.
+                let mut lines = String::new();
+                for resource in &made.resources {
+                    lines += &format!("{resource:?}\n");
+                    let Resource::ConstantBuffer { bank, size } = *resource else { continue };
+                    let words = (0..size.div_ceil(4)).map(|at| state.constant(bank, at * 4));
+                    let bytes: Vec<u8> =
+                        words.flat_map(|word| word.unwrap_or(0).to_le_bytes()).collect();
+                    std::fs::write(folder.join(format!("{name}.bank{bank}")), bytes)
+                        .map_err(|why| why.to_string())?;
+                }
+                std::fs::write(folder.join(format!("{name}.txt")), lines)
                     .map_err(|why| why.to_string())?;
                 let lanes = u32::from(made.needs_subgroup32) * 32;
                 let row = format!("{name} {instructions} {} {lanes}\n", time.as_nanos());

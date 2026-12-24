@@ -387,7 +387,7 @@ impl Programs {
         }
         let (kind, set, _) = stages(stage);
         let mut notes = Notes { asking, at, program, header, answers: Vec::new() };
-        let start = Instant::now();
+        let (start, _making) = (Instant::now(), gpu.making.begin());
         let host = match &gpu.meshes {
             Some((_, limits)) if is_mesh => &limits.host,
             _ => &gpu.host,
