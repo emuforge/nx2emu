@@ -42,19 +42,58 @@ pub static AXES: [Axis; 4] = [
 
 /// The settings, by their places.
 pub(crate) mod setting {
-    pub const DOCKED: usize = 0;
+    pub const RESOLUTION: usize = 0;
+    pub const DOCKED: usize = 1;
+    pub const FPS_LIMIT: usize = 2;
+    pub const ANISOTROPY: usize = 3;
+    pub const TEXTURE_COMPRESSION: usize = 4;
+    pub const MEMORY_USE: usize = 5;
+    pub const ASYNCHRONOUS_SHADERS: usize = 6;
 }
 
-static SETTINGS: [Setting; 1] = [Setting {
-    name: "docked",
-    label: "Console in its dock",
-    values: Values::Toggle,
-    default: 1,
-    at_reset: false,
-    on_controls: false,
-    excludes: "",
-    per_game: true,
-}];
+/// The choices of the FPS limit, as numbers. 0 is no limit.
+pub(crate) const FPS_LIMITS: [u32; 4] = [0, 30, 40, 60];
+
+/// A setting of the graphics card, for all games. The renderer reads it when a game is opened.
+const fn card(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
+    Setting {
+        name,
+        label,
+        values,
+        default,
+        at_reset: true,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    }
+}
+
+/// A setting of one game, which changes while it runs.
+const fn game(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
+    Setting { at_reset: false, per_game: true, ..card(name, label, values, default) }
+}
+
+/// By the places in [`setting`]. The choices are in the order of `nx2_core`'s lists.
+static SETTINGS: [Setting; 7] = [
+    // forge-app shows a setting of this name first.
+    card(
+        "render_scale",
+        "Resolution",
+        Values::Choice(&["1/2", "3/4", "Native", "1.5x", "2x", "3x", "4x"]),
+        2,
+    ),
+    game("docked", "Console in its dock", Values::Toggle, 1),
+    game("fps_limit", "FPS limit", Values::Choice(&["Off", "30", "40", "60"]), 0),
+    card(
+        "anisotropy",
+        "Anisotropic filter",
+        Values::Choice(&["Automatic", "Game", "2x", "4x", "8x", "16x"]),
+        0,
+    ),
+    card("texture_compression", "Texture compression", Values::Choice(&["Off", "BC3", "BC1"]), 1),
+    card("memory_use", "Graphics memory", Values::Choice(&["Normal", "High"]), 0),
+    card("async_shaders", "Don't wait for shaders", Values::Toggle, 1),
+];
 
 const HELP: &str = "\
 Games are .nx and .nup files. Saved games are in the data folder (saves/), for all titles.
