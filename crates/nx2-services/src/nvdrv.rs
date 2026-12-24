@@ -318,8 +318,12 @@ fn processor(gpu: &dyn GpuPort, ioctl: u16, data: &mut Data) -> Said {
         CHARACTERISTICS => {
             let words = characteristics();
             data.put_extra(&words);
-            // Its size, and an address that must not be 0.
-            data.put(0, &[words.len() as u32 * 4, 0, 1, 0])
+            // Its size, and an address that must not be 0. A game leaves room for the block behind them, too. Lichii puts only
+            // the older console's part there, and zeros.
+            let mut all = vec![words.len() as u32 * 4, 0, 1, 0];
+            all.extend(&words[..0x28]);
+            all.resize((data.parameters.len() / 4).max(4), 0);
+            data.put(0, &all)
         }
         UNITS => data.word(0).and_then(|size| {
             let mask = if size == 0 { data.word(16)? } else { 3 };
@@ -505,6 +509,11 @@ mod tests {
         assert_eq!((all[20], all[21]), (0x0440_0155, 0x1f0c));
         assert_eq!((all[36], all[37]), (0x3130_6167, 0x66));
         assert_eq!(all[45..], [64, 3, 7, 0, 0, 0, 0]);
+
+        // The recorded game has room for the block in the parameters as well.
+        let (result, inside, again) = send(d, kernel, (1, 0xc0e0_4705), &[0xd0; 0x38], 0xd0);
+        assert_eq!((result, &inside[..4], again), (0, &[0xd0, 0, 1, 0][..], all.clone()));
+        assert_eq!((&inside[4..0x2c], &inside[0x2c..]), (&all[..0x28], &[0; 12][..]));
 
         let (result, _, engines) = send(d, kernel, (1, 0xc010_471f), &[0x20, 0, 0, 0], 0x40);
         assert_eq!((result, &engines[..9]), (0, &[0, 0, 0, 0, 2, 0, 1, 0, 0][..]));
