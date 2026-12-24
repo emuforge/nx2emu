@@ -105,7 +105,13 @@ impl Machine {
         let what = match exit {
             Exit::Svc(number) => return self.system_call(core, id, number),
             Exit::Preempted => return self.interrupted(core, id),
-            Exit::MemoryFault(fault) => format!("{:?} at {:#x}", fault.kind, fault.address.0),
+            Exit::MemoryFault(fault) => {
+                let tagged = self.process.memory.space.tagged(fault);
+                let hint =
+                    tagged.map(|at| format!(" (mapped at {:#x} without its top byte)", at.0));
+                let hint = hint.unwrap_or_default();
+                format!("{:?} at {:#x}{hint}", fault.kind, fault.address.0)
+            }
             Exit::Undefined(word) => format!("instruction {word:08x}"),
             Exit::Breakpoint(number) => format!("breakpoint {number:#x}"),
         };

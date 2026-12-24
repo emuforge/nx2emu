@@ -17,7 +17,7 @@ use nx2_services::Console;
 use nx2_types::{COUNTER_HZ, Clock};
 
 pub use nx2_formats::{OpenError, Title, open, verify};
-pub use nx2_kernel::{Stopped, Trace};
+pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 
 /// How a machine is started.
 #[derive(Default)]
@@ -28,6 +28,8 @@ pub struct Options {
     pub trace: Option<Trace>,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
+    /// Makes the processor's cores. Without it, they are the interpreter.
+    pub cpu: Option<CpuFactory>,
 }
 
 /// A console with a game in it.
@@ -71,7 +73,9 @@ impl Machine {
         });
         let mut kernel = Kernel::new(Config {
             memory,
-            cpu: Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
+            cpu: options.cpu.unwrap_or_else(|| {
+                Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock)))
+            }),
             services: Box::new(services),
             clock,
             strict: options.strict,

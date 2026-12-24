@@ -164,6 +164,8 @@ impl Cpu for Interpreter {
             if let Err(fault) = self.space.fetch(VAddr(thread.pc), &mut word) {
                 return Exit::MemoryFault(fault);
             }
+            #[cfg(feature = "observe")]
+            crate::observe::call(&self.space, thread, u32::from_le_bytes(word));
             match self.step(thread, u32::from_le_bytes(word)) {
                 Ok(next) => thread.pc = next,
                 Err(exit) => return exit,
