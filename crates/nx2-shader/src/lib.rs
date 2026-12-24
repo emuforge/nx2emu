@@ -114,6 +114,14 @@ pub trait Environment {
     fn attribute(&mut self, _location: u32) -> TexelKind {
         TexelKind::Float
     }
+    /// Whether the vertex attribute at a location is read from a buffer. One that is not is 0, 0, 0 and 1. After Lichii.
+    fn has_attribute(&mut self, _location: u32) -> bool {
+        true
+    }
+    /// For a pixel program: depth and stencil are tested, and written, before it runs, whatever it does.
+    fn tests_early(&self) -> bool {
+        false
+    }
     /// What the colour target at an index holds, for the same reason.
     fn target(&mut self, _index: u32) -> TexelKind {
         TexelKind::Float
