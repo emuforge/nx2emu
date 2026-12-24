@@ -963,19 +963,21 @@ macro_rules! create {
 }
 
 impl Device {
-    pub fn create(
+    /// # Safety
+    /// `next` is null or the head of a chain that may extend `vk::DeviceCreateInfo` and lives through the call.
+    pub unsafe fn create(
         physical_device: vk::PhysicalDevice,
         queues_ci: &[vk::DeviceQueueCreateInfo<'_>],
         enabled_extensions: &[&CStr],
-        next: &mut vk::PhysicalDeviceFeatures2<'_>,
+        next: *const std::ffi::c_void,
         dispatch: &'static InstanceDispatch,
     ) -> VkResult<Self> {
         let names: Vec<_> = enabled_extensions.iter().map(|name| name.as_ptr()).collect();
         let mut ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(queues_ci)
             .enabled_extension_names(&names);
-        ci.p_next = std::ptr::from_mut(next).cast();
-        // SAFETY: the chain, the names and the queues live through the call.
+        ci.p_next = next;
+        // SAFETY: the names and the queues live through the call, and so does the chain.
         let device = unsafe { dispatch.instance.create_device(physical_device, &ci, None) }?;
         Ok(Self { dld: Box::leak(Box::new(load(dispatch, device))) })
     }
