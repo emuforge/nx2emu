@@ -18,7 +18,9 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                runs it without a picture. A trace holds the game's own messages. Without
                                --no-drawing it ends at the first command list for the graphics processor
      nx2emu-dev replay TRACE [--strict]
-                               runs recorded graphics work (.lxtrace) and counts what is in it";
+                               runs recorded graphics work (.lxtrace) and counts what is in it
+     nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--strict]
+                               draws it and writes each picture that is shown as a PNG";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -26,8 +28,7 @@ fn main() -> ExitCode {
     let result = match arguments[..] {
         ["mount", file] => mount(Path::new(file)),
         ["boot", file, ref options @ ..] => boot(Path::new(file), options),
-        ["replay", file] => replay::replay(Path::new(file), false),
-        ["replay", file, "--strict"] => replay::replay(Path::new(file), true),
+        ["replay", file, ref options @ ..] => run_replay(Path::new(file), options),
         ["verify", file] => nx2_core::verify(Path::new(file))
             .map(|()| println!("every checksum is right"))
             .map_err(|why| why.to_string()),
@@ -50,6 +51,32 @@ fn mount(file: &Path) -> Result<(), String> {
         println!("exefs/{path}: {} bytes", file.size());
     }
     Ok(())
+}
+
+fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
+    let (mut strict, mut folder, mut card) = (false, None, None);
+    while !options.is_empty() {
+        options = match options {
+            ["--strict", rest @ ..] => {
+                strict = true;
+                rest
+            }
+            ["--frames", name, rest @ ..] => {
+                folder = Some(Path::new(*name));
+                rest
+            }
+            ["--card", name, rest @ ..] => {
+                card = Some(*name);
+                rest
+            }
+            _ => return Err(USAGE.into()),
+        };
+    }
+    match folder {
+        Some(folder) => replay::frames(file, strict, folder, card),
+        None if card.is_none() => replay::replay(file, strict),
+        None => Err(USAGE.into()),
+    }
 }
 
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
