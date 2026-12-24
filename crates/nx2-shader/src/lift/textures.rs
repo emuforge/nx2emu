@@ -240,7 +240,8 @@ impl Lift {
         for component in components {
             let is_kept = component == 1;
             let level = self.emit(Op::TextureLevel { texture, is_kept }, &arguments);
-            let steps = self.with(Op::FloatMul { flush: false }, level, 256.0_f32.to_bits());
+            let whole = self.number(256.0_f32.to_bits());
+            let steps = self.follow(Op::FloatMul { flush: false }, &[level, whole]);
             let steps = self.emit(Op::ToInteger { signed: !is_kept }, &[steps]);
             values.push(self.with(Op::And, steps, 0xffff));
         }

@@ -1563,6 +1563,64 @@ fn lanes_together() {
     });
 }
 
+/// Lanes that end while others still wait for each other in a loop.
+#[test]
+fn lanes_that_end_early() {
+    compare_all(rounds(24), seed(4500), |random| {
+        let mut text = START.to_string();
+        for at in 20..36 {
+            let _ = writeln!(text, "MOV R{at}, {at:#x}, lanes=0xf");
+        }
+        // How often: by the lane, by eight lanes together, or both.
+        let (by_lane, by_eight) = (random.pick(&[0_u32, 1, 3]), random.pick(&[0_u32, 1, 3]));
+        let (factor, other) = (random.word() | 1, random.below(32));
+        let _ = write!(
+            text,
+            "LOP3 R40, PT, R4, {by_lane:#x}, RZ, 0xc0, !PT
+            SHF.R.U32.HI R41, RZ, 0x3, R0
+            IMAD.U32 R41, PT, R41, {factor:#x}, RZ, !PT
+            LOP3 R41, PT, R41, {by_eight:#x}, RZ, 0xc0, !PT
+            IADD3 R40, PT, PT, R40, R41, RZ, !PT, !PT
+            MOV R41, RZ, lanes=0xf
+            STS.B32 R1, 0x0, R4
+            LOOP:
+            ISETP.U32.AND.LT P0, PT, R41, R40, PT, PT
+            @!P0 BRA %DONE, PT
+            BAR.SYNC
+            LOP3 R42, PT, R1, {:#x}, RZ, 0x3c, !PT
+            LDS.B32 R43, R42, 0x0
+            IADD3 R20, PT, PT, R20, R43, R41, !PT, !PT
+            BAR.SYNC
+            STS.B32 R1, 0x0, R20
+            IADD3 R41, PT, PT, R41, 0x1, RZ, !PT, !PT
+            BRA %LOOP, PT
+            DONE:\n",
+            other * 64,
+        );
+        text += STORE;
+        let world = World::new(program(&text), || random.word());
+        // The same in Rust: in each turn the lanes that run read what the others had at its start.
+        let mut shared: Vec<u32> = (0..LANES).map(|lane| world.input[lane * 16]).collect();
+        let mut sums = [20_u32; LANES];
+        let turns: Vec<u32> = (0..LANES as u32)
+            .map(|lane| {
+                (shared[lane as usize] & by_lane) + ((lane >> 3).wrapping_mul(factor) & by_eight)
+            })
+            .collect();
+        for turn in 0..=6 {
+            let before = shared.clone();
+            for lane in (0..LANES).filter(|&lane| turn < turns[lane]) {
+                let read = before[lane ^ other as usize];
+                sums[lane] = sums[lane].wrapping_add(read).wrapping_add(turn);
+                shared[lane] = sums[lane];
+            }
+        }
+        let found = evaluate(&world);
+        assert!((0..LANES).all(|lane| found[lane * 16] == sums[lane]), "{text}");
+        (text, world)
+    });
+}
+
 /// Functions that call each other, and a table of targets in the constant buffer.
 #[test]
 fn calls_and_tables() {

@@ -5,7 +5,8 @@
 //! Nothing is drawn. Constants, textures, vertex formats and targets are what the state has at the first draw or launch
 //! with the program. Each program counts once for each stage and content. Modules go to `spirv-val`, when it is there, and
 //! to FOLDER, which has to be outside of the repository, as they come from a game.
-//! `--by-address` is `HostProfile::meshes_by_address`.
+//! The name of a module has the program's address, and `list.txt` has for each the instructions read, the nanoseconds, and the lanes
+//! that its subgroups need, or 0. `--by-address` is `HostProfile::meshes_by_address`.
 #![forbid(unsafe_code)]
 
 use std::collections::hash_map::DefaultHasher;
@@ -252,8 +253,14 @@ impl Corpus {
             meshes_by_address: self.by_address,
             ..HostProfile::default()
         };
+        // Stages of one pipeline have different sets.
+        let set = match stage {
+            Stage::Fragment => 2,
+            Stage::Mesh => 1,
+            _ => 0,
+        };
         let before = Instant::now();
-        let result = translate(stage, 0, &mut state, &host);
+        let result = translate(stage, set, &mut state, &host);
         let time = before.elapsed();
         let instructions = state.read.iter().map(|&(at, _)| at).collect::<HashSet<_>>().len();
         let content = hash(&(stage, header, &state.read));
@@ -264,8 +271,14 @@ impl Corpus {
             if let Some(folder) = &self.folder {
                 let bytes: Vec<u8> =
                     made.spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
-                let path = folder.join(format!("{stage:?}-{content:016x}.spv"));
-                std::fs::write(path, bytes).map_err(|why| why.to_string())?;
+                let name = format!("{stage:?}-{at:x}-{content:016x}");
+                std::fs::write(folder.join(format!("{name}.spv")), bytes)
+                    .map_err(|why| why.to_string())?;
+                let lanes = u32::from(made.needs_subgroup32) * 32;
+                let row = format!("{name} {instructions} {} {lanes}\n", time.as_nanos());
+                let list = File::options().create(true).append(true).open(folder.join("list.txt"));
+                list.and_then(|mut list| list.write_all(row.as_bytes()))
+                    .map_err(|why| why.to_string())?;
             }
             validate(&made.spirv).map(|()| made.spirv.len())
         });

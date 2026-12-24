@@ -3,6 +3,7 @@
 //! A value that another block uses goes through a variable of the function, and so does a phi. Structured control flow
 //! does not keep which block dominates which, and every driver turns variables into values again.
 
+use crate::denormals::Denormals;
 use crate::eval::edge;
 use crate::ir::{
     Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Reduction, Rounding,
@@ -109,6 +110,7 @@ mod op {
     pub const MemoryBarrier: u16 = 225;
     pub const ImageTexelPointer: u16 = 60;
     pub const AtomicLoad: u16 = 227;
+    pub const AtomicStore: u16 = 228;
     pub const AtomicExchange: u16 = 229;
     pub const AtomicCompareExchange: u16 = 230;
     pub const AtomicIAdd: u16 = 234;
@@ -248,6 +250,9 @@ struct Writer<'a> {
     reads_primitives: bool,
     /// Flush denormals with integer instructions, as the module's mode does not do it.
     flush_by_hand: bool,
+    denormals: Denormals,
+    /// The number of the last meeting that a lane with more to do came to, and how often this one has met the others.
+    meetings: Option<[Id; 2]>,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -354,6 +359,8 @@ pub fn write(
         leaving: 0,
         reads_primitives: !kinds.of_primitives.is_empty(),
         flush_by_hand: false,
+        denormals: Denormals::new(program, stage),
+        meetings: None,
     };
     writer.module()
 }
@@ -461,7 +468,7 @@ impl Writer<'_> {
         let is_mesh = matches!(self.stage, Stage::Task | Stage::Mesh);
         let counts_lanes =
             ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
-        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Fence { .. })));
+        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
         if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
             let text = "the program looks into a convergence barrier";
             return Err(Error::Other(text.into()));
@@ -501,6 +508,9 @@ impl Writer<'_> {
         self.start(entry);
         self.declare_variables();
         self.early_at = self.code.len();
+        if ops(Box::new(|op| op == Op::Meet)) {
+            self.declare_meetings();
+        }
 
         let mut unstructured_blocks = 0;
         if let Some(nodes) = structure(self.program) {
@@ -579,8 +589,46 @@ impl Writer<'_> {
         })
     }
 
-    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree and
-    /// the floats have to be exact, or the host has no such mode, flushing is done by hand.
+    /// Waits for the whole workgroup. Acquires and releases, for buffers and shared memory.
+    fn wait(&mut self) {
+        let (workgroup, how) = (self.number(2), self.number(0x148));
+        self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+    }
+
+    fn declare_meetings(&mut self) {
+        let (int, zero) = (self.int(), self.number(0));
+        let [last, own] = [WORKGROUP, PRIVATE].map(|class| {
+            let kind = self.pointer(class, int);
+            let variable = self.id();
+            put(&mut self.globals, op::Variable, &[kind, variable, class]);
+            variable
+        });
+        self.meetings = Some([last, own]);
+        let (workgroup, relaxed) = (self.number(2), zero);
+        self.plain(op::Store, &[own, zero]);
+        self.plain(op::AtomicStore, &[last, workgroup, relaxed, zero]);
+        self.wait();
+    }
+
+    /// Waits for the whole workgroup, and says whether one of its lanes has more to do. Those write the meeting's number before
+    /// they wait. Behind it there is that number or, from lanes that are faster, a later one, and an earlier one if there are none.
+    fn meet(&mut self, more: Id) -> Id {
+        let [last, own] = self.meetings.expect("it was declared");
+        let (int, zero, one, workgroup) =
+            (self.int(), self.number(0), self.number(1), self.number(2));
+        let before = self.emit(op::Load, int, &[own]);
+        let number = self.on_ints(op::IAdd, &[before, one]);
+        self.plain(op::Store, &[own, number]);
+        let said = self.on_ints(op::Select, &[more, number, zero]);
+        self.emit(op::AtomicUMax, int, &[last, workgroup, zero, said]);
+        self.wait();
+        let last = self.emit(op::AtomicLoad, int, &[last, workgroup, zero]);
+        let nobody = self.on_truths(op::ULessThan, &[last, number]);
+        self.on_truths(op::LogicalNot, &[nobody])
+    }
+
+    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree,
+    /// somebody can see it and the floats have to be exact, or the host has no such mode, flushing is done by hand.
     fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 6]) {
         let [counts_lanes, demotes, quads, depth, instances, queries] = uses;
         let mut capabilities = vec![1];
@@ -631,8 +679,12 @@ impl Writer<'_> {
             capabilities.extend([61, 62, 63, 64, 65]);
         }
         let mut modes: Vec<Vec<u32>> = Vec::new();
-        let only_flushes =
-            flushes.contains(&true) && !(self.host.exact_floats && flushes.contains(&false));
+        let program = self.program;
+        let mut values = program.blocks.iter().flat_map(|block| &block.instructions);
+        let all_may_flush = values.all(|&value| {
+            program.op(value).flushes() != Some(false) || self.denormals.may_flush(program, value)
+        });
+        let only_flushes = flushes.contains(&true) && (all_may_flush || !self.host.exact_floats);
         if only_flushes && self.host.denormals_flushed {
             capabilities.push(4465);
             modes.push(vec![4460, 32]);
@@ -1033,7 +1085,7 @@ impl Writer<'_> {
         let mut ids = Vec::new();
         for &argument in self.program.arguments(value) {
             let mut bits = self.value(argument);
-            if flush {
+            if flush && !self.denormals.never(argument) {
                 bits = self.flushed(bits);
             }
             ids.push(self.emit(op::Bitcast, float, &[bits]));
@@ -1201,11 +1253,10 @@ impl Writer<'_> {
             Op::Store { space, bytes } => self.store(value, space, bytes, &x),
             Op::Atomic { space, atomic } => self.atomic(value, space, atomic, &x),
             Op::Barrier => {
-                // Both sides of it: acquire and release, for buffers and shared memory.
-                let (workgroup, how) = (self.number(2), self.number(0x148));
-                self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+                self.wait();
                 0
             }
+            Op::Meet => self.meet(x[0]),
             Op::Fence { workgroup } => {
                 let (scope, how) = (self.number(if workgroup { 2 } else { 1 }), self.number(0x948));
                 self.plain(op::MemoryBarrier, &[scope, how]);

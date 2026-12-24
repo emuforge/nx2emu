@@ -4,10 +4,12 @@
 //! What a program needs from its surroundings it asks an [`Environment`], whose answers are part of the cache's key.
 #![forbid(unsafe_code)]
 
+mod denormals;
 pub mod eval;
 pub mod ir;
 pub mod isa;
 pub mod lift;
+mod meeting;
 mod pointers;
 mod spirv;
 mod structure;
