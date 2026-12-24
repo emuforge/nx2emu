@@ -109,7 +109,7 @@ The first byte of a Huffman tree can say 127 bytes at most. A tree close to that
 
 ## Fixtures
 
-`crates/nx2-formats/tests/fixtures/zbic/` has made-up data, and nothing of a game:
+`crates/nx2-formats/tests/zbic/` has made-up data, and nothing of a game:
 
 - `NAME.zbic` and `NAME.zst`: the same data, packed both ways. `raw` has only stored data, `mixed` has several blocks, and
   `checksum` has the frame's checksum.
