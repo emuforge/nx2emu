@@ -5,7 +5,7 @@ mod programs;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext};
+use nx2_cpu::{Cpu, Exit, Interpreter, ThreadContext};
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAddr, VAddr};
 
@@ -146,7 +146,8 @@ fn recompiler(test: impl FnOnce(&(dyn Fn(AddressSpace) -> Box<dyn Cpu> + Sync)))
     test(&|space| jit.core(&space, Arc::new(Still)));
     let counts = jit.counts();
     println!("{counts}");
-    let translated = [Op::LdStUnsigned, Op::Ldar, Op::Stlr, Op::Cbz];
+    let translated =
+        [nx2_cpu::Op::LdStUnsigned, nx2_cpu::Op::Ldar, nx2_cpu::Op::Stlr, nx2_cpu::Op::Cbz];
     assert!(
         counts.blocks() > 0 && counts.interpreted().iter().all(|(op, _)| !translated.contains(op))
     );

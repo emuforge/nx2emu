@@ -38,7 +38,8 @@ fn at(pc: u64) -> ThreadContext {
 
 #[test]
 fn made_blocks_do_the_same_as_in_the_interpreter() {
-    let sums = made::compare(&jit(), &made::made(4000));
+    let mut sums = made::Sums::default();
+    made::compare(&jit(), &made::made(1, 4000), &mut sums);
     assert!(sums.wrong.is_empty(), "{sums}");
 }
 
@@ -145,14 +146,18 @@ fn six_cores_see_changed_code() {
         let mut cpu = jit.core(&space, Arc::new(Still));
         for n in 1..2000 {
             write(&space, 0x100, &[function(n)]);
+            let before = jit.counts().blocks();
             let mut t = at(CODE + 0x200);
             t.x[0] = CODE + 0x100;
             assert_eq!(cpu.run(&mut t, 9), Exit::Breakpoint(0));
             space.write(VAddr(DATA), u64::from(n)).unwrap();
+            // Until a core runs the new one, which has to be made for that.
+            while jit.counts().blocks() == before {
+                std::thread::yield_now();
+            }
         }
         stop.store(true, Ordering::Relaxed);
     });
-    assert!(jit.counts().blocks() > 2000);
 }
 
 #[test]

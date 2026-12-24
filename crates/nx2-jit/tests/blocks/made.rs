@@ -88,11 +88,11 @@ const ENDS: [Op; 7] = [Op::B, Op::BCond, Op::Cbz, Op::Tbz, Op::BranchReg, Op::Sv
 /// Blocks of random instructions that the interpreter runs to their end. X20 to X23 and SP have addresses in the middle of
 /// four pages, and only those that are used as a base with write-back ever change, by a little. Every fourth block ends
 /// with an access at a random address, which mostly faults.
-pub fn made(count: usize) -> Vec<Block> {
+pub fn made(seed: u64, count: usize) -> Vec<Block> {
     const CODE: u64 = 0x10_0000_0000;
     const DATA: u64 = 0x10_1000_0000;
     let patterns: Vec<_> = patterns().collect();
-    let mut random = Random(1);
+    let mut random = Random(seed);
     let word_of = |random: &mut Random, ops: &[Op]| loop {
         let op = ops[random.below(ops.len() as u64) as usize];
         let fitting: Vec<_> = patterns.iter().filter(|p| p.0 == op).collect();
@@ -132,7 +132,7 @@ pub fn made(count: usize) -> Vec<Block> {
             };
             let mut pages: Vec<(u64, Vec<u8>)> = (0..4).map(|n| page(n, &mut random)).collect();
             pages.push((CODE, vec![0; PAGE_SIZE as usize]));
-            let space = space_of(&pages);
+            let space = space_of(&pages, CODE);
             let mut cpu = Interpreter::new(space.clone(), Arc::new(Still));
             let mut now = before.clone();
             let mut words = Vec::new();
@@ -165,12 +165,13 @@ pub fn made(count: usize) -> Vec<Block> {
         .collect()
 }
 
-fn space_of(pages: &[(u64, Vec<u8>)]) -> AddressSpace {
+/// The page with the code allows no stores: what a block does that changes itself is open without IC IVAU.
+fn space_of(pages: &[(u64, Vec<u8>)], pc: u64) -> AddressSpace {
     let space = AddressSpace::new(PhysicalMemory::new(pages.len() as u64 * PAGE_SIZE), 39);
-    let all = Permission { read: true, write: true, execute: true };
+    let access = |at| Permission { read: true, write: at != pc & !(PAGE_SIZE - 1), execute: true };
     for (n, (at, _)) in pages.iter().enumerate() {
         space
-            .map(VAddr(*at), PAddr(n as u64 * PAGE_SIZE), PAGE_SIZE, all)
+            .map(VAddr(*at), PAddr(n as u64 * PAGE_SIZE), PAGE_SIZE, access(*at))
             .expect("a page of its own");
     }
     fill(&space, pages);
@@ -199,7 +200,7 @@ struct Pair {
 
 impl Pair {
     fn new(jit: &Jit, block: &Block) -> Self {
-        let space = space_of(&block.pages);
+        let space = space_of(&block.pages, block.before.pc);
         Self {
             pages: block.pages.iter().map(|(at, _)| *at).collect(),
             interpreter: Interpreter::new(space.clone(), Arc::new(Still)),
@@ -219,7 +220,9 @@ impl Pair {
             }
             cpu.invalidate(VAddr(block.before.pc), 4 * count as u64 + 4);
             let mut t = block.before.clone();
-            let exit = cpu.run(&mut t, count as u64);
+            // With the BRK behind a shorter one, or the interpreter does it as there is not enough left.
+            let shorter = u64::from(count < block.words.len());
+            let exit = cpu.run(&mut t, count as u64 + shorter);
             (exit, t, content(&self.space))
         };
         let (exit, expected, memory) = run(&mut self.interpreter);
@@ -248,8 +251,9 @@ pub struct Sums {
     pub wrong: BTreeMap<String, usize>,
 }
 
-pub fn compare(jit: &Jit, blocks: &[Block]) -> Sums {
-    let mut sums = Sums { blocks: blocks.len(), ..Default::default() };
+/// Adds to `sums`.
+pub fn compare(jit: &Jit, blocks: &[Block], sums: &mut Sums) {
+    sums.blocks += blocks.len();
     let mut pair: Option<Pair> = None;
     for block in blocks {
         let pages = block.pages.iter().map(|(at, _)| *at);
@@ -271,7 +275,6 @@ pub fn compare(jit: &Jit, blocks: &[Block]) -> Sums {
         }
         pair = Some(now);
     }
-    sums
 }
 
 impl fmt::Display for Sums {

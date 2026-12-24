@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use nx2_mem::AddressSpace;
 
 use crate::translate::{self, LONGEST, Place, Registers};
 
@@ -300,5 +302,31 @@ impl Cache {
         // SAFETY: the first code in the memory was made for this type. The caller answers for the rest.
         let entry: Entry = unsafe { std::mem::transmute(self.code().start) };
         entry(registers, view, table.entries.as_ptr(), code)
+    }
+}
+
+/// The caches of all address spaces that have cores, by the address of their view.
+#[derive(Default)]
+pub struct Caches(Mutex<Vec<(usize, Weak<Cache>)>>);
+
+impl Caches {
+    /// The cache of `space`, which is made for its first core.
+    pub fn of(&self, space: &AddressSpace, size: usize, blocks: &Arc<AtomicU64>) -> Arc<Cache> {
+        let view = space.host_view() as usize;
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, cache)| cache.strong_count() != 0);
+        let known = all.iter().find(|(of, _)| *of == view);
+        if let Some(cache) = known.and_then(|(_, cache)| cache.upgrade()) {
+            return cache;
+        }
+        let cache = Arc::new(Cache::new(size, Arc::clone(blocks)));
+        let shared = Arc::downgrade(&cache);
+        space.on_change(move |at, size| {
+            if let Some(cache) = shared.upgrade() {
+                cache.invalidate(at.0, size);
+            }
+        });
+        all.push((view, Arc::downgrade(&cache)));
+        cache
     }
 }

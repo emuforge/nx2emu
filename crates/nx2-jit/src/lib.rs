@@ -1,25 +1,27 @@
 //! The x86-64 recompiler for the console's processor. It does the same as
 //! [`nx2_cpu::Interpreter`], which it is tested against.
 //!
-//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`]. It is for Linux on x86-64, and [`Jit`] does not exist on
-//! other hosts.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`]. It is for Linux on x86-64, and elsewhere [`Jit::new`]
+//! gives nothing.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod cache;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod check;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod core;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fault;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translate;
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use nx2_cpu::{Cpu, Op, patterns};
 use nx2_mem::AddressSpace;
 use nx2_types::Clock;
-
-use cache::Cache;
 
 /// Room for generated code. When it is full, it starts again.
 const CODE_SIZE: usize = 256 << 20;
@@ -41,14 +43,18 @@ impl Default for Options {
 
 /// Makes cores. Those of one address space share their code.
 pub struct Jit {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "no core is made here")
+    )]
     options: Options,
-    /// By the address of their view.
-    caches: Mutex<Vec<(usize, Weak<Cache>)>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    caches: cache::Caches,
     counts: Arc<Counts>,
 }
 
 impl Jit {
-    /// Nothing for a processor without BMI1, BMI2 or LZCNT.
+    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2 or LZCNT.
     #[must_use]
     pub fn new(options: Options) -> Option<Self> {
         let counts = Counts {
@@ -59,9 +65,10 @@ impl Jit {
             checked: AtomicU64::new(0),
             blocks: Arc::default(),
         };
-        translate::host_can().then(|| Self {
+        host_can().then(|| Self {
             options,
-            caches: Mutex::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            caches: cache::Caches::default(),
             counts: Arc::new(counts),
         })
     }
@@ -75,26 +82,22 @@ impl Jit {
     /// A core that runs code in `space`. `clock` is what the counter registers show.
     #[must_use]
     pub fn core(&self, space: &AddressSpace, clock: Arc<dyn Clock>) -> Box<dyn Cpu> {
-        let view = space.host_view() as usize;
-        let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
-        caches.retain(|(_, cache)| cache.strong_count() != 0);
-        let known =
-            caches.iter().find(|(of, _)| *of == view).and_then(|(_, cache)| cache.upgrade());
-        let cache = known.unwrap_or_else(|| {
-            let cache =
-                Arc::new(Cache::new(self.options.code_size, Arc::clone(&self.counts.blocks)));
-            let shared = Arc::downgrade(&cache);
-            space.on_change(move |at, size| {
-                if let Some(cache) = shared.upgrade() {
-                    cache.invalidate(at.0, size);
-                }
-            });
-            caches.push((view, Arc::downgrade(&cache)));
-            cache
-        });
-        let counts = Arc::clone(&self.counts);
-        Box::new(core::Core::new(space.clone(), clock, cache, counts, self.options.check))
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return {
+            let cache = self.caches.of(space, self.options.code_size, &self.counts.blocks);
+            let counts = Arc::clone(&self.counts);
+            Box::new(core::Core::new(space.clone(), clock, cache, counts, self.options.check))
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        return Box::new(nx2_cpu::Interpreter::new(space.clone(), clock));
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use translate::host_can;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn host_can() -> bool {
+    false
 }
 
 /// What the cores have done.
