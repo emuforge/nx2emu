@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
-use nx2_gpu::{EngineState, ShaderStage};
+use nx2_gpu::{EngineState, Mappings, ShaderStage};
 use nx2_shader::{
     ComputeSizes, Environment, Resource, Stage, TexelKind, TextureKind, Translation, translate,
 };
@@ -68,6 +68,8 @@ struct Program {
     parts: Vec<Range<u64>>,
     /// Its memory was written since they were read.
     stale: bool,
+    /// The mappings that led there.
+    mappings: Mappings,
     variants: Vec<Variant>,
 }
 
@@ -274,8 +276,11 @@ impl Programs {
             bytes: Vec::new(),
             parts: Vec::new(),
             stale: true,
+            mappings: scene.state.mappings(),
             variants: Vec::new(),
         });
+        let mappings = scene.state.mappings();
+        program.stale |= std::mem::replace(&mut program.mappings, mappings) != mappings;
         for part in &program.parts {
             asking.buffers.look(part);
             program.stale |= asking.buffers.has_changed(part);

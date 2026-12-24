@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use ash::vk;
 use nx2_gpu::{
-    Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Layer, Query, QueryKind, Renderer,
+    Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, Frame, Layer, Query, QueryKind, Renderer,
     ShaderStage,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
@@ -574,6 +574,18 @@ impl Inner {
             }
         }
         let [Some(vertex), pixel] = &shaders else { return Ok(()) };
+
+        if draw.topology == 0 {
+            self.say("graphics card: the size of points is not supported yet".to_owned());
+        }
+        if let DrawKind::Indexed { first, count, format, .. } = draw.kind {
+            let bytes = [1, 2, 4][format as usize];
+            let end = regs.address(0x17c8).0 + (u64::from(first) + u64::from(count)) * bytes;
+            if end > regs.address(0x17d0).0 + 1 {
+                let what = "indices behind the limit of their buffer are read";
+                self.say(format!("graphics card: {what}"));
+            }
+        }
 
         // Memory first, as an upload or a barrier ends the rendering.
         let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);

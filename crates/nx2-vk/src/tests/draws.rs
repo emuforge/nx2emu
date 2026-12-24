@@ -57,6 +57,7 @@ fn drawing(guest: &PhysicalMemory) -> State {
     state.set(0x1160, 1 << 21 | 7 << 27).set(0x1c00, 1 << 12 | 16);
     state.set(0x1c04, high).set(0x1c08, (VA + VERTICES) as u32).set(0x604, 0x1_0000);
     state.set(0x17c8, high).set(0x17cc, (VA + INDICES) as u32);
+    state.set(0x17d0, high).set(0x17d4, (VA + INDICES) as u32 + 0xffff);
     state.set(0x2380, 0x20).set(0x2384, high).set(0x2388, (VA + CONSTANTS) as u32);
     // The viewport is the target with y down, and depths from -1 to 1 become 0 to 1.
     state.set(0x192c, 1);
