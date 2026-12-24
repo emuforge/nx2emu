@@ -163,9 +163,18 @@ pub fn block(format: vk::Format) -> [u32; 2] {
     }
 }
 
-/// The format that an image has on the card. ASTC is decoded.
+/// The format that views of an image name. ASTC is decoded.
 pub fn on_card(format: vk::Format) -> vk::Format {
     if is_decoded(format) { vk::Format::R8G8B8A8_UNORM } else { format }
+}
+
+/// The same for an image that was encoded again, as BC3.
+pub fn encoded(format: vk::Format) -> vk::Format {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => vk::Format::BC3_UNORM_BLOCK,
+        vk::Format::R8G8B8A8_SRGB => vk::Format::BC3_SRGB_BLOCK,
+        other => other,
+    }
 }
 
 /// Whether the card's image has other bytes than the console's.

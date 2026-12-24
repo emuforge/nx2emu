@@ -101,6 +101,18 @@ nothing is uploaded, draws share one rendering.
 Guesses: an attribute without a buffer is (0, 0, 0, 1), and the constant part of the depth bias is halved, which is Lichii's
 reading.
 
+## Textures that take much
+
+- **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
+  that have the guest's and are not all zeros. The rest reads as zeros. A card that does not promise that has one block of zeros
+  for all of them. Where the card cannot have such an image, all of it gets memory, or reads as zeros when it is too large.
+- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. From 64 MiB of pixels on, a second program makes
+  BC3 of them, which takes a quarter and has colours of 5, 6 and 5 bits with two more between. The 64 MiB are a guess. Lichii does
+  the same with all ASTC on cards with less than 20 GiB. The decoder is Lichii's with two corrections, for weights of 4 and 5 bits
+  and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
+  oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
+
 ## Compared with Lichii
 
 `nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. Lichii's replays put two filters over
@@ -122,8 +134,8 @@ same as the formula they were made with.
 Each of these has a line in the log when it is first needed.
 
 - Mesh shaders, tessellation, geometry programs, and queries other than payloads and the time.
-- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ASTC, ETC2 and A1B5G5R5 among them).
-  Arrays of textures in one binding, borders of other colours than black and white, and samplers that take the least or the most.
+- Textures that are buffers, have one dimension or several samples, or have formats without a counterpart here (ETC2 and A1B5G5R5 among them).
+  Arrays of textures in one binding, and ASTC blocks with colours of more than 8 bits.
 - A draw that samples a target it draws to.
 - The alpha test, the depth bounds test, logic operations, stipples and alpha to coverage.
 - Targets with several samples in a pixel, and volumes of depths.

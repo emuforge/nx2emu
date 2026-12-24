@@ -1,4 +1,5 @@
-//! ASTC textures, for cards that cannot read them: a program on the card makes plain pixels of the blocks.
+//! ASTC textures, for cards that cannot read them: a program on the card makes plain pixels of the blocks, and for large
+//! textures another one makes blocks of BC3 of these, which take a quarter of the memory.
 
 use ash::vk;
 
@@ -6,26 +7,40 @@ use crate::gpu::{Error, Gpu, Named};
 use crate::memory::Purpose;
 use crate::record::{Buffer, Garbage, Recorder};
 
-const PROGRAM: &[u8] = include_bytes!("../shaders/astc.comp.spv");
+const DECODE: &[u8] = include_bytes!("../shaders/astc.comp.spv");
+const ENCODE: &[u8] = include_bytes!("../shaders/bc3.comp.spv");
 
 /// Bytes of the buffer for pixels. A piece of a texture that is decoded at once has at most as many.
 pub const MOST: u64 = 64 << 20;
 
-/// The program, and the buffer that it writes. All of it is made when the first texture needs it.
-#[derive(Default)]
-pub struct Decoder {
+/// A program with two storage buffers and a few constants.
+#[derive(Clone, Copy, Default)]
+struct Program {
     sets: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    pixels: Option<Buffer>,
-    /// How much of the buffer has pixels that commands may still copy.
+}
+
+/// The programs, and the buffers that they write. All of it is made when the first texture needs it.
+#[derive(Default)]
+pub struct Decoder {
+    decode: Program,
+    encode: Program,
+    /// Pixels, and for what is encoded blocks at a quarter of the place of their pixels.
+    buffers: Option<[Buffer; 2]>,
+    /// How much of the pixels' buffer has something that commands may still copy.
     filled: u64,
     /// The last set, the buffer in it with where it starts, and the number of the commands that it is for.
     set: Option<(vk::DescriptorSet, vk::Buffer, u64, u64)>,
+    /// The set of the second program, and the number of the commands that it is for.
+    encoding: Option<(vk::DescriptorSet, u64)>,
 }
 
-impl Decoder {
-    fn make(&mut self, gpu: &Gpu) -> Result<(), Error> {
+impl Program {
+    fn make(&mut self, gpu: &Gpu, code: &[u8]) -> Result<(), Error> {
+        if self.pipeline != vk::Pipeline::null() {
+            return Ok(());
+        }
         let binding = |at| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(at)
@@ -48,7 +63,7 @@ impl Decoder {
         self.layout = unsafe { gpu.device.create_pipeline_layout(&info, None) }
             .named("vkCreatePipelineLayout")?;
         let code: Vec<u32> =
-            PROGRAM.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
         let info = vk::ShaderModuleCreateInfo::default().code(&code);
         // SAFETY: spirv-val passes the program.
         let module = unsafe { gpu.device.create_shader_module(&info, None) }
@@ -68,99 +83,173 @@ impl Decoder {
         Ok(())
     }
 
-    /// Destroys everything but the buffer, which is given back. The card is done with it.
-    pub fn close(&mut self, gpu: &Gpu) -> Option<Garbage> {
+    /// A set for commands that are recorded now. The caller keeps the buffers alive until they are done.
+    fn set(
+        &self,
+        recorder: &mut Recorder,
+        from: vk::DescriptorBufferInfo,
+        to: vk::DescriptorBufferInfo,
+    ) -> Result<vk::DescriptorSet, Error> {
+        let set = recorder.set(self.sets)?;
+        let infos = [[from], [to]];
+        let writes = [0, 1].map(|at| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(at as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&infos[at])
+        });
+        // SAFETY: the set is new, and both buffers live until the commands are done.
+        unsafe { recorder.gpu.device.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
+    }
+
+    /// Records a run for as many blocks of a kind. The program checks its place against the size in `words`.
+    fn run(
+        &self,
+        recorder: &mut Recorder,
+        set: vk::DescriptorSet,
+        words: &[u32],
+        blocks: [u32; 2],
+    ) -> Result<(), Error> {
+        let constants: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let [across, down] = blocks.map(|count| count.div_ceil(8));
+        let commands = recorder.commands()?;
+        let (device, compute) = (&recorder.gpu.device, vk::PipelineBindPoint::COMPUTE);
+        let stage = vk::ShaderStageFlags::COMPUTE;
+        // SAFETY: no rendering is open, the set and the constants are those of the layout, and what is in the set lives until
+        // the commands are done. The programs stay inside of the size that the constants have, for which there is room.
+        unsafe {
+            device.cmd_bind_pipeline(commands, compute, self.pipeline);
+            device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &[set], &[]);
+            device.cmd_push_constants(commands, self.layout, stage, 0, &constants);
+            device.cmd_dispatch(commands, across, down, 1);
+        }
+        Ok(())
+    }
+
+    fn close(self, gpu: &Gpu) {
         // SAFETY: the caller has waited for the card. Null is allowed.
         unsafe {
             gpu.device.destroy_pipeline(self.pipeline, None);
             gpu.device.destroy_pipeline_layout(self.layout, None);
             gpu.device.destroy_descriptor_set_layout(self.sets, None);
         }
-        std::mem::take(self).pixels.map(Garbage::Buffer)
     }
 }
 
-/// Records what makes pixels with 4 bytes out of blocks of `side` pixels. The blocks are in a buffer from `offset` on, row
-/// after row, from [`Recorder::upload`], for an area of `size` pixels, which has at most [`MOST`] bytes. Gives where the pixels are for a copy that is
-/// recorded before the next call of this.
+impl Decoder {
+    /// Destroys everything but the buffers, which are given back. The card is done with them.
+    pub fn close(&mut self, gpu: &Gpu) -> Vec<Garbage> {
+        let all = std::mem::take(self);
+        all.decode.close(gpu);
+        all.encode.close(gpu);
+        all.buffers.into_iter().flatten().map(Garbage::Buffer).collect()
+    }
+}
+
+/// The bytes that pixels take in the buffer, or the blocks of BC3 that they become, if that is more, times four.
+fn bytes(size: [u32; 2], is_encoded: bool) -> u64 {
+    let [width, height] = size.map(u64::from);
+    let blocks = width.div_ceil(4) * height.div_ceil(4) * 16;
+    let bytes = if is_encoded { (width * height * 4).max(blocks * 4) } else { width * height * 4 };
+    // A block of BC3 at a quarter of the place starts at a whole block.
+    bytes.next_multiple_of(64)
+}
+
+/// The most rows of pixels, a multiple of `step`, that can be decoded at once. `step` at least.
+pub fn most_rows(width: u32, step: u32) -> u32 {
+    let one = bytes([width.next_multiple_of(4), step], true);
+    ((MOST / one).max(1) as u32).saturating_mul(step)
+}
+
+/// Records what makes pixels with 4 bytes out of blocks of `side` pixels, or blocks of BC3 out of these when it
+/// `is_encoded`. The blocks are in a buffer from `offset` on, row after row, from [`Recorder::upload`], for an area of `size`
+/// pixels, which has at most [`MOST`] bytes. Gives where the result is for a copy that is recorded before the next call of
+/// this.
 pub fn decode(
     recorder: &mut Recorder,
     (blocks, offset): (vk::Buffer, u64),
     size: [u32; 2],
     side: [u32; 2],
+    is_encoded: bool,
 ) -> Result<(vk::Buffer, u64), Error> {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let gpu = recorder.gpu.clone();
     let mut decoder = std::mem::take(&mut recorder.astc);
     let result = (|| {
-        if decoder.pipeline == vk::Pipeline::null() {
-            decoder.make(&gpu)?;
+        decoder.decode.make(&gpu, DECODE)?;
+        if is_encoded {
+            decoder.encode.make(&gpu, ENCODE)?;
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
-        let pixels = match &decoder.pixels {
-            Some(buffer) => buffer.handle,
+        let [pixels, encoded] = match &decoder.buffers {
+            Some(buffers) => [buffers[0].handle, buffers[1].handle],
             None => {
-                let buffer = recorder.buffer(MOST, usage, Purpose::Card)?;
-                decoder.pixels.insert(buffer).handle
+                let usage =
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+                let first = recorder.buffer(MOST, usage, Purpose::Card)?;
+                let second = match recorder.buffer(MOST / 4, usage, Purpose::Card) {
+                    Ok(second) => second,
+                    Err(error) => {
+                        recorder.retire(Garbage::Buffer(first));
+                        return Err(error);
+                    }
+                };
+                let handles = [first.handle, second.handle];
+                decoder.buffers = Some([first, second]);
+                handles
             }
         };
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+        let bytes = bytes(size, is_encoded);
         debug_assert!(bytes <= MOST);
         if decoder.filled + bytes > MOST {
-            // Copies that read the old pixels come first, also those of earlier commands.
-            recorder.barrier((S::COPY, A::TRANSFER_READ), (S::COMPUTE_SHADER, A::SHADER_WRITE))?;
+            // What reads the old content comes first, also that of earlier commands.
+            recorder.barrier(
+                (S::COPY | S::COMPUTE_SHADER, A::TRANSFER_READ | A::SHADER_READ),
+                (S::COMPUTE_SHADER, A::SHADER_WRITE),
+            )?;
             decoder.filled = 0;
         }
         let to = decoder.filled;
-        decoder.filled += bytes.next_multiple_of(16);
+        decoder.filled += bytes;
         // The set has a part of the buffer that every card allows, and the program counts from its start.
         let base = offset / MOST * MOST;
         let number = recorder.number();
+        let all = |buffer, range| vk::DescriptorBufferInfo { buffer, offset: 0, range };
         let set = match decoder.set {
             Some((set, buffer, from, of)) if (buffer, from, of) == (blocks, base, number) => set,
             _ => {
-                let set = recorder.set(decoder.sets)?;
                 let there = recorder.uploaded(blocks) - base;
                 let range = there.min(gpu.limits.max_storage_buffer_range.into());
-                let from = [vk::DescriptorBufferInfo { buffer: blocks, offset: base, range }];
-                let to = [vk::DescriptorBufferInfo { buffer: pixels, offset: 0, range: MOST }];
-                let write = |at, info| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(at)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(info)
-                };
-                // SAFETY: the set is new, and both buffers live until the commands are done.
-                unsafe {
-                    gpu.device.update_descriptor_sets(&[write(0, &from), write(1, &to)], &[]);
-                }
+                let from = vk::DescriptorBufferInfo { buffer: blocks, offset: base, range };
+                let set = decoder.decode.set(recorder, from, all(pixels, MOST))?;
                 decoder.set = Some((set, blocks, base, number));
                 set
             }
         };
-        let words =
-            [side[0], side[1], size[0], size[1], ((offset - base) / 16) as u32, (to / 4) as u32];
-        let constants: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let groups = [0, 1].map(|axis| size[axis].div_ceil(side[axis]).div_ceil(8));
-        let commands = recorder.commands()?;
-        let compute = vk::PipelineBindPoint::COMPUTE;
-        // SAFETY: no rendering is open, the set and the constants are those of the layout, and what is in the set lives until
-        // the commands are done. The program stays inside of `size`, for which both buffers have room.
-        unsafe {
-            gpu.device.cmd_bind_pipeline(commands, compute, decoder.pipeline);
-            gpu.device.cmd_bind_descriptor_sets(commands, compute, decoder.layout, 0, &[set], &[]);
-            gpu.device.cmd_push_constants(
-                commands,
-                decoder.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                &constants,
-            );
-            gpu.device.cmd_dispatch(commands, groups[0], groups[1], 1);
+        let first = (to / 4) as u32;
+        let words = [side[0], side[1], size[0], size[1], ((offset - base) / 16) as u32, first];
+        let count = [0, 1].map(|axis| size[axis].div_ceil(side[axis]));
+        decoder.decode.run(recorder, set, &words, count)?;
+        let written = (S::COMPUTE_SHADER, A::SHADER_WRITE);
+        if !is_encoded {
+            recorder.barrier(written, (S::COPY, A::TRANSFER_READ))?;
+            return Ok((pixels, to));
         }
-        recorder.barrier((S::COMPUTE_SHADER, A::SHADER_WRITE), (S::COPY, A::TRANSFER_READ))?;
-        Ok((pixels, to))
+        recorder.barrier(written, (S::COMPUTE_SHADER, A::SHADER_READ))?;
+        let set = match decoder.encoding {
+            Some((set, of)) if of == number => set,
+            _ => {
+                let set =
+                    decoder.encode.set(recorder, all(pixels, MOST), all(encoded, MOST / 4))?;
+                decoder.encoding = Some((set, number));
+                set
+            }
+        };
+        let words = [size[0], size[1], first, (to / 4 / 8) as u32];
+        decoder.encode.run(recorder, set, &words, size.map(|size| size.div_ceil(4)))?;
+        recorder.barrier(written, (S::COPY, A::TRANSFER_READ))?;
+        Ok((encoded, to / 4))
     })();
     recorder.astc = decoder;
     result
