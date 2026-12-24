@@ -57,7 +57,7 @@ Besides forge-app's settings (full screen, aspect, integer scaling, VSync, FPS, 
 |---|---|---|
 | Console in its dock | On (default): the game draws for a TV. Off: for the console's own screen, in fewer pixels. A game can show black for a second or two while it changes | At once, for this game |
 | FPS limit | The most pictures a second: Off (default), 30, 40, 60 | At once, for this game |
-| Resolution | The width and height that games draw in, against what they ask for: 1/2, 3/4, Native (default), 1.5x, 2x, 3x, 4x. Below Native, edges are rougher. Above it, more of the card's memory is used | After a reset, for all games |
+| Resolution | The width and height that games draw in, against what they ask for: 1/2, 3/4, Native (default), 1.5x, 2x. Below Native, edges are rougher. Above it, more of the card's memory is used | After a reset, for all games |
 | Anisotropic filter | Textures seen at an angle. Automatic (default): as the game asks, and more above Native. Game: as it asks. 2x to 16x: more than it asks for | After a reset, for all games |
 | Texture compression | ASTC textures on a card that cannot read them. Off: exact colours, four bytes a pixel. BC3 (default): at most one byte | After a reset, for all games |
 | Graphics memory | Normal (default): leaves room for other programs. High: up to nearly all of the card's memory | After a reset, for all games |

@@ -68,15 +68,8 @@ pub enum Resolution {
 
 impl Resolution {
     /// Those that the app offers, from small to large. `nx2emu-dev` takes all.
-    pub const ALL: [Self; 7] = [
-        Self::Half,
-        Self::ThreeQuarters,
-        Self::Native,
-        Self::OneAndAHalf,
-        Self::Double,
-        Self::Triple,
-        Self::Quadruple,
-    ];
+    pub const ALL: [Self; 5] =
+        [Self::Half, Self::ThreeQuarters, Self::Native, Self::OneAndAHalf, Self::Double];
 
     /// `up_scale` and `down_shift`: a length is multiplied by the first, then shifted right by the second.
     #[must_use]

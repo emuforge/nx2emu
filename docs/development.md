@@ -48,7 +48,7 @@ that here per [the harness's firmware rules](https://github.com/emuforge/harness
 
 | Option | Values, the default first |
 |---|---|
-| `--resolution` | `1`, `1/4`, `1/2`, `3/4`, `5/4`, `3/2`, `2` to `8` |
+| `--resolution` | `1`, `1/4`, `1/2`, `3/4`, `5/4`, `3/2`, `2` to `8`. A game that draws in 1920x1080 can need more than 8 GB of the card's memory from `3` on |
 | `--anisotropy` | `auto`, `game`, `2`, `4`, `8`, `16` |
 | `--textures` | `bc3`, `bc1`, `exact`. With `bc1` a texture has no colour where its alpha is below one half |
 | `--memory` | `conservative`, `aggressive` |
