@@ -653,20 +653,20 @@ impl Buffers {
         Ok(())
     }
 
-    /// Brings a page back that the guest reads, and what the card wrote right before and behind it, as that is mostly read
-    /// next.
-    pub fn download_around(&mut self, recorder: &mut Recorder, page: PAddr) -> Result<(), Error> {
-        const AROUND: u64 = 256 << 10;
-        let page = page.0..page.0 + PAGE_SIZE;
-        let near = page.start.saturating_sub(AROUND)..page.end + AROUND;
-        let near = self.on_card.within(near);
-        // In a page there can be gaps between what the card wrote.
-        let first = near.partition_point(|part| part.end <= page.start);
-        let last = near.partition_point(|part| part.start < page.end);
-        if first == last {
+    /// Brings back what only the card has of `range`, and with the same wait what it wrote near it, as that is mostly read next:
+    /// the numbers for one draw after another, or one page after another.
+    #[track_caller]
+    pub fn download_near(
+        &mut self,
+        recorder: &mut Recorder,
+        range: &Range<u64>,
+    ) -> Result<(), Error> {
+        const NEAR: u64 = 128 << 10;
+        if !self.on_card.any(range.clone()) {
             return Ok(());
         }
-        self.download_all(recorder, &near[first..last])
+        let near = range.start.saturating_sub(NEAR)..range.end + NEAR;
+        self.download_all(recorder, &[near])
     }
 
     /// Guest memory of the range has everything, payloads included, when it returns.
@@ -678,7 +678,7 @@ impl Buffers {
             recorder.finish()?;
         }
         if self.on_card.any(range.clone()) {
-            self.download(recorder, range.clone())?;
+            self.download_near(recorder, &range)?;
             self.unmark(&range);
         }
         Ok(())
