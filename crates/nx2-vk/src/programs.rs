@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -276,6 +277,8 @@ impl Environment for Notes<'_, '_, '_> {
 pub struct Programs {
     list: HashMap<(ShaderStage, PAddr, GpuVa), Program>,
     count: u64,
+    /// Where each program goes that is translated, as the console has it and as the card gets it.
+    pub folder: Option<PathBuf>,
     /// Translations, and the time that they took.
     pub made: (u64, Duration),
 }
@@ -367,6 +370,14 @@ impl Programs {
         let shader = match translation {
             Ok(translation) => {
                 self.count += 1;
+                if let Some(folder) = &self.folder {
+                    let spirv: Vec<u8> =
+                        translation.spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    let file = |end| folder.join(format!("{}.{end}", self.count));
+                    // What cannot be written is missing there.
+                    let _ = std::fs::write(file("spv"), spirv);
+                    let _ = std::fs::write(file("bin"), &program.bytes);
+                }
                 make(&gpu, self.count, stage, translation)?
             }
             Err(why) => {

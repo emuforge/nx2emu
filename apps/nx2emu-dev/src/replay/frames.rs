@@ -57,6 +57,9 @@ impl Pictures {
 
 impl Watcher for Pictures {
     fn started(&mut self, renderer: &VulkanRenderer) {
+        if self.steps.is_some() {
+            crate::pictures::keep_programs(renderer, &self.folder);
+        }
         self.next(renderer, 0);
     }
     fn shown(&mut self, renderer: &mut VulkanRenderer) {

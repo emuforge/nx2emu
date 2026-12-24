@@ -30,6 +30,7 @@ mod tiles;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -265,6 +266,12 @@ impl VulkanRenderer {
     /// waits for the card each time.
     pub fn tell(&self, each: Option<Box<dyn FnMut(Step) + Send>>) {
         lock(&self.inner).telling = each.map(|each| Telling { uses: Vec::new(), each });
+    }
+
+    /// Writes each program that is translated from now on to a folder: `N.bin` as the console has it, from its header on, and
+    /// `N.spv` as the card gets it. N is its number in what [`VulkanRenderer::tell`] tells.
+    pub fn keep_programs(&self, folder: &Path) {
+        lock(&self.inner).programs.folder = Some(folder.to_owned());
     }
 
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.

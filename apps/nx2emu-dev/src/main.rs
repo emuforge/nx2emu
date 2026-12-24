@@ -27,7 +27,8 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                                what a player, from 0, holds from a time on, with the bits of the buttons in hex.
                                --times writes when the clock starts and when a picture is handed over.
                                --sound writes a WAV. --threads says at the end what the game's threads wait for.
-                               --steps writes each draw and launch from picture N on to steps.txt, which is slow
+                               --steps writes each draw and launch from picture N on to steps.txt, which is slow,
+                               and all programs to the folder programs
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE]
