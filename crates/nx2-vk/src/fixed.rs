@@ -26,11 +26,25 @@ pub struct Fixed {
     /// Constant, clamp and slope.
     pub bias: Option<[f32; 3]>,
     pub depth_test: Option<vk::CompareOp>,
+    /// Only with a test.
     pub depth_write: bool,
     /// The front and the back.
     pub stencil: Option<[Stencil; 2]>,
     pub blend_constants: [f32; 4],
     pub blends: Vec<Blend>,
+}
+
+impl Fixed {
+    /// Whether a draw can change the depth and stencil target.
+    pub fn writes_depth(&self) -> bool {
+        let keeps = |side: &Stencil| {
+            side.write_mask == 0
+                || [side.fail, side.depth_fail, side.pass]
+                    .iter()
+                    .all(|op| *op == vk::StencilOp::KEEP)
+        };
+        self.depth_write || self.stencil.is_some_and(|sides| !sides.iter().all(keeps))
+    }
 }
 
 /// The stencil test of one side.
@@ -394,7 +408,7 @@ impl Fixed {
             last_provokes: regs.get(0x1684) & 1 != 0,
             bias: bias.then(|| [regs.float(0x15bc) / 2.0, regs.float(0x187c), regs.float(0x156c)]),
             depth_test: has_depth.then(|| compare(regs.get(0x130c))).transpose()?,
-            depth_write: has_depth && regs.get(0x12e8) & 1 != 0,
+            depth_write: has_depth && regs.get(0x12cc) & 1 != 0 && regs.get(0x12e8) & 1 != 0,
             stencil: (regs.get(0x1380) & 1 != 0).then(|| stencil(regs)).transpose()?,
             blend_constants: [0, 1, 2, 3].map(|i| regs.float(0x131c + i * 4)),
             blends: (0..colours).map(|index| blend(regs, index)).collect::<Result<_, _>>()?,

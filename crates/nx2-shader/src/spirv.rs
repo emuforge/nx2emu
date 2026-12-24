@@ -3,11 +3,13 @@
 //! A value that another block uses goes through a variable of the function, and so does a phi. Structured control flow
 //! does not keep which block dominates which, and every driver turns variables into values again.
 
+use crate::denormals::Denormals;
 use crate::eval::edge;
 use crate::ir::{
     Atomic, Between, End, Function, Input, Op, Output, Program, Quad, Reduction, Rounding,
     Sampling, Space, Texture, Value, Vote,
 };
+use crate::numbers::{low_zeros, most, split};
 use crate::pointers::Pointer;
 use crate::structure::{Node, Target, following, structure};
 use crate::{
@@ -109,6 +111,7 @@ mod op {
     pub const MemoryBarrier: u16 = 225;
     pub const ImageTexelPointer: u16 = 60;
     pub const AtomicLoad: u16 = 227;
+    pub const AtomicStore: u16 = 228;
     pub const AtomicExchange: u16 = 229;
     pub const AtomicCompareExchange: u16 = 230;
     pub const AtomicIAdd: u16 = 234;
@@ -248,6 +251,11 @@ struct Writer<'a> {
     reads_primitives: bool,
     /// Flush denormals with integer instructions, as the module's mode does not do it.
     flush_by_hand: bool,
+    denormals: Denormals,
+    /// The image and arguments of the load before this instruction, and the texel. Its components are loads of their own.
+    texel: Option<((u16, Vec<Value>), Id)>,
+    /// The number of the last meeting that a lane with more to do came to, and how often this one has met the others.
+    meetings: Option<[Id; 2]>,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -354,6 +362,9 @@ pub fn write(
         leaving: 0,
         reads_primitives: !kinds.of_primitives.is_empty(),
         flush_by_hand: false,
+        denormals: Denormals::new(program, stage),
+        texel: None,
+        meetings: None,
     };
     writer.module()
 }
@@ -461,7 +472,7 @@ impl Writer<'_> {
         let is_mesh = matches!(self.stage, Stage::Task | Stage::Mesh);
         let counts_lanes =
             ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
-        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Fence { .. })));
+        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
         if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
             let text = "the program looks into a convergence barrier";
             return Err(Error::Other(text.into()));
@@ -501,6 +512,9 @@ impl Writer<'_> {
         self.start(entry);
         self.declare_variables();
         self.early_at = self.code.len();
+        if ops(Box::new(|op| op == Op::Meet)) {
+            self.declare_meetings();
+        }
 
         let mut unstructured_blocks = 0;
         if let Some(nodes) = structure(self.program) {
@@ -579,8 +593,46 @@ impl Writer<'_> {
         })
     }
 
-    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree, or the
-    /// host has no such mode, flushing is done by hand.
+    /// Waits for the whole workgroup. Acquires and releases, for buffers and shared memory.
+    fn wait(&mut self) {
+        let (workgroup, how) = (self.number(2), self.number(0x148));
+        self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+    }
+
+    fn declare_meetings(&mut self) {
+        let (int, zero) = (self.int(), self.number(0));
+        let [last, own] = [WORKGROUP, PRIVATE].map(|class| {
+            let kind = self.pointer(class, int);
+            let variable = self.id();
+            put(&mut self.globals, op::Variable, &[kind, variable, class]);
+            variable
+        });
+        self.meetings = Some([last, own]);
+        let (workgroup, relaxed) = (self.number(2), zero);
+        self.plain(op::Store, &[own, zero]);
+        self.plain(op::AtomicStore, &[last, workgroup, relaxed, zero]);
+        self.wait();
+    }
+
+    /// Waits for the whole workgroup, and says whether one of its lanes has more to do. Those write the meeting's number before
+    /// they wait. Behind it there is that number or, from lanes that are faster, a later one, and an earlier one if there are none.
+    fn meet(&mut self, more: Id) -> Id {
+        let [last, own] = self.meetings.expect("it was declared");
+        let (int, zero, one, workgroup) =
+            (self.int(), self.number(0), self.number(1), self.number(2));
+        let before = self.emit(op::Load, int, &[own]);
+        let number = self.on_ints(op::IAdd, &[before, one]);
+        self.plain(op::Store, &[own, number]);
+        let said = self.on_ints(op::Select, &[more, number, zero]);
+        self.emit(op::AtomicUMax, int, &[last, workgroup, zero, said]);
+        self.wait();
+        let last = self.emit(op::AtomicLoad, int, &[last, workgroup, zero]);
+        let nobody = self.on_truths(op::ULessThan, &[last, number]);
+        self.on_truths(op::LogicalNot, &[nobody])
+    }
+
+    /// Capabilities and modes. The mode for denormals follows what the instructions say. Where they do not agree,
+    /// somebody can see it and the floats have to be exact, or the host has no such mode, flushing is done by hand.
     fn declare(&mut self, flushes: &BTreeSet<bool>, uses: [bool; 6]) {
         let [counts_lanes, demotes, quads, depth, instances, queries] = uses;
         let mut capabilities = vec![1];
@@ -631,7 +683,12 @@ impl Writer<'_> {
             capabilities.extend([61, 62, 63, 64, 65]);
         }
         let mut modes: Vec<Vec<u32>> = Vec::new();
-        let only_flushes = flushes.contains(&true) && !flushes.contains(&false);
+        let program = self.program;
+        let mut values = program.blocks.iter().flat_map(|block| &block.instructions);
+        let all_may_flush = values.all(|&value| {
+            program.op(value).flushes() != Some(false) || self.denormals.may_flush(program, value)
+        });
+        let only_flushes = flushes.contains(&true) && (all_may_flush || !self.host.exact_floats);
         if only_flushes && self.host.denormals_flushed {
             capabilities.push(4465);
             modes.push(vec![4460, 32]);
@@ -688,6 +745,15 @@ impl Writer<'_> {
         }
     }
 
+    /// The offset of a word in a constant buffer as a multiple of 16 that is not known, and a number.
+    fn row_of(&self, load: Value) -> Option<(Value, u32)> {
+        if !matches!(self.program.op(load), Op::LoadConstant { .. }) {
+            return None;
+        }
+        let (start, more) = split(self.program, self.program.arguments(load)[0]);
+        start.filter(|&start| low_zeros(self.program, start) >= 4).map(|start| (start, more))
+    }
+
     fn declare_variables(&mut self) {
         let program = self.program;
         let mut home = vec![usize::MAX; program.instructions.len()];
@@ -709,6 +775,9 @@ impl Writer<'_> {
                 } else {
                     let elsewhere = |v: &&Value| home[v.index()] != at;
                     shared.extend(program.arguments(value).iter().filter(elsewhere));
+                    if let Some((start, _)) = self.row_of(value) {
+                        shared.extend(Some(&start).filter(elsewhere));
+                    }
                 }
             }
             if let End::Branch(condition, ..) = block.end
@@ -993,10 +1062,14 @@ impl Writer<'_> {
 
     fn block(&mut self, at: usize) -> Result<(), Error> {
         self.here.clear();
+        self.texel = None;
         let program = self.program;
         for &value in &program.blocks[at].instructions {
             if matches!(program.op(value), Op::Phi { .. } | Op::Const(_) | Op::Bool(_)) {
                 continue;
+            }
+            if !matches!(program.op(value), Op::ImageLoad { .. }) {
+                self.texel = None;
             }
             let id = self.instruction(value);
             let without_result = [Op::Barrier, Op::Discard].contains(&program.op(value))
@@ -1032,7 +1105,7 @@ impl Writer<'_> {
         let mut ids = Vec::new();
         for &argument in self.program.arguments(value) {
             let mut bits = self.value(argument);
-            if flush {
+            if flush && !self.denormals.never(argument) {
                 bits = self.flushed(bits);
             }
             ids.push(self.emit(op::Bitcast, float, &[bits]));
@@ -1190,21 +1263,34 @@ impl Writer<'_> {
                 Input::Convergence => unreachable!("such a program is refused"),
             },
             Op::LoadConstant { bank } => {
-                let known = match program.op(program.arguments(value)[0]) {
-                    Op::Const(offset) => Some(offset),
-                    _ => None,
-                };
-                self.load_constant(bank, x[0], known)
+                if let Op::Const(offset) = program.op(program.arguments(value)[0]) {
+                    let [row, word] = [offset / 16, offset / 4 % 4].map(|x| self.number(x));
+                    self.load_constant(bank, row, word, (Some(offset), offset))
+                } else if let Some((start, more)) = self.row_of(value) {
+                    let most = most(program, program.arguments(value)[0], self.sizes.workgroup);
+                    // The words of a row are found in the same way, so that the driver reads them together.
+                    let (start, rows) = (self.value(start), self.number(more & !15));
+                    let start = self.on_ints(op::IAdd, &[start, rows]);
+                    let (four, word) = (self.number(4), self.number(more / 4 % 4));
+                    let row = self.on_ints(op::ShiftRightLogical, &[start, four]);
+                    self.load_constant(bank, row, word, (None, most))
+                } else {
+                    let most = most(program, program.arguments(value)[0], self.sizes.workgroup);
+                    let [two, three, four] = [2, 3, 4].map(|x| self.number(x));
+                    let row = self.on_ints(op::ShiftRightLogical, &[x[0], four]);
+                    let word = self.on_ints(op::ShiftRightLogical, &[x[0], two]);
+                    let word = self.on_ints(op::BitwiseAnd, &[word, three]);
+                    self.load_constant(bank, row, word, (None, most))
+                }
             }
             Op::Load { space, bytes, signed } => self.load(value, space, bytes, signed, &x),
             Op::Store { space, bytes } => self.store(value, space, bytes, &x),
             Op::Atomic { space, atomic } => self.atomic(value, space, atomic, &x),
             Op::Barrier => {
-                // Both sides of it: acquire and release, for buffers and shared memory.
-                let (workgroup, how) = (self.number(2), self.number(0x148));
-                self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+                self.wait();
                 0
             }
+            Op::Meet => self.meet(x[0]),
             Op::Fence { workgroup } => {
                 let (scope, how) = (self.number(if workgroup { 2 } else { 1 }), self.number(0x948));
                 self.plain(op::MemoryBarrier, &[scope, how]);
@@ -1275,7 +1361,18 @@ impl Writer<'_> {
             Op::ImageLoad { image, component } => {
                 let (int, zero) = (self.int(), self.number(0));
                 let guard = *x.last().expect("a guard");
-                self.when(value, guard, int, zero, |writer| writer.image_load(image, component, &x))
+                let place = (image, program.arguments(value).to_vec());
+                let texel = match self.texel.take() {
+                    Some((last, texel)) if last == place => texel,
+                    _ => {
+                        let four = self.global(op::TypeVector, &[int, 4]);
+                        let none =
+                            self.global(op::ConstantComposite, &[four, zero, zero, zero, zero]);
+                        self.when(value, guard, four, none, |writer| writer.image_load(image, &x))
+                    }
+                };
+                self.texel = Some((place, texel));
+                self.emit(op::CompositeExtract, int, &[texel, component.into()])
             }
             Op::ImageAtomic { image, atomic } => {
                 let (int, zero) = (self.int(), self.number(0));
@@ -1578,12 +1675,14 @@ impl Writer<'_> {
         (self.emit(op::Load, image, &[variable]), of, place)
     }
 
-    fn image_load(&mut self, number: u16, component: u8, x: &[Id]) -> Id {
+    /// The four components of a texel as words.
+    fn image_load(&mut self, number: u16, x: &[Id]) -> Id {
         let (image, of, place) = self.image(number, x);
         let four = self.global(op::TypeVector, &[of, 4]);
         let texel = self.emit(op::ImageRead, four, &[image, place]);
-        let value = self.emit(op::CompositeExtract, of, &[texel, component.into()]);
-        if of == self.int() { value } else { self.on_ints(op::Bitcast, &[value]) }
+        let int = self.int();
+        let words = self.global(op::TypeVector, &[int, 4]);
+        if of == int { texel } else { self.emit(op::Bitcast, words, &[texel]) }
     }
 
     fn image_atomic(&mut self, number: u16, atomic: Atomic, x: &[Id]) -> Id {
@@ -1894,8 +1993,15 @@ impl Writer<'_> {
         block
     }
 
-    /// A word of a constant buffer. `known` is the offset, where it is a number.
-    fn load_constant(&mut self, bank: u8, offset: Id, known: Option<u32>) -> Id {
+    /// A word of a constant buffer, by its row of four words and its place there. `known` is the offset, where it is a number.
+    /// `most` is as large as the offset can be.
+    fn load_constant(
+        &mut self,
+        bank: u8,
+        row: Id,
+        word: Id,
+        (known, most): (Option<u32>, u32),
+    ) -> Id {
         const WHOLE: u32 = 0x1_0000;
         let int = self.int();
         let vector = self.global(op::TypeVector, &[int, 4]);
@@ -1919,26 +2025,28 @@ impl Writer<'_> {
         }
         let class = if self.is_by_address() { BY_ADDRESS } else { UNIFORM };
         let kind = self.pointer(class, int);
-        let (zero, two, three, four) =
-            (self.number(0), self.number(2), self.number(3), self.number(4));
-        let row = self.on_ints(op::ShiftRightLogical, &[offset, four]);
-        let word = self.on_ints(op::ShiftRightLogical, &[offset, two]);
+        let zero = self.number(0);
+        let read = |writer: &mut Self, row: Id| {
+            let at = writer.emit(op::AccessChain, kind, &[variable, zero, row, word]);
+            writer.read(at, true)
+        };
+        let is_by_address = self.is_by_address();
+        if (end < WHOLE || most < WHOLE) && !is_by_address {
+            return read(self, row);
+        }
         let inside = if let Some(&words) = self.sizes_of.get(&variable) {
-            self.on_truths(op::ULessThan, &[word, words])
+            let two = self.number(2);
+            let at = self.on_ints(op::ShiftLeftLogical, &[row, two]);
+            let at = self.on_ints(op::BitwiseOr, &[at, word]);
+            self.on_truths(op::ULessThan, &[at, words])
         } else {
             // Behind the largest buffer there is nothing, and the array has no such rows.
             let rows = self.number(WHOLE / 16);
             self.on_truths(op::ULessThan, &[row, rows])
         };
-        let word = self.on_ints(op::BitwiseAnd, &[word, three]);
         let row = self.on_ints(op::Select, &[inside, row, zero]);
-        let at = self.emit(op::AccessChain, kind, &[variable, zero, row, word]);
-        let value = self.read(at, true);
-        if end < WHOLE && !self.is_by_address() {
-            value
-        } else {
-            self.on_ints(op::Select, &[inside, value, zero])
-        }
+        let value = read(self, row);
+        self.on_ints(op::Select, &[inside, value, zero])
     }
 
     /// The storage buffer that an access is in, the number of the word, and that of the byte in it.
@@ -1962,8 +2070,8 @@ impl Writer<'_> {
                 *w |= written;
             }
         }
-        let number = self.number(offset);
-        let base = self.load_constant(bank, number, Some(offset));
+        let [row, word] = [offset / 16, offset / 4 % 4].map(|x| self.number(x));
+        let base = self.load_constant(bank, row, word, (Some(offset), offset));
         let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
         let base = self.on_ints(op::BitwiseAnd, &[base, mask]);
         let bytes = self.on_ints(op::ISub, &[low, base]);
@@ -2024,7 +2132,12 @@ impl Writer<'_> {
     /// they are read by address.
     fn reaches(&mut self, access: Value, space: Space, low: Id, when: Id) -> Id {
         let inside = if space != Space::Global {
-            let end = self.number(self.words_in(space).saturating_mul(4));
+            let end = self.words_in(space).saturating_mul(4);
+            let address = self.program.arguments(access)[0];
+            if most(self.program, address, self.sizes.workgroup) < end {
+                return when;
+            }
+            let end = self.number(end);
             self.on_truths(op::ULessThan, &[low, end])
         } else if self.is_by_address() {
             let [buffer, word, _] = self.part(access, low, false);

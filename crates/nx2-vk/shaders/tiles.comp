@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Rows of a slice from blocks, or the other way round, in pieces of 16 bytes. Each group does a GOB. `tiles.rs` has the same
+// for the processor, and says where the order in a GOB is from.
+
+#version 450
+
+layout(local_size_x = 4, local_size_y = 8) in;
+
+layout(push_constant) uniform Values {
+    // Where the slice starts in the blocks, and where its rows start, in pieces.
+    uint blocks_at;
+    uint rows_at;
+    // Bytes of a row that count, and pieces from one row to the next.
+    uint row;
+    uint pitch;
+    uint height;
+    // Logarithms of the GOBs in a block: from top to bottom, and in all.
+    uint tall;
+    uint all;
+    // Pieces from one row of blocks to the next.
+    uint across;
+    // The order of the first Switch.
+    uint is_old;
+    uint to_blocks;
+};
+
+layout(binding = 0, std430) buffer Blocks { uvec4 blocks[]; };
+layout(binding = 1, std430) buffer Rows { uvec4 rows[]; };
+
+// The bits of a word that belong to the row, when `left` bytes of the row are in its piece.
+uint mask(int left) {
+    return left >= 4 ? 0xffffffffu : left <= 0 ? 0u : (1u << (left * 8)) - 1u;
+}
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x * 16u >= row || at.y >= height) {
+        return;
+    }
+    // Bits of the piece's number in its GOB: x1 y2 y1 x0 y0 on the first Switch. This one swaps x0 and y1.
+    uint x0 = at.x & 1u, x1 = at.x >> 1 & 1u;
+    uint y0 = at.y & 1u, y1 = at.y >> 1 & 1u, y2 = at.y >> 2 & 1u;
+    uint low = is_old != 0u ? x0 : y1;
+    uint high = is_old != 0u ? y1 : x0;
+    uint piece = y0 | low << 1 | high << 2 | y2 << 3 | x1 << 4;
+    uint gob = at.y >> 3 & ((1u << tall) - 1u);
+    uint place = blocks_at + (at.y >> (3u + tall)) * across + ((at.x >> 2) << (5u + all)) + (gob << 5) + piece;
+    uint line = rows_at + at.y * pitch + at.x;
+    if (to_blocks == 0u) {
+        rows[line] = blocks[place];
+        return;
+    }
+    int left = int(row - at.x * 16u);
+    if (left >= 16) {
+        blocks[place] = rows[line];
+    } else {
+        uvec4 bits = uvec4(mask(left), mask(left - 4), mask(left - 8), mask(left - 12));
+        blocks[place] = blocks[place] & ~bits | rows[line] & bits;
+    }
+}

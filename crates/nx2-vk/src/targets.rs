@@ -18,6 +18,7 @@ use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
+use crate::tiling;
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +79,8 @@ pub struct Target {
     pub sparse: Option<Sparse>,
     views: Vec<(View, vk::ImageView)>,
     layout: vk::ImageLayout,
+    /// The number of the last commands ([`Recorder::number`]) that use it.
+    used: u64,
     /// When it was last drawn to, as a count.
     pub drawn: u64,
     /// The last picture that it was used for.
@@ -194,6 +197,22 @@ impl Shape {
     pub fn bytes(&self) -> Range<u64> {
         let more = if self.volume { 0 } else { u64::from(self.layers) - 1 };
         self.at.0..self.at.0 + self.step() * more + self.layer()
+    }
+
+    /// The level and layer that start at a byte of this image and have the pixels of `other` in the same order.
+    fn part(&self, other: &Self, at: u64) -> Option<(u32, u32)> {
+        let (layer, mut rest) = (at / self.step(), at % self.step());
+        let tiles = |tiles: Tiles| Tiles { layer: 0, ..tiles };
+        for level in 0..self.levels {
+            if rest == 0 {
+                let ((row, rows, blocks), wanted) = (self.rows(level), other.rows(0));
+                let is_it = self.level(level) == other.level(0)
+                    && (row, rows, tiles(blocks)) == (wanted.0, wanted.1, tiles(wanted.2));
+                return is_it.then_some((level, layer as u32));
+            }
+            rest = rest.checked_sub(self.level_bytes(level))?;
+        }
+        None
     }
 
     /// The format that the image has on the card. ASTC is decoded, and becomes BC3 where the pixels would take much: Lichii
@@ -383,6 +402,32 @@ impl Targets {
         self.list.iter().filter(has_name).any(|target| target.shape.has(shape))
     }
 
+    /// The level and the layer or slice of an image whose bytes are those of `shape`, which has one of each. One that is up to
+    /// date goes first.
+    pub fn part(&self, shape: &Shape, place: &Place) -> Option<(Index, u32, u32)> {
+        let start = place.start().filter(|_| shape.layers == 1 && shape.levels == 1)?;
+        let mut best = (false, 0);
+        let mut found = None;
+        for &index in self.blocks.get(&(start / BLOCK)).into_iter().flatten() {
+            let target = &self.list[index];
+            let rank = (!target.is_stale(), target.drawn);
+            if target.shape.format != shape.format
+                || target.shape.volume
+                || found.is_some() && best >= rank
+            {
+                continue;
+            }
+            for at in target.place.within(&(start..start + 1)) {
+                if let Some((level, layer)) = target.shape.part(shape, at.start)
+                    && target.place.has_at(at.start, place)
+                {
+                    (best, found) = (rank, Some((Index(index), level, layer)));
+                }
+            }
+        }
+        found
+    }
+
     /// Whether an image did not get all of the memory that it needs.
     pub fn lacks(&self) -> bool {
         self.list.iter().any(|target| target.sparse.as_ref().is_some_and(|sparse| sparse.lacks))
@@ -409,15 +454,17 @@ impl Targets {
         let last = kept.take();
         let owners = std::mem::take(&mut self.owners);
         self.owned += 1;
-        self.known.clear();
-        self.known_sparse.clear();
         self.names.clear();
         self.blocks.clear();
+        // The new numbers of those that stay.
+        let mut numbers = vec![None; self.list.len()];
+        let gone: HashSet<_> = gone.iter().map(|index| index.0).collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
-            if gone.contains(&Index(number)) {
+            if gone.contains(&number) {
                 recorder.retire(target.into_garbage());
                 continue;
             }
+            numbers[number] = Some(place);
             if last == Some(Index(number)) {
                 *kept = Some(Index(place));
             }
@@ -427,6 +474,10 @@ impl Targets {
             self.add(target);
             place += 1;
         }
+        // What was found before stays found, as looking through all images for each texture takes long.
+        let renumber = |index: &mut usize| numbers[*index].map(|new| *index = new).is_some();
+        self.known.retain(|_, (index, _)| renumber(index));
+        self.known_sparse.retain(|_, index| renumber(index));
         // Some may have been refused memory before.
         for target in &mut self.list {
             if let Some(sparse) = &mut target.sparse {
@@ -525,6 +576,12 @@ impl Targets {
         target.expect("there is a target").read(recorder, layer, aspect)
     }
 
+    /// How many images there are, for the tests.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.list.len()
+    }
+
     /// Drops all images, for the tests.
     #[cfg(test)]
     pub fn forget_all(&mut self, recorder: &mut Recorder) {
@@ -588,6 +645,7 @@ pub fn change_layout(
     let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
     // SAFETY: the image lives until the commands are done, and `from` is the layout it has at this point of them.
     unsafe { recorder.gpu.device.cmd_pipeline_barrier2(commands, &info) };
+    recorder.given.barriers += 1;
     Ok(())
 }
 
@@ -663,6 +721,7 @@ impl Target {
             sparse: None,
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
+            used: 0,
             drawn: 0,
             picture: 0,
             stale: true,
@@ -698,6 +757,7 @@ impl Target {
             sparse: Some(sparse),
             views: Vec::new(),
             layout: vk::ImageLayout::UNDEFINED,
+            used: 0,
             drawn: 0,
             picture: 0,
             stale: true,
@@ -711,6 +771,7 @@ impl Target {
                 return Err(error);
             }
             target.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            target.used = recorder.number();
         }
         Ok(Some(target))
     }
@@ -817,10 +878,49 @@ impl Target {
             }
             return Ok(false);
         };
+        // What only the card has stays there.
+        let is_on_card = self.place.memory().iter().any(|range| buffers.is_on_card(range));
+        if is_on_card && self.tile(recorder, buffers, false)? {
+            self.stale = false;
+            return Ok(true);
+        }
         let memory = self.read_memory(recorder, buffers)?;
         self.stale = false;
+        self.ready_to_load(recorder);
+        let loaded = self.copy_in(recorder, &planes, &memory);
+        self.loaded(recorder, loaded).map(|()| true)
+    }
+
+    /// Lets the next commands be early ones, if those that are recorded now do not use the image yet.
+    fn ready_to_load(&mut self, recorder: &mut Recorder) {
+        let number = recorder.number();
+        let is_decoded = format::is_decoded(self.shape.format);
+        recorder.is_early = self.used != number && !(is_decoded && recorder.astc.busy == number);
+    }
+
+    /// Ends what [`Target::ready_to_load`] began. An image that was loaded early is ready to be read, which is what most are
+    /// loaded for, so that the other commands need no barrier.
+    fn loaded<T>(&mut self, recorder: &mut Recorder, result: Result<T, Error>) -> Result<T, Error> {
+        let layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let is_ready = !recorder.is_early
+            || result.is_err()
+            || self.layout != vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            || format::aspects(self.shape.format) != vk::ImageAspectFlags::COLOR;
+        let ready = if is_ready { Ok(()) } else { self.set_layout(recorder, layout) };
+        recorder.is_early = false;
+        ready.and(result)
+    }
+
+    /// Records the copies from the image's bytes.
+    fn copy_in(
+        &mut self,
+        recorder: &mut Recorder,
+        planes: &[(vk::ImageAspectFlags, u32)],
+        memory: &[u8],
+    ) -> Result<(), Error> {
         let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         self.set_layout(recorder, layout)?;
+        let mut coded = Vec::new();
         for (level, layer, start) in self.parts() {
             let (row, rows, tiles) = self.shape.rows(level);
             let size = u64::from(row) * u64::from(rows);
@@ -842,11 +942,11 @@ impl Target {
                         copy.image_subresource.base_array_layer = 0;
                         copy.image_offset.z = layer as i32;
                     }
-                    sparse::decode(recorder, self.image, &self.shape, (buffer, copy))?;
+                    coded.push((buffer, copy));
                 }
                 continue;
             }
-            for &(aspect, one) in &planes {
+            for &(aspect, one) in planes {
                 let (buffer, offset) = if one == 0 {
                     recorder.upload(size, |to| tiles.rows(from, to, row, rows, slice))?
                 } else {
@@ -865,7 +965,7 @@ impl Target {
                 }
             }
         }
-        Ok(true)
+        sparse::decode(recorder, self.image, &self.shape, &coded)
     }
 
     /// The same for one that has memory only in parts: only what may be newer.
@@ -875,10 +975,14 @@ impl Target {
         buffers: &mut Buffers,
         room: Room,
     ) -> Result<Loaded, Error> {
-        let layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        self.set_layout(recorder, layout)?;
-        let Some(sparse) = &mut self.sparse else { return Ok(Loaded::default()) };
-        sparse.load((recorder, buffers), self.image, &self.shape, &self.place, room)
+        let Some(mut sparse) = self.sparse.take() else { return Ok(Loaded::default()) };
+        let (image, shape, place) = (self.image, self.shape, self.place.clone());
+        let loaded = sparse.load((recorder, buffers), image, &shape, &place, room, |recorder| {
+            self.ready_to_load(recorder);
+            self.set_layout(recorder, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        });
+        self.sparse = Some(sparse);
+        self.loaded(recorder, loaded)
     }
 
     /// Writes it to guest memory, and waits for the card. It gives `false` when that is not supported.
@@ -888,12 +992,16 @@ impl Target {
             let aspects = vk::ImageAspectFlags::COLOR;
             change_layout(recorder, self.image, aspects, self.layout, layout)?;
             self.layout = layout;
+            self.used = recorder.number();
             sparse.store((recorder, buffers), self.image, &self.shape, &self.place)?;
             return Ok(true);
         }
         // What is decoded cannot be drawn to.
         let planes = self.planes().filter(|_| !format::is_decoded(self.shape.format));
         let Some(planes) = planes else { return Ok(false) };
+        if self.tile(recorder, buffers, true)? {
+            return Ok(true);
+        }
         let mut memory = self.read_memory(recorder, buffers)?;
         self.set_layout(recorder, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
         for (level, layer, start) in self.parts() {
@@ -914,6 +1022,62 @@ impl Target {
             tiles.put_rows(&pixels, &mut memory[start as usize..], row, rows, slice);
         }
         self.place.write(recorder, buffers, 0, &memory)?;
+        Ok(true)
+    }
+
+    /// Lets the card write the image to its buffers of guest memory, or the other way round, without waiting for it. Gives
+    /// `false` when it cannot do that for such an image.
+    fn tile(
+        &mut self,
+        recorder: &mut Recorder,
+        buffers: &mut Buffers,
+        to_blocks: bool,
+    ) -> Result<bool, Error> {
+        let Some(&[(aspect, 0)]) = self.planes().as_deref() else { return Ok(false) };
+        let pixel = format::pixel_bytes(self.shape.format, aspect);
+        let is_even = pixel.is_power_of_two();
+        if self.shape.tiles.pitch != 0 || format::is_decoded(self.shape.format) || !is_even {
+            return Ok(false);
+        }
+        let bytes = self.shape.bytes();
+        let place = self.place.clone();
+        let Some(blocks) =
+            tiling::Blocks::new(recorder, buffers, &place, bytes.end - bytes.start, to_blocks)?
+        else {
+            return Ok(false);
+        };
+        let [wide, _] = format::block(self.shape.format);
+        let (mut parts, mut copies, mut size) = (Vec::new(), Vec::new(), 0);
+        for (level, layer, start) in self.parts() {
+            let (row, rows, tiles) = self.shape.rows(level);
+            let slice = if self.shape.volume { layer } else { 0 };
+            let part = tiling::Slice::new(tiles, [row, rows, slice], start, size);
+            size += u64::from(part.pitch()) * u64::from(rows);
+            let copy = self.copy(level, layer, aspect).buffer_offset(part.rows_at);
+            copies.push(copy.buffer_row_length(part.pitch() / pixel * wide));
+            parts.push(part);
+        }
+        let layout = if to_blocks {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        } else {
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL
+        };
+        let image = self.image;
+        blocks.run(recorder, buffers, &parts, size, |recorder, rows| {
+            self.set_layout(recorder, layout)?;
+            let commands = recorder.commands()?;
+            let device = &recorder.gpu.device;
+            // SAFETY: both live until the commands are done, the image is in this layout, and the buffer has a place for all
+            // rows of each part.
+            unsafe {
+                if to_blocks {
+                    device.cmd_copy_image_to_buffer(commands, image, layout, rows, &copies);
+                } else {
+                    device.cmd_copy_buffer_to_image(commands, rows, image, layout, &copies);
+                }
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -1014,14 +1178,22 @@ impl Target {
         Ok(())
     }
 
+    pub fn layout(&self) -> vk::ImageLayout {
+        self.layout
+    }
+
     /// Makes it ready for a use, after all work so far.
     pub fn set_layout(
         &mut self,
         recorder: &mut Recorder,
         layout: vk::ImageLayout,
     ) -> Result<(), Error> {
+        self.used = recorder.number();
         // Reads after reads need nothing.
-        if layout == self.layout && layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+        use vk::ImageLayout as L;
+        if layout == self.layout
+            && matches!(layout, L::SHADER_READ_ONLY_OPTIMAL | L::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        {
             return Ok(());
         }
         let aspects = format::aspects(self.shape.format);

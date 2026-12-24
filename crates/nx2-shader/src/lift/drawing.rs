@@ -2,7 +2,7 @@
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
 use crate::Stage;
-use crate::ir::{Between, Input, Op, Output, Quad, Space, Value};
+use crate::ir::{Between, Function, Input, Op, Output, Quad, Space, Value};
 use crate::isa::Instruction;
 
 /// Places of attributes, in bytes divided by 4.
@@ -10,7 +10,7 @@ const GENERIC: std::ops::Range<u8> = 32..160;
 /// The row of a table of shading rates. NAK calls it `VPRS_TABLE_INDEX`.
 const SHADING_RATE: u8 = 23;
 const POINT_SIZE: u8 = 27;
-const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
+pub(super) const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
 const INSTANCE: u8 = 190;
 const VERTEX: u8 = 191;
 const FRONT: u8 = 255;
@@ -171,7 +171,7 @@ impl Lift {
                 let place = *POSITION.end();
                 let w = Op::Attribute { place, between: Between::Flat, centroid: false };
                 let w = self.emit(w, &[]);
-                value = self.emit(Op::FloatMul { flush: false }, &[value, w]);
+                value = self.follow(Op::FloatMul { flush: false }, &[value, w]);
             }
             return self.write(instruction, &[value]);
         }
@@ -211,6 +211,29 @@ impl Lift {
             }
         }
         if instruction.op() == Code::Ald { self.write(instruction, &values) } else { Ok(()) }
+    }
+
+    /// The input itself where a program multiplies it by w, as interpolation in space gives it, and by 1/w. Both only undo what
+    /// the host has done already.
+    pub(super) fn over_w(&self, a: Value, b: Value) -> Option<Value> {
+        let program = &self.program;
+        let is_w = |value: Value| {
+            let w =
+                Op::Attribute { place: *POSITION.end(), between: Between::Flat, centroid: false };
+            program.op(value) == w
+        };
+        let one = |a: Value, b: Value| {
+            let reciprocal =
+                matches!(program.op(a), Op::FloatFunction { function: Function::Reciprocal, .. });
+            if !reciprocal || !is_w(program.arguments(a)[0]) {
+                return None;
+            }
+            let &[input, w] = program.arguments(b) else { return None };
+            let is_input =
+                matches!(program.op(input), Op::Attribute { between: Between::Space, .. });
+            (matches!(program.op(b), Op::FloatMul { .. }) && is_input && is_w(w)).then_some(input)
+        };
+        one(a, b).or_else(|| one(b, a))
     }
 
     /// How the program's header says that a component is interpolated: two bits for each, from byte 24 on.

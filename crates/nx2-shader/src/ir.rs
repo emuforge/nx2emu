@@ -344,6 +344,8 @@ pub enum Op {
     },
     /// Everybody in the workgroup waits here, and then sees what the others have written.
     Barrier,
+    /// The same, and it says whether the argument holds for anybody.
+    Meet,
     /// What was written before it can be seen before what is written after it.
     Fence {
         workgroup: bool,
@@ -427,6 +429,7 @@ impl Op {
             | Self::FloatLess { .. }
             | Self::FloatLessEqual { .. }
             | Self::NotANumber
+            | Self::Meet
             | Self::Vote(_)
             | Self::SameWord => true,
             _ => false,
@@ -444,6 +447,7 @@ impl Op {
                 | Self::Store { .. }
                 | Self::Atomic { .. }
                 | Self::Barrier
+                | Self::Meet
                 | Self::Fence { .. }
                 | Self::Vote(_)
                 | Self::SameWord
@@ -480,6 +484,7 @@ impl Op {
                 | Self::ImageAtomic { .. }
                 | Self::Atomic { .. }
                 | Self::Barrier
+                | Self::Meet
                 | Self::Fence { .. }
                 | Self::Export(_)
                 | Self::Discard
@@ -513,6 +518,14 @@ impl Op {
             | Self::FloatRound { flush, .. }
             | Self::FloatFunction { flush, .. } => Some(flush),
             _ => None,
+        }
+    }
+
+    /// Makes an operation on floats flush denormals.
+    pub(crate) fn set_flush(&mut self) {
+        match self {
+            Self::FloatMul { flush } | Self::FloatFunction { flush, .. } => *flush = true,
+            _ => {}
         }
     }
 }
@@ -665,6 +678,7 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::Store { .. }
         | Op::Atomic { .. }
         | Op::Barrier
+        | Op::Meet
         | Op::Fence { .. }
         | Op::Vote(_)
         | Op::SameWord

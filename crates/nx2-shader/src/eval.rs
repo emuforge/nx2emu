@@ -159,7 +159,11 @@ fn together(
     let result: Vec<(usize, u32)> = match instruction.op {
         Op::Fence { .. } => Vec::new(),
         Op::Barrier if active.len() == running => Vec::new(),
-        Op::Barrier => return Err("a lane waits for others that are elsewhere".into()),
+        Op::Meet if active.len() == running => {
+            let someone = active.iter().any(|&lane| of(0, lane) != 0);
+            active.iter().map(|&lane| (lane, u32::from(someone))).collect()
+        }
+        Op::Barrier | Op::Meet => return Err("a lane waits for others that are elsewhere".into()),
         Op::Vote(vote) => {
             let mut said = part(1).map(|lane| of(0, lane) != 0);
             let result = match vote {

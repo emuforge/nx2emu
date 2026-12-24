@@ -26,6 +26,8 @@ struct Entry {
     buffer: Buffer,
     /// Whether a page has the guest's bytes, but for those in `on_card`.
     current: Vec<bool>,
+    /// The number of the last commands ([`Recorder::number`]) that use a page.
+    used: Vec<u64>,
 }
 
 impl Entry {
@@ -175,6 +177,31 @@ impl Buffers {
         }
     }
 
+    /// The bytes from `at` on as the next commands would see them, without waiting. Whether some of them are reports that the
+    /// card has not made yet, or `None` when nobody knows the bytes before the card is done.
+    pub fn latest(&self, recorder: &Recorder, at: PAddr, out: &mut [u8]) -> Option<bool> {
+        let range = at.0..at.0 + out.len() as u64;
+        if self.is_drawn(&range) || self.on_card.any(range.clone()) {
+            return None;
+        }
+        let is_pending = {
+            let writes = recorder.writes.lock();
+            let mut pending = writes.iter().filter(|write| !common(write, &range).is_empty());
+            let first = pending.next();
+            if first.into_iter().chain(pending).any(Write::has_time) {
+                return None;
+            }
+            first.is_some()
+        };
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Some(is_pending)
+    }
+
+    /// What guest memory has now, whatever the card may have, for telling about a step.
+    pub fn peek(&self, at: PAddr, out: &mut [u8]) {
+        self.guest.copy_out(at, out);
+    }
+
     /// The bytes from `at` on, for the processor's side of the renderer. It waits for the card where only that has them.
     pub fn read(
         &mut self,
@@ -288,6 +315,7 @@ impl Buffers {
             | vk::BufferUsageFlags::INDIRECT_BUFFER;
         let buffer = recorder.buffer(end - start, usage, Purpose::Card)?;
         let mut current = vec![false; ((end - start) / PAGE_SIZE) as usize];
+        let mut used = vec![0; current.len()];
         if !touching.is_empty() {
             self.merges += 1;
             recorder.full_barrier()?;
@@ -307,12 +335,14 @@ impl Buffers {
                 }
                 let first = ((other - start) / PAGE_SIZE) as usize;
                 current[first..first + old.current.len()].copy_from_slice(&old.current);
+                // The copy above writes them.
+                used[first..first + old.current.len()].fill(recorder.number());
                 recorder.retire(Garbage::Buffer(old.buffer));
             }
             recorder.full_barrier()?;
         }
         let handle = buffer.handle;
-        self.entries.insert(start, Entry { buffer, current });
+        self.entries.insert(start, Entry { buffer, current, used });
         Ok((handle, range.start - start))
     }
 
@@ -358,14 +388,22 @@ impl Buffers {
         let whole = pages(&range);
         self.look();
         let start = range.start - found.1;
-        let current = &self.entries[&start].current;
         let first = ((whole.start - start) / PAGE_SIZE) as usize;
-        if current[first..first + ((whole.end - whole.start) / PAGE_SIZE) as usize]
-            .iter()
-            .all(|&is| is)
-        {
+        let these = first..first + ((whole.end - whole.start) / PAGE_SIZE) as usize;
+        let number = recorder.number();
+        let entry = self.entries.get_mut(&start).expect("it was found above");
+        // Whether the commands that are recorded now use a page that is out of date.
+        let mut is_used = false;
+        let mut is_current = true;
+        for (current, used) in entry.current[these.clone()].iter().zip(&mut entry.used[these]) {
+            is_used |= !current && *used == number;
+            is_current &= current;
+            *used = number;
+        }
+        if is_current {
             return Ok(found);
         }
+        let current = &self.entries[&start].current;
         let mut old: Vec<Range<u64>> = Vec::new();
         for page in whole.step_by(PAGE_SIZE as usize) {
             if !current[((page - start) / PAGE_SIZE) as usize] {
@@ -393,13 +431,23 @@ impl Buffers {
                 copies.push((from, copy));
             }
         }
-        recorder.full_barrier()?;
-        let commands = recorder.commands()?;
+        // Commands that did not use these pages yet can have them from the start, and need no barrier for it.
+        let commands = if copies.is_empty() {
+            None
+        } else if is_used {
+            recorder.full_barrier()?;
+            Some(recorder.commands()?)
+        } else {
+            Some(recorder.early()?)
+        };
         for (from, copy) in copies {
+            let Some(commands) = commands else { break };
             // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
             unsafe { recorder.gpu.device.cmd_copy_buffer(commands, from, found.0, &[copy]) };
         }
-        recorder.full_barrier()?;
+        if is_used {
+            recorder.full_barrier()?;
+        }
         for run in &old {
             self.set_current(run, true);
         }
@@ -422,6 +470,10 @@ impl Buffers {
             self.look();
             self.watch(&inner);
             self.set_current(&inner, true);
+            let start = range.start - found.1;
+            let of = (inner.start - start) / PAGE_SIZE..(inner.end - start) / PAGE_SIZE;
+            let entry = self.entries.get_mut(&start).expect("it was found above");
+            entry.used[of.start as usize..of.end as usize].fill(recorder.number());
             for end in [whole.start..inner.start, inner.end..whole.end] {
                 if !end.is_empty() {
                     self.sync(recorder, PAddr(end.start), end.end - end.start)?;
@@ -431,6 +483,11 @@ impl Buffers {
             self.sync(recorder, PAddr(whole.start), whole.end - whole.start)?;
         }
         Ok(found)
+    }
+
+    /// Whether the card has something of the range that guest memory does not.
+    pub fn is_on_card(&self, range: &Range<u64>) -> bool {
+        self.on_card.any(range.clone())
     }
 
     /// The commands recorded so far wrote these bytes, and guest memory does not have them.
@@ -482,9 +539,12 @@ impl Buffers {
         let (from, offset) = recorder.upload(data.len() as u64, |out| out.copy_from_slice(data))?;
         recorder.full_barrier()?;
         let commands = recorder.commands()?;
+        let number = recorder.number();
         for start in touching {
-            let entry = &self.entries[&start];
+            let entry = self.entries.get_mut(&start).expect("it was found above");
             let part = range.start.max(start)..range.end.min(entry.end(start));
+            let of = pages(&(part.start - start..part.end - start));
+            entry.used[(of.start / PAGE_SIZE) as usize..(of.end / PAGE_SIZE) as usize].fill(number);
             let copy = [vk::BufferCopy {
                 src_offset: offset + part.start - range.start,
                 dst_offset: part.start - start,

@@ -9,7 +9,8 @@ use nx2_types::ResultCode;
 
 use crate::control::Control;
 use crate::framework::{
-    Answer, Call, Command, Interface, Out, Params, done, fixed, named, real, results, token,
+    Answer, Call, Command, Interface, Journal, Out, Params, done, fixed, named, real, results,
+    token,
 };
 use crate::saves::{Entry, Saves, Shared, Volume, Which, codes, commit_all, lock, normalize};
 
@@ -69,7 +70,11 @@ impl Files {
 
 /// Says what went wrong with a file of the host.
 fn failed(call: &Call<'_>, error: &std::io::Error) -> ResultCode {
-    call.journal.say(format!("a save or a file of the game: {error}"));
+    failed_later(call.journal, error)
+}
+
+fn failed_later(journal: &Journal, error: &std::io::Error) -> ResultCode {
+    journal.say(format!("a save or a file of the game: {error}"));
     match error.kind() {
         std::io::ErrorKind::ResourceBusy => codes::LOCKED,
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::OutOfMemory => codes::NO_SPACE,
@@ -402,8 +407,9 @@ impl DataStorage {
         if offset.checked_add(size).is_none_or(|end| end > self.0.size()) {
             return Err(codes::OUT_OF_RANGE.into());
         }
-        call.fill(0, size, |call, at, part| {
-            self.0.read_at(offset + at, part).map_err(|error| failed(call, &error))
+        let (file, journal) = (self.0.clone(), call.journal.clone());
+        call.fill_later(0, size, move |at, part| {
+            file.read_at(offset + at, part).map_err(|error| failed_later(&journal, &error))
         })?;
         done()
     }
@@ -729,8 +735,8 @@ impl Interface for Directory {
 
 #[cfg(test)]
 mod tests {
-    use nx2_kernel::ipc::Buffer;
     use nx2_kernel::ipc::Direction::{In, Out as Write};
+    use nx2_kernel::ipc::{Buffer, Outcome};
     use nx2_types::VAddr;
 
     use super::*;
@@ -835,6 +841,44 @@ mod tests {
         let there = paths(kernel, ["/c"]);
         assert_eq!(tree.full(kernel, 8, &[2, 0, 0, 0], &there, &[]).result, codes::NO_WRITING);
         assert!(!folder.0.exists());
+    }
+
+    #[test]
+    fn a_large_read_is_not_done_inside_of_the_request() {
+        const SIZE: usize = 0x4000;
+        struct Broken;
+        impl nx2_formats::Source for Broken {
+            fn size(&self) -> u64 {
+                SIZE as u64
+            }
+            fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        }
+        let kernel = &mut FakeKernel::new();
+        let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(SIZE + 5).collect();
+        let to = [buffer(0, SIZE as u64, Write, false)];
+        let read = all(&[&5_i64.to_le_bytes(), &(SIZE as i64).to_le_bytes()]);
+        let request = nx2_kernel::ipc::Request {
+            protocol: nx2_kernel::ipc::Protocol::Cmif,
+            command: 0,
+            data: &read,
+            copied: &[],
+            moved: &[],
+            objects: &[],
+            buffers: &to,
+            pid: None,
+        };
+        let mut image = Probe::new(DataStorage(Arc::new(bytes.clone())));
+        let Outcome::Later(work) = image.session.request(&request, kernel) else {
+            panic!("the kernel would wait for the file");
+        };
+        assert_eq!(memory(kernel, 0, SIZE), [0; SIZE]);
+        assert_eq!(work().result, ResultCode::SUCCESS);
+        assert_eq!(memory(kernel, 0, SIZE), bytes[5..]);
+        let mut broken = Probe::new(DataStorage(Arc::new(Broken)));
+        let read = all(&[&[0; 8], &(SIZE as i64).to_le_bytes()]);
+        assert_eq!(broken.full(kernel, 0, &read, &to, &[]).result, results::UNKNOWN);
     }
 
     #[test]

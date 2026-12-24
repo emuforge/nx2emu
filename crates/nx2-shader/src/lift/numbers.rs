@@ -5,8 +5,9 @@
 
 use super::{Code, Error, Field, Lift, unsupported};
 use crate::Stage;
-use crate::ir::{Input, Op, Rounding, Value};
-use crate::isa::Instruction;
+use crate::denormals::unsigned;
+use crate::ir::{Function, Input, Op, Rounding, Value};
+use crate::{ir, isa::Instruction};
 
 const SIGN: u32 = 0x8000_0000;
 const INFINITY: u32 = 0x7f80_0000;
@@ -172,8 +173,70 @@ impl Lift {
         self.emit(Op::Both, &[a, b])
     }
 
+    /// Keeps the instruction that gives a result with a directed rounding when it is rounded to the nearest.
+    fn or_nearest(&mut self, result: Value, op: Op, arguments: &[Value]) -> Value {
+        if result.index() + 1 == self.program.instructions.len() {
+            let nearest = Value(self.program.instructions.len() as u32);
+            let instruction = ir::Instruction { op, arguments: arguments.to_vec() };
+            self.program.instructions.push(instruction);
+            self.directed.push((result, nearest));
+        }
+        result
+    }
+
+    /// Rounds to the nearest what only sines and cosines read. Hosts bring the turns to their own unit first, which costs more
+    /// than the last bit.
+    pub(super) fn round_simply(&mut self) {
+        if self.directed.is_empty() {
+            return;
+        }
+        let mut exact = vec![false; self.program.instructions.len()];
+        let program = &self.program;
+        let order: Vec<Value> =
+            program.blocks.iter().flat_map(|block| block.instructions.iter().copied()).collect();
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
+            for &user in order.iter().rev() {
+                let passes = match program.op(user) {
+                    Op::FloatFunction { function: Function::Sin | Function::Cos, .. } => continue,
+                    Op::Select | Op::Phi { .. } | Op::And | Op::Or | Op::Xor => {
+                        !exact[user.index()]
+                    }
+                    _ => false,
+                };
+                for (place, &argument) in program.arguments(user).iter().enumerate() {
+                    let passes = passes
+                        && (program.op(user) != Op::Select || place != 0)
+                        && (!matches!(program.op(user), Op::And | Op::Or | Op::Xor)
+                            || unsigned(program, user) == Some(argument));
+                    if !passes && !std::mem::replace(&mut exact[argument.index()], true) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (result, nearest) in std::mem::take(&mut self.directed) {
+            if !exact[result.index()] {
+                let instruction = self.program.instructions[nearest.index()].clone();
+                self.program.instructions[result.index()] = instruction;
+            }
+        }
+        self.program.clean();
+    }
+
+    /// Lets the operations of which nothing is known flush denormals where the program's others do.
+    pub(super) fn settle_denormals(&mut self) {
+        let program = &mut self.program;
+        let mut values = program.blocks.iter().flat_map(|block| &block.instructions);
+        if values.any(|&value| program.op(value).flushes() == Some(true)) {
+            for value in std::mem::take(&mut self.unsaid) {
+                program.instructions[value.index()].op.set_flush();
+            }
+        }
+    }
+
     pub(super) fn sum_rounded(&mut self, a: Value, b: Value, to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatAdd { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
@@ -190,7 +253,8 @@ impl Lift {
         } else {
             result
         };
-        self.flushed(result, flush)
+        let result = self.flushed(result, flush);
+        self.or_nearest(result, Op::FloatAdd { flush }, &[a, b])
     }
 
     /// The nearest sum, and exactly what it lacks (Knuth's two-sum).
@@ -207,6 +271,29 @@ impl Lift {
         (sum, self.emit(add, &[rest_a, rest_b]))
     }
 
+    /// A product that is rounded towards zero, where denormals are zero. A result that the nearest puts too far from zero goes one
+    /// float back. Not a number and infinities from infinite factors stay.
+    fn product_cut(&mut self, a: Value, b: Value) -> Value {
+        let (mul, fused) = (Op::FloatMul { flush: true }, Op::FloatFused { flush: true });
+        let product = self.emit(mul, &[a, b]);
+        // What a product below 2^-79 lacks can be a denormal. Its factors are below 2^48, so they can grow by 2^64.
+        let size = self.with(Op::And, product, !SIGN);
+        let small = self.with(Op::Less { signed: false }, size, 49 << 23);
+        let (one, large) = (self.number(0x3f80_0000), self.number(0x5f80_0000));
+        let scale = self.emit(Op::Select, &[small, large, one]);
+        let grown = self.emit(mul, &[a, scale]);
+        let minus = self.with(Op::Xor, product, SIGN);
+        let minus = self.emit(mul, &[minus, scale]);
+        let error = self.emit(fused, &[grown, b, minus]);
+        let sign = self.with(Op::And, product, SIGN);
+        let more = self.emit(Op::Xor, &[error, sign]);
+        let too_far = self.with(Op::FloatLess { flush: true }, more, 0);
+        let less = self.with(Op::Add, product, !0);
+        let result = self.emit(Op::Select, &[too_far, less, product]);
+        let result = self.flushed(result, true);
+        self.or_nearest(result, mul, &[a, b])
+    }
+
     pub(super) fn product_rounded(
         &mut self,
         a: Value,
@@ -214,8 +301,11 @@ impl Lift {
         to: Rounding,
         flush: bool,
     ) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatMul { flush }, &[a, b]);
+        }
+        if flush && to == Rounding::Zero {
+            return self.product_cut(a, b);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
         let exact = Op::FloatMul { flush: false };
@@ -243,14 +333,15 @@ impl Lift {
         let error = self.emit(Op::Select, &[vanished, least, error]);
         let finite = self.are_finite([a, b]);
         let result = self.directed(product, error, to, finite);
-        self.flushed(result, flush)
+        let result = self.flushed(result, flush);
+        self.or_nearest(result, Op::FloatMul { flush }, &[a, b])
     }
 
     /// A product and a sum, rounded once. What the nearest lacks is found as in Boldo and Muller, "Exact and Approximated Error
     /// of the FMA". It is not exact where the product's lower half is too small for a float, which is below about 2^-102, or
     /// where the product alone is too large for one.
     pub(super) fn fused_rounded(&mut self, terms: [Value; 3], to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::FloatFused { flush }, &terms);
         }
         let [a, b, c] = terms.map(|term| self.flushed(term, flush));
@@ -269,12 +360,13 @@ impl Lift {
         let last = self.are_finite([c, c]);
         let finite = self.emit(Op::Both, &[factors, last]);
         let result = self.directed(nearest, error, to, finite);
-        self.flushed(result, flush)
+        let result = self.flushed(result, flush);
+        self.or_nearest(result, Op::FloatFused { flush }, &[a, b, c])
     }
 
     /// A whole number as a float.
     pub(super) fn whole_rounded(&mut self, x: Value, signed: bool, to: Rounding) -> Value {
-        if to == Rounding::Even {
+        if to == Rounding::Even || !self.exact {
             return self.emit(Op::ToFloat { signed }, &[x]);
         }
         let sign = if signed { self.with(Op::And, x, SIGN) } else { self.number(0) };
