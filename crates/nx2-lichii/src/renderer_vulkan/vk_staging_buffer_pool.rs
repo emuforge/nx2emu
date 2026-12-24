@@ -16,6 +16,7 @@ use ash::vk;
 use self::vk_staging_buffer_entries::StagingBufferEntries;
 use self::vk_stream_ring::StreamRing;
 use crate::buffer_cache::command_arena::ArenaClock;
+use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{
@@ -516,6 +517,8 @@ type StagingBuffersCache = [StagingBuffers; NUM_LEVELS];
 
 pub struct StagingBufferPool {
     device: Arc<Device>,
+    /// The scheduler's, for the ticks that C++ asks the scheduler for
+    master_semaphore: Arc<MasterSemaphore>,
     clock: Option<Arc<ArenaClock>>,
 
     stream_buffer: Buffer,
@@ -586,6 +589,7 @@ impl StagingBufferPool {
         assert!(stream_pointer.size != 0, "Stream buffer must be host visible!");
         Self {
             device: Arc::clone(device),
+            master_semaphore: Arc::clone(scheduler.get_master_semaphore()),
             clock,
             stream_buffer,
             stream_buffer_address,
@@ -619,48 +623,53 @@ impl StagingBufferPool {
 
     pub fn touch_stream_range(
         &mut self,
-        scheduler: &Scheduler,
+        _scheduler: &Scheduler,
         offset: vk::DeviceSize,
         size: usize,
     ) {
-        let now = self.now(scheduler);
+        let now = self.now();
         self.stream_ring.touch_range(offset as usize, size, now);
     }
 
-    fn now(&self, scheduler: &Scheduler) -> u64 {
-        self.clock.as_ref().map_or_else(|| scheduler.current_tick(), |clock| clock.now())
+    fn now(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or_else(|| self.master_semaphore.current_tick(), |clock| clock.now())
     }
 
-    fn is_free(clock: Option<&ArenaClock>, scheduler: &Scheduler, tick: u64) -> bool {
-        clock.map_or_else(
-            || scheduler.is_free(tick),
-            |clock| clock.is_free(tick, |real| scheduler.is_free(real)),
-        )
+    /// `IsFree(tick)`, which does not borrow the pool
+    fn is_free(&self) -> impl Fn(u64) -> bool + use<> {
+        let clock = self.clock.clone();
+        let master_semaphore = Arc::clone(&self.master_semaphore);
+        move |tick| match &clock {
+            Some(clock) => clock.is_free(tick, |real| master_semaphore.is_free(real)),
+            None => master_semaphore.is_free(tick),
+        }
     }
 
     pub fn request(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &Scheduler,
+        _scheduler: &Scheduler,
         size: usize,
         usage: MemoryUsage,
         deferred: bool,
     ) -> StagingBufferRef {
         if !deferred && usage == MemoryUsage::Upload && size <= self.stream_ring.region_size() {
-            return self.get_stream_buffer(memory_allocator, scheduler, size);
+            return self.get_stream_buffer(memory_allocator, size);
         }
-        self.get_staging_buffer(memory_allocator, scheduler, size, usage, deferred)
+        self.get_staging_buffer(memory_allocator, size, usage, deferred)
     }
 
-    pub fn free_deferred(&mut self, scheduler: &Scheduler, r#ref: &mut StagingBufferRef) {
-        let now = self.now(scheduler);
+    pub fn free_deferred(&mut self, r#ref: &mut StagingBufferRef) {
+        let now = self.now();
         let cache_level = &mut self.get_cache(r#ref.usage)[r#ref.log2_level as usize];
         let retired = cache_level.retire_deferred(r#ref.index, now);
         assert!(retired, "a staging buffer that was not handed out deferred");
     }
 
-    pub fn extend_tick(&mut self, scheduler: &Scheduler, from_tick: u64) {
-        let now = self.now(scheduler);
+    pub fn extend_tick(&mut self, from_tick: u64) {
+        let now = self.now();
         if now <= from_tick {
             return;
         }
@@ -674,12 +683,12 @@ impl StagingBufferPool {
         }
     }
 
-    pub fn tick_frame(&mut self, memory_allocator: &MemoryAllocator, scheduler: &Scheduler) {
+    pub fn tick_frame(&mut self, _memory_allocator: &MemoryAllocator, _scheduler: &Scheduler) {
         self.current_delete_level = (self.current_delete_level + 1) % NUM_LEVELS;
 
-        self.release_cache(scheduler, MemoryUsage::DeviceLocal);
-        self.release_cache(scheduler, MemoryUsage::Upload);
-        self.release_cache(scheduler, MemoryUsage::Download);
+        self.release_cache(MemoryUsage::DeviceLocal);
+        self.release_cache(MemoryUsage::Upload);
+        self.release_cache(MemoryUsage::Download);
     }
 
     /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.
@@ -687,38 +696,30 @@ impl StagingBufferPool {
     /// the clock per region.
     fn with_region_free<R>(
         &mut self,
-        scheduler: &Scheduler,
         f: impl FnOnce(&mut StreamRing<{ StagingBufferPool::NUM_SYNCS }>, &dyn Fn(u64) -> bool) -> R,
     ) -> R {
-        let Some(clock) = self.clock.clone() else {
-            let gpu_tick = scheduler.get_master_semaphore().known_gpu_tick();
+        if self.clock.is_none() {
+            let gpu_tick = self.master_semaphore.known_gpu_tick();
             return f(&mut self.stream_ring, &|tick| gpu_tick >= tick);
-        };
-        f(&mut self.stream_ring, &|tick| Self::is_free(Some(&clock), scheduler, tick))
+        }
+        let is_free = self.is_free();
+        f(&mut self.stream_ring, &is_free)
     }
 
     fn get_stream_buffer(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &Scheduler,
         size: usize,
     ) -> StagingBufferRef {
         let mut offset = self.stream_ring.try_allocate_fast(size);
         if offset.is_none() {
-            let now = self.now(scheduler);
-            offset = self.with_region_free(scheduler, |stream_ring, is_free| {
-                stream_ring.allocate(size, now, is_free)
-            });
+            let now = self.now();
+            offset = self
+                .with_region_free(|stream_ring, is_free| stream_ring.allocate(size, now, is_free));
         }
         let Some(offset) = offset else {
             // Avoid waiting for the previous usages to be free
-            return self.get_staging_buffer(
-                memory_allocator,
-                scheduler,
-                size,
-                MemoryUsage::Upload,
-                false,
-            );
+            return self.get_staging_buffer(memory_allocator, size, MemoryUsage::Upload, false);
         };
         let (stream_epoch0, stream_epoch1) = self.stream_ring.region_epochs(offset, size);
         StagingBufferRef { stream_epoch0, stream_epoch1, ..self.stream_ref(offset, size) }
@@ -737,30 +738,27 @@ impl StagingBufferPool {
     fn get_staging_buffer(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &Scheduler,
         size: usize,
         usage: MemoryUsage,
         deferred: bool,
     ) -> StagingBufferRef {
-        if let Some(r#ref) = self.try_get_reserved_buffer(scheduler, size, usage, deferred) {
+        if let Some(r#ref) = self.try_get_reserved_buffer(size, usage, deferred) {
             return r#ref;
         }
-        self.create_staging_buffer(memory_allocator, scheduler, size, usage, deferred)
+        self.create_staging_buffer(memory_allocator, size, usage, deferred)
     }
 
     fn try_get_reserved_buffer(
         &mut self,
-        scheduler: &Scheduler,
         size: usize,
         usage: MemoryUsage,
         deferred: bool,
     ) -> Option<StagingBufferRef> {
-        let clock = self.clock.clone();
-        let now = self.now(scheduler);
+        let is_tick_free = self.is_free();
+        let now = self.now();
         let cache_level = &mut self.get_cache(usage)[log2_ceil(size) as usize];
 
-        let is_free =
-            |entry: &StagingBuffer| Self::is_free(clock.as_deref(), scheduler, entry.tick);
+        let is_free = |entry: &StagingBuffer| is_tick_free(entry.tick);
         let hint = cache_level.iterate_index;
         let entries = &mut cache_level.entries;
         let position = entries[hint..]
@@ -784,7 +782,6 @@ impl StagingBufferPool {
     fn create_staging_buffer(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &Scheduler,
         size: usize,
         usage: MemoryUsage,
         deferred: bool,
@@ -815,10 +812,10 @@ impl StagingBufferPool {
         if buffer.is_null() {
             // No memory left for it (#262: Mario Kart World on an 8 GB laptop with Intel UHD, a
             // 128 MiB upload). Free the idle staging buffers and try again, then wait for the GPU.
-            self.release_idle_buffers(scheduler);
+            self.release_idle_buffers();
             buffer = try_create();
             if buffer.is_null() {
-                self.release_memory(scheduler);
+                self.wait_and_release();
                 buffer = try_create();
             }
         }
@@ -832,7 +829,7 @@ impl StagingBufferPool {
             let offset = if usage != MemoryUsage::Upload || deferred {
                 None
             } else {
-                self.with_region_free(scheduler, |stream_ring, is_free| {
+                self.with_region_free(|stream_ring, is_free| {
                     stream_ring.take_at_cursor(size, is_free)
                 })
             };
@@ -862,7 +859,7 @@ impl StagingBufferPool {
             usage,
             log2_level: log2_size,
             index: self.unique_ids,
-            tick: self.now(scheduler),
+            tick: self.now(),
             retired: false,
         };
         self.unique_ids += 1;
@@ -887,8 +884,14 @@ impl StagingBufferPool {
 
     /// Bytes of the cached staging buffers of a kind, idle or in use (`EDEN_NX2_MEM_TRACE`).
     #[must_use]
-    pub fn cached_bytes(&mut self, usage: MemoryUsage) -> u64 {
-        self.get_cache(usage)
+    pub fn cached_bytes(&self, usage: MemoryUsage) -> u64 {
+        let cache = match usage {
+            MemoryUsage::DeviceLocal => &self.device_local_cache,
+            MemoryUsage::Upload => &self.upload_cache,
+            MemoryUsage::Download => &self.download_cache,
+            MemoryUsage::Stream => panic!("Invalid memory usage={usage:?}"),
+        };
+        cache
             .iter()
             .enumerate()
             .map(|(level, buffers)| (buffers.entries.len() + buffers.deferred.len(), level))
@@ -899,21 +902,26 @@ impl StagingBufferPool {
 
     /// Out of device memory: waits for the submitted work without submitting, then frees every
     /// staging buffer the GPU is done with. Those handed out since the last submit stay.
-    pub fn release_memory(&mut self, scheduler: &Scheduler) {
+    pub fn release_memory(&mut self, _scheduler: &Scheduler) {
+        self.wait_and_release();
+    }
+
+    /// The body of `ReleaseMemory`
+    fn wait_and_release(&mut self) {
         // Waits for the submitted ticks only (#1993). This runs while a draw or dispatch is set up,
         // and a submit would leave its earlier bindings in the submitted command buffer. Buffers
         // handed out in the open tick stay busy, as they may feed commands not recorded yet.
-        scheduler.get_master_semaphore().wait(scheduler.current_tick() - 1);
-        self.release_idle_buffers(scheduler);
+        self.master_semaphore.wait(self.master_semaphore.current_tick() - 1);
+        self.release_idle_buffers();
     }
 
     /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
-    fn release_idle_buffers(&mut self, scheduler: &Scheduler) {
-        let Self { clock, device_local_cache, upload_cache, download_cache, .. } = self;
-        let is_free = |tick: u64| Self::is_free(clock.as_deref(), scheduler, tick);
+    fn release_idle_buffers(&mut self) {
+        let is_free = self.is_free();
+        let Self { device_local_cache, upload_cache, download_cache, .. } = self;
         for cache in [device_local_cache, upload_cache, download_cache] {
             for staging in cache {
-                staging.reap_retired(is_free);
+                staging.reap_retired(&is_free);
                 staging.entries.retain(|entry| !is_free(entry.tick));
                 staging.delete_index = 0;
                 staging.iterate_index = 0;
@@ -921,17 +929,16 @@ impl StagingBufferPool {
         }
     }
 
-    fn release_cache(&mut self, scheduler: &Scheduler, usage: MemoryUsage) {
-        self.release_level(scheduler, usage, self.current_delete_level);
+    fn release_cache(&mut self, usage: MemoryUsage) {
+        self.release_level(usage, self.current_delete_level);
     }
 
     /// `ReleaseLevel(cache, log2)`, with the kind that names the cache.
-    fn release_level(&mut self, scheduler: &Scheduler, usage: MemoryUsage, log2: usize) {
+    fn release_level(&mut self, usage: MemoryUsage, log2: usize) {
         const DELETIONS_PER_TICK: usize = 16;
-        let clock = self.clock.clone();
-        let is_free = |tick: u64| Self::is_free(clock.as_deref(), scheduler, tick);
+        let is_free = self.is_free();
         let staging = &mut self.get_cache(usage)[log2];
-        staging.reap_retired(is_free);
+        staging.reap_retired(&is_free);
         let old_size = staging.entries.len();
 
         // Keep two idle upload buffers per level up to 32 MiB (under 128 MiB in all). Each level is
