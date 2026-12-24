@@ -83,6 +83,15 @@ impl Macros {
         true
     }
 
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The code, between two calls.
+    pub fn words(&self) -> &[u32] {
+        self.code.words()
+    }
+
     /// `TuringMacroJit::Prepare`.
     fn prepare(&mut self) {
         #[cfg(test)]
@@ -156,6 +165,17 @@ struct Host<'a, 'b> {
 }
 
 impl Context<'_> {
+    /// Which code the macro of a method is in, and where it starts.
+    pub(crate) fn macro_entry(&self, class: Class, method: usize) -> (usize, u32) {
+        // The compute class uses the 3D class's programs, or starts, until it loads its own.
+        let compute = &self.channel.engines.kepler_compute;
+        let is_compute = class == Class::Compute;
+        let code = usize::from(is_compute && compute.native_compute_uploaded);
+        let positions = usize::from(is_compute && compute.native_compute_positions_bound);
+        let entry = (method.saturating_sub(MACRO_REGISTERS_START) >> 1) % STARTS;
+        (code, self.shared.macros[positions].positions[entry])
+    }
+
     /// Runs the macro of a method. `parameters` are what it reads, and are used up.
     pub(crate) fn execute_macro(
         &mut self,
@@ -164,14 +184,11 @@ impl Context<'_> {
         parameters: &mut Vec<u32>,
         data_ram: &mut [u32],
     ) {
-        // The compute class uses the 3D class's programs, or starts, until it loads its own.
-        let compute = &self.channel.engines.kepler_compute;
-        let is_compute = class == Class::Compute;
-        let code = usize::from(is_compute && compute.native_compute_uploaded);
-        let positions = usize::from(is_compute && compute.native_compute_positions_bound);
-        let entry = (method.saturating_sub(MACRO_REGISTERS_START) >> 1) % STARTS;
-        let start = self.shared.macros[positions].positions[entry];
         self.shared.counts.macros += 1;
+        if self.is_front() && self.run_with_list_words(class, method, parameters, data_ram) {
+            return;
+        }
+        let (code, start) = self.macro_entry(class, method);
         let macros = &mut self.shared.macros[code];
         macros.prepare();
         let result = if let Some(program) = macros.program.take() {
@@ -239,6 +256,15 @@ impl Context<'_> {
         let address = u64::from(registers[MEM_ADDRESS_A] & 0x1ff_ffff) << 32
             | u64::from(registers[MEM_ADDRESS_B]);
         let ram = registers[DATA_RAM_ADDRESS] as usize;
+        let taken = match method {
+            DMA_WRITE => value.min(LARGEST_DMA) as usize,
+            DMA_REDUCTION => 2,
+            _ => 0,
+        };
+        // Words that only the card has yet.
+        if self.has_list_words(ram..ram.saturating_add(taken)) {
+            self.settle_list_words(None, data_ram);
+        }
         let word = |data_ram: &[u32], at: usize| data_ram.get(at).copied().unwrap_or(0);
         match method {
             DMA_READ | DMA_READ_FIFOED => {

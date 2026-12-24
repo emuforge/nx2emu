@@ -54,6 +54,7 @@ use crate::rasterizer_interface::{
 };
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
+use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
 use crate::renderer_vulkan::vk_compute_pipeline::{BindCommand, ComputePipeline, ConfigureResult};
 use crate::renderer_vulkan::vk_depth_stencil_download::is_d24s8_dma_layout;
@@ -4269,8 +4270,9 @@ impl RasterizerVulkan {
         fits
     }
 
-    pub fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
-        self.buffer_cache_runtime.nx2_slots().acquire()
+    /// Who holds the slots, for the thread that takes them.
+    pub fn nx2_list_slot_holds(&mut self) -> Arc<ListSlotHolds> {
+        self.buffer_cache_runtime.nx2_slots().holds()
     }
 
     pub fn nx2_release_list_slot(&mut self, slot: u32) {

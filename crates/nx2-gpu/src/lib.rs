@@ -18,6 +18,7 @@ mod front;
 pub mod gpu;
 mod gpu_written_lists;
 pub mod invalidation_accumulator;
+pub mod list_slots;
 mod log;
 mod macro_engine;
 mod macro_memo;

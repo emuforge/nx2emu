@@ -8,6 +8,8 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
 
@@ -49,9 +51,7 @@ pub struct Nx2ListSlots {
     readback: Buffer,
     /// The owed slot words, host-visible: SLOT_WORD_BYTES a slot
     landing: Buffer,
-    holds: Vec<u32>,
-    /// Where `acquire` looks first
-    next: u32,
+    holds: Arc<ListSlotHolds>,
     owed: OwedWords,
     /// By QMD device address
     qmd_slots: HashMap<DAddr, [u32; 3]>,
@@ -66,14 +66,61 @@ impl Default for Nx2ListSlots {
             buffer: Buffer::default(),
             readback: Buffer::default(),
             landing: Buffer::default(),
-            holds: vec![0; SLOT_COUNT as usize],
-            next: 0,
+            holds: Arc::default(),
             owed: OwedWords::default(),
             qmd_slots: HashMap::new(),
             copies: Vec::new(),
             taken: Vec::new(),
             patched_binds: 0,
         }
+    }
+}
+
+/// How many hold each slot. The front of the split graphics thread takes slots while the back draws.
+pub struct ListSlotHolds {
+    counts: Vec<AtomicU32>,
+    /// Where `acquire` looks first
+    next: AtomicU32,
+}
+
+impl Default for ListSlotHolds {
+    fn default() -> Self {
+        Self {
+            counts: (0..SLOT_COUNT).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+        }
+    }
+}
+
+impl ListSlotHolds {
+    /// A slot nobody holds, held for the caller.
+    #[must_use]
+    pub fn acquire(&self) -> Option<u32> {
+        let next = self.next.load(Ordering::Relaxed);
+        let slot = (0..SLOT_COUNT).map(|i| next.wrapping_add(i) % SLOT_COUNT).find(|&slot| {
+            let count = &self.counts[slot as usize];
+            count.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        })?;
+        self.next.store(slot + 1, Ordering::Relaxed);
+        Some(slot)
+    }
+
+    fn add(&self, slot: u32) {
+        self.counts[slot as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drops a hold of `slot`.
+    pub fn release(&self, slot: u32) {
+        let Some(count) = self.counts.get(slot as usize) else { return };
+        let less = |count: u32| count.checked_sub(1);
+        if count.try_update(Ordering::Release, Ordering::Relaxed, less).is_err() {
+            eprintln!("Nx2 list slot {slot} released without a hold");
+        }
+    }
+
+    #[must_use]
+    pub fn held(&self, slot: u32) -> bool {
+        self.counts.get(slot as usize).is_some_and(|count| count.load(Ordering::Acquire) != 0)
     }
 }
 
@@ -151,35 +198,19 @@ impl Nx2ListSlots {
         self.buffer.is_some() && self.landing.is_some()
     }
 
-    /// A slot nobody holds, held for the caller.
     #[must_use]
-    pub fn acquire(&mut self) -> Option<u32> {
-        for i in 0..SLOT_COUNT {
-            let slot = self.next.wrapping_add(i) % SLOT_COUNT;
-            if self.holds[slot as usize] == 0 {
-                self.holds[slot as usize] = 1;
-                self.next = slot + 1;
-                return Some(slot);
-            }
-        }
-        None
+    pub fn holds(&self) -> Arc<ListSlotHolds> {
+        self.holds.clone()
     }
 
     /// Drops a hold of `slot`.
     pub fn release(&mut self, slot: u32) {
-        let Some(holds) = self.holds.get_mut(slot as usize) else {
-            return;
-        };
-        if *holds == 0 {
-            eprintln!("Nx2 list slot {slot} released without a hold");
-            return;
-        }
-        *holds -= 1;
+        self.holds.release(slot);
     }
 
     #[must_use]
     pub fn held(&self, slot: u32) -> bool {
-        self.holds.get(slot as usize).is_some_and(|holds| *holds != 0)
+        self.holds.held(slot)
     }
 
     /// Records the copy of the `count` words at `src_offset` of `src` (the list's host buffer, the
@@ -232,7 +263,7 @@ impl Nx2ListSlots {
         }
         let slot = placeholder_slot(value);
         let word = placeholder_word(value);
-        self.holds[slot as usize] += 1;
+        self.holds.add(slot);
         // The slot word's host copy, which land_taken reads once this tick ran. The slot stays held
         // while the word is owed, so no later snapshot changes it before then.
         self.prepare(memory_allocator, scheduler);
@@ -279,7 +310,7 @@ impl Nx2ListSlots {
         }
         // The new holds first: an old hold of the same slot is dropped after them.
         for slot in &slots[..count] {
-            self.holds[*slot as usize] += 1;
+            self.holds.add(*slot);
         }
         let old = if count == 0 {
             self.qmd_slots.remove(&device_addr)

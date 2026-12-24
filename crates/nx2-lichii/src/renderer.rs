@@ -32,6 +32,7 @@ use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::{
     nx2_is_gpu_written, nx2_mark_command_list_page, nx2_may_be_gpu_written,
+    nx2_may_list_page_be_newer,
 };
 use crate::cache_types::{DAddr, GPUVAddr};
 use crate::common::settings;
@@ -43,6 +44,7 @@ use crate::page_filter::PageFilter;
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
 };
+use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
 use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
 use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
@@ -651,11 +653,24 @@ const fn is_indexed(kind: DrawKind) -> bool {
 struct CacheView {
     images: Arc<PageFilter>,
     reports: PageFilter,
+    slots: Option<Arc<ListSlotHolds>>,
 }
 
 impl View for CacheView {
     fn may_be_gpu_written(&self, addr: DAddr, size: u64) -> bool {
         nx2_may_be_gpu_written(addr, size)
+    }
+
+    fn may_be_newer_for_lists(&self, addr: DAddr, size: u64) -> bool {
+        nx2_may_list_page_be_newer(addr, size)
+    }
+
+    fn acquire_list_slot(&self) -> Option<u32> {
+        self.slots.as_ref()?.acquire()
+    }
+
+    fn release_list_slot(&self, slot: u32) {
+        self.slots.iter().for_each(|slots| slots.release(slot));
     }
 
     fn may_hold_images(&self, addr: DAddr, size: u64) -> bool {
@@ -675,10 +690,12 @@ impl Renderer for VulkanRenderer {
     }
 
     fn view(&self) -> Option<Arc<dyn View>> {
-        let rasterizer = &lock(&self.inner).renderer.rasterizer;
+        let rasterizer = &mut lock(&self.inner).renderer.rasterizer;
+        let has_slots = rasterizer.nx2_list_slots_supported();
         Some(Arc::new(CacheView {
             images: rasterizer.texture_cache.page_filter.clone(),
             reports: rasterizer.query_cache.page_filter.clone(),
+            slots: has_slots.then(|| rasterizer.nx2_list_slot_holds()),
         }))
     }
 
@@ -952,15 +969,6 @@ impl Renderer for VulkanRenderer {
 
     fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
         self.inner().renderer.rasterizer.flush_gpu_written_command_list_pages(pages);
-    }
-
-    /// Only the front half of the split graphics thread uses the slots (`EDEN_NX2_SPLIT`), which there is not.
-    fn nx2_list_slots_supported(&self) -> bool {
-        false
-    }
-
-    fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
-        self.inner().renderer.rasterizer.nx2_acquire_list_slot()
     }
 
     fn nx2_release_list_slot(&mut self, slot: u32) {

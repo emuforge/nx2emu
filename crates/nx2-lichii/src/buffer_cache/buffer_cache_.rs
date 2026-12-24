@@ -3964,6 +3964,7 @@ impl BufferCache {
             let page_addr = page << nx2::NX2_WRITTEN_PAGE_BITS;
             let entry = self.nx2_list_pages.entry(page_addr).or_default();
             entry.writes += 1;
+            nx2::nx2_set_command_list_page_synced(page_addr, false);
             if !collect && !entry.draw_written {
                 entry.draw_written = true;
                 eprintln!(
@@ -4108,6 +4109,7 @@ impl BufferCache {
     pub fn nx2_note_list_synced(&mut self, page: DAddr) {
         let entry = self.nx2_list_pages.entry(page).or_default();
         entry.synced_writes = entry.writes;
+        nx2::nx2_set_command_list_page_synced(page, true);
     }
 
     /// Downloads the pages, and with them every page draws wrote that guest memory doesn't hold.
@@ -4127,6 +4129,7 @@ impl BufferCache {
                 && entry.writes == writes
             {
                 entry.synced_writes = writes;
+                nx2::nx2_set_command_list_page_synced(page, true);
             }
         }
     }

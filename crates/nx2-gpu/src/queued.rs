@@ -1049,6 +1049,36 @@ impl Queue {
         }
     }
 
+    pub(crate) fn nx2_release_list_slot(&mut self, slot: u32) {
+        if let Some(renderer) = self.here() {
+            renderer.nx2_release_list_slot(slot);
+        }
+    }
+
+    pub(crate) fn nx2_snapshot_list_words(
+        &mut self,
+        state: &mut State<'_>,
+        device_addr: DAddr,
+        count: u32,
+        slot: u32,
+    ) {
+        if let Some(renderer) = self.here() {
+            renderer.nx2_snapshot_list_words(state, device_addr, count, slot);
+        }
+    }
+
+    pub(crate) fn nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) {
+        if let Some(renderer) = self.here() {
+            renderer.nx2_note_owed_list_word(device_addr, value);
+        }
+    }
+
+    pub(crate) fn nx2_read_list_slots(&mut self, slots: &[u32], words: &mut [u32]) {
+        if let Some(renderer) = self.here() {
+            renderer.nx2_read_list_slots(slots, words);
+        }
+    }
+
     /// Set by whoever turns the console off: what is not drawn yet is left out then.
     pub(crate) fn ending(&self) -> Arc<AtomicBool> {
         self.1.clone()

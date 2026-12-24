@@ -244,6 +244,12 @@ impl Runs {
         Self { first: Some((place, 0..size)), rest: Vec::new() }
     }
 
+    /// Where a range of `size` bytes is, when all of it goes on in memory.
+    pub(crate) fn whole(&self, size: usize) -> Option<DAddr> {
+        let (place, _) = self.first.as_ref().filter(|(_, part)| *part == (0..size))?;
+        Some(*place)
+    }
+
     fn push(&mut self, run: (DAddr, Range<usize>)) {
         match &mut self.first {
             None => self.first = Some(run),

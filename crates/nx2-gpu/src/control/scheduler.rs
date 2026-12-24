@@ -76,8 +76,11 @@ impl Gpu {
 
     /// `ReleaseChannel`.
     pub(crate) fn close(&mut self, id: i32) {
-        if self.channels.remove(&id).is_some() {
+        if let Some(mut channel) = self.channels.remove(&id) {
             self.shared.semaphores.remove(id);
+            if self.shared.split.is_some() {
+                Context { shared: &mut self.shared, channel: &mut channel }.forget_list_words();
+            }
             if let Some(split) = &mut self.shared.split {
                 return split.ring.defer(move |back| back.gpu.close(id));
             }

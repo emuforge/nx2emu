@@ -246,12 +246,6 @@ impl Renderer for Watched {
     fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
         self.renderer.flush_gpu_written_command_list_pages(pages);
     }
-    fn nx2_list_slots_supported(&self) -> bool {
-        self.renderer.nx2_list_slots_supported()
-    }
-    fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
-        self.renderer.nx2_acquire_list_slot()
-    }
     fn nx2_release_list_slot(&mut self, slot: u32) {
         self.renderer.nx2_release_list_slot(slot);
     }

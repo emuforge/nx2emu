@@ -18,6 +18,8 @@ pub static G_NX2_GPU_WRITTEN_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// GPU-written device pages command lists were read from (same layout as above).
 pub static G_NX2_COMMAND_LIST_PAGES: [AtomicU64; NUM_WORDS] =
     [const { AtomicU64::new(0) }; NUM_WORDS];
+/// Those of them whose lists guest memory holds: the GPU wrote none since they were flushed.
+static SYNCED_COMMAND_LIST_PAGES: [AtomicU64; NUM_WORDS] = [const { AtomicU64::new(0) }; NUM_WORDS];
 pub static G_NX2_HAS_COMMAND_LIST_PAGES: AtomicBool = AtomicBool::new(false);
 
 #[must_use]
@@ -62,6 +64,33 @@ pub fn nx2_mark_command_list_page(device_address: u64) {
     }
 }
 
+/// Notes whether guest memory holds the lists of a page.
+pub fn nx2_set_command_list_page_synced(device_address: u64, is_synced: bool) {
+    let page = device_address >> NX2_WRITTEN_PAGE_BITS;
+    let Some(word) = SYNCED_COMMAND_LIST_PAGES.get((page / 64) as usize) else { return };
+    let bit = 1u64 << (page % 64);
+    if (word.load(Ordering::Relaxed) & bit != 0) != is_synced {
+        word.fetch_xor(bit, Ordering::Relaxed);
+    }
+}
+
+/// `nx2_may_be_gpu_written`, but for command list pages that guest memory holds.
+#[must_use]
+pub fn nx2_may_list_page_be_newer(device_address: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let last = (device_address + size - 1) >> NX2_WRITTEN_PAGE_BITS;
+    if last >= NUM_WORDS as u64 * 64 {
+        return true;
+    }
+    let has = |table: &[AtomicU64; NUM_WORDS], page: u64| {
+        table[(page / 64) as usize].load(Ordering::Relaxed) >> (page % 64) & 1 != 0
+    };
+    (device_address >> NX2_WRITTEN_PAGE_BITS..=last)
+        .any(|page| has(&G_NX2_GPU_WRITTEN_PAGES, page) && !has(&SYNCED_COMMAND_LIST_PAGES, page))
+}
+
 #[must_use]
 pub fn nx2_is_command_list_page(device_address: u64) -> bool {
     let page = device_address >> NX2_WRITTEN_PAGE_BITS;
@@ -75,7 +104,7 @@ pub fn nx2_clear_gpu_written_pages() {
     for word in &G_NX2_GPU_WRITTEN_PAGES {
         word.store(0, Ordering::Relaxed);
     }
-    for word in &G_NX2_COMMAND_LIST_PAGES {
+    for word in G_NX2_COMMAND_LIST_PAGES.iter().chain(&SYNCED_COMMAND_LIST_PAGES) {
         word.store(0, Ordering::Relaxed);
     }
     G_NX2_HAS_COMMAND_LIST_PAGES.store(false, Ordering::Relaxed);

@@ -510,7 +510,7 @@ impl Context<'_> {
 
         // `None`: they are in the snapshot.
         let words = if is_front {
-            match self.front_list(address, size, submitted.is_some()) {
+            match self.front_list(address, size, submitted.is_some(), resume_offset == 0) {
                 FrontList::Copied => None,
                 FrontList::Words(words) => Some(words),
                 FrontList::Unmapped => Some(Vec::new()),
@@ -653,6 +653,13 @@ impl Context<'_> {
             }
         }
         commands.len()
+    }
+
+    pub(crate) fn class_of(&self, subchannel: u32) -> Option<Class> {
+        match self.channel.dma_pusher.subchannels[subchannel as usize] {
+            Subchannel::Engine(class) => Some(class),
+            _ => None,
+        }
     }
 
     /// The class a subchannel has. Says so when it has none.

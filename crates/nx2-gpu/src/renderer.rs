@@ -400,6 +400,19 @@ pub enum Upcoming<'a> {
 pub trait View: Send + Sync {
     /// [`Renderer::may_be_gpu_written`].
     fn may_be_gpu_written(&self, addr: DAddr, size: u64) -> bool;
+    /// The same for a command list that is read there. Not for pages whose lists the game writes itself again since the card
+    /// did.
+    fn may_be_newer_for_lists(&self, addr: DAddr, size: u64) -> bool {
+        self.may_be_gpu_written(addr, size)
+    }
+    /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
+    fn acquire_list_slot(&self) -> Option<u32> {
+        None
+    }
+    /// [`Renderer::nx2_release_list_slot`] for one that the renderer was not told of.
+    fn release_list_slot(&self, slot: u32) {
+        let _ = slot;
+    }
     /// Whether an image can be there.
     fn may_hold_images(&self, addr: DAddr, size: u64) -> bool;
     /// Whether a report that is not written yet can reach into the range.
@@ -672,14 +685,6 @@ pub trait Renderer: Send {
         for &page in pages {
             self.flush_region(page, 0x1000, CacheType::BUFFER_CACHE);
         }
-    }
-    /// `Nx2ListSlotsSupported`. Only the front half of the split graphics thread uses the slots.
-    fn nx2_list_slots_supported(&self) -> bool {
-        false
-    }
-    /// `Nx2AcquireListSlot`.
-    fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
-        None
     }
     /// `Nx2ReleaseListSlot`.
     fn nx2_release_list_slot(&mut self, slot: u32) {

@@ -8,14 +8,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), the placeholders for words of a list that the card writes
-// (`Nx2ListIndirect`), macros that the back runs (`FrontRunOnBack`), and the view that the front has of compute launches
+// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), macros that the back runs (`FrontRunOnBack`), and the view that the front has of compute launches
 // (`front_qmd.h`): the back says what it releases with [`crate::nx2::Semaphores::promise`].
 
 mod back;
 mod elsewhere;
 mod front;
+mod list_words;
 mod ring;
+mod tagged_run;
 mod writes;
 
 use std::collections::BTreeMap;
@@ -23,7 +24,7 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) use back::{BackState, ListSlot};
 pub(crate) use elsewhere::Elsewhere;

@@ -16,6 +16,7 @@ use std::sync::PoisonError;
 use std::time::Instant;
 
 use super::back::ListRead;
+use super::list_words::ListWordsFront;
 use super::{ListSlot, Split, Wrote};
 use crate::classes::Class;
 use crate::engines::const_buffer_info::ConstBufferInfo;
@@ -58,11 +59,13 @@ pub(crate) struct ChannelFront {
     draw_pending: bool,
     /// The words of the list that the channel waits for.
     list: Option<ListSlot>,
+    /// Those that the card takes over.
+    pub(super) list_words: ListWordsFront,
 }
 
 impl Default for ChannelFront {
     fn default() -> Self {
-        Self { draw_pending: true, list: None }
+        Self { draw_pending: true, list: None, list_words: ListWordsFront::default() }
     }
 }
 
@@ -125,13 +128,18 @@ impl Context<'_> {
     }
 
     /// The back does `f` with this channel, behind what was sent before `after`, and the front waits for its answer.
-    fn on_back<R: Send + 'static>(
+    pub(super) fn on_back<R: Send + 'static>(
         &mut self,
+        what: &'static str,
         after: u64,
         f: impl FnOnce(&mut Context<'_>) -> R + Send + 'static,
     ) -> Option<R> {
         let id = self.channel.id;
-        self.shared.split()?.ring.ask(after, move |back| back.context_of(id, f))?
+        let split = self.shared.split()?;
+        let start = Instant::now();
+        let answer = split.ring.ask(after, move |back| back.context_of(id, f));
+        split.waits.add(what, start.elapsed());
+        answer?
     }
 
     /// `FrontWrite` for a method of the 3D class that is not a macro.
@@ -266,6 +274,7 @@ impl Context<'_> {
     /// `FrontCallMethod` of the compute class, for a method that is neither a macro nor loads one.
     pub(crate) fn front_compute(&mut self, method: usize, argument: u32, is_last_call: bool) {
         let registers = &mut self.channel.engines.kepler_compute.native_registers;
+        self.channel.front.list_words.note_method(method, argument, registers);
         let is_same = std::mem::replace(&mut registers[method], argument) == argument;
         let wrote = match method {
             kepler_compute::REPORT_SEMAPHORE_D => {
@@ -301,6 +310,7 @@ impl Context<'_> {
             return false;
         };
         registers[method] = last;
+        self.channel.front.list_words.note_upload(words.len());
         let wrote = uploaded(registers);
         self.send_words(Class::Compute, method, words, pending, wrote);
         true
@@ -429,7 +439,9 @@ impl Context<'_> {
         let Some(split) = self.shared.split() else { return false };
         if device.is_some_and(|device| split.view.may_be_gpu_written(device, 4)) {
             let after = split.ring.position();
-            let word = self.on_back(after, move |context| context.read_semaphore_word(address));
+            let word = self.on_back("a value in the caches", after, move |context| {
+                context.read_semaphore_word(address)
+            });
             return word.is_some_and(|word| matches(operation, value, word));
         }
         split.ring.urge(0, |back| back.gpu.shared.renderer.kick_pending_fences());
@@ -461,11 +473,9 @@ impl Context<'_> {
             split.view.may_be_gpu_written(place, size) || split.view.may_hold_reports(place, size)
         });
         if is_cached {
-            let start = Instant::now();
-            let words = self.on_back(target, move |context| context.read_for_macro(source, count));
-            if let Some(split) = self.shared.split() {
-                split.waits.add("memory for a macro, which the caches have", start.elapsed());
-            }
+            const WHAT: &str = "memory for a macro, which the caches have";
+            let read = move |context: &mut Context<'_>| context.read_for_macro(source, count);
+            let words = self.on_back(WHAT, target, read);
             return words.unwrap_or_else(|| vec![0; count]);
         }
         let mut bytes = vec![0; size];
@@ -488,7 +498,14 @@ impl Context<'_> {
     }
 
     /// The words of a list. `is_copied`: those from when it was handed in are right, unless the card or an image wrote there.
-    pub(crate) fn front_list(&mut self, at: GPUVAddr, size: usize, is_copied: bool) -> FrontList {
+    /// `is_new`: nothing of it was done yet.
+    pub(crate) fn front_list(
+        &mut self,
+        at: GPUVAddr,
+        size: usize,
+        is_copied: bool,
+        is_new: bool,
+    ) -> FrontList {
         if let Some(slot) = self.channel.front.list.take() {
             let answer = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             return match answer {
@@ -504,15 +521,25 @@ impl Context<'_> {
         let runs = self.runs(at, size * 4);
         let id = self.channel.id;
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
-        let (mut target, mut is_cached) = (0, false);
+        let (mut target, mut is_cached, mut is_written) = (0, false, false);
         for (place, part) in runs {
             let size = part.len() as u64;
             target = split.writes.list_target(place, size).max(target);
-            is_cached |= split.view.may_be_gpu_written(place, size)
+            is_written |= split.view.may_be_gpu_written(place, size);
+            is_cached |= split.view.may_be_newer_for_lists(place, size)
                 || split.view.may_hold_images(place, size)
                 || split.view.may_hold_reports(place, size);
         }
-        if is_cached || !split.ring.ran(target) {
+        let ran = split.ring.ran(target);
+        if is_cached
+            && ran
+            && is_new
+            && let Some(words) = self.take_list_words(at, size)
+        {
+            return FrontList::Words(words);
+        }
+        let Some(split) = self.shared.split() else { return FrontList::Unmapped };
+        if is_cached || !ran {
             let slot = ListSlot::default();
             let read =
                 ListRead { channel: id, at, size, is_copied, slot: slot.clone(), tick: None };
@@ -520,7 +547,8 @@ impl Context<'_> {
             self.channel.front.list = Some(slot);
             return FrontList::Later;
         }
-        if is_copied {
+        // Its page has the game's own words again, but the snapshot can be from before.
+        if is_copied && !is_written {
             return FrontList::Copied;
         }
         let mut bytes = vec![0; size * 4];

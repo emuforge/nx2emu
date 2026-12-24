@@ -22,6 +22,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::classes::{Class, METHODS};
 use crate::engines::engine_upload;
 use crate::gpu::{Context, MACRO_REGISTERS_START};
+use crate::list_slots::{
+    SLOT_WORDS, grid_slot, is_placeholder, placeholder_slot, placeholder_word,
+};
 use crate::log;
 use crate::memory_manager::GPUVAddr;
 use crate::native_qmd::{Descriptor, Host, reduce_semaphore};
@@ -283,6 +286,7 @@ pub struct KeplerCompute {
     /// This channel loaded macros for the class itself, or places where they start. Until then those of the 3D class are used.
     pub(crate) native_compute_uploaded: bool,
     pub(crate) native_compute_positions_bound: bool,
+    indirect_list_slot: Option<u32>,
 }
 
 impl Default for KeplerCompute {
@@ -297,6 +301,7 @@ impl Default for KeplerCompute {
             native_bind_pointer: 0,
             native_compute_uploaded: false,
             native_compute_positions_bound: false,
+            indirect_list_slot: None,
         }
     }
 }
@@ -314,10 +319,15 @@ impl KeplerCompute {
         None
     }
 
-    /// `GetIndirectListSlot`: only the split's front makes the placeholders of a slot.
+    /// Whether a macro has some of its arguments.
+    pub(crate) const fn is_in_macro(&self) -> bool {
+        self.native_executing_macro.is_some() || !self.native_parameters.is_empty()
+    }
+
+    /// `GetIndirectListSlot`: the slot of list words that the launch being made takes its grid from.
     #[must_use]
     pub const fn get_indirect_list_slot(&self) -> Option<u32> {
-        None
+        self.indirect_list_slot
     }
 
     /// `ReplayConstant<u32>`: the launches that are made again later are there for one game, and are left out.
@@ -585,6 +595,27 @@ impl Context<'_> {
     /// `DispatchNativeCompute`: set up the compute registers from the native descriptor and submit the dispatch.
     /// Returns true if the dispatch was submitted.
     fn dispatch_native_compute(&mut self, qmd: &Descriptor) -> bool {
+        // A grid of words that the card wrote into a list: one slot's three words, which it launches from, or placeholders of
+        // several, whose words are read.
+        let mut resolved = *qmd;
+        let slot = grid_slot(qmd[12], qmd[13], qmd[14]);
+        if slot.is_none() && qmd[12..15].iter().any(|&word| is_placeholder(word)) {
+            for word in resolved[12..15].iter_mut().filter(|word| is_placeholder(**word)) {
+                let mut words = [0; SLOT_WORDS as usize];
+                self.shared.renderer.nx2_read_list_slots(&[placeholder_slot(*word)], &mut words);
+                *word = words[placeholder_word(*word) as usize];
+            }
+            if resolved[12] == 0 || resolved[13] & 0xffff == 0 || resolved[14] & 0xffff == 0 {
+                return true;
+            }
+        }
+        self.channel.engines.kepler_compute.indirect_list_slot = slot;
+        let is_done = self.dispatch_descriptor(&resolved);
+        self.channel.engines.kepler_compute.indirect_list_slot = None;
+        is_done
+    }
+
+    fn dispatch_descriptor(&mut self, qmd: &Descriptor) -> bool {
         let compute = &mut self.channel.engines.kepler_compute;
         compute.regs.code_loc.address_low = qmd[48];
         compute.regs.code_loc.address_high = qmd[49] & 0x1_ffff;

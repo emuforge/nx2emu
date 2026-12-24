@@ -38,6 +38,10 @@ impl Code {
         self.words.as_chunks::<3>().0.iter().map(|words| Instruction::new(*words)).collect()
     }
 
+    pub(crate) fn words(&self) -> &[u32] {
+        &self.words
+    }
+
     /// Changes a word. `false` when there is no such word.
     pub fn set(&mut self, at: usize, value: u32) -> bool {
         let Some(word) = self.words.get_mut(at) else { return false };
