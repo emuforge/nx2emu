@@ -45,6 +45,7 @@ mod spaces;
 #[cfg(test)]
 mod testing;
 mod time;
+mod video;
 
 pub use applet::Applet;
 pub use framework::{Journal, Unanswered};
