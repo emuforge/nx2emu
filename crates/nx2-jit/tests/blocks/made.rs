@@ -238,6 +238,115 @@ pub fn made(seed: u64, count: usize) -> Vec<Block> {
         .collect()
 }
 
+/// Programs out of the instructions of made blocks: with conditional jumps forward and back, and calls of two functions.
+/// Many never end.
+pub fn programs(seed: u64, count: usize) -> Vec<Block> {
+    const FUNCTIONS: [usize; 2] = [200, 300];
+    const RET: u32 = 0xd65f_03c0;
+    let mut random = Random(seed);
+    let mut parts = made(seed ^ 0x5555, 3 * count).into_iter();
+    (0..count)
+        .map(|_| {
+            let mut next = || parts.next().expect("there are three for each");
+            let (mut main, first, second) = (next(), next(), next());
+            main.words.pop();
+            let mut words = Vec::new();
+            for word in std::mem::take(&mut main.words) {
+                let here = words.len() as i64;
+                let conditional = |random: &mut Random, distance: i64| {
+                    let field = distance as u32;
+                    let register = random.below(32) as u32;
+                    match random.below(4) {
+                        0 | 1 => 0x5400_0000 | (field & 0x7_ffff) << 5 | random.below(16) as u32,
+                        2 => {
+                            let kind =
+                                (random.below(2) as u32) << 31 | (random.below(2) as u32) << 24;
+                            0x3400_0000 | kind | (field & 0x7_ffff) << 5 | register
+                        }
+                        _ => {
+                            let bit = random.below(64) as u32;
+                            let kind = (random.below(2) as u32) << 24;
+                            let bit = bit >> 5 << 31 | (bit & 31) << 19;
+                            0x3600_0000 | kind | bit | (field & 0x3fff) << 5 | register
+                        }
+                    }
+                };
+                match random.below(12) {
+                    0 | 1 => {
+                        let distance = 1 + random.below(6) as i64;
+                        words.push(conditional(&mut random, distance));
+                    }
+                    2 => {
+                        let distance = -(random.below(here as u64 + 1) as i64);
+                        words.push(conditional(&mut random, distance));
+                    }
+                    3 => words.push(0x1400_0000 | (1 + random.below(4) as u32)),
+                    4 => {
+                        let function = FUNCTIONS[random.below(2) as usize] as u32;
+                        words.push(0x9400_0000 | (function - here as u32));
+                    }
+                    _ => {}
+                }
+                words.push(word);
+            }
+            // More of these than the farthest jump goes.
+            words.extend([0xd420_0000; 8]);
+            for (function, start) in [first, second].iter().zip(FUNCTIONS) {
+                words.resize(start, 0);
+                words.extend(&function.words[..function.words.len() - 1]);
+                words.push(RET);
+            }
+            let code = &mut main.pages[4].1;
+            for (at, word) in code.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
+                *at = word.to_le_bytes();
+            }
+            main.words = words;
+            main
+        })
+        .collect()
+}
+
+/// Runs programs for up to 1,500 instructions, and compares after each part. Where the time is up, the flags are not
+/// compared: generated code does not keep those that are overwritten before anybody reads them.
+pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
+    sums.blocks += programs.len();
+    for program in programs {
+        let mut one = Pair::new(jit, program);
+        let mut other = Pair::new(jit, program);
+        let (mut t, mut expected) = (program.before.clone(), program.before.clone());
+        for part in [3, 20, 77, 400, 1000] {
+            let exit = one.interpreter.run(&mut expected, part);
+            let other_exit = other.jit.run(&mut t, part);
+            let ended = exit != Exit::Preempted;
+            let same = [
+                ("the exit", exit == other_exit),
+                ("PC", t.pc == expected.pc),
+                ("X", t.x == expected.x),
+                ("SP", t.sp == expected.sp),
+                ("NZCV", t.nzcv == expected.nzcv || !ended),
+                ("V", t.v == expected.v),
+                ("FPSR", t.fpsr == expected.fpsr),
+                ("memory", content(&one.space) == content(&other.space)),
+            ];
+            let wrong: Vec<_> =
+                same.iter().filter(|(_, same)| !same).map(|(what, _)| *what).collect();
+            if !wrong.is_empty() {
+                let what = format!("{} of a program, in the part of {part}", wrong.join(", "));
+                *sums.wrong.entry(what).or_default() += 1;
+                break;
+            }
+            sums.instructions += part as usize;
+            if ended {
+                *sums
+                    .checked
+                    .entry(format!("ended with {exit:?}").split('(').next().unwrap_or("").into())
+                    .or_default() += 1;
+                break;
+            }
+        }
+    }
+}
+
 /// The page with the code allows no stores, and the others no execution: what a program does that changes its code without
 /// IC IVAU is open.
 fn space_of(pages: &[(u64, Vec<u8>)], pc: u64) -> AddressSpace {
