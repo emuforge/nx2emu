@@ -29,8 +29,19 @@ pub const fn texture_view_header(mut entry: TICEntry, native: bool) -> TICEntry 
     entry
 }
 
+/// The flags are first, for the cache line of `ImageBase` that every draw reads.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct ImageInfo {
+    pub native_tiling: bool,
+    pub maxwell_gob_layout: bool,
+    pub rescaleable: bool,
+    pub downscaleable: bool,
+    pub forced_flushed: bool,
+    pub dma_downloaded: bool,
+    pub is_sparse: bool,
+    /// ASTC data whose blocks carry no alpha: re-compressed to BC1 instead of BC3 (half the size).
+    pub astc_opaque: bool,
     pub format: PixelFormat,
     pub r#type: ImageType,
     pub resources: SubresourceExtent,
@@ -41,15 +52,6 @@ pub struct ImageInfo {
     pub maybe_unaligned_layer_stride: u32,
     pub num_samples: u32,
     pub tile_width_spacing: u32,
-    pub native_tiling: bool,
-    pub maxwell_gob_layout: bool,
-    pub rescaleable: bool,
-    pub downscaleable: bool,
-    pub forced_flushed: bool,
-    pub dma_downloaded: bool,
-    pub is_sparse: bool,
-    /// ASTC data whose blocks carry no alpha: re-compressed to BC1 instead of BC3 (half the size).
-    pub astc_opaque: bool,
 }
 
 impl Default for ImageInfo {

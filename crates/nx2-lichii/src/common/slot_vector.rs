@@ -55,12 +55,14 @@ impl<T> Default for SlotVector<T> {
 
 impl<T> Index<SlotId> for SlotVector<T> {
     type Output = T;
+    #[inline]
     fn index(&self, id: SlotId) -> &T {
         self.values[id.value() as usize].as_ref().expect("a stored slot")
     }
 }
 
 impl<T> IndexMut<SlotId> for SlotVector<T> {
+    #[inline]
     fn index_mut(&mut self, id: SlotId) -> &mut T {
         self.values[id.value() as usize].as_mut().expect("a stored slot")
     }
@@ -90,6 +92,7 @@ impl<T> SlotVector<T> {
         value
     }
 
+    #[inline]
     pub fn contains(&self, id: SlotId) -> bool {
         id.is_valid()
             && (id.value() as usize) < self.values.len()

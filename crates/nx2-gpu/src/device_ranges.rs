@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use nx2_mem::PhysicalMemory;
+use nx2_mem::{PhysicalMemory, Pod};
 use nx2_types::{PAGE_SIZE, PAddr};
 
 /// The size of the device's address space (`MaxwellDeviceTraits::device_virtual_bits`).
@@ -306,6 +306,20 @@ impl DeviceRanges {
         (place, size.min(pages as u64 * PAGE_SIZE - offset))
     }
 
+    /// The memory behind a device address.
+    #[must_use]
+    #[inline]
+    pub fn place(&self, address: u64) -> Option<PAddr> {
+        if address < self.memory {
+            return Some(PAddr(address));
+        }
+        if address < self.first || address >= DEVICE_SPACE {
+            return None;
+        }
+        let page = self.entry(self.page_index(address)).checked_sub(1)?;
+        Some(PAddr(u64::from(page) * PAGE_SIZE + address % PAGE_SIZE))
+    }
+
     /// Whether no page of the range has memory.
     #[must_use]
     pub fn is_unbacked(&self, address: u64, size: u64) -> bool {
@@ -383,6 +397,21 @@ impl DeviceMemory {
         if let Some(at) = unmapped {
             static REPORTED: AtomicU32 = AtomicU32::new(0);
             report(&REPORTED, "ReadBlock", at, address, dest.len());
+        }
+    }
+
+    /// A value that lies in one page. What has no memory reads as zero.
+    #[must_use]
+    #[inline]
+    pub fn read_in_page<T: Pod>(&self, address: u64) -> T {
+        debug_assert!(address % PAGE_SIZE + size_of::<T>() as u64 <= PAGE_SIZE);
+        match self.ranges.place(address) {
+            Some(place) => self.physical.read(place),
+            None => {
+                let mut value = T::zeroed();
+                self.read_block_unsafe(address, bytemuck::bytes_of_mut(&mut value));
+                value
+            }
         }
     }
 

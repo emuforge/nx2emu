@@ -19,6 +19,7 @@ use crate::buffer_cache::read_trap_tracker::ReadTrapTracker;
 use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::alignment::u64::{align_down, align_up};
 use crate::common::lru_cache::LeastRecentlyUsedCache;
+use crate::common::page_hash::PageMap;
 use crate::common::scratch_buffer::ScratchBuffer;
 use crate::common::slot_vector::SlotVector;
 use crate::common::thread_worker::ThreadWorker;
@@ -153,7 +154,7 @@ pub struct AsyncDecodeContext {
     pub cancelled: AtomicBool,
 }
 
-pub type TextureCacheGPUMap = HashMap<u64, Vec<ImageId>>;
+pub type TextureCacheGPUMap = PageMap<u64, Vec<ImageId>>;
 
 /// The flags of `maxwell3d->dirty` that deleting or scaling an image sets. It happens where the rasterizer has no engine at
 /// hand (`TickFrame`, unmapped memory), so the channel keeps them until the cache next has its engine
@@ -1032,7 +1033,7 @@ pub struct TextureCache {
 
     pub(super) framebuffers: HashMap<RenderTargets, FramebufferId>,
     pub(super) view_framebuffers: HashMap<ImageViewId, Vec<RenderTargets>>,
-    pub(super) page_table: HashMap<u64, Vec<ImageMapId>>,
+    pub(super) page_table: PageMap<u64, Vec<ImageMapId>>,
     pub(super) sparse_views: HashMap<ImageId, Vec<ImageViewId>>,
 
     pub(super) virtual_invalid_space: DAddr,

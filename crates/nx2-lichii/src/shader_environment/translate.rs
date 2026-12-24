@@ -460,6 +460,7 @@ fn host_profile(profile: &Profile, support_float16: bool, bindings: &Bindings) -
         meshes_by_address: false,
         cooperative_matrix: None,
         rescaling: rescaling(bindings.texture_scaling_index, bindings.image_scaling_index),
+        push_constants_at: 0,
     }
 }
 

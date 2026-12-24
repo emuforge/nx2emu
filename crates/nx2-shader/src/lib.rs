@@ -238,6 +238,8 @@ pub struct HostProfile {
     pub cooperative_matrix: Option<[u32; 3]>,
     /// The host draws at another size than the console.
     pub rescaling: Option<Rescaling>,
+    /// Where the push constants of [`Rescaling`] and of the render area begin, in bytes.
+    pub push_constants_at: u32,
 }
 
 /// A resource that a translated program uses, in the order of its binding numbers.
@@ -312,7 +314,8 @@ pub struct Translation {
     pub needs_subgroup32: bool,
     /// The program reads the words of [`Rescaling`].
     pub reads_rescaling: bool,
-    /// The program reads the size of the render area: four floats at the start of the push constants, its width, its height, 0 and
+    /// The program reads the size of the render area: four floats at
+    /// [`HostProfile::push_constants_at`], its width, its height, 0 and
     /// 0. The words of [`Rescaling`] are at the same place, as in Lichii, so a program with both has wrong bits for its textures.
     pub reads_render_area: bool,
     /// Blocks that run in a loop with a switch, as their control flow has no structure. 0 when it has one.
