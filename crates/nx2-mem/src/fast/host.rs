@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64};
 
 use bytemuck::{Pod, bytes_of, cast};
 
-use crate::types::Atomic;
+use crate::types::{Atomic, Permission};
 
 fn mmap(at: *mut u8, size: u64, protection: i32, flags: i32, file: i32, offset: u64) -> *mut u8 {
     // SAFETY: the callers pass MAP_FIXED only for addresses inside a range that they have reserved. Any other mapping is
@@ -352,6 +352,15 @@ pub enum Access {
 }
 
 impl Access {
+    /// That of it which `permission` allows as well.
+    pub fn within(self, permission: Permission) -> Self {
+        match self {
+            _ if !permission.read => Self::None,
+            Self::ReadWrite if !permission.write => Self::Read,
+            _ => self,
+        }
+    }
+
     fn protection(self) -> i32 {
         match self {
             Self::None => libc::PROT_NONE,

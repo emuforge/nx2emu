@@ -1,4 +1,17 @@
 //! Which pages the guest wrote, and which only the graphics card has.
+//!
+//! Generated code asks nobody: the host's protection of the views stops it where the state needs that. A change of the
+//! protection is a call to the host for each place where the page is mapped, so they are made as rarely as possible:
+//!
+//! - **It gets tighter at once.** When [`Tracker::watch`] or [`Tracker::mark_gpu_written`] return, no view allows more than
+//!   the state does. Without that a write after `watch` would not be seen, or the guest would read old bytes.
+//! - **It gets looser only when the guest comes.** A page that the card and the guest's memory take turns with stays shut
+//!   until then, and shutting it again costs nothing.
+//!
+//! The state of a page says what the views allow, in the same byte. That is a promise in one direction: a view may allow
+//! less for a moment, and never more. So the promise is made after the views are tighter, and taken back before they are
+//! looser, both under one lock. Who tightens changes the state first. If the promise is there in that same step, there is
+//! nothing to do, and whoever takes it back later sees the new state.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
@@ -18,6 +31,35 @@ const WRITTEN: u8 = 2;
 const ON_CARD: u8 = 4;
 /// The content is being brought back.
 const COMING: u8 = 8;
+/// No view allows writes.
+const NO_WRITES: u8 = 16;
+/// No view allows anything.
+const SHUT: u8 = 32;
+
+/// When the guest comes to a page, its neighbours in the same block of this many pages are opened, too, if they can be.
+const BLOCK: usize = 16;
+
+/// What the state needs of the views.
+fn needed(state: u8) -> u8 {
+    if state & (ON_CARD | COMING) != 0 {
+        NO_WRITES | SHUT
+    } else if state & (WATCHED | WRITTEN) == WATCHED {
+        NO_WRITES
+    } else {
+        0
+    }
+}
+
+/// What the views allow with these promises.
+fn access(promises: u8) -> Access {
+    if promises & SHUT != 0 {
+        Access::None
+    } else if promises & NO_WRITES != 0 {
+        Access::Read
+    } else {
+        Access::ReadWrite
+    }
+}
 
 /// Tells the renderer about the guest's accesses, a page at a time. Ranges are physical addresses.
 ///
@@ -33,7 +75,7 @@ pub struct Tracker {
     read_back: Mutex<Option<Arc<dyn ReadBack>>>,
     /// Held while something is brought back: another thread that needs the page waits here.
     coming: Mutex<()>,
-    /// The address spaces with a view for generated code, whose protection follows the state.
+    /// The address spaces with a view for generated code. Whoever changes a view's protection has the lock.
     views: Mutex<Vec<Weak<Space>>>,
     has_views: AtomicBool,
     /// The watched pages that were written since [`Tracker::take_all_written`], and whether there are any.
@@ -66,16 +108,10 @@ impl Tracker {
     /// Watches the pages of `range` for the guest's writes from now on. **Call it before copying the content:**
     /// a write during the copy is then seen.
     pub fn watch(&self, range: Range<PAddr>) {
-        let pages = self.pages_of(&range);
-        for page in &self.pages[pages.clone()] {
-            // Written and watched change together, or a write between the two would be lost.
-            let _ = page.try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
-                Some(old & !WRITTEN | WATCHED)
-            });
-        }
+        // Written and watched change together, or a write between the two would be lost.
+        self.tighten(self.pages_of(&range), |old| old & !WRITTEN | WATCHED);
         // With the fence in after_guest_write: that thread sees the mark, or the caller's copy sees its write.
         fence(Ordering::SeqCst);
-        self.refresh(pages);
     }
 
     /// Calls `f` with each watched page of `range` that the guest wrote. Those are not watched any more.
@@ -111,20 +147,14 @@ impl Tracker {
 
     /// The card has newer content of `range` than guest memory.
     pub fn mark_gpu_written(&self, range: Range<PAddr>) {
-        let pages = self.pages_of(&range);
-        for page in &self.pages[pages.clone()] {
-            page.fetch_or(ON_CARD, Ordering::SeqCst);
-        }
-        self.refresh(pages);
+        self.tighten(self.pages_of(&range), |old| old | ON_CARD);
     }
 
     /// Guest memory of `range` is up to date, or its content does not matter any more.
     pub fn clear_gpu_written(&self, range: Range<PAddr>) {
-        let pages = self.pages_of(&range);
-        for page in &self.pages[pages.clone()] {
+        for page in &self.pages[self.pages_of(&range)] {
             page.fetch_and(!ON_CARD, Ordering::SeqCst);
         }
-        self.refresh(pages);
     }
 
     /// The pages of a range, as far as there is memory.
@@ -138,15 +168,19 @@ impl Tracker {
     #[inline(always)]
     pub(super) fn before_guest_access(&self, address: PAddr) {
         let page = address.page_index() as usize;
-        if self.pages[page].load(Ordering::Acquire) & (ON_CARD | COMING) != 0 {
+        if self.pages[page].load(Ordering::Acquire) & (ON_CARD | COMING | SHUT) != 0 {
             self.bring_back(page);
+            self.open(page);
         }
     }
 
     #[cold]
     fn bring_back(&self, page: usize) {
-        let _one_at_a_time = lock(&self.coming);
         let state = &self.pages[page];
+        if state.load(Ordering::Acquire) & (ON_CARD | COMING) == 0 {
+            return;
+        }
+        let _one_at_a_time = lock(&self.coming);
         if state.load(Ordering::Acquire) & ON_CARD == 0 {
             return;
         }
@@ -157,7 +191,6 @@ impl Tracker {
             read_back.read_back(PAddr((page as u64) << PAGE_BITS));
         }
         state.fetch_and(!COMING, Ordering::SeqCst);
-        self.refresh(page..page + 1);
     }
 
     /// After the guest's write is in memory.
@@ -166,7 +199,8 @@ impl Tracker {
         // The write has to be seen by others before the state is read here.
         fence(Ordering::SeqCst);
         let page = address.page_index() as usize;
-        if self.pages[page].load(Ordering::Relaxed) & (WATCHED | WRITTEN) == WATCHED {
+        let state = self.pages[page].load(Ordering::Relaxed);
+        if state & (WATCHED | WRITTEN) == WATCHED || state & NO_WRITES != 0 {
             self.written(page);
         }
     }
@@ -179,36 +213,102 @@ impl Tracker {
             journal.push(page);
             self.has_written.store(true, Ordering::Release);
         }
-        self.refresh(page..page + 1);
+        self.open(page);
     }
 
-    /// What generated code may do in a page without asking here.
+    /// What generated code may do in a page without asking here. The caller has the lock of [`Tracker::protection`].
     pub(super) fn access(&self, page: u64, permission: Permission) -> Access {
         let state = self.pages[page as usize].load(Ordering::SeqCst);
-        if state & (ON_CARD | COMING) != 0 || !permission.read {
-            Access::None
-        } else if state & (WATCHED | WRITTEN) == WATCHED || !permission.write {
-            Access::Read
-        } else {
-            Access::ReadWrite
-        }
+        access(needed(state) | state).within(permission)
     }
 
-    pub(super) fn add_view(&self, space: Weak<Space>) {
-        let mut views = lock(&self.views);
-        views.retain(|space| space.strong_count() != 0);
-        views.push(space);
+    /// The right to change the protection of views, and to make new ones.
+    pub(super) fn protection(&self) -> Protection<'_> {
+        Protection(lock(&self.views))
+    }
+
+    /// The address space has a view from now on, which the caller fills under the same lock.
+    pub(super) fn add_view(&self, protection: &mut Protection<'_>, space: Weak<Space>) {
+        protection.0.retain(|space| space.strong_count() != 0);
+        protection.0.push(space);
         self.has_views.store(true, Ordering::SeqCst);
     }
 
-    /// Brings the views' protection in line with the state, which has changed before.
-    fn refresh(&self, pages: Range<usize>) {
+    /// Changes the state of pages so that it needs more of the views, or the same. When it returns, they do it.
+    fn tighten(&self, pages: Range<usize>, change: impl Fn(u8) -> u8) {
+        let mut open: Option<Range<usize>> = None;
+        for page in pages {
+            let update = |old| Some(change(old));
+            let old = match self.pages[page].try_update(Ordering::SeqCst, Ordering::SeqCst, update)
+            {
+                Ok(old) | Err(old) => old,
+            };
+            if needed(change(old)) & !old != 0 {
+                open = Some(open.map_or(page, |open| open.start)..page + 1);
+            }
+        }
+        // With the store in add_view: a view that is made now is filled by the new state.
+        let Some(pages) = open.filter(|_| self.has_views.load(Ordering::SeqCst)) else { return };
+        let protection = self.protection();
+        let mut next = pages.start;
+        while next < pages.end {
+            let first = next;
+            let wanted = self.wanted(first);
+            let mut is_open = false;
+            while next < pages.end && self.wanted(next) == wanted {
+                is_open |= self.pages[next].load(Ordering::SeqCst) & wanted != wanted;
+                next += 1;
+            }
+            // Another thread can change the state between two looks.
+            next = next.max(first + 1);
+            if is_open {
+                protection.protect(first..next, access(wanted));
+                for page in &self.pages[first..next] {
+                    page.fetch_or(wanted, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// The promises for a page once its views are tight enough.
+    fn wanted(&self, page: usize) -> u8 {
+        let state = self.pages[page].load(Ordering::SeqCst);
+        needed(state) | state & (NO_WRITES | SHUT)
+    }
+
+    /// The guest is at this page. Its views allow what the state does when this returns, and those of pages near it do, too.
+    fn open(&self, page: usize) {
         if !self.has_views.load(Ordering::SeqCst) {
             return;
         }
-        let views: Vec<_> = lock(&self.views).iter().filter_map(Weak::upgrade).collect();
-        for space in views {
-            space.refresh(pages.start as u64..pages.end as u64);
+        let protection = self.protection();
+        let state = self.pages[page].load(Ordering::SeqCst);
+        let (promises, needs) = (state & (NO_WRITES | SHUT), needed(state));
+        // Takes the promises back, if it is a page like the first one.
+        let give_up = |page: &usize| {
+            let update = |old| {
+                let is_alike = old & (NO_WRITES | SHUT) == promises && needed(old) == needs;
+                is_alike.then_some(old & !(NO_WRITES | SHUT) | needs)
+            };
+            self.pages[*page].try_update(Ordering::SeqCst, Ordering::SeqCst, update).is_ok()
+        };
+        if promises & !needs == 0 || !give_up(&page) {
+            return;
+        }
+        let block = page / BLOCK * BLOCK..((page / BLOCK + 1) * BLOCK).min(self.pages.len());
+        let before = (block.start..page).rev().take_while(give_up).count();
+        let after = (page + 1..block.end).take_while(give_up).count();
+        protection.protect(page - before..page + 1 + after, access(needs));
+    }
+}
+
+/// See [`Tracker::protection`].
+pub(super) struct Protection<'a>(MutexGuard<'a, Vec<Weak<Space>>>);
+
+impl Protection<'_> {
+    fn protect(&self, pages: Range<usize>, access: Access) {
+        for space in self.0.iter().filter_map(Weak::upgrade) {
+            space.protect_view(pages.start as u64..pages.end as u64, access);
         }
     }
 }
