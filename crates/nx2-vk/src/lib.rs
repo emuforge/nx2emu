@@ -1742,6 +1742,20 @@ impl Renderer for VulkanRenderer {
         });
     }
 
+    fn latest(&mut self, at: PAddr, out: &mut [u8]) -> bool {
+        let mut inner = lock(&self.inner);
+        let inner = &mut *inner;
+        let size = out.len() as u64;
+        if !inner.buffers.has(at, size) {
+            return false;
+        }
+        let Some(is_pending) = inner.buffers.latest(&inner.recorder, at, out) else { return false };
+        if is_pending {
+            inner.run("a wait for a report", |inner| inner.recorder.full_barrier());
+        }
+        true
+    }
+
     fn invalidate(&mut self, at: PAddr, size: u64) {
         lock(&self.inner).run("an invalidation", |inner| {
             if size == 0 || !inner.is_memory("an invalidation", at, size) {

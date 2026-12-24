@@ -32,6 +32,13 @@ pub struct Write {
     time: Option<usize>,
 }
 
+impl Write {
+    /// Whether some of its bytes are only known when the card is done.
+    pub fn has_time(&self) -> bool {
+        self.time.is_some()
+    }
+}
+
 /// The writes that are not done yet, the oldest first.
 pub struct Writes {
     guest: PhysicalMemory,
