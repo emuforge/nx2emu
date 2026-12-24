@@ -43,6 +43,8 @@ pub struct Shape {
     pub low_stencil: bool,
     /// The image keeps every bit that memory has. A depth of 24 bits in one of 32 does not.
     pub is_exact: bool,
+    /// Decoded pixels are not made smaller again.
+    pub keeps_pixels: bool,
 }
 
 /// A part of an image that is in one piece of memory.
@@ -109,9 +111,9 @@ pub struct Targets {
     picture: u64,
 }
 
-/// From how many bytes of pixels in the first level on, ASTC becomes BC3. The number is a guess: the colours of smaller images
+/// From how many bytes of pixels in the first level on, ASTC becomes BC7. The number is a guess: the colours of smaller images
 /// stay exact.
-const ENCODED: u64 = 64 << 20;
+const ENCODED: u64 = 1 << 20;
 
 /// Targets are found by the blocks of memory of this size that they are in.
 const BLOCK: u64 = 64 << 10;
@@ -190,7 +192,7 @@ impl Shape {
             0x14..=0x16 => gpu.depth_format(number) == format::depth(number).first().copied(),
             _ => true,
         };
-        Self { is_exact, ..self }
+        Self { is_exact, keeps_pixels: gpu.exact_textures, ..self }
     }
 
     /// The bytes it takes in memory.
@@ -225,7 +227,8 @@ impl Shape {
     /// Whether decoded pixels are made smaller again.
     pub fn is_encoded(&self) -> bool {
         let pixels = u64::from(self.width) * u64::from(self.height) * u64::from(self.layers);
-        format::is_decoded(self.format) && !self.volume && pixels * 4 >= ENCODED
+        let can_be = format::is_decoded(self.format) && !self.volume && !self.keeps_pixels;
+        can_be && pixels * 4 >= ENCODED
     }
 
     /// Whether an image of this shape can stand for one of `other`.

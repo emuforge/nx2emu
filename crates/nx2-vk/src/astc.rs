@@ -1,5 +1,5 @@
 //! ASTC textures, for cards that cannot read them: a program on the card makes plain pixels of the blocks, and for large
-//! textures another one makes blocks of BC3 of these, which take a quarter of the memory.
+//! textures another one makes blocks of BC7 of these, which take a quarter of the memory.
 
 use ash::vk;
 
@@ -8,7 +8,7 @@ use crate::memory::Purpose;
 use crate::record::{Buffer, Garbage, Recorder};
 
 const DECODE: &[u8] = include_bytes!("../shaders/astc.comp.spv");
-const ENCODE: &[u8] = include_bytes!("../shaders/bc3.comp.spv");
+const ENCODE: &[u8] = include_bytes!("../shaders/bc7.comp.spv");
 
 /// Bytes of the buffer for pixels. A piece of a texture that is decoded at once has at most as many.
 pub const MOST: u64 = 64 << 20;
@@ -154,12 +154,12 @@ impl Decoder {
     }
 }
 
-/// The bytes that pixels take in the buffer, or the blocks of BC3 that they become, if that is more, times four.
+/// The bytes that pixels take in the buffer, or the blocks of BC7 that they become, if that is more, times four.
 fn bytes(size: [u32; 2], is_encoded: bool) -> u64 {
     let [width, height] = size.map(u64::from);
     let blocks = width.div_ceil(4) * height.div_ceil(4) * 16;
     let bytes = if is_encoded { (width * height * 4).max(blocks * 4) } else { width * height * 4 };
-    // A block of BC3 at a quarter of the place starts at a whole block.
+    // A block of BC7 at a quarter of the place starts at a whole block.
     bytes.next_multiple_of(64)
 }
 
@@ -169,7 +169,7 @@ pub fn most_rows(width: u32, step: u32) -> u32 {
     ((MOST / one).max(1) as u32).saturating_mul(step)
 }
 
-/// Records what makes pixels with 4 bytes out of blocks of `side` pixels, or blocks of BC3 out of these when it
+/// Records what makes pixels with 4 bytes out of blocks of `side` pixels, or blocks of BC7 out of these when it
 /// `is_encoded`. Each piece has blocks in a buffer from an offset on, row after row, from [`Recorder::upload`], for an area
 /// of so many pixels, which has at most [`MOST`] bytes. Gives where the results are for copies that are recorded before the
 /// next call of this. These can be fewer than the pieces, but one at least: the rest is for the next call.

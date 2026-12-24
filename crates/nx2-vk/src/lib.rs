@@ -555,6 +555,7 @@ impl Inner {
             tiles: surface.tiles,
             low_stencil: surface.format == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, surface.format);
         let Some(place) = self.place(state, surface.at, &shape) else { return Ok(None) };
@@ -921,6 +922,7 @@ impl Inner {
             tiles,
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let bytes = shape.bytes();
         if !self.is_memory("a picture", at, bytes.end - bytes.start) {
@@ -1377,6 +1379,7 @@ impl Inner {
             tiles: texture.tiles,
             low_stencil: number == 0x14,
             is_exact: true,
+            keeps_pixels: false,
         }
         .kept_by(&self.gpu, number);
         let most = if volume {

@@ -306,6 +306,7 @@ impl Inner {
             tiles,
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let place = self.place(state, at, &shape);
         let name = (state.mappings().space, at);

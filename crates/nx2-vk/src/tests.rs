@@ -156,7 +156,15 @@ const COLOUR: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
 /// Runs `test` on each card. After it the log has only `expected` lines, and the validation layer said nothing, also not
 /// when everything was destroyed.
 fn each_card(expected: &[&str], test: impl Fn(&mut Bench)) {
-    let none = Options { card: Some("no card has this name".to_owned()), validation: true };
+    each_card_with(&Options::default(), expected, test);
+}
+
+fn each_card_with(options: &Options, expected: &[&str], test: impl Fn(&mut Bench)) {
+    let none = Options {
+        card: Some("no card has this name".to_owned()),
+        validation: true,
+        ..Options::default()
+    };
     let cards = match Gpu::open(&none).err() {
         Some(Error::NoCard { cards, .. }) => cards,
         other => panic!("the tests need Vulkan with its validation layer: {other:?}"),
@@ -165,7 +173,7 @@ fn each_card(expected: &[&str], test: impl Fn(&mut Bench)) {
         cards.into_iter().filter(|(_, missing)| missing.is_empty()).map(|(name, _)| name).collect();
     assert!(!names.is_empty(), "no card here can run the renderer");
     for name in names {
-        let options = Options { card: Some(name), validation: true };
+        let options = Options { card: Some(name), validation: true, ..options.clone() };
         let mut bench = Bench::open(&options).unwrap();
         println!("on {}", bench.renderer.card());
         test(&mut bench);
@@ -848,7 +856,8 @@ fn memory_that_was_used_for_a_moment_is_used_again() {
 
 #[test]
 fn a_card_that_is_not_there_is_refused_with_the_names_of_those_that_are() {
-    let options = Options { card: Some("GeForce 9000".to_owned()), validation: false };
+    let options =
+        Options { card: Some("GeForce 9000".to_owned()), validation: false, ..Options::default() };
     let error = Bench::open(&options).err().unwrap();
     let Error::NoCard { wanted, cards } = &error else { panic!("{error}") };
     assert_eq!(wanted.as_deref(), Some("GeForce 9000"));
@@ -859,7 +868,7 @@ fn a_card_that_is_not_there_is_refused_with_the_names_of_those_that_are() {
 
 #[test]
 fn the_validation_layer_is_heard() {
-    let gpu = Gpu::open(&Options { card: None, validation: true }).unwrap();
+    let gpu = Gpu::open(&Options { card: None, validation: true, ..Options::default() }).unwrap();
     // A buffer that is used for nothing is not allowed.
     let info = vk::BufferCreateInfo::default().size(16);
     // SAFETY: a mistake on purpose, which the layer reports. The driver makes a buffer that nobody uses.

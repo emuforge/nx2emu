@@ -130,10 +130,11 @@ reading.
 - **Images with holes.** A texture that has 16 MiB or more without memory of the guest gets the card's memory only for the blocks
   that have the guest's and are not all zeros. The rest reads as zeros. A card that does not promise that has one block of zeros
   for all of them. Where the card cannot have such an image, all of it gets memory, or reads as zeros when it is too large.
-- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. From 64 MiB of pixels on, a second program makes
-  BC3 of them, which takes a quarter and has colours of 5, 6 and 5 bits with two more between. The 64 MiB are a guess. Lichii does
-  the same with all ASTC on cards with less than 20 GiB. The decoder is Lichii's with two corrections, for weights of 4 and 5 bits
-  and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **ASTC** is decoded by a program on the card, as desktop cards cannot read it. The decoder is Lichii's with two corrections, for
+  weights of 4 and 5 bits and for the bits behind the last colour. Mesa's decoder has the same values with them, within 1.
+- **ASTC that takes much** becomes BC7, which takes a quarter: from 1 MiB of pixels in the first level on, a guess. The program for
+  that is our own. It writes mode 6 only, two ends with 16 steps between them, so blocks with more than two colours lose most.
+  Lichii makes BC3 of all ASTC on cards with less than 20 GiB. `replay --exact` keeps the pixels.
 - **Old images.** When images and buffers have half of the card's memory, images that no picture used for 25 pictures go, the
   oldest first, and from three quarters on those of 10. What only the card has is written to the guest's memory before.
 
@@ -150,9 +151,14 @@ The references are Lichii's replays without the two filters that it puts over pi
 | Loading map of Mario Kart World | not run | 0 of 30 are the same |
 
 - The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
-- In the loading map every picture shows the map in step with Lichii's, and a colour's part differs by 2.5 of 255 on average, most at
-  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels of images below 64 MiB. That this is the whole
-  difference is a guess: there is no reference without BC3 yet.
+- In the loading map every picture shows the map in step with Lichii's, and nearly all of the difference is how ASTC is packed. The
+  mean difference of a colour's part, of 255, over 30 pictures:
+
+  | | Lichii's pictures | Our exact pixels |
+  |---|---|---|
+  | our BC7 | 2.25 | 1.12 |
+  | our exact pixels | 2.50 | 0 |
+  | BC3 with Lichii's encoder, for this comparison only | 0.14 | 2.42 |
 
 ## Not there yet
 

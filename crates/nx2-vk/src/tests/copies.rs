@@ -251,6 +251,7 @@ fn what_was_drawn_is_copied_on_the_card_also_into_a_level_of_an_array() {
             tiles: Tiles { height: 2, ..Tiles::default() },
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let array = {
             let mut inner = lock(&bench.renderer.inner);

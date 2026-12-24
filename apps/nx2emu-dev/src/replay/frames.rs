@@ -110,11 +110,11 @@ pub fn frames(
     folder: &Path,
     card: Option<&str>,
     steps: Option<(usize, usize)>,
-    [validation, is_timed]: [bool; 2],
+    [validation, is_timed, exact_textures]: [bool; 3],
 ) -> Result<(), String> {
     std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
     let mut trace = super::open(file)?;
-    let options = Options { card: card.map(str::to_owned), validation };
+    let options = Options { card: card.map(str::to_owned), validation, exact_textures };
     let (files, to_write) = channel::<(PathBuf, Frame)>();
     let writer = std::thread::spawn(move || {
         to_write.iter().try_for_each(|(path, frame)| save(&path, &frame))
