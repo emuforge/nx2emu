@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
-use nx2_core::{Card, Live, SoundOut, Times, hid};
+use nx2_core::{
+    Anisotropy, Card, Live, MemoryUse, Resolution, Settings, SoundOut, TextureCompression, Times,
+    hid,
+};
 
 use crate::notice::Notice;
+use crate::{FPS_LIMITS, setting};
 
 /// A game that runs.
 pub struct Game {
@@ -70,6 +74,25 @@ fn pad(input: &Input) -> hid::Pad {
     }
 }
 
+/// The choice at a place of a list, or else the usual one.
+fn choice<T: Copy + Default>(of: &[T], place: i32) -> T {
+    usize::try_from(place).ok().and_then(|place| of.get(place)).copied().unwrap_or_default()
+}
+
+/// The settings from their values in the app, by their places there.
+fn settings(values: &[i32]) -> Settings {
+    let value = |place: usize| values.get(place).copied().unwrap_or(crate::SETTINGS[place].default);
+    Settings {
+        docked: value(setting::DOCKED) != 0,
+        fps_limit: choice(&FPS_LIMITS, value(setting::FPS_LIMIT)),
+        resolution: choice(&Resolution::ALL, value(setting::RESOLUTION)),
+        anisotropy: choice(&Anisotropy::ALL, value(setting::ANISOTROPY)),
+        texture_compression: choice(&TextureCompression::ALL, value(setting::TEXTURE_COMPRESSION)),
+        memory_use: choice(&MemoryUse::ALL, value(setting::MEMORY_USE)),
+        asynchronous_shaders: value(setting::ASYNCHRONOUS_SHADERS) != 0,
+    }
+}
+
 impl Game {
     /// Turns the console on with the game at `path`.
     pub fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
@@ -85,6 +108,7 @@ impl Game {
             nx2_core::Start {
                 saves: start.folder("saves")?,
                 card: Card { cache: Some(cache), ..Card::default() },
+                settings: settings(start.settings()),
                 sound: sound.clone(),
                 times: times.clone(),
                 on_picture: Arc::new(move || waker.wake()),
@@ -256,10 +280,11 @@ impl Console for Game {
         60.0
     }
     fn set(&mut self, setting: usize, value: i32) {
-        if setting == crate::setting::DOCKED
-            && let Some(live) = &self.live
-        {
-            live.set_docked(value != 0);
+        let Some(live) = &self.live else { return };
+        match setting {
+            setting::DOCKED => live.set_docked(value != 0),
+            setting::FPS_LIMIT => live.set_fps_limit(choice(&FPS_LIMITS, value)),
+            _ => {}
         }
     }
     fn save(&mut self) -> Result<Vec<u8>, String> {
@@ -278,6 +303,28 @@ impl Console for Game {
 mod tests {
     use super::*;
     use nx2_core::hid::buttons as bit;
+
+    #[test]
+    fn each_choice_of_a_setting_has_a_value_and_the_defaults_are_the_cores() {
+        assert_eq!(settings(&[]), Settings::default());
+        let choices = [
+            (setting::RESOLUTION, Resolution::ALL.len()),
+            (setting::FPS_LIMIT, FPS_LIMITS.len()),
+            (setting::ANISOTROPY, Anisotropy::ALL.len()),
+            (setting::TEXTURE_COMPRESSION, TextureCompression::ALL.len()),
+            (setting::MEMORY_USE, MemoryUse::ALL.len()),
+        ];
+        for (place, count) in choices {
+            let setting = &crate::SETTINGS[place];
+            assert_eq!(setting.values.names().map(|n| n.len()), Some(count), "{}", setting.name);
+        }
+        let [mut small, mut large] = [[0; 7], [0; 7]];
+        (small[setting::RESOLUTION], large[setting::RESOLUTION]) = (0, 6);
+        (small[setting::FPS_LIMIT], large[setting::FPS_LIMIT]) = (1, 3);
+        assert_eq!(settings(&small).resolution, Resolution::Half);
+        assert_eq!(settings(&large).resolution, Resolution::Quadruple);
+        assert_eq!((settings(&small).fps_limit, settings(&large).fps_limit), (30, 60));
+    }
 
     #[test]
     fn a_key_presses_the_button_of_its_name() {

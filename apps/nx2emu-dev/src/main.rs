@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nx2_core::{Drawing, Machine, Options, hid};
+use nx2_core::{
+    Anisotropy, Drawing, Machine, MemoryUse, Options, Resolution, Settings, TextureCompression, hid,
+};
 use nx2_lichii::Readbacks;
 use nx2_lichii::vk_frame_dump::Pictures as StepPictures;
 use nx2_types::COUNTER_HZ;
@@ -24,6 +26,7 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
                           [--no-drawing | --frames FOLDER [--every N] [--steps N] [--card-times FROM-TO] [--card NAME] [--validate]
                                           [--cache FOLDER]]
                           [--inputs FILE] [--times FILE] [--sound FILE] [--threads]
+                          [--handheld] [--fps-limit N] [SETTINGS]
                                runs it. A trace holds the game's own messages. --frames draws, and writes every Nth
                                picture (60) as a PNG. Without that and --no-drawing it ends at the first command
                                list for the graphics processor. A line of --inputs is SECONDS PLAYER BUTTONS LX LY RX RY:
@@ -36,15 +39,20 @@ use: nx2emu-dev mount FILE     what is in a .nx or .nup file
      nx2emu-dev replay TRACE [--strict]
                                runs recorded graphics work (.lxtrace) and counts what is in it
      nx2emu-dev replay TRACE --frames FOLDER [--card NAME] [--steps PICTURE[:FIRST[-LAST]] [--step-pictures each|passes] [--step-buffers]]
-                          [--no-validation] [--times] [--card-times FROM-TO] [--exact] [--strict] [--cache FOLDER]
+                          [--no-validation] [--times] [--card-times FROM-TO] [--strict] [--cache FOLDER] [SETTINGS]
                                draws it and writes each picture that is shown as a PNG, and says when it came.
                                With --times it only says when, and reads no picture. Take --no-validation with it.
-                               With --exact no texture loses quality to take less memory.
                                --steps says of each draw, clear and launch before that picture what it used, in steps.txt.
                                --step-pictures writes colour target 0 after each of them, or each colour target when a
                                pass ends, and in both cases the images that a launch wrote, with their values' range.
                                --step-buffers writes what the buffers of each have on the card, up to 4 MiB, and compares it with
-                               the guest's memory";
+                               the guest's memory
+SETTINGS are those of the app that the renderer reads. The first of each is the default:
+     --resolution 1|1/2|3/4|3/2|2|3|4
+     --anisotropy auto|game|2|4|8|16
+     --textures bc3|bc1|exact  what becomes of ASTC on a card that cannot read it
+     --memory conservative|aggressive
+     --wait-for-shaders        no draw is left out while its program is compiled";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -79,7 +87,7 @@ fn mount(file: &Path) -> Result<(), String> {
 
 fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let (mut strict, mut folder, mut card, mut steps) = (false, None, None, None);
-    let (mut validation, mut is_timed, mut is_exact) = (true, false, false);
+    let (mut validation, mut is_timed, mut settings) = (true, false, Settings::default());
     let (mut cache, mut card_times, mut readbacks) = (None, None, Readbacks::default());
     while !options.is_empty() {
         options = match options {
@@ -130,17 +138,13 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 is_timed = true;
                 rest
             }
-            ["--exact", rest @ ..] => {
-                is_exact = true;
-                rest
-            }
-            _ => return Err(USAGE.into()),
+            _ => setting(&mut settings, options).ok_or(USAGE)?,
         };
     }
     match folder {
         Some(folder) => {
             let card = card.map(str::to_owned);
-            let options = nx2_lichii::Options { card, validation, exact_textures: is_exact, cache };
+            let options = nx2_lichii::Options { card, validation, settings, cache };
             let steps =
                 steps.map(|(picture, numbers)| replay::Steps { picture, numbers, readbacks });
             replay::frames(file, strict, folder, options, steps, is_timed, card_times)
@@ -148,6 +152,58 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
         None if card.is_none() && steps.is_none() => replay::replay(file, strict),
         None => Err(USAGE.into()),
     }
+}
+
+/// Reads one of the renderer's settings, and gives the options after it. `None`: the first option is not one.
+fn setting<'a, 'b>(settings: &mut Settings, options: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let (name, rest) = options.split_first()?;
+    if *name == "--wait-for-shaders" {
+        settings.asynchronous_shaders = false;
+        return Some(rest);
+    }
+    let (value, rest) = rest.split_first()?;
+    match *name {
+        "--resolution" => {
+            settings.resolution = match *value {
+                "1/2" => Resolution::Half,
+                "3/4" => Resolution::ThreeQuarters,
+                "1" => Resolution::Native,
+                "3/2" => Resolution::OneAndAHalf,
+                "2" => Resolution::Double,
+                "3" => Resolution::Triple,
+                "4" => Resolution::Quadruple,
+                _ => return None,
+            }
+        }
+        "--anisotropy" => {
+            settings.anisotropy = match *value {
+                "auto" => Anisotropy::Automatic,
+                "game" => Anisotropy::Game,
+                "2" => Anisotropy::X2,
+                "4" => Anisotropy::X4,
+                "8" => Anisotropy::X8,
+                "16" => Anisotropy::X16,
+                _ => return None,
+            }
+        }
+        "--textures" => {
+            settings.texture_compression = match *value {
+                "exact" => TextureCompression::Uncompressed,
+                "bc1" => TextureCompression::Bc1,
+                "bc3" => TextureCompression::Bc3,
+                _ => return None,
+            }
+        }
+        "--memory" => {
+            settings.memory_use = match *value {
+                "conservative" => MemoryUse::Conservative,
+                "aggressive" => MemoryUse::Aggressive,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some(rest)
 }
 
 fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
@@ -234,7 +290,15 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
                 seconds = Some(number.parse().map_err(|_| USAGE)?);
                 rest
             }
-            _ => return Err(USAGE.into()),
+            ["--handheld", rest @ ..] => {
+                machine.settings.docked = false;
+                rest
+            }
+            ["--fps-limit", number, rest @ ..] => {
+                machine.settings.fps_limit = number.parse().map_err(|_| USAGE)?;
+                rest
+            }
+            _ => setting(&mut machine.settings, options).ok_or(USAGE)?,
         };
     }
     let title = nx2_core::open(file).map_err(|why| why.to_string())?;
@@ -307,6 +371,23 @@ fn input(line: &str) -> Option<(f64, usize, hid::Pad)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_setting_is_read_with_its_value() {
+        let mut settings = Settings::default();
+        let rest = setting(&mut settings, &["--resolution", "3/4", "--strict"]);
+        assert_eq!(rest, Some(&["--strict"][..]));
+        assert_eq!(setting(&mut settings, &["--wait-for-shaders"]), Some(&[][..]));
+        let wanted = Settings {
+            resolution: Resolution::ThreeQuarters,
+            asynchronous_shaders: false,
+            ..Settings::default()
+        };
+        assert_eq!(settings, wanted);
+        for wrong in [&["--resolution"][..], &["--textures", "bc7"], &["--other", "1"]] {
+            assert_eq!(setting(&mut settings, wrong), None);
+        }
+    }
 
     #[test]
     fn a_line_of_inputs_has_a_time_a_player_buttons_and_sticks() {

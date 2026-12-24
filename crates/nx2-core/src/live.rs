@@ -10,7 +10,8 @@ use nx2_gpu::Frame;
 use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
-    Applet, Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid,
+    Applet, Card, Drawing, Machine, Options, Settings, SoundOut, Stopped, Times, Title, Watcher,
+    hid,
 };
 
 /// How a console is started.
@@ -19,6 +20,8 @@ pub struct Start {
     pub saves: PathBuf,
     /// Which card draws.
     pub card: Card,
+    /// What the player chose.
+    pub settings: Settings,
     /// Where the sound goes.
     pub sound: Arc<dyn SoundOut>,
     /// Gets the times of the clock's start and of each picture.
@@ -84,6 +87,7 @@ impl Live {
             title,
             Options {
                 drawing: Drawing::Card(start.card, newest, log),
+                settings: start.settings,
                 saves: Some(start.saves),
                 sound: Some(start.sound),
                 times: start.times,
@@ -144,6 +148,11 @@ impl Live {
     /// Puts the console in its dock, or takes it out: the game then draws for a TV or for the console's own screen.
     pub fn set_docked(&self, docked: bool) {
         self.applet.set_docked(docked);
+    }
+
+    /// Changes how many pictures a second the game can show at most. 0 is no limit.
+    pub fn set_fps_limit(&self, fps_limit: u32) {
+        self.applet.set_fps_limit(fps_limit);
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws

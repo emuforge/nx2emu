@@ -110,6 +110,8 @@ pub struct Profile {
     pub user: [u8; 16],
     /// Whether it starts in its dock.
     pub docked: bool,
+    /// The most pictures a second that a game can show, or 0 for no limit.
+    pub fps_limit: u32,
 }
 
 impl Default for Profile {
@@ -121,6 +123,7 @@ impl Default for Profile {
             user_name: "Player".to_owned(),
             user: *b"nx2emu, player 1",
             docked: true,
+            fps_limit: 0,
         }
     }
 }
@@ -161,7 +164,8 @@ impl Console {
     #[must_use]
     pub fn with_profile(config: Config, profile: Profile) -> Self {
         let control = control::Control::read(&config.control);
-        let applet = Applet::new(profile.docked, am::launch_user(profile.user));
+        let applet =
+            Applet::new(profile.docked, profile.fps_limit, am::launch_user(profile.user));
         let ports = ports::Ports::default();
         let files = fsp::Files {
             saves: Arc::new(Mutex::new(saves::Saves::new(config.saves, config.program_id))),

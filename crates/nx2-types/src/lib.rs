@@ -5,11 +5,13 @@ mod addr;
 mod id;
 mod quick;
 mod result;
+mod settings;
 
 pub use addr::{GpuVa, PAGE_BITS, PAGE_SIZE, PAddr, VAddr};
 pub use id::{Id, Table};
 pub use quick::{QuickHasher, QuickMap, QuickSet};
 pub use result::ResultCode;
+pub use settings::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
 
 /// The rate of the console's system counter (CNTFRQ_EL0), in ticks a second.
 pub const COUNTER_HZ: u64 = 31_250_000;
