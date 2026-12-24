@@ -1431,6 +1431,7 @@ dependencies = [
  "nx2-shader",
  "nx2-types",
  "nx2-vk",
+ "rustix 1.1.7",
 ]
 
 [[package]]

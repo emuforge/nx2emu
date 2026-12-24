@@ -4,6 +4,7 @@
 mod live;
 mod no_gpu;
 mod spaces;
+mod times;
 mod watched;
 
 use std::path::PathBuf;
@@ -23,8 +24,9 @@ use nx2_vk::VulkanRenderer;
 pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
-pub use nx2_services::hid;
+pub use nx2_services::{SoundOut, hid};
 pub use nx2_vk::Options as Card;
+pub use times::Times;
 pub use watched::{Watched, Watcher};
 
 /// What becomes of the command lists.
@@ -60,6 +62,10 @@ pub struct Options {
     pub saves: Option<PathBuf>,
     /// Makes the processor's cores. Without it, they are the interpreter.
     pub cpu: Option<CpuFactory>,
+    /// Where the sound goes. Without it, the game makes sound that nobody hears.
+    pub sound: Option<Arc<dyn SoundOut>>,
+    /// Gets the times of the clock's start and of each picture.
+    pub times: Option<Times>,
 }
 
 /// A console with a game in it.
@@ -71,6 +77,8 @@ pub struct Machine {
     wanted: Arc<OnceLock<String>>,
     /// The graphics processor's front end.
     front: Option<Arc<FrontEnd>>,
+    /// Until it has run.
+    times: Option<Times>,
     _saves: Option<Temporary>,
 }
 
@@ -95,6 +103,7 @@ impl Machine {
         let time = Arc::new(HostClock::new());
         let clock: Arc<dyn Clock> = time.clone();
         let memory = PhysicalMemory::new(MEMORY_SIZE);
+        let times = options.times;
         let renderer: Option<Box<dyn Renderer>> = match options.drawing {
             Drawing::End => None,
             Drawing::Count => {
@@ -103,7 +112,7 @@ impl Machine {
             Drawing::Card(options, watcher, log) => {
                 let renderer = VulkanRenderer::new(memory.clone(), &options, clock.clone(), log)
                     .map_err(|why| why.to_string())?;
-                Some(Box::new(Watched::new(renderer, watcher)))
+                Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
         };
         let front = renderer
@@ -123,7 +132,7 @@ impl Machine {
             romfs_image: Some(nx2_formats::romfs_image(&title.romfs)),
             control: title.control.clone(),
             saves: saves.expect("one of the two"),
-            sound: None,
+            sound: options.sound,
             strict: options.strict,
         });
         let pads = services.pads().clone();
@@ -138,7 +147,7 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, time, pads, wanted, front, _saves: temporary })
+        Ok(Self { kernel, time, pads, wanted, front, times, _saves: temporary })
     }
 
     /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
@@ -168,6 +177,9 @@ impl Machine {
             // Also when a core panics.
             let _done = Done(&done);
             self.time.go_on();
+            if let Some(times) = self.times.take() {
+                times.note("clock");
+            }
             let ended = self.kernel.run(&halt);
             self.time.stand_still();
             ended

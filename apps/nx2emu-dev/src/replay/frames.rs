@@ -54,7 +54,7 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
                 .unwrap_or_else(|why| panic!("{why}"));
             heard.lock().unwrap_or_else(PoisonError::into_inner).push(renderer.messages());
             let pictures = Pictures { frames: pictures.clone(), report: counts.clone() };
-            Box::new(Watched::new(renderer, Box::new(pictures)))
+            Box::new(Watched::new(renderer, Box::new(pictures), None))
         }),
     );
     let result = replay.run(&mut trace, |_| {});
@@ -78,6 +78,7 @@ pub fn frames(file: &Path, strict: bool, folder: &Path, card: Option<&str>) -> R
 pub fn print(report: &Report) {
     println!("draws: {}, launches: {}", report.draws, report.launches);
     println!("programs that run, and that do not: {:?}", report.programs);
+    println!("translations and pipelines, and their time: {:?}", report.made);
     for (title, counts) in [
         ("left out", &report.left_out),
         ("seen as empty", &report.empty),

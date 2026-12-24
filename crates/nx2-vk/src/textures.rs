@@ -42,8 +42,6 @@ pub struct Texture {
     pub texels: TexelKind,
     pub width: u32,
     pub height: u32,
-    /// The layer or slice that counts as the first, and how many are seen.
-    pub first_layer: u32,
     pub layers: u32,
     /// How many levels the image has, the first that is seen, and how many are.
     pub levels: u32,
@@ -214,7 +212,7 @@ impl Texture {
         });
         let volume = kind == TextureKind::D3;
         let deep = bits(5, 16, 14) + 1;
-        let first_layer = bits(4, 16, 3) | bits(2, 16, 5) << 3 | bits(2, 29, 3) << 8;
+        // The fields for the first layer are not zero here, but the address already is the view's own. After Lichii.
         let layers = match kind {
             TextureKind::Cube | TextureKind::CubeArray => deep * 6,
             _ => deep,
@@ -241,7 +239,6 @@ impl Texture {
             texels,
             width: bits(4, 0, 16) + 1,
             height: bits(5, 0, 16) + 1,
-            first_layer,
             layers,
             levels,
             first_level,
@@ -355,4 +352,18 @@ pub fn sampler(gpu: &Gpu, key: &SamplerKey) -> Result<(vk::Sampler, Vec<&'static
     // SAFETY: the features for these modes are on, and the numbers are inside of the limits.
     let sampler = unsafe { gpu.device.create_sampler(&info, None) }.named("vkCreateSampler")?;
     Ok((sampler, missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_layer_of_a_header_adds_no_layers() {
+        // 256 x 128 of R8G8B8A8, with 32 in the field for the first layer.
+        let words = [0x58d2_4908, 0x1000, 0x64_0081, 0x20, 0x8000_00ff | 1 << 23, 0x7f, 0, 0];
+        let texture = Texture::new(&words).unwrap();
+        assert_eq!((texture.width, texture.height, texture.layers), (256, 128, 1));
+        assert_eq!((texture.at, texture.kind), (GpuVa(0x81_0000_1000), TextureKind::D2));
+    }
 }

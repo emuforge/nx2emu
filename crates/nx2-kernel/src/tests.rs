@@ -420,6 +420,43 @@ fn start(program: &mut Program, entry: u64, slot: u64, priority: u64, core: u64)
 }
 
 #[test]
+fn a_thread_reads_how_long_it_ran_without_a_call() {
+    let mut program = Program::new();
+    let in_storage = |program: &mut Program| {
+        // MRS X3, TPIDRRO_EL0; MRS X5, CNTPCT_EL0; LDR X4, [X3, #0x108]; ADD X4, X4, X5.
+        program.word(0xd53b_d063).word(0xd53b_e025).word(0xf940_8464).word(0x8b05_0084).save(4);
+    };
+    let asked = |program: &mut Program| {
+        program.call(0x29, &[0, 25, 0xffff_8000, u64::MAX]).save(1);
+    };
+    in_storage(&mut program);
+    asked(&mut program);
+    program.call(0xb, &[1_000_000]);
+    asked(&mut program);
+    in_storage(&mut program);
+    asked(&mut program);
+    let all = results::<5>(&mut program);
+    assert!(all.is_sorted(), "{all:?}");
+}
+
+#[test]
+fn a_new_thread_rounds_as_the_one_that_made_it() {
+    let mut program = Program::new();
+    let skip = program.0.len();
+    program.word(0);
+    let entry = program.here();
+    // MRS X1, FPCR and MRS X2, FPSR.
+    program.set(28, RESULTS).word(0xd53b_4401).word(0xd53b_4422).save(1).save(2).svc(0xa);
+    program.0[skip] = 0x1400_0000 | (program.0.len() - skip) as u32;
+    // MSR FPCR, X1 and MSR FPSR, X2.
+    program.set(1, 0x0100_0000).set(2, 0x10).word(0xd51b_4401).word(0xd51b_4422);
+    start(&mut program, entry, 0, 44, 1);
+    // Until the thread ends: WaitSynchronization for the handle at BSS.
+    program.call(0x18, &[0, BSS, 1, u64::MAX]);
+    assert_eq!(results(&mut program), [0x0100_0000, 0x10]);
+}
+
+#[test]
 fn threads_run_on_all_cores_and_are_waited_for() {
     let mut program = Program::new();
     // The threads: each sleeps for a millisecond, and stores its core and one more at RESULTS + its number * 8.

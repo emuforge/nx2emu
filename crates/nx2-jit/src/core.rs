@@ -4,15 +4,15 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use nx2_cpu::{Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext};
+use nx2_cpu::{Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext, atomic_access};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
 use crate::translate::{
-    ADDRESS_BITS, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK, EXIT_SVC, LONGEST, can,
-    ends_a_block, supported,
+    ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
+    EXIT_SVC, LONGEST, can, ends_a_block, supported,
 };
 use crate::{Counts, check};
 
@@ -28,6 +28,18 @@ pub struct Core {
     decoder: Decoder,
     pub counts: Arc<Counts>,
     check: bool,
+}
+
+/// An [`Atomic`](crate::translate::Atomic).
+unsafe extern "C" fn atomic(
+    t: *mut ThreadContext,
+    space: *const AddressSpace,
+    word: u32,
+    kind: usize,
+) -> u32 {
+    // SAFETY: generated code gives what it got from `run_code`, which has both while the code runs.
+    let (t, space) = unsafe { (&mut *t, &*space) };
+    atomic_access(space, t, ATOMIC[kind], word).is_err().into()
 }
 
 /// How generated code came back.
@@ -83,6 +95,10 @@ impl Core {
         while words.len() < LONGEST {
             let Some(word) = self.word(pc.wrapping_add(4 * words.len() as u64)) else { break };
             let Some(op) = supported(word) else { break };
+            // An exclusive store works only once, and the mode that checks does everything twice.
+            if self.check && matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp) {
+                break;
+            }
             words.push(word);
             if ends_a_block(op) {
                 break;
@@ -98,6 +114,7 @@ impl Core {
         let given = (*budget).min(i64::MAX as u64);
         self.table.budget().store(given, Relaxed);
         self.table.control().store(MXCSR, Relaxed);
+        self.table.atomic(atomic, &self.space);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
             found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.words(pc)));
@@ -129,6 +146,7 @@ impl Core {
                 // The block has counted all of its instructions at its start.
                 *budget += words as u64 - u64::from(place.index);
             }
+            EXIT_ATOMIC => *budget += u64::from((number >> 8) - (number & 0xff)),
             _ => {}
         }
         self.table.leave();
@@ -137,7 +155,7 @@ impl Core {
             EXIT_SVC => Back::Exit(Exit::Svc(number as u16)),
             EXIT_BRK => Back::Exit(Exit::Breakpoint(number as u16)),
             EXIT_LATE => Back::Late,
-            EXIT_FAULT => {
+            EXIT_FAULT | EXIT_ATOMIC => {
                 self.counts.faults.fetch_add(1, Relaxed);
                 Back::Fault
             }
@@ -159,22 +177,22 @@ impl Core {
         exit
     }
 
-    fn run_blocks(&mut self, t: &mut ThreadContext, mut budget: u64) -> Exit {
+    fn run_blocks(&mut self, t: &mut ThreadContext, budget: &mut u64) -> Exit {
         let mut link = None;
-        while budget > 0 && !self.halt.take() {
+        while *budget > 0 && !self.halt.take() {
             // What comes after a link or a lookup that found nothing can be for the interpreter.
             let word = self.word(t.pc);
             let translated =
                 word.is_some_and(|word| self.decoder.decode(word).is_some_and(|op| can(op, word)));
             let mut count = 1;
             if translated {
-                match self.run_code(t, &mut budget, link.take()) {
+                match self.run_code(t, budget, link.take()) {
                     Back::GoOn(next) => {
                         link = next;
                         continue;
                     }
                     Back::Exit(exit) => return exit,
-                    Back::Late => count = budget,
+                    Back::Late => count = *budget,
                     // The interpreter tells the tracker, or gives the guest's fault.
                     Back::Fault => {}
                 }
@@ -183,7 +201,7 @@ impl Core {
                 self.table.leave();
             }
             for _ in 0..count {
-                budget -= 1;
+                *budget -= 1;
                 let exit = self.interpret(t);
                 if exit != Exit::Preempted {
                     return exit;
@@ -196,8 +214,14 @@ impl Core {
 
 impl Cpu for Core {
     fn run(&mut self, t: &mut ThreadContext, budget: u64) -> Exit {
-        let exit =
-            if self.check { check::run(self, t, budget) } else { self.run_blocks(t, budget) };
+        let exit = if self.check {
+            check::run(self, t, budget)
+        } else {
+            let mut left = budget;
+            let exit = self.run_blocks(t, &mut left);
+            self.counts.instructions.fetch_add(budget - left, Relaxed);
+            exit
+        };
         self.table.leave();
         exit
     }
