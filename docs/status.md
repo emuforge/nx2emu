@@ -14,7 +14,7 @@ No picture yet.
 | Services | What a title needs to start, saves, the graphics server's sessions. No input, no sound |
 | Shaders | Compute programs with integers, 32-bit floats and branches become SPIR-V. No graphics stages, no textures |
 | Graphics processor | Interfaces only |
-| Game files | `.nx` with its updates. `.nup` and modules packed with ZBIC are refused |
+| Game files | `.nx` with its updates. Modules packed with LZ4 or ZBIC. `.nup` is refused |
 
 ## The app
 
