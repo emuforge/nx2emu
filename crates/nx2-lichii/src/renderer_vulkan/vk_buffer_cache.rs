@@ -865,9 +865,11 @@ pub struct BufferCacheRuntime {
 impl BufferCacheRuntime {
     #[must_use]
     pub fn new(
-        device: Arc<Device>,
+        device: &Arc<Device>,
+        _memory_allocator: &MemoryAllocator,
         scheduler: &mut Scheduler,
         staging_pool: &mut StagingBufferPool,
+        _guest_descriptor_queue: &mut GuestDescriptorQueue,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         descriptor_pool: &mut DescriptorPool,
     ) -> Self {
@@ -877,7 +879,7 @@ impl BufferCacheRuntime {
             static_vertex_repack_enabled(device.get_min_vertex_input_binding_stride_alignment());
         let vertex_repack_pass = enable_vertex_repack.then(|| {
             VertexRepackPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_pool,
@@ -895,7 +897,7 @@ impl BufferCacheRuntime {
         };
         let uint8_pass = device.supports_uint8_indices().then(|| {
             Uint8Pass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_pool,
@@ -905,7 +907,7 @@ impl BufferCacheRuntime {
         Self {
             uniform_buffer_alignment: device.get_uniform_buffer_alignment() as u32,
             storage_buffer_alignment: device.get_storage_buffer_alignment() as u32,
-            arena: BufferArena::new(Arc::clone(&device), scheduler),
+            arena: BufferArena::new(Arc::clone(device), scheduler),
             quad_array_index_buffer: QuadIndexBuffer::new(QuadKind::Array),
             quad_strip_index_buffer: QuadIndexBuffer::new(QuadKind::Strip),
             null_buffer: vkw::Buffer::default(),
@@ -914,7 +916,7 @@ impl BufferCacheRuntime {
             vertex_repack_mask: 0,
             static_vertex_repack,
             quad_index_pass: QuadIndexedPass::new(
-                Arc::clone(&device),
+                Arc::clone(device),
                 scheduler,
                 descriptor_pool,
                 staging_pool,
@@ -922,7 +924,7 @@ impl BufferCacheRuntime {
             ),
             retired_sparse_sources: VecDeque::new(),
             retired_texel_views: DelayedDestructionRing::default(),
-            multi_range_buffers: MultiRangeBufferCache::new(&device),
+            multi_range_buffers: MultiRangeBufferCache::new(device),
             multi_range_sources: Vec::with_capacity(16),
             multi_range_total: 0,
             last_stream_uniform: StreamUniformRef::default(),
@@ -930,7 +932,7 @@ impl BufferCacheRuntime {
             max_dynamic_storage_buffers,
             usage_tracked: HashSet::new(),
             nx2_list_slots: Nx2ListSlots::default(),
-            device,
+            device: Arc::clone(device),
         }
     }
 
@@ -1351,7 +1353,7 @@ impl Runtime<'_> {
         {
             self.this.retired_sparse_sources.pop_front();
         }
-        self.this.arena.tick_frame();
+        self.this.arena.tick_frame(self.scheduler);
         self.this.retired_texel_views.tick();
         let tracked: Vec<BufferId> = self.this.usage_tracked.iter().copied().collect();
         for id in tracked {
@@ -1887,7 +1889,6 @@ impl Runtime<'_> {
             return false;
         }
         let scheduler = &mut *self.scheduler;
-        let state_tracker = &mut *self.state_tracker;
         self.this.nx2_list_slots.patch(
             device_addr,
             size,
@@ -1896,7 +1897,7 @@ impl Runtime<'_> {
             |word| device_memory.read_u32(word),
             reader,
             |src, dst, copies| {
-                nx2_list_slots::record_copies(scheduler, state_tracker, src, dst, copies);
+                nx2_list_slots::record_copies(scheduler, src, dst, copies);
             },
         )
     }
