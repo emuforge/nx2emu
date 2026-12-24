@@ -1,6 +1,6 @@
 //! Which instructions go into one block: those that follow each other when the program runs, across jumps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nx2_cpu::{Op, decode};
 
@@ -11,8 +11,14 @@ pub const JUMPS: usize = 8;
 /// How far a jump's target is looked at for whether it needs the flags.
 const AHEAD: usize = 8;
 
-/// Which way conditional jumps mostly go, by their addresses: whether they are taken.
-pub type Usual = HashMap<u64, bool>;
+/// What earlier runs have shown.
+#[derive(Default)]
+pub struct Usual {
+    /// Which way conditional jumps mostly go, by their addresses: whether they are taken.
+    pub taken: HashMap<u64, bool>,
+    /// The instructions that had small operands which are to be zero.
+    pub small: HashSet<u64>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Step {
@@ -23,6 +29,8 @@ pub struct Step {
     pub flags: bool,
     /// The block goes on where the conditional jump goes, and is left when it is not taken.
     pub follows: bool,
+    /// See [`Usual::small`].
+    pub small: bool,
 }
 
 /// The instructions of a block.
@@ -84,7 +92,14 @@ impl Trace {
         while trace.steps.len() < LONGEST {
             let Some(word_here) = word(at) else { break };
             let Some(op) = supported(word_here).filter(|&op| allowed(op)) else { break };
-            let mut step = Step { pc: at, word: word_here, op, flags: true, follows: false };
+            let mut step = Step {
+                pc: at,
+                word: word_here,
+                op,
+                flags: true,
+                follows: false,
+                small: usual.small.contains(&at),
+            };
             trace.depends(at, 4);
             let next = at.wrapping_add(4);
             let known = |target: u64| trace.steps.iter().any(|s| s.pc == target) || target == at;
@@ -102,7 +117,7 @@ impl Trace {
                     target
                 }
                 (_, Some((target, true))) => {
-                    let taken = usual.get(&at).copied();
+                    let taken = usual.taken.get(&at).copied();
                     // One to the start of the block makes it a loop.
                     let again = target == pc && taken != Some(false);
                     step.follows = taken == Some(true) && !again;

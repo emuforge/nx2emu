@@ -17,6 +17,8 @@ pub struct Stopped {
     pub vectors: [u128; VECTORS.len()],
     pub flags: u64,
     pub rcx: u64,
+    /// The host stopped at a small operand of arithmetic.
+    pub small: bool,
 }
 
 /// What the handler needs of the code that runs on this thread.
@@ -70,7 +72,14 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
         let [a, b, c, d] = all[reg as usize].element.map(u128::from);
         a | b << 32 | c << 64 | d << 96
     });
-    running.stopped.set(Some(Stopped { code, pool, vectors, flags, rcx }));
+    running.stopped.set(Some(Stopped {
+        code,
+        pool,
+        vectors,
+        flags,
+        rcx,
+        small: signal == libc::SIGFPE,
+    }));
     registers[libc::REG_RIP as usize] = running.back as i64;
     registers[libc::REG_RSP as usize] = running.stack.load(Relaxed) as i64;
     registers[libc::REG_RAX as usize] = EXIT_FAULT as i64;

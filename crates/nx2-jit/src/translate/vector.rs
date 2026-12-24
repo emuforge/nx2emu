@@ -134,6 +134,35 @@ fn modified_immediate(word: u32) -> u64 {
     if op && mode < 14 { !value } else { value }
 }
 
+/// The registers with the operands of arithmetic that can be looked at before it is done.
+pub fn operands(op: Op, word: u32) -> Option<Vec<u32>> {
+    let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+    Some(match op {
+        Op::Fcmp if bit(word, 3) => vec![n],
+        Op::FmaddScalar => vec![n, m, bits(word, 10, 5)],
+        Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => vec![n, m, d],
+        Op::FaddScalar
+        | Op::FsubScalar
+        | Op::FmulScalar
+        | Op::FnmulScalar
+        | Op::FdivScalar
+        | Op::Fcmp
+        | Op::Fccmp
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::FmulElement
+        | Op::Fdiv
+        | Op::Fabd
+        | Op::Fcmeq
+        | Op::Fcmge
+        | Op::Fcmgt
+        | Op::Facge
+        | Op::Facgt => vec![n, m],
+        _ => return None,
+    })
+}
+
 impl Block {
     pub(super) fn fpsr() -> Address {
         Self::context(offset_of!(ThreadContext, fpsr))
@@ -298,15 +327,38 @@ impl Block {
 
     /// Before arithmetic: the host's flags are free. What follows can have the interpreter do it with [`Block::give_up`], for
     /// as long as nothing of the guest has changed.
-    fn arithmetic(&mut self) {
+    fn arithmetic(&mut self, op: Op, word: u32) {
         self.clobber();
         self.in_arithmetic = true;
         self.can_be_given_up();
+        if self.small
+            && let Some(operands) = operands(op, word)
+        {
+            // All are held before the first check.
+            let held: Vec<Reg> = operands.iter().map(|&n| self.hold_vector(n, true)).collect();
+            self.zeros(1);
+            held.into_iter().for_each(|from| self.find_small(from, bit(word, 22)));
+            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xc9]); // PTEST
+            self.give_up(NOT_EQUAL);
+            self.found_small = self.given_up.pop();
+        }
+    }
+
+    /// Adds to XMM1 what is small in a register, or the smallest normal number. XMM2 gets the numbers without their signs, and
+    /// XMM3 changes.
+    fn find_small(&mut self, from: Reg, double: bool) {
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        let (map, greater) = if double { (2, 0x37) } else { (1, 0x66) };
+        self.with_table(1, 0xdb, 2, from, first); // VPAND
+        self.with_table(map, greater, 3, 2, first + 4);
+        self.sse(0x66, false, 0x0fdf, 3, 2); // PANDN: what is not zero, and not above the smallest normal number
+        self.sse(0x66, false, 0x0feb, 1, 3);
     }
 
     /// Notes what is held now, for when the instruction is given up, or the host stops at a small number.
     fn can_be_given_up(&mut self) {
-        assert!(self.given_up.is_empty(), "all operands are there before the first check");
+        let first = self.given_up.is_empty() && self.found_small.is_none();
+        assert!(first, "all operands are there before the first check");
         self.before = self.held;
         self.place();
     }
@@ -372,12 +424,6 @@ impl Block {
         let double = bit(word, 22);
         let first = WORD_NUMBERS + if double { 6 } else { 0 };
         let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
-        let mut operands = vec![bits(word, 5, 5), bits(word, 16, 5)];
-        match op {
-            Op::FmaddScalar => operands.push(bits(word, 10, 5)),
-            Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => operands.push(bits(word, 0, 5)),
-            _ => {}
-        }
         // Whether the result is NaN, or the smallest normal number.
         self.sse(0, false, 0x0f28, 1, 0);
         self.sse(if double { 0x66 } else { 0 }, false, 0x0fc2, 1, 1); // CMPPS for unordered ones
@@ -385,7 +431,7 @@ impl Block {
         self.with_table(1, 0xdb, 2, 0, first); // VPAND
         self.with_table(map, equal, 2, 2, first + 4);
         self.sse(0x66, false, 0x0feb, 1, 2); // POR
-        for guest in operands {
+        for guest in operands(op, word).expect("it is in the list") {
             let held = VECTORS
                 .into_iter()
                 .find(|&r| self.held.vectors[r as usize].is_some_and(|held| held.guest == guest));
@@ -397,9 +443,7 @@ impl Block {
             self.with_table(map, greater, 3, 2, first + 2);
             self.sse(0x66, false, 0x0feb, 1, 3);
             if matches!(op, Op::Fdiv | Op::FdivScalar) {
-                self.with_table(map, greater, 3, 2, first + 4);
-                self.sse(0x66, false, 0x0fdf, 3, 2); // PANDN: what is not zero, and not above the smallest normal number
-                self.sse(0x66, false, 0x0feb, 1, 3);
+                self.find_small(from, double);
             }
         }
         self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xc9]); // PTEST
@@ -462,7 +506,8 @@ impl Block {
         }
         self.translated(op, word);
         self.in_arithmetic = false;
-        if !self.given_up.is_empty() {
+        let small = self.found_small.take();
+        if small.is_some() || !self.given_up.is_empty() {
             let from = std::mem::take(&mut self.given_up);
             let back = self.here();
             let infinite = matches!(
@@ -484,7 +529,7 @@ impl Block {
             );
             let infinite = infinite.then_some(self.checked_result);
             let (before, after) = (self.before, self.held);
-            self.cold.push(Cold { infinite, from, back, before, after, op, word });
+            self.cold.push(Cold { small, infinite, from, back, before, after, op, word });
         }
     }
 
@@ -524,6 +569,7 @@ impl Block {
             if let Some(back) = cold.infinite {
                 self.allow_infinite(cold.op, word, back);
             }
+            cold.small.into_iter().for_each(|from| self.arrive(from));
             // The operands, and what is held no more behind the instruction.
             for reg in POOL {
                 let n = reg as usize;
@@ -627,12 +673,12 @@ impl Block {
                 self.set_number(d, 0, f.size());
             }
             Op::Fcmp => {
-                self.arithmetic();
+                self.arithmetic(op, word);
                 self.compare(word, f);
                 self.flags = Flags::Memory;
             }
             Op::Fccmp => {
-                self.arithmetic();
+                self.arithmetic(op, word);
                 self.hold_vector(n, true);
                 self.hold_vector(m, true);
                 let holds = self.condition(bits(word, 12, 4));
@@ -772,7 +818,7 @@ impl Block {
         let (scalar, vector, wide) = (f.scalar(), f.vector(), f == Double);
         // First, so that `arithmetic` notes what is held.
         let general = (op == Op::CvtfInt && n != 31).then(|| self.x(n, RAX));
-        self.arithmetic();
+        self.arithmetic(op, word);
         match op {
             Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FnmulScalar | Op::FdivScalar => {
                 let a = self.read(0, n, f.size(), true);

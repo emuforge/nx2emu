@@ -500,18 +500,23 @@ fn full_memory_starts_again() {
 /// operands that are not is for generated code.
 #[test]
 fn infinite_results_are_as_in_the_interpreter() {
-    // FMUL, FDIV, FADD, FSUB and FMADD of numbers, and FMUL, FDIV, FADD, FMLA and FMUL by element of vectors.
+    // FMUL, FDIV, FADD, FSUB, FMADD, FCMP and FCMP with zero of numbers, and FMUL, FDIV, FADD, FMLA, FMUL by element, FCMGE and
+    // FACGT of vectors.
     let words = [
         0x1e22_0820,
         0x1e22_1820,
         0x1e22_2820,
         0x1e22_3820,
         0x1f02_0c20,
+        0x1e22_2020,
+        0x1e20_2028,
         0x6e22_dc20,
         0x6e22_fc20,
         0x4e22_d420,
         0x4e22_cc20,
         0x4f82_9020,
+        0x6e22_e420,
+        0x6ea2_ec20,
     ];
     let special = [
         0_u32,
@@ -559,7 +564,7 @@ fn infinite_results_are_as_in_the_interpreter() {
                         t.fpcr = fpcr;
                         let exit = cpu.run(&mut t, 10);
                         let fpsr = t.fpsr;
-                        (exit, t.v, fpsr)
+                        ((exit, t.nzcv), t.v, fpsr)
                     };
                     let (exit, v, fpsr) = run(&mut interpreter);
                     let (other_exit, other_v, other_fpsr) = run(&mut *core);
@@ -582,6 +587,27 @@ fn infinite_results_are_as_in_the_interpreter() {
         }
     }
     assert_eq!(jit.counts().interpreted(), left, "the interpreter was called");
+}
+
+/// Small operands that are to be zero, again and again: FMUL and FCMP come to look for them, and the host stops no more. FCVTZS
+/// does not, and its block is not made again for that.
+#[test]
+fn the_host_stops_only_a_few_times_at_small_operands() {
+    for (word, looks) in [(0x1e22_0820, true), (0x1e22_2020, true), (0x1e38_0020, false)] {
+        let space = space_with(&[word, 0xd420_0000]);
+        let run = |cpu: &mut dyn Cpu| {
+            let mut t = at(CODE);
+            (t.v[1], t.v[2], t.fpcr) = (0x0000_1234, 0x4000_0000, 1 << 24);
+            (cpu.run(&mut t, 10), t.x, t.v, t.nzcv, t.fpsr)
+        };
+        let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+        let jit = with(100, false);
+        let mut core = jit.core(&space, Arc::new(Still));
+        (0..50).for_each(|_| assert_eq!(run(&mut *core), expected, "{word:08x}"));
+        assert_eq!(jit.counts().faults(), if looks { 8 } else { 50 }, "{word:08x}");
+        // One of them starts behind the instruction.
+        assert_eq!(jit.counts().blocks(), if looks { 3 } else { 2 }, "{word:08x}");
+    }
 }
 
 /// A loop with a jump that is taken in all rounds but every eighth, one that is never taken, and one back to the start.
