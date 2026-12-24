@@ -1,7 +1,7 @@
 //! Reading textures.
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
-use crate::ir::{Atomic, Op, Rounding, Sampling, Texture, Value};
+use crate::ir::{Atomic, Function, Op, Rounding, Sampling, Texture, Value};
 use crate::isa::Instruction;
 use crate::{Environment, Stage, TexelKind, TextureKind};
 
@@ -98,10 +98,9 @@ impl Lift {
             arguments.push(self.number(0));
         }
         let mut offsets = [0_i8; 3];
-        if has_offsets {
-            let packed = operands.take();
-            // Hosts take only numbers that are known.
-            let packed = self.program.constant(packed).ok_or_else(error)?;
+        let packed = has_offsets.then(|| operands.take());
+        let known = packed.and_then(|packed| self.program.constant(packed));
+        if let Some(packed) = known {
             for (axis, offset) in offsets.iter_mut().enumerate().take(axes) {
                 let above = 32 - offset_bits * (axis as u32 + 1);
                 *offset = ((packed << above) as i32 >> (32 - offset_bits)) as i8;
@@ -113,6 +112,32 @@ impl Lift {
 
         let texture = self.bound(instruction, bound, handle, environment)?;
         let texture = self.texture_number(Texture { kind, depth, ..texture });
+        if let Some(packed) = packed.filter(|_| known.is_none()) {
+            // Hosts take only offsets that are known. Others are added to the coordinates, where the level is known: the
+            // first one for a sample.
+            if !(how == Sampling::Texel || how == Sampling::Level && !has_level) {
+                return Err(error());
+            }
+            let first_level = self.number(0);
+            for (axis, coordinate) in arguments.iter_mut().enumerate().take(axes) {
+                let high = self.with(Op::ShiftLeft, packed, 28 - 4 * axis as u32);
+                let texels = self.with(Op::ShiftRight { signed: true }, high, 28);
+                if how == Sampling::Texel {
+                    *coordinate = self.emit(Op::Add, &[*coordinate, texels]);
+                    continue;
+                }
+                let size = Op::TextureSize { texture, place: axis as u8 };
+                let size = self.emit(size, &[first_level]);
+                let size = self.emit(Op::ToFloat { signed: false }, &[size]);
+                let texels = self.emit(Op::ToFloat { signed: true }, &[texels]);
+                let part = self.emit(
+                    Op::FloatFunction { function: Function::Reciprocal, flush: false },
+                    &[size],
+                );
+                let part = self.emit(Op::FloatMul { flush: false }, &[texels, part]);
+                *coordinate = self.emit(Op::FloatAdd { flush: false }, &[*coordinate, part]);
+            }
+        }
         let components = self.components(instruction);
         if depth && !matches!(how, Sampling::Gather(_)) && components != [0] {
             return Err(error());

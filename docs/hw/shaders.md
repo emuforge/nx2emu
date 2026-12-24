@@ -88,8 +88,9 @@ handle is in a constant buffer. The same is true of some fields of instructions 
   way back, and on the A750 they take 10% more instructions, and 34% at most. The others are the same as without the rule.
 - **Control flow without structure,** which is a loop with several entries, runs as a loop with a switch over all
   blocks. That is slow. `Translation::unstructured_blocks` says how many blocks run like that.
-- **Calls and tables.** A function is translated again for each place that calls it, up to 16 calls deep. A return has to be proven to
-  go back to its call. The targets of `BRX` are read from its table in a constant buffer, so the table is part of what a translation rests on.
+- **Calls and tables.** A call is a jump, and not every one has a return. A return goes to the offset that its register holds, so the
+  registers that returns read are followed from where they are written, also through copies, and a function is translated again for each place that it returns to.
+  Each return is then proven to go there. The targets of `BRX` are read from its table in a constant buffer, so the table is part of what a translation rests on.
 - **Atomics.** 32-bit integers, and float additions through a loop of compare and exchange. Increment, decrement and float addition have no
   counterpart that every host has.
 - **Half floats and directed rounding.** Integer and 32-bit float instructions do both, so no host needs 16-bit floats. A half result is rounded once.
@@ -154,7 +155,8 @@ the results, the first two go to one place, and the others to another.
 - **The kind of a texture is the instruction's,** also where the handle names another, as a host can look at a texture in several ways. `TXQ`
   does not say a kind, so there it is the bound one.
 - **The level** of `TEX` comes from the neighbouring pixels, with or without a bias, or from the instruction. Other stages than the pixel stage need a level.
-- **Offsets** have to be known numbers, as hosts want that.
+- **Offsets** go to the host as they are when they are known numbers. Others are added to the coordinates: to a texel's numbers for `TLD`, and divided by the size
+  of the first level for `TEX` with `LZ`. For `TLD4`, and for a sample at another level, they are refused.
 
 ### What this rests on
 
@@ -309,7 +311,7 @@ Guesses:
 - Of task and mesh programs: more than 256 vertices or primitives, clip distances, the regions `PATCH` and `PRIM`, bytes of attributes, and reading its own lines with `SKEW`.
 - Of vertex and pixel shaders: attributes at a place from a register, clip distances, layer and viewport, `IPA.OFFSET`, `IPA.SC` and `PIXLD`.
 - What a pixel shader reads and the vertex shader did not write. The console may have a fixed value there; hosts have none.
-- Of textures: buffers, several samples, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers, a handle that is put together
+- Of textures: buffers, several samples, a least level (`LC`), `TXD`, `TMML` of an array, offsets that are not known numbers in `TLD4` and at other levels than the first, a handle that is put together
   from two or comes from an array, and what `TXQ` gives for an axis that the texture does not have.
 - Of images: raw access (`SULD.D`, `SUST.D`), atomics with byte addresses, with floats, or that compare, `INC` and `DEC`, and stores that leave out a component before one that they have.
 - 64-bit floats. The A750 has none, so they need integer instructions.

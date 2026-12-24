@@ -2522,6 +2522,25 @@ fn textures() {
             },
         ),
         (
+            "2D with offsets that depend on the place: 0 or 1, and 0 or -1",
+            "SHF.L.U32 R26, R25, 0x4, RZ
+            LOP3 R26, PT, R26, 0x10, RZ, 0xc0, !PT
+            IMAD.U32 R26, PT, R26, 0xf, RZ, !PT
+            LOP3 R30, PT, R24, 0x1, RZ, 0xc0, !PT
+            IADD3 R26, PT, PT, R26, R30, RZ, !PT, !PT
+            TEX.2D.LZ.AOFFI R0, R2, PT, R20, R26, c[0x0][0x48], mask=0xf
+            LOP3 R30, PT, R24, 0x2, RZ, 0xc0, !PT
+            SHF.R.U32.HI R30, RZ, 0x1, R30
+            IMAD.U32 R26, PT, R30, 0xf, RZ, !PT
+            TLD.2D.LZ.AOFFI R4, R6, PT, R24, R26, c[0x0][0x48], mask=0xf",
+            |x, y| {
+                let (x, y) = (x / 2, y / 2);
+                let one = |part| texel(0, (x + x % 2).min(3), y - y % 2, 0, part);
+                let other = |part| texel(0, x - x / 2, y, 0, part);
+                [one(0), one(1), one(2), one(3), other(0), other(1), other(2), other(3)]
+            },
+        ),
+        (
             "2D, the four texels around a corner",
             "MOV R20, 0x3f000000, lanes=0xf
             MOV R21, 0x3f000000, lanes=0xf

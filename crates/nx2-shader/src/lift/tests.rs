@@ -76,6 +76,27 @@ fn result(text: &str) -> u32 {
     World::new(&format!("{POINTER}{text}{DONE}")).run()
 }
 
+/// Calls that never return, more of them in a row than any stack of calls has, and a return by a copy of the link.
+#[test]
+fn a_return_goes_where_its_register_says() {
+    let mut text = String::from("MOV R0, 0x1, lanes=0xf\n");
+    for _ in 0..40 {
+        text += "CALL.REL.NOINC 0x0, PT\nIADD3 R0, PT, PT, R0, 0x1, RZ, !PT, !PT\n";
+    }
+    assert_eq!(result(&text), 41);
+
+    // By offset: 0x20 calls 0x60 and returns to 0x30, and that skips the function. The function ends at 0x80.
+    let copied = "MOV R4, 0x30, lanes=0xf
+        CALL.REL.NOINC 0x30, PT
+        IADD3 R0, PT, PT, R0, 0x5, RZ, !PT, !PT
+        BRA 0x40, PT
+        NOP
+        MOV R6, R4, lanes=0xf
+        IADD3 R0, PT, PT, R0, 0x7, RZ, !PT, !PT
+        RET.REL.NODEC R6, -0x90, PT";
+    assert_eq!(result(copied), 12);
+}
+
 /// Results worked out by hand.
 #[test]
 fn instructions_have_these_results() {
