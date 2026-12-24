@@ -24,8 +24,8 @@ impl Entry {
     pub const fn conditional(self) -> bool {
         self.0 & 1 == 1
     }
-    /// It is fetched only once the engines are done with what came before it (`NVC56F_GP_ENTRY1_SYNC_WAIT`). The others can
-    /// be fetched together with the one before.
+    /// It is read only once the engines are done with what came before it (`NVC56F_GP_ENTRY1_SYNC_WAIT`). The others are read
+    /// ahead.
     #[must_use]
     pub const fn waits(self) -> bool {
         self.0 >> 63 == 1
