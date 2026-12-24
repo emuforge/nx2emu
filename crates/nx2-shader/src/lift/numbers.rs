@@ -29,6 +29,9 @@ impl Lift {
         {
             return None;
         }
+        if index == 18 {
+            return Some(self.emit(Op::Input(Input::YDirection), &[]));
+        }
         let lane = self.emit(Op::Input(Input::Lane), &[]);
         Some(match index {
             0 => lane,

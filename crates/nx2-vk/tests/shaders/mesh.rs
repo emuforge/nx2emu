@@ -115,7 +115,7 @@ const PIXEL: &str = "
     EXIT PT";
 
 /// A header whose output map has PrimitiveId to position as bits, and four bits for each generic attribute.
-fn header(system: u8, generic: u128) -> [u32; 32] {
+pub fn header(system: u8, generic: u128) -> [u32; 32] {
     let mut bytes = [0; 128];
     bytes[53] = system;
     bytes[54..70].copy_from_slice(&generic.to_le_bytes());
@@ -191,6 +191,7 @@ fn tasks_and_meshes() {
             second: TexelKind::Float,
             mesh,
             of_primitives: Some(of_primitives),
+            state: State::default(),
         };
         let mut pixel_header = [0; 32];
         // Two flat components of input 0, and the second and fourth of input 1. All of the first colour.
@@ -327,6 +328,7 @@ fn a_point() {
             // Points, one of them, from 32 lanes.
             mesh: [1 << 4 | 1 << 13, 32 << 20, 0],
             of_primitives: None,
+            state: State::default(),
         };
         let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
         let made = translate(stage, set(stage), &mut drawn, &host).expect("a translation");

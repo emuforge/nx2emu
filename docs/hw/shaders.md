@@ -247,11 +247,21 @@ mistaking the version does no harm there.
 - A program with a texture or an image is refused.
 - The set of the stage is empty.
 
+**What the state adds to a program,** as `Environment` answers. All of it belongs to the pipeline's key. After Lichii.
+
+- `times_w` and `undoes_w`: inputs in proportion on the screen (3 in the header's two bits of a component) can go through the host's interpolation in space. The vertex program
+  writes those outputs times the position's w, and the pixel program multiplies them by the 1/w that the host has for the position.
+  Both stages have to say it, and then the host's `NoPerspective` is not used.
+- `alpha_test`: the first colour's alpha is compared at the program's end, and a pixel that fails is not drawn. A target of whole numbers has no such test.
+- `has_two_sources`: colours 0 and 1 are both at location 0, with the indices 0 and 1. A component that is not written is 0, or 1 for the alpha.
+- `point_size`: the size of a point in a vertex or mesh program that writes none.
+- `is_y_negated`: special register 0x12 is -1.0, and otherwise 1.0.
+- `tests_early`: depth and stencil are tested before the pixel program.
+
 **Left to the pipeline's state,** as the program's position is handed on unchanged:
 
 - The console can have depths from -w to w, where Vulkan has 0 to w. `VK_EXT_depth_clip_control` is one way, and both test devices have it.
 - The direction of y, through a viewport with a negative height, and with it which side is the front.
-- The alpha test, and a fixed point size.
 - The place inside of a point is `PointCoord`, whose y is 0 at the top, as with bit 2 of `SET_POINT_SPRITE_SELECT` (0x581) set. Without it y counts from the bottom.
 
 ## Task and mesh programs

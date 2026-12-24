@@ -673,7 +673,10 @@ impl Renderer for VulkanRenderer {
                 is_drawn.then_some(false),
                 || {
                     let skipped = if is_drawn { "" } else { ", skipped" };
-                    format!("draw {:?}, {} instances{skipped}", draw.kind, draw.instances)
+                    format!(
+                        "draw {:?}, {} instances from {}{skipped}",
+                        draw.kind, draw.instances, draw.first_instance
+                    )
                 },
                 |rasterizer| rasterizer.describe_draw(maxwell3d, gpu_memory, true),
             );

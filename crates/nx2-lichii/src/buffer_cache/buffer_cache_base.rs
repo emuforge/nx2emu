@@ -1217,6 +1217,24 @@ impl BufferCache {
         }
     }
 
+    /// The stage and the slot of each uniform buffer that the last draw's programs read and that nothing is bound to, for
+    /// diagnostics.
+    pub fn unbound_uniforms(&self) -> Vec<(usize, u32)> {
+        let state = &channel!(self);
+        let stages = state.enabled_uniform_buffer_masks.iter().enumerate();
+        let slots =
+            stages.flat_map(|(stage, mask)| enabled_bits(*mask).map(move |slot| (stage, slot)));
+        slots
+            .filter(|(stage, slot)| state.uniform_buffers[*stage][*slot as usize].size == 0)
+            .collect()
+    }
+
+    /// The host buffer that the root tables were last bound from, for diagnostics: it, where in it, and how much.
+    pub fn root_tables_binding(&self) -> (ash::vk::Buffer, u32, u32) {
+        let RootTablesStreamCache { reference, size, .. } = &self.root_tables_stream_cache;
+        (reference.buffer, reference.offset, *size)
+    }
+
     /// Visits the vertex buffer slots and the index buffer bound for the last draw, with the cached
     /// host buffer holding each range, if one does, for diagnostics. Nothing is created or
     /// synchronized, exactly as `for_each_bound_buffer`. `is_index` distinguishes the index buffer

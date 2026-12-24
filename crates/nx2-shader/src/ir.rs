@@ -55,6 +55,8 @@ pub enum Input {
     Lane,
     /// The place among the four pixels that are drawn together: 1 is to the right, 2 is below.
     Quad,
+    /// 1.0, or -1.0 where the state has y the other way round.
+    YDirection,
     /// A convergence barrier's contents. No value here has them, so a program may only pass them on.
     Convergence,
 }
@@ -471,7 +473,7 @@ impl Op {
                 | Self::ImageAtomic { .. }
                 | Self::Export(_)
                 | Self::Discard
-                | Self::Input(Input::Quad)
+                | Self::Input(Input::Quad | Input::YDirection)
         )
     }
 
