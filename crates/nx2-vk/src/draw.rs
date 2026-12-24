@@ -92,7 +92,7 @@ pub struct Draws {
     /// By the number of the program.
     launches: HashMap<u64, Pipeline>,
     /// Copies of constant buffers by address and size, and the number of the recorder until which they can be used.
-    copies: HashMap<(u64, u64, u64), Part>,
+    copies: HashMap<(u64, u64, u64), (u64, Part)>,
     copies_until: u64,
     /// The same for what is in several pieces of memory, by its address for the console: the pieces, and the copy.
     joined: HashMap<(u32, u64, u64), Joined>,
@@ -105,8 +105,8 @@ pub type Refused = String;
 /// The topology, whether an index can start a new primitive, and the indices. None for a draw that counts by itself.
 pub type Order = (vk::PrimitiveTopology, bool, Option<Indices>);
 
-/// Pieces of memory, and the copy that has them one behind the other.
-type Joined = (Vec<Range<u64>>, Part);
+/// Pieces of memory with their stamp, and the copy that has them one behind the other.
+type Joined = (Vec<Range<u64>>, u64, Part);
 
 /// A vertex buffer with its stride, and the instances for each step, or `None` for a step with each vertex.
 type Stream = (Part, (u32, Option<u32>));
@@ -188,13 +188,6 @@ pub fn kind_of_attribute(register: u32) -> TexelKind {
 }
 
 impl Draws {
-    /// Memory was written.
-    pub fn written(&mut self, range: &Range<u64>) {
-        self.copies.retain(|&(at, bound, _), _| at >= range.end || at + bound <= range.start);
-        let is_apart = |it: &Range<u64>| it.start >= range.end || it.end <= range.start;
-        self.joined.retain(|_, (pieces, _)| pieces.iter().all(is_apart));
-    }
-
     /// Copies are for the commands that are recorded now.
     fn forget_copies(&mut self, recorder: &Recorder) {
         if self.copies_until != recorder.number() {
@@ -240,11 +233,12 @@ impl Draws {
             _ => {}
         }
         self.forget_copies(recorder);
-        pieces.iter().for_each(|piece| buffers.look(piece));
+        buffers.look();
+        let stamp = pieces.iter().map(|piece| buffers.stamp(piece)).max().unwrap_or(0);
         let key = (state.mappings().space, at.0, size);
-        if let Some((known, copy)) = self.joined.get(&key)
+        if let Some((known, copied, copy)) = self.joined.get(&key)
             && *known == pieces
-            && !pieces.iter().any(|piece| buffers.has_changed(piece))
+            && *copied == stamp
         {
             return Ok(Ok(*copy));
         }
@@ -256,7 +250,7 @@ impl Draws {
             to = next;
         }
         let (buffer, offset) = recorder.upload(done, |out| out.copy_from_slice(&bytes))?;
-        self.joined.insert(key, (pieces, (buffer, offset, done)));
+        self.joined.insert(key, (pieces, stamp, (buffer, offset, done)));
         self.copies_until = recorder.number();
         Ok(Ok((buffer, offset, done)))
     }
@@ -511,16 +505,17 @@ impl Draws {
             }
             Err(why) => return Ok(Err(format!("a constant buffer {why} is not supported"))),
         };
-        buffers.look(&(from.0..from.0 + bound));
+        buffers.look();
+        let stamp = buffers.stamp(&(from.0..from.0 + bound));
         let key = (from.0, bound, size);
-        if let Some(&copy) = self.copies.get(&key)
-            && !buffers.has_changed(&(from.0..from.0 + bound))
+        if let Some(&(copied, copy)) = self.copies.get(&key)
+            && copied == stamp
         {
             return Ok(Ok(copy));
         }
         if let Some((buffer, offset)) = buffers.copy(recorder, from, bound, size)? {
             let copy = (buffer, offset, size);
-            self.copies.insert(key, copy);
+            self.copies.insert(key, (stamp, copy));
             self.copies_until = recorder.number();
             return Ok(Ok(copy));
         }

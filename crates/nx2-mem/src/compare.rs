@@ -102,6 +102,10 @@ fn both_versions_do_the_same() {
             }),
             _ => same!(|s| {
                 let mut told = Vec::new();
+                if value % 3 == 0 {
+                    s.memory().tracker().take_all_written(|p| told.push(p));
+                    told.sort_unstable();
+                }
                 s.memory().tracker().take_written(physical..physical.add(size), |p| told.push(p));
                 if value % 50 == 0 {
                     s.memory().tracker().clear_gpu_written(physical..physical.add(size));
