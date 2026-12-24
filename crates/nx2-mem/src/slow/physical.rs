@@ -74,6 +74,14 @@ impl PhysicalMemory {
         });
     }
 
+    /// Whether guest memory has these bytes. Like [`PhysicalMemory::copy_out`] and a comparison, without the copy.
+    #[must_use]
+    pub fn is_same(&self, address: PAddr, data: &[u8]) -> bool {
+        let mut found = vec![0; data.len()];
+        self.copy_out(address, &mut found);
+        found == data
+    }
+
     /// Copies to guest memory. This is the graphics processor's side: it is not tracked.
     pub fn copy_in(&self, address: PAddr, data: &[u8]) {
         assert!(self.contains(address, data.len() as u64), "{address:?} is outside of memory");

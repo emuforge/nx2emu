@@ -280,10 +280,15 @@ impl DeviceRanges {
     /// The memory behind a device address, or `None` when there is none, and how many bytes go on like this, up to `size`. It
     /// can be more than what this says.
     #[must_use]
+    #[inline]
     pub fn find(&self, address: u64, size: u64) -> (Option<PAddr>, u64) {
         if address < self.memory {
             return (Some(PAddr(address)), size.min(self.memory - address));
         }
+        self.find_in_ranges(address, size)
+    }
+
+    fn find_in_ranges(&self, address: u64, size: u64) -> (Option<PAddr>, u64) {
         if address < self.first || address >= DEVICE_SPACE {
             let end = if address < self.first { self.first } else { u64::MAX };
             return (None, size.min(end - address));
@@ -412,6 +417,16 @@ impl DeviceMemory {
                 self.read_block_unsafe(address, bytemuck::bytes_of_mut(&mut value));
                 value
             }
+        }
+    }
+
+    /// `GetSpan`: where a block is when all of it is in one piece.
+    #[must_use]
+    #[inline]
+    pub fn get_span(&self, address: u64, size: u64) -> Option<PAddr> {
+        match self.ranges.find(address, size) {
+            (Some(place), bytes) if bytes == size => Some(place),
+            _ => None,
         }
     }
 

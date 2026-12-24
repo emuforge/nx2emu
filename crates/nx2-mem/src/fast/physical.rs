@@ -69,6 +69,12 @@ impl PhysicalMemory {
         self.0.shared.copy_in(address.0, data);
     }
 
+    /// Whether guest memory has these bytes. Like [`PhysicalMemory::copy_out`] and a comparison, without the copy.
+    #[must_use]
+    pub fn is_same(&self, address: PAddr, data: &[u8]) -> bool {
+        self.0.shared.is_same(address.0, data)
+    }
+
     /// Reads one value.
     #[must_use]
     pub fn read<T: Pod>(&self, address: PAddr) -> T {

@@ -67,6 +67,13 @@ impl MaxwellDeviceMemoryManager {
         self.memory.ranges.find(address, 1).0
     }
 
+    /// `GetSpan`: where a block is in memory, or `None` when it is not in one piece.
+    #[must_use]
+    #[inline]
+    pub fn get_span(&self, address: DAddr, size: u64) -> Option<PAddr> {
+        self.memory.get_span(address, size)
+    }
+
     /// `TranslationGeneration`: changes whenever other memory is behind device addresses.
     #[must_use]
     pub fn translation_generation(&self) -> u64 {
