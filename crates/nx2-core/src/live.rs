@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use nx2_gpu::Frame;
 use nx2_vk::{Pictures, Shared, VulkanRenderer};
 
-use crate::{Card, Drawing, Machine, Options, Stopped, Times, Title, Watcher, hid};
+use crate::{Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid};
 
 /// How a console is started.
 pub struct Start {
@@ -16,6 +16,8 @@ pub struct Start {
     pub saves: PathBuf,
     /// Which card draws.
     pub card: Card,
+    /// Where the sound goes.
+    pub sound: Arc<dyn SoundOut>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
     /// Called on a thread of the console when there is a new picture. It is short.
@@ -79,6 +81,7 @@ impl Live {
             Options {
                 drawing: Drawing::Card(start.card, newest, log),
                 saves: Some(start.saves),
+                sound: Some(start.sound),
                 times: start.times,
                 cpu: Some(crate::fastest_cpu()),
                 ..Options::default()

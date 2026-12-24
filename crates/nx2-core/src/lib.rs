@@ -24,7 +24,7 @@ use nx2_vk::VulkanRenderer;
 pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
-pub use nx2_services::hid;
+pub use nx2_services::{SoundOut, hid};
 pub use nx2_vk::Options as Card;
 pub use times::Times;
 pub use watched::{Watched, Watcher};
@@ -62,6 +62,8 @@ pub struct Options {
     pub saves: Option<PathBuf>,
     /// Makes the processor's cores. Without it, they are the interpreter.
     pub cpu: Option<CpuFactory>,
+    /// Where the sound goes. Without it, the game makes sound that nobody hears.
+    pub sound: Option<Arc<dyn SoundOut>>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
 }
@@ -130,7 +132,7 @@ impl Machine {
             romfs_image: Some(nx2_formats::romfs_image(&title.romfs)),
             control: title.control.clone(),
             saves: saves.expect("one of the two"),
-            sound: None,
+            sound: options.sound,
             strict: options.strict,
         });
         let pads = services.pads().clone();

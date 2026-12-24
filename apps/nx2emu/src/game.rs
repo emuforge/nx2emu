@@ -1,11 +1,11 @@
 //! The console, as forge-app sees one.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
-use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, Start};
-use nx2_core::{Card, Live, Times, hid};
+use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
+use nx2_core::{Card, Live, SoundOut, Times, hid};
 
 /// A game that runs.
 pub struct Game {
@@ -17,6 +17,30 @@ pub struct Game {
     shape: f64,
     sharing: Sharing,
     times: Option<Times>,
+    sound: Arc<Sound>,
+}
+
+/// The app's sound, once it has opened a device.
+#[derive(Default)]
+struct Sound(Mutex<Option<SoundFeed>>);
+
+impl Sound {
+    fn feed<T>(&self, f: impl FnOnce(&SoundFeed) -> T) -> Option<T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(f)
+    }
+}
+
+/// Without a device it is a full queue that nobody plays, and the game goes on by the console's clock.
+impl SoundOut for Sound {
+    fn push(&self, samples: &[i16]) {
+        self.feed(|feed| feed.push(samples));
+    }
+    fn queued(&self) -> usize {
+        self.feed(SoundFeed::queued).unwrap_or(48_000)
+    }
+    fn period(&self) -> usize {
+        self.feed(SoundFeed::period).unwrap_or(512)
+    }
 }
 
 /// Whether the renderer's pictures go to the window without a copy through memory.
@@ -49,11 +73,13 @@ impl Game {
         // For measuring, see `nx2_core::Times`.
         let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
         let times = times.transpose()?;
+        let sound = Arc::<Sound>::default();
         let live = Live::start(
             &title,
             nx2_core::Start {
                 saves: start.folder("saves")?,
                 card: Card::default(),
+                sound: sound.clone(),
                 times: times.clone(),
                 on_picture: Arc::new(move || waker.wake()),
             },
@@ -68,6 +94,7 @@ impl Game {
             shape: 16.0 / 9.0,
             sharing: Sharing::Unknown,
             times,
+            sound,
         }))
     }
 
@@ -173,6 +200,9 @@ impl Console for Game {
     }
     fn square(&self) -> f64 {
         self.shape
+    }
+    fn sound_feed(&mut self, feed: SoundFeed) {
+        *self.sound.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(feed);
     }
     fn sound(&self) -> &[i16] {
         &[]
