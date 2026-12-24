@@ -7,8 +7,8 @@
 //! The arena is the one with `EDEN_NX2_BUFFER_ARENA=0`, as the scheduler has no recorder to join: each command runs at once,
 //! and stamps are the scheduler's ticks. Left out with that is what queues commands and plays them, and what only the split
 //! uses: `Submit`'s queue, `Play`, `PlayCollected`, `RebindVerticesIfNewCommandBuffer`, `PlayRecords`, `Collect`,
-//! `CloseCollected`, `CheckRecord`, `SideScope`, `ImmediateScope` and the counts of them (vk_buffer_arena.h:102 to 185,
-//! vk_buffer_arena.cpp:177 to 195 and 339 to 511). So `bound_in_epoch_mask` and `last_vertex_epoch`, which only
+//! `CloseCollected`, `CheckRecord`, `SideScope`, `ImmediateScope` and the counts of them (vk_buffer_arena.h:107 to 185,
+//! vk_buffer_arena.cpp:164 to 182 and 339 to 494). So `bound_in_epoch_mask` and `last_vertex_epoch`, which only
 //! `RebindVerticesIfNewCommandBuffer` reads, are not kept either.
 
 use std::sync::{Arc, OnceLock};
@@ -310,6 +310,7 @@ impl BufferArena {
         }
     }
 
+    #[track_caller]
     pub fn outside_render_pass(
         &mut self,
         scheduler: &mut Scheduler,
@@ -442,7 +443,6 @@ impl BufferArena {
     }
 
     /// Copies a quad index table from staging and makes it visible to index reads.
-    #[track_caller]
     pub fn index_table(
         &mut self,
         scheduler: &mut Scheduler,
