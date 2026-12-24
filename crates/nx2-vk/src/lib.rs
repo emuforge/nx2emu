@@ -77,10 +77,32 @@ pub struct Report {
     pub launches: u64,
     /// Why others did not, and how many.
     pub left_out: BTreeMap<String, u64>,
+    /// What programs named that is not there, and saw as zeros.
+    pub empty: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
+}
+
+/// An image as a program sees it, and what its texels are.
+type Seen = (targets::Index, View, TexelKind);
+
+/// An image that a program uses.
+struct ImageUse {
+    index: targets::Index,
+    view: vk::ImageView,
+    /// Without a sampler.
+    is_image: bool,
+    is_written: bool,
+}
+
+/// What the programs of a draw or a launch use.
+#[derive(Default)]
+struct Uses {
+    /// Memory that they can write.
+    buffers: Vec<(PAddr, u64)>,
+    images: Vec<ImageUse>,
 }
 
 struct Inner {
@@ -751,10 +773,10 @@ impl Inner {
             Err(why) => return self.refuse(&why),
         };
         let mut constants = [Vec::new(), Vec::new()];
-        let mut written = Vec::new();
+        let mut uses = Uses::default();
         for ((bound, shader), (stage, _)) in constants.iter_mut().zip(&shaders).zip(stages) {
             let Some(shader) = shader else { continue };
-            match self.bindings(state, stage, shader, linked, &mut written)? {
+            match self.bindings(state, stage, shader, linked, &mut uses)? {
                 Ok(found) => *bound = found,
                 Err(why) => return self.refuse(&why),
             }
@@ -805,12 +827,7 @@ impl Inner {
             return Ok(());
         }
         for &(index, _) in &all {
-            let view = |bound: &Bound| match bound {
-                Bound::Texture(view, _) => Some(*view),
-                _ => None,
-            };
-            let target = self.targets.target(index);
-            if constants.iter().flatten().filter_map(view).any(|view| target.has_view(view)) {
+            if uses.images.iter().any(|it| it.index == index) {
                 return self
                     .refuse("it reads a texture that it draws to, which is not supported yet");
             }
@@ -869,6 +886,7 @@ impl Inner {
             let view = target.view(&self.recorder, format, surface.first_layer, layers)?;
             to.depth = Some((view, format::aspects(format)));
         }
+        self.arrange(&uses, constants.iter_mut().flatten())?;
         if std::mem::take(&mut self.stores_wait) {
             self.recorder.full_barrier()?;
         }
@@ -896,21 +914,19 @@ impl Inner {
             draw,
         )?;
         self.report.draws += 1;
-        self.stores_wait = !written.is_empty();
-        for (at, size) in written {
-            self.buffers.written(at, size);
-        }
+        self.stores_wait = !uses.buffers.is_empty() || uses.images.iter().any(|it| it.is_written);
+        self.note_written(&uses);
         Ok(())
     }
 
-    /// What a program's resources are at this point. What it can write goes to `written`.
+    /// What a program's resources are at this point. [`Inner::arrange`] has to follow.
     fn bindings(
         &mut self,
         state: &dyn EngineState,
         stage: ShaderStage,
         shader: &Shader,
         linked: bool,
-        written: &mut Vec<(PAddr, u64)>,
+        uses: &mut Uses,
     ) -> Result<Result<Vec<Bound>, String>, Error> {
         let mut all = Vec::with_capacity(shader.resources.len());
         for resource in &shader.resources {
@@ -927,7 +943,7 @@ impl Inner {
                         Ok((at, size)) => {
                             let part = self.buffers.sync(&mut self.recorder, at, size)?;
                             if is_written {
-                                written.push((at, size));
+                                uses.buffers.push((at, size));
                             }
                             Ok(Bound::Storage((part.0, part.1, size)))
                         }
@@ -936,11 +952,16 @@ impl Inner {
                 }
                 Resource::Texture { bank, offset, kind, depth, .. } => {
                     match self.word(state, stage, bank, offset)? {
-                        Some(handle) => self.texture(state, handle, linked, kind, depth)?,
+                        Some(handle) => self.texture(state, handle, linked, kind, depth, uses)?,
                         None => Err("a texture without a handle".to_owned()),
                     }
                 }
-                Resource::Image { .. } => Err("images are not supported yet".to_owned()),
+                Resource::Image { bank, offset, kind, written, .. } => {
+                    match self.word(state, stage, bank, offset)? {
+                        Some(handle) => self.image(state, handle, linked, kind, written, uses)?,
+                        None => Err("an image without a handle".to_owned()),
+                    }
+                }
             };
             match found {
                 Ok(bound) => all.push(bound),
@@ -1007,43 +1028,47 @@ impl Inner {
         Ok(Ok((from, size)))
     }
 
-    /// The texture and the sampler of a handle, ready to be read.
-    fn texture(
+    /// The image that a handle names, as a program sees it: `kind` is the program's. `None` when there is none that it can
+    /// see. That reads as zeros, and what is written there is lost, as in Lichii.
+    fn seen(
         &mut self,
         state: &dyn EngineState,
-        handle: u32,
-        linked: bool,
+        index: u32,
         kind: TextureKind,
-        compares: bool,
-    ) -> Result<Result<Bound, String>, Error> {
-        let [texture, sampler] = textures::indices(handle, linked);
-        let mut entry = |table, index| {
-            textures::entry(state, &mut self.recorder, &mut self.buffers, table, index)
+        is_image: bool,
+    ) -> Result<Result<Option<Seen>, String>, Error> {
+        let table = Table::Textures;
+        let entry = textures::entry(state, &mut self.recorder, &mut self.buffers, table, index)?;
+        let Some(entry) = entry else {
+            self.empty("a texture that is not in the table");
+            return Ok(Ok(None));
         };
-        let (Some(texture), Some(words)) =
-            (entry(Table::Textures, texture)?, entry(Table::Samplers, sampler)?)
-        else {
-            return Ok(Err("a texture's handle is not in the tables".to_owned()));
-        };
-        let texture = match Texture::new(&texture) {
-            Ok(texture) if texture.kind == kind => texture,
+        let texture = match Texture::new(&entry) {
+            Ok(texture) if texture.can_be(kind) => texture,
             Ok(texture) => {
-                return Ok(Err(format!("a texture is {:?} and not {kind:?}", texture.kind)));
+                self.empty(&format!("a texture that is {:?} and not {kind:?}", texture.kind));
+                return Ok(Ok(None));
             }
             Err(why) => return Ok(Err(format!("{why} are not supported"))),
         };
         let (image, view, number) = match texture.format {
+            // An image has no sRGB.
+            Format::Colour(image, _) if is_image => (image, image, 0),
             Format::Colour(image, view) => (image, view, 0),
             Format::Depth(number, _) => match self.gpu.depth_format(number) {
                 Some(format) => (format, format, number),
                 None => return Ok(Err(format!("a texture of depth format {number:#x}"))),
             },
         };
-        let needed = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        let (needed, what) = if is_image {
+            (vk::FormatFeatureFlags::STORAGE_IMAGE, "images")
+        } else {
+            (vk::FormatFeatureFlags::SAMPLED_IMAGE, "textures")
+        };
         if !self.gpu.supports(view, needed) {
-            return Ok(Err(format!("the card has no textures of {view:?}")));
+            return Ok(Err(format!("the card has no {what} of {view:?}")));
         }
-        let volume = kind == TextureKind::D3;
+        let volume = texture.kind == TextureKind::D3;
         let mut shape = Shape {
             at: PAddr(0),
             format: image,
@@ -1075,13 +1100,11 @@ impl Inner {
         let Some(pieces) = self.pieces(state, texture.at, &shape) else {
             return Ok(Err("a texture outside of main memory".to_owned()));
         };
-        match pieces.iter().find_map(|piece| piece.at) {
-            Some(at) => shape.at = PAddr(at),
-            None => self.say(
-                "graphics card: a texture has no memory at all, and reads as zeros".to_owned(),
-            ),
-        }
-        let index = self.shaped(shape, pieces, false)?;
+        let Some(at) = pieces.iter().find_map(|piece| piece.at) else {
+            self.empty("a texture without memory");
+            return Ok(Ok(None));
+        };
+        shape.at = PAddr(at);
         let aspects = match texture.format {
             Format::Colour(..) => vk::ImageAspectFlags::COLOR,
             Format::Depth(_, true) => vk::ImageAspectFlags::STENCIL,
@@ -1090,27 +1113,66 @@ impl Inner {
         if !format::aspects(image).contains(aspects) {
             return Ok(Err(format!("a texture without {aspects:?}")));
         }
+        let index = self.shaped(shape, pieces, false)?;
+        let (kind, layers) = match kind {
+            TextureKind::D3 => (vk::ImageViewType::TYPE_3D, 1),
+            TextureKind::Cube => (vk::ImageViewType::CUBE, 6),
+            TextureKind::CubeArray => (vk::ImageViewType::CUBE_ARRAY, texture.layers / 6 * 6),
+            TextureKind::D2Array => (vk::ImageViewType::TYPE_2D_ARRAY, texture.layers),
+            _ => (vk::ImageViewType::TYPE_2D, 1),
+        };
         let view = View {
             format: view,
-            kind: match kind {
-                TextureKind::D3 => vk::ImageViewType::TYPE_3D,
-                TextureKind::Cube => vk::ImageViewType::CUBE,
-                TextureKind::CubeArray => vk::ImageViewType::CUBE_ARRAY,
-                TextureKind::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
-                _ => vk::ImageViewType::TYPE_2D,
-            },
+            kind,
             aspects,
             first_layer: if volume { 0 } else { texture.first_layer },
-            layers: if volume || kind == TextureKind::D2 { 1 } else { texture.layers },
+            layers,
             first_level: texture.first_level,
-            levels: texture.seen_levels,
-            swizzle: texture.swizzle,
+            levels: if is_image { 1 } else { texture.seen_levels },
+            swizzle: if is_image { [vk::ComponentSwizzle::IDENTITY; 4] } else { texture.swizzle },
         };
-        let filters = texture.texels == TexelKind::Float
-            && self.gpu.supports(view.format, vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
-        let target = self.targets.target(index);
-        let view = target.look(&self.recorder, view)?;
-        target.set_layout(&mut self.recorder, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+        Ok(Ok(Some((index, view, texture.texels))))
+    }
+
+    /// Counts something that a program sees as empty.
+    fn empty(&mut self, what: &str) {
+        *self.report.empty.entry(what.to_owned()).or_default() += 1;
+        self.say(format!("graphics card: {what} is read as zeros"));
+    }
+
+    /// The texture and the sampler of a handle.
+    fn texture(
+        &mut self,
+        state: &dyn EngineState,
+        handle: u32,
+        linked: bool,
+        kind: TextureKind,
+        compares: bool,
+        uses: &mut Uses,
+    ) -> Result<Result<Bound, String>, Error> {
+        let [texture, sampler] = textures::indices(handle, linked);
+        let seen = match self.seen(state, texture, kind, false)? {
+            Ok(seen) => seen,
+            Err(why) => return Ok(Err(why)),
+        };
+        let table = Table::Samplers;
+        let words = textures::entry(state, &mut self.recorder, &mut self.buffers, table, sampler)?;
+        if words.is_none() {
+            self.empty("a sampler that is not in the table");
+        }
+        let words = words.unwrap_or_default();
+        let linear = vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        let filters = seen.is_some_and(|(_, view, texels)| {
+            texels == TexelKind::Float && self.gpu.supports(view.format, linear)
+        });
+        let view = match seen {
+            Some((index, view, _)) => {
+                let view = self.targets.target(index).look(&self.recorder, view)?;
+                uses.images.push(ImageUse { index, view, is_image: false, is_written: false });
+                view
+            }
+            None => vk::ImageView::null(),
+        };
         let key = SamplerKey { words, compares, filters };
         let sampler = match self.samplers.get(&key) {
             Some(&sampler) => sampler,
@@ -1123,7 +1185,69 @@ impl Inner {
                 sampler
             }
         };
-        Ok(Ok(Bound::Texture(view, sampler)))
+        Ok(Ok(Bound::Texture(view, sampler, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)))
+    }
+
+    /// The image of a handle, to be read and written without a sampler.
+    fn image(
+        &mut self,
+        state: &dyn EngineState,
+        handle: u32,
+        linked: bool,
+        kind: TextureKind,
+        is_written: bool,
+        uses: &mut Uses,
+    ) -> Result<Result<Bound, String>, Error> {
+        let [index, _] = textures::indices(handle, linked);
+        Ok(match self.seen(state, index, kind, true)? {
+            Ok(Some((index, view, _))) => {
+                let view = self.targets.target(index).look(&self.recorder, view)?;
+                uses.images.push(ImageUse { index, view, is_image: true, is_written });
+                Ok(Bound::Image(view))
+            }
+            Ok(None) => Ok(Bound::Image(vk::ImageView::null())),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// Brings the images that programs use into their layouts. Nothing may load or store one after this.
+    fn arrange<'a>(
+        &mut self,
+        uses: &Uses,
+        bound: impl Iterator<Item = &'a mut Bound>,
+    ) -> Result<(), Error> {
+        let general = vk::ImageLayout::GENERAL;
+        let mut views = Vec::new();
+        for (at, it) in uses.images.iter().enumerate() {
+            let is_same = |other: &ImageUse| other.index == it.index;
+            let layout = if uses.images.iter().any(|other| is_same(other) && other.is_image) {
+                views.push(it.view);
+                general
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
+            if !uses.images[..at].iter().any(is_same) {
+                self.targets.target(it.index).set_layout(&mut self.recorder, layout)?;
+            }
+        }
+        for bound in bound {
+            if let Bound::Texture(view, _, layout) = bound
+                && views.contains(view)
+            {
+                *layout = general;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes what programs that run now write.
+    fn note_written(&mut self, uses: &Uses) {
+        for it in uses.images.iter().filter(|it| it.is_written) {
+            self.drawn_to(it.index);
+        }
+        for &(at, size) in &uses.buffers {
+            self.buffers.written(at, size);
+        }
     }
 
     fn dispatch(&mut self, state: &dyn EngineState, qmd: &[u32]) -> Result<(), Error> {
@@ -1159,19 +1283,18 @@ impl Inner {
         if shader.needs_subgroup32 && !self.gpu.host.subgroup32 {
             return self.refuse("a Compute program needs 32 lanes, which the card cannot fix");
         }
-        let mut written = Vec::new();
-        let bound = match self.bindings(state, stage, &shader, linked, &mut written)? {
+        let mut uses = Uses::default();
+        let mut bound = match self.bindings(state, stage, &shader, linked, &mut uses)? {
             Ok(bound) => bound,
             Err(why) => return self.refuse(&why),
         };
         if self.buffers.merges != merges {
             return Err(Error::Drawn(0, 0));
         }
+        self.arrange(&uses, bound.iter_mut())?;
         self.draws.launch(&mut self.recorder, &shader, &bound, grid)?;
         self.report.launches += 1;
-        for (at, size) in written {
-            self.buffers.written(at, size);
-        }
+        self.note_written(&uses);
         Ok(())
     }
 

@@ -252,6 +252,19 @@ impl Texture {
     }
 }
 
+impl Texture {
+    /// Whether a program can see it as `kind`. After Lichii.
+    pub fn can_be(&self, kind: TextureKind) -> bool {
+        use TextureKind as K;
+        match (self.kind, kind) {
+            (K::D2 | K::D2Array, K::D2 | K::D2Array) => true,
+            (K::Cube | K::CubeArray, K::Cube | K::CubeArray) => true,
+            (K::D2Array, K::Cube | K::CubeArray) => self.layers >= 6 && self.width == self.height,
+            (own, kind) => own == kind,
+        }
+    }
+}
+
 /// What makes two samplers the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SamplerKey {

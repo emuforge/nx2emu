@@ -408,9 +408,10 @@ fn make(
     let other = translation.resources.iter().find_map(|resource| match resource {
         Resource::ConstantBuffer { .. }
         | Resource::StorageBuffer { .. }
-        | Resource::Texture { count: 1, .. } => None,
+        | Resource::Texture { count: 1, .. }
+        | Resource::Image { count: 1, .. } => None,
         Resource::Texture { .. } => Some("arrays of textures"),
-        Resource::Image { .. } => Some("images"),
+        Resource::Image { .. } => Some("arrays of images"),
     });
     if let Some(what) = other {
         return Ok(Err(format!("a {stage:?} program uses {what}, which are not supported yet")));
@@ -423,7 +424,8 @@ fn make(
                 .descriptor_type(match resource {
                     Resource::ConstantBuffer { .. } => vk::DescriptorType::UNIFORM_BUFFER,
                     Resource::StorageBuffer { .. } => vk::DescriptorType::STORAGE_BUFFER,
-                    _ => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    Resource::Image { .. } => vk::DescriptorType::STORAGE_IMAGE,
+                    Resource::Texture { .. } => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 })
                 .descriptor_count(1)
                 .stage_flags(stages(stage).2)

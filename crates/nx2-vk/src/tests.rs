@@ -733,6 +733,17 @@ fn memory_is_the_same_for_the_guest_and_the_card_in_the_order_of_the_calls() {
 }
 
 #[test]
+fn a_range_that_begins_in_front_of_a_buffer_is_found_whole() {
+    each_card(&[], |bench| {
+        bench.renderer.fill(PAddr(0x11_0000), 0x100, 1);
+        bench.renderer.fill(PAddr(0x10_ff00), 0x180, 2);
+        let expected: Vec<u8> =
+            [2u32; 0x60].into_iter().chain([1; 0x20]).flat_map(u32::to_le_bytes).collect();
+        assert!(bench.on_card(0x10_ff00, 0x200) == expected);
+    });
+}
+
+#[test]
 fn an_older_payload_does_not_come_after_newer_bytes_that_were_brought_back() {
     each_card(&[], |bench| {
         let space = AddressSpace::new(bench.guest.clone(), 32);
