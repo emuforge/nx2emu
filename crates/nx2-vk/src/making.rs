@@ -195,7 +195,7 @@ impl Makers {
         if self.threads.is_empty() {
             return true;
         }
-        let (start, _making) = (Instant::now(), recorder.gpu.making.begin());
+        let start = Instant::now();
         let result = lock(&made.result);
         let result = made.ready.wait_timeout_while(result, time, |result| result.is_none());
         let is_there = result.unwrap_or_else(PoisonError::into_inner).0.is_some();

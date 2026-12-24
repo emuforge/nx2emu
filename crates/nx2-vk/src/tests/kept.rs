@@ -106,7 +106,9 @@ fn a_draw_that_was_prepared_makes_nothing_new() {
         put_program(&bench.guest, PROGRAMS[1], &pixel(0.2), header);
         bench.renderer.invalidate(PAddr(PROGRAMS[1]), 0x200);
         assert!(!bench.renderer.try_draw(&mut state, &draw));
+        assert!(bench.renderer.pictures().making().1.is_some());
         while !bench.renderer.wait(Duration::from_millis(1)) {}
+        assert!(bench.renderer.pictures().making().1.is_none());
         assert!(bench.renderer.try_draw(&mut state, &draw));
         assert_eq!(bench.target(COLOURS, 0, COLOUR)[..4], [51, 102, 153, 204]);
         assert_eq!(made(bench), [3, 2]);

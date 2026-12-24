@@ -235,7 +235,7 @@ struct Inner {
     waited: u64,
     /// A draw waits for its pipeline. Otherwise it ends with [`Error::Waits`].
     can_wait: bool,
-    /// The pipeline of the last draw that ended this way.
+    /// The pipeline of the last draw that ended this way, until it is there.
     lacks: Option<Key>,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
@@ -1443,7 +1443,9 @@ impl Inner {
         }
         if !self.can_wait && !self.makers.is_ready(&key) {
             self.makers.next(&key, &shaders)?;
-            self.lacks = Some(key);
+            if self.lacks.replace(key).is_none() {
+                self.gpu.making.start();
+            }
             return Err(Error::Waits);
         }
         let pipeline =
@@ -2065,7 +2067,12 @@ impl Renderer for VulkanRenderer {
     fn wait(&mut self, time: Duration) -> bool {
         let inner = &mut *lock(&self.inner);
         let Some(key) = &inner.lacks else { return true };
-        inner.makers.wait(&mut inner.recorder, key, time)
+        let is_there = inner.makers.wait(&mut inner.recorder, key, time);
+        if is_there {
+            inner.lacks = None;
+            inner.gpu.making.end();
+        }
+        is_there
     }
 
     fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, later: &Later) {
