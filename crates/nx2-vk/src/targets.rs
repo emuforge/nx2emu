@@ -454,15 +454,17 @@ impl Targets {
         let last = kept.take();
         let owners = std::mem::take(&mut self.owners);
         self.owned += 1;
-        self.known.clear();
-        self.known_sparse.clear();
         self.names.clear();
         self.blocks.clear();
+        // The new numbers of those that stay.
+        let mut numbers = vec![None; self.list.len()];
+        let gone: HashSet<_> = gone.iter().map(|index| index.0).collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
-            if gone.contains(&Index(number)) {
+            if gone.contains(&number) {
                 recorder.retire(target.into_garbage());
                 continue;
             }
+            numbers[number] = Some(place);
             if last == Some(Index(number)) {
                 *kept = Some(Index(place));
             }
@@ -472,6 +474,10 @@ impl Targets {
             self.add(target);
             place += 1;
         }
+        // What was found before stays found, as looking through all images for each texture takes long.
+        let renumber = |index: &mut usize| numbers[*index].map(|new| *index = new).is_some();
+        self.known.retain(|_, (index, _)| renumber(index));
+        self.known_sparse.retain(|_, index| renumber(index));
         // Some may have been refused memory before.
         for target in &mut self.list {
             if let Some(sparse) = &mut target.sparse {
