@@ -129,6 +129,7 @@ sample mask and the depth.
 - **Instances** count from 0 in each draw, and vertices from the draw's first one, as in Lichii. The host needs `shaderDrawParameters`.
 - **One way for each location.** An input whose components are interpolated in several ways is an error. llvmpipe takes one way for a whole location.
 - **`KILL`** makes the pixel a helper: it is not drawn, and its neighbours still get values from it.
+- **The row of a table of shading rates** (0x5c) that a vertex shader writes is left out, as in Lichii. NAK has its name. Hosts then shade each pixel.
 - **`KillsPixels`** in the header: by NVIDIA's document, `KILL` does nothing and raises an error where it is not set. The translation does not look
   at it, nor does Lichii.
 - **`MrtEnable`** in the header: by the same document, where it is not set, the first colour goes to all targets that are on. Neither does that.

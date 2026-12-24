@@ -1024,8 +1024,7 @@ fn floats() {
                 format!("{before}{name}{after}")
             };
             let (a, b) = (source(false), source(true));
-            let plain = |text: &str| text.replace('|', "");
-            let c = plain(&source(false));
+            let last = source(false);
             let p = condition(r);
             let sat = r.pick(&["", ".SAT"]);
             let compare = r.pick(&[
@@ -1039,11 +1038,8 @@ fn floats() {
                 0 => ("FADD", format!("FADD{sat}{ftz} R{to}, {a}, {b}{third}")),
                 1 => ("FMUL", format!("FMUL{sat}{ftz} R{to}, {a}, {b}")),
                 2 => ("FMUL.DNZ", format!("FMUL.DNZ{sat}{ftz} R{to}, {a}, {b}")),
-                3 => ("FFMA", format!("FFMA{sat}{ftz} R{to}, {}, {}, {c}", plain(&a), plain(&b))),
-                4 => (
-                    "FFMA.DNZ",
-                    format!("FFMA.DNZ{sat}{ftz} R{to}, {}, {}, {c}", plain(&a), plain(&b)),
-                ),
+                3 => ("FFMA", format!("FFMA{sat}{ftz} R{to}, {a}, {b}, {last}")),
+                4 => ("FFMA.DNZ", format!("FFMA.DNZ{sat}{ftz} R{to}, {a}, {b}, {last}")),
                 5 => ("FMNMX", format!("FMNMX{ftz} R{to}, {a}, {b}, {p}")),
                 6 => ("FSET", format!("FSET.AND.{compare}{ftz} R{to}, {a}, {b}, PT")),
                 7 => ("FRND", format!("FRND.TO_F32.FROM_F32{round}{ftz} R{to}, {b}")),

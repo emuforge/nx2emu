@@ -385,7 +385,7 @@ pub(super) static SPECS: &[Spec] = &[
     // Floats of 32 bits.
     alu(Op::Fadd, "FADD", 0x021, ALL, &[DST, a(FLOAT), either(FLOAT), SAT, RND, FTZ, SPARE64]),
     alu(Op::Fmul, "FMUL", 0x020, ONLY_B, &[DST, a(FLOAT), b(FLOAT), DNZ, SAT, RND, FTZ, SCALE, SPARE64]),
-    alu(Op::Ffma, "FFMA", 0x023, ALL, &[DST, a(NEG), b(NEG), c(NEG), DNZ, SAT, RND, FTZ]),
+    alu(Op::Ffma, "FFMA", 0x023, ALL, &[DST, a(FLOAT), b(FLOAT), c(FLOAT), DNZ, SAT, RND, FTZ]),
     alu(Op::Fmnmx, "FMNMX", 0x009, ONLY_B, &[DST, a(FLOAT), b(FLOAT), PIN, FTZ, NAN, XORSIGN]),
     alu(Op::Fsel, "FSEL", 0x008, ONLY_B, &[DST, a(FLOAT), b(FLOAT), PIN, SPARE64]),
     alu(Op::Fset, "FSET", 0x00a, ONLY_B, &[DST, a(FLOAT), b(FLOAT), PIN, COMBINE74, FLOAT_COMPARE, FTZ]),
