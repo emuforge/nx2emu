@@ -424,7 +424,7 @@ impl FrameDump {
         state_tracker: &mut StateTracker,
     ) -> (Vec<Picture>, Vec<BufferData>) {
         scheduler.finish(state_tracker);
-        let read = std::mem::take(&mut self.buffers).into_iter().map(|BufferReadback { buffer, name, guest }| {
+        let read = std::mem::take(&mut self.buffers).into_iter().flat_map(|BufferReadback { buffer, name, guest }| {
                 buffer.invalidate();
                 let host = &buffer.mapped()[..guest.len()];
                 let differs = |at: &usize| host[*at] != guest[*at];
@@ -438,9 +438,13 @@ impl FrameDump {
                         city_hash64(&guest)
                     );
                 }
-                BufferData { line, hash, data: host.to_vec() }
+                let read = BufferData { line, hash, data: host.to_vec() };
+                let hash = city_hash64(&guest);
+                let differs = guest.as_slice() != host;
+                let line = format!("  of which the guest's memory has {hash:016x}");
+                [Some(read), differs.then_some(BufferData { line, hash, data: guest })]
             });
-        let lines = std::mem::take(&mut self.notes).into_iter().chain(read).collect();
+        let lines = std::mem::take(&mut self.notes).into_iter().chain(read.flatten()).collect();
         let pictures = std::mem::take(&mut self.readbacks)
             .into_iter()
             .map(|Readback { buffer, target, name }| {
