@@ -121,7 +121,8 @@ pub trait GpuPort: Send + Sync {
     fn open_channel(&self, space: SpaceId) -> u32;
     /// Closes it. Work that was handed in is still done.
     fn close_channel(&self, channel: u32);
-    /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached. Once they
+    /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached. The words
+    /// are read from memory when they run, not at this call: a list can be written while its channel waits. Once they
     /// are done, each syncpoint in `raise` goes up by the number beside it, whatever other channels still do.
     fn submit(
         &self,

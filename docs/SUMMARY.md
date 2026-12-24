@@ -27,3 +27,5 @@
   - [Saves](hw/saves.md)
   - [Shader instructions](hw/shaders.md)
   - [The kernel](hw/kernel.md)
+  - [The graphics front end](hw/graphics.md)
+  - [The graphics card](hw/graphics-card.md)
