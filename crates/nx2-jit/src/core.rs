@@ -4,15 +4,15 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use nx2_cpu::{Cpu, Exit, Halt, Interpreter, Op, ThreadContext, decode};
+use nx2_cpu::{Cpu, Decoder, Exit, Halt, Interpreter, Op, ThreadContext};
 use nx2_mem::AddressSpace;
 use nx2_types::{Clock, VAddr};
 
 use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
 use crate::translate::{
-    ADDRESS_BITS, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK, EXIT_SVC, LONGEST,
-    REG_BUDGET, REG_NZCV, REG_PC, REG_SP, REG_TPIDR, Registers, ends_a_block, supported,
+    ADDRESS_BITS, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK, EXIT_SVC, LONGEST, can,
+    ends_a_block, supported,
 };
 use crate::{Counts, check};
 
@@ -22,6 +22,7 @@ pub struct Core {
     table: Arc<Table>,
     pub interpreter: Interpreter,
     halt: Halt,
+    decoder: Decoder,
     pub counts: Arc<Counts>,
     check: bool,
 }
@@ -52,6 +53,7 @@ impl Core {
             space,
             cache,
             halt: Halt::default(),
+            decoder: Decoder::new(),
             counts,
             check,
         }
@@ -86,24 +88,28 @@ impl Core {
         words
     }
 
-    /// Runs from the block at PC on, which is there or can be made.
-    pub fn run_code(&self, registers: &mut Registers, link: Option<u32>) -> Back {
-        let pc = registers[REG_PC];
+    /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
+    pub fn run_code(&self, t: &mut ThreadContext, budget: &mut u64, link: Option<u32>) -> Back {
+        let pc = t.pc;
+        // Generated code takes it for a signed number.
+        let given = (*budget).min(i64::MAX as u64);
+        self.table.budget().store(given, Relaxed);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
             found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.words(pc)));
         // The view is that of `self.space`, which lives as long as `self`.
         let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
         let running = Running {
-            registers: &raw const *registers,
+            stack: self.table.stack(),
             code: self.cache.code(),
             back: self.cache.back,
             stopped: Cell::new(None),
         };
         let (exit, stopped) = fault::with(&running, || {
             // SAFETY: the code was just found or made, the core has been inside since, and `new` has put the handler there.
-            unsafe { self.cache.enter(registers, view, &self.table, code) }
+            unsafe { self.cache.enter(t, view, &self.table, code) }
         });
+        *budget -= given - self.table.budget().load(Relaxed);
         let number = (exit >> 8) as u32;
         match exit & 0xff {
             // The core stays inside, so that the link's number keeps its meaning.
@@ -111,10 +117,10 @@ impl Core {
             EXIT_FAULT => {
                 let stopped = stopped.expect("the handler has set it");
                 let (place, block, words) = self.cache.place(stopped.code);
-                place.restore(registers, &stopped.pool, stopped.flags);
-                registers[REG_PC] = block + 4 * u64::from(place.index);
+                place.restore(t, &stopped.pool, stopped.flags);
+                t.pc = block + 4 * u64::from(place.index);
                 // The block has counted all of its instructions at its start.
-                registers[REG_BUDGET] += words as u64 - u64::from(place.index);
+                *budget += words as u64 - u64::from(place.index);
             }
             _ => {}
         }
@@ -134,7 +140,7 @@ impl Core {
 
     /// Does one instruction with the interpreter.
     pub fn interpret(&mut self, t: &mut ThreadContext) -> Exit {
-        let op = self.word(t.pc).and_then(|word| Some((decode(word)?, word)));
+        let op = self.word(t.pc).and_then(|word| Some((self.decoder.decode(word)?, word)));
         if let Some((op, _)) = op {
             self.counts.interpreted[op as usize].fetch_add(1, Relaxed);
         }
@@ -147,29 +153,21 @@ impl Core {
     }
 
     fn run_blocks(&mut self, t: &mut ThreadContext, mut budget: u64) -> Exit {
-        let mut registers = registers_of(t);
         let mut link = None;
         while budget > 0 && !self.halt.take() {
             // What comes after a link or a lookup that found nothing can be for the interpreter.
+            let word = self.word(t.pc);
             let translated =
-                self.word(registers[REG_PC]).is_some_and(|word| supported(word).is_some());
+                word.is_some_and(|word| self.decoder.decode(word).is_some_and(|op| can(op, word)));
             let mut count = 1;
             if translated {
-                // Generated code takes it for a signed number.
-                let given = budget.min(i64::MAX as u64);
-                registers[REG_BUDGET] = given;
-                let back = self.run_code(&mut registers, link.take());
-                budget -= given - registers[REG_BUDGET];
-                match back {
+                match self.run_code(t, &mut budget, link.take()) {
                     Back::GoOn(next) => {
                         link = next;
                         continue;
                     }
-                    Back::Exit(exit) => {
-                        into_context(&registers, t);
-                        return exit;
-                    }
-                    Back::Late => count = registers[REG_BUDGET],
+                    Back::Exit(exit) => return exit,
+                    Back::Late => count = budget,
                     // The interpreter tells the tracker, or gives the guest's fault.
                     Back::Fault => {}
                 }
@@ -177,7 +175,6 @@ impl Core {
                 link = None;
                 self.table.leave();
             }
-            into_context(&registers, t);
             for _ in 0..count {
                 budget -= 1;
                 let exit = self.interpret(t);
@@ -185,9 +182,7 @@ impl Core {
                     return exit;
                 }
             }
-            registers = registers_of(t);
         }
-        into_context(&registers, t);
         Exit::Preempted
     }
 }
@@ -207,20 +202,4 @@ impl Cpu for Core {
     fn invalidate(&mut self, start: VAddr, size: u64) {
         self.cache.invalidate(start.0, size);
     }
-}
-
-pub fn registers_of(t: &ThreadContext) -> Registers {
-    let mut registers = [0; 38];
-    registers[..31].copy_from_slice(&t.x);
-    registers[REG_SP] = t.sp;
-    registers[REG_PC] = t.pc;
-    registers[REG_NZCV] = t.nzcv.into();
-    registers[REG_TPIDR] = t.tpidr_el0;
-    registers[REG_TPIDR + 1] = t.tpidrro_el0;
-    registers
-}
-
-pub fn into_context(registers: &Registers, t: &mut ThreadContext) {
-    t.x.copy_from_slice(&registers[..31]);
-    (t.sp, t.pc, t.nzcv) = (registers[REG_SP], registers[REG_PC], registers[REG_NZCV] as u32);
 }

@@ -4,8 +4,9 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::translate::{EXIT_FAULT, POOL, REG_STACK, Registers};
+use crate::translate::{EXIT_FAULT, POOL};
 
 /// Where generated code has stopped, and what it had in the host's registers.
 #[derive(Clone, Copy)]
@@ -16,15 +17,16 @@ pub struct Stopped {
 }
 
 /// What the handler needs of the code that runs on this thread.
-pub struct Running {
-    pub registers: *const Registers,
+pub struct Running<'a> {
+    /// The host's stack pointer where the code returns.
+    pub stack: &'a AtomicU64,
     pub code: Range<usize>,
     pub back: usize,
     pub stopped: Cell<Option<Stopped>>,
 }
 
 thread_local! {
-    static RUNNING: Cell<*const Running> = const { Cell::new(std::ptr::null()) };
+    static RUNNING: Cell<*const Running<'static>> = const { Cell::new(std::ptr::null()) };
 }
 
 /// The host's numbers for the registers of [`POOL`].
@@ -57,10 +59,8 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
     let pool = POOL_NUMBERS.map(|number| registers[number as usize] as u64);
     let flags = registers[libc::REG_EFL as usize] as u64;
     running.stopped.set(Some(Stopped { code, pool, flags }));
-    // SAFETY: `with` keeps them alive, and the code that writes them is stopped.
-    let stack = unsafe { (*running.registers)[REG_STACK] };
     registers[libc::REG_RIP as usize] = running.back as i64;
-    registers[libc::REG_RSP as usize] = stack as i64;
+    registers[libc::REG_RSP as usize] = running.stack.load(Relaxed) as i64;
     registers[libc::REG_RAX as usize] = EXIT_FAULT as i64;
 }
 
@@ -105,7 +105,7 @@ pub fn catch() {
 
 /// Calls `run`, which runs generated code, with the handler knowing of it. Gives its result, and where the code has stopped.
 pub fn with(running: &Running, run: impl FnOnce() -> u64) -> (u64, Option<Stopped>) {
-    RUNNING.set(running);
+    RUNNING.set((&raw const *running).cast());
     let exit = run();
     RUNNING.set(std::ptr::null());
     (exit, running.stopped.take())

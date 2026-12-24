@@ -8,8 +8,8 @@ use std::sync::{Arc, PoisonError};
 use nx2_cpu::{Cpu, Exit, Op, ThreadContext, decode};
 use nx2_types::VAddr;
 
-use crate::core::{Back, Core, registers_of};
-use crate::translate::{REG_BUDGET, REG_NZCV, REG_PC, REG_SP, Registers, bit, bits, sign_extend};
+use crate::core::{Back, Core};
+use crate::translate::{bit, bits, sign_extend};
 
 /// The kernel and the graphics processor can write to memory between the two runs. Then the next try is the same in both.
 const TRIES: usize = 5;
@@ -51,11 +51,10 @@ fn block(core: &mut Core, t: &mut ThreadContext, words: &[u32]) -> (Exit, u64) {
     let mut wrong = Vec::new();
     for _ in 0..TRIES {
         let expected = interpret(core, t, words);
-        let mut registers = registers_of(t);
-        registers[REG_BUDGET] = words.len() as u64;
-        let back = core.run_code(&mut registers, None);
+        let (mut now, mut budget) = (t.clone(), words.len() as u64);
+        let back = core.run_code(&mut now, &mut budget, None);
         core.leave();
-        wrong = differences(core, &expected, &back, &registers, words.len() as u64);
+        wrong = differences(core, &expected, &back, &now, words.len() as u64 - budget);
         if wrong.is_empty() {
             core.counts.checked.fetch_add(1, Relaxed);
             *t = expected.context;
@@ -102,8 +101,8 @@ fn differences(
     core: &Core,
     expected: &Expected,
     back: &Back,
-    registers: &Registers,
-    count: u64,
+    now: &ThreadContext,
+    done: u64,
 ) -> Vec<&'static str> {
     let same_exit = match (back, expected.exit) {
         (Back::GoOn(_) | Back::Late, Exit::Preempted) | (Back::Fault, Exit::MemoryFault(_)) => true,
@@ -111,7 +110,7 @@ fn differences(
         _ => false,
     };
     // An instruction that faults is not done yet.
-    let left = count - expected.done + u64::from(matches!(back, Back::Fault));
+    let expected_done = expected.done - u64::from(matches!(back, Back::Fault));
     let stores = || {
         expected.stores.iter().all(|store| {
             let mut now = vec![0; store.after.len()];
@@ -121,11 +120,13 @@ fn differences(
     let t = &expected.context;
     [
         ("the exit", same_exit),
-        ("the count", registers[REG_BUDGET] == left),
-        ("PC", registers[REG_PC] == t.pc),
-        ("X", registers[..31] == t.x),
-        ("SP", registers[REG_SP] == t.sp),
-        ("NZCV", registers[REG_NZCV] == u64::from(t.nzcv)),
+        ("the count", done == expected_done),
+        ("PC", now.pc == t.pc),
+        ("X", now.x == t.x),
+        ("SP", now.sp == t.sp),
+        ("NZCV", now.nzcv == t.nzcv),
+        ("V", now.v == t.v),
+        ("FPSR", now.fpsr == t.fpsr),
         ("memory", stores()),
     ]
     .into_iter()

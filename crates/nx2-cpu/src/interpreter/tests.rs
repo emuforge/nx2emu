@@ -1,6 +1,7 @@
 //! Single instructions with the results that the pseudocode of the Arm manual gives. The words were made with LLVM's
 //! assembler from the text next to them, and the results were worked out by hand.
 
+use crate::decode;
 use nx2_mem::{Fault, FaultKind, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAddr};
 
