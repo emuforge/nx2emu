@@ -4,10 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// C++ has one of each for the process, and here [`Semaphores`] has those of a console. Left out: the pages that the card
-// wrote and those with command lists (nx2.h:46-161), which the buffer cache keeps: `Renderer::may_be_gpu_written` asks it; the sparse regions (300-503), whose tiles this crate
-// takes from the mappings; `Nx2PendingWake` (511-578) and `WordStored` (672-692), as the front end's thread looks again by
-// itself after [`crate::FrontEnd`]'s time.
+// C++ has one of each for the process, and here [`Semaphores`] has those of a console. Left out:
+// - the pages that the card wrote and those with command lists (nx2.h:46-161), which are with the buffer cache:
+//   `Renderer::may_be_gpu_written` asks it;
+// - the sparse regions (300-503), whose tiles this crate takes from the mappings;
+// - `Nx2PendingWake` (511-578) and `WordStored` (672-692), as the front end's thread looks again by itself after a time.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};

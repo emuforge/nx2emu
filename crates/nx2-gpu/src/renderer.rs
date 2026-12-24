@@ -467,18 +467,22 @@ pub trait Renderer: Send {
     /// them (query_cache.h:429-449, 518-538).
     fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {
         let _ = semaphores;
+        self.expects_no_rasterizer("the semaphores of a query cache (set_semaphores)");
     }
     /// `InitializeChannel`.
     fn initialize_channel(&mut self, id: i32, state: &mut dyn EngineState) {
         let _ = (id, state);
+        self.expects_no_rasterizer("InitializeChannel");
     }
     /// `BindChannel`: calls after this are for another channel.
     fn bind_channel(&mut self, id: i32, state: &mut dyn EngineState) {
         let _ = (id, state);
+        self.expects_no_rasterizer("BindChannel");
     }
     /// `ReleaseChannel`.
     fn release_channel(&mut self, id: i32) {
         let _ = id;
+        self.expects_no_rasterizer("ReleaseChannel");
     }
     /// `DrawIndirect`. The front end never calls it: only macros of the first Switch lead there.
     fn draw_indirect(&mut self, state: &mut dyn EngineState) {
@@ -554,6 +558,7 @@ pub trait Renderer: Send {
     /// `ReleaseFences`.
     fn release_fences(&mut self, force: bool) {
         let _ = force;
+        self.expects_no_rasterizer("ReleaseFences");
         self.submit();
     }
     /// Whether fences wait to be released (`FenceManager::fences`). While this is true the front end calls
@@ -668,6 +673,7 @@ pub trait Renderer: Send {
     /// `MustFlushRegion`: whether guest memory of the range lacks what the card wrote.
     fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
         let _ = which;
+        self.expects_no_rasterizer("MustFlushRegion");
         self.newer().iter().any(|range| range.start < addr + size && addr < range.end)
     }
     /// `GetFlushArea`.
@@ -783,6 +789,7 @@ pub trait Renderer: Send {
     /// `AccelerateConditionalRendering`: whether the renderer decides itself what the condition switches off.
     fn accelerate_conditional_rendering(&mut self, state: &mut dyn EngineState) -> bool {
         let _ = state;
+        self.expects_no_rasterizer("AccelerateConditionalRendering");
         false
     }
     /// `AccelerateSurfaceCopy`: whether it did the copy of the 2D engine.
