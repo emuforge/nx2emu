@@ -63,9 +63,7 @@ Which of the two it is shows by where `ACID` is. The layout is from Lichii.
 ## NSO
 
 `rtld`, `main`, `subsdk0` to `subsdk9` and `sdk`, placed in memory in this order. Each has three segments (code,
-constants, variables), which can be packed with LZ4 and can have a SHA-256. A module is refused when its segments are
+constants, variables), which can be packed and can have a SHA-256. They are packed with
+LZ4, or with [ZBIC](zbic.md) in newer games (bit 7 of the flags). A module is refused when its segments are
 not on pages of their own and in order, as the console's loader does by Lichii's notes. Relocation is the
 game's own work, in `rtld`.
-
-**Missing:** [ZBIC](zbic.md), a second way to pack segments that newer games use (bit 7 of the flags). A module that has it is
-refused with a message.
