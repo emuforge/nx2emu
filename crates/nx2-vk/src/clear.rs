@@ -3,9 +3,9 @@
 //! A clear that writes whole pixels is the load operation of an empty rendering. One that writes only some channels, or
 //! only some bits of the stencil, is a triangle with a write mask.
 
-use std::collections::HashMap;
-
 use ash::vk;
+
+use nx2_types::QuickMap;
 
 use crate::format::{Colour, Numbers};
 use crate::gpu::{Error, Gpu, Named};
@@ -30,7 +30,7 @@ enum Kind {
 #[derive(Default)]
 pub struct Pipelines {
     layout: vk::PipelineLayout,
-    list: HashMap<Kind, vk::Pipeline>,
+    list: QuickMap<Kind, vk::Pipeline>,
 }
 
 /// Which layers and pixels a clear writes.

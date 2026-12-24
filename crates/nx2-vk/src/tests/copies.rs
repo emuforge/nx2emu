@@ -1,4 +1,4 @@
-//! Blits of the 2D class.
+//! Blits of the 2D class, and copies of the copy engine.
 
 use nx2_gpu::Copy2d;
 
@@ -106,12 +106,23 @@ impl Bench {
     }
 }
 
+/// Bytes of a piece of an image that is in several.
+const PIECE: u64 = 0x8000;
+
+/// Where a byte is in memory. Behind its end are images of 8 pieces, the last of which comes first in memory.
+fn scattered(at: usize) -> usize {
+    let Some(at) = (at as u64).checked_sub(MEMORY) else { return at };
+    let (image, offset) = (at / (8 * PIECE), at % (8 * PIECE));
+    let piece = 7 - offset / PIECE;
+    (0xc0_0000 + image * 16 * PIECE + piece * PIECE + offset % PIECE) as usize
+}
+
 #[test]
 fn large_pixels_go_from_memory_to_memory_and_nothing_beside_them_changes() {
     each_card(&[], |bench| {
         let mut memory = bench.fill_random(1);
         let mut random = Random(2);
-        for round in 0..40 {
+        for round in 0..80 {
             let (format, bytes) = [(0xc0, 16), (0xd5, 4), (0xea, 2), (0xf3, 1)][round % 4];
             let mut image = |at| {
                 let size = [random.next(90) + 1, random.next(70) + 1];
@@ -119,27 +130,45 @@ fn large_pixels_go_from_memory_to_memory_and_nothing_beside_them_changes() {
                 let pitch = if random.next(4) == 0 { pitch } else { 0 };
                 Image { at, format, bytes, size, pitch, height: random.next(5) }
             };
-            let (from, to) = (image(0x10_0000), image(0x80_0000));
+            // Some are in several pieces of memory.
+            let places = [[0x10_0000, 0x80_0000], [MEMORY, MEMORY + 8 * PIECE]][round / 4 % 2];
+            let (from, to) = (image(places[0]), image(places[1]));
             let wide = random.next(from.size[0].min(to.size[0])) + 1;
             let high = random.next(from.size[1].min(to.size[1])) + 1;
-            let [left, top] =
-                [random.next(from.size[0] - wide + 1), random.next(from.size[1] - high + 1)];
-            let [x, y] = [random.next(to.size[0] - wide + 1), random.next(to.size[1] - high + 1)];
+            let mut inside = |size: u32, part| random.next(size - part + 1);
+            let [left, top] = [inside(from.size[0], wide), inside(from.size[1], high)];
+            let [x, y] = [inside(to.size[0], wide), inside(to.size[1], high)];
+            // In half of the rounds only the card has some of the bytes.
+            for image in [&from, &to] {
+                if random.next(2) == 0 {
+                    let at = scattered(image.place(0, 0, 0)) & !3;
+                    let value = random.next(1 << 24);
+                    bench.renderer.fill(PAddr(at as u64), 4, value);
+                    memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
             let start = [left, top].map(|at| i64::from(at) * ONE);
             let area = [x, y, wide, high].map(u32::cast_signed);
-            bench.blit(&mut blit(&from, &to, CORNER, area, start, [ONE; 2]));
+            let mut state = blit(&from, &to, CORNER, area, start, [ONE; 2]);
+            state.1 = (0..16)
+                .map(|piece| {
+                    let at = MEMORY + piece * PIECE;
+                    [at, scattered(at as usize) as u64, PIECE]
+                })
+                .collect();
+            bench.blit(&mut state);
             let old = memory.clone();
-            for row in 0..high {
-                for column in 0..wide {
-                    let pixel = from.pixel(&old, left + column, top + row);
-                    for (byte, value) in pixel.into_iter().enumerate() {
-                        memory[to.place(x + column, y + row, byte)] = value;
-                    }
+            for (row, column) in (0..high).flat_map(|row| (0..wide).map(move |x| (row, x))) {
+                for byte in 0..bytes {
+                    let value = old[scattered(from.place(left + column, top + row, byte))];
+                    memory[scattered(to.place(x + column, y + row, byte))] = value;
                 }
             }
             assert!(bench.memory() == memory, "round {round}");
         }
         assert_eq!(bench.images(), 0);
+        let [here, card] = bench.renderer.report().copies;
+        assert!(here > 20 && card > 10, "{here} {card}");
     });
 }
 
@@ -302,5 +331,252 @@ fn a_blit_that_is_not_supported_is_said() {
         let mut state = blit(&image, &image, 0, [0, 0, 4, 4], [0; 2], [ONE; 2]);
         state.set(0x2ac, 1);
         assert!(!bench.renderer.copy(&mut state, Copy2d::Blit));
+    });
+}
+
+#[test]
+fn an_image_is_the_same_when_the_card_loads_it_as_when_the_processor_does() {
+    use vk::Format as F;
+    each_card(&[], |bench| {
+        bench.fill_random(6);
+        let mut random = Random(7);
+        for (round, format) in [
+            F::R8G8B8A8_UNORM,
+            F::R16_UINT,
+            F::BC1_RGBA_UNORM_BLOCK,
+            F::BC7_UNORM_BLOCK,
+            F::ASTC_4X4_UNORM_BLOCK,
+            F::ASTC_8X5_UNORM_BLOCK,
+        ]
+        .into_iter()
+        .cycle()
+        .take(18)
+        .enumerate()
+        {
+            let at = 0x10_0000 + (random.next(4) << 9);
+            let [width, height] = [random.next(100) * 2 + 10, random.next(120) + 1];
+            let old = random.next(2) == 0;
+            let tiles = Tiles { height: random.next(5), old, ..Tiles::default() };
+            let volume = round % 5 == 4 && format::block(format) == [1, 1];
+            let layers = random.next(4) + 1;
+            let shape = Shape {
+                at: PAddr(at.into()),
+                format,
+                width,
+                height,
+                layers,
+                volume,
+                levels: random.next(4) + 1,
+                tiles,
+                low_stencil: false,
+                is_exact: true,
+            };
+            let load = |bench: &Bench| {
+                let bytes = shape.bytes();
+                let size = bytes.end - bytes.start;
+                let place = Place::new(vec![Piece { start: 0, at: Some(bytes.start), size }]);
+                let mut inner = lock(&bench.renderer.inner);
+                let index = inner.shaped(shape, Arc::new(place), None, [false; 2]);
+                let index = index.unwrap().unwrap();
+                let Inner { targets, recorder, .. } = &mut *inner;
+                targets.target(index).read_all(recorder).unwrap()
+            };
+            let from = u64::from(at) + shape.bytes().end / 3 % 0x400 * 16;
+            bench.renderer.fill(PAddr(from), 0x100, random.next(1 << 24));
+            let card = load(bench);
+            bench.renderer.flush(PAddr(0), MEMORY);
+            {
+                let mut inner = lock(&bench.renderer.inner);
+                let Inner { targets, recorder, .. } = &mut *inner;
+                targets.forget_all(recorder);
+            }
+            assert!(card == load(bench), "round {round}, {shape:?}");
+        }
+    });
+}
+
+/// One side of a copy of the copy engine.
+struct Rows {
+    at: u64,
+    tiles: Tiles,
+    /// Pixels of a row, rows, slices.
+    size: [u32; 3],
+    /// The first pixel, its row and the slice.
+    first: [u32; 3],
+}
+
+impl Rows {
+    /// Where a byte of a row is in memory.
+    fn place(&self, one: u32, x: u32, y: u32) -> usize {
+        let across = (self.first[0] * one + x) as usize;
+        let y = (self.first[1] + y) as usize;
+        let inside = if self.tiles.pitch != 0 {
+            y * self.tiles.pitch as usize + across
+        } else {
+            let [row, height] = [self.size[0] * one, self.size[1]].map(|size| size as usize);
+            place(across, y, self.first[2] as usize, row, height, self.tiles)
+        };
+        scattered(self.at as usize + inside)
+    }
+
+    /// The registers of a side, whose address is at `at`.
+    fn set(&self, state: &mut State, at: usize, pitch: usize, blocks: usize, origin: usize) {
+        let address = VA + self.at;
+        state.set(at, (address >> 32) as u32).set(at + 4, address as u32);
+        state.set(pitch, self.tiles.pitch);
+        let block = 1 << 12 | self.tiles.depth << 8 | self.tiles.height << 4;
+        let [width, height, depth] = self.size;
+        for (index, value) in [block, width, height, depth, self.first[2]].into_iter().enumerate() {
+            state.set(blocks + index * 4, value);
+        }
+        state.set(origin, self.first[0]).set(origin + 4, self.first[1]);
+    }
+}
+
+#[test]
+fn the_copy_engine_copies_remaps_and_fills_between_rows_and_blocks() {
+    each_card(&[], |bench| {
+        let mut memory = bench.fill_random(3);
+        let mut random = Random(4);
+        for round in 0..240u32 {
+            // Bytes of a component, and components of a pixel on both sides.
+            let kind = round % 4;
+            let (part, parts) = match kind {
+                0 => (1, [1; 2]),
+                1 => (random.next(4) + 1, [random.next(4) + 1; 2]),
+                _ => (random.next(4) + 1, [random.next(4) + 1, random.next(4) + 1]),
+            };
+            let one = parts.map(|parts| parts * part);
+            let length = (random.next(160) + 1) * if random.next(2) == 0 { 4 } else { 1 };
+            let lines = random.next(60) + 1;
+            let mut side = |at: u64, one: u32| {
+                let first = [random.next(9), random.next(9), 0];
+                if random.next(2) == 0 {
+                    let gap = random.next(3) * 4 + random.next(2);
+                    let tiles = Tiles { pitch: length * one + gap, ..Tiles::default() };
+                    let at = at + u64::from(random.next(9));
+                    return Rows { at, tiles, size: [0; 3], first: [0; 3] };
+                }
+                let tiles =
+                    Tiles { height: random.next(3), depth: random.next(2), ..Tiles::default() };
+                let depth = random.next(2) + 1;
+                let first = [first[0] * (4 >> (round & 1)), first[1], random.next(depth)];
+                let size = [first[0] + length + random.next(9), first[1] + lines + 1, depth];
+                Rows { at, tiles, size, first }
+            };
+            let places = [[0x10_0000, 0x80_0000], [MEMORY, MEMORY + 8 * PIECE]];
+            // The images in pieces have to be small.
+            let is_small = length * 16 * 80 < 7 * PIECE as u32 / 2;
+            let places = places[usize::from(is_small && round / 4 % 2 == 1)];
+            let (from, to) = (side(places[0], one[0]), side(places[1], one[1]));
+            let constants = [random.next(1 << 24) | 0x5a00_0000, random.next(1 << 24)];
+            let wanted: Vec<u32> = (0..parts[1])
+                .map(|at| match kind {
+                    1 => at,
+                    2 => [random.next(parts[0]), 4, 5, 6][random.next(4) as usize],
+                    _ => 4,
+                })
+                .collect();
+            for side in [&from, &to] {
+                if random.next(2) == 0 {
+                    let at = side.place(1, 0, 0) & !3;
+                    let value = random.next(1 << 24);
+                    bench.renderer.fill(PAddr(at as u64), 4, value);
+                    memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            let mut state = State::new();
+            state.1 = (0..16)
+                .map(|piece| {
+                    let at = MEMORY + piece * PIECE;
+                    [at, scattered(at as usize) as u64, PIECE]
+                })
+                .collect();
+            from.set(&mut state, 0x400, 0x410, 0x728, 0x744);
+            to.set(&mut state, 0x408, 0x414, 0x70c, 0x74c);
+            let is_linear = [&from, &to].map(|side| u32::from(side.tiles.pitch != 0));
+            let is_remapped = u32::from(kind != 0);
+            let launch = 2 | is_linear[0] << 7 | is_linear[1] << 8 | 1 << 9 | is_remapped << 10;
+            let mut how = (part - 1) << 16 | (parts[0] - 1) << 20 | (parts[1] - 1) << 24;
+            for (at, from) in wanted.iter().enumerate() {
+                how |= from << (4 * at);
+            }
+            state.set(0x300, launch).set(0x418, length).set(0x41c, lines);
+            state.set(0x700, constants[0]).set(0x704, constants[1]).set(0x708, how);
+            assert!(bench.renderer.copy(&mut state, Copy2d::Copy), "round {round}");
+            let old = memory.clone();
+            for (y, x) in (0..lines).flat_map(|y| (0..length).map(move |x| (y, x))) {
+                for (at, wanted) in wanted.iter().enumerate() {
+                    for byte in 0..part {
+                        let target = to.place(one[1], x * one[1] + at as u32 * part + byte, y);
+                        let source = if kind == 0 { 0 } else { *wanted };
+                        memory[target] = match source {
+                            0..4 => old[from.place(one[0], x * one[0] + source * part + byte, y)],
+                            4 | 5 => constants[source as usize - 4].to_le_bytes()[byte as usize],
+                            _ => continue,
+                        };
+                    }
+                }
+            }
+            assert!(bench.memory() == memory, "round {round}");
+        }
+        assert_eq!(bench.images(), 0);
+        let [here, card] = bench.renderer.report().copies;
+        assert!(here > 20 && card > 20, "{here} {card}");
+    });
+}
+
+#[test]
+fn a_copy_takes_what_was_drawn_and_an_image_shows_what_was_copied() {
+    each_card(&[], |bench| {
+        // A drawn target goes to rows, and from there into another image that is on the card already.
+        let size = [100, 40];
+        let clear = |at: u64, value: f32| {
+            let mut state = State::new();
+            state.colour(0, at, 0xd5, [size[0], size[1], 1], false);
+            state.set(0x814, 2 << 4).set(0x10f8, 1 << 4);
+            state.set(0xd6c, size[0] << 16).set(0xd70, size[1] << 16);
+            state.values([value.to_bits(); 4]);
+            state
+        };
+        for (at, value) in [(0x1_0000, 1.0), (0x4_0000, 0.0)] {
+            let all = Clear { flags: flags(0xf, 0, 0), layers: 1 };
+            bench.renderer.clear(&mut clear(at, value), &all);
+        }
+        let blocks = |at, first| Rows {
+            at,
+            tiles: Tiles { height: 2, ..Tiles::default() },
+            size: [size[0] * 4, size[1], 1],
+            first,
+        };
+        let pitch = 0x200;
+        let rows = |at| Rows {
+            at,
+            tiles: Tiles { pitch, ..Tiles::default() },
+            size: [0; 3],
+            first: [0; 3],
+        };
+        let mut copy = |from: &Rows, to: &Rows| {
+            let mut state = State::new();
+            from.set(&mut state, 0x400, 0x410, 0x728, 0x744);
+            to.set(&mut state, 0x408, 0x414, 0x70c, 0x74c);
+            let is_linear = [from, to].map(|side| u32::from(side.tiles.pitch != 0));
+            state.set(0x300, 2 | is_linear[0] << 7 | is_linear[1] << 8 | 1 << 9);
+            state.set(0x418, 40).set(0x41c, 5);
+            assert!(bench.renderer.copy(&mut state, Copy2d::Copy));
+        };
+        copy(&blocks(0x1_0000, [16, 3, 0]), &rows(0x8_0000));
+        copy(&rows(0x8_0000), &blocks(0x4_0000, [80, 7, 0]));
+        assert_eq!(bench.renderer.report().copies, [0, 2]);
+        // The next clear of a pixel uses the image, which is loaded then.
+        let mut state = clear(0x4_0000, 0.0);
+        state.set(0xd6c, 1 << 16).set(0xd70, 1 << 16);
+        bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        let shown = bench.target(0x4_0000, 0, COLOUR);
+        for (at, byte) in shown.iter().enumerate() {
+            let (x, y) = (at as u32 % 400, at as u32 / 400);
+            let is_copied = (80..120).contains(&x) && (7..12).contains(&y);
+            assert_eq!(*byte, if is_copied { 0xff } else { 0 }, "{x} {y}");
+        }
     });
 }

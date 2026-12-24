@@ -7,12 +7,12 @@
 //! The order in [`Buffers::sync`] matters: a page is watched first and copied then, so that a write of the guest during
 //! the copy is seen the next time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use ash::vk;
 use nx2_mem::PhysicalMemory;
-use nx2_types::{PAGE_SIZE, PAddr};
+use nx2_types::{PAGE_SIZE, PAddr, QuickMap};
 
 use crate::gpu::Error;
 use crate::memory::Purpose;
@@ -53,7 +53,7 @@ pub struct Buffers {
     stamps: Vec<u64>,
     clock: u64,
     /// What [`Buffers::words`] read, with the page's stamp.
-    words: HashMap<u64, (u64, [u32; 8])>,
+    words: QuickMap<u64, (u64, [u32; 8])>,
     /// How often buffers became one. What was given out before is out of date then.
     pub merges: u64,
 }
@@ -86,7 +86,7 @@ impl Buffers {
             drawn: Vec::new(),
             stamps,
             clock: 0,
-            words: HashMap::new(),
+            words: QuickMap::default(),
             merges: 0,
         }
     }
@@ -105,6 +105,12 @@ impl Buffers {
     pub fn is_drawn(&self, range: &Range<u64>) -> bool {
         let first = self.drawn.partition_point(|drawn| drawn.end <= range.start);
         self.drawn.get(first).is_some_and(|drawn| drawn.start < range.end)
+    }
+
+    /// Lets nothing count as drawn, or what did before. An image is written back this way when another one has something newer
+    /// in the same blocks: it writes only its pixels, and leaves the bytes between them as they are.
+    pub fn swap_drawn(&mut self, drawn: &mut Vec<Range<u64>>) {
+        std::mem::swap(&mut self.drawn, drawn);
     }
 
     /// What images have that memory does not, from now on.
@@ -203,6 +209,7 @@ impl Buffers {
     }
 
     /// The bytes from `at` on, for the processor's side of the renderer. It waits for the card where only that has them.
+    #[track_caller]
     pub fn read(
         &mut self,
         recorder: &mut Recorder,
@@ -210,14 +217,33 @@ impl Buffers {
         out: &mut [u8],
     ) -> Result<(), Error> {
         let range = at.0..at.0 + out.len() as u64;
-        self.is_back(&range)?;
+        self.bring(recorder, &range)?;
+        self.watch(&range);
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// The same for bytes that nobody keeps: later writes of the guest to them are not noted.
+    pub fn read_once(
+        &mut self,
+        recorder: &mut Recorder,
+        at: PAddr,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let range = at.0..at.0 + out.len() as u64;
+        self.bring(recorder, &range)?;
+        Self::copy_out(&self.guest, &recorder.writes, &range, out);
+        Ok(())
+    }
+
+    /// Guest memory has everything of the range but the payloads that are still to be written.
+    fn bring(&mut self, recorder: &mut Recorder, range: &Range<u64>) -> Result<(), Error> {
+        self.is_back(range)?;
         self.look();
         if self.on_card.any(range.clone()) {
             self.download(recorder, range.clone())?;
-            self.unmark(&range);
+            self.unmark(range);
         }
-        self.watch(&range);
-        Self::copy_out(&self.guest, &recorder.writes, &range, out);
         Ok(())
     }
 
@@ -382,8 +408,9 @@ impl Buffers {
         size: u64,
     ) -> Result<(vk::Buffer, u64), Error> {
         let range = at.0..at.0 + size;
-        // An upload takes whole pages.
-        self.is_back(&pages(&range))?;
+        // An upload takes whole pages. What an image has of their other bytes is old there until it is written back, which
+        // changes the page again.
+        self.is_back(&range)?;
         let found = self.find(recorder, &range)?;
         let whole = pages(&range);
         self.look();
@@ -576,8 +603,22 @@ impl Buffers {
     }
 
     /// Brings what only the card has of `range` to guest memory, and waits for it. The marks stay as they are.
+    #[track_caller]
     pub fn download(&mut self, recorder: &mut Recorder, range: Range<u64>) -> Result<(), Error> {
-        let parts = self.on_card.within(range.clone());
+        self.download_all(recorder, &[range])
+    }
+
+    /// The same for several ranges, with one wait.
+    #[track_caller]
+    pub fn download_all(
+        &mut self,
+        recorder: &mut Recorder,
+        ranges: &[Range<u64>],
+    ) -> Result<(), Error> {
+        let mut parts: Vec<_> =
+            ranges.iter().flat_map(|range| self.on_card.within(range.clone())).collect();
+        parts.sort_unstable_by_key(|part| part.start);
+        parts.dedup();
         if parts.is_empty() {
             return Ok(());
         }
@@ -608,11 +649,28 @@ impl Buffers {
             let from = copy.dst_offset as usize;
             self.guest.copy_in(PAddr(at), &bytes[from..from + copy.size as usize]);
         }
-        self.on_card.remove(range);
+        parts.into_iter().for_each(|part| self.on_card.remove(part));
         Ok(())
     }
 
+    /// Brings back what only the card has of `range`, and with the same wait what it wrote near it, as that is mostly read next:
+    /// the numbers for one draw after another, or one page after another.
+    #[track_caller]
+    pub fn download_near(
+        &mut self,
+        recorder: &mut Recorder,
+        range: &Range<u64>,
+    ) -> Result<(), Error> {
+        const NEAR: u64 = 128 << 10;
+        if !self.on_card.any(range.clone()) {
+            return Ok(());
+        }
+        let near = range.start.saturating_sub(NEAR)..range.end + NEAR;
+        self.download_all(recorder, &[near])
+    }
+
     /// Guest memory of the range has everything, payloads included, when it returns.
+    #[track_caller]
     pub fn flush(&mut self, recorder: &mut Recorder, at: PAddr, size: u64) -> Result<(), Error> {
         let range = at.0..at.0 + size;
         let waits = recorder.writes.lock().iter().any(|write| !common(write, &range).is_empty());
@@ -620,7 +678,7 @@ impl Buffers {
             recorder.finish()?;
         }
         if self.on_card.any(range.clone()) {
-            self.download(recorder, range.clone())?;
+            self.download_near(recorder, &range)?;
             self.unmark(&range);
         }
         Ok(())

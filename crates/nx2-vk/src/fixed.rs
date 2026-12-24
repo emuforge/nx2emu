@@ -10,8 +10,6 @@ use crate::regs::{Regs, halves};
 /// State that is set for each draw, and is not part of a pipeline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fixed {
-    pub topology: vk::PrimitiveTopology,
-    pub restart: bool,
     /// Left, top, width, height, and the least and the greatest depth.
     pub viewport: [f32; 6],
     pub scissor: vk::Rect2D,
@@ -361,7 +359,6 @@ impl Fixed {
     pub fn new(
         regs: Regs<'_>,
         topology: vk::PrimitiveTopology,
-        restart: bool,
         clip: vk::Rect2D,
         colours: usize,
     ) -> Result<Self, Unknown> {
@@ -395,8 +392,6 @@ impl Fixed {
         // Passthrough, all planes, and only those of depth.
         let clips_depth = matches!(regs.get(0x193c) >> 11 & 7, 1 | 3 | 5);
         Ok(Self {
-            topology,
-            restart,
             viewport: viewport(regs, clip, lower_left),
             scissor: scissor(regs, clip.extent.height, lower_left),
             from_minus_one: regs.get(0xd7c) == 0,

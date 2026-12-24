@@ -16,6 +16,7 @@ mod astc_model;
 mod copies;
 mod draws;
 mod holes;
+mod meshes;
 mod samplers;
 
 const MEMORY: u64 = 16 << 20;
@@ -884,6 +885,41 @@ fn the_validation_layer_is_heard() {
     assert!(recorder.close([Garbage::Buffer(buffer)]));
     let messages = messages.take();
     assert!(messages.iter().any(|message| message.contains("hazard")), "{messages:?}");
+}
+
+#[test]
+fn a_scratch_buffer_is_used_again_once_the_card_is_done_with_it() {
+    each_card(&[], |bench| {
+        let mut inner = lock(&bench.renderer.inner);
+        let recorder = &mut inner.recorder;
+        let take = |recorder: &mut Recorder, size| {
+            let buffer = recorder.scratch(size).unwrap();
+            assert!(buffer.size >= size);
+            let handle = buffer.handle;
+            recorder.commands().unwrap();
+            recorder.retire(Garbage::Scratch(buffer));
+            handle
+        };
+        let first = take(recorder, 4096);
+        let second = take(recorder, 4096);
+        assert_ne!(first, second, "the commands that use the first are not even handed in");
+        recorder.finish().unwrap();
+        let again = [take(recorder, 4000), take(recorder, 1024)];
+        assert!(again.contains(&first) && again.contains(&second));
+        recorder.finish().unwrap();
+        // One that is much too large stays for something else.
+        let small = take(recorder, 16);
+        assert!(small != first && small != second);
+        // Only so much is kept.
+        for _ in 0..5 {
+            take(recorder, 100 << 20);
+        }
+        recorder.finish().unwrap();
+        recorder.clean().unwrap();
+        assert!(recorder.memory.taken >= 200 << 20 && recorder.memory.taken < 300 << 20);
+        recorder.drop_spare();
+        assert!(recorder.memory.taken < 1 << 20);
+    });
 }
 
 /// Plays the window: waits on `ready`, reads the picture's rows, and gives the buffer shown before it back.

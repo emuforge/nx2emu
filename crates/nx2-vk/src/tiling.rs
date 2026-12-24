@@ -1,30 +1,34 @@
 //! Puts the pixels of images in blocks on the card, and takes them out: between images and the buffers that stand for guest
 //! memory. Then nobody has to wait when an image is used as another one, or as a buffer.
 
+use std::ops::Range;
+
 use ash::vk;
 use nx2_types::PAddr;
 
 use crate::buffers::Buffers;
 use crate::gpu::Error;
-use crate::memory::Purpose;
 use crate::record::{Buffer, Garbage, Recorder};
 use crate::sparse::Place;
-use crate::tiles::Tiles;
+use crate::targets::Piece;
+use crate::tiles::{Rect, Tiles};
 
 const PROGRAM: &[u8] = include_bytes!("../shaders/tiles.comp.spv");
 
 /// Bytes that the program handles at once.
-const PIECE: u64 = 16;
+pub const PIECE: u64 = 16;
 
-/// A slice of a level of a layer, for the program.
+/// A slice of a level of a layer, or a rectangle in one row of its blocks, for the program.
 pub struct Slice {
     tiles: Tiles,
     row: u32,
     height: u32,
+    /// The bytes and the rows in front of the rectangle, whole GOBs.
+    corner: [u32; 2],
     /// Bytes from one row of blocks to the next.
     across: u64,
-    /// Where it starts in the blocks.
-    at: u64,
+    /// Where the slice starts in the blocks. That is in front of them when they have only the rectangle.
+    at: i64,
     /// Where its rows are.
     pub rows_at: u64,
 }
@@ -33,7 +37,38 @@ impl Slice {
     /// `start` is where its layer starts in the blocks. The rows go to `rows_at`.
     pub fn new(tiles: Tiles, [row, height, slice]: [u32; 3], start: u64, rows_at: u64) -> Self {
         let (first, across) = tiles.slice(row, height, slice);
-        Self { tiles, row, height, across, at: start + first, rows_at }
+        let at = (start + first).cast_signed();
+        Self { tiles, row, height, corner: [0; 2], across, at, rows_at }
+    }
+
+    /// Rectangles in the first slice of a level, one for each row of blocks: `rect` is cut into those that [`Tiles::runs`]
+    /// gives. `place` says where the bytes of a run are in the blocks. All rows go to `rows_at`.
+    pub fn of_rect(
+        tiles: Tiles,
+        [row, height]: [u32; 2],
+        rect: &Rect,
+        mut place: impl FnMut(Range<u64>) -> u64,
+        rows_at: u64,
+    ) -> Vec<Self> {
+        let (_, across) = tiles.slice(row, height, 0);
+        let tall = 8 << tiles.height;
+        let wide = rect.x.end - rect.x.start;
+        let pitch = u64::from(wide.next_multiple_of(64));
+        let runs = tiles.runs([row, height, 0], rect).into_iter();
+        let lines = rect.y.start / tall..;
+        let parts = runs.zip(lines).map(|(run, line)| {
+            let top = rect.y.start.max(line * tall);
+            Self {
+                tiles,
+                row: wide,
+                height: rect.y.end.min((line + 1) * tall) - top,
+                corner: [rect.x.start, top],
+                across,
+                at: place(run.clone()).cast_signed() - run.start.cast_signed(),
+                rows_at: rows_at + u64::from(top - rect.y.start) * pitch,
+            }
+        });
+        parts.collect()
     }
 
     /// Bytes from one row to the next, a multiple of the size of every pixel.
@@ -41,10 +76,11 @@ impl Slice {
         self.row.next_multiple_of(64)
     }
 
-    fn words(&self, base: u64, to_blocks: bool) -> [u32; 10] {
+    /// The numbers go around at 32 bits, so that a start in front of the buffer is right, too.
+    fn words(&self, base: u64, to_blocks: bool) -> [u32; 12] {
         let Tiles { height, depth, old, .. } = self.tiles;
         [
-            ((base + self.at) / PIECE) as u32,
+            ((base.cast_signed() + self.at) / PIECE.cast_signed()) as u32,
             (self.rows_at / PIECE) as u32,
             self.row,
             self.pitch() / PIECE as u32,
@@ -54,6 +90,8 @@ impl Slice {
             (self.across / PIECE) as u32,
             old.into(),
             to_blocks.into(),
+            self.corner[0] / PIECE as u32,
+            self.corner[1],
         ]
     }
 }
@@ -76,17 +114,24 @@ pub struct Blocks {
 }
 
 impl Blocks {
-    /// The `size` bytes at a place, for commands that write them when `is_written`. `None` when the card cannot have them so.
+    /// The bytes of runs of a place, one behind the other, for commands that write them when `is_written`. `None` when the
+    /// card cannot have them so.
     pub fn new(
         recorder: &mut Recorder,
         buffers: &mut Buffers,
         place: &Place,
-        size: u64,
+        runs: &[Range<u64>],
         is_written: bool,
     ) -> Result<Option<Self>, Error> {
         let limits = recorder.gpu.limits;
         let most = u64::from(limits.max_storage_buffer_range);
-        let pieces: Vec<_> = place.pieces(0..size).collect();
+        let (mut pieces, mut size) = (Vec::new(), 0);
+        for run in runs {
+            let all = place.pieces(run.clone());
+            pieces
+                .extend(all.map(|piece| Piece { start: size + piece.start - run.start, ..piece }));
+            size += run.end - run.start;
+        }
         // A piece in the middle of a row of a GOB would need bytes of two pieces at once.
         let is_odd = |at: u64| !at.is_multiple_of(PIECE);
         if size == 0
@@ -132,9 +177,7 @@ impl Blocks {
                 copies.push((PAddr(at), from, copy));
             }
         }
-        use vk::BufferUsageFlags as U;
-        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
-        let own = recorder.buffer(size.next_multiple_of(PIECE), usage, Purpose::Card)?;
+        let own = recorder.scratch(size.next_multiple_of(PIECE))?;
         let written = written();
         Ok(Some(Self {
             buffer: own.handle,
@@ -157,19 +200,17 @@ impl Blocks {
         bytes: u64,
         copy: impl FnOnce(&mut Recorder, vk::Buffer) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        use vk::BufferUsageFlags as U;
         let gpu = recorder.gpu.clone();
         let mut program = std::mem::take(&mut recorder.tiler);
         let made = program.make(&gpu, PROGRAM);
         recorder.tiler = program;
         made?;
-        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
-        let rows = recorder.buffer(bytes, usage, Purpose::Card)?;
+        let rows = recorder.scratch(bytes)?;
         let handle = rows.handle;
-        recorder.retire(Garbage::Buffer(rows));
+        recorder.retire(Garbage::Scratch(rows));
         let pieces = match self.own {
             Some((own, pieces)) => {
-                recorder.retire(Garbage::Buffer(own));
+                recorder.retire(Garbage::Scratch(own));
                 pieces
             }
             None => Vec::new(),

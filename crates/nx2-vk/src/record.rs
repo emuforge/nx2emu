@@ -6,10 +6,12 @@
 //! Payloads are in one list, in order. Whoever has waited for the card writes those that are due before it writes anything
 //! newer to guest memory. So nobody has to wait for a fence's function, which can do anything.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::Location;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ash::vk;
 use nx2_mem::PhysicalMemory;
@@ -80,9 +82,14 @@ pub struct Buffer {
     pub size: u64,
 }
 
+/// The most bytes that wait in [`Recorder::scratch`].
+const MOST_SPARE: u64 = 256 << 20;
+
 /// Something that the card may still use.
 pub enum Garbage {
     Buffer(Buffer),
+    /// From [`Recorder::scratch`], and goes back to it.
+    Scratch(Buffer),
     /// An image with its views and its memory, which can be in many parts.
     Image(vk::Image, Vec<vk::ImageView>, Vec<Part>),
     Part(Part),
@@ -175,6 +182,8 @@ pub struct Recorder {
     idle: Vec<vk::CommandBuffer>,
     flying: VecDeque<(u64, vk::CommandBuffer)>,
     garbage: VecDeque<(u64, Garbage)>,
+    /// Buffers from [`Recorder::scratch`] that nothing uses, with those that were used last at the end.
+    spare: Vec<Buffer>,
     chunk: Option<Chunk>,
     full: VecDeque<(u64, Chunk)>,
     pub writes: Arc<Writes>,
@@ -182,9 +191,13 @@ pub struct Recorder {
     calls: Vec<Call>,
     waiter: Option<(Sender<Batch>, JoinHandle<()>)>,
     pub astc: crate::astc::Decoder,
+    /// Copies between rows and blocks.
+    pub mover: crate::astc::Program,
     /// What puts pixels in blocks, and takes them out.
     pub tiler: crate::astc::Program,
     pub given: Given,
+    /// Who waited for the card how often, and how long that took.
+    pub waited_by: BTreeMap<&'static Location<'static>, (u64, Duration)>,
 }
 
 fn wait(gpu: &Gpu, timeline: vk::Semaphore, value: u64) -> Result<(), Error> {
@@ -265,19 +278,22 @@ impl Recorder {
             idle: Vec::new(),
             flying: VecDeque::new(),
             garbage: VecDeque::new(),
+            spare: Vec::new(),
             chunk: None,
             full: VecDeque::new(),
             writes,
             calls: Vec::new(),
             waiter: Some((sender, thread)),
             astc: crate::astc::Decoder::default(),
+            mover: crate::astc::Program::default(),
             tiler: crate::astc::Program::default(),
             given: Given::default(),
+            waited_by: BTreeMap::new(),
         })
     }
 
     /// Gives back what the card is done with.
-    fn clean(&mut self) -> Result<(), Error> {
+    pub fn clean(&mut self) -> Result<(), Error> {
         // SAFETY: the semaphore is alive.
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
             .named("vkGetSemaphoreCounterValue")?;
@@ -300,6 +316,13 @@ impl Recorder {
                 // SAFETY: the submissions that used it are done, and it is destroyed once, as it was moved here.
                 unsafe { device.destroy_buffer(buffer.handle, None) };
                 self.memory.free(buffer.part);
+            }
+            Garbage::Scratch(buffer) => {
+                self.spare.push(buffer);
+                while self.spare.iter().map(|buffer| buffer.size).sum::<u64>() > MOST_SPARE {
+                    let oldest = self.spare.remove(0);
+                    self.destroy(Garbage::Buffer(oldest));
+                }
             }
             Garbage::Part(part) => self.memory.free(part),
             Garbage::Image(image, views, parts) => {
@@ -590,12 +613,16 @@ impl Recorder {
     }
 
     /// Hands in what is recorded, and waits until all of it is done and its writes are in guest memory.
+    #[track_caller]
     pub fn finish(&mut self) -> Result<(), Error> {
         self.submit()?;
         let start = std::time::Instant::now();
         wait(&self.gpu, self.timeline, self.next - 1)?;
         self.given.waits += 1;
-        self.given.waited += start.elapsed().as_micros() as u64;
+        let time = start.elapsed();
+        self.given.waited += time.as_micros() as u64;
+        let by = self.waited_by.entry(Location::caller()).or_default();
+        *by = (by.0 + 1, by.1 + time);
         self.writes.apply(self.next - 1);
         Ok(())
     }
@@ -628,6 +655,32 @@ impl Recorder {
         Ok(())
     }
 
+    /// A buffer of at least `size` bytes for something between two copies. What is in it is not defined. It goes back with
+    /// [`Garbage::Scratch`]: large memory from the driver takes long, and images go to memory and back all the time.
+    pub fn scratch(&mut self, size: u64) -> Result<Buffer, Error> {
+        use vk::BufferUsageFlags as U;
+        for is_cleaned in [false, true] {
+            if is_cleaned {
+                self.clean()?;
+            }
+            // The smallest that is large enough, but none that is much too large.
+            let spare = self.spare.iter().enumerate();
+            let fits = spare.filter(|(_, it)| (size..=size * 4).contains(&it.size));
+            if let Some((index, _)) = fits.min_by_key(|(_, it)| it.size) {
+                return Ok(self.spare.remove(index));
+            }
+        }
+        let usage = U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST;
+        self.buffer(size, usage, Purpose::Card)
+    }
+
+    /// Frees the buffers that [`Recorder::scratch`] keeps.
+    pub fn drop_spare(&mut self) {
+        for buffer in std::mem::take(&mut self.spare) {
+            self.destroy(Garbage::Buffer(buffer));
+        }
+    }
+
     /// Makes a buffer.
     pub fn buffer(
         &mut self,
@@ -635,7 +688,12 @@ impl Recorder {
         usage: vk::BufferUsageFlags,
         purpose: Purpose,
     ) -> Result<Buffer, Error> {
-        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let address = if self.gpu.has_addresses() {
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        } else {
+            vk::BufferUsageFlags::empty()
+        };
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage | address);
         // SAFETY: the size is not zero, and at most what the card allows, which the callers see to.
         let handle =
             unsafe { self.gpu.device.create_buffer(&info, None) }.named("vkCreateBuffer")?;
@@ -720,6 +778,7 @@ impl Recorder {
     }
 
     /// Records copies into a new buffer with `copy`, hands everything in, waits, and gives the bytes.
+    #[track_caller]
     pub fn read_back(
         &mut self,
         size: u64,
@@ -727,17 +786,20 @@ impl Recorder {
     ) -> Result<Vec<u8>, Error> {
         let mut buffer =
             self.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Purpose::ReadBack)?;
-        let read = (|| {
-            let commands = self.commands()?;
+        let recorded = self.commands().and_then(|commands| {
             copy(&self.gpu.device, commands, buffer.handle);
             self.barrier(
                 (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
                 (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
-            )?;
-            self.finish()?;
-            // The card is done with the buffer, as `finish` has waited.
-            Ok(buffer.part.bytes(0..size).to_vec())
-        })();
+            )
+        });
+        // Not in a closure, which would be the caller that is noted.
+        let read = match recorded {
+            Ok(()) => self.finish(),
+            Err(why) => Err(why),
+        };
+        // The card is done with the buffer, as `finish` has waited.
+        let read = read.map(|()| buffer.part.bytes(0..size).to_vec());
         self.retire(Garbage::Buffer(buffer));
         read
     }
@@ -810,11 +872,14 @@ impl Recorder {
         while let Some((_, garbage)) = self.garbage.pop_front() {
             self.destroy(garbage);
         }
+        self.drop_spare();
         let chunks = self.chunk.take().into_iter().chain(self.full.drain(..).map(|(_, c)| c));
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
-        std::mem::take(&mut self.tiler).close(&self.gpu);
+        for program in [&mut self.mover, &mut self.tiler] {
+            std::mem::take(program).close(&self.gpu);
+        }
         for buffer in self.astc.close(&self.gpu) {
             self.destroy(buffer);
         }

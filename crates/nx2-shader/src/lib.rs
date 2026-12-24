@@ -222,6 +222,8 @@ pub struct Translation {
     /// in two, the size in bytes, and 0. A constant buffer has at least 16 bytes. The table's address is a multiple of 16, and is
     /// pushed twice, as words 0 and 1 and as words 2 and 3 of 32 bytes of push constants for both stages.
     pub first_row: Option<u32>,
+    /// A pixel program reads the place inside of its point, which is `PointCoord`.
+    pub reads_point: bool,
     /// Of a mesh program's outputs, those that a whole primitive has.
     pub primitive_outputs: u128,
     /// Generic inputs, in the same way.
