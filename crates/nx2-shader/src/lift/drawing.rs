@@ -2,7 +2,7 @@
 
 use super::{Code, Error, Field, Lift, isa, unsupported};
 use crate::Stage;
-use crate::ir::{Between, Function, Input, Op, Output, Quad, Space, Value};
+use crate::ir::{Between, Input, Op, Output, Quad, Space, Value};
 use crate::isa::Instruction;
 
 /// Places of attributes, in bytes divided by 4.
@@ -168,6 +168,7 @@ impl Lift {
             let mut value = self.emit(Op::Attribute { place, between, centroid }, &[]);
             if between == Between::Space {
                 // The console gives the value divided by w, and the program multiplies by w. Hosts do both.
+                // Lichii leaves the program's own product with 1/w in, too: without it, colours differ by a rounding.
                 let place = *POSITION.end();
                 let w = Op::Attribute { place, between: Between::Flat, centroid: false };
                 let w = self.emit(w, &[]);
@@ -211,29 +212,6 @@ impl Lift {
             }
         }
         if instruction.op() == Code::Ald { self.write(instruction, &values) } else { Ok(()) }
-    }
-
-    /// The input itself where a program multiplies it by w, as interpolation in space gives it, and by 1/w. Both only undo what
-    /// the host has done already.
-    pub(super) fn over_w(&self, a: Value, b: Value) -> Option<Value> {
-        let program = &self.program;
-        let is_w = |value: Value| {
-            let w =
-                Op::Attribute { place: *POSITION.end(), between: Between::Flat, centroid: false };
-            program.op(value) == w
-        };
-        let one = |a: Value, b: Value| {
-            let reciprocal =
-                matches!(program.op(a), Op::FloatFunction { function: Function::Reciprocal, .. });
-            if !reciprocal || !is_w(program.arguments(a)[0]) {
-                return None;
-            }
-            let &[input, w] = program.arguments(b) else { return None };
-            let is_input =
-                matches!(program.op(input), Op::Attribute { between: Between::Space, .. });
-            (matches!(program.op(b), Op::FloatMul { .. }) && is_input && is_w(w)).then_some(input)
-        };
-        one(a, b).or_else(|| one(b, a))
     }
 
     /// How the program's header says that a component is interpolated: two bits for each, from byte 24 on.
