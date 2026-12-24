@@ -1100,24 +1100,33 @@ impl Inner {
             }
         };
         let is_read = |index| uses.images.iter().any(|it| it.index == index);
+        let mut both = Vec::new();
         for (index, target) in colours.iter_mut().enumerate() {
             let blend = &mut fixed.blends[index];
             // A colour that the program does not give is not written.
             if outputs >> (index * 4) & 0xf == 0 {
                 blend.mask = vk::ColorComponentFlags::empty();
             }
-            if target.is_some_and(|(to, ..)| is_read(to)) {
-                if !blend.mask.is_empty() {
-                    return self.refuse("it reads a colour target that it writes");
+            if let Some((to, ..)) = *target
+                && is_read(to)
+            {
+                if blend.mask.is_empty() {
+                    *target = None;
+                } else {
+                    both.push(to);
                 }
-                *target = None;
             }
         }
         // While a program reads the depths, they can be tested, but not written.
         let writes_depth = fixed.writes_depth();
-        let read_depth = depth.map(|(to, ..)| to).filter(|&to| is_read(to));
-        if read_depth.is_some() && writes_depth {
-            return self.refuse("it reads a depth target that it writes");
+        let mut read_depth = depth.map(|(to, ..)| to).filter(|&to| is_read(to));
+        if writes_depth {
+            both.extend(read_depth.take());
+        }
+        for index in both {
+            if let Err(why) = self.read_a_copy(index, &mut uses, constants.iter_mut().flatten())? {
+                return self.refuse(why);
+            }
         }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
             told.push(format!(
@@ -1535,6 +1544,40 @@ impl Inner {
         })
     }
 
+    /// Gives the programs of a draw a copy of an image that they read and that the draw writes, made before the draw. On the
+    /// console they read the image itself. That pixels which the same draw wrote are never expected there is a guess.
+    fn read_a_copy<'a>(
+        &mut self,
+        index: targets::Index,
+        uses: &mut Uses,
+        bound: impl Iterator<Item = &'a mut Bound>,
+    ) -> Result<Result<(), &'static str>, Error> {
+        if uses.images.iter().any(|it| it.index == index && it.is_image) {
+            return Ok(Err("it has an image without a sampler that it draws to"));
+        }
+        let target = self.targets.target(index);
+        if target.sparse.is_some() {
+            return Ok(Err("it reads a target with holes that it writes"));
+        }
+        let mut copy = target.another(&mut self.recorder)?;
+        let mut views = Vec::new();
+        for it in uses.images.extract_if(.., |it| it.index == index) {
+            let shown = self.targets.target(index).shown_by(it.view);
+            views.extend(shown.map(|shown| (it.view, copy.look(&self.recorder, shown))));
+        }
+        self.recorder.retire(copy.into_garbage());
+        let views = views.into_iter().map(|(view, other)| Ok((view, other?)));
+        let views = views.collect::<Result<Vec<_>, Error>>()?;
+        for bound in bound {
+            if let Bound::Texture(view, ..) = bound
+                && let Some((_, other)) = views.iter().find(|(it, _)| it == view)
+            {
+                *view = *other;
+            }
+        }
+        Ok(Ok(()))
+    }
+
     /// Brings the images that programs use into their layouts, one of which can be the depth target of the draw. Nothing
     /// may load or store one after this.
     fn arrange<'a>(
@@ -1632,6 +1675,9 @@ impl Inner {
     /// Leaves a draw out, and says why.
     fn refuse(&mut self, why: &str) -> Result<(), Error> {
         *self.report.left_out.entry(why.to_owned()).or_default() += 1;
+        if let Some(telling) = &mut self.telling {
+            telling.uses.push(format!("  left out: {why}"));
+        }
         self.say(format!("graphics card: a draw or launch is left out: {why}"));
         Ok(())
     }

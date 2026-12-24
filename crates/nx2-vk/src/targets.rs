@@ -1170,7 +1170,7 @@ impl Target {
         parts + self.sparse.as_ref().map_or(0, |sparse| sparse.bytes)
     }
 
-    fn into_garbage(self) -> Garbage {
+    pub fn into_garbage(self) -> Garbage {
         let views = self.views.into_iter().map(|(_, view)| view).collect();
         let sparse = self.sparse.map(Sparse::into_parts);
         Garbage::Image(
@@ -1203,6 +1203,53 @@ impl Target {
 
     pub fn layout(&self) -> vk::ImageLayout {
         self.layout
+    }
+
+    /// What a view of it shows.
+    pub fn shown_by(&self, view: vk::ImageView) -> Option<View> {
+        self.views.iter().find(|(_, other)| *other == view).map(|(shown, _)| *shown)
+    }
+
+    /// Another image with what is in this one now, for programs to read. The caller destroys it.
+    pub fn another(&mut self, recorder: &mut Recorder) -> Result<Self, Error> {
+        let mut copy = Self::new(recorder, self.shape, self.place.clone())?;
+        if let Err(error) = self.copy_to(recorder, &mut copy) {
+            recorder.retire(copy.into_garbage());
+            return Err(error);
+        }
+        Ok(copy)
+    }
+
+    fn copy_to(&mut self, recorder: &mut Recorder, to: &mut Self) -> Result<(), Error> {
+        use vk::ImageLayout as L;
+        self.set_layout(recorder, L::TRANSFER_SRC_OPTIMAL)?;
+        to.set_layout(recorder, L::TRANSFER_DST_OPTIMAL)?;
+        let Shape { width, height, layers, volume, levels, .. } = self.shape;
+        let parts: Vec<_> = (0..levels)
+            .map(|level| {
+                let layers = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(format::aspects(self.shape.format))
+                    .mip_level(level)
+                    .layer_count(if volume { 1 } else { layers });
+                let extent = vk::Extent3D {
+                    width: (width >> level).max(1),
+                    height: (height >> level).max(1),
+                    depth: if volume { (self.shape.layers >> level).max(1) } else { 1 },
+                };
+                vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(extent)
+            })
+            .collect();
+        let commands = recorder.commands()?;
+        let (from, into) = (L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL);
+        // SAFETY: both images live until the commands are done, have the same shape, and are in these layouts.
+        unsafe {
+            let device = &recorder.gpu.device;
+            device.cmd_copy_image(commands, self.image, from, to.image, into, &parts);
+        }
+        to.set_layout(recorder, L::SHADER_READ_ONLY_OPTIMAL)
     }
 
     /// Makes it ready for a use, after all work so far.

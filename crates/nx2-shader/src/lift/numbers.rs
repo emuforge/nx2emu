@@ -101,9 +101,26 @@ impl Lift {
                 (from, [last, from])
             }
         };
-        let outside = self.emit(Op::Less { signed: true }, &outside);
-        let from = self.emit(Op::Select, &[outside, lane, from]);
-        let inside = self.emit(Op::Invert, &[outside]);
+        // Mostly the two numbers say that no lane reads outside.
+        let numbers = self.program.constant(by).zip(self.program.constant(limit));
+        let stays = match instruction.named(Field::Operation) {
+            Some("BFLY") => numbers.is_some_and(|(by, limit)| {
+                let mask = limit >> 8 & 31;
+                (0..32).all(|lane| lane ^ by <= (lane & mask | limit & !mask & 31))
+            }),
+            Some("IDX") => self.program.constant(limit).is_some_and(|limit| {
+                let rest = !(limit >> 8) & 31;
+                limit & rest == rest
+            }),
+            _ => false,
+        };
+        let (from, inside) = if stays {
+            (from, self.truth(true))
+        } else {
+            let outside = self.emit(Op::Less { signed: true }, &outside);
+            let from = self.emit(Op::Select, &[outside, lane, from]);
+            (from, self.emit(Op::Invert, &[outside]))
+        };
         let guard = self.guard;
         let value = self.emit(Op::Shuffle, &[value, from, guard]);
         self.write_predicate(instruction, Field::PredicateOut, inside);
@@ -236,7 +253,15 @@ impl Lift {
     }
 
     pub(super) fn sum_rounded(&mut self, a: Value, b: Value, to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even || !self.exact {
+        // Nothing is lost with a zero. Down, only what is no zero or -0 plus 0 differs in its sign from the nearest.
+        let is = |value: Value, number: u32| self.program.op(value) == Op::Const(number);
+        let (zero, minus) = (is(a, 0) || is(b, 0), is(a, SIGN) || is(b, SIGN));
+        if self.exact && to == Rounding::Down && zero {
+            let other = if is(b, 0) { a } else { b };
+            return self.with(Op::FloatAdd { flush }, other, SIGN);
+        }
+        let is_exact = to != Rounding::Down && (zero || minus);
+        if to == Rounding::Even || is_exact || !self.exact {
             return self.emit(Op::FloatAdd { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));

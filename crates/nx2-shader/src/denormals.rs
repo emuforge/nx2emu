@@ -107,7 +107,15 @@ fn stays(program: &Program, stage: Stage, value: Value, never: &[bool]) -> bool 
         Op::FloatMin { flush: false }
         | Op::FloatMax { flush: false }
         | Op::Phi { truth: false } => all(arguments),
-        Op::FloatMul { flush: false } => arguments.iter().all(|&value| interpolated(value)),
+        // A whole number times a normal one is zero or no smaller than that.
+        Op::FloatMul { flush: false } => {
+            let is_whole = |value: Value| matches!(program.op(value), Op::ToFloat { .. });
+            let is_normal = |value: Value| matches!(program.op(value), Op::Const(bits) if bits & 0x7f80_0000 != 0);
+            is_whole(arguments[0]) && is_normal(arguments[1])
+                || is_whole(arguments[1]) && is_normal(arguments[0])
+                || arguments.iter().all(|&value| interpolated(value))
+        }
+        Op::Quad(_) => all(&arguments[..1]),
         Op::Select => all(&arguments[1..]),
         Op::Attribute { .. } => interpolated(value),
         _ if op.flushes() == Some(true) => true,
