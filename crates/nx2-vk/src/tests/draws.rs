@@ -849,6 +849,79 @@ fn launches_see_what_was_written_before_them_and_the_guest_sees_what_they_wrote(
     });
 }
 
+#[test]
+fn constants_are_as_they_are_now_and_zeros_behind_their_end() {
+    // Stores words of bank 3 from 0x20 on where 0x10 points to.
+    const READ: [u32; 6] = [0x20, 0x28, 0x34, 0x80, 0x400, 0xfffc];
+    const TO: u64 = 0x30_0000;
+    let mut text = "
+        IADD3 R2, PT, PT, RZ, c[0x3][0x10], RZ, !PT, !PT
+        IADD3 R3, PT, PT, RZ, c[0x3][0x14], RZ, !PT, !PT\n"
+        .to_owned();
+    for (index, from) in READ.iter().enumerate() {
+        text += &format!("IADD3 R4, PT, PT, RZ, c[0x3][{from:#x}], RZ, !PT, !PT\n");
+        text += &format!("STG.A64.UR64.B32 R2, URZ, {:#x}, R4\n", index * 4);
+    }
+    text += "EXIT PT";
+    each_card(&[], |bench| {
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let words = lines.map(|line| assemble(line).unwrap_or_else(|why| panic!("{line}: {why}")));
+        let program: Vec<u8> = words.flat_map(|word| word.bits().to_le_bytes()).collect();
+        bench.guest.copy_in(PAddr(PROGRAMS[0]), &program);
+        let bytes = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let high = (VA >> 32) as u32;
+        let mut state = State::new();
+        state.set(0x2384, high).set(0x2388, (VA + CONSTANTS) as u32);
+        let mut qmd = [0u32; 64];
+        (qmd[12], qmd[13], qmd[14]) = (1, 1, 1);
+        (qmd[18], qmd[19]) = (1 << 16, 1 | 1 << 16);
+        (qmd[48], qmd[49]) = ((VA + PROGRAMS[0]) as u32, high);
+        // Something is in memory at each place, also behind the end.
+        let mut model: Vec<u32> = (0..0x4000).map(|word| word + 1000).collect();
+        model[4..7].copy_from_slice(&[(VA + TO) as u32, high, READ.len() as u32 * 4]);
+        bench.renderer.inline_write(PAddr(CONSTANTS), &bytes(&model));
+        let run = |bench: &mut Bench, state: &mut State, model: &[u32], end: u32| {
+            state.set(0x2380, end);
+            bench.renderer.dispatch(state, &Dispatch { qmd: &qmd });
+            bench.renderer.flush(PAddr(TO), READ.len() as u64 * 4);
+            let there: [u32; READ.len()] =
+                std::array::from_fn(|at| bench.guest.read(PAddr(TO + at as u64 * 4)));
+            let wanted = READ.map(|at| if at < end { model[at as usize / 4] } else { 0 });
+            assert_eq!(there, wanted, "{end:#x}");
+        };
+        for end in [0x20, 0x30, 0x38, 0x100, 0x404, 0x1_0000, 0x30] {
+            run(bench, &mut state, &model, end);
+        }
+        // Nothing changed, so later commands take the same copy.
+        let uploaded = bench.renderer.report().given.uploaded;
+        (0..3).for_each(|_| run(bench, &mut state, &model, 0x1_0000));
+        assert!(bench.renderer.report().given.uploaded - uploaded < 0x4000);
+        for round in 0..4 {
+            model[8] = round;
+            let word = PAddr(CONSTANTS + 0x20);
+            if round % 2 == 0 {
+                bench.renderer.inline_write(word, &round.to_le_bytes());
+            } else {
+                bench.guest.copy_in(word, &round.to_le_bytes());
+                bench.renderer.invalidate(word, 4);
+            }
+            run(bench, &mut state, &model, 0x1_0000);
+        }
+        // The card writes a time there, which commands before it is done may miss, but none after it.
+        bench.renderer.query(&Query { timestamp: true, ..payload(CONSTANTS + 0x20, 5) });
+        state.set(0x2380, 0x1_0000);
+        bench.renderer.dispatch(&mut state, &Dispatch { qmd: &qmd });
+        settle(&mut bench.renderer);
+        (model[8], model[9], model[10], model[11]) = (5, 0, 3_000_000_000, 0);
+        bench.renderer.dispatch(&mut state, &Dispatch { qmd: &qmd });
+        bench.renderer.flush(PAddr(TO), 8);
+        let there: [u32; 2] = std::array::from_fn(|at| bench.guest.read(PAddr(TO + at as u64 * 4)));
+        assert_eq!(there, [model[8], model[10]]);
+    });
+}
+
 /// Copies a texel of one image to two others: with `SULD`, and as a texture. The places and handles are in bank 3.
 pub const COPY: &str = "
     S2R R0, 0x21

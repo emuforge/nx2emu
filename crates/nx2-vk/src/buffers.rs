@@ -10,7 +10,6 @@
 //! The order in [`Buffers::sync`] matters: a page is watched first and copied then, so that a write of the guest during
 //! the copy is seen the next time.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use ash::vk;
@@ -19,14 +18,16 @@ use nx2_types::{PAGE_SIZE, PAddr, QuickMap};
 
 use crate::gpu::Error;
 use crate::memory::Purpose;
-use crate::ranges::Ranges;
-use crate::record::{Buffer, Garbage, Recorder, Write, Writes};
+use crate::ranges::{Paged, Ranges};
+use crate::record::{Buffer, Garbage, Kept, Recorder, Write, Writes};
 use crate::sent::Sent;
 
 /// Buffers start and end at multiples of this, so that neighbours do not make many small ones.
 const STEP: u64 = 64 << 10;
 
 struct Entry {
+    /// The address of its first byte.
+    start: u64,
     buffer: Buffer,
     /// Whether a page has the guest's bytes, but for those in `on_card`.
     current: Vec<bool>,
@@ -35,18 +36,75 @@ struct Entry {
 }
 
 impl Entry {
-    fn end(&self, start: u64) -> u64 {
-        start + self.buffer.size
+    fn end(&self) -> u64 {
+        self.start + self.buffer.size
+    }
+}
+
+/// Buffers that do not overlap. Each has all of the steps of [`STEP`] bytes that it touches, but for the end of memory.
+struct Entries {
+    list: Vec<Entry>,
+    /// For each step one more than its buffer's place in the list, or 0.
+    steps: Vec<u32>,
+}
+
+impl Entries {
+    fn new(size: u64) -> Self {
+        Self { list: Vec::new(), steps: vec![0; size.div_ceil(STEP) as usize] }
+    }
+
+    /// The place of the first buffer that has a part of `range`.
+    fn first(&self, range: &Range<u64>) -> Option<usize> {
+        let steps = range.start / STEP..range.end.div_ceil(STEP).min(self.steps.len() as u64);
+        let mut steps = self.steps.get(steps.start as usize..steps.end as usize)?.iter();
+        steps.find(|&&step| step != 0).map(|&step| step as usize - 1)
+    }
+
+    /// The starts of all that have a part of `range`.
+    fn touching(&self, range: &Range<u64>) -> Vec<u64> {
+        let mut found = Vec::new();
+        let mut at = range.start;
+        while let Some(entry) = self.first(&(at..range.end)).map(|place| &self.list[place]) {
+            found.push(entry.start);
+            at = entry.end();
+        }
+        found
+    }
+
+    /// Lets the steps of a buffer say `value`.
+    fn point(&mut self, place: usize, value: u32) {
+        let entry = &self.list[place];
+        let steps = entry.start / STEP..entry.end().div_ceil(STEP);
+        self.steps[steps.start as usize..steps.end as usize].fill(value);
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        self.list.push(entry);
+        self.point(self.list.len() - 1, self.list.len() as u32);
+    }
+
+    fn remove(&mut self, place: usize) -> Entry {
+        self.point(place, 0);
+        let entry = self.list.swap_remove(place);
+        if place < self.list.len() {
+            self.point(place, place as u32 + 1);
+        }
+        entry
+    }
+
+    /// The buffer that has the byte at an address, where one was found before.
+    fn at(&mut self, address: u64) -> &mut Entry {
+        let place = self.first(&(address..address + 1)).expect("it was found before");
+        &mut self.list[place]
     }
 }
 
 /// All buffers.
 pub struct Buffers {
     guest: PhysicalMemory,
-    /// By the address of their first byte.
-    entries: BTreeMap<u64, Entry>,
+    entries: Entries,
     /// Bytes that are newer on the card than in guest memory.
-    on_card: Ranges,
+    on_card: Paged,
     /// Which pages the tracker watches. A page is only watched anew after its writes were taken, as watching forgets them.
     watched: Vec<bool>,
     /// What was written since the last [`Buffers::changes`], by whomever, for those who keep something made from memory.
@@ -106,7 +164,7 @@ fn addresses(range: &Range<u64>) -> Range<PAddr> {
 impl Buffers {
     pub fn new(guest: PhysicalMemory) -> Self {
         let watched = vec![false; guest.size().div_ceil(PAGE_SIZE) as usize];
-        let (entries, on_card) = (BTreeMap::new(), Ranges::default());
+        let (entries, on_card) = (Entries::new(guest.size()), Paged::new(guest.size()));
         let stamps = vec![0; watched.len()];
         let hot = vec![false; watched.len()];
         Self {
@@ -243,7 +301,7 @@ impl Buffers {
 
     /// Where [`Buffers::latest`] would not find the bytes in guest memory.
     pub fn newer(&self, recorder: &Recorder) -> Vec<Range<u64>> {
-        let mut all = self.on_card.clone();
+        let mut all = self.on_card.set().clone();
         self.drawn.iter().for_each(|range| all.add(range.clone()));
         for write in &*recorder.writes.lock() {
             all.add(write.at.0..write.at.0 + write.data.len() as u64);
@@ -333,19 +391,23 @@ impl Buffers {
         if now == *stamp {
             return Ok(true);
         }
-        *stamp = now;
-        Ok(self.words(recorder, *at)? == *words)
+        let is_same = self.words(recorder, *at)? == *words;
+        if is_same {
+            *stamp = now;
+        }
+        Ok(is_same)
     }
 
-    /// A copy of the bytes from `at` on for the commands that are recorded next, which later writes do not change. `size` is
-    /// how long the copy is, with zeros behind `bound`. `None` when only the card has some of them.
+    /// A copy of `bound` bytes from `at` on, with zeros behind them up to `size`, from [`Recorder::keep`]. Later writes do not
+    /// change it. It comes with whether it has a time that the card did not write yet, and is only for the commands that are
+    /// recorded now. `None` when only the card has some of the bytes.
     pub fn copy(
         &mut self,
         recorder: &mut Recorder,
         at: PAddr,
         bound: u64,
         size: u64,
-    ) -> Result<Option<(vk::Buffer, u64)>, Error> {
+    ) -> Result<Option<(Kept, bool)>, Error> {
         let range = at.0..at.0 + bound.min(size);
         self.is_back(&range)?;
         self.look();
@@ -354,25 +416,19 @@ impl Buffers {
         }
         self.watch(&range);
         let (guest, writes) = (&self.guest, recorder.writes.clone());
-        let found = recorder.upload(size, |out| {
+        let is_open =
+            writes.lock().iter().any(|it| it.has_time() && !common(it, &range).is_empty());
+        let found = recorder.keep(size, |out| {
             let (bytes, rest) = out.split_at_mut((range.end - range.start) as usize);
             Self::copy_out(guest, &writes, &range, bytes);
             rest.fill(0);
         })?;
-        Ok(Some(found))
+        Ok(Some((found, is_open)))
     }
 
     /// Whether `size` bytes from `at` on are main memory. The other methods rely on it.
     pub fn has(&self, at: PAddr, size: u64) -> bool {
         self.guest.contains(at, size)
-    }
-
-    /// The starts of the buffers that have a part of `range`.
-    fn touching(&self, range: &Range<u64>) -> Vec<u64> {
-        let before = self.entries.range(..=range.start).next_back();
-        let first = before.filter(|(start, entry)| entry.end(**start) > range.start);
-        let first = first.map_or(range.start, |(&start, _)| start);
-        self.entries.range(first..range.end.max(first)).map(|(&start, _)| start).collect()
     }
 
     /// The buffer that has all of `range`, and where the range is in it. Its content is not looked at.
@@ -381,18 +437,19 @@ impl Buffers {
         recorder: &mut Recorder,
         range: &Range<u64>,
     ) -> Result<(vk::Buffer, u64), Error> {
-        if let Some((start, entry)) = self.entries.range(..=range.start).next_back()
-            && entry.end(*start) >= range.end
+        let first = self.entries.first(&(range.start..range.start + 1));
+        if let Some(entry) = first.map(|place| &self.entries.list[place])
+            && entry.end() >= range.end
         {
-            return Ok((entry.buffer.handle, range.start - start));
+            return Ok((entry.buffer.handle, range.start - entry.start));
         }
         let mut start = range.start & !(STEP - 1);
         let mut end = range.end.next_multiple_of(STEP).min(self.guest.size());
         // The wider range can touch more of them.
-        let touching = self.touching(&(start..end));
+        let touching = self.entries.touching(&(start..end));
         for &other in &touching {
             start = start.min(other);
-            end = end.max(self.entries[&other].end(other));
+            end = end.max(self.entries.at(other).end());
         }
         if end - start > recorder.gpu.max_buffer {
             return Err(Error::NoMemoryType("a buffer that is this large"));
@@ -411,7 +468,8 @@ impl Buffers {
             self.merges += 1;
             recorder.full_barrier()?;
             for other in touching {
-                let old = self.entries.remove(&other).expect("it was found above");
+                let place = self.entries.first(&(other..other + 1)).expect("it was found above");
+                let old = self.entries.remove(place);
                 // Both are alive until the commands are done, and the old one is inside of the new one.
                 let copy = vk::BufferCopy::default().dst_offset(other - start);
                 let both = [old.buffer.handle, buffer.handle];
@@ -425,17 +483,19 @@ impl Buffers {
             recorder.full_barrier()?;
         }
         let handle = buffer.handle;
-        self.entries.insert(start, Entry { buffer, current, used });
+        self.entries.insert(Entry { start, buffer, current, used });
         Ok((handle, range.start - start))
     }
 
     /// Marks pages of one buffer.
     fn set_current(&mut self, range: &Range<u64>, value: bool) {
-        for start in self.touching(range) {
-            let entry = self.entries.get_mut(&start).expect("it was found above");
-            let from = range.start.max(start) - start;
-            let to = range.end.min(entry.end(start)) - start;
+        let mut at = range.start;
+        while let Some(place) = self.entries.first(&(at..range.end)) {
+            let entry = &mut self.entries.list[place];
+            let from = at.max(entry.start) - entry.start;
+            let to = range.end.min(entry.end()) - entry.start;
             entry.current[(from / PAGE_SIZE) as usize..to.div_ceil(PAGE_SIZE) as usize].fill(value);
+            at = entry.end();
         }
     }
 
@@ -475,7 +535,7 @@ impl Buffers {
         let first = ((whole.start - start) / PAGE_SIZE) as usize;
         let these = first..first + ((whole.end - whole.start) / PAGE_SIZE) as usize;
         let number = recorder.number();
-        let entry = self.entries.get_mut(&start).expect("it was found above");
+        let entry = self.entries.at(start);
         // Whether the commands that are recorded now use a page that is out of date.
         let mut is_used = false;
         let mut is_current = true;
@@ -487,7 +547,7 @@ impl Buffers {
         if is_current {
             return Ok(found);
         }
-        let current = &self.entries[&start].current;
+        let current = &self.entries.at(start).current;
         let mut old: Vec<Range<u64>> = Vec::new();
         for page in whole.step_by(PAGE_SIZE as usize) {
             if !current[((page - start) / PAGE_SIZE) as usize] {
@@ -554,7 +614,7 @@ impl Buffers {
             self.set_current(&inner, true);
             let start = range.start - found.1;
             let of = (inner.start - start) / PAGE_SIZE..(inner.end - start) / PAGE_SIZE;
-            let entry = self.entries.get_mut(&start).expect("it was found above");
+            let entry = self.entries.at(start);
             entry.used[of.start as usize..of.end as usize].fill(recorder.number());
             for end in [whole.start..inner.start, inner.end..whole.end] {
                 if !end.is_empty() {
@@ -621,7 +681,7 @@ impl Buffers {
     /// Writes `data` to the card's copy, where there is one. A page that is out of date gets it with its next upload.
     fn write_copy(&mut self, recorder: &mut Recorder, at: PAddr, data: &[u8]) -> Result<(), Error> {
         let range = at.0..at.0 + data.len() as u64;
-        let touching = self.touching(&range);
+        let touching = self.entries.touching(&range);
         if touching.is_empty() {
             return Ok(());
         }
@@ -629,8 +689,8 @@ impl Buffers {
         recorder.full_barrier()?;
         let number = recorder.number();
         for start in touching {
-            let entry = self.entries.get_mut(&start).expect("it was found above");
-            let part = range.start.max(start)..range.end.min(entry.end(start));
+            let entry = self.entries.at(start);
+            let part = range.start.max(start)..range.end.min(entry.end());
             let of = pages(&(part.start - start..part.end - start));
             entry.used[(of.start / PAGE_SIZE) as usize..(of.end / PAGE_SIZE) as usize].fill(number);
             let copy = vk::BufferCopy {
@@ -666,9 +726,13 @@ impl Buffers {
         let mut copies = Vec::new();
         let mut size = 0;
         for part in parts {
-            for start in self.touching(part) {
-                let entry = &self.entries[&start];
-                let part = part.start.max(start)..part.end.min(entry.end(start));
+            let mut at = part.start;
+            while let Some(entry) =
+                self.entries.first(&(at..part.end)).map(|place| &self.entries.list[place])
+            {
+                let start = entry.start;
+                let part = at.max(start)..part.end.min(entry.end());
+                at = entry.end();
                 let length = part.end - part.start;
                 let copy = vk::BufferCopy {
                     src_offset: part.start - start,
@@ -733,10 +797,10 @@ impl Buffers {
 
     /// Commands that are recorded now use the pages of a range.
     fn set_used(&mut self, range: &Range<u64>, number: u64) {
-        for start in self.touching(range) {
-            let entry = self.entries.get_mut(&start).expect("it was found above");
+        for start in self.entries.touching(range) {
+            let entry = self.entries.at(start);
             let from = range.start.max(start) - start;
-            let to = range.end.min(entry.end(start)) - start;
+            let to = range.end.min(entry.end()) - start;
             entry.used[(from / PAGE_SIZE) as usize..to.div_ceil(PAGE_SIZE) as usize].fill(number);
         }
     }
@@ -876,7 +940,8 @@ impl Buffers {
             self.sent.drop_oldest();
         }
         let sent = std::mem::take(&mut self.sent.done).into_iter().map(|(buffer, _)| buffer);
-        let entries = std::mem::take(&mut self.entries).into_values().map(|entry| entry.buffer);
+        self.entries.steps.fill(0);
+        let entries = std::mem::take(&mut self.entries.list).into_iter().map(|entry| entry.buffer);
         entries.chain(sent).map(Garbage::Buffer).collect()
     }
 }

@@ -201,7 +201,8 @@ impl Asking<'_, '_> {
         let entry = if self.scene.later.is_some() {
             Ok(self.entry(textures::entry_at(state, self.buffers, table, index)))
         } else {
-            textures::entry(state, self.recorder, self.buffers, table, index)
+            let entry = textures::entry(state, self.recorder, self.buffers, table, index);
+            entry.map(|entry| entry.map(|(_, entry)| entry))
         };
         match entry {
             Err(error) => {

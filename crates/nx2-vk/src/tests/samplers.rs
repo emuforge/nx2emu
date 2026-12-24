@@ -3,7 +3,7 @@
 use nx2_gpu::DrawKind;
 
 use super::draws::*;
-use super::holes::{header_of, tables};
+use super::holes::{BLOCK, HOLES, Mapped, POOL, TABLES, header_of, tables};
 use super::*;
 
 const IMAGE: u64 = 0x26_0000;
@@ -178,5 +178,121 @@ fn images_that_no_picture_uses_make_room_for_others() {
         assert_eq!(bytes, [51, 102, 153, 204]);
         // It went to memory when it was dropped, and not only now.
         assert_eq!(report.stored.len(), 1, "{report:?}");
+    });
+}
+
+#[test]
+fn a_handle_that_was_seen_before_shows_what_is_there_now() {
+    // Textures of 128 x 128 with one colour each, so that each has one block of memory.
+    const TEXELS: usize = 128 * 128;
+    let wide = |part: u8| (f32::from(part) / 255.0).to_bits();
+    each_card(&[], |bench| {
+        let mut state =
+            Mapped { state: drawing(&bench.guest), blocks: BTreeMap::new(), changes: 0 };
+        tables(&mut state.state);
+        let mut program = [0; 32];
+        program[18] = 0xf;
+        put_program(&bench.guest, PROGRAMS[1], TEXEL, program);
+        bench.guest.copy_in(PAddr(VERTICES), &bytes_of(&corners([0, 0, 64, 48], 0.0).concat()));
+        let mut random = Random(77);
+        let any =
+            |random: &mut Random| -> [u8; 4] { std::array::from_fn(|_| random.next(256) as u8) };
+        // Five blocks of memory, four that are mapped to them, three textures, and the borders of two samplers.
+        let (mut memory, mut mapped) = ([[0; 4]; 5], [0usize, 1, 2, 3]);
+        let (mut textures, mut borders) = ([0usize, 1, 2], [[0; 4]; 2]);
+        let entry = |bench: &mut Bench, index: u64, words: [u32; 8], by_guest: bool| {
+            if by_guest {
+                header_of(bench, index, words);
+            } else {
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                bench.renderer.inline_write(PAddr(TABLES + index * 32), &bytes);
+            }
+        };
+        let texture = |block: usize| {
+            let at = HOLES + block as u64 * BLOCK;
+            let format = 0x08 | 0x2492 << 7 & 0x7_ff80 | 2 << 19 | 3 << 22 | 4 << 25 | 5 << 28;
+            let size = 127 | 1 << 23;
+            [format, at as u32, (at >> 32) as u32 | 3 << 21, 4 << 3, size, 127 | 1 << 31, 0, 0]
+        };
+        let sampler = |border: [u8; 4]| {
+            let [r, g, b, a] = border.map(wide);
+            [3 | 3 << 3 | 3 << 6, 1 | 1 << 4 | 2 << 6, 0, 0, r, g, b, a]
+        };
+        (0..4).for_each(|block| state.map(block, Some(POOL + block * BLOCK)));
+        (0..3).for_each(|index| entry(bench, index as u64, texture(index), true));
+        (0..2).for_each(|index| entry(bench, 0x80 + index, sampler([0; 4]), true));
+        for step in 0..600 {
+            let (block, by_guest) = (random.next(5) as usize, random.next(2) == 0);
+            let at = PAddr(POOL + block as u64 * BLOCK);
+            match random.next(9) {
+                0 | 1 => {
+                    memory[block] = any(&mut random);
+                    let bytes = memory[block].repeat(TEXELS);
+                    if by_guest {
+                        // What only an image has is stored over what the guest writes before that.
+                        bench.renderer.flush(at, BLOCK);
+                        bench.guest.copy_in(at, &bytes);
+                        bench.renderer.invalidate(at, BLOCK);
+                    } else {
+                        bench.renderer.inline_write(at, &bytes);
+                    }
+                }
+                2 | 3 => {
+                    memory[block] = any(&mut random);
+                    let mut other = State::new();
+                    other.colour(0, at.0, 0xd5, [128, 128, 1], false);
+                    other.set(0x10f8, 1 << 4).set(0xd6c, 128 << 16).set(0xd70, 128 << 16);
+                    other.values(memory[block].map(wide));
+                    let clear = Clear { flags: flags(0xf, 0, 0), layers: 1 };
+                    bench.renderer.clear(&mut other, &clear);
+                }
+                4 => {
+                    let to = random.next(4) as usize;
+                    mapped[to] = block;
+                    state.map(to as u64, Some(at.0));
+                }
+                5 => {
+                    let (index, to) = (random.next(3) as usize, random.next(4) as usize);
+                    textures[index] = to;
+                    entry(bench, index as u64, texture(to), by_guest);
+                }
+                // Entries that nothing uses, in the pages of both tables.
+                6 => entry(bench, 7 + u64::from(random.next(2)) * 0x80, [step; 8], by_guest),
+                7 => {
+                    let index = random.next(2) as usize;
+                    borders[index] = any(&mut random);
+                    entry(bench, 0x80 + index as u64, sampler(borders[index]), by_guest);
+                }
+                _ => {
+                    (0..2).for_each(|_| bench.renderer.present(&[], &[], &|_| None));
+                    lock(&bench.renderer.inner).run("room", |inner| inner.collect(true));
+                }
+            }
+            for _ in 0..1 + random.next(3) {
+                let (index, through) = (random.next(3) as usize, random.next(2) as usize);
+                let is_outside = random.next(4) == 0;
+                let mut data = bytes_of(&[if is_outside { -0.5 } else { 0.5 }, 0.5, 0.0]);
+                data.extend((index as u32 | (through as u32) << 20).to_le_bytes());
+                bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &data);
+                let kind = DrawKind::Array { first: 0, count: 4 };
+                let draw = Draw {
+                    kind,
+                    topology: 7,
+                    first_instance: 0,
+                    instances: 1,
+                    inline_indices: &[],
+                };
+                bench.renderer.draw(&mut state, &draw);
+                let wanted =
+                    if is_outside { borders[through] } else { memory[mapped[textures[index]]] };
+                let seen = bench.target(COLOURS, 0, COLOUR);
+                assert_eq!(seen[..4], wanted, "step {step}, texture {index}, sampler {through}");
+            }
+        }
+        let report = bench.renderer.report();
+        assert!(
+            report.left_out.is_empty() && report.empty.is_empty() && report.dropped > 20,
+            "{report:?}"
+        );
     });
 }

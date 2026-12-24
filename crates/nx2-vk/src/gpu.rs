@@ -359,6 +359,8 @@ pub struct Gpu {
     pub reduces: bool,
     /// For samplers with any border colour, when the card can.
     pub borders: Option<Borders>,
+    /// Behind a uniform buffer programs read zeros, from the next multiple of this on. `None` when the card does not promise it.
+    pub ends: Option<u64>,
     /// [`Options::exact_textures`].
     pub exact_textures: bool,
     has_budget: bool,
@@ -468,6 +470,7 @@ struct Card {
     sparse: Option<SparseLimits>,
     reduces: bool,
     borders: Option<Borders>,
+    ends: Option<u64>,
     meshes: Option<MeshLimits>,
     missing: Vec<String>,
 }
@@ -514,7 +517,7 @@ impl Card {
         let has_swizzle = has_border && has(ext::border_color_swizzle::NAME);
         let has_mesh = has(ext::mesh_shader::NAME);
         let (mut parts, mut reduces, mut borders) = (false, false, None);
-        let (mut can_mesh, mut has_addresses) = (false, false);
+        let (mut can_mesh, mut has_addresses, mut has_ends) = (false, false, false);
         if missing.is_empty() {
             let mut all = Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -544,6 +547,7 @@ impl Card {
             reduces = all.v12.sampler_filter_minmax != vk::FALSE;
             can_mesh = all.mesh.task_shader != vk::FALSE && all.mesh.mesh_shader != vk::FALSE;
             has_addresses = all.v12.buffer_device_address != vk::FALSE;
+            has_ends = all.robust.robust_buffer_access2 != vk::FALSE;
             borders = (all.border.custom_border_colors != vk::FALSE).then_some(Borders {
                 without_format: all.border.custom_border_color_without_format != vk::FALSE,
                 swizzles: all.border_swizzle.border_color_swizzle != vk::FALSE,
@@ -563,6 +567,15 @@ impl Card {
             // SAFETY: as above. The card has the extension whose structure is in the chain.
             unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
             borders.most = most.max_custom_border_color_samplers as usize;
+        }
+
+        let mut ends = None;
+        if has_ends {
+            let mut steps = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut steps);
+            // SAFETY: as above. The card has the extension whose structure is in the chain.
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+            ends = Some(steps.robust_uniform_buffer_access_size_alignment.max(1));
         }
 
         // What the console's 3D class allows.
@@ -648,6 +661,7 @@ impl Card {
             sparse,
             reduces,
             borders,
+            ends,
             meshes,
             missing,
         })
@@ -741,6 +755,7 @@ impl Gpu {
                     sparse: card.sparse,
                     reduces: card.reduces,
                     borders: card.borders,
+                    ends: card.ends,
                     exact_textures: options.exact_textures,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
@@ -843,6 +858,7 @@ impl Gpu {
         for (feature, _) in on.needed() {
             *feature = vk::TRUE;
         }
+        on.robust.robust_buffer_access2 = card.ends.is_some().into();
         if card.sparse.is_some() {
             Features::sparse(&mut on.core).into_iter().for_each(|feature| *feature = vk::TRUE);
         }

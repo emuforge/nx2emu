@@ -51,6 +51,9 @@ that touches several makes them one.
   the card's copy in order with the commands, and guest memory when they are done.
 - A target is loaded from guest memory when it is new, and again when its bytes were written by something else than a draw or
   a clear. A clear of all of it loads nothing. A picture that nothing was drawn to is loaded in the same way.
+- **Known limit:** when the guest's processor reads or writes the memory of a target before the target is stored, it gets the bytes
+  from before the drawing, and a store that comes later can undo its write. Bringing the drawing back first would let each such access
+  wait for the card.
 - The time in a report is taken when the card is done with the work before it, in nanoseconds. The unit is Lichii's reading.
 
 **Blocks.** Pixels lie in GOBs of 512 bytes, 8 rows of 64 bytes, and these in blocks (`tiles.rs`). From the top, the 9 bits
