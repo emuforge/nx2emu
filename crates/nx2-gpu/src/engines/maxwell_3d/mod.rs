@@ -680,7 +680,7 @@ impl Context<'_> {
 
     /// The part of `StateAccess::Rebind` for one channel.
     pub(crate) fn rebind_constant_buffers(&mut self) {
-        let stages = self.channel.engines.maxwell_3d.state.shader_stages.clone();
+        let stages = self.channel.engines.maxwell_3d.state.shader_stages;
         self.with_renderer(Class::Threed, |renderer, state| {
             for (stage, info) in stages.iter().enumerate() {
                 for (slot, buffer) in info.const_buffers.iter().enumerate() {
