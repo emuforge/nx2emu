@@ -475,7 +475,7 @@ impl Interface for AudioClient {
     const CMIF: &'static [Command<Self>] = &[
         named(0, "GetAudioInManager"),
         named(1, "GetAudioOutManager (guessed)"),
-        guess(2, "GetAudioRendererManager (guessed)", 4, 0, Self::renderers),
+        guess(2, "GetAudioRendererManager (guessed)", 0, 0, Self::renderers),
     ];
 }
 
@@ -824,7 +824,7 @@ mod tests {
         let mut kernel = FakeKernel::new();
         let refresh = Arc::new(Refresh::default());
         let mut client = Probe::new(AudioClient(Sound::new(refresh.clone())));
-        let mut manager: Probe<RendererManager> = client.opens(&mut kernel, 2, &[0; 4]);
+        let mut manager: Probe<RendererManager> = client.opens(&mut kernel, 2, &[]);
         let size = manager.call(&mut kernel, 1, &shape(b'@')).data;
         assert_eq!(long(&size, 0), 0x1000);
         let memory = kernel.game_memory(0x1000);

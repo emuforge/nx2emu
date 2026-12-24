@@ -756,7 +756,7 @@ None: 1 ActivateDebugPad, 21 ActivateMouse, 26 ActivateDebugMouse, 31 ActivateKe
 
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
-| 2 | GetAudioRendererManager (guessed) | 4 | 0 | guess |
+| 2 | GetAudioRendererManager (guessed) | 0 | 0 | guess |
 
 None: 0 GetAudioInManager, 1 GetAudioOutManager (guessed).
 
