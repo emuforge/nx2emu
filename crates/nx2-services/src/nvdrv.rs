@@ -704,6 +704,7 @@ mod tests {
         ok(send(d, kernel, (3, 0x4008_4714), &[5, 6], 0));
         assert_eq!(ok(send(d, kernel, (3, 0x8008_4715), &[0; 2], 0)), [5, 6]);
         ok(send(d, kernel, (3, 0x4004_4803), &[1000], 0));
+        assert_eq!(ok(send(d, kernel, (3, 0x8080_4816), &[7; 32], 0)), [0; 32]);
         ok(send(d, kernel, (2, 0xc004_5408), &[1], 0));
         ok(send(d, kernel, (3, 0xc010_480b), &[0, 0x21, 2, 0], 0));
 
