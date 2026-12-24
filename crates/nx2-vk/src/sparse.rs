@@ -300,8 +300,8 @@ impl Grid {
         let it = all.iter().find(has_colour)?;
         let size = it.format_properties.image_granularity;
         let side = format::block(shape.format);
-        let row = size.width / side * format::pixel_bytes(shape.format, COLOUR);
-        let rows = size.height / side;
+        let row = size.width / side[0] * format::pixel_bytes(shape.format, COLOUR);
+        let rows = size.height / side[1];
         let single = vk::SparseImageFormatFlags::SINGLE_MIPTAIL;
         let is_single = it.format_properties.flags.contains(single);
         let fits = u64::from(row) * u64::from(rows) == needs.alignment
@@ -447,7 +447,7 @@ fn copy(shape: &Shape, layer: u32, level: u32, rect: &Rect, offset: u64) -> vk::
     let side = format::block(shape.format);
     let bytes = format::pixel_bytes(shape.format, COLOUR);
     let [width, height, _] = shape.level(level);
-    let (x, y) = (rect.x.start / bytes * side, rect.y.start * side);
+    let (x, y) = (rect.x.start / bytes * side[0], rect.y.start * side[1]);
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
         .image_subresource(
@@ -459,8 +459,8 @@ fn copy(shape: &Shape, layer: u32, level: u32, rect: &Rect, offset: u64) -> vk::
         )
         .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
         .image_extent(vk::Extent3D {
-            width: (rect.x.end / bytes * side).min(width) - x,
-            height: (rect.y.end * side).min(height) - y,
+            width: (rect.x.end / bytes * side[0]).min(width) - x,
+            height: (rect.y.end * side[1]).min(height) - y,
             depth: 1,
         })
 }
@@ -523,7 +523,7 @@ impl Sparse {
             .base_mip_level(block.level)
             .level_count(if block.level < grid.tail { 1 } else { vk::REMAINING_MIP_LEVELS })
             .layer_count(1)];
-        if format::block(shape.format) == 1 {
+        if format::block(shape.format) == [1, 1] {
             let zero = vk::ClearColorValue::default();
             // SAFETY: the image lives until the commands are done, was made to be copied to, and is in this layout.
             unsafe {
