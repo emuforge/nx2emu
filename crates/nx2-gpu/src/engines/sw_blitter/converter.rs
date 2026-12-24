@@ -375,6 +375,6 @@ mod tests {
         assert_eq!(bytes_per_pixel(RenderTargetFormat::R5G6B5_UNORM), Some(2));
         assert_eq!(bytes_per_pixel(RenderTargetFormat::B10G11R11_FLOAT), Some(4));
         assert_eq!(bytes_per_pixel(RenderTargetFormat::R32G32B32X32_FLOAT), Some(16));
-        assert_eq!(bytes_per_pixel(RenderTargetFormat(1)), None);
+        assert_eq!(bytes_per_pixel(RenderTargetFormat(1)), Option::None);
     }
 }
