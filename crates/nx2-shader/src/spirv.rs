@@ -265,18 +265,25 @@ pub struct Kinds {
     targets: BTreeMap<u8, TexelKind>,
     /// Locations that a mesh program writes for whole primitives.
     of_primitives: BTreeSet<u8>,
-    /// Places of components that a pixel program reads and nothing writes.
+    /// Places of components that a program reads and nothing writes.
     unwritten: BTreeSet<u8>,
+    /// Depth and stencil are tested before a pixel program runs.
+    tests_early: bool,
 }
 
 impl Kinds {
     /// Asks for those that a program uses.
     pub fn of(stage: Stage, program: &Program, environment: &mut dyn Environment) -> Self {
-        let mut kinds = Self::default();
+        let tests_early = stage == Stage::Fragment && environment.tests_early();
+        let mut kinds = Self { tests_early, ..Self::default() };
         for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
             match program.op(value) {
                 Op::Attribute { place: place @ 32..160, .. } if stage == Stage::Vertex => {
                     let location = (place - 32) / 4;
+                    if !environment.has_attribute(location.into()) {
+                        kinds.unwritten.insert(place);
+                        continue;
+                    }
                     let ask = || environment.attribute(location.into());
                     kinds.attributes.entry(location).or_insert_with(ask);
                 }
@@ -774,6 +781,9 @@ impl Writer<'_> {
         }
         if depth {
             modes.push(vec![12]);
+        }
+        if self.kinds.tests_early {
+            modes.push(vec![9]);
         }
         for mode in modes {
             let mut words = vec![self.main];
