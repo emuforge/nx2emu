@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pixels with 8 bits for each part as blocks of BC7, in mode 6 only: two ends with 7 bits for each part and one more that the
+// parts of an end share, and 16 steps between them. The format is in the Khronos Data Format Specification.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Constants {
+    uvec2 size;
+    // The first pixel, and the first block in halves of blocks.
+    uint from;
+    uint to;
+};
+
+layout(binding = 0, std430) readonly restrict buffer Pixels {
+    uint pixels[];
+};
+
+layout(binding = 1, std430) writeonly restrict buffer Blocks {
+    uvec2 blocks[];
+};
+
+// In 64ths, how much of the second end a step has.
+const float STEPS[16] = float[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
+
+vec4 texels[16];
+
+struct Try {
+    // The ends with 8 bits for each part. The lowest bit is the same in all parts of an end.
+    uvec4 ends[2];
+    uint steps[16];
+    float error;
+};
+
+// The nearest end that can be written. Where all texels have the same first or last alpha, it stays exact.
+uvec4 quantized(vec4 end, vec4 low, vec4 high) {
+    end = clamp(end, 0.0, 255.0);
+    uvec4 best = uvec4(0u);
+    float least = 1e30;
+    for (uint bit = 0u; bit < 2u; ++bit) {
+        if (low.a == 255.0 && bit == 0u || high.a == 0.0 && bit == 1u) {
+            continue;
+        }
+        const uvec4 value = uvec4(clamp(round((end - float(bit)) / 2.0), 0.0, 127.0)) * 2u + bit;
+        const vec4 off = vec4(value) - end;
+        const float error = dot(off, off);
+        if (error < least) {
+            least = error;
+            best = value;
+        }
+    }
+    return best;
+}
+
+// Quantizes two ends, and takes the nearest step for each texel.
+Try with_ends(vec4 first, vec4 second, vec4 low, vec4 high) {
+    Try made;
+    made.ends[0] = quantized(first, low, high);
+    made.ends[1] = quantized(second, low, high);
+    made.error = 0.0;
+    const vec4 start = vec4(made.ends[0]);
+    const vec4 line = vec4(made.ends[1]) - start;
+    const float square = dot(line, line);
+    for (int i = 0; i < 16; ++i) {
+        const float along = square == 0.0 ? 0.0 : dot(texels[i] - start, line) / square;
+        const uint step = uint(round(clamp(along, 0.0, 1.0) * 15.0));
+        made.steps[i] = step;
+        const vec4 off = floor(start + line * STEPS[step] / 64.0 + 0.5) - texels[i];
+        made.error += dot(off, off);
+    }
+    return made;
+}
+
+// The ends that fit the steps best, by least squares.
+Try refined(Try old, vec4 low, vec4 high) {
+    float aa = 0.0, ab = 0.0, bb = 0.0;
+    vec4 a = vec4(0.0), b = vec4(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const float second = STEPS[old.steps[i]] / 64.0;
+        const float first = 1.0 - second;
+        aa += first * first;
+        ab += first * second;
+        bb += second * second;
+        a += first * texels[i];
+        b += second * texels[i];
+    }
+    const float whole = aa * bb - ab * ab;
+    if (abs(whole) < 1e-4) {
+        return old;
+    }
+    const Try new = with_ends((a * bb - b * ab) / whole, (b * aa - a * ab) / whole, low, high);
+    return new.error < old.error ? new : old;
+}
+
+Try encode() {
+    vec4 low = vec4(255.0), high = vec4(0.0), mean = vec4(0.0);
+    for (int i = 0; i < 16; ++i) {
+        low = min(low, texels[i]);
+        high = max(high, texels[i]);
+        mean += texels[i] / 16.0;
+    }
+    if (low == high) {
+        return with_ends(low, low, low, high);
+    }
+    // The direction in which the texels lie furthest apart, by a few products with their covariance.
+    mat4 covariance = mat4(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const vec4 off = texels[i] - mean;
+        covariance += outerProduct(off, off);
+    }
+    vec4 line = covariance[0];
+    for (int part = 1; part < 4; ++part) {
+        if (dot(covariance[part], covariance[part]) > dot(line, line)) {
+            line = covariance[part];
+        }
+    }
+    for (int round = 0; round < 6; ++round) {
+        line = covariance * line;
+        line /= max(max(abs(line.r), abs(line.g)), max(max(abs(line.b), abs(line.a)), 1e-20));
+    }
+    line = normalize(line);
+    float first = 1e30, last = -1e30;
+    for (int i = 0; i < 16; ++i) {
+        const float along = dot(texels[i] - mean, line);
+        first = min(first, along);
+        last = max(last, along);
+    }
+    Try best = with_ends(mean + line * first, mean + line * last, low, high);
+    best = refined(best, low, high);
+    return refined(best, low, high);
+}
+
+uint bits[4];
+
+void put(inout uint at, uint value, uint count) {
+    bits[at / 32u] |= value << (at % 32u);
+    if (at % 32u + count > 32u) {
+        bits[at / 32u + 1u] |= value >> (32u - at % 32u);
+    }
+    at += count;
+}
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    const uvec2 count = (size + 3u) / 4u;
+    if (id.x >= count.x || id.y >= count.y) {
+        return;
+    }
+    for (uint i = 0u; i < 16u; ++i) {
+        // Blocks at the edges repeat the last pixels, so that nothing else widens their colours.
+        const uvec2 at = min(id * 4u + uvec2(i % 4u, i / 4u), size - 1u);
+        texels[i] = round(unpackUnorm4x8(pixels[from + at.y * size.x + at.x]) * 255.0);
+    }
+    Try made = encode();
+    // The first step is written without its highest bit, which has to be 0.
+    if (made.steps[0] >= 8u) {
+        const uvec4 end = made.ends[0];
+        made.ends[0] = made.ends[1];
+        made.ends[1] = end;
+        for (int i = 0; i < 16; ++i) {
+            made.steps[i] = 15u - made.steps[i];
+        }
+    }
+    bits = uint[](0u, 0u, 0u, 0u);
+    uint at = 0u;
+    put(at, 1u << 6u, 7u);
+    for (int part = 0; part < 4; ++part) {
+        put(at, made.ends[0][part] >> 1u, 7u);
+        put(at, made.ends[1][part] >> 1u, 7u);
+    }
+    put(at, made.ends[0].r & 1u, 1u);
+    put(at, made.ends[1].r & 1u, 1u);
+    for (uint i = 0u; i < 16u; ++i) {
+        put(at, made.steps[i], i == 0u ? 3u : 4u);
+    }
+    const uint block = to + (id.y * count.x + id.x) * 2u;
+    blocks[block] = uvec2(bits[0], bits[1]);
+    blocks[block + 1u] = uvec2(bits[2], bits[3]);
+}

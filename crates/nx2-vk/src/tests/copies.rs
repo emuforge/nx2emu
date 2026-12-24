@@ -280,6 +280,7 @@ fn what_was_drawn_is_copied_on_the_card_also_into_a_level_of_an_array() {
             tiles: Tiles { height: 2, ..Tiles::default() },
             low_stencil: false,
             is_exact: true,
+            keeps_pixels: false,
         };
         let array = {
             let mut inner = lock(&bench.renderer.inner);
@@ -370,6 +371,7 @@ fn an_image_is_the_same_when_the_card_loads_it_as_when_the_processor_does() {
                 tiles,
                 low_stencil: false,
                 is_exact: true,
+                keeps_pixels: false,
             };
             let load = |bench: &Bench| {
                 let bytes = shape.bytes();

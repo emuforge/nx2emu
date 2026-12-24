@@ -2,8 +2,9 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::{ext, khr, vk};
 use nx2_shader::HostProfile;
@@ -147,6 +148,9 @@ pub struct Options {
     pub card: Option<String>,
     /// Khronos' validation layer checks each call. It is slow, and it has to be installed.
     pub validation: bool,
+    /// Textures that the card cannot read keep the exact colours of their pixels, whatever memory that takes. For comparing
+    /// pictures.
+    pub exact_textures: bool,
 }
 
 /// What went wrong.
@@ -176,7 +180,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoVulkan(why) => write!(f, "Vulkan cannot be loaded: {why}"),
+            Self::NoVulkan(why) => write!(f, "there is no Vulkan, which nx2emu draws with: {why}"),
             Self::NoValidation => {
                 write!(
                     f,
@@ -268,6 +272,34 @@ pub struct MeshLimits {
     pub loses_points: bool,
 }
 
+/// Programs that the driver compiles or that are translated for it, for whoever shows that there is work.
+#[derive(Default)]
+pub struct Making {
+    done: AtomicU64,
+    since: Mutex<Option<Instant>>,
+}
+
+impl Making {
+    /// One is made until the result is dropped.
+    pub fn begin(&self) -> impl Drop + '_ {
+        struct End<'a>(&'a Making);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.done.fetch_add(1, Ordering::Relaxed);
+                *self.0.since.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+        *self.since.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        End(self)
+    }
+
+    /// How many were made, and for how long the one that is made now is in work.
+    pub fn now(&self) -> (u64, Option<Duration>) {
+        let since = *self.since.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.done.load(Ordering::Relaxed), since.map(|since| since.elapsed()))
+    }
+}
+
 /// The card, open for use.
 pub struct Gpu {
     pub device: ash::Device,
@@ -293,6 +325,8 @@ pub struct Gpu {
     pub reduces: bool,
     /// For samplers with any border colour, when the card can.
     pub borders: Option<Borders>,
+    /// [`Options::exact_textures`].
+    pub exact_textures: bool,
     has_budget: bool,
     physical: vk::PhysicalDevice,
     instance: ash::Instance,
@@ -301,6 +335,7 @@ pub struct Gpu {
     pub messages: Arc<Messages>,
     /// Why the card is not used any more.
     failure: OnceLock<Error>,
+    pub making: Making,
     _entry: ash::Entry,
 }
 
@@ -642,7 +677,12 @@ impl Gpu {
             info = info.push_next(&mut features);
         }
         // SAFETY: the names are texts of the program, and the layer was found above.
-        let instance = unsafe { entry.create_instance(&info, None) }.named("vkCreateInstance")?;
+        let instance = match unsafe { entry.create_instance(&info, None) } {
+            Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) => {
+                return Err(Error::NoVulkan("no driver for a graphics card is installed".into()));
+            }
+            made => made.named("vkCreateInstance")?,
+        };
         let mut opening = Opening { instance, debug: None, messages: Arc::default() };
         match Self::with_instance(&entry, &mut opening, options) {
             Ok((card, device, family)) => {
@@ -663,6 +703,7 @@ impl Gpu {
                     sparse: card.sparse,
                     reduces: card.reduces,
                     borders: card.borders,
+                    exact_textures: options.exact_textures,
                     dynamic: ext::extended_dynamic_state3::Device::new(&opening.instance, &device),
                     input: ext::vertex_input_dynamic_state::Device::new(&opening.instance, &device),
                     meshes: card.meshes.map(|limits| {
@@ -682,6 +723,7 @@ impl Gpu {
                     debug: opening.debug,
                     messages: opening.messages,
                     failure: OnceLock::new(),
+                    making: Making::default(),
                     _entry: entry,
                 })
             }

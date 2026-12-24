@@ -12,6 +12,7 @@ publish.workspace = true
 nx2-core = { path = "../../crates/nx2-core" }
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
 forge-app = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
+forge-menu = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
 
 [lints]
 workspace = true

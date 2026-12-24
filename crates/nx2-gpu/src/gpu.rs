@@ -5,18 +5,20 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::{AddAssign, Range, Sub};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 
 use nx2_types::{Fence, GpuVa};
 
+use crate::behind::{self, Payload};
 use crate::classes::{Class, METHODS};
 use crate::counters::Counters;
 use crate::mme::{self, CODE_WORDS, DATA_WORDS};
 use crate::port::{SYNCPOINTS, Syncpoints};
 use crate::pushbuffer::{Entry, Method, Parser, Step};
-use crate::qmd::{self, Launches, Release, reduce};
+use crate::qmd;
 use crate::queued::Queue;
-use crate::renderer::{Clear, Copy2d, Dirty, Draw, DrawKind, IndexFormat, Query, QueryKind};
+use crate::renderer::{Clear, Copy2d, Dirty, Draw, DrawKind, IndexFormat, QueryKind};
 use crate::space::{Memory, SYNCPOINT_PAGE, Space};
 use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State, groups};
 use crate::trace::{Submit, words};
@@ -365,8 +367,6 @@ pub struct Shared {
     pub syncpoints: Arc<dyn Syncpoints>,
     /// What draws.
     pub renderer: Queue,
-    /// Compute launches.
-    pub launches: Launches,
     /// How much was done.
     pub counts: Counts,
     /// What was not understood, and how often.
@@ -384,6 +384,8 @@ pub struct Shared {
     busy: bool,
     /// And it was told to start it.
     sent: bool,
+    /// Set by whoever wants no more work to be begun: [`Gpu::run`] comes back soon then.
+    pub(crate) ending: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -401,30 +403,44 @@ impl Shared {
         }
     }
 
+    /// Reads memory as it is, whatever the renderer still has to do.
+    fn read_now(&self, space: u32, at: u64, out: &mut [u8]) -> bool {
+        let Some(space) = self.spaces.get(&space) else { return false };
+        self.memory.read(space, GpuVa(at), out) | self.syncpoint_values(space, at, out)
+    }
+
+    fn syncpoint_values(&self, space: &Space, at: u64, out: &mut [u8]) -> bool {
+        let page = space.syncpoints();
+        page.is_some_and(|page| fill(page, at, out, |id| self.syncpoints.value(id)))
+    }
+
     /// Reads memory once the renderer's work before is in it.
     fn read(&mut self, space: u32, at: u64, out: &mut [u8]) -> bool {
-        let Some(space) = self.spaces.get(&space) else { return false };
-        let mut is_mapped = self.memory.read(space, GpuVa(at), out);
-        if self.busy {
-            let size = out.len();
-            let latest = |place, part: Range<usize>| {
-                let out = &mut out[part];
-                if !self.renderer.latest(place, out) {
-                    self.renderer.flush(place, out.len() as u64);
-                    self.memory.physical.copy_out(place, out);
-                }
-            };
-            self.memory.parts(space, GpuVa(at), size, latest);
-        }
-        if let Some(page) = space.syncpoints() {
-            is_mapped |= fill(page, at, out, |id| self.syncpoints.value(id));
-        }
-        is_mapped
+        let is_mapped = self.read_now(space, at, out);
+        let Some(space) = self.spaces.get(&space).filter(|_| self.busy) else { return is_mapped };
+        let size = out.len();
+        self.memory.parts(space, GpuVa(at), size, |place, part: Range<usize>| {
+            let out = &mut out[part];
+            if !self.renderer.latest(place, out) {
+                self.renderer.flush(place, out.len() as u64);
+                self.memory.physical.copy_out(place, out);
+            }
+        });
+        self.syncpoint_values(space, at, out) | is_mapped
     }
 
     fn read_words(&mut self, space: u32, at: u64, count: usize) -> Option<Vec<u32>> {
         let mut bytes = vec![0; count * 4];
         self.read(space, at, &mut bytes).then(|| words(&bytes))
+    }
+
+    /// Reads a command list. One that does not wait for the engines is read as it is.
+    fn read_list(&mut self, space: u32, at: u64, count: usize, waits: bool) -> Option<Vec<u32>> {
+        if waits {
+            return self.read_words(space, at, count);
+        }
+        let mut bytes = vec![0; count * 4];
+        self.read_now(space, at, &mut bytes).then(|| words(&bytes))
     }
 
     /// Writes in order with the renderer's work.
@@ -459,8 +475,7 @@ impl Shared {
     }
 
     fn unmapped(&mut self, at: u64, who: &str) {
-        let place = if at == 0 { "to address 0" } else { "where nothing is mapped" };
-        self.unknown(format!("{who} writes {place}"));
+        self.unknown(behind::unmapped(at, who));
     }
 
     /// Writes a payload of one, two or four words once the work before it is done. Four are the payload and the time.
@@ -468,19 +483,14 @@ impl Shared {
         &mut self,
         space: u32,
         at: u64,
-        payload: u64,
+        value: u64,
         size: usize,
         reduction: Option<(u32, bool)>,
-        who: &str,
+        who: &'static str,
     ) {
-        let wide = size == 2;
-        let mut payload = payload;
-        if let Some((way, signed)) = reduction {
-            let mut old = [0; 8];
-            self.read(space, at, &mut old[..if wide { 8 } else { 4 }]);
-            payload = reduce(way, signed, u64::from_le_bytes(old), payload, wide);
-        }
-        self.query(space, at, QueryKind::Payload, payload, size, who);
+        (self.busy, self.sent) = (true, false);
+        let payload = Payload { at, value, size, reduction, who };
+        self.renderer.release(&self.memory, (space, self.spaces.get(&space)), payload);
     }
 
     fn query(
@@ -494,17 +504,26 @@ impl Shared {
     ) {
         self.counts.releases += 1;
         (self.busy, self.sent) = (true, false);
-        let place = self.spaces.get(&space).and_then(|space| self.memory.find(space, GpuVa(at)));
-        match place {
-            Some((Some(address), left, _)) if left >= size as u64 * 4 => {
-                let (timestamp, size) = (size == 4, if size == 1 { 4 } else { 8 });
-                self.renderer.query(&Query { kind, address, payload, timestamp, size });
+        match behind::place(&self.memory, self.spaces.get(&space), at, size, who) {
+            Ok(Some(address)) => {
+                self.renderer.query(&behind::query(address, kind, payload, size));
             }
-            // Writes to a sparse range go nowhere.
-            Some((None, ..)) => {}
-            Some(_) => self.unknown(format!("{who} lies across two mappings")),
-            None => self.unmapped(at, who),
+            Ok(None) => {}
+            Err(why) => self.unknown(why),
         }
+    }
+
+    /// Has the renderer do all work so far, and takes over what its side has to say.
+    pub(crate) fn catch_up(&mut self) {
+        self.renderer.catch_up();
+        self.take_notes();
+    }
+
+    /// Takes over what the renderer's side has to say.
+    fn take_notes(&mut self) {
+        let notes = self.renderer.notes();
+        self.counts += notes.counts;
+        notes.unknown.into_iter().for_each(|what| self.unknown(what));
     }
 
     fn increment(&mut self, id: u32) {
@@ -539,6 +558,7 @@ impl Shared {
         self.renderer.submit();
         // An error means that the renderer has dropped the call, and nothing more will come.
         let _ = wait.recv();
+        self.take_notes();
         true
     }
 }
@@ -573,7 +593,6 @@ impl Gpu {
             spaces: BTreeMap::new(),
             syncpoints,
             renderer,
-            launches: Launches::default(),
             counts: Counts::default(),
             unknown: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -583,6 +602,7 @@ impl Gpu {
             groups: groups(),
             busy: false,
             sent: false,
+            ending: Arc::default(),
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -623,7 +643,7 @@ impl Gpu {
             for channel in self.channels.values_mut() {
                 moved |= Context { shared: &mut self.shared, channel }.run();
             }
-            if self.shared.stopped.is_some() {
+            if self.shared.stopped.is_some() || self.shared.ending.load(Ordering::Relaxed) {
                 break;
             }
             // What a channel waits for can be in the renderer's work.
@@ -633,6 +653,7 @@ impl Gpu {
             }
         }
         self.shared.submit();
+        self.shared.take_notes();
     }
 
     /// Puts a part of a recorded state back. The kinds and their contents are Lichii's (`docs/hw/graphics.md`).
@@ -729,7 +750,7 @@ impl Gpu {
                 }
                 for state in data.as_chunks::<20>().0 {
                     let all = words(state);
-                    self.shared.launches.states.insert(
+                    self.shared.renderer.restore(
                         u64::from(all[1]) << 32 | u64::from(all[0]),
                         qmd::State {
                             dependencies: all[2] as i32,
@@ -768,19 +789,30 @@ impl Context<'_> {
             Hold::Memory { at, how, payload, wide } => {
                 let mut bytes = [0; 8];
                 let size = if wide { 8 } else { 4 };
-                if !self.shared.read(self.channel.space, at, &mut bytes[..size]) {
+                let is_met = |bytes: [u8; 8]| {
+                    let now = u64::from_le_bytes(bytes);
+                    let ahead = now.wrapping_sub(payload);
+                    match how {
+                        0 => now == payload,
+                        2 => now >= payload,
+                        3 if wide => ahead.cast_signed() >= 0,
+                        3 => (ahead as u32).cast_signed() >= 0,
+                        4 => now & payload != 0,
+                        _ => now & payload != payload,
+                    }
+                };
+                // A value that only goes up and is there already stays reached, whatever the renderer still has to do.
+                let space = self.channel.space;
+                if matches!(how, 2 | 3)
+                    && self.shared.read_now(space, at, &mut bytes[..size])
+                    && is_met(bytes)
+                {
+                    return true;
+                }
+                if !self.shared.read(space, at, &mut bytes[..size]) {
                     self.shared.unknown("a channel waits where nothing is mapped".into());
                 }
-                let now = u64::from_le_bytes(bytes);
-                let ahead = now.wrapping_sub(payload);
-                match how {
-                    0 => now == payload,
-                    2 => now >= payload,
-                    3 if wide => ahead.cast_signed() >= 0,
-                    3 => (ahead as u32).cast_signed() >= 0,
-                    4 => now & payload != 0,
-                    _ => now & payload != payload,
-                }
+                is_met(bytes)
             }
         }
     }
@@ -837,6 +869,9 @@ impl Context<'_> {
         let behind = channel.entry.map(|entry| entry + channel.words.len() as u64 * 4);
         (channel.at, channel.entry) = (0, None);
         channel.words.clear();
+        if self.shared.ending.load(Ordering::Relaxed) {
+            return false;
+        }
         let Some(queued) = channel.queue.front_mut() else { return false };
         if let Some(Fence { id, value }) = queued.wait.pop() {
             channel.hold = Some(Hold::Syncpoint { id, value });
@@ -876,7 +911,9 @@ impl Context<'_> {
         });
         if let Some(words) = copied {
             channel.words.extend_from_slice(words);
-        } else if let Some(words) = self.shared.read_words(channel.space, entry.address(), size) {
+        } else if let Some(words) =
+            self.shared.read_list(channel.space, entry.address(), size, entry.waits())
+        {
             channel.words = words;
         } else {
             self.shared.unknown("a command list where nothing is mapped".into());
@@ -911,21 +948,16 @@ impl Context<'_> {
     }
 
     /// Calls the renderer with the state of an engine.
-    fn render<R>(
-        &mut self,
-        class: Class,
-        qmd: Option<&qmd::Words>,
-        f: impl FnOnce(&mut Queue, &mut State<'_>) -> R,
-    ) -> R {
+    fn render<R>(&mut self, class: Class, f: impl FnOnce(&mut Queue, &mut State<'_>) -> R) -> R {
         let Self { shared, channel } = self;
         (shared.busy, shared.sent) = (true, false);
         let mut all = Dirty::ALL;
         let mut state = State {
             registers: &channel.registers[class as usize],
             dirty: if class == Class::Threed { &mut channel.dirty } else { &mut all },
-            bound: match (class, qmd) {
-                (Class::Threed, _) => Bound::Threed(&channel.constants),
-                (_, Some(qmd)) => Bound::Compute(qmd),
+            // A launch has its constant buffers with it.
+            bound: match class {
+                Class::Threed => Bound::Threed(&channel.constants),
                 _ => Bound::None,
             },
             number: channel.space,
@@ -947,7 +979,7 @@ impl Context<'_> {
         let inline_indices =
             if matches!(kind, DrawKind::Inline { .. }) { &indices[..] } else { &[] };
         let draw = Draw { kind, topology, first_instance, instances, inline_indices };
-        self.render(Class::Threed, None, |renderer, state| renderer.draw(state, &draw));
+        self.render(Class::Threed, |renderer, state| renderer.draw(state, &draw));
     }
 
     fn wait_for_idle(&mut self) {
@@ -1109,7 +1141,7 @@ impl Context<'_> {
                 let blit = |renderer: &mut Queue, state: &mut State<'_>| {
                     renderer.copy(state, Copy2d::Blit)
                 };
-                if !self.render(class, None, blit) {
+                if !self.render(class, blit) {
                     self.shared.missing("2D blits that the renderer does not do");
                 }
             }
@@ -1496,7 +1528,7 @@ impl Context<'_> {
                 self.shared.counts.clears += 1;
                 if self.on() {
                     let clear = Clear { flags: value, layers: 1 };
-                    self.render(class, None, |renderer, state| renderer.clear(state, &clear));
+                    self.render(class, |renderer, state| renderer.clear(state, &clear));
                 }
             }
             0x54c => match counter(value & 31) {
@@ -1566,9 +1598,7 @@ impl Context<'_> {
     }
 
     fn signal(&mut self, at: u64, argument: u32) {
-        let mut launches = std::mem::take(&mut self.shared.launches);
-        launches.signal(at, argument, &mut Compute { context: self });
-        self.shared.launches = launches;
+        self.render(Class::Compute, |renderer, state| renderer.signal(state, at, argument));
     }
 
     fn copy(&mut self, value: u32) {
@@ -1579,7 +1609,7 @@ impl Context<'_> {
             let linear = value >> 7 & 3 == 3 && value >> 10 & 1 == 0;
             let copy =
                 |renderer: &mut Queue, state: &mut State<'_>| renderer.copy(state, Copy2d::Copy);
-            let done = self.render(class, None, copy);
+            let done = self.render(class, copy);
             let lines = if value >> 9 & 1 == 1 { self.register(class, 0x107) } else { 1 };
             let from = self.address(class, 0x100, 0x101);
             let to = self.address(class, 0x102, 0x103);
@@ -1682,43 +1712,6 @@ impl mme::Host for Macro<'_, '_> {
     }
 }
 
-/// What a compute launch reaches.
-struct Compute<'a, 'b> {
-    context: &'a mut Context<'b>,
-}
-
-impl qmd::Host for Compute<'_, '_> {
-    fn read(&mut self, address: u64) -> Option<qmd::Words> {
-        let words = self.context.shared.read_words(self.context.channel.space, address, 64)?;
-        words.try_into().ok()
-    }
-    fn launch(&mut self, words: &qmd::Words, work: bool) {
-        if !work {
-            self.context.shared.counts.empty += 1;
-            return;
-        }
-        self.context.shared.counts.dispatches += 1;
-        self.context.render(Class::Compute, Some(words), |renderer, state| {
-            renderer.dispatch(state, words);
-        });
-    }
-    fn release(&mut self, it: Release) {
-        let size = if it.long { 4 } else { 1 };
-        let space = self.context.channel.space;
-        self.context.shared.release(
-            space,
-            it.address,
-            it.payload.into(),
-            size,
-            it.reduction,
-            "a compute launch's release",
-        );
-    }
-    fn unknown(&mut self, what: String) {
-        self.context.shared.unknown(what);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1726,7 +1719,7 @@ mod tests {
     use nx2_mem::PhysicalMemory;
     use nx2_types::PAddr;
 
-    use crate::renderer::{Dispatch, EngineState, Renderer};
+    use crate::renderer::{Dispatch, EngineState, Query, Renderer};
 
     use super::*;
     use crate::mme::tests::{IDLE, Make};

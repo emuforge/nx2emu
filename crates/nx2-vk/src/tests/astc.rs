@@ -116,7 +116,8 @@ fn random_blocks_become_what_another_decoder_makes_of_them() {
     const IMAGE: u64 = 0x80_0000;
     // One GOB high, so that each GOB is 4 x 8 blocks of the format.
     let (wide, tall) = (128, 128);
-    each_card(&[], |bench| {
+    let exact = Options { exact_textures: true, ..Options::default() };
+    each_card_with(&exact, &[], |bench| {
         let mut state = drawing(&bench.guest);
         tables(&mut state);
         let mut random = Random(23);
@@ -224,11 +225,9 @@ fn an_image_with_holes_can_have_blocks_too() {
                 there.map_or([0; 4], |to| colours[((to + at % BLOCK - POOL) / 16) as usize]);
             let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
             let pixel = seen(bench, &mut state, header, NEAREST, place);
-            // BC3 has 5, 6 and 5 bits for a colour, and 8 for the rest.
-            let off = [0, 1, 2, 3].map(|part| pixel[part].abs_diff(wanted[part]));
-            let most = [5, 3, 5, 0];
+            // The lowest bit of all four parts is the same in BC7.
             assert!(
-                (0..4).all(|i| off[i] <= most[i]),
+                (0..4).all(|part| pixel[part].abs_diff(wanted[part]) <= 1),
                 "step {step}: {x}, {y}: {pixel:?} {wanted:?}"
             );
         }
@@ -241,7 +240,7 @@ fn an_image_with_holes_can_have_blocks_too() {
 }
 
 #[test]
-fn a_large_image_is_bc3_and_close_to_its_pixels() {
+fn a_large_image_is_bc7_and_close_to_its_pixels() {
     // 4 x 4 pixels for each of 1024 x 1026 blocks, all of whose memory is the same 512 KiB again and again. The size and
     // the last strip are not multiples of what is decoded at once.
     let size = [4094u32, 4101];
@@ -279,10 +278,10 @@ fn a_large_image_is_bc3_and_close_to_its_pixels() {
             let place = [(x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32];
             let pixel = seen(bench, &mut state, header, NEAREST, place);
             for part in 0..4 {
-                // Both ends are moved in by a sixteenth, with a third of the way between colours and a seventh between alphas.
+                // There are 16 steps between two ends.
                 let range = pixels.iter().map(|p| p[part]).max().unwrap()
                     - pixels.iter().map(|p| p[part]).min().unwrap();
-                let most = if part == 3 { range / 14 + 2 } else { range / 4 + 6 };
+                let most = range / 30 + 3;
                 assert!(
                     pixel[part].abs_diff(wanted[part]) <= most,
                     "step {step}: {x}, {y}, part {part}: {pixel:?} {wanted:?}, {range}"
