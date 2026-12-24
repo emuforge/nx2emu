@@ -686,6 +686,36 @@ pub fn decode(word: u32) -> Option<Op> {
     candidates(word).find(|row| row.matches(word)).map(|row| row.op)
 }
 
+/// [`decode`] with a memory of the last words. What a word does never changes, so nothing in it gets old.
+pub struct Decoder(Box<[(u32, Option<Op>); Self::ENTRIES]>);
+
+impl Decoder {
+    const ENTRIES: usize = 1 << 14;
+
+    /// One that remembers nothing yet.
+    #[must_use]
+    pub fn new() -> Self {
+        let entries = vec![(0, decode(0)); Self::ENTRIES].into_boxed_slice();
+        Self(entries.try_into().expect("it has this size"))
+    }
+
+    /// The same as [`decode`].
+    #[inline(always)]
+    pub fn decode(&mut self, word: u32) -> Option<Op> {
+        let entry = &mut self.0[(word.wrapping_mul(0x9e37_79b1) >> 18) as usize];
+        if entry.0 != word {
+            *entry = (word, decode(word));
+        }
+        entry.1
+    }
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Each pattern of the table: its operation, the bits that are fixed, and their values. For tools that make instructions.
 /// [`decode`] still has the last word, as it knows what is unallocated.
 pub fn patterns() -> impl Iterator<Item = (Op, u32, u32)> {
