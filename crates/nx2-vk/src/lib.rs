@@ -102,6 +102,15 @@ pub struct Report {
     pub given: Given,
 }
 
+/// Bytes of the card's memory that images have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Images {
+    /// By the format that they have on the card: whole images, and those with memory only in parts.
+    pub formats: BTreeMap<String, [u64; 2]>,
+    /// The ten that have the most.
+    pub largest: Vec<(String, u64)>,
+}
+
 /// Counts something that began at `start`.
 fn count(made: &mut (u64, Duration), start: Instant) {
     made.0 += 1;
@@ -281,6 +290,12 @@ impl VulkanRenderer {
         let (draws, launches) = (inner.report.draws, inner.report.launches);
         let given = Given { draws, launches, ..inner.recorder.given };
         Report { programs: inner.programs.counts(), made, given, ..inner.report.clone() }
+    }
+
+    /// The card's memory that images have now.
+    #[must_use]
+    pub fn images(&self) -> Images {
+        lock(&self.inner).targets.images()
     }
 
     /// Calls `each` after each draw, clear and launch from now on, but for the first `skip` of them, or no longer. For

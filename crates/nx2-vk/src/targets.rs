@@ -3,7 +3,7 @@
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use crate::memory::{Part, Purpose};
 use crate::record::{Garbage, Recorder};
 use crate::sparse::{self, Loaded, Place, Room, Sparse};
 use crate::tiles::{Rect, Tiles};
-use crate::tiling;
+use crate::{Images, tiling};
 
 /// What makes two targets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -534,6 +534,23 @@ impl Targets {
                 place.memory().iter().for_each(|range| target.written(range));
             }
         }
+    }
+
+    /// The card's memory that images have.
+    pub fn images(&self) -> Images {
+        let mut formats: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+        for target in &self.list {
+            let format = format!("{:?}", target.shape.on_card());
+            formats.entry(format).or_default()[usize::from(target.sparse.is_some())] +=
+                target.size();
+        }
+        let mut list: Vec<_> = self.list.iter().map(|target| (target.size(), target)).collect();
+        list.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let largest = list.into_iter().take(10).map(|(size, target)| {
+            let Shape { layers, levels, .. } = target.shape;
+            (format!("{}, {layers} layers, {levels} levels", target.shape.name()), size)
+        });
+        Images { formats, largest: largest.collect() }
     }
 
     /// The target.

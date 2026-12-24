@@ -9,7 +9,7 @@ use std::time::Instant;
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
 use nx2_types::{COUNTER_HZ, Clock};
-use nx2_vk::{Given, Messages, Options, Report, Step, VulkanRenderer};
+use nx2_vk::{Given, Images, Messages, Options, Report, Step, VulkanRenderer};
 
 struct Watch(Instant);
 
@@ -95,6 +95,7 @@ impl Watcher for Pictures {
         self.next(renderer, self.count);
     }
     fn ended(&mut self, renderer: &VulkanRenderer) {
+        print_images(&renderer.images());
         *self.report.lock().unwrap_or_else(PoisonError::into_inner) = renderer.report();
     }
 }
@@ -153,6 +154,20 @@ pub fn frames(
     }
     writer.join().map_err(|_| "the writer of the pictures panicked")??;
     result
+}
+
+pub fn print_images(images: &Images) {
+    let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+    println!(
+        "MiB of the card's memory that images have, whole ones and those with memory in parts:"
+    );
+    for (format, [whole, parts]) in &images.formats {
+        println!("  {:8.1} {:8.1} {format}", mib(*whole), mib(*parts));
+    }
+    println!("the largest:");
+    for (name, size) in &images.largest {
+        println!("  {:8.1} {name}", mib(*size));
+    }
 }
 
 pub fn print(report: &Report) {

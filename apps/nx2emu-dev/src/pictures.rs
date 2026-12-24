@@ -133,6 +133,7 @@ impl Watcher for Watch {
     }
 
     fn ended(&mut self, renderer: &VulkanRenderer) {
+        crate::replay::print_images(&renderer.images());
         let end = End {
             report: renderer.report(),
             failure: renderer.failure().map(|why| why.to_string()),
