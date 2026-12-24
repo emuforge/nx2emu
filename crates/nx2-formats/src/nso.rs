@@ -53,6 +53,13 @@ struct Stored {
     digest: Option<[u8; 32]>,
 }
 
+impl Stored {
+    fn check(&self, unpacked: &[u8]) -> Result<()> {
+        let good = self.digest.is_none_or(|digest| Sha256::digest(unpacked).as_slice() == digest);
+        check(good, "the checksum of a module does not match")
+    }
+}
+
 /// What a module's first 0x100 bytes say.
 pub(crate) struct Header {
     pub build_id: [u8; 32],
@@ -136,11 +143,6 @@ impl Nso {
 
     fn load(file: &dyn Source) -> Result<Self> {
         let header = Header::read(file)?;
-        if header.zbic && header.segments.iter().any(|segment| segment.packed) {
-            return Err(Fault::Unsupported(
-                "a module is packed with ZBIC, which is not written yet",
-            ));
-        }
         let [text, rodata, data] = header.segments.map(|stored| stored.segment);
         let mut image = vec![0; data.offset as usize + data.size as usize];
         for stored in &header.segments {
@@ -149,19 +151,19 @@ impl Nso {
             if stored.packed {
                 let mut packed = vec![0; stored.stored as usize];
                 file.read_at(stored.file_offset, &mut packed)?;
-                let whole =
-                    if size == 0 { Ok(0) } else { lz4_flex::block::decompress_into(&packed, out) };
-                check(
-                    whole.is_ok_and(|len| len == size as usize),
-                    "a module that does not unpack",
-                )?;
+                match (size, header.zbic) {
+                    (0, _) => {}
+                    (_, true) => crate::zbic::unpack(&packed, out)?,
+                    (_, false) => {
+                        let unpacked = lz4_flex::block::decompress_into(&packed, out);
+                        let whole = unpacked.is_ok_and(|len| len == size as usize);
+                        check(whole, "a module that does not unpack")?;
+                    }
+                }
             } else {
                 file.read_at(stored.file_offset, out)?;
             }
-            if let Some(digest) = stored.digest {
-                let good = Sha256::digest(&*out).as_slice() == digest;
-                check(good, "the checksum of a module does not match")?;
-            }
+            stored.check(out)?;
         }
         Ok(Self { build_id: header.build_id, text, rodata, data, bss_size: header.bss_size, image })
     }
