@@ -123,8 +123,25 @@ struct Voice {
 }
 
 impl Voice {
-    /// Takes what an update says. Up to the place of the first data both forms are alike, but for longer filters.
-    fn update(&mut self, raw: &[u8]) {
+    /// Whether data has the samples that it is said to have, as the format needs so many bytes for them.
+    fn fits(format: u8, from: u32, to: u32, size: u64) -> bool {
+        // 14 samples of ADPCM lie in 7 bytes, with one before them.
+        let packed = |n: u32| {
+            let (whole, more) = (u64::from(n / 14), u64::from(n % 14));
+            whole * 8 + if more == 0 { 0 } else { more / 2 + 1 + more % 2 }
+        };
+        let bytes = |n: u32| match format {
+            2 => u64::from(n) * 2,
+            5 => u64::from(n) * 4,
+            6 => packed(n),
+            _ => 0,
+        };
+        let numbers = from <= i32::MAX as u32 && to <= i32::MAX as u32;
+        numbers && bytes(from) <= size && bytes(to) <= size
+    }
+
+    /// Takes what an update says. The addresses of data that cannot be right go to `wrong`. Up to the place of the first data both forms are alike, but for longer filters.
+    fn update(&mut self, raw: &[u8], wrong: &mut Vec<u64>) {
         const LONG: usize = 0x188;
         let more = if raw.len() == LONG { 0x18 } else { 0 };
         let data = 0x60 + more;
@@ -144,11 +161,17 @@ impl Voice {
         let first = word(raw, 0x40 + more) as u16;
         self.flush = (usize::from(first), raw[data + 0xf9]);
         self.counts_loops = raw[data + 0xfc] & 1 != 0;
+        let format = raw[0xb];
         for (wave, raw) in self.waves.iter_mut().zip(raw[data..].as_chunks::<0x38>().0) {
             if raw[0x1a] == 0 {
+                let (start, end) = (word(raw, 0x10), word(raw, 0x14));
+                if !Self::fits(format, start, end, long(raw, 8)) {
+                    wrong.push(long(raw, 0));
+                    continue;
+                }
                 *wave = Wave {
-                    start: word(raw, 0x10),
-                    end: word(raw, 0x14),
+                    start,
+                    end,
                     looped: raw[0x18] != 0,
                     ends_stream: raw[0x19] != 0,
                     loops: word(raw, 0x1c) as i32,
@@ -362,6 +385,7 @@ impl State {
             status[0] = Self::pool(pool, raw);
             parts[0].extend_from_slice(&status);
         }
+        let mut wrong = Vec::new();
         self.voices.iter_mut().for_each(|voice| voice.used = false);
         for raw in voices.chunks_exact(voice_size) {
             // Its number says which voice it is. The states are in the order of the update.
@@ -369,7 +393,7 @@ impl State {
             let status = match voice {
                 _ if raw[9] == 0 => [0; 0x10],
                 Some(voice) => {
-                    voice.update(raw);
+                    voice.update(raw, &mut wrong);
                     voice.status()
                 }
                 None => return Err(BAD_UPDATE),
@@ -395,9 +419,9 @@ impl State {
             parts[2].extend_from_slice(&status);
         }
         parts[3] = vec![0; self.shape.sinks * 0x20];
-        // No times are measured, and no errors are reported.
+        // No times are measured.
         parts[4] = vec![0; 0x10];
-        parts[5] = vec![0; 0xb0];
+        parts[5] = Self::errors(&wrong);
         if number >= 5 {
             parts[6].extend_from_slice(&self.frames.to_le_bytes());
             parts[6].extend_from_slice(&[0; 8]);
@@ -413,6 +437,20 @@ impl State {
         let size = answer.len() as u32;
         answer[0x3c..0x40].copy_from_slice(&size.to_le_bytes());
         Ok(answer)
+    }
+
+    /// The list of errors: a code and the address, for as many as fit, and how many there are.
+    fn errors(wrong: &[u64]) -> Vec<u8> {
+        const MOST: usize = 10;
+        let mut errors = vec![0; 0xb0];
+        for (error, address) in
+            errors.as_chunks_mut::<0x10>().0.iter_mut().zip(&wrong[..wrong.len().min(MOST)])
+        {
+            error[..4].copy_from_slice(&BAD_UPDATE.0.to_le_bytes());
+            error[8..].copy_from_slice(&address.to_le_bytes());
+        }
+        errors[0xa0] = wrong.len().min(MOST) as u8;
+        errors
     }
 
     /// Attaches a pool or lets go of it, and returns its new state. 0 is for no change, and for what cannot be done.
@@ -812,7 +850,7 @@ mod tests {
     /// A voice of 48000 samples in a second, with some data of so many samples each.
     fn voice(play: u8, new: bool, data: &[(u32, bool)], given: u32) -> Vec<u8> {
         let mut raw = vec![0; 0x188];
-        raw[8..11].copy_from_slice(&[new.into(), 1, play]);
+        raw[8..12].copy_from_slice(&[new.into(), 1, play, 2]);
         put(&mut raw, 0xc, 48000);
         put(&mut raw, 0x1c, 1_f32.to_bits());
         put(&mut raw, 0x54, given);
@@ -820,6 +858,8 @@ mod tests {
             let at = 0x78 + n * 0x38;
             raw[at + 0x1a] = 1;
             if let Some((samples, looped)) = data.get(n) {
+                put(&mut raw, at, 0x1000 * (n as u32 + 1));
+                put(&mut raw, at + 8, samples * 2);
                 put(&mut raw, at + 0x14, *samples);
                 (raw[at + 0x18], raw[at + 0x1a]) = ((*looped).into(), 0);
                 put(&mut raw, at + 0x1c, u32::MAX);
@@ -937,6 +977,28 @@ mod tests {
         s.voice(&taken);
         s.frames(1);
         assert_eq!(s.voice(&voice(0, false, &[], 3)).1, 4);
+    }
+
+    #[test]
+    fn data_that_is_too_short_is_an_error() {
+        let fits = |format, samples, size| Voice::fits(format, 0, samples, size);
+        for (format, samples, size) in
+            [(2, 100, 200), (5, 100, 400), (6, 28, 16), (6, 29, 18), (6, 30, 18)]
+        {
+            assert_eq!([size, size - 1].map(|size| fits(format, samples, size)), [true, false]);
+        }
+        assert!(!fits(2, u32::MAX, u64::MAX));
+        let mut s = setup();
+        s.renderer.gives(&mut s.kernel, 5, &[], &[]);
+        let mut wrong = voice(0, true, &[(1000, false), (1000, false)], 2);
+        put(&mut wrong, 0x78 + 0x38 + 8, 1999);
+        let answer = s.update(&input(&wrong, &[], [0; 3], b'@'));
+        let errors = &answer[SIZE - 0x10 - 0xb0..];
+        assert_eq!((word(errors, 0), long(errors, 8)), (BAD_UPDATE.0, 0x2000));
+        assert_eq!((word(errors, 0x10), word(errors, 0xa0)), (0, 1));
+        // Only the first one is played.
+        s.frames(20);
+        assert_eq!(s.voice(&voice(0, false, &[], 2)), (1000, 1));
     }
 
     #[test]
