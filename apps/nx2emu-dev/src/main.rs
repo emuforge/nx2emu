@@ -252,6 +252,9 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
             Some(why) => format!("{why:?}"),
         }
     );
+    for line in machine.unanswered() {
+        eprintln!("services: {line}");
+    }
     if let Some(counts) = counts {
         eprintln!("{counts}");
     }

@@ -17,7 +17,7 @@ use nx2_cpu::Interpreter;
 use nx2_gpu::{FrontEnd, GpuPort, NullRenderer, Renderer};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_mem::PhysicalMemory;
-use nx2_services::Console;
+use nx2_services::{Console, Journal};
 use nx2_types::{COUNTER_HZ, Clock};
 use nx2_vk::VulkanRenderer;
 
@@ -74,6 +74,8 @@ pub struct Machine {
     time: Arc<HostClock>,
     pads: hid::Pads,
     applet: Applet,
+    /// What the services did not answer.
+    journal: Journal,
     /// The first call that needed a graphics processor.
     wanted: Arc<OnceLock<String>>,
     /// The graphics processor's front end.
@@ -138,6 +140,7 @@ impl Machine {
         });
         let pads = services.pads().clone();
         let applet = services.applet().clone();
+        let journal = services.journal().clone();
         let mut kernel = Kernel::new(Config {
             memory,
             cpu: options.cpu.unwrap_or_else(|| {
@@ -149,12 +152,18 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, time, pads, applet, wanted, front, times, _saves: temporary })
+        Ok(Self { kernel, time, pads, applet, journal, wanted, front, times, _saves: temporary })
     }
 
     /// What the graphics processor's front end did and did not do. Without one there is nothing to say.
     pub fn left_out(&self) -> Option<String> {
         self.front.as_ref().map(|front| front.report())
+    }
+
+    /// What the services did not answer since the last time, each call once.
+    #[must_use]
+    pub fn unanswered(&self) -> Vec<String> {
+        self.journal.take_lines()
     }
 
     /// The game's threads: what each does or waits for, and where. For the developer, between two runs.
