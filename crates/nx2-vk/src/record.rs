@@ -499,6 +499,14 @@ impl Recorder {
         Ok(())
     }
 
+    /// Waits for the card and gives back the memory of all that was retired.
+    pub fn release(&mut self) -> Result<(), Error> {
+        // Garbage waits for the submission after it, so there has to be one.
+        self.begun()?;
+        self.finish()?;
+        self.clean()
+    }
+
     /// Calls a function once the work so far is done and its writes are in guest memory. It goes out with the next
     /// submission.
     pub fn call_after(&mut self, call: Call) {
@@ -685,8 +693,8 @@ impl Recorder {
         for chunk in chunks.collect::<Vec<_>>() {
             self.destroy(Garbage::Buffer(chunk.buffer));
         }
-        if let Some(pixels) = self.astc.close(&self.gpu) {
-            self.destroy(pixels);
+        for buffer in self.astc.close(&self.gpu) {
+            self.destroy(buffer);
         }
         let last = self.pool_of_sets.take().map(|(pool, _)| pool);
         for pool in self.idle_pools.drain(..).chain(last) {

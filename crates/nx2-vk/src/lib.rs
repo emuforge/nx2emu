@@ -88,6 +88,8 @@ pub struct Report {
     pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
+    /// Images that were dropped to have room for others.
+    pub dropped: u64,
     /// For each stage: programs that can run, and those that cannot.
     pub programs: BTreeMap<String, [u64; 2]>,
     /// How many translations and pipelines were made, and how long that took.
@@ -152,12 +154,16 @@ struct Inner {
     places: HashMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
     room: u64,
+    /// From how much of the card's memory on images are dropped that no picture used for some time, and for a short time.
+    limits: [u64; 2],
     /// Commands of the open rendering wrote buffers.
     stores_wait: bool,
     report: Report,
     telling: Option<Telling>,
     /// The first colour target of the last draw or clear.
     last: Option<targets::Index>,
+    /// [`Targets::owned`] when the buffers were told last.
+    owned: u64,
     log: Log,
     said: HashSet<String>,
 }
@@ -197,7 +203,8 @@ impl VulkanRenderer {
     ) -> Result<Self, Error> {
         let gpu = Arc::new(Gpu::open(options)?);
         // Half of the card, as all else has to fit too.
-        let room = gpu.memory_use().size / 2;
+        let size = gpu.memory_use().size;
+        let (room, limits) = (size / 2, [size / 2, size / 4 * 3]);
         let inner = Inner {
             recorder: Recorder::new(gpu.clone(), guest.clone(), clock)?,
             gpu,
@@ -212,10 +219,12 @@ impl VulkanRenderer {
             samplers: HashMap::new(),
             places: HashMap::new(),
             room,
+            limits,
             stores_wait: false,
             report: Report::default(),
             telling: None,
             last: None,
+            owned: 0,
             log,
             said: HashSet::new(),
         };
@@ -342,28 +351,77 @@ impl Inner {
 
     /// Runs a part of the work. When it reads what only an image has, that is written back, and it starts again.
     fn again(&mut self, mut work: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let mut is_full = false;
         loop {
             match work(self) {
                 Err(Error::Drawn(from, to)) => self.bring_back(&(from..to))?,
+                Err(Error::Call(_, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)) if !is_full => {
+                    is_full = true;
+                    self.collect(true)?;
+                    self.recorder.release()?;
+                }
                 other => return other,
             }
         }
     }
 
-    /// Writes the images that have something of a range to guest memory.
-    fn bring_back(&mut self, range: &Range<u64>) -> Result<(), Error> {
-        for index in self.targets.newer(range) {
-            self.store(index)?;
+    /// Drops images that were not used for some time when the card's memory gets scarce, or when it `is_full`. The base is
+    /// Lichii's `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
+    fn collect(&mut self, is_full: bool) -> Result<(), Error> {
+        let taken = self.recorder.memory.taken;
+        let (age, limit) = match self.limits {
+            _ if is_full => (1, self.limits[0].min(taken / 4 * 3)),
+            [_, high] if taken >= high => (10, high),
+            [low, _] if taken >= low => (25, low),
+            [low, _] if self.targets.lacks() => (10, low.min(taken / 4 * 3)),
+            _ => return Ok(()),
+        };
+        let (mut gone, mut freed) = (Vec::new(), 0);
+        for index in self.targets.unused(age) {
+            if taken - freed < limit {
+                break;
+            }
+            let target = self.targets.target(index);
+            let can_be_stored = target.can_be_stored();
+            if self.targets.is_only_here(index) {
+                // It would be lost.
+                if !can_be_stored {
+                    continue;
+                }
+                self.store(index)?;
+            }
+            freed += self.targets.target(index).size();
+            gone.push(index);
+        }
+        if !gone.is_empty() {
+            self.report.dropped += gone.len() as u64;
+            self.targets.drop_all(&mut self.recorder, &gone, &mut self.last);
         }
         Ok(())
     }
 
+    /// Writes the images that have something of a range to guest memory.
+    fn bring_back(&mut self, range: &Range<u64>) -> Result<(), Error> {
+        if self.buffers.is_drawn(range) {
+            for index in self.targets.newer(range) {
+                self.store(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the buffers what only images have, when that has changed.
+    fn note_owners(&mut self) {
+        if std::mem::replace(&mut self.owned, self.targets.owned) != self.targets.owned {
+            self.buffers.set_drawn(self.targets.only_here());
+        }
+    }
+
     fn store(&mut self, index: targets::Index) -> Result<(), Error> {
         self.spread();
-        let target = self.targets.target(index);
-        let shape = target.shape;
-        target.only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        let shape = self.targets.target(index).shape;
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
         let name = shape.name();
@@ -407,8 +465,6 @@ impl Inner {
     fn spread(&mut self) {
         for range in self.buffers.changes() {
             self.targets.written(&range);
-            self.programs.written(&range);
-            self.draws.written(&range);
         }
     }
 
@@ -554,24 +610,26 @@ impl Inner {
 
     /// Loads a target when memory has newer bytes.
     fn refresh(&mut self, index: targets::Index, all: bool) -> Result<(), Error> {
-        let place = self.targets.target(index).place.clone();
-        place.memory().iter().for_each(|range| self.buffers.look(range));
+        self.buffers.look();
         self.spread();
         for other in self.targets.newer_than(index) {
+            let place = self.targets.target(index).place.clone();
             let target = self.targets.target(other);
             if all && target.place.is_in(&place) {
                 // Nobody can see it any more.
                 target.drop_content();
+                self.targets.set_only_here(other, false);
             } else {
                 self.store(other)?;
             }
         }
-        self.buffers.drawn = self.targets.only_here();
+        self.note_owners();
+        let was_drawn = self.targets.is_only_here(index);
         let target = self.targets.target(index);
         if !target.is_stale() {
             return Ok(());
         }
-        let was_drawn = target.only_here;
+        let place = target.place.clone();
         if target.sparse.is_some() {
             return self.refresh_parts(index, was_drawn);
         }
@@ -580,8 +638,8 @@ impl Inner {
             place.memory().iter().for_each(|range| self.buffers.watch(range));
             return Ok(());
         }
-        target.only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
         *self.report.loaded.entry(target.shape.name()).or_default() += 1;
@@ -603,12 +661,12 @@ impl Inner {
     /// Loads what may be newer of a target that has memory only in parts.
     fn refresh_parts(&mut self, index: targets::Index, was_drawn: bool) -> Result<(), Error> {
         let room = Room { most: self.room, taken: self.targets.sparse_bytes() };
-        self.targets.target(index).only_here = false;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, false);
+        self.note_owners();
         let target = self.targets.target(index);
         let loaded = target.load_parts(&mut self.recorder, &mut self.buffers, room);
-        target.only_here = was_drawn;
-        self.buffers.drawn = self.targets.only_here();
+        self.targets.set_only_here(index, was_drawn);
+        self.note_owners();
         if loaded?.refused != 0 {
             self.say(format!(
                 "graphics card: textures that have memory only in parts have {} MiB, and more of them are zeros",
@@ -631,7 +689,7 @@ impl Inner {
             self.last = Some(index);
         }
         self.targets.draw_to(index);
-        self.buffers.drawn = self.targets.only_here();
+        self.note_owners();
     }
 
     /// The part of a target that a clear writes, or `None` when that is nothing.
@@ -1171,9 +1229,8 @@ impl Inner {
         if offset + 4 > size || left < 4 || !self.buffers.has(from, 4) {
             return Ok(None);
         }
-        let mut word = [0; 4];
-        self.buffers.read(&mut self.recorder, from, &mut word)?;
-        Ok(Some(u32::from_le_bytes(word)))
+        let words = self.buffers.words(&mut self.recorder, PAddr(from.0 & !31))?;
+        Ok(Some(words[(from.0 as usize & 31) / 4]))
     }
 
     /// The memory behind a pointer in a constant buffer, from where the program counts.
@@ -1653,7 +1710,10 @@ impl Renderer for VulkanRenderer {
     ) {
         lock(&self.inner).run("showing a picture", |inner| {
             inner.again(|inner| inner.present(layers, translate))?;
-            inner.targets.trim(&mut inner.recorder)
+            inner.targets.trim(&mut inner.recorder)?;
+            inner.collect(false)?;
+            inner.targets.next_picture();
+            Ok(())
         });
     }
 

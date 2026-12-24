@@ -33,9 +33,12 @@ pub struct Core {
     check: bool,
 }
 
-/// The bits of MXCSR for the rounding of FPCR, whose modes 1 and 2 are the other way around.
-fn rounding(fpcr: u32) -> u64 {
-    [0, 2, 1, 3][(fpcr >> 22 & 3) as usize] << 13
+/// MXCSR for generated code. The modes 1 and 2 of rounding are the other way around in FPCR. When small numbers are to be
+/// zero, the host does that for results, and one as an operand is an exception, for the interpreter.
+fn control(fpcr: u32) -> u64 {
+    let rounding = [0, 2, 1, 3][(fpcr >> 22 & 3) as usize] << 13;
+    let small = if fpcr >> 24 & 1 == 1 { 0x8100 } else { 0 };
+    (MXCSR | rounding) ^ small
 }
 
 /// All operations, by their numbers.
@@ -108,7 +111,7 @@ impl Core {
         self.table.leave();
     }
 
-    fn word(&self, pc: u64) -> Option<u32> {
+    pub fn word(&self, pc: u64) -> Option<u32> {
         let mut word = [0; 4];
         self.space.fetch(VAddr(pc), &mut word).ok()?;
         Some(u32::from_le_bytes(word))
@@ -127,7 +130,7 @@ impl Core {
         // Generated code takes it for a signed number.
         let given = (*budget).min(i64::MAX as u64);
         self.table.budget().store(given, Relaxed);
-        self.table.control().store(MXCSR | rounding(t.fpcr), Relaxed);
+        self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, &self.space);
         let found = if link.is_none() { self.table.find(pc) } else { None };

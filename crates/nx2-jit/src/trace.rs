@@ -2,7 +2,7 @@
 
 use nx2_cpu::{Op, decode};
 
-use crate::translate::{LONGEST, bit, bits, sign_extend, supported};
+use crate::translate::{LONGEST, bit, bits, can_fault, sign_extend, supported};
 
 /// Conditional jumps in one block. Behind many of them it is seldom reached.
 pub const JUMPS: usize = 8;
@@ -142,7 +142,8 @@ impl Trace {
             let Some(word) = word(at) else { return true };
             // What is not translated can do anything with them.
             let Some(op) = decode(word).filter(|_| supported(word).is_some()) else { return true };
-            if reads_flags(op) || crate::translate::ends_a_block(op) {
+            // An access can fault, and then they are seen.
+            if reads_flags(op) || can_fault(op) || crate::translate::ends_a_block(op) {
                 return true;
             }
             self.parts.push((at, 4));

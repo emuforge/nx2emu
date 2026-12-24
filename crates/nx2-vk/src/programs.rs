@@ -77,6 +77,8 @@ struct Program {
     parts: Vec<Range<u64>>,
     /// Its memory was written since they were read.
     stale: bool,
+    /// The stamp of that memory then.
+    stamp: u64,
     /// The mappings that led there.
     mappings: Mappings,
     variants: Vec<Variant>,
@@ -292,14 +294,6 @@ fn stages(stage: ShaderStage) -> (Stage, u32, vk::ShaderStageFlags) {
 }
 
 impl Programs {
-    /// Memory was written.
-    pub fn written(&mut self, range: &Range<u64>) {
-        for program in self.list.values_mut() {
-            program.stale |=
-                program.parts.iter().any(|part| part.start < range.end && range.start < part.end);
-        }
-    }
-
     /// The program at an address. The inner error says why it cannot be used.
     pub fn get(
         &mut self,
@@ -318,15 +312,17 @@ impl Programs {
             bytes: Vec::new(),
             parts: Vec::new(),
             stale: true,
+            stamp: 0,
             mappings: scene.state.mappings(),
             variants: Vec::new(),
         });
         let mappings = scene.state.mappings();
         program.stale |= std::mem::replace(&mut program.mappings, mappings) != mappings;
-        for part in &program.parts {
-            asking.buffers.look(part);
-            program.stale |= asking.buffers.has_changed(part);
-        }
+        asking.buffers.look();
+        let stamp = |buffers: &Buffers, parts: &[Range<u64>]| {
+            parts.iter().map(|part| buffers.stamp(part)).max().unwrap_or(0)
+        };
+        program.stale |= stamp(asking.buffers, &program.parts) != program.stamp;
         if program.stale {
             let mut bytes = vec![0; program.bytes.len().max(header(stage) as usize)];
             let mut parts = Vec::new();
@@ -342,6 +338,7 @@ impl Programs {
                 program.variants.clear();
                 program.bytes = bytes;
             }
+            program.stamp = stamp(asking.buffers, &parts);
             (program.parts, program.stale) = (parts, false);
         }
         for variant in &program.variants {

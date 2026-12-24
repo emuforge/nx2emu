@@ -164,6 +164,11 @@ pub fn ends_a_block(op: Op) -> bool {
     matches!(op, Op::B | Op::BCond | Op::BranchReg | Op::Brk | Op::Cbz | Op::Svc | Op::Tbz)
 }
 
+/// Whether the guest can stop at this instruction with a fault of memory.
+pub fn can_fault(op: Op) -> bool {
+    accesses_memory(op) || ATOMIC.contains(&op)
+}
+
 fn accesses_memory(op: Op) -> bool {
     matches!(
         op,
@@ -214,13 +219,13 @@ pub fn can(op: Op, word: u32) -> bool {
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
         _ if ATOMIC.contains(&op) => true,
-        // Without a translation, a block calls the interpreter's function.
-        _ => is_vector(op),
+        // Without a translation, a block calls the interpreter's function. It has none for accesses to memory.
+        _ => is_vector(op) || vector::can(op, word),
     }
 }
 
 /// Everything from here on in the decoder's table is arithmetic of numbers and vectors.
-fn is_vector(op: Op) -> bool {
+pub fn is_vector(op: Op) -> bool {
     op as usize >= Op::FmovReg as usize
 }
 
@@ -453,10 +458,7 @@ impl Block {
         for (n, step) in trace.steps.iter().enumerate().rev() {
             let conditional = jump(step).is_some_and(|(_, conditional)| conditional);
             // What can go to the interpreter for its address needs all of them.
-            let reads = reads_flags(step.op)
-                || accesses_memory(step.op)
-                || ATOMIC.contains(&step.op)
-                || conditional && step.flags;
+            let reads = reads_flags(step.op) || can_fault(step.op) || conditional && step.flags;
             wanted[n] = reads || wanted[n + 1] && !writes_flags(step.op, step.word);
         }
         let start = self.pc;
