@@ -3,7 +3,6 @@
 
 mod no_gpu;
 mod spaces;
-mod walk;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
+use nx2_gpu::{FrontEnd, GpuPort, NullRenderer};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_mem::PhysicalMemory;
 use nx2_services::Console;
@@ -27,7 +27,7 @@ pub struct Options {
     pub strict: bool,
     /// Gets a line for each system call. They hold a game's messages.
     pub trace: Option<Trace>,
-    /// Goes through the command lists and lets the game go on, with nothing drawn. Without it the first list ends the run.
+    /// Runs the command lists, macros too, and lets the game go on, with nothing drawn or computed. Without it the first list ends the run.
     pub no_drawing: bool,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
@@ -40,7 +40,8 @@ pub struct Machine {
     kernel: Kernel,
     /// The first call that needed a graphics processor.
     wanted: Arc<OnceLock<String>>,
-    walk: Option<Arc<walk::Walk>>,
+    /// The graphics processor's front end, with no renderer behind it.
+    front: Option<Arc<FrontEnd>>,
     _saves: Option<Temporary>,
 }
 
@@ -64,10 +65,20 @@ impl Machine {
         let saves = options.saves.or_else(|| temporary.as_ref().map(|folder| folder.0.clone()));
         let clock: Arc<dyn Clock> = Arc::new(HostClock(Instant::now()));
         let memory = PhysicalMemory::new(MEMORY_SIZE);
-        let gpu = no_gpu::NoGpu::new(clock.clone(), memory.clone(), options.no_drawing);
-        let (wanted, walk) = (gpu.wanted.clone(), gpu.walk.clone());
+        let front = options.no_drawing.then(|| {
+            let null = NullRenderer::new(memory.clone(), drop).with_clock(clock.clone());
+            Arc::new(FrontEnd::new(clock.clone(), memory.clone(), Box::new(null)))
+        });
+        let (gpu, wanted): (Arc<dyn GpuPort>, _) = match &front {
+            Some(front) => (front.clone(), Arc::default()),
+            None => {
+                let gpu = no_gpu::NoGpu::new(clock.clone(), memory.clone());
+                let wanted = gpu.wanted.clone();
+                (Arc::new(gpu), wanted)
+            }
+        };
         let services = Console::new(nx2_services::Config {
-            gpu: Arc::new(gpu),
+            gpu,
             program_id: title.program_id,
             romfs: title.romfs.clone(),
             romfs_image: Some(nx2_formats::romfs_image(&title.romfs)),
@@ -86,12 +97,12 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
-        Ok(Self { kernel, wanted, walk, _saves: temporary })
+        Ok(Self { kernel, wanted, front, _saves: temporary })
     }
 
-    /// What was left out, for a machine that does not draw.
+    /// What the graphics processor's front end did and did not do, for a machine that does not draw.
     pub fn left_out(&self) -> Option<String> {
-        self.walk.as_ref().map(|walk| walk.report())
+        self.front.as_ref().map(|front| front.report())
     }
 
     /// Runs until the game ends, or until `stop` is set: then it gives `None`, and can go on with another call.
