@@ -157,6 +157,14 @@ impl AddressSpace {
         (entry != 0).then(|| PAddr(entry & !(PAGE_SIZE - 1) | at.page_offset()))
     }
 
+    /// The address of a fault without its top byte, when that byte is not 0 and memory is mapped there without it. Then the
+    /// program relies on a processor that ignores the byte, as for a tag.
+    #[must_use]
+    pub fn tagged(&self, fault: Fault) -> Option<VAddr> {
+        let address = VAddr(fault.address.0 & (u64::MAX >> 8));
+        (address != fault.address && self.translate(address).is_some()).then_some(address)
+    }
+
     /// Copies from guest memory, as a load of the guest would. Nothing is copied after the first fault.
     pub fn copy_out(&self, at: VAddr, out: &mut [u8]) -> Result<(), Fault> {
         self.each_page(at, out.len(), FaultKind::Read, |physical, range| {
