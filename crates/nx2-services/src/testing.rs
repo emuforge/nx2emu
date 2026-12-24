@@ -531,6 +531,8 @@ pub struct FakeGpu {
     pub presents: Mutex<Vec<Present>>,
     pub sparse_regions: Arc<SparseRegions>,
     device_ranges: FakeRanges,
+    /// `publish` of each tile.
+    pub published: Mutex<Vec<bool>>,
 }
 
 /// The device addresses of a console with 4 GiB.
@@ -657,7 +659,15 @@ impl GpuPort for FakeGpu {
     fn device_ranges(&self) -> Arc<DeviceRanges> {
         self.device_ranges.0.clone()
     }
-    fn remap_tile(&self, id: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>) {
+    fn remap_tile(
+        &self,
+        id: SpaceId,
+        device: u64,
+        size: u64,
+        pieces: Vec<(PAddr, u64)>,
+        publish: bool,
+    ) {
+        self.published.lock().expect("no test failed in it").push(publish);
         self.give(id, Work::Tile(device, size, pieces));
     }
     fn release_range(&self, id: SpaceId, device: u64, size: u64) {

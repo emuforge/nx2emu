@@ -118,7 +118,15 @@ pub trait GpuPort: Send + Sync {
     fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool);
     /// Has the pages of a sparse region at `device` show other memory, as far as `pieces` go, or nothing behind them, which
     /// reads as zero. In order with the command lists, as [`GpuPort::map`] is, and with no change to the mappings of the space.
-    fn remap_tile(&self, space: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>);
+    /// `publish`: what was drawn there goes to the memory that it showed until then.
+    fn remap_tile(
+        &self,
+        space: SpaceId,
+        device: u64,
+        size: u64,
+        pieces: Vec<(PAddr, u64)>,
+        publish: bool,
+    );
     /// Takes the memory behind a range of [`GpuPort::device_ranges`] away and frees the range, when all work that was handed in
     /// for the space before is done.
     fn release_range(&self, space: SpaceId, device: u64, size: u64);

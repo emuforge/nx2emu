@@ -10,8 +10,8 @@
 // written to a block while there is no memory is lost, where Lichii keeps it; the next write asks again.
 //
 // Also left out: regions that are backed whole (EDEN_NX2_SPARSE_LAZY=0 and EDEN_NX2_GPU_ONLY_LAZY=0), what is there for
-// single titles (nx2_gsv.h:1129-1141, 1342-1351), the statistics (`tile_pages`, 1626-1643) and the hints for memory that is
-// not used (1746-1791). Tiles are never mapped into a region without the sparse flag then, so `ApplyGpuOnlyRequest` leaves out
+// single titles (nx2_gsv.h:1129-1142), the statistics (`tile_pages`, 1626-1643) and the hints for memory that is
+// not used (1746-1791). `ApplyGpuOnlyRequest`, which gets all but the maps of `is_whole_map` and what follows them, leaves out
 // every map (1465-1470), and what it keeps of tiles there (1471-1510, `RegionSharing`, `OwnBackingOf`, `DropGpuOnlyTiles`,
 // 1517-1580) has nothing to do.
 
@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use nx2_gpu::sparse_regions::SPARSE_TILE_SIZE;
 use nx2_gpu::{DeviceRanges, GpuPort, SpaceId, SparseRegions};
 use nx2_kernel::ipc::SystemMemory;
 use nx2_types::PAddr;
@@ -65,8 +66,23 @@ pub(crate) struct Source {
     pub journal: Journal,
 }
 
+/// What a request of 216 asks for (`SparseMapRequest`), but for its range.
+#[derive(Clone, Copy)]
+pub(crate) struct TileRequest {
+    pub memory: u32,
+    pub offset: u64,
+    pub no_write: bool,
+    pub cacheable: bool,
+    /// Wanted: the compressible kind if there is one.
+    pub kind: u8,
+    /// The incompressible kind.
+    pub fallback_kind: u8,
+}
+
 struct SparseRegion {
     space: SpaceId,
+    /// It was made without the sparse flag.
+    gpu_only: bool,
     size: u64,
     /// The region's range of device addresses (`nx2_sparse_ranges` in nvhost_as_gpu.h). `None` when there was no room.
     device: Option<u64>,
@@ -130,7 +146,7 @@ impl SparseMemory {
             let what = "graphics processor session 214: no device addresses are left for a region";
             source.journal.once(format!("{what} at {start:#x}: it reads as zero"));
         }
-        let region = SparseRegion { space, size, device, blocks, tiles: false, source };
+        let region = SparseRegion { space, gpu_only, size, device, blocks, tiles: false, source };
         let old = lock(&self.sparse_regions).insert(start, region);
         if let Some(old) = old {
             self.regions.sparse_region_destroyed(start);
@@ -178,6 +194,31 @@ impl SparseMemory {
         if !backings.is_empty() {
             self.gpu.after(space, Box::new(move || drop(backings)));
         }
+    }
+
+    /// Whether a region without the sparse flag has the game's memory already (`publish`), after a map of
+    /// [`SparseMemory::is_whole_map`]. It then takes all that comes, and what was drawn there goes to that memory first.
+    pub fn is_published(&self, space: SpaceId, range: &Range<u64>) -> bool {
+        let mut regions = lock(&self.sparse_regions);
+        region_with(&mut regions, space, range)
+            .is_some_and(|(_, region)| region.gpu_only && region.tiles)
+    }
+
+    /// nx2_gsv.h:1342-1351: a map over all of a region without the sparse flag, which has one block and no memory yet. It is
+    /// cacheable, can be written, and wants a compressible kind. Such a region gets the game's memory.
+    ///
+    /// This is a guess. Lichii does it for one title only, and here it is done wherever a request has this shape.
+    pub fn is_whole_map(&self, space: SpaceId, range: &Range<u64>, request: &TileRequest) -> bool {
+        let size = range.end - range.start;
+        let mut regions = lock(&self.sparse_regions);
+        let Some((_, region)) = region_with(&mut regions, space, range) else { return false };
+        region.gpu_only
+            && !request.no_write
+            && request.cacheable
+            && request.kind != request.fallback_kind
+            && size == region.size
+            && size.is_multiple_of(SPARSE_TILE_SIZE)
+            && matches!(region.blocks[..], [Block::Empty])
     }
 
     /// The part of `ApplySparseMapRequest` for a map, before the tile is mapped. The caller takes the memory of the released

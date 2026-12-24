@@ -30,8 +30,8 @@ type OnRefresh = Arc<dyn Fn(u64) + Send + Sync>;
 enum Job {
     Create(u32, SpaceId),
     Change(u32, Box<dyn FnOnce(&mut Space) + Send>),
-    /// `Nx2SparseTile`: a device address, a size and the memory for it.
-    Tile(u64, u64, Vec<(PAddr, u64)>),
+    /// `Nx2SparseTile`: a device address, a size, the memory for it, and `publish`.
+    Tile(u64, u64, Vec<(PAddr, u64)>, bool),
     /// The end of a range of device addresses, for the work of a space.
     Release(u32, u64, u64),
     Destroy(u32),
@@ -231,8 +231,15 @@ impl GpuPort for FrontEnd {
             false => space.unmap(at, size),
         });
     }
-    fn remap_tile(&self, _space: SpaceId, device: u64, size: u64, pieces: Vec<(PAddr, u64)>) {
-        self.send(Job::Tile(device, size, pieces));
+    fn remap_tile(
+        &self,
+        _space: SpaceId,
+        device: u64,
+        size: u64,
+        pieces: Vec<(PAddr, u64)>,
+        publish: bool,
+    ) {
+        self.send(Job::Tile(device, size, pieces, publish));
     }
     fn release_range(&self, space: SpaceId, device: u64, size: u64) {
         let number = self.names().spaces.get(&space).copied();
@@ -384,7 +391,10 @@ impl Worker {
                     f(space);
                 }
             }
-            Job::Tile(device, size, pieces) => {
+            Job::Tile(device, size, pieces, publish) => {
+                if publish {
+                    shared.renderer.flush(PAddr(device), size);
+                }
                 // `RemapSparseTile`. Unmapping first keeps the reverse map right and invalidates the caches over the tile,
                 // whose contents are now what the game's memory holds there.
                 unmap_device(shared, device, size);
@@ -633,7 +643,7 @@ mod tests {
         let places = [Some(0x2000), None, Some(0x3000)];
         for (n, place) in (0..).zip(places) {
             let pieces = place.map(|place| (PAddr(place), 0x1000));
-            gpu.remap_tile(space, device + 0x1000, 0x1000, pieces.into_iter().collect());
+            gpu.remap_tile(space, device + 0x1000, 0x1000, pieces.into_iter().collect(), false);
             let list = semaphore(PAGE + 0x1000, n + 1, RELEASE);
             let entry = put(&memory, u64::from(n) * 0x100, &list);
             gpu.submit(channel, &[entry], &[], &[]).unwrap();
