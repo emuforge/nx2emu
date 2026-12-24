@@ -79,6 +79,21 @@ memory it reads as zeros.
 - A guest thread that reads memory does not see what only an image has.
 - Depth of 24 bits that the card keeps in 32 is neither loaded nor written back.
 
+## Blits
+
+`copies.rs` does what the 2D class starts with `PIXELS_FROM_MEMORY_SRC_Y0_INT`.
+
+- A blit that does not scale, between surfaces of one format, copies bytes. It goes from memory to memory when no image has something
+  newer, so that no image is made: games copy the blocks of compressed textures as pixels of 16 bytes. Else the card copies from image
+  to image.
+- Any other is a draw into the destination. The program for it takes texels by numbers with 32 bits behind the point, so it is exact, and
+  computes the filter itself.
+- A surface can be one level of one layer of a larger image, and then that image is used.
+- With the origin in the corner, the source's place is that of the middle of the first pixel. NVN's driver sends 0.5 there for a blit
+  that does not scale. With the origin in the centre it is the edge of the first pixel, after Lichii.
+- Not supported: operations other than a plain copy, colour keys, scaling a volume, blits inside of one image, and blits between integers and
+  other numbers. The log names them.
+
 ## Textures, images and storage buffers
 
 - A texture and its sampler come from the two tables, by the handle in a constant buffer. The program says which kind of view it wants.
