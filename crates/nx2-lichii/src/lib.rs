@@ -12,9 +12,16 @@ pub mod invalidation_accumulator;
 pub mod page_filter;
 pub mod query_cache;
 pub mod rasterizer_interface;
+pub mod renderer;
 pub mod renderer_vulkan;
 pub mod shader_cache;
 pub mod shader_environment;
+pub mod share;
 pub mod surface;
 pub mod texture_cache;
 pub mod vulkan_common;
+
+pub use renderer::{
+    Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
+};
+pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};

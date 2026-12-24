@@ -1,6 +1,8 @@
-//! `video_core/cache_types` (.h) of Lichii, with the address types of `common/common_types.h`.
+//! `video_core/cache_types` (.h) of Lichii, as nx2-gpu has it, with the address types of `common/common_types.h`.
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
+
+pub use nx2_gpu::cache_types::CacheType;
 
 /// An address of the console's memory. In C++ it is an address of the device's memory (SMMU); here it is a physical one,
 /// as the front end has translated it.
@@ -67,23 +69,4 @@ macro_rules! enum_flags {
             }
         }
     };
-}
-
-const TEXTURE_CACHE: u32 = 1 << 0;
-const QUERY_CACHE: u32 = 1 << 1;
-const BUFFER_CACHE: u32 = 1 << 2;
-const SHADER_CACHE: u32 = 1 << 3;
-
-enum_flags! {
-    pub struct CacheType: u32 {
-        const NONE = 0;
-        const TEXTURE_CACHE = TEXTURE_CACHE;
-        const QUERY_CACHE = QUERY_CACHE;
-        const BUFFER_CACHE = BUFFER_CACHE;
-        const SHADER_CACHE = SHADER_CACHE;
-        const NO_TEXTURE_CACHE = QUERY_CACHE | BUFFER_CACHE | SHADER_CACHE;
-        const NO_BUFFER_CACHE = TEXTURE_CACHE | QUERY_CACHE | SHADER_CACHE;
-        const NO_QUERY_CACHE = TEXTURE_CACHE | BUFFER_CACHE | SHADER_CACHE;
-        const ALL = TEXTURE_CACHE | QUERY_CACHE | BUFFER_CACHE | SHADER_CACHE;
-    }
 }

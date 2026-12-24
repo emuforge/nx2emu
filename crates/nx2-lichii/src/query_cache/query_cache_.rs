@@ -347,9 +347,9 @@ impl QueryCacheBase {
         mut payload: u32,
         subreport: u32,
     ) {
-        let has_timestamp = flags.has(QueryPropertiesFlags::HAS_TIMEOUT);
-        let is_fence = flags.has(QueryPropertiesFlags::IS_A_FENCE);
-        let mirrored = flags.has(QueryPropertiesFlags::NX2_MIRROR);
+        let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
+        let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
+        let mirrored = flags.has(QueryPropertiesFlags::Nx2Mirror);
         let requested_type = counter_type;
         let asid = gpu_memory.get_id();
         if *QUERY_TRACE || (*SEM_WATCH != 0 && (addr & !0xf) == *SEM_WATCH) {
@@ -631,7 +631,7 @@ impl QueryCacheBase {
             runtime.end_host_conditional_rendering(context);
             return false;
         }
-        let mode = ComparisonMode::from_raw(condition.mode.0);
+        let mode = ComparisonMode(condition.mode.0);
         let address = condition.address();
         match mode {
             ComparisonMode::True | ComparisonMode::False => {
@@ -653,7 +653,7 @@ impl QueryCacheBase {
                     mode == ComparisonMode::IfEqual,
                 )
             }
-            ComparisonMode::MaxComparisonMode => false,
+            _ => false,
         }
     }
 

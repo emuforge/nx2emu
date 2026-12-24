@@ -128,7 +128,7 @@ impl RasterizerFlush for CachesFlush<'_, '_> {
         if addr == 0 || size == 0 {
             return;
         }
-        debug_assert!(!which.contains(CacheType::TEXTURE_CACHE));
+        debug_assert!(!which.has(CacheType::TEXTURE_CACHE));
         macro_rules! buffer_runtime {
             () => {
                 vk_buffer_cache::Runtime {
@@ -143,7 +143,7 @@ impl RasterizerFlush for CachesFlush<'_, '_> {
                 }
             };
         }
-        if which.contains(CacheType::BUFFER_CACHE) {
+        if which.has(CacheType::BUFFER_CACHE) {
             // A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect).
             let landed = self.buffer_cache_runtime.nx2_slots().land_range(
                 &mut *runtime.scheduler,
@@ -172,7 +172,7 @@ impl RasterizerFlush for CachesFlush<'_, '_> {
             }
             self.buffer_cache.download_memory(&mut buffer_runtime!(), addr, size as u64);
         }
-        if which.contains(CacheType::QUERY_CACHE)
+        if which.has(CacheType::QUERY_CACHE)
             && let Some(queries) = &mut self.queries
         {
             let mut context = QueryContext {
@@ -3815,22 +3815,22 @@ impl RasterizerVulkan {
         if addr == 0 || size == 0 {
             return;
         }
-        if which.contains(CacheType::BUFFER_CACHE) {
+        if which.has(CacheType::BUFFER_CACHE) {
             // A reader that flushes first gets the GPU-written list words owed there (Nx2ListIndirect).
             self.nx2_land_range(addr, size, OwedReader::Flush);
         }
-        if which.intersects(CacheType::TEXTURE_CACHE | CacheType::BUFFER_CACHE) {
+        if which.has(CacheType::TEXTURE_CACHE | CacheType::BUFFER_CACHE) {
             // CPU writes into GPU-written memory are only collected when they happen. Apply them
             // first, or the download writes the stale GPU copy over them.
             self.invalidate_gpu_cache();
         }
-        if which.contains(CacheType::TEXTURE_CACHE) {
+        if which.has(CacheType::TEXTURE_CACHE) {
             textures!(self, download_memory(addr, size));
         }
-        if which.contains(CacheType::BUFFER_CACHE) {
+        if which.has(CacheType::BUFFER_CACHE) {
             buffers!(self, download_memory(addr, size));
         }
-        if which.contains(CacheType::QUERY_CACHE) {
+        if which.has(CacheType::QUERY_CACHE) {
             self.flush_queries(addr, size);
         }
     }
@@ -3890,17 +3890,16 @@ impl RasterizerVulkan {
 
     pub fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
         // GPU-written list words owed there land in guest memory at the flush (Nx2ListIndirect).
-        if which.contains(CacheType::BUFFER_CACHE) && self.buffer_cache_runtime.nx2_owes(addr, size)
-        {
+        if which.has(CacheType::BUFFER_CACHE) && self.buffer_cache_runtime.nx2_owes(addr, size) {
             return true;
         }
-        if which.contains(CacheType::BUFFER_CACHE)
+        if which.has(CacheType::BUFFER_CACHE)
             && nx2_may_be_gpu_written(addr, size)
             && self.buffer_cache.is_region_gpu_modified(addr, size as usize)
         {
             return true;
         }
-        if which.contains(CacheType::TEXTURE_CACHE) {
+        if which.has(CacheType::TEXTURE_CACHE) {
             return self.texture_cache.is_region_gpu_modified(addr, size);
         }
         false
@@ -3962,7 +3961,7 @@ impl RasterizerVulkan {
     }
 
     pub fn prepare_region_write(&mut self, addr: DAddr, size: u64, which: CacheType) {
-        if addr == 0 || size == 0 || !which.contains(CacheType::BUFFER_CACHE) {
+        if addr == 0 || size == 0 || !which.has(CacheType::BUFFER_CACHE) {
             return;
         }
         // MemoryManager landed the read downloads here just before (finish_read) and writes guest memory
@@ -3974,17 +3973,17 @@ impl RasterizerVulkan {
         if addr == 0 || size == 0 {
             return;
         }
-        if which.contains(CacheType::TEXTURE_CACHE) {
+        if which.has(CacheType::TEXTURE_CACHE) {
             textures!(self, write_memory(addr, size));
         }
-        if which.contains(CacheType::BUFFER_CACHE) {
+        if which.has(CacheType::BUFFER_CACHE) {
             // Engine/host backing writes never fault through fastmem; keep tracked pages tracked.
             buffers!(self, write_memory(addr, size, true, true, false));
         }
-        if which.contains(CacheType::QUERY_CACHE) {
+        if which.has(CacheType::QUERY_CACHE) {
             self.query_cache.invalidate_region(&mut self.query_cache_runtime, addr, size as usize);
         }
-        if which.contains(CacheType::SHADER_CACHE) {
+        if which.has(CacheType::SHADER_CACHE) {
             self.pipeline_cache.invalidate_region(addr, size as usize);
         }
     }

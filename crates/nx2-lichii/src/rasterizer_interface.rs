@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub use nx2_gpu::GpuWrittenList;
 use nx2_gpu::nx2::Semaphores;
 use nx2_types::{COUNTER_HZ, Clock};
 
@@ -41,23 +42,6 @@ thread_local! {
     /// Set while the query cache signals the fence that writes a fence-flagged report, so the fence
     /// manager makes that fence even when it is empty (FenceManager::SignalFence).
     pub static G_SIGNALING_QUERY_REPORT_FENCE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Switch 2, from the GPU thread's front: where a GPU-written command list's words are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GpuWrittenList {
-    /// Neither: the caller drains, flushes the page and notes it synced
-    Unknown,
-    /// `out` (within one 4 KiB page) is filled from the copy made after its writer
-    Copied,
-    /// Guest memory holds the page: no GPU work wrote it since it was flushed
-    Synced,
-    /// Draws write the page: ask again with `past_sync` once the split's back ran the work
-    /// before the last host-level wait (GpuSplit::WaitForSync)
-    NeedsSync,
-    /// Only with `pending_tick`: the copy is not done yet, `*pending_tick` is the host GPU
-    /// tick that completes it. Ask again once IsGpuTickDone(*pending_tick).
-    Pending,
 }
 
 /// `VideoCore::ReadDownloadsMayCover`. The bitmap of the pages that may hold GPU writes (`Tegra::Nx2MayBeGpuWritten`) is not
