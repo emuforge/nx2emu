@@ -1328,10 +1328,8 @@ impl Inner {
             self.empty("a sampler that is not in the table");
         }
         let words = words.unwrap_or_default();
-        let linear = vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-        let filters = seen.is_some_and(|(_, view, texels)| {
-            texels == TexelKind::Float && self.gpu.supports(view.format, linear)
-        });
+        let through = seen.as_ref().map(|(_, view, texels)| (view, *texels));
+        let key = SamplerKey::new(&self.gpu, words, compares, through);
         let view = match seen {
             Some((index, view, _)) => {
                 let view = self.targets.target(index).look(&self.recorder, view)?;
@@ -1340,11 +1338,13 @@ impl Inner {
             }
             None => vk::ImageView::null(),
         };
-        let key = SamplerKey { words, compares, filters };
         let sampler = match self.samplers.get(&key) {
             Some(&sampler) => sampler,
             None => {
-                let (sampler, missing) = textures::sampler(&self.gpu, &key)?;
+                let most = self.gpu.borders.map_or(0, |borders| borders.most);
+                let is_full = key.is_custom()
+                    && self.samplers.keys().filter(|key| key.is_custom()).count() >= most;
+                let (sampler, missing) = textures::sampler(&self.gpu, &key, is_full)?;
                 self.samplers.insert(key, sampler);
                 for what in missing {
                     self.say(format!("graphics card: {what} is not supported yet"));

@@ -118,6 +118,20 @@ pub fn srgb(format: vk::Format) -> Option<vk::Format> {
     })
 }
 
+/// Whether its colours are in sRGB.
+pub fn is_srgb(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::BC1_RGBA_SRGB_BLOCK
+            | F::BC2_SRGB_BLOCK
+            | F::BC3_SRGB_BLOCK
+            | F::BC7_SRGB_BLOCK
+    )
+}
+
 /// Pixels in a block of a compressed format to each side. 1 for others.
 pub fn block(format: vk::Format) -> u32 {
     if (vk::Format::BC1_RGB_UNORM_BLOCK..=vk::Format::BC7_SRGB_BLOCK).contains(&format) {
