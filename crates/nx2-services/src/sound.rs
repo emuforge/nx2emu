@@ -802,7 +802,8 @@ mod tests {
         effects[..3].copy_from_slice(&effect);
         let mut behavior = shape(digit)[0x30..].to_vec();
         behavior.resize(0x10, 0);
-        let parts = [&behavior, &pools, &[0; 0x70], voice, &effects, &[0; 0x20], &[0; 0x150]];
+        let parts: [&[u8]; 7] =
+            [&behavior, &pools, &[0; 0x70], voice, &effects, &[0; 0x20], &[0; 0x150]];
         let mut raw = vec![0; 0x40];
         let sizes = [0x10, 5 * 0x20, voice.len() as u32, 0x70, 0xc0, 0x20, 0x140, 0x10];
         sizes.iter().enumerate().for_each(|(n, size)| put(&mut raw, 4 + n * 4, *size));
