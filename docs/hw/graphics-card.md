@@ -52,7 +52,8 @@ that touches several makes them one.
 Each of these has a line in the log when it is first needed.
 
 - Draws, compute work, textures, copies on the card, and queries other than payloads.
-- Loading a target from guest memory, writing one back, and carrying content over when memory is used in another shape.
+- Loading a target from guest memory, writing one back, and carrying content over when memory is used in another shape. A
+  target notices when another one was drawn over its bytes, but for overlaps that only the gaps between blocks make.
 - Targets with several samples in a pixel, and volumes of depths.
 - More than one layer in a picture, and a picture that only guest memory has.
 
