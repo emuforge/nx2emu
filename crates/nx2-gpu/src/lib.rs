@@ -24,6 +24,7 @@ pub mod mme;
 pub mod native_qmd;
 mod null;
 pub mod nx2;
+pub mod nx2_fast_draw;
 mod port;
 pub mod pushbuffer;
 pub mod query_cache;

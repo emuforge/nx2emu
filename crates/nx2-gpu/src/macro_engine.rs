@@ -13,6 +13,7 @@ use crate::gpu::{Context, MACRO_REGISTERS_START, Shared};
 use crate::memory_manager::{GPUVAddr, Order};
 use crate::mme::{self, CODE_WORDS};
 use crate::native_qmd::reduce;
+use crate::nx2_fast_draw::{self, Reason};
 use crate::trace::words;
 
 /// `positions`: where macros can start.
@@ -111,6 +112,7 @@ impl Context<'_> {
     fn flush_for_macro(&mut self, source: GPUVAddr, size: usize) {
         self.flush_pending_queries(source, size);
         if self.is_memory_dirty(source, size, CacheType::BUFFER_CACHE) {
+            nx2_fast_draw::break_(Reason::Call, 0);
             self.flush_region(source, size, CacheType::BUFFER_CACHE);
         }
     }

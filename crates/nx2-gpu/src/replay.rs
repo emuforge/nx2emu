@@ -11,6 +11,7 @@ use crate::counters::Counters;
 use crate::gpu::{Counts, Gpu};
 use crate::memory_manager::Mapping;
 use crate::null::NullRenderer;
+use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{Layer, SpaceId, SpaceKind};
 use crate::queued::Queue;
 use crate::renderer::Renderer;
@@ -280,6 +281,7 @@ impl Replay {
             // Images of a recording are at addresses of the device.
             let device = shared.memory.device.as_ref();
             let translate = |layer: &Layer| device?.find(layer.address)?.target.map(PAddr);
+            nx2_fast_draw::break_(Reason::TickWork, 0);
             shared.renderer.present(layers, fences, &translate);
             self.waiting.pop_front();
         }

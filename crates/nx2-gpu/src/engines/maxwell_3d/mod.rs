@@ -10,11 +10,13 @@
 // Left out:
 // - the front half of the split graphics thread (maxwell_3d.cpp:1883-3586) and what its back half calls in place of
 //   `CallMethod` (735-1235), which do the same faster;
-// - the fast draw (334-565, 1586-1806);
+// - `WriteBoundConstantBuffer` (1592-1763), a faster way for the constants that `ProcessCBMultiData` writes: all go the
+//   general way, which notes them for the fast draw too;
 // - `RefreshParameters` (278-292) and the replaced attributes (1877-1881), which the macros of the first Switch use;
 // - `StampQueryResult` (1386-1400), which nothing calls, and the traces.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
+mod fast_draw;
 pub mod regs;
 
 pub use super::draw_manager;
@@ -34,6 +36,7 @@ use crate::engines::draw_manager::{
 use crate::engines::engine_upload;
 use crate::gpu::{Context, MACRO_REGISTERS_START};
 use crate::memory_manager::Order;
+use crate::nx2_fast_draw::{self, DeviceSpans, Reason};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::renderer::Dirty;
 
@@ -119,6 +122,9 @@ pub struct Maxwell3D {
     pub(crate) upload_state: engine_upload::State,
     /// `cb_bind_tokens`: how often the mappings had changed when a buffer was bound.
     bind_tokens: [[u64; MAX_CONST_BUFFERS]; MAX_SHADER_STAGE],
+    /// Device memory of the texture and sampler header tables (`note_fast_draw_constant_data`).
+    fast_draw_header_spans: DeviceSpans,
+    fast_draw_sampler_spans: DeviceSpans,
     /// The macro whose parameters are collected, and those.
     pub(crate) executing_macro: usize,
     pub(crate) macro_params: Vec<u32>,
@@ -142,6 +148,8 @@ impl Default for Maxwell3D {
             execute_on: true,
             upload_state: engine_upload::State::default(),
             bind_tokens: [[u64::MAX; MAX_CONST_BUFFERS]; MAX_SHADER_STAGE],
+            fast_draw_header_spans: DeviceSpans::default(),
+            fast_draw_sampler_spans: DeviceSpans::default(),
             executing_macro: 0,
             macro_params: Vec::new(),
             groups: Dirty::ALL,
@@ -325,6 +333,10 @@ impl Context<'_> {
         }
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         if std::mem::replace(&mut maxwell_3d.regs.reg_array_mut()[method], argument) != argument {
+            // A changed register that doesn't only parameterize the next draw ends fast draw reuse.
+            if nx2_fast_draw::enabled() && !fast_draw::is_fast_draw_parameter(method) {
+                nx2_fast_draw::break_(Reason::Register, method as u32);
+            }
             maxwell_3d.groups = maxwell_3d.groups | self.shared.groups[method];
         }
         let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
@@ -396,7 +408,10 @@ impl Context<'_> {
         let shadow = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
         match method {
             CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END => self.process_cb_multi_data(words),
-            reg_index::INLINE_DATA => self.upload_process_data_words(Class::Threed, words),
+            reg_index::INLINE_DATA => {
+                nx2_fast_draw::break_(Reason::InlineData, 0);
+                self.upload_process_data_words(Class::Threed, words);
+            }
             reg_index::DRAW_INLINE_INDEX | INLINE_INDEX_2X16_EVEN | INLINE_INDEX_4X8_INDEX0
                 if shadow != ShadowRamControl::Replay =>
             {
@@ -447,6 +462,12 @@ impl Context<'_> {
         nonshadow_argument: u32,
         is_last_call: bool,
     ) {
+        if !DrawManager::is_instance_loop_method(method)
+            && !fast_draw::is_fast_draw_delta_method(method)
+            && !fast_draw::is_fast_draw_query_method(method)
+        {
+            nx2_fast_draw::break_(Reason::Method, method as u32);
+        }
         let class = Class::Threed;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         match method {
@@ -523,6 +544,15 @@ impl Context<'_> {
         let sequence_address = report_semaphore.address();
         let query_type = QueryType(query.report().0);
         let (payload, subreport) = (report_semaphore.payload, query.sub_report());
+        if nx2_fast_draw::enabled()
+            && matches!(
+                query.operation(),
+                report_semaphore::Operation::Release | report_semaphore::Operation::ReportOnly
+            )
+        {
+            let bytes = if query.short_query() != 0 { 4 } else { 16 };
+            self.note_fast_draw_constant_data(sequence_address, sequence_address + bytes);
+        }
         match query.operation() {
             report_semaphore::Operation::Release => {
                 if query.short_query() != 0 {
@@ -625,6 +655,9 @@ impl Context<'_> {
         if is_same && *token == map_serial {
             return;
         }
+        if *old != buffer {
+            nx2_fast_draw::note_bind(stage_index, slot as u32);
+        }
         if !is_same {
             maxwell_3d.groups = maxwell_3d.groups | Dirty::CONSTANTS;
         }
@@ -658,6 +691,9 @@ impl Context<'_> {
         let bytes: Vec<u8> = words.iter().take(room).flat_map(|word| word.to_le_bytes()).collect();
         if !bytes.is_empty() {
             let address = const_buffer.address() + u64::from(offset);
+            if nx2_fast_draw::uniform_delta_enabled() {
+                self.note_fast_draw_constant_data(address, address + bytes.len() as u64);
+            }
             self.write_block_cached(address, &bytes, Order::List, "a constant");
         }
         if bytes.len() != words.len() * 4 {

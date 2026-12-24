@@ -11,10 +11,12 @@ use nx2_types::Fence;
 use crate::classes::Class;
 use crate::control::channel_state::Channel;
 use crate::gpu::{Context, Gpu, Hold};
+use crate::nx2_fast_draw::{self, Reason};
 
 impl Context<'_> {
     /// `BindChannel`.
     fn bind_channel(&mut self) {
+        nx2_fast_draw::break_unsplit(Reason::Call);
         let id = self.channel.id;
         if self.shared.renderer.is_rasterizer() && self.shared.bound_channel.replace(id) != Some(id)
         {

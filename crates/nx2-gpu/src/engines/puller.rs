@@ -21,6 +21,7 @@ use crate::gpu::{Context, Hold};
 use crate::log;
 use crate::memory_manager::GPUVAddr;
 use crate::nx2::{ACQUIRE_EQUAL, ACQUIRE_GEQUAL, ACQUIRE_MASK, MAX_WAITERS, WRITE_LONG, matches};
+use crate::nx2_fast_draw::{self, Reason};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 
 /// `Puller::Regs::NUM_REGS`.
@@ -233,9 +234,13 @@ impl Context<'_> {
 
     /// `Puller::ProcessFenceActionMethod`.
     fn process_fence_action_method(&mut self, fence_action: u32) {
+        nx2_fast_draw::break_unsplit(Reason::Call);
         match fence_action & 1 {
             // `Acquire`. Lichii does not wait here.
-            0 => self.release_fences(true),
+            0 => {
+                self.release_fences(true);
+                nx2_fast_draw::note_sync();
+            }
             // `Increment`.
             _ => self.signal_sync_point(fence_action >> 8),
         }
@@ -256,6 +261,7 @@ impl Context<'_> {
                 false => QueryPropertiesFlags::HasTimeout,
             };
             let mirror = self.shared.semaphores.semaphore_mirror(address);
+            nx2_fast_draw::break_unsplit(Reason::Call);
             self.query(Class::Channel, address, QueryType::Payload, properties, payload, 0);
             if let Some(mirror) = mirror {
                 let properties = properties | QueryPropertiesFlags::Nx2Mirror;
@@ -266,6 +272,8 @@ impl Context<'_> {
         // Switch 2 waits on semaphores the CPU (or another channel) releases, e.g. once it has
         // written the commands this channel runs next: suspend the channel until the value is
         // met instead of reading ahead (approach from changes.patch).
+        // The draws before it already ran: this ends their uniform keeps.
+        nx2_fast_draw::note_sync();
         if !matches!(operation, ACQUIRE_EQUAL | ACQUIRE_GEQUAL | ACQUIRE_MASK) {
             return self.shared.unknown(format!("Invalid semaphore operation {operation}"));
         }
@@ -280,6 +288,8 @@ impl Context<'_> {
             reported: false,
         };
         if self.is_acquired(&acquire) {
+            // Found met: the CPU may have rewritten what the next draws read before it released.
+            nx2_fast_draw::note_sync();
             return;
         }
         // Registered before the fences run, so a release among them that meets the value counts
@@ -313,10 +323,12 @@ impl Context<'_> {
         let payload = regs[method::SEMAPHORE_PAYLOAD_LO];
         let operation = argument & 7;
         if operation == 1 {
+            nx2_fast_draw::break_unsplit(Reason::Call);
             let properties = QueryPropertiesFlags::IsAFence;
             return self.query(Class::Channel, address, QueryType::Payload, properties, payload, 0);
         }
         self.shared.counts.acquires += 1;
+        nx2_fast_draw::break_(Reason::Fence, 0);
         let is_ready = |word: u32| match operation {
             0 => word == payload,
             2 => word >= payload,
@@ -352,11 +364,18 @@ impl Context<'_> {
             | method::MEM_OP_C
             | method::MEM_OP_D
             | method::SEMAPHORE_ADDR_LO..=method::SEMAPHORE_ACQUIRE => {}
-            method::REF_CNT => self.shared.renderer.signal_reference(),
+            method::REF_CNT => {
+                nx2_fast_draw::break_unsplit(Reason::Call);
+                self.shared.renderer.signal_reference();
+            }
             method::SYNCPOINT_OPERATION => self.process_fence_action_method(argument),
-            method::WAIT_FOR_IDLE => self.wait_for_idle(),
+            method::WAIT_FOR_IDLE => {
+                nx2_fast_draw::break_unsplit(Reason::Call);
+                self.wait_for_idle();
+            }
             method::SEMAPHORE_OPERATION => self.process_semaphore_trigger_method(argument),
             method::MEM_OP_B => {
+                nx2_fast_draw::break_unsplit(Reason::Call);
                 self.shared.renderer.invalidate_gpu_cache();
             }
             method::SEMAPHORE_RELEASE => self.process_semaphore_execute(argument),
