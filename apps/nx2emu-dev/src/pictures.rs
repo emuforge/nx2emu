@@ -1,5 +1,6 @@
 //! Pictures of a game that runs, as PNGs.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nx2_core::Watcher;
 use nx2_gpu::{Frame, Renderer};
-use nx2_vk::{Report, VulkanRenderer};
+use nx2_vk::{Report, Step, VulkanRenderer};
 
 /// The files are written on their own thread, so that the game does not wait for them.
 pub struct Pictures {
@@ -15,6 +16,7 @@ pub struct Pictures {
     writer: JoinHandle<Result<(), String>>,
     folder: PathBuf,
     every: u32,
+    steps: Option<u32>,
     report: Receiver<End>,
     ended: Sender<End>,
 }
@@ -30,20 +32,21 @@ struct Watch {
     files: Sender<(PathBuf, Frame)>,
     folder: PathBuf,
     every: u32,
+    steps: Option<u32>,
     start: Instant,
     shown: Vec<Duration>,
     ended: Sender<End>,
 }
 
 impl Pictures {
-    pub fn new(folder: &Path, every: u32) -> Result<Self, String> {
+    pub fn new(folder: &Path, every: u32, steps: Option<u32>) -> Result<Self, String> {
         std::fs::create_dir_all(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
         let (files, to_write) = channel::<(PathBuf, Frame)>();
         let writer = std::thread::spawn(move || {
             to_write.iter().try_for_each(|(path, frame)| crate::replay::save(&path, &frame))
         });
         let (ended, report) = channel();
-        Ok(Self { files, writer, folder: folder.to_owned(), every, report, ended })
+        Ok(Self { files, writer, folder: folder.to_owned(), every, steps, report, ended })
     }
 
     pub fn watcher(&self) -> Box<dyn Watcher> {
@@ -51,6 +54,7 @@ impl Pictures {
             files: self.files.clone(),
             folder: self.folder.clone(),
             every: self.every,
+            steps: self.steps,
             start: Instant::now(),
             shown: Vec::new(),
             ended: self.ended.clone(),
@@ -75,10 +79,29 @@ impl Pictures {
     }
 }
 
+/// Writes each step from now on, with the time until the card had done it. A step that never ends is the last one.
+fn tell(renderer: &VulkanRenderer, file: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(file)?;
+    let (mut count, mut last) = (0, Instant::now());
+    renderer.tell(Some(Box::new(move |step: Step| {
+        let mut text = format!("step {count}, {:?}: {}\n", last.elapsed(), step.what);
+        step.uses.iter().for_each(|line| text += &format!("{line}\n"));
+        // What cannot be written is missing in the file.
+        let _ = file.write_all(text.as_bytes());
+        (count, last) = (count + 1, Instant::now());
+    })));
+    Ok(())
+}
+
 impl Watcher for Watch {
     fn shown(&mut self, renderer: &mut VulkanRenderer) {
         let (number, at) = (self.shown.len() as u32, self.start.elapsed());
         self.shown.push(at);
+        if self.steps == Some(number)
+            && let Err(why) = tell(renderer, &self.folder.join("steps.txt"))
+        {
+            eprintln!("steps.txt: {why}");
+        }
         if number % self.every != 0 {
             return;
         }

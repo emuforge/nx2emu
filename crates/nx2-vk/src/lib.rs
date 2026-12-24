@@ -987,7 +987,12 @@ impl Inner {
             }
         };
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
-            told.push(format!("  vertex program {vertex_at:x?}, pixel program {:x?}", program(5)));
+            told.push(format!(
+                "  vertex program {} at {vertex_at:x?}, pixel program {:?} at {:x?}",
+                vertex.id,
+                pixel.as_ref().map(|pixel| pixel.id),
+                program(5)
+            ));
             let shapes = colours.iter().flatten().map(|(to, ..)| self.targets.target(*to).shape);
             told.extend(shapes.map(|shape| format!("  to {shape:x?}")));
             told.push(format!("  {fixed:?}"));
@@ -1449,6 +1454,9 @@ impl Inner {
         };
         if shader.needs_subgroup32 && !self.gpu.host.subgroup32 {
             return self.refuse("a Compute program needs 32 lanes, which the card cannot fix");
+        }
+        if let Some(Telling { uses: told, .. }) = &mut self.telling {
+            told.push(format!("  program {} at {at:x?}, groups {grid:?}, {sizes:?}", shader.id));
         }
         let mut uses = Uses::default();
         let mut bound = match self.bindings(state, stage, &shader, linked, &mut uses)? {
