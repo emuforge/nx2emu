@@ -3,12 +3,12 @@
 //! An image is loaded from guest memory when it is new, and again when something else has written its bytes. For each byte
 //! at most one image has something that memory does not have. Another image over the same bytes gets it through guest memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::{GpuVa, PAddr, QuickMap, QuickSet};
 
 use crate::astc;
 use crate::buffers::Buffers;
@@ -99,12 +99,12 @@ pub struct Targets {
     owners: BTreeSet<usize>,
     pub owned: u64,
     /// Which of them have memory in a block of [`BLOCK`] bytes.
-    blocks: HashMap<u64, Vec<usize>>,
+    blocks: QuickMap<u64, Vec<usize>>,
     /// What [`Targets::get`] found before, by the address of the place. That is kept so that no other one gets its address.
-    known: HashMap<(Shape, usize), (usize, Arc<Place>)>,
+    known: QuickMap<(Shape, usize), (usize, Arc<Place>)>,
     /// The same for [`Targets::sparse`], and the names of all of them.
-    known_sparse: HashMap<(Shape, (u32, GpuVa)), usize>,
-    names: HashSet<(u32, GpuVa)>,
+    known_sparse: QuickMap<(Shape, (u32, GpuVa)), usize>,
+    names: QuickSet<(u32, GpuVa)>,
     count: u64,
     picture: u64,
 }
@@ -458,7 +458,7 @@ impl Targets {
         self.blocks.clear();
         // The new numbers of those that stay.
         let mut numbers = vec![None; self.list.len()];
-        let gone: HashSet<_> = gone.iter().map(|index| index.0).collect();
+        let gone: QuickSet<_> = gone.iter().map(|index| index.0).collect();
         for (number, target) in std::mem::take(&mut self.list).into_iter().enumerate() {
             if gone.contains(&number) {
                 recorder.retire(target.into_garbage());

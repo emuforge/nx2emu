@@ -30,7 +30,7 @@ mod textures;
 mod tiles;
 mod tiling;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -43,7 +43,7 @@ use nx2_gpu::{
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
-use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr};
+use nx2_types::{Clock, Fence, GpuVa, PAGE_SIZE, PAddr, QuickMap};
 
 pub use gpu::{Error, MemoryUse, Messages, Options};
 pub use record::Given;
@@ -158,9 +158,9 @@ struct Inner {
     /// How many were shown.
     pictures: u64,
     shares: share::Shares,
-    samplers: HashMap<SamplerKey, vk::Sampler>,
+    samplers: QuickMap<SamplerKey, vk::Sampler>,
     /// Where images are, by address space, address and size, with the count of changes that it was found at.
-    places: HashMap<(u32, u64, u64), (u64, Arc<Place>)>,
+    places: QuickMap<(u32, u64, u64), (u64, Arc<Place>)>,
     /// How many bytes images that have memory only in parts may have together.
     room: u64,
     /// From how much of the card's memory on images are dropped that no picture used for some time, and for a short time.
@@ -226,8 +226,8 @@ impl VulkanRenderer {
             shown: None,
             pictures: 0,
             shares: share::Shares::default(),
-            samplers: HashMap::new(),
-            places: HashMap::new(),
+            samplers: QuickMap::default(),
+            places: QuickMap::default(),
             room,
             limits,
             stores_wait: false,
@@ -442,7 +442,15 @@ impl Inner {
         self.targets.set_only_here(index, false);
         self.note_owners();
         let target = self.targets.target(index);
-        let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
+        let is_stored = match target.store(&mut self.recorder, &mut self.buffers) {
+            Ok(is_stored) => is_stored,
+            Err(why) => {
+                // Only the image has them still.
+                self.targets.set_only_here(index, true);
+                self.note_owners();
+                return Err(why);
+            }
+        };
         let name = shape.name();
         if is_stored {
             *self.report.stored.entry(name).or_default() += 1;
@@ -465,6 +473,7 @@ impl Inner {
     fn close(&mut self) {
         let mut rest = self.buffers.close();
         rest.extend(self.targets.close());
+        rest.extend(self.draws.buffers());
         rest.extend(
             self.shown.take().map(|shown| Garbage::Image(shown.image, vec![], vec![shown.part])),
         );

@@ -199,6 +199,38 @@ fn the_time_in_a_report_is_in_nanoseconds() {
 }
 
 #[test]
+fn targets_that_only_share_a_page_are_written_back_one_by_one() {
+    each_card(&[], |bench| {
+        // 16 x 8 pixels are one block of 512 bytes. So eight of them are in a page.
+        let clear = |bench: &mut Bench, index: u64, value: f32| {
+            let mut state = State::new();
+            state.colour(0, 0x1000 + index * 0x200, 0xd5, [16, 8, 1], false);
+            state.set(0x10f8, 1 << 4).set(0xd6c, 16 << 16).set(0xd70, 8 << 16);
+            state.values([value.to_bits(); 4]);
+            bench.renderer.clear(&mut state, &Clear { flags: flags(0xf, 0, 0), layers: 1 });
+        };
+        for round in [0.2, 0.6] {
+            (0..16).for_each(|index| clear(bench, index, round));
+            // Commands ask for one of them, and the guest for another one.
+            let part = (round * 255.0f32).round() as u8;
+            let wanted = 0x1600..0x1800;
+            lock(&bench.renderer.inner).run("bytes", |inner| inner.bring_back(&wanted));
+            assert_eq!(bench.on_card(0x1600, 0x200), [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1a00), 0x200);
+            let mut memory = [0; 0x200];
+            bench.guest.copy_out(PAddr(0x1a00), &mut memory);
+            assert_eq!(memory, [part; 0x200]);
+            bench.renderer.flush(PAddr(0x1000), 0x2000);
+            let mut memory = [0; 0x2000];
+            bench.guest.copy_out(PAddr(0x1000), &mut memory);
+            assert!(memory == [part; 0x2000]);
+        }
+        let report = bench.renderer.report();
+        assert_eq!(report.left_out.len(), 0, "{report:?}");
+    });
+}
+
+#[test]
 fn a_report_that_the_card_has_not_made_is_known_without_waiting() {
     each_card(&[], |bench| {
         bench.guest.copy_in(PAddr(0), &[7; 64]);

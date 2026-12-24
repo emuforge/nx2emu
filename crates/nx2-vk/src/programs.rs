@@ -4,7 +4,7 @@
 //! are written down. A program that was translated is used again when its memory was not written since, or has the same
 //! bytes, and each question has the same answer as then.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use nx2_gpu::{EngineState, Mappings, ShaderStage};
 use nx2_shader::{
     ComputeSizes, Environment, Resource, Stage, TexelKind, TextureKind, Translation, translate,
 };
-use nx2_types::{GpuVa, PAGE_SIZE, PAddr};
+use nx2_types::{GpuVa, PAGE_SIZE, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::gpu::{Error, Gpu, Named};
@@ -277,7 +277,7 @@ impl Environment for Notes<'_, '_, '_> {
 /// All programs, by the stage and the address of the first byte in memory and for the graphics processor.
 #[derive(Default)]
 pub struct Programs {
-    list: HashMap<(ShaderStage, PAddr, GpuVa), Program>,
+    list: QuickMap<(ShaderStage, PAddr, GpuVa), Program>,
     count: u64,
     /// Where each program goes that is translated, as the console has it and as the card gets it.
     pub folder: Option<PathBuf>,

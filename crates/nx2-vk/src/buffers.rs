@@ -7,12 +7,12 @@
 //! The order in [`Buffers::sync`] matters: a page is watched first and copied then, so that a write of the guest during
 //! the copy is seen the next time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use ash::vk;
 use nx2_mem::PhysicalMemory;
-use nx2_types::{PAGE_SIZE, PAddr};
+use nx2_types::{PAGE_SIZE, PAddr, QuickMap};
 
 use crate::gpu::Error;
 use crate::memory::Purpose;
@@ -53,7 +53,7 @@ pub struct Buffers {
     stamps: Vec<u64>,
     clock: u64,
     /// What [`Buffers::words`] read, with the page's stamp.
-    words: HashMap<u64, (u64, [u32; 8])>,
+    words: QuickMap<u64, (u64, [u32; 8])>,
     /// How often buffers became one. What was given out before is out of date then.
     pub merges: u64,
 }
@@ -86,7 +86,7 @@ impl Buffers {
             drawn: Vec::new(),
             stamps,
             clock: 0,
-            words: HashMap::new(),
+            words: QuickMap::default(),
             merges: 0,
         }
     }
@@ -382,8 +382,9 @@ impl Buffers {
         size: u64,
     ) -> Result<(vk::Buffer, u64), Error> {
         let range = at.0..at.0 + size;
-        // An upload takes whole pages.
-        self.is_back(&pages(&range))?;
+        // An upload takes whole pages. What an image has of their other bytes is old there until it is written back, which
+        // changes the page again.
+        self.is_back(&range)?;
         let found = self.find(recorder, &range)?;
         let whole = pages(&range);
         self.look();

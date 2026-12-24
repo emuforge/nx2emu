@@ -7,11 +7,11 @@
 //! Where the guest has no memory, programs read zeros. A card that is not strict does not promise that for a block without
 //! memory, so there all such blocks share one that is filled with zeros.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use ash::vk;
-use nx2_types::{GpuVa, PAddr};
+use nx2_types::{GpuVa, PAddr, QuickMap};
 
 use crate::buffers::Buffers;
 use crate::format;
@@ -240,7 +240,7 @@ pub struct Sparse {
     /// The address space and the address it was named by.
     pub name: (u32, GpuVa),
     grid: Grid,
-    parts: HashMap<Block, Part>,
+    parts: QuickMap<Block, Part>,
     /// Bytes of these.
     pub bytes: u64,
     /// The bytes of the image that memory may have newer.
@@ -531,7 +531,7 @@ impl Sparse {
         Some(Self {
             name,
             grid,
-            parts: HashMap::new(),
+            parts: QuickMap::default(),
             bytes: 0,
             dirty,
             lacks: false,

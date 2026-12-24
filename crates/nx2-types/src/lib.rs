@@ -3,10 +3,12 @@
 
 mod addr;
 mod id;
+mod quick;
 mod result;
 
 pub use addr::{GpuVa, PAGE_BITS, PAGE_SIZE, PAddr, VAddr};
 pub use id::{Id, Table};
+pub use quick::{QuickHasher, QuickMap, QuickSet};
 pub use result::ResultCode;
 
 /// The rate of the console's system counter (CNTFRQ_EL0), in ticks a second.

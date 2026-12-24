@@ -10,13 +10,12 @@
 //! a pixel of the destination there to get the middle of the samples. With the origin in the centre the first pixel begins
 //! at that place, which is Lichii's reading.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ash::vk;
 use nx2_gpu::EngineState;
-use nx2_types::GpuVa;
+use nx2_types::{GpuVa, QuickMap};
 
 use crate::Inner;
 use crate::format::{self, Colour, Numbers};
@@ -43,7 +42,7 @@ pub struct Copies {
     sampler: vk::Sampler,
     set: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    list: HashMap<(vk::Format, Numbers), vk::Pipeline>,
+    list: QuickMap<(vk::Format, Numbers), vk::Pipeline>,
 }
 
 /// An image of the 2D class.
