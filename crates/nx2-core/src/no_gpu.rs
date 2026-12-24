@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nx2_gpu::{
-    Counters, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind, SubmitError, Syncpoints,
+    Counters, GpuPort, MapFlags, Present, Refresh, SpaceId, SpaceKind, SparseRegions, SubmitError,
+    Syncpoints,
 };
 use nx2_mem::PhysicalMemory;
 use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
@@ -35,6 +36,7 @@ struct Tables {
 /// No graphics processor.
 pub struct NoGpu {
     counters: Arc<Counters>,
+    sparse_regions: Arc<SparseRegions>,
     refresh: Refresh,
     clock: Arc<dyn Clock>,
     memory: PhysicalMemory,
@@ -50,6 +52,7 @@ impl NoGpu {
             memory,
             tables: Mutex::default(),
             counters: Arc::default(),
+            sparse_regions: Arc::default(),
             refresh: Refresh::default(),
             wanted: Arc::default(),
         }
@@ -75,6 +78,9 @@ impl NoGpu {
 impl GpuPort for NoGpu {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.counters.clone()
+    }
+    fn sparse_regions(&self) -> Arc<SparseRegions> {
+        self.sparse_regions.clone()
     }
     fn create_space(&self, _bits: u32) -> SpaceId {
         let mut state = self.state();

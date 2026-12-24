@@ -23,7 +23,7 @@ use crate::common::settings::{self, AstcDecodeMode, AstcRecompression, Resolutio
 use crate::common::slot_vector::SlotVector;
 use crate::compatible_formats::is_view_compatible;
 use crate::fermi_2d;
-use crate::nx2;
+use crate::nx2::{self, SparseRegions};
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::framebuffer_limits::{FramebufferSize, clamp_framebuffer_size};
 use crate::renderer_vulkan::maxwell_to_vk::{self, FormatInfo};
@@ -390,7 +390,12 @@ fn is_uneven_mip_rgba8_astc(device: &Device, info: &ImageInfo) -> bool {
 /// A large image over Switch 2 sparse blocks nobody has written is all zeros: it gets no device memory until a write
 /// makes the texture cache replace it.
 #[must_use]
-fn is_unwritten_sparse(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> bool {
+fn is_unwritten_sparse(
+    device: &Device,
+    regions: &SparseRegions,
+    info: &ImageInfo,
+    gpu_addr: GPUVAddr,
+) -> bool {
     if !device.can_use_unbacked_sparse_images() {
         return false;
     }
@@ -400,14 +405,19 @@ fn is_unwritten_sparse(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) ->
         && info.r#type != ImageType::E1D
         && info.r#type != ImageType::Buffer
         && info.r#type != ImageType::Linear
-        && nx2::nx2_sparse_unwritten(gpu_addr, size)
+        && nx2::nx2_sparse_unwritten(regions, gpu_addr, size)
 }
 
 /// A large color array in a Switch 2 sparse region gets memory by layer, as its layers are written: unbacked at first,
 /// then `Image::bind_layers`. Only formats uploaded layer by layer: huge ASTC arrays (GPU decode) and formats the host
 /// samples as they are.
 #[must_use]
-fn uses_sparse_layers(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> bool {
+fn uses_sparse_layers(
+    device: &Device,
+    regions: &SparseRegions,
+    info: &ImageInfo,
+    gpu_addr: GPUVAddr,
+) -> bool {
     if !device.can_use_unbacked_sparse_images()
         || !device.is_sparse_residency_image2d_supported()
         || info.r#type != ImageType::E2D
@@ -421,11 +431,16 @@ fn uses_sparse_layers(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> 
         || (!is_pixel_format_astc(info.format)
             && (!is_pixel_format_bcn(info.format) || device.is_optimal_bcn_supported()));
     let size = u64::from(util::calculate_guest_size_in_bytes(info));
-    layer_uploads && size >= (32 << 20) && nx2::nx2_in_sparse_region(gpu_addr, size)
+    layer_uploads && size >= (32 << 20) && nx2::nx2_in_sparse_region(regions, gpu_addr, size)
 }
 
 #[must_use]
-fn can_compact_layers(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> bool {
+fn can_compact_layers(
+    device: &Device,
+    regions: &SparseRegions,
+    info: &ImageInfo,
+    gpu_addr: GPUVAddr,
+) -> bool {
     let bytes = u64::from(util::calculate_guest_size_in_bytes(info));
     let compactable =
         if info.format == PixelFormat::BC6H_UFLOAT || info.format == PixelFormat::BC6H_SFLOAT {
@@ -440,7 +455,7 @@ fn can_compact_layers(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> 
         && host_mip_count(info) > 1
         && compactable
         && bytes > unbacked_fallback::MAX_BACKED_IMAGE_BYTES
-        && nx2::nx2_in_sparse_region(gpu_addr, bytes)
+        && nx2::nx2_in_sparse_region(regions, gpu_addr, bytes)
 }
 
 /// How SparseTiles images leave the blocks without data: unbound (reads give zero), or all bound to one zeroed block
@@ -476,7 +491,12 @@ fn sparse_tiles_mode_of(device: &Device) -> SparseTilesMode {
 /// hold data: unbacked at first, then `Image::bind_tiles`. Formats of one texel per block that the host samples as they
 /// are.
 #[must_use]
-fn uses_sparse_tiles(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> bool {
+fn uses_sparse_tiles(
+    device: &Device,
+    regions: &SparseRegions,
+    info: &ImageInfo,
+    gpu_addr: GPUVAddr,
+) -> bool {
     if sparse_tiles_mode_of(device) == SparseTilesMode::None
         || info.r#type != ImageType::E2D
         || info.resources.layers != 1
@@ -490,7 +510,7 @@ fn uses_sparse_tiles(device: &Device, info: &ImageInfo, gpu_addr: GPUVAddr) -> b
         return false;
     }
     let size = u64::from(util::calculate_guest_size_in_bytes(info));
-    size >= (32 << 20) && nx2::nx2_in_sparse_region(gpu_addr, size)
+    size >= (32 << 20) && nx2::nx2_in_sparse_region(regions, gpu_addr, size)
 }
 
 /// Vulkan's standard sparse block shape for single-sampled 2D images (64 KiB blocks), in texel blocks, for a texel
@@ -1859,6 +1879,8 @@ pub struct TextureCacheRuntime {
     active_depth_feedback: ActiveDepthFeedback,
     transient_pools: Arc<Mutex<TransientPools>>,
     format_view_caps: HashMap<vk::Format, u8>,
+    /// Which sparse regions there are, of the console. C++ has them once for the process.
+    pub sparse_regions: Arc<SparseRegions>,
 }
 
 /// The runtime with what it stores references to in C++, for the texture cache.
@@ -1887,6 +1909,7 @@ impl TextureCacheRuntime {
         render_pass_cache: &mut RenderPassCache,
         descriptor_pool: &mut DescriptorPool,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
+        sparse_regions: Arc<SparseRegions>,
     ) -> Self {
         // Before anything below reads astc_recompression (passes, view formats).
         use_bc3_for_switch2_on_small_cards(device);
@@ -1921,6 +1944,7 @@ impl TextureCacheRuntime {
             active_depth_feedback: ActiveDepthFeedback::default(),
             transient_pools,
             format_view_caps: HashMap::new(),
+            sparse_regions,
         };
         // Huge ASTC arrays always decode on the GPU (is_huge_astc_array), whatever the decode setting.
         if settings::values.accelerate_astc == AstcDecodeMode::Gpu
@@ -6146,9 +6170,11 @@ impl Image {
         let info = &info;
         image.aspect_mask = image_aspect_mask(info.format);
 
-        let layered = uses_sparse_layers(device, info, gpu_addr);
-        let sparse_tiles = uses_sparse_tiles(device, info, gpu_addr);
-        let unwritten = !layered && !sparse_tiles && is_unwritten_sparse(device, info, gpu_addr);
+        let layered = uses_sparse_layers(device, &runtime.sparse_regions, info, gpu_addr);
+        let sparse_tiles = uses_sparse_tiles(device, &runtime.sparse_regions, info, gpu_addr);
+        let unwritten = !layered
+            && !sparse_tiles
+            && is_unwritten_sparse(device, &runtime.sparse_regions, info, gpu_addr);
         let view_formats: &[vk::Format] =
             if is_huge_astc_array(device, info) || is_uneven_mip_rgba8_astc(device, info) {
                 &HUGE_ASTC_VIEW_FORMATS
@@ -6217,7 +6243,9 @@ impl Image {
                 image.original_image = make(&mut image, &host, false, false);
             }
         }
-        if image.out_of_memory() && can_compact_layers(device, info, gpu_addr) {
+        if image.out_of_memory()
+            && can_compact_layers(device, &runtime.sparse_regions, info, gpu_addr)
+        {
             let host_levels = host_mip_count(info);
             let first_level = unbacked_fallback::compact_first_mip(
                 info.size.width,

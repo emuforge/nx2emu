@@ -450,6 +450,9 @@ impl KernelCalls for Machine {
     fn free_system(&mut self, pieces: &[(nx2_types::PAddr, u64)]) {
         self.memories.give_back(pieces);
     }
+    fn system_memory(&self) -> std::sync::Arc<dyn crate::ipc::SystemMemory> {
+        self.memories.system()
+    }
     fn hold_pages(&mut self, pieces: &[(nx2_types::PAddr, u64)]) -> Box<dyn Send + Sync> {
         self.process.memory.holds.hold(pieces)
     }

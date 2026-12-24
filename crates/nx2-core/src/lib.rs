@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::Interpreter;
-use nx2_gpu::{FrontEnd, GpuPort, NullRenderer, Renderer};
+use nx2_gpu::{FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_mem::PhysicalMemory;
 use nx2_services::{Console, Journal};
@@ -118,8 +118,11 @@ impl Machine {
                 Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
         };
-        let front = renderer
-            .map(|renderer| Arc::new(FrontEnd::new(clock.clone(), memory.clone(), renderer)));
+        let sparse_regions = Arc::<SparseRegions>::default();
+        let front = renderer.map(|renderer| {
+            let regions = sparse_regions.clone();
+            Arc::new(FrontEnd::new(clock.clone(), memory.clone(), renderer, regions))
+        });
         let (gpu, wanted): (Arc<dyn GpuPort>, _) = match &front {
             Some(front) => (front.clone(), Arc::default()),
             None => {

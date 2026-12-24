@@ -16,11 +16,14 @@ use crate::images::{long, words};
 use crate::saves::lock;
 use crate::spaces::codes::{BAD_SIZE, NO_ROOM, NOT_THERE};
 use crate::spaces::{END, FIRST, Spaces, pieces};
+use crate::sparse::Source;
 
 /// Jobs that can run at a time. Each has an event.
 const JOBS: u32 = 32;
 /// Numbers for devices. 0 is not a valid one.
 const DEVICES: usize = 256;
+/// `SparseRegionFlag`, in word 5 of 214.
+const SPARSE_REGION_FLAG: u32 = 0x200;
 
 #[derive(Default)]
 struct Shared {
@@ -137,11 +140,14 @@ impl GpuSession {
     ///
     /// Word 5 has flags that differ between regions. Lichii gives memory of its own to those without 0x200, and leaves out
     /// 216 there. A game was seen to give such regions memory for every page, or to make them larger than all of the
-    /// console's memory, so here they are like the others.
+    /// console's memory, so here they take 216 like the others. Both get memory of their own, block by block, for what the
+    /// graphics processor writes before that ([`crate::sparse`]).
     fn create_region(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<10>(call)?;
         let ready = self.job(words[9], call)?;
-        self.spaces.add_region(words[0], (long(&words, 1), long(&words, 3)))?;
+        let source = Source { memory: call.kernel.system_memory(), journal: call.journal.clone() };
+        let gpu_only = words[5] & SPARSE_REGION_FLAG == 0;
+        self.spaces.add_region(words[0], (long(&words, 1), long(&words, 3)), gpu_only, source)?;
         ready.signal();
         done()
     }
@@ -172,8 +178,10 @@ impl GpuSession {
             let last = at.checked_add(size).and_then(|end| end.checked_sub(1)).ok_or(BAD_SIZE)?;
             let kind = request[19];
             match words[6] {
-                0 => self.spaces.unmap(space, (at, last))?,
-                memory => self.spaces.map(space, (at, last), memory, (long(&words, 8), kind))?,
+                0 => self.spaces.unmap_tile(space, (at, last))?,
+                memory => {
+                    self.spaces.map_tile(space, (at, last), memory, (long(&words, 8), kind))?
+                }
             }
             kinds.push(kind);
         }
@@ -265,13 +273,13 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
-    use nx2_gpu::SpaceId;
+    use nx2_gpu::{GpuPort, SpaceId};
     use nx2_kernel::ipc::EventId;
     use nx2_mem::Permission;
     use nx2_types::{PAddr, VAddr};
 
     use crate::spaces::codes::{BAD_ADDRESS, NOT_MAPPED};
-    use crate::testing::{AT, FakeGpu, FakeKernel, Probe, SPARSE, buffer};
+    use crate::testing::{AT, FakeGpu, FakeKernel, FakeSystem, Probe, SPARSE, buffer};
     use nx2_kernel::ipc::Direction::{self, In, Out as Write};
 
     const PAGE: u64 = 0x1000;
@@ -471,6 +479,49 @@ mod tests {
         assert!(!s.done(1));
         assert_eq!(seen(&s), [0; 6]);
         assert!(s.done(1));
+    }
+
+    /// The graphics processor writes to a region before the game maps a tile there.
+    #[test]
+    fn a_block_has_memory_until_the_first_tile() {
+        let mut s = Setup::new();
+        let memory = s.memory(AT..AT + 4 * PAGE);
+        let at = AT_GPU..AT_GPU + 4 * PAGE;
+        s.does(214, &[range(1, at.clone()), words(&[0x20c, 0, 0, 0, 1])].concat());
+        let regions = s.port.sparse_regions();
+        assert!(regions.sparse_unwritten(AT_GPU, 4 * PAGE));
+        let mut space = nx2_gpu::space::Space::default();
+        space.map_sparse(nx2_types::GpuVa(AT_GPU), 4 * PAGE);
+        let place = |space: &nx2_gpu::space::Space| {
+            space.find(nx2_types::GpuVa(AT_GPU + PAGE)).and_then(|found| found.target)
+        };
+        // Zeros need no memory.
+        space.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[0; 4]);
+        assert!(s.kernel.system.taken().is_empty() && regions.sparse_unwritten(AT_GPU, 4 * PAGE));
+        space.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[0, 1]);
+        let taken = [(PAddr(FakeSystem::START), 4 * PAGE)];
+        assert_eq!(s.kernel.system.taken(), taken);
+        assert_eq!(place(&space), Some(FakeSystem::START + PAGE));
+        // Another copy of the space gets the same memory.
+        let mut copy = nx2_gpu::space::Space::default();
+        copy.map_sparse(nx2_types::GpuVa(AT_GPU), 4 * PAGE);
+        copy.back_sparse_write(&regions, nx2_types::GpuVa(AT_GPU), &[1]);
+        assert_eq!((place(&copy), s.kernel.system.taken().len()), (place(&space), 1));
+
+        let mut request = [AT_GPU, PAGE].map(u64::to_le_bytes).concat();
+        request.extend_from_slice(&[0, 1, 0, 6, 6, 0, 0, 0]);
+        request.extend_from_slice(&words(&[memory, 0, 0, 0]));
+        s.kernel.space.copy_in(VAddr(AT), &request).expect("mapped");
+        let buffers = [buffer(0, 40, In, false), buffer(0x100, 1, Write, false)];
+        let call = words(&[1, 0, 1, 40, 0, 1, 1]);
+        s.gpu.gives_with(&mut s.kernel, 216, &call, &buffers, &1_u64.to_le_bytes());
+        assert_eq!(s.kernel.system.taken(), taken, "old work can still use it");
+        s.work();
+        assert!(s.kernel.system.taken().is_empty());
+        assert_eq!(s.page(0, AT_GPU + PAGE), Some(SPARSE.0));
+        assert_eq!(regions.sparse_data_ranges(AT_GPU, 4 * PAGE), [(0, 4 * PAGE)]);
+        s.does(215, &[range(1, at), words(&[0, 1])].concat());
+        assert!(!regions.in_sparse_region(AT_GPU, PAGE));
     }
 
     /// As games keep the targets that they draw to: one memory, once for each page kind.

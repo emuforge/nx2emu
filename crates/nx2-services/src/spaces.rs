@@ -13,6 +13,7 @@ use nx2_mem::{AddressSpace, PhysicalMemory};
 use nx2_types::{GpuVa, PAddr, ResultCode, VAddr};
 
 use crate::saves::lock;
+use crate::sparse::{Released, Source, SparseMemory};
 
 /// Graphics addresses that a game may use.
 pub(crate) const FIRST: u64 = 0x800_0000;
@@ -86,6 +87,23 @@ impl Space {
             unmap(region.start.max(range.start), at, true);
         }
         unmap(at, range.end, false);
+    }
+
+    /// The parts of a range where nothing is mapped.
+    fn holes(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        let before = self.maps.range(..range.start).next_back();
+        let mut at = before.map_or(range.start, |(_, map)| map.end.max(range.start));
+        let mut holes = Vec::new();
+        for (start, map) in self.maps.range(range.clone()) {
+            if at < *start {
+                holes.push(at..*start);
+            }
+            at = map.end;
+        }
+        if at < range.end {
+            holes.push(at..range.end);
+        }
+        holes
     }
 
     /// Takes a range out of what is mapped.
@@ -173,6 +191,8 @@ impl Drop for Last {
 /// All spaces of the machine.
 pub(crate) struct Spaces {
     pub gpu: Arc<dyn GpuPort>,
+    /// Its lock is taken after that of `state`.
+    sparse: Arc<SparseMemory>,
     state: Mutex<State>,
 }
 
@@ -191,7 +211,7 @@ fn graphics_pages(first: u64, last: u64) -> Result<Range<u64>, ResultCode> {
 
 impl Spaces {
     pub fn new(gpu: Arc<dyn GpuPort>) -> Self {
-        Self { gpu, state: Mutex::default() }
+        Self { sparse: SparseMemory::new(gpu.clone()), gpu, state: Mutex::default() }
     }
 
     /// A number for an address space, whose first is 1.
@@ -221,6 +241,7 @@ impl Spaces {
         let state = &mut *lock(&self.state);
         state.spaces.retain(|_, space| space.id != Some(id));
         state.unnamed.retain(|space| *space != id);
+        self.sparse.destroy_space(id);
         self.gpu.destroy_space(id);
     }
 
@@ -263,9 +284,31 @@ impl Spaces {
     pub fn map(
         &self,
         space: u32,
+        range: (u64, u64),
+        handle: u32,
+        place: (u64, u8),
+    ) -> Result<(), ResultCode> {
+        self.map_with(space, range, handle, place, false)
+    }
+
+    /// The same as a tile of the region that it is in (216).
+    pub fn map_tile(
+        &self,
+        space: u32,
+        range: (u64, u64),
+        handle: u32,
+        place: (u64, u8),
+    ) -> Result<(), ResultCode> {
+        self.map_with(space, range, handle, place, true)
+    }
+
+    fn map_with(
+        &self,
+        space: u32,
         (first, last): (u64, u64),
         handle: u32,
         (offset, kind): (u64, u8),
+        is_tile: bool,
     ) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let size = range.end - range.start;
@@ -283,6 +326,13 @@ impl Spaces {
         }
         let parts = parts(&memory.pieces, offset, size);
         let (_, space) = state.space(space)?;
+        if is_tile {
+            let Released { blocks, backings } = self.sparse.map_tiles(id, &range);
+            for hole in blocks.iter().flat_map(|block| space.holes(block)) {
+                self.gpu.unmap(id, GpuVa(hole.start), hole.end - hole.start, true);
+            }
+            self.sparse.free_backings(id, backings);
+        }
         space.cut(&range);
         space.maps.insert(range.start, Map { end: range.end, memory: handle, offset });
         let mut at = GpuVa(range.start);
@@ -303,6 +353,14 @@ impl Spaces {
         Ok(())
     }
 
+    /// The same for tiles of the region that the range is in (216).
+    pub fn unmap_tile(&self, space: u32, range: (u64, u64)) -> Result<(), ResultCode> {
+        self.unmap(space, range)?;
+        let (id, _) = lock(&self.state).space(space)?;
+        self.sparse.unmap_tiles(id, &graphics_pages(range.0, range.1)?);
+        Ok(())
+    }
+
     /// Signals when no work that was handed in before can use what was mapped then.
     pub fn settle(&self, space: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
         let (id, _) = lock(&self.state).space(space)?;
@@ -310,8 +368,16 @@ impl Spaces {
         Ok(())
     }
 
-    /// Makes a region, which reads as zero where nothing is mapped. It replaces those that it touches.
-    pub fn add_region(&self, space: u32, (first, last): (u64, u64)) -> Result<(), ResultCode> {
+    /// Makes a region, which reads as zero where nothing is mapped. It replaces those that it touches. What the graphics
+    /// processor writes there before the game maps memory gets some from `source`. `gpu_only`: the game did not ask for a
+    /// sparse one.
+    pub fn add_region(
+        &self,
+        space: u32,
+        (first, last): (u64, u64),
+        gpu_only: bool,
+        source: Source,
+    ) -> Result<(), ResultCode> {
         let range = graphics_pages(first, last)?;
         let state = &mut *lock(&self.state);
         let (id, space) = state.space(space)?;
@@ -319,11 +385,13 @@ impl Spaces {
             space.regions.remove(&old.start);
             space.cut(&old);
             space.empty(&*self.gpu, &old);
+            self.sparse.destroy_region(old.start);
         }
         space.cut(&range);
         space.regions.insert(range.start, range.end);
         let flags = MapFlags { sparse: true, ..MapFlags::default() };
         self.gpu.map(id, GpuVa(range.start), PAddr(0), range.end - range.start, flags);
+        self.sparse.create_region(id, &range, gpu_only, source);
         Ok(())
     }
 
@@ -338,6 +406,7 @@ impl Spaces {
         space.regions.remove(&range.start);
         space.cut(&range);
         space.empty(&*self.gpu, &range);
+        self.sparse.destroy_region(range.start);
         Ok(())
     }
 

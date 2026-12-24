@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use nx2_types::{Fence, GpuVa, Id, PAddr};
 
+use crate::sparse_regions::SparseRegions;
+
 /// A graphics address space, in the front end's table.
 #[derive(Debug)]
 pub struct SpaceKind;
@@ -98,6 +100,8 @@ pub struct Present {
 pub trait GpuPort: Send + Sync {
     /// The syncpoints.
     fn syncpoints(&self) -> Arc<dyn Syncpoints>;
+    /// The sparse regions of the console: the services say what there is, and the renderer asks.
+    fn sparse_regions(&self) -> Arc<SparseRegions>;
     /// A new address space of 2^`bits` bytes.
     fn create_space(&self, bits: u32) -> SpaceId;
     /// Takes it away. Work that was handed in is still done, and its number is not used again.

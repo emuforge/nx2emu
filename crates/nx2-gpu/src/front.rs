@@ -17,6 +17,7 @@ use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitE
 use crate::queued::Queue;
 use crate::renderer::Renderer;
 use crate::space::{Memory, Space};
+use crate::sparse_regions::SparseRegions;
 
 /// How long the thread waits until it looks again at a value in memory: nobody says when the game changes it.
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
@@ -90,17 +91,19 @@ pub struct FrontEnd {
     jobs: Sender<Job>,
     names: Mutex<Names>,
     counters: Arc<dyn Syncpoints>,
+    sparse_regions: Arc<SparseRegions>,
     clock: Arc<dyn Clock>,
     refresh: Refresh,
 }
 
 impl FrontEnd {
-    /// Starts the thread.
+    /// Starts the thread. The renderer has the same `sparse_regions`.
     #[must_use]
     pub fn new(
         clock: Arc<dyn Clock>,
         physical: PhysicalMemory,
         renderer: Box<dyn Renderer>,
+        sparse_regions: Arc<SparseRegions>,
     ) -> Self {
         let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
         let renderer = Queue::with_thread(renderer, physical.clone());
@@ -131,6 +134,7 @@ impl FrontEnd {
             jobs,
             names: Mutex::default(),
             counters,
+            sparse_regions,
             clock,
             refresh: Refresh::default(),
         }
@@ -181,6 +185,9 @@ impl Drop for FrontEnd {
 impl GpuPort for FrontEnd {
     fn syncpoints(&self) -> Arc<dyn Syncpoints> {
         self.counters.clone()
+    }
+    fn sparse_regions(&self) -> Arc<SparseRegions> {
+        self.sparse_regions.clone()
     }
     fn create_space(&self, _bits: u32) -> SpaceId {
         let mut names = self.names();
@@ -460,7 +467,7 @@ mod tests {
         let memory = PhysicalMemory::new(0x10000);
         let clock = Arc::new(Still);
         let renderer = NullRenderer::new(memory.clone(), drop).with_clock(clock.clone());
-        let gpu = FrontEnd::new(clock, memory.clone(), Box::new(renderer));
+        let gpu = FrontEnd::new(clock, memory.clone(), Box::new(renderer), Arc::default());
         let space = gpu.create_space(40);
         gpu.map(space, GpuVa(LISTS), PAddr(0), 0x1000, MapFlags::default());
         gpu.map(space, GpuVa(VALUES), PAddr(0x1000), 0x1000, MapFlags::default());

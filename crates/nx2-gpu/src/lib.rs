@@ -18,6 +18,7 @@ mod queued;
 mod renderer;
 mod replay;
 pub mod space;
+pub mod sparse_regions;
 mod state;
 pub mod trace;
 
@@ -34,4 +35,5 @@ pub use renderer::{
     Mappings, Query, QueryKind, Renderer, ShaderStage, Upcoming,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
+pub use sparse_regions::{BackedBlock, SparseRegions};
 pub use trace::{Record, TraceError, TraceReader};
