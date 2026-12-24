@@ -31,7 +31,7 @@ pub use port::{
 pub use queued::Queue;
 pub use renderer::{
     Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, IndexFormat, Later,
-    Mappings, Query, QueryKind, Renderer, ShaderStage,
+    Mappings, Query, QueryKind, Renderer, ShaderStage, Upcoming,
 };
 pub use replay::{MakeRenderer, Replay, Shown};
 pub use trace::{Record, TraceError, TraceReader};

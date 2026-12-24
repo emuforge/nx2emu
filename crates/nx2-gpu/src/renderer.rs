@@ -5,6 +5,7 @@
 //! [`EngineState::translate`].
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use nx2_types::{Fence, GpuVa, PAddr};
 
@@ -269,20 +270,33 @@ fn what_is_written_later_goes_over_the_bytes_of_now() {
     assert_eq!(bytes, [0, 0, 0, 0, 1, 2, 3, 4, 10, 11, 12, 13, 0, 0]);
 }
 
+/// Work that probably comes later.
+#[expect(missing_docs, reason = "the names say it")]
+pub enum Upcoming<'a> {
+    Draw(&'a Draw<'a>),
+    Launch(&'a Dispatch<'a>),
+}
+
 /// Draws. Called on the front end's thread only.
 pub trait Renderer: Send {
     /// Draws with the 3D engine's state.
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>);
     /// The same, but it can come back without having drawn, with `false`: when it had to wait for something that others
-    /// could be prepared beside, see [`Renderer::prepare`]. The draw comes again with [`Renderer::draw`] then.
+    /// could be prepared beside, see [`Renderer::prepare`]. The draw comes again with [`Renderer::draw`] then, at best
+    /// after [`Renderer::wait`].
     fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
         self.draw(state, draw);
         true
     }
-    /// A draw that probably comes later. A renderer can begin with what takes long. It waits for nothing here, and what it
-    /// draws does not depend on this.
-    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
-        let _ = (state, draw, later);
+    /// Waits for what the last [`Renderer::try_draw`] lacked, for `time` at most. Whether it is there.
+    fn wait(&mut self, time: Duration) -> bool {
+        let _ = time;
+        true
+    }
+    /// Something that probably comes later. A renderer can begin with what takes long. It waits for nothing here, and what
+    /// it draws does not depend on this.
+    fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, later: &Later) {
+        let _ = (state, what, later);
     }
     /// Clears with the 3D engine's state.
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear);

@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use nx2_gpu::{
     Clear, Copy2d, Dispatch, Draw, DrawKind, EngineState, Frame, Later, Layer, Query, QueryKind,
-    Renderer, ShaderStage,
+    Renderer, ShaderStage, Upcoming,
 };
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_shader::{ComputeSizes, Resource, TexelKind, TextureKind};
@@ -152,6 +152,16 @@ struct Programmed {
     shaders: making::Shaders,
 }
 
+/// The sizes in a launch's QMD.
+fn sizes_of(qmd: &[u32]) -> ComputeSizes {
+    let word = |at: usize| qmd.get(at).copied().unwrap_or(0);
+    ComputeSizes {
+        workgroup: [word(18) >> 16, word(19) & 0xffff, word(19) >> 16],
+        shared: word(17) & 0x3_ffff,
+        local: word(23) & 0xff_ffff,
+    }
+}
+
 /// Whether depths or stencils are tested.
 fn uses_depth(regs: Regs<'_>) -> bool {
     regs.get(0x12cc) & 1 != 0 || regs.get(0x1380) & 1 != 0
@@ -225,6 +235,8 @@ struct Inner {
     waited: u64,
     /// A draw waits for its pipeline. Otherwise it ends with [`Error::Waits`].
     can_wait: bool,
+    /// The pipeline of the last draw that ended this way.
+    lacks: Option<Key>,
     shares: share::Shares,
     samplers: QuickMap<SamplerKey, vk::Sampler>,
     /// Textures that were found before, and the same for targets.
@@ -324,6 +336,7 @@ impl VulkanRenderer {
             pictures: 0,
             waited: 0,
             can_wait: true,
+            lacks: None,
             shares: share::Shares::default(),
             samplers: QuickMap::default(),
             textures: QuickMap::default(),
@@ -1429,7 +1442,8 @@ impl Inner {
             }
         }
         if !self.can_wait && !self.makers.is_ready(&key) {
-            self.makers.soon(key, &shaders, false)?;
+            self.makers.next(&key, &shaders)?;
+            self.lacks = Some(key);
             return Err(Error::Waits);
         }
         let pipeline =
@@ -1889,15 +1903,55 @@ impl Inner {
         }
     }
 
+    /// The program of a launch. The inner error says why it cannot be used.
+    fn program_of(
+        &mut self,
+        state: &dyn EngineState,
+        qmd: &[u32],
+        later: Option<&Later>,
+    ) -> Result<Result<Arc<Shader>, String>, Error> {
+        let word = |at: usize| qmd.get(at).copied().unwrap_or(0);
+        let scene = Scene {
+            state,
+            attributes: [TexelKind::Float; 32],
+            targets: [TexelKind::Float; 8],
+            sizes: sizes_of(qmd),
+            linked: word(11) >> 30 & 1 != 0,
+            mesh: mesh::Setup::default(),
+            of_primitives: 0,
+            written: 0,
+            later,
+        };
+        let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
+        let (recorder, buffers) = (&mut self.recorder, &mut self.buffers);
+        self.programs.get(recorder, buffers, &scene, ShaderStage::Compute, at)
+    }
+
+    /// Lets the pipeline of a launch that comes later be made.
+    fn prepare_launch(
+        &mut self,
+        state: &dyn EngineState,
+        qmd: &[u32],
+        later: &Later,
+    ) -> Result<(), Error> {
+        // What is no launch yet has sizes like these.
+        let limits = self.gpu.limits.max_compute_work_group_size;
+        let sizes = sizes_of(qmd);
+        if sizes.workgroup.iter().zip(limits).any(|(&n, most)| n == 0 || n > most) {
+            return Ok(());
+        }
+        let Ok(shader) = self.program_of(state, qmd, Some(later))? else { return Ok(()) };
+        if shader.needs_subgroup32 && !self.gpu.host.subgroup32 {
+            return Ok(());
+        }
+        self.makers.soon(Key::launch(&shader), &[Some(shader), None, None], false)
+    }
+
     fn dispatch(&mut self, state: &dyn EngineState, qmd: &[u32]) -> Result<(), Error> {
         let word = |at: usize| qmd.get(at).copied().unwrap_or(0);
         self.spread();
         let given = (self.buffers.merges, self.recorder.number());
-        let sizes = ComputeSizes {
-            workgroup: [word(18) >> 16, word(19) & 0xffff, word(19) >> 16],
-            shared: word(17) & 0x3_ffff,
-            local: word(23) & 0xff_ffff,
-        };
+        let sizes = sizes_of(qmd);
         let grid = [word(12), word(13) & 0xffff, word(14) & 0xffff];
         let limits = self.gpu.limits;
         let all: u64 = sizes.workgroup.iter().map(|&size| u64::from(size)).product();
@@ -1911,22 +1965,8 @@ impl Inner {
                 .refuse(&format!("a launch of {grid:?} groups with {sizes:?} is too large"));
         }
         let linked = word(11) >> 30 & 1 != 0;
-        let (attributes, targets) = ([TexelKind::Float; 32], [TexelKind::Float; 8]);
-        let mesh = mesh::Setup::default();
-        let scene = Scene {
-            state,
-            attributes,
-            targets,
-            sizes,
-            linked,
-            mesh,
-            of_primitives: 0,
-            written: 0,
-            later: None,
-        };
-        let at = GpuVa(u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48)));
-        let (stage, recorder) = (ShaderStage::Compute, &mut self.recorder);
-        let shader = match self.programs.get(recorder, &mut self.buffers, &scene, stage, at)? {
+        let stage = ShaderStage::Compute;
+        let shader = match self.program_of(state, qmd, None)? {
             Ok(shader) => shader,
             Err(why) => return self.refuse(&why),
         };
@@ -1934,7 +1974,8 @@ impl Inner {
             return self.refuse("a Compute program needs 32 lanes, which the card cannot fix");
         }
         if let Some(Telling { uses: told, .. }) = &mut self.telling {
-            told.push(format!("  program {} at {at:x?}, groups {grid:?}, {sizes:?}", shader.id));
+            let at = u64::from(word(49) & 0x1_ffff) << 32 | u64::from(word(48));
+            told.push(format!("  program {} at {at:#x}, groups {grid:?}, {sizes:?}", shader.id));
         }
         let mut uses = Uses::default();
         let mut bound = match self.bindings(state, stage, &shader, linked, &mut uses)? {
@@ -2021,9 +2062,19 @@ impl Renderer for VulkanRenderer {
         true
     }
 
-    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
-        // This is a guess. When the draw comes, it says what is wrong.
-        let _ = lock(&self.inner).prepare(state, draw, later);
+    fn wait(&mut self, time: Duration) -> bool {
+        let inner = &mut *lock(&self.inner);
+        let Some(key) = &inner.lacks else { return true };
+        inner.makers.wait(&mut inner.recorder, key, time)
+    }
+
+    fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, later: &Later) {
+        let mut inner = lock(&self.inner);
+        // This is a guess. When the work comes, it says what is wrong.
+        let _ = match what {
+            Upcoming::Draw(draw) => inner.prepare(state, draw, later),
+            Upcoming::Launch(launch) => inner.prepare_launch(state, launch.qmd, later),
+        };
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {

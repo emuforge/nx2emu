@@ -176,6 +176,33 @@ impl Makers {
         self.list.get(key).is_some_and(|made| lock(&made.result).is_some())
     }
 
+    /// Lets the threads make a pipeline before all others that they have not begun.
+    pub fn next(&mut self, key: &Key, shaders: &Shaders) -> Result<(), Error> {
+        let Some(made) = self.list.get(key) else {
+            return self.begin(key.clone(), shaders, true).map(drop);
+        };
+        let mut jobs = lock(&self.shared.jobs);
+        if let Some(at) = jobs.list.iter().position(|job| Arc::ptr_eq(job, made)) {
+            jobs.list.swap(0, at);
+        }
+        Ok(())
+    }
+
+    /// Waits for a pipeline that was begun, for `time` at most. Whether it is there.
+    pub fn wait(&self, recorder: &mut Recorder, key: &Key, time: Duration) -> bool {
+        let Some(made) = self.list.get(key) else { return true };
+        // Without threads it is made where it is used.
+        if self.threads.is_empty() {
+            return true;
+        }
+        let (start, _making) = (Instant::now(), recorder.gpu.making.begin());
+        let result = lock(&made.result);
+        let result = made.ready.wait_timeout_while(result, time, |result| result.is_none());
+        let is_there = result.unwrap_or_else(PoisonError::into_inner).0.is_some();
+        recorder.given.programs += start.elapsed().as_micros() as u64;
+        is_there
+    }
+
     /// Lets the threads make a pipeline that may be wanted later. `is_kept` says that an earlier start wanted it.
     pub fn soon(&mut self, key: Key, shaders: &Shaders, is_kept: bool) -> Result<(), Error> {
         if !self.list.contains_key(&key) {

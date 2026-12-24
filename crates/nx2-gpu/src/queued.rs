@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr};
@@ -20,7 +21,8 @@ use crate::classes::METHODS;
 use crate::port::Layer;
 use crate::qmd;
 use crate::renderer::{
-    Clear, Copy2d, Dirty, Draw, DrawKind, Frame, Later, Query, QueryKind, Renderer,
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, Later, Query, QueryKind,
+    Renderer, Upcoming,
 };
 use crate::space::{Change, Memory, Space};
 use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State};
@@ -373,6 +375,18 @@ fn follow<'a>(mirrors: &'a mut Vec<Mirror>, it: &Differences, words: &[u32]) -> 
     mirror
 }
 
+/// The launch at an address, as far as it is known now.
+fn upcoming(state: &State<'_>, at: u64, later: &Later) -> Option<qmd::Words> {
+    let mut bytes = [0; 256];
+    let (at, _) = state
+        .translate(GpuVa(at))
+        .filter(|&(at, left)| left >= 256 && state.memory.physical.contains(at, 256))?;
+    state.memory.physical.copy_out(at, &mut bytes);
+    later.over(at, &mut bytes);
+    let words = bytes.as_chunks::<4>().0;
+    Some(std::array::from_fn(|index| u32::from_le_bytes(words[index])))
+}
+
 /// What an engine's command is done with.
 fn state<'a>(
     mirror: &'a mut Mirror,
@@ -497,7 +511,12 @@ impl Worker {
         let mut state = state(mirror, it, &self.spaces, &self.memory);
         if let Some(draw) = work.draw(&chunk.bytes) {
             if !self.renderer.try_draw(&mut state, &draw) {
+                // Often enough for a front end that goes on while this waits.
+                const OFTEN: Duration = Duration::from_millis(2);
                 self.look_ahead(chunk, queue);
+                while !self.renderer.wait(OFTEN) {
+                    self.look_ahead(chunk, queue);
+                }
                 let mirror = &mut self.mirrors[it.mirror];
                 let mut state = self::state(mirror, it, &self.spaces, &self.memory);
                 self.renderer.draw(&mut state, &draw);
@@ -517,7 +536,7 @@ impl Worker {
         }
     }
 
-    /// Shows the renderer the draws that are still in the queue, each once. Mappings are taken as they are now, and what the
+    /// Shows the renderer the draws and launches that are still in the queue, each once. Mappings are taken as they are now, and what the
     /// card or the guest writes until then is not known.
     fn look_ahead(&mut self, chunk: &Chunk, queue: &Receiver<Chunk>) {
         while self.waiting.len() < WAITING
@@ -540,9 +559,15 @@ impl Worker {
             match command {
                 Command::Engine(it, work) => {
                     let mirror = follow(&mut ahead.mirrors, it, &chunk.words);
+                    let mut state = state(mirror, it, &self.spaces, &self.memory);
                     if let Some(draw) = work.draw(&chunk.bytes) {
-                        let state = state(mirror, it, &self.spaces, &self.memory);
-                        self.renderer.prepare(&state, &draw, &ahead.later);
+                        self.renderer.prepare(&state, Upcoming::Draw(&draw), &ahead.later);
+                    } else if let Work::Signal(at, _) = work
+                        && let Some(qmd) = upcoming(&state, *at, &ahead.later)
+                    {
+                        state.bound = Bound::Compute(&qmd);
+                        let launch = Dispatch { qmd: &qmd };
+                        self.renderer.prepare(&state, Upcoming::Launch(&launch), &ahead.later);
                     }
                 }
                 Command::InlineWrite(at, data) => {
@@ -764,7 +789,7 @@ mod tests {
     use nx2_types::PAGE_SIZE;
 
     use super::*;
-    use crate::renderer::{Dispatch, EngineState, ShaderStage};
+    use crate::renderer::ShaderStage;
 
     const STAGES: [ShaderStage; 4] =
         [ShaderStage::Vertex, ShaderStage::Geometry, ShaderStage::Fragment, ShaderStage::Compute];
@@ -776,6 +801,7 @@ mod tests {
         /// Draws, and those that were shown before they came.
         drawn: Vec<String>,
         prepared: Vec<String>,
+        waits: u32,
     }
 
     /// The registers, constant buffers and root tables.
@@ -831,14 +857,20 @@ mod tests {
             let DrawKind::Array { first, .. } = draw.kind else { unreachable!("all are arrays") };
             if first % 97 == 0 {
                 // The front end goes on.
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
                 return false;
             }
             self.draw(state, draw);
             true
         }
-        fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, _: &Later) {
-            self.prepared.push(format!("{draw:?} {:x}", hash(state)));
+        fn wait(&mut self, _: Duration) -> bool {
+            self.waits += 1;
+            self.waits.is_multiple_of(3)
+        }
+        fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, _: &Later) {
+            if let Upcoming::Draw(draw) = what {
+                self.prepared.push(format!("{draw:?} {:x}", hash(state)));
+            }
         }
         fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
             let state = self.state(state);
@@ -946,7 +978,13 @@ mod tests {
             let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
             physical.copy_in(PAddr(launch * 256), &bytes);
         }
-        let looks = Looks { seen: seen.clone(), calls: 0, drawn: Vec::new(), prepared: Vec::new() };
+        let looks = Looks {
+            seen: seen.clone(),
+            calls: 0,
+            drawn: Vec::new(),
+            prepared: Vec::new(),
+            waits: 0,
+        };
         let mut queue = make(Box::new(looks), physical.clone());
         let mut memory = Memory { physical, device: None };
         let mut random = Random(seed);

@@ -1,7 +1,10 @@
 //! A renderer that is looked at: each picture and the end.
 
+use std::time::Duration;
+
 use nx2_gpu::{
     Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Later, Layer, Query, QueryKind, Renderer,
+    Upcoming,
 };
 use nx2_types::{Fence, PAddr};
 use nx2_vk::VulkanRenderer;
@@ -51,8 +54,11 @@ impl Renderer for Watched {
     fn try_draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) -> bool {
         self.renderer.try_draw(state, draw)
     }
-    fn prepare(&mut self, state: &dyn EngineState, draw: &Draw<'_>, later: &Later) {
-        self.renderer.prepare(state, draw, later);
+    fn wait(&mut self, time: Duration) -> bool {
+        self.renderer.wait(time)
+    }
+    fn prepare(&mut self, state: &dyn EngineState, what: Upcoming<'_>, later: &Later) {
+        self.renderer.prepare(state, what, later);
     }
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
         self.renderer.clear(state, clear);
