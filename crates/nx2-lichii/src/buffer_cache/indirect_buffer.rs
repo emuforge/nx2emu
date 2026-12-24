@@ -16,12 +16,12 @@ use crate::renderer_vulkan::vk_buffer_cache::Runtime;
 pub fn obtain_indirect_buffer(
     cache: &mut BufferCache,
     runtime: &mut Runtime<'_>,
-    state: &mut dyn EngineState,
+    gpu_memory: &dyn EngineState,
     address: GPUVAddr,
 ) -> (BufferId, u32) {
     let result = cache.obtain_buffer(
         runtime,
-        state,
+        gpu_memory,
         address,
         12,
         ObtainBufferSynchronize::FullSynchronize,
