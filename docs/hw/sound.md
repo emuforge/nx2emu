@@ -61,7 +61,7 @@ how an update is read. They follow its source, and have tests of their own. **No
 ## Different from the base
 
 - **Capture** writes its counters into its header. Lichii's address for them is 0x40 too high, which puts them among the samples.
-- **Data that repeats without a range** repeats as a whole. In Lichii it is silent. This is a guess.
+- **Data that repeats without a range** repeats as a whole, which is a guess. Lichii plays it once, and then silence.
 - A pitch of 0 is silent, numbers outside a table are refused or ignored, and memory that is not mapped is silence.
 
 ## Missing
