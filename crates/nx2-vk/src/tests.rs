@@ -600,6 +600,40 @@ fn what_is_not_supported_is_said_once_and_shows_no_old_picture() {
     });
 }
 
+#[test]
+fn a_target_knows_when_another_was_drawn_over_its_bytes() {
+    each_card(&[], |bench| {
+        let shape = |at, format, height| Shape {
+            at: PAddr(at),
+            format,
+            width: 64,
+            height,
+            layers: 1,
+            volume: false,
+        };
+        // The second starts inside of the first, and the third right behind it.
+        let first = shape(0, vk::Format::R8G8B8A8_UNORM, 64);
+        let second = shape(0x1000, vk::Format::R16G16B16A16_SFLOAT, 24);
+        let third = shape(0x4000, vk::Format::R8G8B8A8_UNORM, 64);
+        let mut inner = lock(&bench.renderer.inner);
+        let Inner { targets, recorder, .. } = &mut *inner;
+        for (step, (shape, expected)) in [
+            (first, Found::New),
+            (third, Found::New),
+            (second, Found::Alias),
+            (third, Found::Known),
+            (first, Found::Alias),
+            (first, Found::Known),
+            (second, Found::Alias),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(targets.get(recorder, shape).unwrap().1, expected, "step {step}");
+        }
+    });
+}
+
 /// A picture at a graphics address.
 fn layer(address: u64, [width, height]: [u32; 2], crop: [u32; 4], flip_y: bool) -> Layer {
     Layer {

@@ -61,12 +61,28 @@ pub struct Index(usize);
 /// What happened when a target was looked up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// It was there.
+    /// It was there, and nothing else was drawn over its bytes since.
     Known,
     /// It is new, and black.
     New,
-    /// It is new, and the same address is also used in another shape.
+    /// Another target was drawn to over some of its bytes since it was last used, or before it was made. Its own pixels
+    /// are not what the console has there.
     Alias,
+}
+
+impl Shape {
+    /// The bytes it takes at least. The gaps between blocks are not counted, so an overlap behind the first layer can be
+    /// missed.
+    fn bytes(&self) -> std::ops::Range<u64> {
+        let pixel = u64::from(format::pixel_bytes(self.format, vk::ImageAspectFlags::COLOR));
+        let pixels = u64::from(self.width) * u64::from(self.height) * u64::from(self.layers);
+        self.at.0..self.at.0 + pixels * pixel
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = (self.bytes(), other.bytes());
+        a.start < b.end && b.start < a.end
+    }
 }
 
 impl Targets {
@@ -74,10 +90,14 @@ impl Targets {
     pub fn get(&mut self, recorder: &mut Recorder, shape: Shape) -> Result<(Index, Found), Error> {
         self.count += 1;
         if let Some(index) = self.list.iter().position(|target| target.shape == shape) {
-            self.list[index].drawn = self.count;
-            return Ok((Index(index), Found::Known));
+            let last = std::mem::replace(&mut self.list[index].drawn, self.count);
+            let newer = |target: &Target| {
+                target.shape != shape && target.drawn > last && target.shape.overlaps(&shape)
+            };
+            let found = if self.list.iter().any(newer) { Found::Alias } else { Found::Known };
+            return Ok((Index(index), found));
         }
-        let alias = self.list.iter().any(|target| target.shape.at == shape.at);
+        let alias = self.list.iter().any(|target| target.shape.overlaps(&shape));
         let mut target = Target::new(recorder, shape)?;
         target.drawn = self.count;
         self.list.push(target);
@@ -101,14 +121,11 @@ impl Targets {
             .map(Index)
     }
 
-    /// Whether a target starts in the range or reaches into it. Its size is taken without the gaps between blocks, so a
-    /// range behind the first layer can be missed.
+    /// Whether a target has bytes in the range, as far as [`Shape::bytes`] knows.
     pub fn touches(&self, at: PAddr, size: u64) -> bool {
-        self.list.iter().any(|Target { shape, .. }| {
-            let bytes = format::pixel_bytes(shape.format, vk::ImageAspectFlags::COLOR);
-            let pixels = u64::from(shape.width) * u64::from(shape.height);
-            let length = pixels * u64::from(shape.layers) * u64::from(bytes);
-            shape.at.0 < at.0 + size && at.0 < shape.at.0 + length
+        self.list.iter().any(|target| {
+            let bytes = target.shape.bytes();
+            bytes.start < at.0 + size && at.0 < bytes.end
         })
     }
 
