@@ -12,3 +12,4 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 - [Saves](saves.md): how they are kept, and what a commit does
 - [Shader instructions](shaders.md): the 128-bit encoding, and how the table of it is checked
 - [The kernel](kernel.md): memory, threads and system calls
+- [The graphics front end](graphics.md): command lists, macros, compute launches and recordings

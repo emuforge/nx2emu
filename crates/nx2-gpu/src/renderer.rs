@@ -227,7 +227,8 @@ pub trait Renderer: Send {
     fn wait_for_idle(&mut self);
     /// Hands what was recorded to the card now.
     fn submit(&mut self);
-    /// Guest memory of the range has what the card wrote, when it returns.
+    /// Guest memory of the range has what the card wrote, when it returns: results of queries, too. The front end calls it
+    /// before a macro reads memory.
     fn flush(&mut self, at: PAddr, size: u64);
     /// Guest memory of the range was written, not by the processor: copies of it are out of date.
     fn invalidate(&mut self, at: PAddr, size: u64);
