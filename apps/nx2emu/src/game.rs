@@ -279,6 +279,10 @@ impl Console for Game {
     fn frame_rate(&self) -> f64 {
         60.0
     }
+    fn shows_setting(&self, setting: usize) -> bool {
+        // The renderer does not read the others yet.
+        matches!(setting, setting::DOCKED | setting::FPS_LIMIT)
+    }
     fn set(&mut self, setting: usize, value: i32) {
         let Some(live) = &self.live else { return };
         match setting {
