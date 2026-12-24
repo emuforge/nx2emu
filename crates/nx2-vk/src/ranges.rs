@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use nx2_types::PAGE_SIZE;
+
 /// The set. Each entry is a start and its end.
 #[derive(Clone, Debug, Default)]
 pub struct Ranges(BTreeMap<u64, u64>);
@@ -85,6 +87,70 @@ impl Ranges {
     }
 }
 
+/// A set of bytes of memory with a bit for each page, as most questions are about pages that have none.
+#[derive(Debug)]
+pub struct Paged {
+    set: Ranges,
+    /// Whether a page has bytes of the set.
+    pages: Vec<u64>,
+}
+
+impl Paged {
+    pub fn new(size: u64) -> Self {
+        let words = size.div_ceil(PAGE_SIZE).div_ceil(64);
+        Self { set: Ranges::default(), pages: vec![0; words as usize] }
+    }
+
+    /// The words that have the bits of a range's pages, and those bits.
+    fn words(range: &Range<u64>) -> impl Iterator<Item = (usize, u64)> + use<> {
+        let pages = range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE);
+        let words = if range.is_empty() { 0..0 } else { pages.start / 64..pages.end.div_ceil(64) };
+        words.map(move |word| {
+            let from = pages.start.max(word * 64) - word * 64;
+            let to = pages.end.min((word + 1) * 64) - word * 64;
+            (word as usize, u64::MAX << from & u64::MAX >> (64 - to))
+        })
+    }
+
+    /// Whether a page of `range` has bytes of the set. There are none behind the end of memory.
+    fn is_near(&self, range: &Range<u64>) -> bool {
+        let mut words = Self::words(range);
+        words.any(|(word, bits)| self.pages.get(word).is_some_and(|pages| pages & bits != 0))
+    }
+
+    pub fn add(&mut self, range: Range<u64>) {
+        Self::words(&range).for_each(|(word, bits)| self.pages[word] |= bits);
+        self.set.add(range);
+    }
+
+    pub fn remove(&mut self, range: Range<u64>) {
+        if !self.is_near(&range) {
+            return;
+        }
+        Self::words(&range).for_each(|(word, bits)| self.pages[word] &= !bits);
+        // The pages at both ends can have other bytes.
+        let ends = [range.start / PAGE_SIZE, (range.end - 1) / PAGE_SIZE];
+        self.set.remove(range);
+        for page in ends {
+            if self.set.any(page * PAGE_SIZE..(page + 1) * PAGE_SIZE) {
+                self.pages[page as usize / 64] |= 1 << (page % 64);
+            }
+        }
+    }
+
+    pub fn within(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        if self.is_near(&range) { self.set.within(range) } else { Vec::new() }
+    }
+
+    pub fn missing(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        self.set.missing(range)
+    }
+
+    pub fn any(&self, range: Range<u64>) -> bool {
+        self.is_near(&range) && self.set.any(range)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +195,50 @@ mod tests {
         for ((_, end), (start, _)) in set.0.iter().zip(set.0.iter().skip(1)) {
             assert!(end < start, "two ranges touch");
         }
+    }
+
+    #[test]
+    fn a_set_with_pages_gives_the_same_answers_as_without() {
+        const SIZE: u64 = 200 * PAGE_SIZE;
+        let (mut plain, mut paged) = (Ranges::default(), Paged::new(SIZE));
+        let mut random = 1u32;
+        let mut next = |limit: u64| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u64::from(random >> 8) % limit
+        };
+        let mut found = [0; 2];
+        for step in 0..20_000 {
+            let mut range = || {
+                // Ends at pages, near them and anywhere, and lengths from nothing to more than a word of bits.
+                let start = next(200) * PAGE_SIZE
+                    + [0, 1, PAGE_SIZE - 1, next(PAGE_SIZE)][next(4) as usize];
+                let length = [next(4), next(3) * PAGE_SIZE, next(90 * PAGE_SIZE)][next(3) as usize];
+                start..(start + length).min(SIZE)
+            };
+            let (changed, asked) = (range(), range());
+            if step / 50 % 3 == 0 {
+                plain.add(changed.clone());
+                paged.add(changed);
+            } else {
+                plain.remove(changed.clone());
+                paged.remove(changed);
+            }
+            assert_eq!(paged.any(asked.clone()), plain.any(asked.clone()), "step {step}");
+            assert_eq!(paged.within(asked.clone()), plain.within(asked.clone()), "step {step}");
+            assert_eq!(paged.missing(asked.clone()), plain.missing(asked.clone()), "step {step}");
+            found[usize::from(plain.any(asked))] += 1;
+            for page in 0..200 {
+                let bytes = page * PAGE_SIZE..(page + 1) * PAGE_SIZE;
+                assert_eq!(
+                    paged.is_near(&bytes),
+                    plain.any(bytes.clone()),
+                    "step {step}, page {page}"
+                );
+            }
+        }
+        assert!(found[0] > 1000 && found[1] > 1000, "{found:?}");
+        paged.add(SIZE - 8..SIZE);
+        assert!(paged.any(SIZE - 1..SIZE + (1 << 30)) && !paged.any(SIZE..SIZE + (1 << 30)));
+        assert_eq!(paged.within(SIZE - 4..SIZE + (1 << 30)).last(), Some(&(SIZE - 4..SIZE)));
     }
 }
