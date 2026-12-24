@@ -21,6 +21,7 @@ use crate::gpu::{Gpu, Shared, Work};
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
+use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
 use crate::queued::Queue;
 use crate::renderer::Renderer;
@@ -428,6 +429,7 @@ impl Worker {
                     if look_again.is_some() {
                         self.moved = Instant::now();
                     }
+                    nx2_fast_draw::break_unsplit(Reason::Call);
                     self.take(job);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -526,6 +528,7 @@ impl Worker {
             |after: &mut After| gpu.oldest(after.space).is_none_or(|oldest| oldest > after.last);
         let ready: Vec<_> = self.afters.extract_if(.., ready).collect();
         for After { space, then, .. } in ready {
+            nx2_fast_draw::break_unsplit(Reason::Call);
             match then {
                 Then::Call(f) => gpu.shared.signal_fence(f),
                 Then::Release(device, size) => {
@@ -568,6 +571,7 @@ impl Worker {
             let space = shared.spaces.get(self.spaces.get(&layer.space)?)?;
             shared.memory.find(space, layer.address)?.0
         };
+        nx2_fast_draw::break_(Reason::TickWork, 0);
         shared.renderer.present(&present.layers, &present.fences, &translate);
         self.shown += 1;
         (present.shown)(self.clock.ticks());

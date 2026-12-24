@@ -22,6 +22,7 @@ use crate::engines::puller::Subchannel;
 use crate::gpu::{Context, Hold, MACRO_REGISTERS_START};
 use crate::log;
 use crate::memory_manager::{GPUVAddr, MemoryManager};
+use crate::nx2_fast_draw::{self, Reason};
 use crate::pushbuffer::Entry;
 use crate::trace;
 
@@ -256,6 +257,7 @@ impl Context<'_> {
                 self.release_fences(false);
             }
         }
+        nx2_fast_draw::break_unsplit(Reason::Call);
         // `OnCommandListEnd`, after `FlushCommands`. Others start their work when all channels have come to a stop.
         if self.shared.renderer.is_rasterizer() {
             self.shared.renderer.flush_commands();
@@ -586,7 +588,12 @@ impl Context<'_> {
     /// The class a subchannel has. Says so when it has none.
     fn bound_class(&mut self, count: usize) -> Option<Class> {
         let DmaState { method, subchannel, .. } = self.channel.dma_pusher.dma_state;
-        match self.channel.dma_pusher.subchannels[subchannel as usize] {
+        let bound = self.channel.dma_pusher.subchannels[subchannel as usize];
+        // Only the 3D engine ends the reuse of draws itself (`reports_fast_draw_breaks`).
+        if !matches!(bound, Subchannel::Engine(Class::Threed) | Subchannel::Unbound) {
+            nx2_fast_draw::break_unsplit(Reason::OtherEngine);
+        }
+        match bound {
             Subchannel::Engine(class) => {
                 self.shared.counts.methods[class as usize] += count as u64;
                 Some(class)

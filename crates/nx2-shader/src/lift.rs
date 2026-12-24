@@ -1060,10 +1060,6 @@ impl Lift {
                 let flush = flush || zero_wins;
                 let mut a = self.float(instruction, Field::A)?;
                 let b = self.float(instruction, Field::B)?;
-                if let (false, false, Some(input)) = (fused, scaled, self.over_w(a, b)) {
-                    let value = self.saturate(instruction, input);
-                    return self.write(instruction, &[value]);
-                }
                 if scaled {
                     let scale = match instruction.named(Field::Scale) {
                         Some("D2") => 0.5_f32,

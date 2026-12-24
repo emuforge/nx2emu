@@ -24,6 +24,7 @@ use crate::memory_manager::{Caching, GPUVAddr, MemoryManager};
 use crate::mme::{CODE_WORDS, DATA_WORDS};
 use crate::native_qmd::{self, NativeQmdScheduler};
 use crate::nx2::Semaphores;
+use crate::nx2_fast_draw::{self, Reason};
 use crate::port::{SYNCPOINTS, Syncpoints};
 use crate::pushbuffer::Entry;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
@@ -482,6 +483,9 @@ impl Gpu {
 
     fn push(&mut self, channel: i32, list: CommandList) -> bool {
         let Some(channel) = self.channels.get_mut(&channel) else { return false };
+        // As for a `SubmitListCommand` (gpu_thread.cpp:253-258).
+        nx2_fast_draw::break_unsplit(Reason::Call);
+        nx2_fast_draw::note_sync();
         let space = self.shared.spaces.get(&channel.space);
         channel.dma_pusher.push(MemoryManager { space, memory: &self.shared.memory }, list);
         true
@@ -550,6 +554,7 @@ impl Gpu {
                 }
                 maxwell_3d.groups = Dirty::ALL;
                 maxwell_3d.dirty.flags.fill(true);
+                nx2_fast_draw::break_(Reason::TickWork, 0);
                 maxwell_3d.execute_on = all[45196 / 4 - 1] & 0xff != 0;
                 // The groups of constant buffers are all 0 in a recording of Lichii's.
                 let registers = maxwell_3d.regs.reg_array_mut();
