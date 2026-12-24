@@ -10,10 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
-use nx2_gpu::{EngineState, Mappings};
-
-use super::gpu_memory;
 use crate::cache_types::{DAddr, GPUVAddr};
+use crate::memory_manager::MemoryManager;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -232,7 +230,8 @@ pub fn serial() -> u64 {
 /// device memory changes the range too.
 #[derive(Clone, Debug, Default)]
 pub struct DeviceSpans {
-    memory: Option<Mappings>,
+    /// The memory manager's `get_id` and `map_serial`
+    memory: Option<(usize, u64)>,
     address: GPUVAddr,
     size: u64,
     linear: bool,
@@ -244,15 +243,15 @@ pub struct DeviceSpans {
 impl DeviceSpans {
     /// Translates [address, address + size) again unless that range was translated last and the
     /// mappings haven't changed since.
-    pub fn update(&mut self, memory: &dyn EngineState, address: GPUVAddr, size: u64) {
-        let mappings = Some(memory.mappings());
+    pub fn update(&mut self, memory: &MemoryManager, address: GPUVAddr, size: u64) {
+        let mappings = Some((memory.get_id(), memory.map_serial()));
         if self.memory == mappings && self.address == address && self.size == size {
             return;
         }
         self.memory = mappings;
         self.address = address;
         self.size = size;
-        let submapped = gpu_memory::get_submapped_device_range(memory, address, size);
+        let submapped = memory.get_submapped_device_range(address, size as usize);
         // Segments come in GPU order, joined where device memory continues.
         self.linear = submapped.len() == 1 && submapped[0].1 as u64 == size;
         self.linear_base = if self.linear { submapped[0].0 } else { 0 };

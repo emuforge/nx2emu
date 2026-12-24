@@ -16,11 +16,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
-use nx2_gpu::EngineState;
-
 use super::compute_write_grid::ComputeLaunch;
 use super::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
-use super::gpu_memory;
 use super::memory_tracker_base::MemoryTrackerBase;
 use super::nx2;
 use super::nx2_fast_draw;
@@ -34,6 +31,7 @@ use crate::common::lru_cache::LeastRecentlyUsedCache;
 use crate::common::scratch_buffer::ScratchBuffer;
 use crate::common::slot_vector::{SlotId, SlotVector};
 use crate::delayed_destruction_ring::DelayedDestructionRing;
+use crate::memory_manager::MemoryManager;
 use crate::page_filter::FastPageBitmap;
 use crate::renderer_vulkan::vk_buffer_cache::{Buffer, Runtime, StreamUniformRef};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
@@ -883,14 +881,14 @@ impl BufferCache {
     #[must_use]
     pub fn lookup_gpu_page_device_fast(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_page: GPUVAddr,
         map_serial: u64,
     ) -> Option<DAddr> {
         if !self.has_channel() {
-            return gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_page);
+            return gpu_memory.gpu_to_cpu_address(gpu_page);
         }
-        let id = Some(gpu_memory::get_id(gpu_memory));
+        let id = Some(gpu_memory.get_id());
         let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
         let memo = &mut channel!(self).gpu_page_tlb[slot];
         if memo.memory == id
@@ -900,7 +898,7 @@ impl BufferCache {
         {
             return Some(memo.device_page);
         }
-        let dev = gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_page);
+        let dev = gpu_memory.gpu_to_cpu_address(gpu_page);
         if let Some(dev) = dev {
             *memo = GpuBindMemo { memory: id, map_serial, gpu_page, device_page: dev & !0xfff };
         }
@@ -910,10 +908,10 @@ impl BufferCache {
     #[must_use]
     pub fn lookup_gpu_page_device(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_page: GPUVAddr,
     ) -> Option<DAddr> {
-        let map_serial = gpu_memory::map_serial(gpu_memory);
+        let map_serial = gpu_memory.map_serial();
         self.lookup_gpu_page_device_fast(gpu_memory, gpu_page, map_serial)
     }
 

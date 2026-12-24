@@ -9,17 +9,14 @@
 //! the same walk, the ranges are collected first.
 
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-
-use nx2_gpu::EngineState;
 
 use super::buffer_base::NullBufferParams;
 use super::buffer_cache_base::*;
 use super::compute_write_grid::compute_write_grid;
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
-use super::gpu_memory;
 use super::multi_range_refresh::{
     bind_fresh_multi_range_storage, invalidate_multi_range_segments, multi_range_segments_live,
     refresh_multi_range_segments,
@@ -39,11 +36,13 @@ use super::uniform_stream_reuse::{
 use crate::cache_types::{DAddr, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
 use crate::dirty_flags;
 use crate::maxwell_3d::{IndexFormat, Maxwell3D, PrimitiveTopology};
+use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::{Buffer, Runtime};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::shader_environment::shader_info::{StorageWriteExtent, resolve_storage_write_extent};
 use crate::surface::PixelFormat;
 use crate::texture_cache::types::BufferCopy;
+use crate::textures::workers::{SharedOutput, run_with_helpers};
 
 const STAGES: usize = NUM_STAGES as usize;
 
@@ -1216,15 +1215,15 @@ impl BufferCache {
     pub fn dma_copy(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         src_address: GPUVAddr,
         dest_address: GPUVAddr,
         amount: u64,
         gpu_written_dest: Option<&mut Vec<(DAddr, usize)>>,
     ) -> bool {
         let (Some(cpu_src_address), Some(cpu_dest_address)) = (
-            gpu_memory::gpu_to_cpu_address(gpu_memory, src_address),
-            gpu_memory::gpu_to_cpu_address(gpu_memory, dest_address),
+            gpu_memory.gpu_to_cpu_address(src_address),
+            gpu_memory.gpu_to_cpu_address(dest_address),
         ) else {
             return false;
         };
@@ -1319,12 +1318,12 @@ impl BufferCache {
     pub fn dma_clear(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         dst_address: GPUVAddr,
         amount: u64,
         value: u32,
     ) -> bool {
-        let Some(cpu_dst_address) = gpu_memory::gpu_to_cpu_address(gpu_memory, dst_address) else {
+        let Some(cpu_dst_address) = gpu_memory.gpu_to_cpu_address(dst_address) else {
             return false;
         };
         // amount counts words: the range is checked in bytes, as it is cleared.
@@ -1359,13 +1358,13 @@ impl BufferCache {
     pub fn obtain_buffer(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
         size: u32,
         sync_info: ObtainBufferSynchronize,
         post_op: ObtainBufferOperation,
     ) -> (BufferId, u32) {
-        match gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) {
+        match gpu_memory.gpu_to_cpu_address(gpu_addr) {
             Some(device_addr) => {
                 self.obtain_cpu_buffer(runtime, device_addr, size, sync_info, post_op)
             }
@@ -1453,7 +1452,7 @@ fn keep_buffer(prev: &Binding, new_binding: &mut Binding) {
 impl BufferCache {
     pub fn bind_graphics_uniform_buffer(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         stage: usize,
         index: u32,
         gpu_addr: GPUVAddr,
@@ -1496,8 +1495,8 @@ impl BufferCache {
     pub fn update_graphics_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
         is_indexed: bool,
         mut skip_storage_update: bool,
     ) {
@@ -1520,7 +1519,7 @@ impl BufferCache {
     pub fn update_compute_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) {
         self.draw_generation += 1;
         loop {
@@ -1573,7 +1572,7 @@ impl BufferCache {
     pub fn bind_host_geometry_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
+        maxwell3d: &mut Maxwell3D,
         is_indexed: bool,
     ) {
         if is_indexed {
@@ -1600,8 +1599,8 @@ impl BufferCache {
     pub fn bind_host_stage_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
         stage: usize,
     ) {
         self.bind_host_graphics_uniform_buffers(runtime, maxwell3d, stage);
@@ -1616,7 +1615,7 @@ impl BufferCache {
     pub fn bind_host_compute_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) {
         self.bind_host_compute_uniform_buffers(runtime);
         if channel!(self).enabled_compute_storage_buffers != 0 {
@@ -1647,14 +1646,14 @@ impl BufferCache {
     /// nothing is kept).
     pub fn begin_graphics_uniforms(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         delta: Option<&nx2_fast_draw::Delta>,
     ) {
         self.draw_generation += 1;
         let keep = &mut self.uniform_keep;
         let sync_serial = nx2_fast_draw::sync_serial();
-        let host_serial = gpu_memory::map_serial(gpu_memory);
-        let memory_id = Some(gpu_memory::get_id(gpu_memory));
+        let host_serial = gpu_memory.map_serial();
+        let memory_id = Some(gpu_memory.get_id());
         let known = delta.filter(|delta| {
             !delta.no_uniform_keeps
                 && keep.draw_deletions == self.buffer_deletions
@@ -1745,8 +1744,8 @@ impl BufferCache {
     pub fn bind_graphics_storage_buffer(
         &mut self,
         runtime: &Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
         stage: usize,
         ssbo_index: usize,
         cbuf_index: u32,
@@ -1793,11 +1792,7 @@ impl BufferCache {
             let raw_desc = if root_table {
                 root_word(cbuf_offset)
             } else if cbuf.enabled {
-                gpu_memory::read_u64(
-                    gpu_memory,
-                    &self.device_memory,
-                    cbuf.address + u64::from(cbuf_offset),
-                )
+                gpu_memory.read_u64(cbuf.address + u64::from(cbuf_offset))
             } else {
                 0
             };
@@ -1831,7 +1826,7 @@ impl BufferCache {
                 // The table pointer itself is the root-table word.
                 root_addr
             } else {
-                gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr)
+                gpu_memory.read_u64(ssbo_addr)
             };
             if holder == 0 {
                 channel!(self).storage_buffers[stage][ssbo_index] = NULL_BINDING;
@@ -1887,7 +1882,7 @@ impl BufferCache {
     #[allow(clippy::too_many_arguments)]
     pub fn bind_graphics_texture_buffer(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         stage: usize,
         tbo_index: usize,
         gpu_addr: GPUVAddr,
@@ -1923,7 +1918,7 @@ impl BufferCache {
     pub fn bind_compute_storage_buffer(
         &mut self,
         runtime: &Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         ssbo_index: usize,
         cbuf_index: u32,
         cbuf_offset: u32,
@@ -1954,16 +1949,17 @@ impl BufferCache {
         channel_state.enabled_compute_storage_buffers |= bit;
         channel_state.written_compute_storage_buffers |= u64::from(is_written) << ssbo_index;
 
-        let launch_desc = self.compute_launch;
-        if (launch_desc.const_buffer_enable_mask >> cbuf_index) & 1 == 0 {
+        let launch = self.compute_launch;
+        let launch_desc = &launch.launch_description;
+        if (launch_desc.const_buffer_enable_mask() >> cbuf_index) & 1 == 0 {
             eprintln!("Skipped binding SSBO: cbuf index {cbuf_index} is not enabled");
             return;
         }
 
         let mut ssbo_addr =
-            launch_desc.const_buffer_config[cbuf_index as usize].address + u64::from(cbuf_offset);
+            launch_desc.const_buffer_config[cbuf_index as usize].address() + u64::from(cbuf_offset);
         if is_bindless_cbuf {
-            let raw_desc = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+            let raw_desc = gpu_memory.read_u64(ssbo_addr);
             let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
             channel_state.native_compute_storage_buffers &= !bit;
             if is_written {
@@ -1991,7 +1987,7 @@ impl BufferCache {
         let table_pointer = indirect_offset != !0;
         let mut holder = 0;
         if table_pointer {
-            holder = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+            holder = gpu_memory.read_u64(ssbo_addr);
             ssbo_addr = holder.wrapping_add(u64::from(indirect_offset));
         }
         let native_pointer = NATIVE;
@@ -2028,12 +2024,13 @@ impl BufferCache {
             && binding.size != 0
             && NATIVE_COMPUTE_WRITE_MARK == NativeComputeWriteMark::Auto
         {
-            let grid = compute_write_grid(&launch_desc);
-            let extent =
-                resolve_storage_write_extent(write_extent, &launch_desc.block_dim, grid.as_ref());
+            let grid = compute_write_grid(&launch);
+            let block_dim =
+                [launch_desc.block_dim_x(), launch_desc.block_dim_y(), launch_desc.block_dim_z()];
+            let extent = resolve_storage_write_extent(write_extent, &block_dim, grid.as_ref());
             if let Some(extent) = extent {
                 // The extent counts from the pointer, the binding from the pointer aligned down.
-                let pointer = gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr);
+                let pointer = gpu_memory.read_u64(ssbo_addr);
                 let pad = pointer.saturating_sub(binding.gpu_addr);
                 mark = u64::from(binding.size).min(pad.saturating_add(extent));
                 exact_mark = true;
@@ -2125,7 +2122,7 @@ impl BufferCache {
     #[allow(clippy::too_many_arguments)]
     pub fn bind_compute_texture_buffer(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         tbo_index: usize,
         gpu_addr: GPUVAddr,
         size: u32,
@@ -2408,8 +2405,8 @@ impl BufferCache {
 }
 
 /// `maxwell3d->dirty.flags[index]`
-fn dirty_flag<'a>(maxwell3d: &'a mut Maxwell3D<'_>, index: u32) -> &'a mut bool {
-    &mut maxwell3d.dirty[index as usize]
+fn dirty_flag(maxwell3d: &mut Maxwell3D, index: u32) -> &mut bool {
+    &mut maxwell3d.dirty.flags[index as usize]
 }
 
 const VERTEX_BUFFER0: u32 = dirty_flags::VertexBuffer0 as u32;
@@ -2417,9 +2414,9 @@ const VERTEX_BUFFERS: u32 = dirty_flags::VertexBuffers as u32;
 const INDEX_BUFFER: u32 = dirty_flags::IndexBuffer as u32;
 
 /// The dirty flags of the vertex buffers, as a mask.
-fn dirty_vertex_buffers(maxwell3d: &Maxwell3D<'_>) -> u32 {
+fn dirty_vertex_buffers(maxwell3d: &Maxwell3D) -> u32 {
     let first = VERTEX_BUFFER0 as usize;
-    maxwell3d.dirty[first..first + NUM_VERTEX_BUFFERS as usize]
+    maxwell3d.dirty.flags[first..first + NUM_VERTEX_BUFFERS as usize]
         .iter()
         .enumerate()
         .fold(0, |mask, (index, dirty)| mask | u32::from(*dirty) << index)
@@ -2461,7 +2458,7 @@ fn hash_bytes(data: &[u8]) -> u64 {
 
 /// The geometry buffers of a draw, bound.
 impl BufferCache {
-    fn bind_host_index_buffer(&mut self, runtime: &mut Runtime<'_>, maxwell3d: &Maxwell3D<'_>) {
+    fn bind_host_index_buffer(&mut self, runtime: &mut Runtime<'_>, maxwell3d: &Maxwell3D) {
         let Binding { buffer_id, device_addr, size, .. } = channel!(self).index_buffer;
         let mut touch = self.index_touch;
         self.touch_buffer_once_in(&mut touch, buffer_id);
@@ -2573,7 +2570,7 @@ impl BufferCache {
     fn refresh_repacked_vertex_buffers(
         &mut self,
         runtime: &Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
+        maxwell3d: &mut Maxwell3D,
     ) {
         let mask =
             std::mem::take(&mut self.stale_vertex_buffers_mask) & self.enabled_vertex_buffers_mask;
@@ -2584,11 +2581,7 @@ impl BufferCache {
         }
     }
 
-    fn bind_host_vertex_buffers(
-        &mut self,
-        runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-    ) {
+    fn bind_host_vertex_buffers(&mut self, runtime: &mut Runtime<'_>, maxwell3d: &mut Maxwell3D) {
         self.apply_deleted_flags(maxwell3d);
         self.refresh_repacked_vertex_buffers(runtime, maxwell3d);
 
@@ -2709,7 +2702,7 @@ impl BufferCache {
     fn bind_host_transform_feedback_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
+        maxwell3d: &Maxwell3D,
     ) {
         if maxwell3d.regs.transform_feedback_enabled == 0 {
             return;
@@ -2749,7 +2742,7 @@ impl BufferCache {
     fn bind_host_graphics_uniform_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
+        maxwell3d: &Maxwell3D,
         stage: usize,
     ) {
         for index in enabled_bits(channel!(self).enabled_uniform_buffer_masks[stage]) {
@@ -2767,7 +2760,7 @@ impl BufferCache {
     fn bind_host_graphics_uniform_buffer(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
+        maxwell3d: &Maxwell3D,
         stage: usize,
         index: u32,
         binding_index: u32,
@@ -3204,7 +3197,7 @@ impl BufferCache {
     fn resolve_multi_range_storage(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         binding: Binding,
         is_written: bool,
         compute: bool,
@@ -3221,8 +3214,8 @@ impl BufferCache {
         }
         // Ranges found in one segment, until a map changes: the query is a hash lookup, for every
         // storage binding of every draw.
-        let map_serial = gpu_memory::map_serial(gpu_memory);
-        let memory = Some(gpu_memory::get_id(gpu_memory));
+        let map_serial = gpu_memory.map_serial();
+        let memory = Some(gpu_memory.get_id());
         let sr_idx = ((binding.gpu_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
         let memo = &mut self.single_ranges[sr_idx];
         if memo.memory == memory
@@ -3271,7 +3264,7 @@ impl BufferCache {
     fn bind_multi_range_storage(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         binding: &Binding,
         is_written: bool,
         compute: bool,
@@ -3281,7 +3274,7 @@ impl BufferCache {
         let Some(segments) = self.live_segments(binding, pool).map(<[_]>::to_vec) else {
             return false;
         };
-        let key = ((gpu_memory::get_id(gpu_memory) as u64) << 48) ^ binding.gpu_addr;
+        let key = ((gpu_memory.get_id() as u64) << 48) ^ binding.gpu_addr;
         runtime.reset_multi_range();
         for segment in segments {
             let MultiRangeSegment { buffer_id, device_addr, size } = segment;
@@ -3307,7 +3300,7 @@ impl BufferCache {
     fn bind_host_graphics_storage_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         stage: usize,
     ) {
         for index in enabled_bits(channel!(self).enabled_storage_buffers[stage]) {
@@ -3468,7 +3461,7 @@ impl BufferCache {
     fn bind_host_compute_storage_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) {
         for index in enabled_bits(channel!(self).enabled_compute_storage_buffers) {
             let slot = index as usize;
@@ -3529,8 +3522,8 @@ impl BufferCache {
     fn do_update_graphics_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
         is_indexed: bool,
         skip_storage_update: bool,
     ) {
@@ -3565,11 +3558,7 @@ impl BufferCache {
         });
     }
 
-    fn do_update_compute_buffers(
-        &mut self,
-        runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
-    ) {
+    fn do_update_compute_buffers(&mut self, runtime: &mut Runtime<'_>, gpu_memory: &MemoryManager) {
         self.compute_segments.clear();
         self.buffer_operations(runtime, |cache, runtime| {
             cache.update_compute_uniform_buffers(runtime, gpu_memory);
@@ -3582,7 +3571,7 @@ impl BufferCache {
     /// The device address of a graphics address, through the channel's page memos.
     fn lookup_device_addr(
         &mut self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
     ) -> Option<DAddr> {
         let page = self.lookup_gpu_page_device(gpu_memory, gpu_addr & !0xfff)?;
@@ -3592,8 +3581,8 @@ impl BufferCache {
     fn update_index_buffer(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
     ) {
         self.apply_deleted_flags(maxwell3d);
         // We have to check for the dirty flags and index count
@@ -3653,8 +3642,8 @@ impl BufferCache {
     fn update_vertex_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
     ) {
         self.apply_deleted_flags(maxwell3d);
         if !*dirty_flag(maxwell3d, VERTEX_BUFFERS) {
@@ -3670,8 +3659,8 @@ impl BufferCache {
     fn update_vertex_buffer(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &mut Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
         index: u32,
     ) {
         let slot = index as usize;
@@ -3707,11 +3696,8 @@ impl BufferCache {
             self.update_vertex_buffer_slot(index, NULL_BINDING);
             return;
         };
-        // IsWithinGPUAddressRange
-        const ADDRESS_SPACE_SIZE: u64 = 1 << 40;
-        if gpu_addr_end >= ADDRESS_SPACE_SIZE || size >= 64 << 20 {
-            size =
-                gpu_memory::max_continuous_range(gpu_memory, gpu_addr_begin, size as usize) as u32;
+        if !gpu_memory.is_within_gpu_address_range(gpu_addr_end) || size >= 64 << 20 {
+            size = gpu_memory.max_continuous_range(gpu_addr_begin, size as usize) as u32;
         }
         let current_vb = &mut channel!(self).vertex_buffers[slot];
         if self.slot_buffers.holds(current_vb, device_addr, size) {
@@ -3727,7 +3713,7 @@ impl BufferCache {
         self.update_vertex_buffer_slot(index, binding);
     }
 
-    fn update_draw_indirect(&mut self, runtime: &mut Runtime<'_>, gpu_memory: &dyn EngineState) {
+    fn update_draw_indirect(&mut self, runtime: &mut Runtime<'_>, gpu_memory: &MemoryManager) {
         let Some(params) = self.current_draw_indirect else { return };
         if params.include_count {
             let binding = self.indirect_binding(runtime, gpu_memory, params.count_start_address, 4);
@@ -3745,11 +3731,11 @@ impl BufferCache {
     fn indirect_binding(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
         size: u32,
     ) -> Binding {
-        let Some(device_addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) else {
+        let Some(device_addr) = gpu_memory.gpu_to_cpu_address(gpu_addr) else {
             return NULL_BINDING;
         };
         let buffer_id = self.find_buffer(runtime, device_addr, size, false);
@@ -3777,7 +3763,7 @@ impl BufferCache {
     fn update_storage_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         stage: usize,
     ) {
         let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
@@ -3809,8 +3795,8 @@ impl BufferCache {
     fn update_transform_feedback_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
     ) {
         if maxwell3d.regs.transform_feedback_enabled == 0 {
             return;
@@ -3823,8 +3809,8 @@ impl BufferCache {
     fn update_transform_feedback_buffer(
         &mut self,
         runtime: &mut Runtime<'_>,
-        maxwell3d: &Maxwell3D<'_>,
-        gpu_memory: &dyn EngineState,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
         index: u32,
     ) {
         let binding = &maxwell3d.regs.transform_feedback.buffers[index as usize];
@@ -3841,19 +3827,20 @@ impl BufferCache {
     fn update_compute_uniform_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) {
-        let launch_desc = self.compute_launch;
+        let launch = self.compute_launch;
+        let launch_desc = &launch.launch_description;
         let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
         for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
             let slot = index as usize;
             let mut device_addr = 0;
             let mut size = 0;
-            if (launch_desc.const_buffer_enable_mask >> index) & 1 != 0 {
+            if (launch_desc.const_buffer_enable_mask() >> index) & 1 != 0 {
                 let cbuf = &launch_desc.const_buffer_config[slot];
-                if let Some(addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, cbuf.address) {
+                if let Some(addr) = gpu_memory.gpu_to_cpu_address(cbuf.address()) {
                     device_addr = addr;
-                    size = cbuf.size;
+                    size = cbuf.size();
                 }
             }
             let binding = &mut channel!(self).compute_uniform_buffers[slot];
@@ -3873,7 +3860,7 @@ impl BufferCache {
     fn update_compute_storage_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
     ) {
         let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
         for index in enabled_bits(channel!(self).enabled_compute_storage_buffers) {
@@ -4597,8 +4584,6 @@ impl BufferCache {
         self.mapped_upload_memory(runtime, buffer_id, total_size_bytes, copies);
     }
 
-    /// The C++ shares copies of 512 KiB and more between the texture decoder's threads. One thread
-    /// makes them here.
     fn mapped_upload_memory(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -4628,12 +4613,35 @@ impl BufferCache {
         let mut upload_staging = runtime.upload_staging_buffer(total_size_bytes as usize);
         let staging_offset = upload_staging.offset;
         let staging_pointer = upload_staging.mapped_span_mut();
+        const PARALLEL_MIN_BYTES: usize = 512 << 10;
+        const PARALLEL_CHUNK_BYTES: usize = 256 << 10;
+        let device_memory = &*self.device_memory;
         for copy in copies.iter_mut() {
             let at = copy.src_offset as usize;
-            self.device_memory.read_block_unsafe(
-                cpu_addr + copy.dst_offset,
-                &mut staging_pointer[at..at + copy.size],
-            );
+            let src_pointer = &mut staging_pointer[at..at + copy.size];
+            let device_addr = cpu_addr + copy.dst_offset;
+            if copy.size >= PARALLEL_MIN_BYTES {
+                let num_chunks = copy.size.div_ceil(PARALLEL_CHUNK_BYTES);
+                let next_chunk = AtomicUsize::new(0);
+                let size = copy.size;
+                let output = SharedOutput::new(src_pointer);
+                let run = || {
+                    loop {
+                        let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk >= num_chunks {
+                            return;
+                        }
+                        let offset = chunk * PARALLEL_CHUNK_BYTES;
+                        let len = PARALLEL_CHUNK_BYTES.min(size - offset);
+                        // SAFETY: each chunk is taken once, and `src_pointer` is borrowed until all threads are done.
+                        let part = unsafe { output.slice(offset, len) };
+                        device_memory.read_block_unsafe(device_addr + offset as u64, part);
+                    }
+                };
+                run_with_helpers(|queued| queued + 1 < num_chunks, &run);
+            } else {
+                device_memory.read_block_unsafe(device_addr, src_pointer);
+            }
             // Apply the staging offset
             copy.src_offset += staging_offset;
         }
@@ -4906,7 +4914,7 @@ impl BufferCache {
     /// Sets the dirty flags of the bindings whose buffers were deleted since the last call, in the
     /// engine of the current channel. `delete_buffer` does so itself in the C++. The functions here
     /// that read these flags call it first; the rasterizer does before it reads them.
-    pub fn apply_deleted_flags(&mut self, maxwell3d: &mut Maxwell3D<'_>) {
+    pub fn apply_deleted_flags(&mut self, maxwell3d: &mut Maxwell3D) {
         let channel_state = &mut channel!(self);
         if std::mem::take(&mut channel_state.deleted_index_buffer) {
             *dirty_flag(maxwell3d, INDEX_BUFFER) = true;
@@ -4948,7 +4956,7 @@ impl BufferCache {
     fn storage_buffer_binding(
         &self,
         runtime: &Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         ssbo_addr: GPUVAddr,
         cbuf_index: u32,
         is_written: bool,
@@ -4962,8 +4970,7 @@ impl BufferCache {
         let reads_size_word =
             !(table_pointer && !is_written) && (!native_pointer || sized || compute);
         // The caller may already have read the pointer (and size) word from a root table.
-        let gpu_addr = resolved_addr
-            .unwrap_or_else(|| gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr));
+        let gpu_addr = resolved_addr.unwrap_or_else(|| gpu_memory.read_u64(ssbo_addr));
         if gpu_addr == 0 {
             return NULL_BINDING;
         }
@@ -4972,7 +4979,7 @@ impl BufferCache {
         } else if resolved_addr.is_some() {
             resolved_size.unwrap_or(0)
         } else {
-            gpu_memory::read_u64(gpu_memory, &self.device_memory, ssbo_addr + 8)
+            gpu_memory.read_u64(ssbo_addr + 8)
         };
         let alignment = runtime.get_storage_buffer_alignment();
         let flags = u32::from(is_written)
@@ -4981,10 +4988,10 @@ impl BufferCache {
             | u32::from(compute) << 3
             | u32::from(sized) << 4;
         let key = CachedBinding {
-            owner: gpu_memory::get_id(gpu_memory) + 1,
+            owner: gpu_memory.get_id() + 1,
             gpu_addr,
             next_qword,
-            serial: gpu_memory::map_serial(gpu_memory),
+            serial: gpu_memory.map_serial(),
             alignment,
             flags,
             binding: NULL_BINDING,
@@ -5033,7 +5040,7 @@ impl BufferCache {
     #[allow(clippy::too_many_arguments)]
     fn make_storage_buffer_binding(
         runtime: &Runtime<'_>,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
         next_qword: u64,
         alignment: u32,
@@ -5046,7 +5053,7 @@ impl BufferCache {
     ) -> Binding {
         const BARE_LIMIT: u32 = 8 << 20;
         let memory_layout_size =
-            gpu_memory::get_memory_layout_size(gpu_memory, gpu_addr, u32::MAX as usize) as u32;
+            gpu_memory.get_memory_layout_size(gpu_addr).min(u32::MAX as usize) as u32;
         let packed_size = next_qword as u32;
         let next_qword_is_size =
             next_qword >> 32 == 0 && packed_size != 0 && packed_size <= memory_layout_size;
@@ -5078,18 +5085,18 @@ impl BufferCache {
         if (native_pointer || table_pointer) && size != 0 {
             // Stop where the mapping or its device range does: the binding is one device range, and
             // a written one isn't split into separate ranges without sparse sources.
-            size = gpu_memory::max_continuous_range(gpu_memory, gpu_addr, size as usize) as u32;
+            size = gpu_memory.max_continuous_range(gpu_addr, size as usize) as u32;
         }
 
         // Alignment only applies to the offset of the buffer
         let aligned_gpu_addr = align_down(gpu_addr, u64::from(alignment));
         let aligned_size = (gpu_addr - aligned_gpu_addr) as u32 + size;
 
-        let aligned_device_addr = gpu_memory::gpu_to_cpu_address(gpu_memory, aligned_gpu_addr);
+        let aligned_device_addr = gpu_memory.gpu_to_cpu_address(aligned_gpu_addr);
         let Some(aligned_device_addr) = aligned_device_addr.filter(|_| size != 0) else {
             return NULL_BINDING;
         };
-        let Some(device_addr) = gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) else {
+        let Some(device_addr) = gpu_memory.gpu_to_cpu_address(gpu_addr) else {
             eprintln!("Unaligned storage buffer address not found for cbuf index {cbuf_index}");
             return NULL_BINDING;
         };
@@ -5118,12 +5125,12 @@ impl BufferCache {
     #[must_use]
     fn get_texture_buffer_binding(
         &self,
-        gpu_memory: &dyn EngineState,
+        gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
         size: u32,
         format: PixelFormat,
     ) -> TextureBufferBinding {
-        match gpu_memory::gpu_to_cpu_address(gpu_memory, gpu_addr) {
+        match gpu_memory.gpu_to_cpu_address(gpu_addr) {
             Some(device_addr) if size != 0 => TextureBufferBinding {
                 binding: Binding { device_addr, size, ..Binding::default() },
                 format,

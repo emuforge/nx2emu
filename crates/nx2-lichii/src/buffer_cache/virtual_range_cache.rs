@@ -7,10 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use nx2_gpu::EngineState;
-
-use super::gpu_memory;
 use crate::cache_types::{DAddr, GPUVAddr};
+use crate::memory_manager::MemoryManager;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualSegment {
@@ -55,7 +53,7 @@ impl VirtualRangeCache {
     /// splitting: one segment may then cover more than the range asked for.
     pub fn query(
         &mut self,
-        memory: &dyn EngineState,
+        memory: &MemoryManager,
         gpu_addr: GPUVAddr,
         size: u32,
     ) -> &VirtualSegments {
@@ -65,7 +63,7 @@ impl VirtualRangeCache {
         if self.entries.len() > Self::MAX_ENTRIES {
             self.entries.clear();
         }
-        let as_id = gpu_memory::get_id(memory);
+        let as_id = memory.get_id();
         let key = Self::make_key(as_id, gpu_addr);
         // Titles bind one address with several sizes. Keep the walk of the longest: its prefixes
         // are contiguous too.
@@ -81,26 +79,26 @@ impl VirtualRangeCache {
         &self.entries[&key].segments
     }
 
-    fn walk(memory: &dyn EngineState, as_id: usize, gpu_addr: GPUVAddr, size: u32) -> Entry {
+    fn walk(memory: &MemoryManager, as_id: usize, gpu_addr: GPUVAddr, size: u32) -> Entry {
         let mut segments = VirtualSegments::new();
         let mut expected = gpu_addr;
-        // Joined where device memory goes on, so a hole shows as a sum that is too small: the
-        // pieces after it are looked up at the wrong address and do not match.
-        for (range_addr, range_size) in
-            gpu_memory::get_submapped_device_range(memory, gpu_addr, u64::from(size))
-        {
-            let is_there = gpu_memory::gpu_to_cpu_address(memory, expected) == Some(range_addr);
-            if !is_there || range_size == 0 || range_addr == 0 || range_size > u32::MAX as usize {
+        let mut contiguous = true;
+        for (range_addr, range_size) in memory.get_submapped_range(gpu_addr, size as usize) {
+            let device_addr = memory.gpu_to_cpu_address(range_addr).filter(|addr| *addr != 0);
+            let Some(device_addr) = device_addr.filter(|_| {
+                range_addr == expected && range_size != 0 && range_size <= u32::MAX as usize
+            }) else {
+                contiguous = false;
                 break;
-            }
+            };
             segments.push(VirtualSegment {
-                gpu_addr: expected,
-                device_addr: range_addr,
+                gpu_addr: range_addr,
+                device_addr,
                 size: range_size as u32,
             });
             expected += range_size as u64;
         }
-        if expected != gpu_addr + u64::from(size) {
+        if !contiguous || expected != gpu_addr + u64::from(size) {
             segments.clear();
         }
         Entry { segments, as_id, gpu_addr, size }

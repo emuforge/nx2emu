@@ -2,12 +2,11 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use nx2_gpu::EngineState;
-
 use super::buffer_cache_base::{
     BufferCache, BufferId, ObtainBufferOperation, ObtainBufferSynchronize,
 };
 use crate::cache_types::GPUVAddr;
+use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::Runtime;
 
 /// Dispatch arguments are three GPU-readable words. DiscardWrite would remove the producer's
@@ -16,7 +15,7 @@ use crate::renderer_vulkan::vk_buffer_cache::Runtime;
 pub fn obtain_indirect_buffer(
     cache: &mut BufferCache,
     runtime: &mut Runtime<'_>,
-    gpu_memory: &dyn EngineState,
+    gpu_memory: &MemoryManager,
     address: GPUVAddr,
 ) -> (BufferId, u32) {
     let result = cache.obtain_buffer(

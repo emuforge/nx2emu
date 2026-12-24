@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use nx2_types::PAddr;
+
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS};
 
@@ -213,8 +215,8 @@ impl OwedWords {
     }
 }
 
-/// Writes `real` over the placeholder `value` at `address`, unless something wrote the word since.
-/// Guest memory is not reached by pointer here, so the comparison and the write are two steps.
+/// Writes `real` over the placeholder `value` at `address` of the device memory `memory`, unless something wrote the word
+/// since. Atomic against the guest CPU's writes when the word is aligned.
 #[must_use]
 pub fn land_owed_word(
     memory: &MaxwellDeviceMemoryManager,
@@ -222,6 +224,12 @@ pub fn land_owed_word(
     value: u32,
     real: u32,
 ) -> bool {
+    if !memory.physical().contains(PAddr(address), 4) {
+        return false;
+    }
+    if address & 3 == 0 {
+        return memory.compare_and_swap_u32(address, real, value);
+    }
     if memory.read_u32(address) != value {
         return false;
     }

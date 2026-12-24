@@ -87,6 +87,13 @@ impl MaxwellDeviceMemoryManager {
         self.write_block_unsafe(address, &value.to_le_bytes());
     }
 
+    /// `Common::AtomicCompareAndSwap` on the word at an aligned address in memory: whether `expected` was there, and `value`
+    /// is there now.
+    #[must_use]
+    pub fn compare_and_swap_u32(&self, address: DAddr, value: u32, expected: u32) -> bool {
+        self.memory.compare_exchange(PAddr(address), expected, value) == expected
+    }
+
     /// Whether every page of the range is cached: the guest's writes to it reach the rasterizer.
     #[must_use]
     pub fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
