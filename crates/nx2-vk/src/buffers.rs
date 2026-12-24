@@ -70,6 +70,17 @@ pub struct Buffers {
     pub merges: u64,
 }
 
+/// Copies parts of buffers to one. Both live until the commands are done, and the ranges are inside of them.
+fn record_copies(
+    recorder: &mut Recorder,
+    copies: &[(vk::Buffer, vk::BufferCopy, u64)],
+    to: vk::Buffer,
+) -> Result<(), Error> {
+    copies.chunk_by(|a, b| a.0 == b.0).try_for_each(|same| {
+        recorder.copy_buffer([same[0].0, to], same.iter().map(|copy| copy.1).collect())
+    })
+}
+
 /// How far from a page that somebody reads the rest is brought back with it.
 const NEAR: u64 = 128 << 10;
 
@@ -392,20 +403,12 @@ impl Buffers {
         if !touching.is_empty() {
             self.merges += 1;
             recorder.full_barrier()?;
-            let commands = recorder.commands()?;
             for other in touching {
                 let old = self.entries.remove(&other).expect("it was found above");
-                let copy =
-                    [vk::BufferCopy::default().dst_offset(other - start).size(old.buffer.size)];
-                // SAFETY: both are alive until the commands are done, and the old one is inside of the new one.
-                unsafe {
-                    recorder.gpu.device.cmd_copy_buffer(
-                        commands,
-                        old.buffer.handle,
-                        buffer.handle,
-                        &copy,
-                    );
-                }
+                // Both are alive until the commands are done, and the old one is inside of the new one.
+                let copy = vk::BufferCopy::default().dst_offset(other - start);
+                let both = [old.buffer.handle, buffer.handle];
+                recorder.copy_buffer(both, vec![copy.size(old.buffer.size)])?;
                 let first = ((other - start) / PAGE_SIZE) as usize;
                 current[first..first + old.current.len()].copy_from_slice(&old.current);
                 // The copy above writes them.
@@ -506,19 +509,17 @@ impl Buffers {
             }
         }
         // Commands that did not use these pages yet can have them from the start, and need no barrier for it.
-        let commands = if copies.is_empty() {
-            None
-        } else if is_used {
+        if is_used && !copies.is_empty() {
             recorder.full_barrier()?;
-            Some(recorder.commands()?)
-        } else {
-            Some(recorder.early()?)
-        };
-        for (from, copy) in copies {
-            let Some(commands) = commands else { break };
-            // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
-            unsafe { recorder.gpu.device.cmd_copy_buffer(commands, from, found.0, &[copy]) };
         }
+        let was_early = std::mem::replace(&mut recorder.is_early, !is_used);
+        // Both buffers live until the commands are done, and both ranges are inside of them.
+        let copied = copies
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|same| (same[0].0, same.iter().map(|copy| copy.1).collect()))
+            .try_for_each(|(from, copies)| recorder.copy_buffer([from, found.0], copies));
+        recorder.is_early = was_early;
+        copied?;
         if is_used {
             recorder.full_barrier()?;
         }
@@ -619,22 +620,19 @@ impl Buffers {
         }
         let (from, offset) = recorder.upload(data.len() as u64, |out| out.copy_from_slice(data))?;
         recorder.full_barrier()?;
-        let commands = recorder.commands()?;
         let number = recorder.number();
         for start in touching {
             let entry = self.entries.get_mut(&start).expect("it was found above");
             let part = range.start.max(start)..range.end.min(entry.end(start));
             let of = pages(&(part.start - start..part.end - start));
             entry.used[(of.start / PAGE_SIZE) as usize..(of.end / PAGE_SIZE) as usize].fill(number);
-            let copy = [vk::BufferCopy {
+            let copy = vk::BufferCopy {
                 src_offset: offset + part.start - range.start,
                 dst_offset: part.start - start,
                 size: part.end - part.start,
-            }];
-            // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
-            unsafe {
-                recorder.gpu.device.cmd_copy_buffer(commands, from, entry.buffer.handle, &copy);
-            }
+            };
+            // Both buffers live until the commands are done, and both ranges are inside of them.
+            recorder.copy_buffer([from, entry.buffer.handle], vec![copy])?;
         }
         recorder.full_barrier()
     }
@@ -702,13 +700,7 @@ impl Buffers {
         let buffer =
             recorder.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, Purpose::ReadBack)?;
         recorder.full_barrier()?;
-        let commands = recorder.commands()?;
-        for (from, copy, _) in &copies {
-            // SAFETY: the buffers live until the commands are done, and the ranges are inside of them.
-            unsafe {
-                recorder.gpu.device.cmd_copy_buffer(commands, *from, buffer.handle, &[*copy]);
-            }
-        }
+        record_copies(recorder, &copies, buffer.handle)?;
         recorder.barrier(
             (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE),
             (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
@@ -798,12 +790,8 @@ impl Buffers {
         }
         let (copies, size) = self.copies_of(&parts);
         recorder.full_barrier()?;
-        let bytes = recorder.read_back(size, |device, commands, to| {
-            for (from, copy, _) in &copies {
-                // SAFETY: the buffers live until the commands are done, and the ranges are inside of them.
-                unsafe { device.cmd_copy_buffer(commands, *from, to, &[*copy]) };
-            }
-        })?;
+        let bytes =
+            recorder.read_back(size, |recorder, to| record_copies(recorder, &copies, to))?;
         for (_, copy, at) in copies {
             let from = copy.dst_offset as usize;
             self.guest.copy_in(PAddr(at), &bytes[from..from + copy.size as usize]);

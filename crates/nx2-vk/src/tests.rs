@@ -137,13 +137,10 @@ impl Bench {
         let mut inner = lock(&self.renderer.inner);
         let Inner { buffers, recorder, .. } = &mut *inner;
         let (buffer, offset) = buffers.sync(recorder, PAddr(at), size).unwrap();
-        let copy = [vk::BufferCopy { src_offset: offset, dst_offset: 0, size }];
-        recorder
-            .read_back(size, |device, commands, to| {
-                // SAFETY: both buffers live until the commands are done, and the range was asked for.
-                unsafe { device.cmd_copy_buffer(commands, buffer, to, &copy) };
-            })
-            .unwrap()
+        let copy = vk::BufferCopy { src_offset: offset, dst_offset: 0, size };
+        // Both buffers live until the commands are done, and the range was asked for.
+        let copy = |recorder: &mut Recorder, to| recorder.copy_buffer([buffer, to], vec![copy]);
+        recorder.read_back(size, copy).unwrap()
     }
 
     /// The driver, for a depth of 24 bits that the card may not have.
@@ -911,10 +908,9 @@ fn the_validation_layer_is_heard() {
         Recorder::new(Arc::new(gpu), PhysicalMemory::new(PAGE_SIZE), Arc::new(Stopped)).unwrap();
     let usage = vk::BufferUsageFlags::TRANSFER_DST;
     let buffer = recorder.buffer(16, usage, memory::Purpose::Card).unwrap();
-    let commands = recorder.commands().unwrap();
     for value in 0..2 {
-        // SAFETY: the buffer lives until the recorder is closed. The order of the two does not matter to anybody.
-        unsafe { recorder.gpu.device.cmd_fill_buffer(commands, buffer.handle, 0, 16, value) };
+        // The buffer lives until the recorder is closed. The order of the two does not matter to anybody.
+        recorder.fill_buffer(buffer.handle, [0, 16], value).unwrap();
     }
     assert!(recorder.close([Garbage::Buffer(buffer)]));
     let messages = messages.take();
@@ -930,7 +926,7 @@ fn a_scratch_buffer_is_used_again_once_the_card_is_done_with_it() {
             let buffer = recorder.scratch(size).unwrap();
             assert!(buffer.size >= size);
             let handle = buffer.handle;
-            recorder.commands().unwrap();
+            recorder.begin().unwrap();
             recorder.retire(Garbage::Scratch(buffer));
             handle
         };
@@ -968,13 +964,10 @@ fn show(bench: &Bench, picture: SharedPicture, before: Option<u32>) -> Vec<u8> {
         recorder.submit_with(None, Some(shares.of(before).2)).unwrap();
     }
     let size = u64::from(picture.stride) * u64::from(picture.size[1]);
-    let copy = [vk::BufferCopy::default().size(size)];
-    recorder
-        .read_back(size, |device, commands, to| {
-            // SAFETY: both buffers have room and live until the commands are done.
-            unsafe { device.cmd_copy_buffer(commands, buffer, to, &copy) };
-        })
-        .unwrap()
+    let copy = vk::BufferCopy::default().size(size);
+    // Both buffers have room and live until the commands are done.
+    let copy = |recorder: &mut Recorder, to| recorder.copy_buffer([buffer, to], vec![copy]);
+    recorder.read_back(size, copy).unwrap()
 }
 
 #[test]

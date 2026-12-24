@@ -937,6 +937,12 @@ impl Gpu {
         }
     }
 
+    /// The card cannot be used any more, whatever the reason.
+    pub fn fail(&self, error: &Error) {
+        // The first reason stays.
+        let _ = self.failure.set(error.clone());
+    }
+
     /// Why the card is not used any more.
     pub fn failure(&self) -> Option<&Error> {
         self.failure.get()

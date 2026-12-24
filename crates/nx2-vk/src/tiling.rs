@@ -217,19 +217,16 @@ impl Blocks {
         };
         if !pieces.is_empty() {
             recorder.full_barrier()?;
-            let commands = recorder.commands()?;
-            let size = self.size.next_multiple_of(PIECE);
-            // SAFETY: the buffers live until the commands are done, and the ranges are inside of them.
-            unsafe {
-                if pieces.iter().map(|piece| piece.2.size).sum::<u64>() < self.size {
-                    // Where there is no memory, zeros are read.
-                    gpu.device.cmd_fill_buffer(commands, self.buffer, 0, size, 0);
-                    recorder.full_barrier()?;
-                }
-                for same in pieces.chunk_by(|a, b| a.1 == b.1) {
-                    let regions: Vec<_> = same.iter().map(|piece| piece.2).collect();
-                    gpu.device.cmd_copy_buffer(commands, same[0].1, self.buffer, &regions);
-                }
+            // The buffers live until the commands are done, and the ranges are inside of them.
+            if pieces.iter().map(|piece| piece.2.size).sum::<u64>() < self.size {
+                // Where there is no memory, zeros are read.
+                let size = self.size.next_multiple_of(PIECE);
+                recorder.fill_buffer(self.buffer, [0, size], 0)?;
+                recorder.full_barrier()?;
+            }
+            for same in pieces.chunk_by(|a, b| a.1 == b.1) {
+                let regions = same.iter().map(|piece| piece.2).collect();
+                recorder.copy_buffer([same[0].1, self.buffer], regions)?;
             }
         }
         let mut copy = Some(copy);
@@ -251,16 +248,14 @@ impl Blocks {
             return copy(recorder, handle);
         }
         if !pieces.is_empty() {
-            let commands = recorder.commands()?;
             for same in pieces.chunk_by(|a, b| a.1 == b.1) {
                 let back = |copy: &vk::BufferCopy| vk::BufferCopy {
                     src_offset: copy.dst_offset,
                     dst_offset: copy.src_offset,
                     size: copy.size,
                 };
-                let regions: Vec<_> = same.iter().map(|piece| back(&piece.2)).collect();
-                // SAFETY: as above.
-                unsafe { gpu.device.cmd_copy_buffer(commands, self.buffer, same[0].1, &regions) };
+                let regions = same.iter().map(|piece| back(&piece.2)).collect();
+                recorder.copy_buffer([self.buffer, same[0].1], regions)?;
             }
             recorder.full_barrier()?;
         }

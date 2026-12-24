@@ -183,16 +183,13 @@ impl Part<'_> {
         }
         let whole = (bytes.end - bytes.start).next_multiple_of(4);
         let buffer = plain_buffer(recorder, whole)?;
-        let commands = recorder.commands()?;
-        let device = recorder.gpu.device.clone();
         if !is_all && pieces.iter().any(|piece| piece.at.is_none()) {
-            // SAFETY: the buffer is alive until the commands are done.
-            unsafe { device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, 0) };
+            recorder.fill_buffer(buffer, [0, vk::WHOLE_SIZE], 0)?;
             recorder.full_barrier()?;
         }
         for (from, copy) in copies {
-            // SAFETY: both buffers live until the commands are done, and both ranges are inside of them.
-            unsafe { device.cmd_copy_buffer(commands, from, buffer, &[copy]) };
+            // Both buffers live until the commands are done, and both ranges are inside of them.
+            recorder.copy_buffer([from, buffer], vec![copy])?;
         }
         Ok(end(buffer, 0))
     }
@@ -211,14 +208,13 @@ impl Part<'_> {
             let Some(at) = piece.at else { continue };
             if is_apart {
                 let (to, offset) = buffers.sync_for_write(recorder, PAddr(at), piece.size)?;
-                let copy = [vk::BufferCopy {
+                let copy = vk::BufferCopy {
                     src_offset: piece.start - bytes.start,
                     dst_offset: offset,
                     size: piece.size,
-                }];
-                let commands = recorder.commands()?;
-                // SAFETY: as in `open`.
-                unsafe { recorder.gpu.device.cmd_copy_buffer(commands, end.buffer, to, &copy) };
+                };
+                // As in `open`.
+                recorder.copy_buffer([end.buffer, to], vec![copy])?;
             }
             buffers.written(PAddr(at), piece.size);
         }
@@ -244,7 +240,7 @@ impl Part<'_> {
 fn plain_buffer(recorder: &mut Recorder, size: u64) -> Result<vk::Buffer, Error> {
     let buffer = recorder.scratch(size)?;
     let handle = buffer.handle;
-    recorder.commands()?;
+    recorder.begin()?;
     recorder.retire(Garbage::Scratch(buffer));
     Ok(handle)
 }
@@ -311,11 +307,9 @@ fn copy_rows(
         })
         .collect();
     recorder.full_barrier()?;
-    let commands = recorder.commands()?;
-    let [from, to] = ends.map(|end| end.buffer);
-    // SAFETY: both buffers live until the commands are done. All rows are in the spans of their buffers, and have no byte in
-    // common, as `can_copy` says.
-    unsafe { recorder.gpu.device.cmd_copy_buffer(commands, from, to, &copies) };
+    // Both buffers live until the commands are done. All rows are in the spans of their buffers, and have no byte in common, as
+    // `can_copy` says.
+    recorder.copy_buffer(ends.map(|end| end.buffer), copies)?;
     recorder.full_barrier()
 }
 
@@ -330,9 +324,7 @@ pub fn fill(
     let target = to.open((recorder, buffers), size, true)?;
     let whole = u64::from(size[0]) * u64::from(size[1]);
     let buffer = plain_buffer(recorder, whole)?;
-    let commands = recorder.commands()?;
-    // SAFETY: the buffer is alive until the commands are done.
-    unsafe { recorder.gpu.device.cmd_fill_buffer(commands, buffer, 0, vk::WHOLE_SIZE, word) };
+    recorder.fill_buffer(buffer, [0, vk::WHOLE_SIZE], word)?;
     let filled = End { buffer, base: 0, span: 0..whole, rows: Rows::plain(size[0], size[1]) };
     run(recorder, [&filled, &target], size)?;
     to.close((recorder, buffers), &target, size)

@@ -120,18 +120,18 @@ impl Program {
         [across, down]: [u32; 2],
     ) -> Result<(), Error> {
         let constants: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let commands = recorder.commands()?;
-        let (device, compute) = (&recorder.gpu.device, vk::PipelineBindPoint::COMPUTE);
+        let (pipeline, layout) = (self.pipeline, self.layout);
+        let compute = vk::PipelineBindPoint::COMPUTE;
         let stage = vk::ShaderStageFlags::COMPUTE;
         // SAFETY: no rendering is open, the set and the constants are those of the layout, and what is in the set lives until
         // the commands are done. The programs stay inside of the size that the constants have, for which there is room.
-        unsafe {
-            device.cmd_bind_pipeline(commands, compute, self.pipeline);
-            device.cmd_bind_descriptor_sets(commands, compute, self.layout, 0, &[set], &[]);
-            device.cmd_push_constants(commands, self.layout, stage, 0, &constants);
+        recorder.push(move |on| unsafe {
+            let (device, commands) = (&on.gpu.device, on.commands);
+            device.cmd_bind_pipeline(commands, compute, pipeline);
+            device.cmd_bind_descriptor_sets(commands, compute, layout, 0, &[set], &[]);
+            device.cmd_push_constants(commands, layout, stage, 0, &constants);
             device.cmd_dispatch(commands, across, down, 1);
-        }
-        Ok(())
+        })
     }
 
     pub fn close(self, gpu: &Gpu) {

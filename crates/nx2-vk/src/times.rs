@@ -4,6 +4,7 @@
 //! runs at the same time as the end of the work before counts there, so a kind can have a little less than it takes alone.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ash::vk;
@@ -18,6 +19,9 @@ struct Stamped {
     kinds: Vec<String>,
 }
 
+/// How often there was some work of a kind, and how long all of it took.
+pub type Sums = BTreeMap<String, (u64, Duration)>;
+
 /// See the module.
 #[derive(Default)]
 pub struct Times {
@@ -27,30 +31,22 @@ pub struct Times {
     current: Option<Stamped>,
     flying: VecDeque<(u64, Stamped)>,
     idle: Vec<vk::QueryPool>,
-    /// How often there was some work of a kind, and how long all of it took.
-    pub all: BTreeMap<String, (u64, Duration)>,
+    all: Arc<Mutex<Sums>>,
 }
 
 impl Times {
-    /// `step` is the time of one step of the clock in nanoseconds, and `bits` how many bits of it count.
-    pub fn turn_on(&mut self, step: f32, bits: u32) {
-        self.clock = (bits != 0).then_some((f64::from(step), u64::MAX >> (64 - bits.min(64))));
+    pub fn new(all: Arc<Mutex<Sums>>) -> Self {
+        Self { all, ..Self::default() }
+    }
+
+    /// With the time of one step of the card's clock in nanoseconds, and how many bits of it count. `None` turns it off.
+    pub fn turn_on(&mut self, clock: Option<(f32, u32)>) {
+        let clock = clock.filter(|(_, bits)| *bits != 0);
+        self.clock = clock.map(|(step, bits)| (f64::from(step), u64::MAX >> (64 - bits.min(64))));
     }
 
     pub fn is_on(&self) -> bool {
         self.clock.is_some()
-    }
-
-    /// The work from the next command on is of this kind.
-    pub fn set(&mut self, kind: impl FnOnce() -> String) {
-        if self.is_on() {
-            self.kind = kind();
-        }
-    }
-
-    /// The kind that is set, to set it again.
-    pub fn kind(&self) -> String {
-        self.kind.clone()
     }
 
     fn stamp(device: &ash::Device, commands: vk::CommandBuffer, pool: vk::QueryPool, at: usize) {
@@ -78,8 +74,9 @@ impl Times {
         self.current = Some(Stamped { pool, kinds: vec![self.kind.clone()] });
     }
 
-    /// Before a command outside of a rendering, or the beginning of one.
-    pub fn mark(&mut self, device: &ash::Device, commands: vk::CommandBuffer) {
+    /// The commands from here on are of this kind. No rendering is open.
+    pub fn mark(&mut self, device: &ash::Device, commands: vk::CommandBuffer, kind: String) {
+        self.kind = kind;
         if let Some(current) = &mut self.current
             && current.kinds.last() != Some(&self.kind)
             && current.kinds.len() + 1 < STAMPS as usize
@@ -112,7 +109,8 @@ impl Times {
             }
             for (kind, ends) in stamped.kinds.into_iter().zip(stamps.windows(2)) {
                 let time = (ends[1].wrapping_sub(ends[0]) & bits) as f64 * step;
-                let sum = self.all.entry(kind).or_default();
+                let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+                let sum = all.entry(kind).or_default();
                 *sum = (sum.0 + 1, sum.1 + Duration::from_nanos(time as u64));
             }
         }

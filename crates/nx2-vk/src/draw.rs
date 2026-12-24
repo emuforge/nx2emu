@@ -279,11 +279,10 @@ impl Draws {
             recorder.retire(Garbage::Buffer(old.buffer));
         }
         recorder.full_barrier()?;
-        let commands = recorder.commands()?;
         for same in copies.chunk_by(|a, b| a.0 == b.0) {
-            let regions: Vec<_> = same.iter().map(|copy| copy.1).collect();
-            // SAFETY: the buffers live until the commands are done, and the ranges are inside of them and apart.
-            unsafe { recorder.gpu.device.cmd_copy_buffer(commands, same[0].0, handle, &regions) };
+            // The buffers live until the commands are done, and the ranges are inside of them and apart.
+            let regions = same.iter().map(|copy| copy.1).collect();
+            recorder.copy_buffer([same[0].0, handle], regions)?;
         }
         recorder.full_barrier()?;
         Ok((handle, 0, size))
@@ -595,19 +594,19 @@ impl Draws {
         bound: &[Bound],
         grid: [u32; 3],
     ) -> Result<(), Error> {
-        let gpu = recorder.gpu.clone();
         let set = recorder.set(shader.layout)?;
-        write_set(&gpu.device, set, bound);
+        let bound = bound.to_vec();
         recorder.full_barrier()?;
-        let commands = recorder.commands()?;
-        let compute = vk::PipelineBindPoint::COMPUTE;
-        // SAFETY: no rendering is open, the set has the layout of the pipeline, and what is in it lives until the
-        // commands are done. The caller has checked the grid.
-        unsafe {
-            gpu.device.cmd_bind_pipeline(commands, compute, pipeline.handle);
-            gpu.device.cmd_bind_descriptor_sets(commands, compute, pipeline.layout, 0, &[set], &[]);
-            gpu.device.cmd_dispatch(commands, grid[0], grid[1], grid[2]);
-        }
+        // SAFETY: the set has the layout of the pipeline, and what is in it lives until the commands are done. The caller has
+        // checked the grid.
+        recorder.push(move |on| unsafe {
+            let (device, commands) = (&on.gpu.device, on.commands);
+            write_set(device, set, &bound);
+            let compute = vk::PipelineBindPoint::COMPUTE;
+            device.cmd_bind_pipeline(commands, compute, pipeline.handle);
+            device.cmd_bind_descriptor_sets(commands, compute, pipeline.layout, 0, &[set], &[]);
+            device.cmd_dispatch(commands, grid[0], grid[1], grid[2]);
+        })?;
         recorder.full_barrier()
     }
 
@@ -626,99 +625,106 @@ impl Draws {
         indices: Option<Indices>,
         draw: &Draw<'_>,
     ) -> Result<(), Error> {
-        let gpu = recorder.gpu.clone();
-        let (commands, is_new) = recorder.drawing(to)?;
-        if is_new {
+        if recorder.drawing(to)? {
             self.set = Set::default();
         }
-        let device = &gpu.device;
-        if self.set.pipeline != pipeline.handle {
-            // SAFETY: the pipeline fits the rendering, as its key has the formats of the same targets.
-            unsafe {
-                let graphics = vk::PipelineBindPoint::GRAPHICS;
-                device.cmd_bind_pipeline(commands, graphics, pipeline.handle);
-            }
+        // What the card's state does not have yet.
+        let new_pipeline = self.set.pipeline != pipeline.handle;
+        if new_pipeline {
             self.set.pipeline = pipeline.handle;
             // Sets that were bound with another layout do not count.
             self.set.constants = Default::default();
         }
         let mut is_moved = false;
+        let mut sets = Vec::new();
         for (index, (shader, bound)) in shaders.iter().zip(constants).enumerate() {
             let Some(shader) = shader else { continue };
             let wanted = Some((shader.id, bound));
-            if self.set.constants[index] != wanted && shader.first_row.is_some() {
-                is_moved = true;
-                self.set.constants[index] = wanted;
-            } else if self.set.constants[index] != wanted {
-                let bound = wanted.as_ref().map_or(&[][..], |(_, bound)| bound);
-                let set = recorder.set(shader.layout)?;
-                write_set(device, set, bound);
-                let graphics = vk::PipelineBindPoint::GRAPHICS;
-                // SAFETY: the set has the layout that this place of the pipeline's layout has.
-                unsafe {
-                    device.cmd_bind_descriptor_sets(
-                        commands,
-                        graphics,
-                        pipeline.layout,
-                        index as u32,
-                        &[set],
-                        &[],
-                    );
-                }
-                self.set.constants[index] = wanted;
+            if self.set.constants[index] == wanted {
+                continue;
             }
+            if shader.first_row.is_some() {
+                is_moved = true;
+            } else if let Some((_, bound)) = &wanted {
+                sets.push((index as u32, recorder.set(shader.layout)?, bound.clone()));
+            }
+            self.set.constants[index] = wanted;
         }
-        if is_moved {
-            let by_address = pushed_to(shaders);
+        let pushed = if is_moved {
             let all = shaders.iter().zip(&self.set.constants);
             let all = all.filter_map(|(shader, set)| {
                 let shader = shader.as_ref().filter(|shader| shader.first_row.is_some())?;
                 Some((shader, set.as_ref().map_or(&[][..], |(_, bound)| bound)))
             });
-            let pushed = mesh::table(recorder, all)?;
-            // SAFETY: the pipeline's layout has these bytes for these stages.
-            unsafe { device.cmd_push_constants(commands, pipeline.layout, by_address, 0, &pushed) };
-        }
+            Some((pushed_to(shaders), mesh::table(recorder, all)?))
+        } else {
+            None
+        };
         let is_mesh = matches!(draw.kind, DrawKind::Mesh { .. });
-        if self.set.fixed.as_ref() != Some(&fixed) {
-            // SAFETY: the values come from `Fixed::new`, and the device has the features for these states.
-            unsafe { set_fixed(&gpu, commands, &fixed) };
-            self.set.fixed = Some(fixed);
-        }
-        if !is_mesh && self.set.order != Some(order) {
-            // SAFETY: a rendering is open.
+        let new_fixed = news(&mut self.set.fixed, fixed);
+        let new_order = if is_mesh { None } else { news(&mut self.set.order, order) };
+        let new_vertices = if is_mesh { None } else { news(&mut self.set.vertices, vertices) };
+        let (kind, instances, first_instance) = (draw.kind, draw.instances, draw.first_instance);
+        recorder.push_draw(move |on| {
+            let (gpu, commands) = (&*on.gpu, on.commands);
+            let device = &gpu.device;
+            let graphics = vk::PipelineBindPoint::GRAPHICS;
+            for (_, set, bound) in &sets {
+                write_set(device, *set, bound);
+            }
+            // SAFETY: a rendering is open, and the pipeline fits it, as its key has the formats of the same targets. The sets
+            // have the layouts that these places of the pipeline's layout have, and it has the pushed bytes for these stages.
+            // The values of `fixed` come from `Fixed::new`, and the device has the features for them. The numbers of the
+            // vertices are inside of the card's limits. Everything that the pipeline leaves open was set by this draw or one
+            // before. Reads outside of a buffer are safe, as robustBufferAccess is on. All buffers live until the commands are
+            // done.
             unsafe {
-                device.cmd_set_primitive_topology(commands, order.0);
-                device.cmd_set_primitive_restart_enable(commands, order.1);
-            }
-            self.set.order = Some(order);
-        }
-        if !is_mesh && self.set.vertices.as_ref() != Some(&vertices) {
-            // SAFETY: the buffers live until the commands are done, and the numbers are inside of the card's limits.
-            unsafe { set_vertices(&gpu, commands, &vertices) };
-            self.set.vertices = Some(vertices);
-        }
-        // SAFETY: everything that the pipeline leaves open was set above. Reads outside of a buffer are safe, as
-        // robustBufferAccess is on. The index buffer lives until the commands are done.
-        unsafe {
-            match (indices, draw.kind) {
-                (Some(indices), _) => {
-                    let Indices { buffer, offset, kind, count, base } = indices;
-                    device.cmd_bind_index_buffer(commands, buffer, offset, kind);
-                    let first = draw.first_instance;
-                    device.cmd_draw_indexed(commands, count, draw.instances, 0, base, first);
+                if new_pipeline {
+                    device.cmd_bind_pipeline(commands, graphics, pipeline.handle);
                 }
-                (None, DrawKind::Mesh { count, .. }) => {
-                    if let Some((meshes, _)) = &gpu.meshes {
-                        meshes.cmd_draw_mesh_tasks(commands, count, 1, 1);
+                let layout = pipeline.layout;
+                for &(index, set, _) in &sets {
+                    let set = [set];
+                    device.cmd_bind_descriptor_sets(commands, graphics, layout, index, &set, &[]);
+                }
+                if let Some((stages, bytes)) = &pushed {
+                    device.cmd_push_constants(commands, layout, *stages, 0, bytes);
+                }
+                if let Some(fixed) = &new_fixed {
+                    set_fixed(gpu, commands, fixed);
+                }
+                if let Some((topology, restarts)) = new_order {
+                    device.cmd_set_primitive_topology(commands, topology);
+                    device.cmd_set_primitive_restart_enable(commands, restarts);
+                }
+                if let Some(vertices) = &new_vertices {
+                    set_vertices(gpu, commands, vertices);
+                }
+                match (indices, kind) {
+                    (Some(indices), _) => {
+                        let Indices { buffer, offset, kind, count, base } = indices;
+                        device.cmd_bind_index_buffer(commands, buffer, offset, kind);
+                        device.cmd_draw_indexed(
+                            commands,
+                            count,
+                            instances,
+                            0,
+                            base,
+                            first_instance,
+                        );
                     }
+                    (None, DrawKind::Mesh { count, .. }) => {
+                        if let Some((meshes, _)) = &gpu.meshes {
+                            meshes.cmd_draw_mesh_tasks(commands, count, 1, 1);
+                        }
+                    }
+                    (None, DrawKind::Array { first, count }) => {
+                        device.cmd_draw(commands, count, instances, first, first_instance);
+                    }
+                    _ => {}
                 }
-                (None, DrawKind::Array { first, count }) => {
-                    device.cmd_draw(commands, count, draw.instances, first, draw.first_instance);
-                }
-                _ => {}
             }
-        }
+        });
         Ok(())
     }
 
@@ -726,6 +732,15 @@ impl Draws {
     pub fn buffers(&mut self) -> Vec<Garbage> {
         self.joined.drain().map(|(_, joined)| Garbage::Buffer(joined.buffer)).collect()
     }
+}
+
+/// Keeps a value that is set now. Gives it when it was not set before.
+fn news<T: Clone + PartialEq>(set: &mut Option<T>, wanted: T) -> Option<T> {
+    if set.as_ref() == Some(&wanted) {
+        return None;
+    }
+    *set = Some(wanted.clone());
+    Some(wanted)
 }
 
 fn write_set(device: &ash::Device, set: vk::DescriptorSet, bound: &[Bound]) {
