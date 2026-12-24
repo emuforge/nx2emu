@@ -8,13 +8,12 @@
 //! It runs until the first call that is not known. **FILE holds the game's code and memory:** it is input for programs
 //! only, and never goes into the repository. What is printed is only counts, by the names in the decoder's table.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext, decode, observe};
+use nx2_cpu::{Cpu, Exit, Halt, Interpreter, Op, ThreadContext, decode};
 use nx2_mem::{AddressSpace, FaultKind, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAGE_SIZE, PAddr, VAddr};
 
@@ -61,8 +60,6 @@ thread_local! {
         lock(&ALL).push(Arc::clone(&seen));
         seen
     };
-    /// While a record is made, whose interpreter is not the game's.
-    static QUIET: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Takes together what all threads have seen.
@@ -77,6 +74,47 @@ fn counts() -> Counts {
     all
 }
 
+/// The interpreter, one instruction at a time, with [`see`] before each.
+struct Seeing {
+    space: AddressSpace,
+    inner: Interpreter,
+    halt: Halt,
+}
+
+impl Seeing {
+    fn new(space: &AddressSpace, clock: Arc<dyn Clock>) -> Self {
+        let inner = Interpreter::new(space.clone(), clock);
+        Self { space: space.clone(), inner, halt: Halt::default() }
+    }
+}
+
+impl Cpu for Seeing {
+    fn run(&mut self, t: &mut ThreadContext, budget: u64) -> Exit {
+        for _ in 0..budget {
+            if self.halt.take() {
+                break;
+            }
+            let mut word = [0; 4];
+            if self.space.fetch(VAddr(t.pc), &mut word).is_ok() {
+                see(&self.space, t, u32::from_le_bytes(word));
+            }
+            let exit = self.inner.run(t, 1);
+            if exit != Exit::Preempted {
+                return exit;
+            }
+        }
+        Exit::Preempted
+    }
+
+    fn halt(&self) -> Halt {
+        self.halt.clone()
+    }
+
+    fn invalidate(&mut self, start: VAddr, size: u64) {
+        self.inner.invalidate(start, size);
+    }
+}
+
 fn ends_a_block(op: Option<Op>) -> bool {
     use Op::{B, BCond, BranchReg, Brk, Cbz, Svc, Tbz};
     matches!(op, None | Some(B | BCond | BranchReg | Brk | Cbz | Svc | Tbz))
@@ -87,9 +125,6 @@ static WANTED: RwLock<Option<HashMap<u64, u64>>> = RwLock::new(None);
 static RECORDS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
 
 fn see(space: &AddressSpace, t: &ThreadContext, word: u32) {
-    if QUIET.get() {
-        return;
-    }
     let op = decode(word);
     SEEN.with(|seen| {
         let mut seen = lock(seen);
@@ -102,12 +137,10 @@ fn see(space: &AddressSpace, t: &ThreadContext, word: u32) {
             let times = seen.counts.blocks.entry(t.pc).or_default();
             *times += 1;
             let wanted = WANTED.read().expect("no panic under the lock");
-            if wanted.as_ref().and_then(|w| w.get(&t.pc)) == Some(times) {
-                QUIET.set(true);
-                if let Some(record) = record(space, t) {
-                    lock(&RECORDS).push((t.pc, record));
-                }
-                QUIET.set(false);
+            if wanted.as_ref().and_then(|w| w.get(&t.pc)) == Some(times)
+                && let Some(record) = record(space, t)
+            {
+                lock(&RECORDS).push((t.pc, record));
             }
         }
         seen.length += 1;
@@ -170,7 +203,11 @@ fn record(space: &AddressSpace, t: &ThreadContext) -> Option<Vec<u8>> {
 /// Runs the game's start, and gives what was counted.
 fn start(game: &str) -> Counts {
     let title = nx2_core::open(Path::new(game)).expect("the game opens");
-    let options = nx2_core::Options { strict: true, ..Default::default() };
+    let options = nx2_core::Options {
+        strict: true,
+        cpu: Some(Box::new(|space, clock| Box::new(Seeing::new(space, clock)))),
+        ..Default::default()
+    };
     let mut machine = nx2_core::Machine::load(&title, options).expect("the game loads");
     println!("{:?}", machine.run(&AtomicBool::new(false)));
     counts()
@@ -178,7 +215,6 @@ fn start(game: &str) -> Counts {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    observe(Box::new(see));
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["count", game] => {
             let counts = start(game);

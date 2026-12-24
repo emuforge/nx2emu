@@ -8,7 +8,10 @@
 use nx2_cpu::{Op, decode};
 
 use crate::cranelift::{bit, bit_mask, bits, sign_extend};
-use crate::{REG_NZCV, REG_PC, REG_SP, Unsupported};
+use crate::{
+    EXIT_LINK, REG_BUDGET, REG_NZCV, REG_PC, REG_SP, REG_STACK, REG_TPIDR, SLOTS, Translated,
+    Unsupported, system_register,
+};
 
 /// A host register by its number.
 type Reg = u8;
@@ -19,8 +22,10 @@ const RDX: Reg = 2;
 const RSI: Reg = 6;
 /// The guest's registers.
 const RDI: Reg = 7;
-/// Those that hold guest registers. The first four need not be saved.
-const POOL: [Reg; 10] = [8, 9, 10, 11, 3, 5, 12, 13, 14, 15];
+/// The tables of lookup and links.
+const TABLES: Reg = 15;
+/// Those that hold guest registers. No code around a block keeps anything in them.
+const POOL: [Reg; 9] = [8, 9, 10, 11, 3, 5, 12, 13, 14];
 
 /// Conditions as x86 numbers them.
 const CC_ALWAYS: u8 = 16;
@@ -54,13 +59,16 @@ struct Block {
     held: [Option<Held>; 16],
     /// Host registers that this instruction uses.
     pinned: u16,
-    /// Host registers that were ever used.
-    touched: u16,
     now: usize,
     flags: Flags,
     /// Whether the flags from before this instruction are still wanted, and those after it.
     wanted: (bool, bool),
     pc: u64,
+    /// The number of the first link, and where each goes.
+    first_link: u32,
+    links: Vec<u64>,
+    /// The instructions that access memory: where their code starts, and their addresses.
+    places: Vec<(u32, u64)>,
 }
 
 impl Translator {
@@ -72,8 +80,13 @@ impl Translator {
         Self
     }
 
-    /// Code for `extern "C" fn(registers, view of guest memory) -> exit`.
-    pub fn translate(&mut self, pc: u64, words: &[u32]) -> Result<Vec<u8>, Unsupported> {
+    /// The code of one block. X86-64 comes to it with a jump, with RDI, RSI and R15 as they are named above.
+    pub fn translate(
+        &mut self,
+        pc: u64,
+        words: &[u32],
+        first_link: u32,
+    ) -> Result<Translated, Unsupported> {
         // Which flags are wanted, from the end.
         let mut wanted = vec![true; words.len() + 1];
         for (n, &word) in words.iter().enumerate().rev() {
@@ -90,25 +103,61 @@ impl Translator {
             code: Vec::with_capacity(words.len() * 16 + 64),
             held: [None; 16],
             pinned: 0,
-            touched: 0,
             now: 0,
             flags: Flags::Memory,
             wanted: (true, true),
             pc,
+            first_link,
+            links: Vec::new(),
+            places: Vec::new(),
         };
-        let mut ended = None;
+        // Time that is up: go back before anything is done.
+        block.rm(0, true, 0x8b, RAX, Block::slot(REG_BUDGET), false);
+        block.ri(true, 5, RAX, words.len() as i32);
+        block.code.extend([0x0f, 0x8c, 0, 0, 0, 0]);
+        let late = block.code.len();
+        block.rm(0, true, 0x89, RAX, Block::slot(REG_BUDGET), false);
+        let mut ended = false;
         for (n, &word) in words.iter().enumerate() {
             let op = decode(word).expect("it was decoded above");
             (block.pinned, block.now, block.wanted) = (0, n, (wanted[n], wanted[n + 1]));
+            block.places.push((block.code.len() as u32, block.pc));
             ended = block.instruction(op, word)?;
             block.pc += 4;
         }
-        let exit = ended.unwrap_or_else(|| {
-            block.number(RAX, block.pc);
-            block.store_pc(RAX);
-            0
-        });
-        Ok(block.end(exit))
+        if !ended {
+            block.flush();
+            block.go_on(block.pc);
+        }
+        let distance = (block.code.len() - late) as i32;
+        block.code[late - 4..late].copy_from_slice(&distance.to_le_bytes());
+        block.leave(pc, 0);
+        let stubs = (0..block.links.len())
+            .map(|n| {
+                let start = block.code.len() as u32;
+                block.leave(block.links[n], EXIT_LINK | u64::from(first_link + n as u32) << 8);
+                start
+            })
+            .collect();
+        Ok(Translated {
+            code: block.code,
+            stubs,
+            links: block.links.len() as u32,
+            places: block.places,
+        })
+    }
+
+    /// `extern "C" fn(registers, view, tables, code) -> exit`, which calls a block, and where the call ends.
+    pub fn entry() -> (Vec<u8>, usize) {
+        let mut code = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+        code.extend([0x48, 0x83, 0xec, 8]); // SUB RSP, 8
+        code.extend([0x48, 0x89, 0xa7]); // MOV [RDI + offset], RSP
+        code.extend((8 * REG_STACK as u32).to_le_bytes());
+        code.extend([0x49, 0x89, 0xd7, 0xff, 0xd1]); // MOV R15, RDX and CALL RCX
+        let back = code.len();
+        code.extend([0x48, 0x83, 0xc4, 8]);
+        code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
+        (code, back)
     }
 }
 
@@ -269,7 +318,6 @@ impl Block {
             reg
         });
         self.pinned |= 1 << reg;
-        self.touched |= 1 << reg;
         let held = self.held[reg as usize].as_mut().expect("it was just set");
         held.used = now;
         held.changed |= changed;
@@ -471,8 +519,8 @@ impl Block {
         }
     }
 
-    /// Does one instruction. At the end of a block it stores where to go on, and gives the exit.
-    fn instruction(&mut self, op: Op, word: u32) -> Result<Option<u64>, Unsupported> {
+    /// Does one instruction, and says whether it was the end of the block.
+    fn instruction(&mut self, op: Op, word: u32) -> Result<bool, Unsupported> {
         let wide = bit(word, 31);
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let pc = self.pc;
@@ -781,63 +829,90 @@ impl Block {
                     self.add_number(true, to, base, change);
                 }
             }
+            Op::Ldar => {
+                // The host never does a load before an earlier one, nor a store.
+                let base = self.x_or_sp(n);
+                self.transfer(
+                    word & !(3 << 22) | 1 << 22,
+                    Address { base: RSI, index: Some((base, 0)), offset: 0 },
+                );
+            }
+            Op::Stlr => {
+                let base = self.x_or_sp(n);
+                self.store(
+                    bits(word, 30, 2),
+                    d,
+                    Address { base: RSI, index: Some((base, 0)), offset: 0 },
+                );
+                self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
+            }
+            Op::Mrs => {
+                let register = system_register(word).ok_or(Unsupported(Some(op)))?;
+                let to = self.result(d);
+                self.rm(0, true, 0x8b, to, Self::slot(REG_TPIDR + register), false);
+            }
             Op::B => {
                 if bit(word, 31) {
                     let link = self.result(30);
                     self.number(link, next);
                 }
-                self.number(RAX, jump(bits(word, 0, 26), 26));
-                self.store_pc(RAX);
-                return Ok(Some(0));
+                self.flush();
+                self.go_on(jump(bits(word, 0, 26), 26));
+                return Ok(true);
             }
-            Op::BCond | Op::Cbz | Op::Tbz => {
-                let (holds, target) = match op {
-                    Op::BCond => (self.condition(bits(word, 0, 4)), jump(bits(word, 5, 19), 19)),
-                    Op::Cbz => {
-                        self.clobber();
-                        let value = self.x(d, RAX);
-                        self.rr(wide, 0x85, value, value);
-                        (0x4 | u8::from(bit(word, 24)), jump(bits(word, 5, 19), 19))
-                    }
-                    _ => {
-                        self.clobber();
-                        let value = self.x(d, RAX);
-                        self.opcode(0, wide, 0x0fba, 0, 0, value, false); // BT
-                        self.byte(0xe0 | value & 7);
-                        self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
-                        (0x3 ^ u8::from(bit(word, 24)), jump(bits(word, 5, 14), 14))
-                    }
-                };
+            Op::BCond => {
+                let holds = self.condition(bits(word, 0, 4));
+                let target = jump(bits(word, 5, 19), 19);
                 if holds == CC_ALWAYS {
-                    self.number(RDX, target);
+                    self.flush();
+                    self.go_on(target);
                 } else {
-                    self.number(RDX, next);
-                    let offset = target.wrapping_sub(next) as i32;
-                    self.lea(true, RCX, Address { base: RDX, index: None, offset });
-                    self.rr(true, 0x0f40 | u32::from(holds), RDX, RCX);
+                    self.code.extend([0x0f, 0x90 | holds, 0xc2]); // SETcc DL
+                    self.flush();
+                    self.code.extend([0x84, 0xd2]);
+                    self.either(0x5, target, next);
                 }
-                self.store_pc(RDX);
-                return Ok(Some(0));
+                return Ok(true);
+            }
+            Op::Cbz | Op::Tbz => {
+                let mut value = if d == 31 { RDX } else { self.x(d, RDX) };
+                self.flush();
+                if d == 31 {
+                    value = RDX;
+                    self.number(RDX, 0);
+                }
+                if op == Op::Cbz {
+                    self.rr(wide, 0x85, value, value);
+                    self.either(0x4 | u8::from(bit(word, 24)), jump(bits(word, 5, 19), 19), next);
+                } else {
+                    self.opcode(0, wide, 0x0fba, 0, 0, value, false); // BT
+                    self.byte(0xe0 | value & 7);
+                    self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
+                    self.either(0x3 ^ u8::from(bit(word, 24)), jump(bits(word, 5, 14), 14), next);
+                }
+                return Ok(true);
             }
             Op::BranchReg => {
                 let kind = bits(word, 21, 2);
-                let target = self.x(if kind == 2 && bit(word, 11) { 30 } else { n }, RAX);
-                self.store_pc(target);
+                let target = self.x(if kind == 2 && bit(word, 11) { 30 } else { n }, RDX);
+                self.mov(true, RDX, target);
                 if kind == 1 {
                     let link = self.result(30);
                     self.number(link, next);
                 }
-                return Ok(Some(0));
+                self.flush();
+                self.look_up();
+                return Ok(true);
             }
             Op::Svc | Op::Brk => {
-                self.number(RAX, if op == Op::Svc { next } else { pc });
-                self.store_pc(RAX);
-                let kind = if op == Op::Svc { 1 } else { 2 };
-                return Ok(Some(kind | u64::from(bits(word, 5, 16)) << 8));
+                self.flush();
+                let (after, kind) = if op == Op::Svc { (next, 1) } else { (pc, 2) };
+                self.leave(after, kind | u64::from(bits(word, 5, 16)) << 8);
+                return Ok(true);
             }
             _ => return Err(Unsupported(Some(op))),
         }
-        Ok(None)
+        Ok(false)
     }
 
     fn add_or_subtract(&mut self, op: Op, word: u32) {
@@ -1010,25 +1085,48 @@ impl Block {
         }
     }
 
-    /// Writes back what has changed, and puts what the caller wants to keep around the code.
-    fn end(mut self, exit: u64) -> Vec<u8> {
-        self.wanted = (true, true);
+    /// Writes back what has changed. The host registers keep their values, apart from RAX and RCX.
+    fn flush(&mut self) {
         self.save_flags();
         for reg in POOL {
             self.write_back(reg);
         }
-        let saved: Vec<Reg> =
-            POOL[4..].iter().copied().filter(|r| self.touched >> r & 1 == 1).collect();
-        for &reg in saved.iter().rev() {
-            self.opcode(0, false, 0x58 | u32::from(reg & 7), 0, 0, reg, false);
-        }
+    }
+
+    /// Leaves with a number.
+    fn leave(&mut self, pc: u64, exit: u64) {
+        self.number(RAX, pc);
+        self.store_pc(RAX);
         self.number(RAX, exit);
         self.byte(0xc3);
-        let body = std::mem::take(&mut self.code);
-        for reg in saved {
-            self.opcode(0, false, 0x50 | u32::from(reg & 7), 0, 0, reg, false);
-        }
-        self.code.extend(body);
-        self.code
+    }
+
+    /// Goes to the block at `target`: through its link, which goes to a stub here until that block is known.
+    fn go_on(&mut self, target: u64) {
+        let link = self.first_link + self.links.len() as u32;
+        self.links.push(target);
+        self.code.extend([0x41, 0xff, 0xa7]); // JMP [R15 + offset]
+        self.code.extend((SLOTS as u32 + 8 * link).to_le_bytes());
+    }
+
+    /// Goes to `target` if the host's condition holds, and to `next` if not.
+    fn either(&mut self, holds: u8, target: u64, next: u64) {
+        self.code.extend([0x70 | holds, 7]);
+        self.go_on(next);
+        self.go_on(target);
+    }
+
+    /// Goes to the block at the address in RDX when the table has it.
+    fn look_up(&mut self) {
+        self.mov(false, RAX, RDX);
+        self.shift(false, 4, RAX, 2);
+        self.byte(0x25); // AND EAX
+        self.code.extend(0xf_fff0_u32.to_le_bytes());
+        self.rr(true, 0x03, RAX, TABLES);
+        self.rm(0, true, 0x3b, RDX, Address { base: RAX, index: None, offset: 0 }, false);
+        self.code.extend([0x75, 3, 0xff, 0x60, 8]); // JNE, and JMP [RAX + 8]
+        self.store_pc(RDX);
+        self.number(RAX, 0);
+        self.byte(0xc3);
     }
 }

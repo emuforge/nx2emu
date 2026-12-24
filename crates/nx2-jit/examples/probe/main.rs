@@ -2,32 +2,34 @@
 //! It is for choosing the recompiler, and later for testing it.
 //!
 //! ```text
-//! probe [--made COUNT] [FILE...]
+//! probe compare COUNT [FILE...]
+//! probe work WHO ROUNDS
+//! probe boot WHO GAME
 //! ```
 //!
-//! COUNT blocks (2,000 without it) are made here from random instructions, always the same ones. FILE is from the `blocks`
-//! example. No code or memory of it is ever printed: only counts, and operations by their names.
+//! `compare` makes COUNT blocks from random instructions, always the same ones. FILE is from the `blocks` example. No code
+//! or memory of it is ever printed: only counts, and operations by their names. `work` runs a program of our own
+//! (`work.c`) and `boot` a game's start, for `perf stat -e instructions:u,cycles:u`. WHO is own, cranelift,
+//! cranelift-none (without its optimiser) or interpreter.
 
 mod cranelift;
+mod jit;
 mod own;
+mod work;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nx2_cpu::{Cpu, Exit, Interpreter, Op, ThreadContext, decode, patterns};
 use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
 use nx2_types::{Clock, PAGE_SIZE, PAddr, VAddr};
 
-/// The registers as a translator sees them: X0 to X30, SP, PC and NZCV, eight bytes each.
-type Registers = [u64; 34];
-pub(crate) const REG_SP: usize = 31;
-pub(crate) const REG_PC: usize = 32;
-pub(crate) const REG_NZCV: usize = 33;
-
-/// A block that a translator cannot do, and why.
-#[derive(Debug)]
-pub struct Unsupported(pub Option<Op>);
+use jit::{
+    EXIT_LINK, Jit, Memory, REG_BUDGET, REG_NZCV, REG_PC, REG_SP, REG_STACK, REG_TPIDR, SLOTS,
+    Totals, Translate, Translated, Unsupported, registers_of, system_register,
+};
 
 struct Still;
 impl Clock for Still {
@@ -40,8 +42,6 @@ impl Clock for Still {
 }
 
 struct Block {
-    /// How often the program ran it, or 1.
-    times: u64,
     words: Vec<u32>,
     before: ThreadContext,
     pages: Vec<(u64, Vec<u8>)>,
@@ -57,8 +57,8 @@ fn read_file(path: &str) -> Vec<Block> {
     };
     let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
     let mut blocks = Vec::new();
-    while let Some(times) = take(8) {
-        let times = number(times);
+    // First how often the program ran it.
+    while take(8).is_some() {
         let mut next = || number(take(8).expect("a whole record"));
         let mut before = ThreadContext { pc: next(), ..Default::default() };
         let (words, pages) = (next() as usize, next());
@@ -76,7 +76,7 @@ fn read_file(path: &str) -> Vec<Block> {
             (at, take(PAGE_SIZE as usize).expect("a whole record").to_vec())
         };
         let pages = (0..pages).map(page).collect();
-        blocks.push(Block { times, words, before, pages });
+        blocks.push(Block { words, before, pages });
     }
     blocks
 }
@@ -96,7 +96,7 @@ impl Random {
 }
 
 /// What the made blocks have, and what ends them.
-const INSIDE: [Op; 27] = [
+const INSIDE: [Op; 30] = [
     Op::LogicShift,
     Op::AddSubShift,
     Op::LogicImm,
@@ -124,6 +124,9 @@ const INSIDE: [Op; 27] = [
     Op::Prfm,
     Op::AddSubImm,
     Op::CondSel,
+    Op::Ldar,
+    Op::Stlr,
+    Op::Mrs,
 ];
 const ENDS: [Op; 7] = [Op::B, Op::BCond, Op::Cbz, Op::Tbz, Op::BranchReg, Op::Svc, Op::Brk];
 
@@ -147,6 +150,9 @@ fn made(count: usize) -> Vec<Block> {
             let base = [20, 21, 22, 23, 31][random.below(5) as usize];
             word = word & !(31 << 5) | base << 5;
         }
+        if op == Op::Mrs {
+            word = [0xd53b_d040, 0xd53b_d060][random.below(2) as usize] | word & 31;
+        }
         if decode(word) == Some(op) {
             return word;
         }
@@ -162,6 +168,7 @@ fn made(count: usize) -> Vec<Block> {
             });
             before.x[20..24].fill(DATA + 2 * PAGE_SIZE);
             before.sp = DATA + 2 * PAGE_SIZE;
+            (before.tpidr_el0, before.tpidrro_el0) = (random.next(), random.next());
             before.nzcv = (random.below(16) as u32) << 28;
             let page = |n: u64, random: &mut Random| {
                 let words = (0..PAGE_SIZE / 8).flat_map(|_| random.next().to_le_bytes());
@@ -192,7 +199,7 @@ fn made(count: usize) -> Vec<Block> {
             for (at, word) in code.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
                 *at = word.to_le_bytes();
             }
-            Block { times: 1, words, before, pages }
+            Block { words, before, pages }
         })
         .collect()
 }
@@ -221,238 +228,214 @@ fn content(space: &AddressSpace) -> Vec<u8> {
     all
 }
 
-/// Memory for the code of one block at a time.
-struct Code(*mut u8);
-
-impl Code {
-    const SIZE: usize = 0x1_0000;
-
-    fn new() -> Self {
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        // SAFETY: it is a new mapping, which replaces none.
-        let at = unsafe { libc::mmap(std::ptr::null_mut(), Self::SIZE, all, flags, -1, 0) };
-        assert!(at != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-        Self(at.cast())
-    }
-
-    fn put(&mut self, code: &[u8]) -> Compiled {
-        assert!(code.len() <= Self::SIZE);
-        // SAFETY: the mapping has the size, nothing runs in it now, and x86-64 sees new code after a jump. The code is a
-        // whole function of this type. Whoever calls it promises what it needs.
-        unsafe {
-            self.0.copy_from_nonoverlapping(code.as_ptr(), code.len());
-            std::mem::transmute(self.0)
-        }
-    }
-}
-
-fn exit_of(code: u64) -> Exit {
-    match code & 0xff {
-        0 => Exit::Preempted,
-        1 => Exit::Svc((code >> 8) as u16),
-        _ => Exit::Breakpoint((code >> 8) as u16),
-    }
-}
-
 #[derive(Default)]
 struct Sums {
-    blocks: usize,
-    instructions: usize,
     same: usize,
+    instructions: usize,
     /// How many instructions of each operation were in blocks that are the same.
     checked: BTreeMap<String, usize>,
     wrong: BTreeMap<String, usize>,
     left_out: BTreeMap<String, usize>,
-    translating: Duration,
-    bytes: usize,
-    /// Nanoseconds that all runs in the program would take, and their instructions.
-    interpreted: f64,
-    translated: f64,
-    weight: f64,
 }
 
-/// The time of one run in nanoseconds: the best of some rounds.
-fn time(mut run: impl FnMut()) -> f64 {
-    const RUNS: u32 = 200;
-    let round = |_| {
-        let start = Instant::now();
-        (0..RUNS).for_each(|_| run());
-        start.elapsed()
-    };
-    (0..5).map(round).min().expect("some rounds").as_nanos() as f64 / f64::from(RUNS)
-}
-
-type Compiled = extern "C" fn(*mut Registers, *mut u8) -> u64;
-
-fn registers_of(t: &ThreadContext) -> Registers {
-    let mut registers = [0; 34];
-    registers[..31].copy_from_slice(&t.x);
-    registers[REG_SP] = t.sp;
-    registers[REG_NZCV] = t.nzcv.into();
-    registers
-}
-
-struct Expected<'a> {
-    exit: Exit,
-    after: ThreadContext,
-    memory: &'a [u8],
-}
-
-/// Runs a block, and names what is not as in the interpreter, which has run it with the same registers and memory and
-/// without a fault. So no access is outside of the pages that are mapped in the view.
+/// Runs `words` with a translator and in the interpreter, and names what is not the same. Nothing for a block that ends
+/// with a fault: the registers are not the guest's then.
 fn differences(
-    run: Compiled,
-    space: &AddressSpace,
-    first: Registers,
-    expected: &Expected<'_>,
-) -> Vec<&'static str> {
-    let Expected { exit, after, memory } = expected;
-    let mut registers = first;
-    let ended = exit_of(run(&raw mut registers, space.host_view()));
+    block: &Block,
+    words: &[u32],
+    translate: &mut Translate,
+    memory: &mut Memory,
+) -> Result<Option<Vec<&'static str>>, Unsupported> {
+    memory.start_again();
+    let code = memory.add(&translate(block.before.pc, words, 0)?);
+    let space = space_of(&block.pages);
+    let mut after = block.before.clone();
+    let mut cpu = Interpreter::new(space.clone(), Arc::new(Still));
+    let exit = cpu.run(&mut after, words.len() as u64);
+    if matches!(exit, Exit::MemoryFault(_) | Exit::Undefined(_)) {
+        return Ok(None);
+    }
+    let expected = content(&space);
+    let space = space_of(&block.pages);
+    let mut registers = registers_of(&block.before);
+    registers[REG_BUDGET] = words.len() as u64;
+    // SAFETY: the code is of this memory, and the interpreter has just run the block with the same registers and memory
+    // and without a fault, so no access is outside of the pages that are mapped in the view.
+    let ended = unsafe { memory.enter(&mut registers, space.host_view(), code) };
+    let ended = match ended & 0xff {
+        1 => Exit::Svc((ended >> 8) as u16),
+        2 => Exit::Breakpoint((ended >> 8) as u16),
+        _ => Exit::Preempted,
+    };
     let compare = [
-        ("exit", ended != *exit),
+        ("exit", ended != exit),
+        ("budget", registers[REG_BUDGET] != 0),
         ("PC", registers[REG_PC] != after.pc),
         ("X", registers[..31] != after.x),
         ("SP", registers[REG_SP] != after.sp),
         ("NZCV", registers[REG_NZCV] != u64::from(after.nzcv)),
-        ("memory", content(space) != *memory),
+        ("memory", content(&space) != expected),
     ];
-    compare.into_iter().filter(|(_, differs)| *differs).map(|(what, _)| what).collect()
+    Ok(Some(compare.into_iter().filter(|(_, differs)| *differs).map(|(what, _)| what).collect()))
 }
 
 /// The last operation of the shortest start of the block that is wrong.
-fn first_wrong(block: &Block, translate: Translate<'_>, memory: &mut Code) -> Option<Op> {
-    (1..=block.words.len()).find_map(|count| {
-        let words = &block.words[..count];
-        let code = translate(block.before.pc, words).ok()?;
-        let space = space_of(&block.pages);
-        let mut after = block.before.clone();
-        let exit = Interpreter::new(space.clone(), Arc::new(Still)).run(&mut after, count as u64);
-        let expected = content(&space);
-        let expected = Expected { exit, after, memory: &expected };
-        let first = registers_of(&block.before);
-        let wrong = differences(memory.put(&code), &space_of(&block.pages), first, &expected);
-        if wrong.is_empty() { None } else { decode(words[count - 1]) }
-    })
+fn first_wrong(block: &Block, translate: &mut Translate, memory: &mut Memory) -> Option<Op> {
+    let count = (1..=block.words.len()).find(|&count| {
+        let wrong = differences(block, &block.words[..count], translate, memory);
+        matches!(wrong, Ok(Some(wrong)) if !wrong.is_empty())
+    })?;
+    decode(block.words[count - 1])
 }
 
-type Translate<'a> = &'a mut dyn FnMut(u64, &[u32]) -> Result<Vec<u8>, Unsupported>;
-
-fn check(name: &str, blocks: &[Block], translate: Translate<'_>) {
-    let mut memory = Code::new();
-    let mut sums = Sums::default();
+fn compare(name: &str, blocks: &[Block], translate: &mut Translate) {
+    let (mut memory, mut sums) = (Memory::new(), Sums::default());
     for block in blocks {
-        sums.blocks += 1;
-        let start = Instant::now();
-        let code = translate(block.before.pc, &block.words);
-        let took = start.elapsed();
-        let code = match code {
-            Ok(code) => code,
-            Err(Unsupported(op)) => {
-                *sums.left_out.entry(format!("{op:?}")).or_default() += 1;
-                continue;
+        match differences(block, &block.words, translate, &mut memory) {
+            Err(Unsupported(op)) => *sums.left_out.entry(format!("{op:?}")).or_default() += 1,
+            Ok(None) => *sums.left_out.entry("ends with a fault".into()).or_default() += 1,
+            Ok(Some(wrong)) if wrong.is_empty() => {
+                sums.same += 1;
+                sums.instructions += block.words.len();
+                for op in block.words.iter().filter_map(|&word| decode(word)) {
+                    *sums.checked.entry(format!("{op:?}")).or_default() += 1;
+                }
             }
-        };
-        let space = space_of(&block.pages);
-        let mut cpu = Interpreter::new(space.clone(), Arc::new(Still));
-        let budget = block.words.len() as u64;
-        let mut after = block.before.clone();
-        let exit = cpu.run(&mut after, budget);
-        if matches!(exit, Exit::MemoryFault(_) | Exit::Undefined(_)) {
-            *sums.left_out.entry("ends with a fault".into()).or_default() += 1;
-            continue;
+            Ok(Some(wrong)) => {
+                let op = first_wrong(block, translate, &mut memory);
+                *sums.wrong.entry(format!("{} from {op:?} on", wrong.join(" "))).or_default() += 1;
+            }
         }
-        sums.translating += took;
-        sums.bytes += code.len();
-        sums.instructions += block.words.len();
-        let expected = content(&space);
-        let (space, first) = (space_of(&block.pages), registers_of(&block.before));
-        let (run, view) = (memory.put(&code), space.host_view());
-        let wrong = differences(run, &space, first, &Expected { exit, after, memory: &expected });
-        if !wrong.is_empty() {
-            let op = first_wrong(block, translate, &mut memory);
-            *sums.wrong.entry(format!("{} from {op:?} on", wrong.join(" "))).or_default() += 1;
-            continue;
-        }
-        sums.same += 1;
-        for op in block.words.iter().filter_map(|&word| decode(word)) {
-            *sums.checked.entry(format!("{op:?}")).or_default() += 1;
-        }
-        // Before each run, what the block changes in memory is put back.
-        fill(&space, &block.pages);
-        let start = content(&space);
-        let changes: Vec<(PAddr, u64)> = (0..start.len())
-            .step_by(8)
-            .filter(|&at| start[at..at + 8] != expected[at..at + 8])
-            .map(|at| (PAddr(at as u64), space.memory().read(PAddr(at as u64))))
-            .collect();
-        let restore = || changes.iter().for_each(|&(at, old)| space.memory().write(at, old));
-        let times = block.times as f64;
-        sums.weight += times * block.words.len() as f64;
-        let mut cpu = Interpreter::new(space.clone(), Arc::new(Still));
-        let mut registers = first;
-        let mut thread = block.before.clone();
-        let around = time(|| {
-            restore();
-            thread.clone_from(&block.before);
-        });
-        let interpreted = time(|| {
-            restore();
-            thread.clone_from(&block.before);
-            cpu.run(&mut thread, budget);
-        });
-        sums.interpreted += times * (interpreted - around);
-        let around = time(|| {
-            restore();
-            std::hint::black_box(&mut registers).clone_from(&first);
-        });
-        let translated = time(|| {
-            restore();
-            registers = first;
-            run(&raw mut registers, view);
-        });
-        sums.translated += times * (translated - around);
     }
-    println!("{name}: {} blocks, {} the same as the interpreter", sums.blocks, sums.same);
+    let Sums { same, instructions, .. } = sums;
+    println!("{name}: {same} of {} blocks are the same, {instructions} instructions", blocks.len());
     sums.wrong.iter().for_each(|(what, n)| println!("  {n} WRONG in {what}"));
-    sums.left_out.iter().for_each(|(why, n)| println!("  {n} not translated: {why}"));
+    sums.left_out.iter().for_each(|(why, n)| println!("  {n} not compared: {why}"));
     let checked: Vec<_> = sums.checked.iter().map(|(op, n)| format!("{op} {n}")).collect();
     println!("  checked: {}", checked.join(", "));
-    let per = |total: f64| total / sums.instructions as f64;
+}
+
+/// A store to a page that is watched, and a load where nothing is mapped: the same as in the interpreter.
+fn check_faults(who: &str) {
+    const DATA: u64 = 0x2000;
+    let of = |who: &str| {
+        let space = AddressSpace::new(PhysicalMemory::new(0x2000), 39);
+        space.map(VAddr(0x1000), PAddr(0), 0x1000, Permission::RX).expect("the code");
+        space.map(VAddr(DATA), PAddr(0x1000), 0x1000, Permission::RW).expect("the data");
+        // str x1, [x0]; ldr x2, [x0]; ldr x3, [x4, #8]; brk #0
+        let code = [0xf900_0001_u32, 0xf940_0002, 0xf940_0483, 0xd420_0000];
+        (0..).zip(code).for_each(|(n, word)| space.memory().write(PAddr(4 * n), word));
+        let mut cpu = core_of(who, &space, Arc::new(Still), &Arc::default());
+        let pages = PAddr(0x1000)..PAddr(0x2000);
+        space.memory().tracker().watch(pages.clone());
+        let mut t = ThreadContext { pc: 0x1000, ..Default::default() };
+        (t.x[0], t.x[1], t.x[4]) = (DATA, 5, 0x7000);
+        let exit = cpu.run(&mut t, 100);
+        let mut written = Vec::new();
+        space.memory().tracker().take_written(pages, |page| written.push(page));
+        (exit, t.pc, space.read::<u64>(VAddr(DATA)), written.len())
+    };
+    let expected = of("interpreter");
+    assert!(matches!(expected, (Exit::MemoryFault(_), 0x1008, Ok(5), 1)), "{expected:?}");
+    assert_eq!(of(who), expected, "{who}");
+}
+
+fn translator(who: &str) -> Translate {
+    match who {
+        "own" => {
+            let mut own = own::Translator::new();
+            Box::new(move |pc, words, link| own.translate(pc, words, link))
+        }
+        "cranelift" | "cranelift-none" => {
+            let mut cranelift = cranelift::Translator::new(who == "cranelift");
+            Box::new(move |pc, words, link| cranelift.translate(pc, words, link))
+        }
+        _ => panic!("own, cranelift, cranelift-none or interpreter, and not {who}"),
+    }
+}
+
+fn core_of(
+    who: &str,
+    space: &AddressSpace,
+    clock: Arc<dyn Clock>,
+    totals: &Arc<Totals>,
+) -> Box<dyn Cpu> {
+    if who == "interpreter" {
+        Box::new(Interpreter::new(space.clone(), clock))
+    } else {
+        Box::new(Jit::new(space.clone(), clock, translator(who), Arc::clone(totals)))
+    }
+}
+
+fn show(totals: &Totals) {
+    let of = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let instructions = of(&totals.instructions);
+    if instructions != 0 {
+        let per = |n: &AtomicU64| of(n) as f64 / instructions as f64;
+        println!("{} blocks, {instructions} instructions", of(&totals.blocks));
+        println!("{:.0} ns and {:.1} bytes for each", per(&totals.nanoseconds), per(&totals.bytes));
+        println!("{} instructions were for the interpreter", of(&totals.interpreted));
+    }
+}
+
+/// Runs `work.c`, and gives what it leaves behind.
+fn work(who: &str, rounds: u64) {
+    let totals = Arc::default();
+    let space = AddressSpace::new(PhysicalMemory::new(0x4000), 39);
+    space.map(VAddr(0x1000), PAddr(0), 0x1000, Permission::RX).expect("the code");
+    space.map(VAddr(0x2000), PAddr(0x1000), 0x3000, Permission::RW).expect("the data");
+    let code: Vec<u8> = work::WORDS.iter().flat_map(|word| word.to_le_bytes()).collect();
+    space.memory().copy_in(PAddr(0), &code);
+    let mut cpu = core_of(who, &space, Arc::new(Still), &totals);
+    let mut t = ThreadContext { pc: work::START, sp: 0x5000, ..Default::default() };
+    (t.x[0], t.x[1]) = (0x2000, rounds);
+    let mut slices = 0;
+    let exit = loop {
+        slices += 1;
+        let exit = cpu.run(&mut t, 100_000);
+        if exit != Exit::Preempted {
+            break exit;
+        }
+    };
+    println!("up to {} million instructions", slices / 10);
     println!(
-        "  {} instructions: {:.0} ns and {:.1} bytes of code for each",
-        sums.instructions,
-        per(sums.translating.as_nanos() as f64),
-        per(sums.bytes as f64)
+        "{exit:?} at {:#x}, the sum is {:#x}",
+        t.pc,
+        space.read::<u64>(VAddr(0x2008)).expect("it is mapped")
     );
-    println!(
-        "  a run, by how often the program runs each block: {:.2} ns an instruction, and {:.2} in the interpreter",
-        sums.translated / sums.weight,
-        sums.interpreted / sums.weight
-    );
+    show(&totals);
+}
+
+/// Runs a game until the first call that is not known.
+fn boot(who: &str, game: &str) {
+    let totals = Arc::default();
+    let title = nx2_core::open(Path::new(game)).expect("the game opens");
+    let (name, all) = (who.to_owned(), Arc::clone(&totals));
+    let options = nx2_core::Options {
+        strict: true,
+        cpu: Some(Box::new(move |space, clock| core_of(&name, space, clock, &all))),
+        ..Default::default()
+    };
+    let mut machine = nx2_core::Machine::load(&title, options).expect("the game loads");
+    println!("{:?}", machine.run(&AtomicBool::new(false)));
+    show(&totals);
 }
 
 fn main() {
-    let (mut count, mut files) = (2000, Vec::new());
-    let mut arguments = std::env::args().skip(1);
-    while let Some(argument) = arguments.next() {
-        if argument == "--made" {
-            count = arguments.next().and_then(|n| n.parse().ok()).expect("a number of blocks");
-        } else {
-            files.push(argument);
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["compare", count, ref files @ ..] => {
+            let mut sets = vec![("made here", made(count.parse().expect("a number of blocks")))];
+            sets.extend(files.iter().map(|file| ("recorded", read_file(file))));
+            ["cranelift", "cranelift-none", "own"].map(check_faults);
+            for (name, blocks) in &sets {
+                for who in ["cranelift", "cranelift-none", "own"] {
+                    compare(&format!("{name}, {who}"), blocks, &mut translator(who));
+                }
+            }
         }
-    }
-    let mut sets = vec![("made here", made(count))];
-    sets.extend(files.iter().map(|file| ("recorded", read_file(file))));
-    let mut quick = cranelift::Translator::new(false);
-    let mut good = cranelift::Translator::new(true);
-    let mut own = own::Translator::new();
-    for (name, blocks) in &sets {
-        check(&format!("{name}, Cranelift for speed"), blocks, &mut |pc, w| good.translate(pc, w));
-        check(&format!("{name}, Cranelift with no opt_level"), blocks, &mut |pc, w| {
-            quick.translate(pc, w)
-        });
-        check(&format!("{name}, our own"), blocks, &mut |pc, w| own.translate(pc, w));
+        ["work", who, rounds] => work(who, rounds.parse().expect("a number")),
+        ["boot", who, game] => boot(who, game),
+        _ => panic!("compare COUNT [FILE...], work WHO ROUNDS, or boot WHO GAME"),
     }
 }
