@@ -1,0 +1,592 @@
+//! The front end for a console that runs: the port of the services on one side, and a renderer on the other. One thread
+//! does all of the work.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use nx2_mem::PhysicalMemory;
+use nx2_types::{COUNTER_HZ, Clock, Fence, GpuVa, PAddr, Table};
+
+use crate::counters::Counters;
+use crate::gpu::{Gpu, Shared, Work};
+use crate::port::{GpuPort, Layer, MapFlags, Present, SpaceId, SpaceKind, SubmitError, Syncpoints};
+use crate::renderer::Renderer;
+use crate::space::{Memory, Space};
+
+/// How long the thread waits until it looks again at a value in memory: nobody says when the game changes it.
+const LOOK_AGAIN: Duration = Duration::from_micros(300);
+
+type Call = Box<dyn FnOnce() + Send>;
+type OnRefresh = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// What the thread is asked to do, in this order. A list that waits does not hold up what comes behind it.
+enum Job {
+    Create(u32, SpaceId),
+    Change(u32, Box<dyn FnOnce(&mut Space) + Send>),
+    Destroy(u32),
+    Open(u32, u32),
+    Close(u32),
+    Submit(Work),
+    After(u32, Call),
+    Present(Present),
+    Report(Sender<String>),
+}
+
+/// Calls a function at each refresh of the display.
+#[derive(Default)]
+pub struct Refresh(Mutex<Option<OnRefresh>>);
+
+impl Refresh {
+    /// Takes another function, or none.
+    pub fn set(&self, f: Option<OnRefresh>, clock: Arc<dyn Clock>) {
+        // The thread of the one before ends when nothing has its function any more.
+        let mut refresh = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *refresh = f;
+        let Some(f) = &*refresh else { return };
+        let f = Arc::downgrade(f);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for number in 1u32.. {
+                let next = Duration::from_secs(1) * number / 60;
+                std::thread::sleep(next.saturating_sub(start.elapsed()));
+                let Some(f) = f.upgrade() else { return };
+                f(clock.ticks());
+            }
+        });
+    }
+}
+
+/// Which names are there, for answers that do not wait for the thread.
+#[derive(Default)]
+struct Names {
+    table: Table<SpaceKind>,
+    spaces: HashMap<SpaceId, u32>,
+    channels: HashMap<u32, SpaceId>,
+    /// The last number of a space, a channel or a submission.
+    last: u32,
+}
+
+impl Names {
+    fn next(&mut self) -> u32 {
+        self.last += 1;
+        self.last
+    }
+}
+
+/// The graphics processor for the services. Its thread ends when it is dropped.
+pub struct FrontEnd {
+    jobs: Sender<Job>,
+    names: Mutex<Names>,
+    counters: Arc<dyn Syncpoints>,
+    clock: Arc<dyn Clock>,
+    refresh: Refresh,
+}
+
+impl FrontEnd {
+    /// Starts the thread.
+    #[must_use]
+    pub fn new(
+        clock: Arc<dyn Clock>,
+        physical: PhysicalMemory,
+        renderer: Box<dyn Renderer>,
+    ) -> Self {
+        let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
+        let memory = Memory { physical, device: None };
+        let worker = Worker {
+            gpu: Gpu::new(memory, counters.clone(), renderer),
+            clock: clock.clone(),
+            spaces: HashMap::new(),
+            closed: BTreeSet::new(),
+            submitted: 0,
+            afters: Vec::new(),
+            presents: VecDeque::new(),
+            shown: 0,
+            said: HashSet::new(),
+            start: Instant::now(),
+            until: 0,
+            released: None,
+        };
+        let (jobs, work) = channel();
+        std::thread::spawn(move || worker.run(&work));
+        Self { jobs, names: Mutex::default(), counters, clock, refresh: Refresh::default() }
+    }
+
+    fn names(&self) -> MutexGuard<'_, Names> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, job: Job) {
+        // Without the thread nothing is done any more, and nobody is left waiting.
+        match self.jobs.send(job) {
+            Err(SendError(Job::After(_, f))) => f(),
+            Err(SendError(Job::Present(present))) => (present.released)(),
+            _ => {}
+        }
+    }
+
+    fn change(&self, space: SpaceId, f: impl FnOnce(&mut Space) + Send + 'static) {
+        let number = self.names().spaces.get(&space).copied();
+        if let Some(number) = number {
+            self.send(Job::Change(number, Box::new(f)));
+        }
+    }
+
+    /// What was done, what was not understood, and what channels wait for.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let (send, report) = channel();
+        self.send(Job::Report(send));
+        report.recv().unwrap_or_else(|_| "the front end's thread has ended".into())
+    }
+}
+
+impl GpuPort for FrontEnd {
+    fn syncpoints(&self) -> Arc<dyn Syncpoints> {
+        self.counters.clone()
+    }
+    fn create_space(&self, _bits: u32) -> SpaceId {
+        let mut names = self.names();
+        let (id, number) = (names.table.insert(SpaceKind), names.next());
+        names.spaces.insert(id, number);
+        self.send(Job::Create(number, id));
+        id
+    }
+    fn destroy_space(&self, space: SpaceId) {
+        let mut names = self.names();
+        names.table.remove(space);
+        if let Some(number) = names.spaces.remove(&space) {
+            self.send(Job::Destroy(number));
+        }
+    }
+    fn map(&self, space: SpaceId, at: GpuVa, physical: PAddr, size: u64, flags: MapFlags) {
+        self.change(space, move |space| match flags.sparse {
+            true => space.map_sparse(at, size),
+            false => space.map(at, physical.0, size, flags.kind),
+        });
+    }
+    fn unmap(&self, space: SpaceId, at: GpuVa, size: u64, sparse: bool) {
+        self.change(space, move |space| match sparse {
+            true => space.map_sparse(at, size),
+            false => space.unmap(at, size),
+        });
+    }
+    fn map_syncpoints(&self, space: SpaceId, at: GpuVa) {
+        self.change(space, move |space| space.map_syncpoints(at));
+    }
+    fn set_kind(&self, space: SpaceId, at: GpuVa, size: u64, kind: u8) {
+        self.change(space, move |space| space.set_kind(at, size, kind));
+    }
+    fn after(&self, space: SpaceId, f: Call) {
+        let number = self.names().spaces.get(&space).copied();
+        match number {
+            Some(number) => self.send(Job::After(number, f)),
+            None => f(),
+        }
+    }
+    fn open_channel(&self, space: SpaceId) -> u32 {
+        let mut names = self.names();
+        let channel = names.next();
+        names.channels.insert(channel, space);
+        // One without a space takes no work.
+        if let Some(&number) = names.spaces.get(&space) {
+            self.send(Job::Open(channel, number));
+        }
+        channel
+    }
+    fn close_channel(&self, channel: u32) {
+        if self.names().channels.remove(&channel).is_some() {
+            self.send(Job::Close(channel));
+        }
+    }
+    fn submit(
+        &self,
+        channel: u32,
+        entries: &[u64],
+        wait: &[Fence],
+        raise: &[(u32, u32)],
+    ) -> Result<(), SubmitError> {
+        let names = self.names();
+        let space = names.channels.get(&channel).ok_or(SubmitError::NoChannel)?;
+        if !names.spaces.contains_key(space) {
+            return Err(SubmitError::NoSpace);
+        }
+        let (entries, wait, raise) = (entries.to_vec(), wait.to_vec(), raise.to_vec());
+        self.send(Job::Submit(Work { channel, entries, wait, raise, number: 0 }));
+        Ok(())
+    }
+    fn on_channel_error(&self, _: u32, _: Call) {
+        // What is not allowed is logged, and the channel goes on.
+    }
+    fn time(&self) -> u64 {
+        self.clock.ticks() * (1_000_000_000 / COUNTER_HZ)
+    }
+    fn present(&self, present: Present) {
+        self.send(Job::Present(present));
+    }
+    fn on_refresh(&self, f: Option<OnRefresh>) {
+        self.refresh.set(f, self.clock.clone());
+    }
+}
+
+/// What waits for the work of a space.
+struct After {
+    space: u32,
+    /// The last submission that it is behind.
+    last: u64,
+    then: Then,
+}
+
+enum Then {
+    Call(Call),
+    /// The space goes.
+    Destroy,
+}
+
+struct Worker {
+    gpu: Gpu,
+    clock: Arc<dyn Clock>,
+    spaces: HashMap<SpaceId, u32>,
+    closed: BTreeSet<i32>,
+    submitted: u64,
+    afters: Vec<After>,
+    presents: VecDeque<Present>,
+    shown: u64,
+    /// What was logged.
+    said: HashSet<String>,
+    start: Instant,
+    /// The refresh from which the next picture may take the place of the last.
+    until: u64,
+    /// For the picture that is there.
+    released: Option<Call>,
+}
+
+impl Worker {
+    fn run(mut self, jobs: &Receiver<Job>) {
+        loop {
+            let held = !self.presents.is_empty()
+                || self.gpu.channels.values().any(|channel| channel.hold.is_some());
+            let job = match held {
+                true => jobs.recv_timeout(LOOK_AGAIN),
+                false => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match job {
+                Ok(job) => self.take(job),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.gpu.run();
+            self.settle();
+            while self.show() {}
+        }
+        // Whoever waits for an image gets it back.
+        self.released.into_iter().for_each(|released| released());
+        self.presents.into_iter().for_each(|present| (present.released)());
+    }
+
+    fn take(&mut self, job: Job) {
+        let last = self.submitted;
+        let shared = &mut self.gpu.shared;
+        match job {
+            Job::Create(number, id) => {
+                shared.spaces.insert(number, Space::default());
+                self.spaces.insert(id, number);
+            }
+            Job::Change(number, f) => {
+                if let Some(space) = shared.spaces.get_mut(&number) {
+                    f(space);
+                }
+            }
+            Job::Destroy(space) => {
+                self.spaces.retain(|_, number| *number != space);
+                self.afters.push(After { space, last, then: Then::Destroy });
+            }
+            Job::Open(channel, space) => self.gpu.open(channel.cast_signed(), space),
+            Job::Close(channel) => _ = self.closed.insert(channel.cast_signed()),
+            Job::Submit(mut work) => {
+                self.submitted += 1;
+                work.number = self.submitted;
+                self.gpu.queue(work);
+            }
+            Job::After(space, f) => {
+                self.afters.push(After { space, last, then: Then::Call(f) });
+            }
+            Job::Present(present) => self.presents.push_back(present),
+            Job::Report(to) => _ = to.send(self.report()),
+        }
+    }
+
+    /// Does what waited for lists that are done now.
+    fn settle(&mut self) {
+        let gpu = &mut self.gpu;
+        let ready =
+            |after: &mut After| gpu.oldest(after.space).is_none_or(|oldest| oldest > after.last);
+        let ready: Vec<_> = self.afters.extract_if(.., ready).collect();
+        for After { space, then, .. } in ready {
+            match then {
+                Then::Call(f) => gpu.shared.fence(f),
+                Then::Destroy => _ = gpu.shared.spaces.remove(&space),
+            }
+        }
+        gpu.shared.submit();
+        self.closed.retain(|&id| {
+            let busy = gpu.channels.get(&id).is_some_and(|channel| channel.waiting() > 0);
+            if !busy {
+                gpu.channels.remove(&id);
+            }
+            busy
+        });
+        let Shared { unknown, missing, .. } = &gpu.shared;
+        if unknown.len() + missing.len() > self.said.len() {
+            let unknown = unknown.keys().map(|what| ("not understood", what));
+            for (how, what) in unknown.chain(missing.keys().map(|what| ("not done yet", what))) {
+                if self.said.insert(format!("{how}: {what}")) {
+                    eprintln!("graphics, {how}: {what}");
+                }
+            }
+        }
+    }
+
+    /// Shows the next picture when it is ready and the one before was there long enough.
+    fn show(&mut self) -> bool {
+        let refresh = (self.start.elapsed().as_nanos() * 60 / 1_000_000_000) as u64;
+        let shared = &mut self.gpu.shared;
+        let reached = |fence: &Fence| fence.reached(shared.syncpoints.value(fence.id));
+        let ready = |present: &Present| present.fences.iter().all(reached);
+        if refresh < self.until || !self.presents.front().is_some_and(ready) {
+            return false;
+        }
+        let Some(present) = self.presents.pop_front() else { return false };
+        let translate = |layer: &Layer| {
+            let space = shared.spaces.get(self.spaces.get(&layer.space)?)?;
+            shared.memory.find(space, layer.address)?.0
+        };
+        shared.renderer.present(&present.layers, &present.fences, &translate);
+        self.shown += 1;
+        (present.shown)(self.clock.ticks());
+        if let Some(released) = self.released.replace(present.released) {
+            released();
+        }
+        self.until = refresh + u64::from(present.refreshes);
+        true
+    }
+
+    fn report(&self) -> String {
+        let shared = &self.gpu.shared;
+        let mut text = format!("{} pictures, {}", self.shown, shared.counts);
+        for (title, all) in [("not understood", &shared.unknown), ("not done yet", &shared.missing)]
+        {
+            for (what, count) in all {
+                text += &format!("\n{title}, {count} times: {what}");
+            }
+        }
+        for (id, channel) in &self.gpu.channels {
+            if let Some(hold) = channel.hold {
+                text += &format!("\nchannel {id} {hold}, {} submits left", channel.waiting());
+            }
+        }
+        if let Some(present) = self.presents.front() {
+            text += &format!("\n{} pictures wait for {:?}", self.presents.len(), present.fences);
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::null::NullRenderer;
+
+    struct Still;
+    impl Clock for Still {
+        fn ticks(&self) -> u64 {
+            5
+        }
+        fn unix_seconds(&self) -> i64 {
+            0
+        }
+    }
+
+    const LISTS: u64 = 0x1_0000;
+    const VALUES: u64 = 0x2_0000;
+    const PAGE: u64 = 0x8_0000;
+
+    /// Memory at physical address 0 is at [`LISTS`] for the lists, and what is from 0x1000 on at [`VALUES`].
+    fn machine() -> (FrontEnd, PhysicalMemory, SpaceId, u32) {
+        let memory = PhysicalMemory::new(0x10000);
+        let clock = Arc::new(Still);
+        let renderer = NullRenderer::new(memory.clone(), drop).with_clock(clock.clone());
+        let gpu = FrontEnd::new(clock, memory.clone(), Box::new(renderer));
+        let space = gpu.create_space(40);
+        gpu.map(space, GpuVa(LISTS), PAddr(0), 0x1000, MapFlags::default());
+        gpu.map(space, GpuVa(VALUES), PAddr(0x1000), 0x1000, MapFlags::default());
+        let channel = gpu.open_channel(space);
+        (gpu, memory, space, channel)
+    }
+
+    /// Writes a list, and gives its entry.
+    fn put(memory: &PhysicalMemory, at: u64, words: &[u32]) -> u64 {
+        for (n, word) in words.iter().enumerate() {
+            memory.write(PAddr(at + n as u64 * 4), *word);
+        }
+        (words.len() as u64) << 42 | (LISTS + at)
+    }
+
+    fn after(gpu: &FrontEnd, space: SpaceId) -> Receiver<()> {
+        let (send, heard) = channel();
+        gpu.after(space, Box::new(move || send.send(()).unwrap()));
+        heard
+    }
+    fn wait(heard: &Receiver<()>) {
+        heard.recv_timeout(Duration::from_secs(10)).expect("it comes");
+    }
+
+    const fn increasing(subchannel: u32, method: u32, count: u32) -> u32 {
+        1 << 29 | count << 16 | subchannel << 13 | method
+    }
+    /// The channel's own semaphore: writes a value, or waits until it is reached.
+    fn semaphore(at: u64, value: u32, how: u32) -> [u32; 6] {
+        [increasing(0, 0x17, 5), at as u32, 0, value, 0, how]
+    }
+    const RELEASE: u32 = 1;
+    const REACHED: u32 = 3;
+
+    #[test]
+    fn semaphores_of_all_engines_are_released_and_nothing_else_is_written() {
+        let (gpu, memory, space, channel) = machine();
+        let at = |n: u32| VALUES as u32 + n * 0x10;
+        for word in 0..0x40 {
+            memory.write(PAddr(0x1000 + word * 4), u32::MAX);
+        }
+        let head = |method, count| increasing(0, method, count);
+        let mut words = vec![head(0, 1), 0xc797, increasing(4, 0, 1), 0xc7b5];
+        // Drawing: one word, with the time, to address 0, and the result of a query.
+        words.extend([head(0x6c0, 4), 0, at(0), 7, 1 << 28]);
+        words.extend([head(0x6c0, 4), 0, at(1), 8, 0]);
+        words.extend([head(0x6c0, 4), 0, 0, 9, 1 << 28]);
+        words.extend([head(0x6c0, 4), 0, at(2), 9, 1 << 28 | 2 << 23 | 2]);
+        // A copy that only says when it is done, and a channel's own semaphore with 64 bits.
+        words.extend([increasing(4, 0x90, 3), 0, at(3), 10, increasing(4, 0xc0, 1), 1 << 3]);
+        words.extend([head(0x17, 5), at(4), 0, 11, 12, 1 << 24 | 1]);
+        let (first, second) = words.split_at(6);
+        // A header and its data can be in two lists.
+        let entries = [put(&memory, 0, first), 0, put(&memory, 0x800, second)];
+        let syncpoints = gpu.syncpoints();
+        let id = syncpoints.allocate().unwrap();
+        gpu.submit(channel, &entries, &[], &[(id, 2)]).unwrap();
+        wait(&after(&gpu, space));
+        let read = |n: u64| -> [u32; 4] {
+            std::array::from_fn(|word| memory.read(PAddr(0x1000 + n * 0x10 + word as u64 * 4)))
+        };
+        const NO: u32 = u32::MAX;
+        assert_eq!([read(0), read(1)], [[7, NO, NO, NO], [8, 0, 160, 0]]);
+        assert_eq!([read(2), read(3)], [[1, NO, NO, NO], [10, NO, NO, NO]]);
+        assert_eq!([read(4), read(5)], [[11, 12, NO, NO], [NO; 4]]);
+        assert_eq!(syncpoints.value(id), 2);
+        assert!(gpu.report().contains("1 times: a 3D semaphore writes to address 0"));
+    }
+
+    #[test]
+    fn a_channel_waits_for_its_value_and_others_go_on() {
+        let (gpu, memory, space, first) = machine();
+        let second = gpu.open_channel(space);
+        // Until the value has reached 5; then 1 is written beside it.
+        let entries = [
+            put(&memory, 0, &semaphore(VALUES, 5, REACHED)),
+            put(&memory, 0x100, &semaphore(VALUES + 4, 1, RELEASE)),
+        ];
+        let syncpoints = gpu.syncpoints();
+        let id = syncpoints.allocate().unwrap();
+        gpu.submit(first, &entries, &[], &[(id, 1)]).unwrap();
+        let done = after(&gpu, space);
+        // The other channel waits for a fence that is there, and does not wait for the first.
+        let entry = put(&memory, 0x200, &semaphore(VALUES + 8, 2, RELEASE));
+        gpu.submit(second, &[entry], &[Fence { id, value: 0 }], &[]).unwrap();
+        let start = Instant::now();
+        while memory.read::<u32>(PAddr(0x1008)) != 2 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        assert_eq!((memory.read::<u32>(PAddr(0x1004)), syncpoints.value(id)), (0, 0));
+        assert!(done.try_recv().is_err());
+        assert!(gpu.report().contains("waits for the value at 0x20000 >= (around) 0x5"));
+        memory.write(PAddr(0x1000), 6u32);
+        wait(&done);
+        assert_eq!((memory.read::<u32>(PAddr(0x1004)), syncpoints.value(id)), (1, 1));
+    }
+
+    #[test]
+    fn a_list_starts_at_its_fence_and_can_be_written_until_then() {
+        let (gpu, memory, space, channel) = machine();
+        let syncpoints = gpu.syncpoints();
+        let id = syncpoints.allocate().unwrap();
+        gpu.map_syncpoints(space, GpuVa(PAGE));
+        let entry = put(&memory, 0, &semaphore(VALUES, 1, RELEASE));
+        gpu.submit(channel, &[entry], &[Fence { id, value: 1 }], &[(id, 1)]).unwrap();
+        // The next one waits at the page of syncpoint values.
+        let page = PAGE + u64::from(id) * 4;
+        let next = [semaphore(page, 3, REACHED), semaphore(VALUES + 4, 3, RELEASE)].concat();
+        gpu.submit(channel, &[put(&memory, 0x100, &next)], &[], &[]).unwrap();
+        let done = after(&gpu, space);
+        assert!(gpu.report().contains(&format!("waits for syncpoint {id} at 1, 2 submits left")));
+        put(&memory, 0, &semaphore(VALUES, 2, RELEASE));
+        syncpoints.increment(id);
+        while syncpoints.value(id) != 2 {
+            std::thread::yield_now();
+        }
+        assert!(gpu.report().contains(&format!("waits for the value at {page:#x}")));
+        assert!(done.try_recv().is_err());
+        syncpoints.increment(id);
+        wait(&done);
+        assert_eq!([0x1000, 0x1004].map(|at| memory.read::<u32>(PAddr(at))), [2, 3]);
+    }
+
+    #[test]
+    fn mappings_change_behind_the_lists_before_them() {
+        let (gpu, memory, space, channel) = machine();
+        let entry = put(&memory, 0, &semaphore(VALUES, 1, RELEASE));
+        gpu.submit(channel, &[entry], &[], &[]).unwrap();
+        gpu.map(space, GpuVa(VALUES), PAddr(0x2000), 0x1000, MapFlags::default());
+        gpu.submit(channel, &[entry], &[], &[]).unwrap();
+        gpu.unmap(space, GpuVa(VALUES), 0x1000, false);
+        gpu.close_channel(channel);
+        gpu.destroy_space(space);
+        assert_eq!(gpu.submit(channel, &[entry], &[], &[]), Err(SubmitError::NoChannel));
+        let other = gpu.create_space(40);
+        assert_ne!(other, space);
+        assert!(!gpu.report().contains("not understood"));
+        assert_eq!([0x1000, 0x2000].map(|at| memory.read::<u32>(PAddr(at))), [1, 1]);
+        // A space that is gone keeps nobody waiting.
+        wait(&after(&gpu, space));
+        let channel = gpu.open_channel(other);
+        gpu.destroy_space(other);
+        assert_eq!(gpu.submit(channel, &[entry], &[], &[]), Err(SubmitError::NoSpace));
+    }
+
+    #[test]
+    fn an_image_comes_back_when_the_next_one_is_there() {
+        let (gpu, _, _, _) = machine();
+        let syncpoints = gpu.syncpoints();
+        let id = syncpoints.allocate().unwrap();
+        let (send, heard) = channel();
+        for number in 0..3u32 {
+            let (shown, released) = (send.clone(), send.clone());
+            gpu.present(Present {
+                layers: Vec::new(),
+                fences: vec![Fence { id, value: number.min(1) }],
+                refreshes: 1,
+                released: Box::new(move || released.send((number, "released")).unwrap_or(())),
+                shown: Box::new(move |_| shown.send((number, "shown")).unwrap_or(())),
+            });
+        }
+        let next = || heard.recv_timeout(Duration::from_secs(10)).expect("it comes");
+        assert_eq!(next(), (0, "shown"));
+        assert!(heard.recv_timeout(Duration::from_millis(50)).is_err());
+        syncpoints.increment(id);
+        let order: [_; 4] = std::array::from_fn(|_| next());
+        assert_eq!(order, [(1, "shown"), (0, "released"), (2, "shown"), (1, "released")]);
+        drop(gpu);
+        assert_eq!(next(), (2, "released"));
+    }
+}

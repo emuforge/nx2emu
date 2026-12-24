@@ -21,10 +21,14 @@ pub(crate) enum Bound<'a> {
     None,
 }
 
+/// Eight root tables of 64 words.
+pub(crate) type RootTables = [[u32; 64]; 8];
+
 pub(crate) struct State<'a> {
     pub registers: &'a [u32],
     pub dirty: &'a mut Dirty,
     pub bound: Bound<'a>,
+    pub root_tables: Option<&'a RootTables>,
     /// The number of the channel's address space.
     pub number: u32,
     pub space: Option<&'a Space>,
@@ -78,6 +82,9 @@ impl EngineState for State<'_> {
     }
     fn page_kind(&self, at: GpuVa) -> u8 {
         self.space.and_then(|space| space.find(at)).map_or(0, |found| found.kind)
+    }
+    fn root_table(&self, table: usize) -> Option<&[u32; 64]> {
+        self.root_tables?.get(table)
     }
     fn mappings(&self) -> Mappings {
         let changes = self.space.map_or(0, |space| self.memory.changes(space));

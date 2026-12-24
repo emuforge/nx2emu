@@ -542,6 +542,9 @@
 5e7 0 SET_ZT_LAYER
 5f2 0 SET_INDEX_BUFFER_A
 5f3 0 SET_INDEX_BUFFER_B
+# The address of the last byte of the indices. Only older classes have it (clc397.h).
+5f4 0 SET_INDEX_BUFFER_C
+5f5 0 SET_INDEX_BUFFER_D
 5f6 0 SET_INDEX_BUFFER_E
 5f7 0 SET_INDEX_BUFFER_F
 5f8 0 DRAW_INDEX_BUFFER
