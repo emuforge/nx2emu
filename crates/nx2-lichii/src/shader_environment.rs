@@ -295,7 +295,7 @@ pub trait Environment {
 
     fn is_texture_pixel_format_integer(&mut self, raw_handle: u32) -> ShaderResult<bool> {
         let format = self.read_texture_pixel_format(raw_handle)?;
-        Ok(is_pixel_format_integer(PixelFormat(format.0)))
+        Ok(is_pixel_format_integer(PixelFormat::from_number(format.0)))
     }
 
     fn read_viewport_transform_state(&mut self) -> u32;

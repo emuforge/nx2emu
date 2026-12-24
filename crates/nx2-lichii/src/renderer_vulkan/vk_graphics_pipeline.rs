@@ -82,8 +82,9 @@ use crate::renderer_vulkan::vk_shader_util::{build_guest_shader, build_shader};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_texture_cache::{
-    Framebuffer, ImageView, TextureCache, TextureCacheRuntime,
+    Framebuffer, ImageView, TextureCacheRuntime,
 };
+use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };

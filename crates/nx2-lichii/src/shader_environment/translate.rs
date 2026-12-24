@@ -210,7 +210,7 @@ impl Recording<'_> {
     fn read_texture(&mut self, handle: u32) -> ShaderResult<(TextureKind, TexelKind)> {
         let kind = texture_kind(self.env.read_texture_type(handle)?);
         let texels = if self.env.is_texture_pixel_format_integer(handle)? {
-            let format = PixelFormat(self.env.read_texture_pixel_format(handle)?.0);
+            let format = PixelFormat::from_number(self.env.read_texture_pixel_format(handle)?.0);
             if is_pixel_format_signed_integer(format) { TexelKind::Sint } else { TexelKind::Uint }
         } else {
             TexelKind::Float

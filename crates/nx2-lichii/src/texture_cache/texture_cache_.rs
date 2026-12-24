@@ -54,7 +54,7 @@ use crate::texture_cache::eviction_age::{eviction_age, retention_budget};
 use crate::texture_cache::host_memory_limit::host_critical_memory;
 use crate::texture_cache::host_mip_limits::host_mip_level_count;
 use crate::texture_cache::image_base::{
-    ImageBase, ImageFlagBits, ImageMapView, NullImageParams, SAMPLING_CHANGE_SERIAL,
+    AliasedImage, ImageBase, ImageFlagBits, ImageMapView, NullImageParams, SAMPLING_CHANGE_SERIAL,
     add_image_alias, holds_storage_writes, layers_by_offset, note_sampling_change,
     note_storage_write, set_modification_tick, uploads_admitted_layers,
 };

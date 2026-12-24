@@ -33,7 +33,8 @@ use crate::renderer_vulkan::vk_render_pass_cache::RenderPassCache;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferPool;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
-use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCache, TextureCacheRuntime};
+use crate::renderer_vulkan::vk_texture_cache::{ImageView, TextureCacheRuntime};
+use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::renderer_vulkan::vk_update_descriptor::{
     ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };

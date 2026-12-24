@@ -193,6 +193,14 @@ macro_rules! define_pixel_format {
 
 pixel_format_list!(define_pixel_format);
 
+impl PixelFormat {
+    /// `static_cast<PixelFormat>`
+    #[must_use]
+    pub fn from_number(number: u32) -> Self {
+        PIXEL_FORMATS.get(number as usize).copied().unwrap_or(Self::Invalid)
+    }
+}
+
 /// `PixelFormat{}` is the format with the number 0.
 impl Default for PixelFormat {
     fn default() -> Self {

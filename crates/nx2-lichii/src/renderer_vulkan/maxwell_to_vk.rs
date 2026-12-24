@@ -12,7 +12,7 @@ use nx2_gpu::engines::maxwell_3d::{
     ComparisonOp, CullFace, FrontFace, IndexFormat, PolygonMode, PrimitiveTopology,
     ViewportSwizzle, blend, stencil_op, vertex_attribute,
 };
-use nx2_shader::shader_info::Stage;
+use crate::shader_environment::shader_info::Stage;
 
 use crate::common::settings::{self, AstcRecompression};
 use crate::surface::{self, PixelFormat};

@@ -59,7 +59,7 @@ unsafe fn for_each_next(next: *const c_void, mut visit: impl FnMut(&vk::BaseInSt
 ///
 /// # Safety
 /// `structure.s_type` is that of `T`.
-const unsafe fn cast<T>(structure: &vk::BaseInStructure<'_>) -> &T {
+const unsafe fn cast<'a, T>(structure: &'a vk::BaseInStructure<'_>) -> &'a T {
     // SAFETY: the caller compared the type.
     unsafe { &*std::ptr::from_ref(structure).cast::<T>() }
 }

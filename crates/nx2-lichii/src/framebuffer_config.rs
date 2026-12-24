@@ -9,7 +9,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use crate::cache_types::DAddr;
-use crate::surface::android::PixelFormat;
+pub use crate::surface::android::PixelFormat;
 use crate::vulkan_common::vulkan_wrapper::log_warning;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
