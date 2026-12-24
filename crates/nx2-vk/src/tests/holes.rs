@@ -6,6 +6,7 @@ use nx2_gpu::DrawKind;
 use nx2_shader::isa::assemble;
 
 use super::draws::*;
+use super::samplers::seen;
 use super::*;
 use crate::tiles;
 
@@ -321,5 +322,156 @@ fn a_program_writes_where_a_texture_is_mapped() {
             }
         }
         assert_eq!(bench.renderer.report().launches, 60);
+    });
+}
+
+#[test]
+fn a_target_whose_memory_repeats_goes_on_at_the_other_side() {
+    // The card's blocks have 128 x 128 pixels. So have 64 KiB of the guest's memory first, and then 64 x 256.
+    for blocks in [4, 5] {
+        a_target_repeats(blocks);
+    }
+}
+
+fn a_target_repeats(blocks: u32) {
+    // 256 x 256 pixels of memory, 2 x 2 times.
+    let layout = Layout { size: [512, 512], levels: 1, layers: 1, blocks };
+    let small = Layout { size: [256, 256], ..layout };
+    each_card(&[], |bench| {
+        let mut target =
+            Mapped { state: drawing(&bench.guest), blocks: BTreeMap::new(), changes: 0 };
+        target.state.colour(0, HOLES - VA, 0xd5, [512, 512, 1], false);
+        target.state.set(0x814, blocks << 4).set(0x10f8, 1 << 4).set(0x1538, 0);
+        target.state.set(0xff4, 512 << 16).set(0xff8, 512 << 16);
+        for at in [0xa00, 0xa04, 0xa0c, 0xa10] {
+            target.state.set(at, 256f32.to_bits());
+        }
+        // `seen` puts another program where the one for colours is.
+        let colours = PROGRAMS[1] + 0x1000;
+        let mut program = [0; 32];
+        program[18] = 0xf;
+        put_program(&bench.guest, colours, PIXEL, program);
+        target.state.set(0x2000 + 5 * 0x40 + 0x18, (VA + colours) as u32);
+        // The registers for looking, which take turns with these.
+        let mut other = drawing(&bench.guest);
+        tables(&mut other);
+        // Which of the four blocks of memory each of the first four has, and the others like them.
+        let mut order = [0u64, 1, 2, 3];
+        let map = |target: &mut Mapped, order: [u64; 4]| {
+            for block in 0..16u64 {
+                let place = if blocks == 4 { block / 4 % 2 * 2 + block % 2 } else { block % 4 };
+                let place = place as usize;
+                target.map(block, Some(POOL + order[place] * BLOCK));
+            }
+        };
+        map(&mut target, order);
+        let is_llvmpipe = lock(&bench.renderer.inner).gpu.name.starts_with("llvmpipe");
+        let mut random = Random(21);
+        let mut pool: Vec<u8> = (0..4 * BLOCK as usize).map(|_| random.next(256) as u8).collect();
+        bench.guest.copy_in(PAddr(POOL), &pool);
+        let nearest = [2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 2 << 6, 0, 0, 0, 0, 0, 0];
+        for step in 0..150 {
+            let mut rects = Vec::new();
+            match random.next(10) {
+                0 => {
+                    // The guest writes some of it.
+                    let (at, size) =
+                        (random.next(3 * 0x1_0000) as usize, random.next(0x5000) as usize);
+                    let bytes: Vec<u8> = (0..size).map(|_| random.next(256) as u8).collect();
+                    bench.renderer.flush(PAddr(POOL), 4 * BLOCK);
+                    bench.guest.copy_in(PAddr(POOL + at as u64), &bytes);
+                    if size != 0 {
+                        bench.renderer.invalidate(PAddr(POOL + at as u64), size as u64);
+                    }
+                    pool[at..at + size].copy_from_slice(&bytes);
+                }
+                1 => {
+                    order.swap(random.next(4) as usize, random.next(4) as usize);
+                    map(&mut target, order);
+                }
+                2..5 => {
+                    // Two rectangles side by side in memory, which are at both ends of all of it in the target.
+                    let seam = 1 + random.next(255);
+                    let (first, second) = ([seam, 256 - seam], [256, seam]);
+                    rects.extend([first, second].map(|[at, size]| {
+                        if step % 2 == 0 { [at, 0, size, 256] } else { [0, at, 256, size] }
+                    }));
+                }
+                _ => {
+                    // Smaller than the memory, so that nothing is written twice, by as much as the A750 needs between two places
+                    // of the same block in one draw (`aliased.rs`).
+                    let size = [(); 2].map(|()| 1 + random.next(252));
+                    let [x, y] = size.map(|size| random.next(512 - size + 1));
+                    rects.push([x, y, size[0], size[1]]);
+                }
+            }
+            // llvmpipe leaves pixels out in draws to any sparse image, and in clears of a part of the channels, which are draws.
+            let draws = !is_llvmpipe && random.next(4) != 0;
+            let channels = if is_llvmpipe || random.next(2) == 0 { 4 } else { 3 };
+            // All corners are there before the first draw, so that nothing ends the rendering between two.
+            let all: Vec<f32> = rects
+                .iter()
+                .flat_map(|&[x, y, width, height]| {
+                    [[0, 0], [1, 0], [1, 1], [0, 1]].into_iter().flat_map(move |[a, b]| {
+                        let at = |at: u32| at as f32 / 256.0 - 1.0;
+                        [at(x + a * width), at(y + b * height), 0.0, 1.0]
+                    })
+                })
+                .collect();
+            bench.guest.copy_in(PAddr(VERTICES + 64), &bytes_of(&all));
+            bench.renderer.invalidate(PAddr(VERTICES + 64), 128);
+            for (index, [x, y, width, height]) in rects.into_iter().enumerate() {
+                let colour: [u8; 4] = std::array::from_fn(|_| random.next(256) as u8);
+                let values = colour.map(|part| f32::from(part) / 255.0);
+                if draws {
+                    bench.renderer.inline_write(PAddr(CONSTANTS + 0x10), &bytes_of(&values));
+                    target.state.set(0x1a00, if channels == 4 { 0x1111 } else { 0x111 });
+                    let draw = Draw {
+                        kind: DrawKind::Array { first: 4 + index as u32 * 4, count: 4 },
+                        topology: 7,
+                        first_instance: 0,
+                        instances: 1,
+                        inline_indices: &[],
+                    };
+                    bench.renderer.draw(&mut target, &draw);
+                } else {
+                    target.state.set(0xd6c, x | (x + width) << 16);
+                    target.state.set(0xd70, y | (y + height) << 16);
+                    target.state.values(values.map(f32::to_bits));
+                    let flags = flags((1 << channels) - 1, 0, 0);
+                    bench.renderer.clear(&mut target, &Clear { flags, layers: 1 });
+                }
+                for (y, x) in (y..y + height).flat_map(|y| (x..x + width).map(move |x| (y, x))) {
+                    let at = target.place(layout.place(0, 0, [x, y])).expect("it is mapped");
+                    pool[(at - POOL) as usize..][..channels].copy_from_slice(&colour[..channels]);
+                }
+            }
+            if step % 3 == 0 {
+                // Another image over the memory itself.
+                let texel = [(); 2].map(|()| random.next(256));
+                let place = texel.map(|at| (at as f32 + 0.5) / 256.0);
+                let header = small.header(VA + POOL, 0);
+                let there = small.place(0, 0, texel) as usize;
+                std::mem::swap(&mut target.state, &mut other);
+                // It puts its corners beside those of the draws.
+                bench.renderer.invalidate(PAddr(VERTICES), 64);
+                let pixel = seen(bench, &mut target, header, nearest, place);
+                std::mem::swap(&mut target.state, &mut other);
+                assert_eq!(pixel, pool[there..there + 4], "step {step}");
+            }
+            if step % 7 == 0 {
+                bench.renderer.flush(PAddr(POOL), 4 * BLOCK);
+                let mut there = vec![0; pool.len()];
+                bench.guest.copy_out(PAddr(POOL), &mut there);
+                let wrong = there.iter().zip(&pool).filter(|(a, b)| a != b).count();
+                assert_eq!(wrong, 0, "step {step}: bytes of memory that are wrong");
+            }
+        }
+        let inner = lock(&bench.renderer.inner);
+        // The target has the card's memory once for each block of the guest's.
+        assert_eq!(inner.targets.sparse_bytes(), 4 * BLOCK);
+        drop(inner);
+        let report = bench.renderer.report();
+        assert!(report.left_out.is_empty(), "{report:?}");
     });
 }

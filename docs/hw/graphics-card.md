@@ -69,6 +69,13 @@ gives them colours between 0 and 1.
 16 MB or more without guest memory gets memory on the card only for the parts that have some (sparse residency). The rest reads as
 zeros, and writes there are lost. The limit of 16 MB is a choice. A card without this, such as llvmpipe, makes the whole image or fails.
 
+**Images whose memory repeats.** A map that goes on at the other side can have the same guest memory at several places of a target.
+Blocks of the card (128 x 128 pixels with 4 bytes each) that have the same guest memory in the same arrangement share the card's
+memory, and only the first of them is loaded and stored. Draws to such a target wait for each other: the A750 otherwise loses up to 3
+pixels beside the border between two places of one block. In a single draw it still does, when that border is not at a multiple of 4
+pixels. Where memory repeats in another arrangement, each place keeps pixels of its own, and the last one that is stored stays.
+llvmpipe leaves pixels out in draws to sparse images, with or without shared memory, so the tests only clear them there.
+
 ## One memory as many images
 
 An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
