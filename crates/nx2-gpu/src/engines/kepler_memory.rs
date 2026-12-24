@@ -7,6 +7,7 @@
 use crate::classes::{Class, METHODS};
 use crate::engines::engine_upload;
 use crate::gpu::Context;
+use crate::log;
 
 /// `KEPLERMEMORY_REG_INDEX(exec)`.
 const EXEC: usize = 0x6c;
@@ -34,7 +35,10 @@ impl Context<'_> {
         method_argument: u32,
         is_last_call: bool,
     ) {
-        self.channel.engines.kepler_memory.regs[method] = method_argument;
+        let Some(register) = self.channel.engines.kepler_memory.regs.get_mut(method) else {
+            return log::error(format_args!("inline to memory has no register {method:#x}"));
+        };
+        *register = method_argument;
         match method {
             // `exec.linear`.
             EXEC => self.upload_process_exec(Class::Upload, method_argument & 1 != 0),

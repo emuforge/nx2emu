@@ -65,9 +65,7 @@ pub struct Registers {
 
 impl Registers {
     fn of(words: &[u32]) -> Self {
-        *bytemuck::from_bytes(bytemuck::cast_slice(
-            &words[UPLOAD..UPLOAD + size_of::<Self>() / 4],
-        ))
+        *bytemuck::from_bytes(bytemuck::cast_slice(&words[UPLOAD..UPLOAD + size_of::<Self>() / 4]))
     }
 }
 

@@ -104,4 +104,3 @@ impl MsaaMode {
     pub const Msaa4x2_VC8: Self = Self(10);
     pub const Msaa4x2_VC24: Self = Self(11);
 }
-

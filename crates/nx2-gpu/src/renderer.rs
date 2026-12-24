@@ -6,11 +6,21 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nx2_types::{Fence, GpuVa, PAddr};
 
+use crate::cache_types::CacheType;
+use crate::engines::fermi_2d::{Config, Fermi2D, Surface};
+use crate::engines::kepler_compute::KeplerCompute;
+use crate::engines::maxwell_3d::Maxwell3D;
+use crate::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand, MaxwellDMA};
+use crate::log;
+use crate::memory_manager::{CachedWrites, DAddr, GPUVAddr};
+use crate::nx2::Semaphores;
 use crate::port::Layer;
+use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 
 /// A programmable stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,7 +114,93 @@ pub trait EngineState {
     }
     /// Which mappings hold now. While this is the same, what [`EngineState::translate`] gave is still true.
     fn mappings(&self) -> Mappings;
+    /// The engines of the channel that the call is for, and its memory: `VideoCommon::ChannelInfo` of Lichii. A renderer for
+    /// which [`Renderer::is_rasterizer`] is true gets them with every state, and others do not.
+    fn channel(&mut self) -> Option<ChannelEngines<'_>> {
+        log::missing("the engines of a channel (EngineState::channel)");
+        None
+    }
+    /// The 3D engine of [`EngineState::channel`].
+    fn maxwell_3d(&self) -> Option<&Maxwell3D> {
+        log::missing("the 3D engine of a channel (EngineState::maxwell_3d)");
+        None
+    }
+    /// The compute engine of [`EngineState::channel`].
+    fn kepler_compute(&self) -> Option<&KeplerCompute> {
+        log::missing("the compute engine of a channel (EngineState::kepler_compute)");
+        None
+    }
+    /// The 2D engine of the same channel.
+    fn fermi_2d(&self) -> Option<&Fermi2D> {
+        log::missing("the 2D engine of a channel (EngineState::fermi_2d)");
+        None
+    }
+    /// The copy engine of the same channel.
+    fn maxwell_dma(&self) -> Option<&MaxwellDMA> {
+        log::missing("the copy engine of a channel (EngineState::maxwell_dma)");
+        None
+    }
+    /// `MemoryManager::FlushCaching`: takes the writes of the lists that the caches were not told of yet. The renderer gives
+    /// them to its `inner_invalidation` and `invalidate_inline_data`, in this order, where Lichii's calls `FlushCaching`.
+    fn flush_caching(&mut self) -> CachedWrites {
+        CachedWrites::default()
+    }
 }
+
+/// `VideoCommon::ChannelInfo`: what a renderer after Lichii's keeps of the channel that is bound.
+pub struct ChannelEngines<'a> {
+    /// The 3D engine.
+    pub maxwell_3d: &'a mut Maxwell3D,
+    /// The compute engine.
+    pub kepler_compute: &'a mut KeplerCompute,
+    /// The address space. It has no registers.
+    pub gpu_memory: &'a mut dyn EngineState,
+}
+
+/// A report as `RasterizerInterface::Query` gets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuQuery {
+    /// Where it is written.
+    pub gpu_addr: GPUVAddr,
+    /// What is written.
+    pub query_type: QueryType,
+    /// How it is written.
+    pub flags: QueryPropertiesFlags,
+    /// The payload.
+    pub payload: u32,
+    /// The register's subreport.
+    pub subreport: u32,
+}
+
+/// `RasterizerInterface::GpuWrittenList`: where the words of a command list are that the card wrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuWrittenList {
+    /// Not known: the page has to be flushed.
+    #[default]
+    Unknown,
+    /// They were filled in from a copy.
+    Copied,
+    /// Guest memory has them.
+    Synced,
+    /// Draws write the page: ask again behind the last wait.
+    NeedsSync,
+    /// The copy is not done yet.
+    Pending,
+}
+
+/// `RasterizerDownloadArea`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RasterizerDownloadArea {
+    /// The first address.
+    pub start_address: DAddr,
+    /// The address behind the last.
+    pub end_address: DAddr,
+    /// It is flushed before it is asked for.
+    pub preemtive: bool,
+}
+
+/// A function for when the work before it is done.
+pub type FenceFunction = Box<dyn FnOnce() + Send>;
 
 /// The size of an index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -203,6 +299,20 @@ pub enum QueryKind {
     Primitives(u32),
     /// The time.
     Timestamp,
+}
+
+impl QueryKind {
+    /// What a report of Lichii's numbers counts, as far as it does.
+    pub(crate) const fn of(query_type: QueryType) -> Option<Self> {
+        Some(match query_type {
+            QueryType::Payload => return None,
+            QueryType::ZPassPixelCount | QueryType::ZPassPixelCount64 | QueryType(0x17) => {
+                Self::SamplesPassed
+            }
+            QueryType(0x14) => Self::Timestamp,
+            QueryType(other) => Self::Primitives(other),
+        })
+    }
 }
 
 /// A value to write to memory when the work before it is done.
@@ -342,4 +452,433 @@ pub trait Renderer: Send {
     );
     /// The last picture shown, read back. For developer programs.
     fn read_frame(&mut self) -> Option<Frame>;
+
+    // From here on: `RasterizerInterface` of Lichii (video_core/rasterizer_interface.h), for a renderer that is written after
+    // its `RasterizerVulkan`. Addresses are of the console's memory unless they are called graphics addresses.
+
+    /// It is written after Lichii's rasterizer. The front end calls it on its own thread then, reads and writes guest memory
+    /// itself where Lichii's does, and tells it of that with the methods below. It never calls [`Renderer::try_draw`],
+    /// [`Renderer::prepare`], [`Renderer::copy`], [`Renderer::inline_write`], [`Renderer::query`], [`Renderer::latest`] or
+    /// [`Renderer::newer`] of one.
+    fn is_rasterizer(&self) -> bool {
+        false
+    }
+    /// The semaphores that releases are mirrored to, and the channels that wait. The query cache of a rasterizer writes with
+    /// them (query_cache.h:429-449, 518-538).
+    fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {
+        let _ = semaphores;
+    }
+    /// `InitializeChannel`.
+    fn initialize_channel(&mut self, id: i32, state: &mut dyn EngineState) {
+        let _ = (id, state);
+    }
+    /// `BindChannel`: calls after this are for another channel.
+    fn bind_channel(&mut self, id: i32, state: &mut dyn EngineState) {
+        let _ = (id, state);
+    }
+    /// `ReleaseChannel`.
+    fn release_channel(&mut self, id: i32) {
+        let _ = id;
+    }
+    /// `DrawIndirect`. The front end never calls it: only macros of the first Switch lead there.
+    fn draw_indirect(&mut self, state: &mut dyn EngineState) {
+        let _ = state;
+        log::missing("DrawIndirect");
+    }
+    /// `DrawTexture`: what is drawn is in the draw manager.
+    fn draw_texture(&mut self, state: &mut dyn EngineState) {
+        let _ = state;
+        log::missing("DrawTexture");
+    }
+    /// `DispatchCompute`. `false` when the launch cannot be run.
+    fn dispatch_compute(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) -> bool {
+        self.dispatch(state, dispatch);
+        true
+    }
+    /// `ResetCounter`.
+    fn reset_counter_type(&mut self, state: &mut dyn EngineState, query_type: QueryType) {
+        let _ = state;
+        if let Some(counter) = QueryKind::of(query_type) {
+            self.reset_counter(counter);
+        }
+    }
+    /// `Query`: records a report and caches it.
+    fn query_report(&mut self, state: &mut dyn EngineState, query: &GpuQuery) {
+        let _ = (state, query);
+        log::missing("Query");
+    }
+    /// `BindGraphicsUniformBuffer`.
+    fn bind_graphics_uniform_buffer(
+        &mut self,
+        state: &mut dyn EngineState,
+        stage: usize,
+        index: u32,
+        gpu_addr: GPUVAddr,
+        size: u32,
+    ) {
+        let _ = (state, stage, index, gpu_addr, size);
+        self.expects_no_rasterizer("BindGraphicsUniformBuffer");
+    }
+    /// `DisableGraphicsUniformBuffer`.
+    fn disable_graphics_uniform_buffer(
+        &mut self,
+        state: &mut dyn EngineState,
+        stage: usize,
+        index: u32,
+    ) {
+        let _ = (state, stage, index);
+        self.expects_no_rasterizer("DisableGraphicsUniformBuffer");
+    }
+    /// Says that a method is missing when the renderer is one that needs it. For the default bodies here.
+    fn expects_no_rasterizer(&self, what: &str) {
+        if self.is_rasterizer() {
+            log::missing(what);
+        }
+    }
+    /// `SignalFence`: a semaphore of the card as a fence.
+    fn signal_fence(&mut self, func: FenceFunction) {
+        self.fence(func);
+    }
+    /// `SyncOperation`: something to be done after a certain amount of flushes.
+    fn sync_operation(&mut self, func: FenceFunction) {
+        self.fence(func);
+    }
+    /// `SignalSyncPoint`. `func` counts the syncpoint up, as `IncrementGuest` and `IncrementHost` do.
+    fn signal_sync_point(&mut self, func: FenceFunction) {
+        self.fence(func);
+    }
+    /// `SignalReference`.
+    fn signal_reference(&mut self) {
+        self.expects_no_rasterizer("SignalReference");
+    }
+    /// `ReleaseFences`.
+    fn release_fences(&mut self, force: bool) {
+        let _ = force;
+        self.submit();
+    }
+    /// Whether fences wait to be released (`FenceManager::fences`). While this is true the front end calls
+    /// [`Renderer::release_fences`] now and then without being asked for anything, as nobody else would find out that the
+    /// card is done. One that cannot tell says `true`, which costs a call every 150 us.
+    fn has_pending_fences(&self) -> bool {
+        self.is_rasterizer()
+    }
+    /// `KickPendingFences`.
+    fn kick_pending_fences(&mut self) {
+        self.release_fences(false);
+    }
+    /// `FlushQueryResults`: reports of the range are written to guest memory.
+    fn flush_query_results(&mut self, addr: DAddr, size: u64) {
+        self.flush_region(addr, size, CacheType::QUERY_CACHE);
+    }
+    /// `FlushAll`.
+    fn flush_all(&mut self) {
+        log::missing("FlushAll");
+    }
+    /// `FlushRegion`: what the caches have of the range is written to guest memory.
+    fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        let _ = which;
+        self.flush(PAddr(addr), size);
+    }
+    /// `FlushRegionForRead`: for a read of the processor.
+    fn flush_region_for_read(&mut self, addr: DAddr, size: u64) {
+        self.flush_region(addr, size, CacheType::ALL);
+    }
+    /// `FinishRead`: what [`Renderer::flush_region_for_read`] began.
+    fn finish_read(&mut self, addr: DAddr, size: u64) {
+        let _ = (addr, size);
+    }
+    /// `NoteReportPending`.
+    fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        false
+    }
+    /// `FinishReport`.
+    fn finish_report(&mut self, addr: DAddr, size: u64) {
+        let _ = (addr, size);
+    }
+    /// `Nx2MayBeGpuWritten`: `false` only when no page of the range was ever written by the card. The table is with the buffer
+    /// cache, and one that cannot tell says `true`.
+    fn may_be_gpu_written(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        self.expects_no_rasterizer("Nx2MayBeGpuWritten");
+        true
+    }
+    /// `ReadGpuWrittenCommandList`. Only the split graphics thread asks, which there is not.
+    fn read_gpu_written_command_list(
+        &mut self,
+        addr: DAddr,
+        out: &mut [u8],
+        past_sync: bool,
+        pending_tick: Option<&mut u64>,
+    ) -> GpuWrittenList {
+        let _ = (addr, out, past_sync, pending_tick);
+        GpuWrittenList::Unknown
+    }
+    /// `IsGpuTickDone`.
+    fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
+        let _ = tick;
+        true
+    }
+    /// `NoteGpuWrittenCommandListSynced`.
+    fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
+        let _ = page;
+    }
+    /// `FlushGpuWrittenCommandListPages`.
+    fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
+        for &page in pages {
+            self.flush_region(page, 0x1000, CacheType::BUFFER_CACHE);
+        }
+    }
+    /// `Nx2ListSlotsSupported`. Only the front half of the split graphics thread uses the slots.
+    fn nx2_list_slots_supported(&self) -> bool {
+        false
+    }
+    /// `Nx2AcquireListSlot`.
+    fn nx2_acquire_list_slot(&mut self) -> Option<u32> {
+        None
+    }
+    /// `Nx2ReleaseListSlot`.
+    fn nx2_release_list_slot(&mut self, slot: u32) {
+        let _ = slot;
+    }
+    /// `Nx2SnapshotListWords`.
+    fn nx2_snapshot_list_words(
+        &mut self,
+        state: &mut dyn EngineState,
+        device_addr: DAddr,
+        count: u32,
+        slot: u32,
+    ) {
+        let _ = (state, device_addr, count, slot);
+        log::missing("Nx2SnapshotListWords");
+    }
+    /// `Nx2NoteOwedListWord`.
+    fn nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) {
+        let _ = (device_addr, value);
+    }
+    /// `Nx2NoteInlineQmdGrid`.
+    fn nx2_note_inline_qmd_grid(&mut self, device_addr: DAddr, x: u32, y: u32, z: u32) {
+        let _ = (device_addr, x, y, z);
+    }
+    /// `Nx2ReadListSlots`.
+    fn nx2_read_list_slots(&mut self, slots: &[u32], words: &mut [u32]) {
+        let _ = (slots, words);
+        log::missing("Nx2ReadListSlots");
+    }
+    /// `MustFlushRegion`: whether guest memory of the range lacks what the card wrote.
+    fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
+        let _ = which;
+        self.newer().iter().any(|range| range.start < addr + size && addr < range.end)
+    }
+    /// `GetFlushArea`.
+    fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {
+        let (start_address, end_address) = (addr & !0xfff, (addr + size).next_multiple_of(0x1000));
+        RasterizerDownloadArea { start_address, end_address, preemtive: true }
+    }
+    /// `GpuWrittenImageRanges`.
+    fn gpu_written_image_ranges(&mut self, ranges: &[(DAddr, u64)]) -> Vec<(DAddr, u64)> {
+        let _ = ranges;
+        Vec::new()
+    }
+    /// `HasPendingQueries`.
+    fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        false
+    }
+    /// `HoldsQueries`.
+    fn holds_queries(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        true
+    }
+    /// `MayHoldImagesOrReports`.
+    fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        true
+    }
+    /// `InvalidateRegion`: guest memory of the range was written, and copies of it are out of date.
+    fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        let _ = which;
+        self.invalidate(PAddr(addr), size);
+    }
+    /// `PrepareRegionWrite`: before guest memory of the range is overwritten.
+    fn prepare_region_write(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        let _ = (addr, size, which);
+    }
+    /// `InnerInvalidation`.
+    fn inner_invalidation(&mut self, sequences: &[(DAddr, usize)]) {
+        for &(addr, size) in sequences {
+            self.invalidate_region(addr, size as u64, CacheType::ALL);
+        }
+    }
+    /// `InvalidateInlineData`.
+    fn invalidate_inline_data(&mut self, sequences: &[(DAddr, usize)]) {
+        for &(addr, size) in sequences {
+            self.invalidate_region(addr, size as u64, CacheType::ALL);
+        }
+    }
+    /// `InvalidateConstantBufferData`.
+    fn invalidate_constant_buffer_data(&mut self, sequences: &[(DAddr, usize)]) {
+        self.inner_invalidation(sequences);
+    }
+    /// `OnCacheInvalidation`: the processor wrote the range.
+    fn on_cache_invalidation(&mut self, addr: DAddr, size: u64) {
+        let _ = (addr, size);
+        log::missing("OnCacheInvalidation");
+    }
+    /// `OnCacheInvalidations`.
+    fn on_cache_invalidations(&mut self, ranges: &[(DAddr, u64)]) {
+        for &(addr, size) in ranges {
+            self.on_cache_invalidation(addr, size);
+        }
+    }
+    /// `TryCacheInvalidation`.
+    fn try_cache_invalidation(&mut self, addr: DAddr, size: u64) -> bool {
+        if self.must_flush_region(addr, size, CacheType::BUFFER_CACHE) {
+            return false;
+        }
+        self.on_cache_invalidation(addr, size);
+        true
+    }
+    /// `OnCPUWrite`.
+    fn on_cpu_write(&mut self, addr: DAddr, size: u64) -> bool {
+        let _ = (addr, size);
+        log::missing("OnCPUWrite");
+        false
+    }
+    /// `InvalidateGPUCache`: what the processor wrote is taken over.
+    fn invalidate_gpu_cache(&mut self) {
+        log::missing("InvalidateGPUCache");
+    }
+    /// `UnmapMemory`: a range of memory that is not mapped any more.
+    fn unmap_memory(&mut self, addr: DAddr, size: u64) {
+        let _ = (addr, size);
+        self.expects_no_rasterizer("UnmapMemory");
+    }
+    /// `ModifyGPUMemory`: a range of graphics addresses of the address space `as_id` leads somewhere else after this.
+    fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
+        let _ = (as_id, addr, size);
+        self.expects_no_rasterizer("ModifyGPUMemory");
+    }
+    /// `FlushAndInvalidateRegion`.
+    fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        self.flush_region(addr, size, which);
+        self.invalidate_region(addr, size, which);
+    }
+    /// `FragmentBarrier`.
+    fn fragment_barrier(&mut self) {
+        self.wait_for_idle();
+    }
+    /// `TiledCacheBarrier`.
+    fn tiled_cache_barrier(&mut self) {
+        self.wait_for_idle();
+    }
+    /// `FlushCommands`: all that was recorded goes to the card.
+    fn flush_commands(&mut self) {
+        self.submit();
+    }
+    /// `TickFrame`.
+    fn tick_frame(&mut self) {
+        log::missing("TickFrame");
+    }
+    /// `AccelerateConditionalRendering`: whether the renderer decides itself what the condition switches off.
+    fn accelerate_conditional_rendering(&mut self, state: &mut dyn EngineState) -> bool {
+        let _ = state;
+        false
+    }
+    /// `AccelerateSurfaceCopy`: whether it did the copy of the 2D engine.
+    fn accelerate_surface_copy(
+        &mut self,
+        state: &mut dyn EngineState,
+        src: &Surface,
+        dst: &Surface,
+        copy_config: &Config,
+    ) -> bool {
+        let _ = (src, dst, copy_config);
+        self.copy(state, Copy2d::Blit)
+    }
+    /// `AccelerateInlineToMemory`: data of a list goes to a graphics address, in order.
+    fn accelerate_inline_to_memory(
+        &mut self,
+        state: &mut dyn EngineState,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        let _ = (state, address, memory);
+        log::missing("AccelerateInlineToMemory");
+    }
+    /// `AccelerateDMA().BufferClear`.
+    fn buffer_clear(
+        &mut self,
+        state: &mut dyn EngineState,
+        src_address: GPUVAddr,
+        amount: u64,
+        value: u32,
+    ) -> bool {
+        let _ = (state, src_address, amount, value);
+        self.expects_no_rasterizer("AccelerateDMA::BufferClear");
+        false
+    }
+    /// `AccelerateDMA().BufferCopy`.
+    fn buffer_copy(
+        &mut self,
+        state: &mut dyn EngineState,
+        src_address: GPUVAddr,
+        dest_address: GPUVAddr,
+        amount: u64,
+    ) -> bool {
+        let _ = (state, src_address, dest_address, amount);
+        self.expects_no_rasterizer("AccelerateDMA::BufferCopy");
+        false
+    }
+    /// `AccelerateDMA().ImageToBuffer`.
+    fn image_to_buffer(
+        &mut self,
+        state: &mut dyn EngineState,
+        copy_info: &ImageCopy,
+        src: &ImageOperand,
+        dst: &BufferOperand,
+    ) -> bool {
+        let _ = (state, copy_info, src, dst);
+        self.expects_no_rasterizer("AccelerateDMA::ImageToBuffer");
+        false
+    }
+    /// `AccelerateDMA().BufferToImage`.
+    fn buffer_to_image(
+        &mut self,
+        state: &mut dyn EngineState,
+        copy_info: &ImageCopy,
+        src: &BufferOperand,
+        dst: &ImageOperand,
+    ) -> bool {
+        let _ = (state, copy_info, src, dst);
+        self.expects_no_rasterizer("AccelerateDMA::BufferToImage");
+        false
+    }
+    /// `AccelerateDMA().UsesMaxwellGobLayout`.
+    fn uses_maxwell_gob_layout(
+        &mut self,
+        state: &mut dyn EngineState,
+        address: GPUVAddr,
+        size: u64,
+    ) -> bool {
+        let _ = (state, address, size);
+        false
+    }
+    /// `AccelerateDMA().MarkNativeLayout`.
+    fn mark_native_layout(&mut self, state: &mut dyn EngineState, address: GPUVAddr, size: u64) {
+        let _ = (state, address, size);
+    }
+    /// `HasDrawTransformFeedback`. As `DrawIndirect` it is for macros of the first Switch.
+    fn has_draw_transform_feedback(&mut self) -> bool {
+        false
+    }
+    /// `RegisterTransformFeedback`.
+    fn register_transform_feedback(&mut self, tfb_object_addr: GPUVAddr) {
+        let _ = tfb_object_addr;
+    }
+    /// `LoadDiskResources`: programs that were built before, for a title.
+    fn load_disk_resources(&mut self, title_id: u64) {
+        let _ = title_id;
+        log::missing("LoadDiskResources");
+    }
 }

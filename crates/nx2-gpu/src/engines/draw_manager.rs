@@ -14,7 +14,8 @@ use crate::classes::Class;
 use crate::dirty_flags;
 use crate::engines::maxwell_3d::{
     IndexBuffer, IndexBufferSmall, IndexFormat, Maxwell3D, PrimitiveTopology,
-    PrimitiveTopologyControl, PrimitiveTopologyOverride, VertexBuffer, draw, reg_index, window_origin,
+    PrimitiveTopologyControl, PrimitiveTopologyOverride, VertexBuffer, draw, reg_index,
+    window_origin,
 };
 use crate::gpu::Context;
 use crate::renderer::{Draw, DrawKind};

@@ -146,8 +146,8 @@ fn covered_rows(
         }
         let lines_shift = GOB_SIZE_Y_SHIFT + surface.block_height();
         let width = u64::from(surface.width.wrapping_mul(bytes_per_pixel));
-        let row_size = width.next_multiple_of(1 << GOB_SIZE_X_SHIFT)
-            << (lines_shift + surface.block_depth());
+        let row_size =
+            width.next_multiple_of(1 << GOB_SIZE_X_SHIFT) << (lines_shift + surface.block_depth());
         let first_row = first_line >> lines_shift;
         let rows = ((first_line + u64::from(extent_y) - 1) >> lines_shift) - first_row + 1;
         SubSurface {
@@ -157,7 +157,8 @@ fn covered_rows(
             origin_y: (first_line - (first_row << lines_shift)) as u32,
         }
     } else {
-        let end_of_line = (u64::from(x0.cast_unsigned()) + u64::from(extent_x)) * u64::from(bytes_per_pixel);
+        let end_of_line =
+            (u64::from(x0.cast_unsigned()) + u64::from(extent_x)) * u64::from(bytes_per_pixel);
         let size = u64::from(extent_y - 1) * u64::from(surface.pitch) + end_of_line;
         SubSurface {
             offset: first_line * u64::from(surface.pitch),
@@ -194,8 +195,10 @@ impl Context<'_> {
     ) -> Option<Option<(GPUVAddr, usize)>> {
         const WHO: &str = "a copy of the 2D engine";
         let extent = |from: i32, to: i32| to.wrapping_sub(from).cast_unsigned();
-        let src_extent = (extent(config.src_x0, config.src_x1), extent(config.src_y0, config.src_y1));
-        let dst_extent = (extent(config.dst_x0, config.dst_x1), extent(config.dst_y0, config.dst_y1));
+        let src_extent =
+            (extent(config.src_x0, config.src_x1), extent(config.src_y0, config.src_y1));
+        let dst_extent =
+            (extent(config.dst_x0, config.dst_x1), extent(config.dst_y0, config.dst_y1));
         // Both sizes below drive the row arithmetic of this copy. Guessing a size for a format that is not known would make it
         // write past the end, so such a copy is refused.
         let (Some(src_bytes_per_pixel), Some(dst_bytes_per_pixel)) =
@@ -208,8 +211,13 @@ impl Context<'_> {
             return None;
         };
         // A mirrored copy has a negative extent. Lichii's sizes wrap there and its copy reads outside of its buffers.
-        if [src_extent.0, src_extent.1, dst_extent.0, dst_extent.1].iter().any(|&v| v > i32::MAX as u32) {
-            log::error(format_args!("a mirrored copy of the 2D engine in guest memory is left out"));
+        if [src_extent.0, src_extent.1, dst_extent.0, dst_extent.1]
+            .iter()
+            .any(|&v| v > i32::MAX as u32)
+        {
+            log::error(format_args!(
+                "a mirrored copy of the 2D engine in guest memory is left out"
+            ));
             return None;
         }
         let src_size = get_surface_size(src, src_bytes_per_pixel);
@@ -339,7 +347,8 @@ impl Context<'_> {
             && config.dst_x0 == 0
             && dst_extent.0 == dst.width
             && dst_part.origin_y == 0
-            && (dst_extent.1 == dst_part.height || (config.dst_y0 == 0 && dst_extent.1 == dst.height));
+            && (dst_extent.1 == dst_part.height
+                || (config.dst_y0 == 0 && dst_extent.1 == dst.height));
         Some(is_native.then_some((dst_address, dst_part.size)))
     }
 }

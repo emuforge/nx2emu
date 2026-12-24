@@ -16,8 +16,7 @@ use std::ops::Range;
 use nx2_types::{GpuVa, PAddr};
 
 use crate::cache_types::CacheType;
-use crate::classes::Class;
-use crate::gpu::Context;
+use crate::gpu::{Context, Shared};
 use crate::invalidation_accumulator::InvalidationAccumulator;
 use crate::space::{Memory, Space};
 
@@ -41,6 +40,105 @@ const PITCH_NO_SWIZZLE: u8 = 0xfd;
 #[must_use]
 pub const fn is_pitch_kind(kind: u8) -> bool {
     matches!(kind, PITCH | PITCH_NO_SWIZZLE)
+}
+
+/// `EntryType`, and where a mapped one leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryType {
+    Free,
+    Reserved,
+    Mapped(DAddr),
+}
+
+/// A change to an address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mapping {
+    /// `Map`.
+    Map { at: GPUVAddr, target: DAddr, size: u64, kind: u8 },
+    /// `MapSparse`.
+    MapSparse { at: GPUVAddr, size: u64 },
+    /// `Unmap`.
+    Unmap { at: GPUVAddr, size: u64 },
+    /// The page kind of what is mapped.
+    Kind { at: GPUVAddr, size: u64, kind: u8 },
+    /// The page of syncpoint values.
+    Syncpoints { at: GPUVAddr },
+}
+
+impl Mapping {
+    pub fn apply(self, space: &mut Space) {
+        match self {
+            Self::Map { at, target, size, kind } => space.map(GpuVa(at), target, size, kind),
+            Self::MapSparse { at, size } => space.map_sparse(GpuVa(at), size),
+            Self::Unmap { at, size } => space.unmap(GpuVa(at), size),
+            Self::Kind { at, size, kind } => space.set_kind(GpuVa(at), size, kind),
+            Self::Syncpoints { at } => space.map_syncpoints(GpuVa(at)),
+        }
+    }
+}
+
+impl Shared {
+    /// Changes an address space, and tells the renderer of it as `PageTableOp` and `Unmap` do. `false` when there is no such
+    /// space.
+    pub(crate) fn change_space(&mut self, number: u32, mapping: Mapping) -> bool {
+        let Some(space) = self.spaces.get(&number) else { return false };
+        let mut gone = Vec::new();
+        if self.renderer.is_rasterizer() {
+            let (at, size, entry) = match mapping {
+                Mapping::Map { at, target, size, .. } => (at, size, EntryType::Mapped(target)),
+                Mapping::MapSparse { at, size } => (at, size, EntryType::Reserved),
+                Mapping::Unmap { at, size } => (at, size, EntryType::Free),
+                Mapping::Kind { .. } | Mapping::Syncpoints { .. } => (0, 0, EntryType::Free),
+            };
+            if matches!(mapping, Mapping::Unmap { .. }) {
+                let memory = MemoryManager { space: Some(space), memory: &self.memory };
+                gone = memory.get_submapped_device_range(at, size as usize);
+            }
+            for (at, size) in mapping_changes(space, at, size, entry) {
+                self.renderer.modify_gpu_memory(number as usize, at, size);
+            }
+        }
+        if let Some(space) = self.spaces.get_mut(&number) {
+            mapping.apply(space);
+        }
+        for (at, size) in gone {
+            self.renderer.unmap_memory(at, size as u64);
+        }
+        true
+    }
+}
+
+/// `NotifyMappingChanges`: the parts of a range that lead somewhere else once all of it is `entry`.
+fn mapping_changes(
+    space: &Space,
+    at: GPUVAddr,
+    size: u64,
+    entry: EntryType,
+) -> Vec<(GPUVAddr, u64)> {
+    let mut changes: Vec<(GPUVAddr, u64)> = Vec::new();
+    let mut offset = 0;
+    while offset < size {
+        let now = at + offset;
+        let (previous, step) = match space.find(GpuVa(now)) {
+            Some(found) => {
+                (found.target.map_or(EntryType::Reserved, EntryType::Mapped), found.left)
+            }
+            None => (EntryType::Free, space.gap(GpuVa(now))),
+        };
+        let step = step.clamp(1, size - offset);
+        let next = match entry {
+            EntryType::Mapped(target) => EntryType::Mapped(target + offset),
+            other => other,
+        };
+        if previous != next {
+            match changes.last_mut().filter(|(start, size)| start + size == now) {
+                Some((_, size)) => *size += step,
+                None => changes.push((now, step)),
+            }
+        }
+        offset += step;
+    }
+    changes
 }
 
 /// Writes of the lists that the renderer's caches were not told of yet, of one address space.
@@ -285,33 +383,29 @@ impl Context<'_> {
         MemoryManager { space: shared.spaces.get(&channel.space), memory: &shared.memory }
     }
 
-    fn runs(&self, at: GPUVAddr, size: usize) -> Vec<(DAddr, Range<usize>)> {
+    pub(crate) fn runs(&self, at: GPUVAddr, size: usize) -> Vec<(DAddr, Range<usize>)> {
         self.gpu_memory().runs(at, size).0
     }
 
     /// `FlushRegion`.
     pub(crate) fn flush_region(&mut self, at: GPUVAddr, size: usize, which: CacheType) {
         for (place, part) in self.runs(at, size) {
-            self.with_renderer(Class::Threed, |renderer, state| {
-                renderer.flush_region(state, place, part.len(), which);
-            });
+            self.shared.renderer.flush_region(place, part.len() as u64, which);
         }
     }
 
     /// `InvalidateRegion`.
     pub(crate) fn invalidate_region(&mut self, at: GPUVAddr, size: usize, which: CacheType) {
         for (place, part) in self.runs(at, size) {
-            self.with_renderer(Class::Threed, |renderer, state| {
-                renderer.invalidate_region(state, place, part.len(), which);
-            });
+            self.shared.renderer.invalidate_region(place, part.len() as u64, which);
         }
     }
 
     /// `IsMemoryDirty`.
     pub(crate) fn is_memory_dirty(&mut self, at: GPUVAddr, size: usize, which: CacheType) -> bool {
-        self.runs(at, size)
-            .into_iter()
-            .any(|(place, part)| self.shared.renderer.must_flush_region(place, part.len(), which))
+        self.runs(at, size).into_iter().any(|(place, part)| {
+            self.shared.renderer.must_flush_region(place, part.len() as u64, which)
+        })
     }
 
     /// `QueryDma::FlushPending`: the reports that are still to be written to a range come into it.
@@ -321,9 +415,7 @@ impl Context<'_> {
         while begin < end {
             let page_end = ((begin & !(PAGE_SIZE - 1)) + PAGE_SIZE).min(end);
             if let Some(device) = self.gpu_memory().gpu_to_cpu_address(begin) {
-                self.with_renderer(Class::Threed, |renderer, state| {
-                    renderer.flush_query_results(state, device, (page_end - begin) as usize);
-                });
+                self.shared.renderer.flush_query_results(device, page_end - begin);
             }
             begin = page_end;
         }
@@ -357,10 +449,9 @@ impl Context<'_> {
         }
         let which = CacheType::ALL;
         for (place, part) in self.runs(at, data.len()) {
-            self.with_renderer(Class::Threed, |renderer, state| {
-                renderer.finish_read(state, place, part.len());
-                renderer.prepare_region_write(state, place, part.len(), which);
-            });
+            let size = part.len() as u64;
+            self.shared.renderer.finish_read(place, size);
+            self.shared.renderer.prepare_region_write(place, size, which);
         }
         self.write_memory(at, data, who);
         // After the copy: the buffer cache may upload the written bytes from guest memory.
@@ -368,20 +459,30 @@ impl Context<'_> {
     }
 
     /// `WriteBlockUnsafe`.
-    pub(crate) fn write_block_unsafe(&mut self, at: GPUVAddr, data: &[u8], order: Order, who: &str) {
+    pub(crate) fn write_block_unsafe(
+        &mut self,
+        at: GPUVAddr,
+        data: &[u8],
+        order: Order,
+        who: &str,
+    ) {
         if !self.shared.renderer.is_rasterizer() {
             return self.write_for_others(at, data, order, who);
         }
         for (place, part) in self.runs(at, data.len()) {
-            self.with_renderer(Class::Threed, |renderer, state| {
-                renderer.finish_read(state, place, part.len());
-            });
+            self.shared.renderer.finish_read(place, part.len() as u64);
         }
         self.write_memory(at, data, who);
     }
 
     /// `WriteBlockCached`: the caches are told with the next [`Context::flush_caching`].
-    pub(crate) fn write_block_cached(&mut self, at: GPUVAddr, data: &[u8], order: Order, who: &str) {
+    pub(crate) fn write_block_cached(
+        &mut self,
+        at: GPUVAddr,
+        data: &[u8],
+        order: Order,
+        who: &str,
+    ) {
         self.write_block_unsafe(at, data, order, who);
         if self.shared.renderer.is_rasterizer() {
             let caching = self.shared.caching.entry(self.channel.space).or_default();
@@ -407,14 +508,12 @@ impl Context<'_> {
         let Some(caching) = shared.caching.get_mut(&channel.space) else { return };
         let space = shared.spaces.get(&channel.space);
         let writes = caching.flush(MemoryManager { space, memory: &shared.memory });
-        self.with_renderer(Class::Threed, |renderer, state| {
-            if !writes.inner.is_empty() {
-                renderer.inner_invalidation(state, &writes.inner);
-            }
-            if !writes.inline_data.is_empty() {
-                renderer.invalidate_inline_data(state, &writes.inline_data);
-            }
-        });
+        if !writes.inner.is_empty() {
+            shared.renderer.inner_invalidation(&writes.inner);
+        }
+        if !writes.inline_data.is_empty() {
+            shared.renderer.invalidate_inline_data(&writes.inline_data);
+        }
     }
 
     fn write_memory(&mut self, at: GPUVAddr, data: &[u8], who: &str) {

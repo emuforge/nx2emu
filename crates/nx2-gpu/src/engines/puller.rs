@@ -120,8 +120,7 @@ impl Subchannel {
 impl Context<'_> {
     /// `ReadSemaphoreWord`: what an acquire sees at `address`.
     fn read_semaphore_word(&mut self, address: GPUVAddr) -> u32 {
-        const SIZE: usize = 4;
-        let mut word = [0; SIZE];
+        let mut word = [0; 4];
         if !self.shared.renderer.is_rasterizer() {
             if !self.shared.read(self.channel.space, address, &mut word) {
                 self.shared.unknown("a channel waits where nothing is mapped".into());
@@ -131,11 +130,9 @@ impl Context<'_> {
         let which = CacheType::BUFFER_CACHE;
         let device = self.gpu_memory().gpu_to_cpu_address(address);
         if let Some(device) = device
-            && self.shared.renderer.must_flush_region(device, SIZE, which)
+            && self.shared.renderer.must_flush_region(device, 4, which)
         {
-            self.with_renderer(Class::Channel, |renderer, state| {
-                renderer.flush_region(state, device, SIZE, which);
-            });
+            self.shared.renderer.flush_region(device, 4, which);
         }
         if !self.read_block_unsafe(address, &mut word) {
             self.shared.unknown("a channel waits where nothing is mapped".into());
@@ -360,7 +357,7 @@ impl Context<'_> {
             method::WAIT_FOR_IDLE => self.wait_for_idle(),
             method::SEMAPHORE_OPERATION => self.process_semaphore_trigger_method(argument),
             method::MEM_OP_B => {
-                self.render(Class::Channel, |renderer, state| renderer.invalidate_gpu_cache(state));
+                self.shared.renderer.invalidate_gpu_cache();
             }
             method::SEMAPHORE_RELEASE => self.process_semaphore_execute(argument),
             method::NON_STALL_INTERRUPT => self

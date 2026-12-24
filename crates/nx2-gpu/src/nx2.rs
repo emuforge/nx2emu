@@ -233,8 +233,7 @@ impl Semaphores {
         let guest = u32::from_le_bytes(word);
         let value = combine(guest);
         memory.copy_in(PAddr(device_address), &value.to_le_bytes());
-        let seen =
-            self.note_combined_release(device_address, gpu_address, guest, value, combine);
+        let seen = self.note_combined_release(device_address, gpu_address, guest, value, combine);
         self.on_write(device_address, seen);
     }
 }

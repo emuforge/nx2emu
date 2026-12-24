@@ -237,7 +237,9 @@ impl Component {
             FLOAT if size == 32 => f32::from_bits(value),
             // The mask of the mantissa is the one that Lichii has.
             FLOAT if size == 16 => f32::from_bits(
-                ((value & 0x8000) << 16) | (((value & 0x7c00) + 0x1c000) << 13) | ((value & 0x8000) << 13),
+                ((value & 0x8000) << 16)
+                    | (((value & 0x7c00) + 0x1c000) << 13)
+                    | ((value & 0x8000) << 13),
             ),
             FLOAT => {
                 let shift_towards = 23 - (size - 5);
@@ -276,7 +278,10 @@ impl Converter {
     /// `ConverterFactory::GetFormatConverter`.
     pub fn of(format: RenderTargetFormat) -> Self {
         let Some((kind, sizes, swizzles)) = traits(format) else {
-            crate::log::error(format_args!("This format {:#x} converter is not implemented", format.0));
+            crate::log::error(format_args!(
+                "This format {:#x} converter is not implemented",
+                format.0
+            ));
             return Self { components: Vec::new(), total_bytes_per_pixel: 0 };
         };
         let (mut accumulated_size, mut count) = (0, 0);
@@ -308,7 +313,8 @@ impl Converter {
             bytemuck::bytes_of_mut(&mut words)[..pixel.len()].copy_from_slice(pixel);
             for component in &self.components {
                 if component.swizzle != None {
-                    new_components[component.swizzle as usize] = component.convert_to(words[component.word]);
+                    new_components[component.swizzle as usize] =
+                        component.convert_to(words[component.word]);
                 }
             }
         }
@@ -324,7 +330,8 @@ impl Converter {
             let mut words = [0u32; 4];
             for component in &self.components {
                 if component.swizzle != None {
-                    words[component.word] |= component.convert_from(old_components[component.swizzle as usize]);
+                    words[component.word] |=
+                        component.convert_from(old_components[component.swizzle as usize]);
                 }
             }
             pixel.copy_from_slice(&bytemuck::bytes_of(&words)[..pixel.len()]);
@@ -353,10 +360,14 @@ mod tests {
 
     #[test]
     fn whole_words_come_back() {
-        let pixel: Vec<u8> = [1.5f32, -2.0, 0.25, 8.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pixel: Vec<u8> =
+            [1.5f32, -2.0, 0.25, 8.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(there_and_back(RenderTargetFormat::R32G32B32A32_FLOAT, &pixel), pixel);
         assert_eq!(there_and_back(RenderTargetFormat::R8_UNORM, &[255]), [255]);
-        assert_eq!(there_and_back(RenderTargetFormat::A8B8G8R8_UNORM, &[0, 255, 0, 255]), [0, 255, 0, 255]);
+        assert_eq!(
+            there_and_back(RenderTargetFormat::A8B8G8R8_UNORM, &[0, 255, 0, 255]),
+            [0, 255, 0, 255]
+        );
     }
 
     #[test]

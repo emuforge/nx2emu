@@ -1,0 +1,102 @@
+//! `video_core/control/scheduler` (.h, .cpp) of Lichii: runs the channels in turn, and goes back to those that wait.
+//!
+//! SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project, 2025 Eden Emulator Project, 2021 yuzu Emulator Project;
+//! GPL-3.0-or-later.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use nx2_types::Fence;
+
+use crate::classes::Class;
+use crate::control::channel_state::Channel;
+use crate::gpu::{Context, Gpu, Hold};
+
+impl Context<'_> {
+    /// `BindChannel`.
+    fn bind_channel(&mut self) {
+        let id = self.channel.id;
+        if self.shared.renderer.is_rasterizer() && self.shared.bound_channel.replace(id) != Some(id)
+        {
+            self.with_renderer(Class::Threed, |renderer, state| renderer.bind_channel(id, state));
+        }
+    }
+
+    /// Whether what the channel waits for is there. `HasPendingAcquire && CanResumeAcquire` for a semaphore.
+    fn can_resume(&mut self) -> bool {
+        match self.channel.hold {
+            None => true,
+            Some(Hold::Syncpoint { id, value }) => {
+                Fence { id, value }.reached(self.shared.syncpoints.value(id))
+            }
+            Some(Hold::Memory { .. }) => self.can_resume_acquire(),
+        }
+    }
+}
+
+impl Gpu {
+    /// Opens a channel on an address space.
+    pub fn open(&mut self, id: i32, space: u32) {
+        self.open_with(id, space, Arc::default());
+    }
+
+    /// `InitChannel`. `suspensions` counts how often the channel stopped and went on, for whoever hands in lists.
+    pub(crate) fn open_with(&mut self, id: i32, space: u32, suspensions: Arc<AtomicU64>) {
+        let mut channel = Channel::new(id, space);
+        channel.dma_pusher.suspensions = suspensions;
+        if self.shared.renderer.is_rasterizer() {
+            Context { shared: &mut self.shared, channel: &mut channel }.with_renderer(
+                Class::Threed,
+                |renderer, state| {
+                    renderer.initialize_channel(id, state);
+                },
+            );
+        }
+        self.channels.insert(id, channel);
+    }
+
+    /// `ReleaseChannel`.
+    pub(crate) fn close(&mut self, id: i32) {
+        if self.channels.remove(&id).is_some() {
+            self.shared.semaphores.remove(id);
+            self.shared.renderer.release_channel(id);
+            if self.shared.bound_channel == Some(id) {
+                self.shared.bound_channel = None;
+            }
+        }
+    }
+
+    /// `Push` and `ResumePending`: runs all channels until each is done or waits for something that no other channel does.
+    /// Whether one did anything.
+    pub fn run(&mut self) -> bool {
+        let is_rasterizer = self.shared.renderer.is_rasterizer();
+        let mut has_moved = false;
+        loop {
+            let mut moved = false;
+            for channel in self.channels.values_mut() {
+                if self.shared.is_stopping() {
+                    break;
+                }
+                let mut context = Context { shared: &mut self.shared, channel };
+                if context.channel.waiting() > 0 && context.can_resume() {
+                    context.bind_channel();
+                    context.dispatch_calls();
+                    moved = true;
+                }
+            }
+            has_moved |= moved;
+            if self.shared.is_stopping() {
+                break;
+            }
+            // What a channel waits for can be in the renderer's work. One that is written after Lichii's is asked again
+            // after a while, as its scheduler does.
+            let held = || self.channels.values().any(|channel| channel.hold.is_some());
+            if !moved && (is_rasterizer || !held() || !self.shared.finish()) {
+                break;
+            }
+        }
+        self.shared.submit();
+        self.shared.take_notes();
+        has_moved
+    }
+}

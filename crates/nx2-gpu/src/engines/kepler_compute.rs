@@ -413,7 +413,8 @@ impl Context<'_> {
     ) {
         let Some(&last) = words.last() else { return };
         let compute = &mut self.channel.engines.kepler_compute;
-        if method == DATA_UPLOAD && compute.upload_state.can_fast_linear_batch(&compute.regs.upload) {
+        if method == DATA_UPLOAD && compute.upload_state.can_fast_linear_batch(&compute.regs.upload)
+        {
             compute.native_registers[method] = last;
             compute.regs.data_upload = last;
             return self.upload_process_data_words(Class::Compute, words);
@@ -455,8 +456,7 @@ impl Context<'_> {
     /// this way.
     fn process_native_report_semaphore(&mut self, argument: u32) {
         let registers = &self.channel.engines.kepler_compute.native_registers;
-        let address =
-            u64::from(registers[0x6c0] & 0x1ff_ffff) << 32 | u64::from(registers[0x6c1]);
+        let address = u64::from(registers[0x6c0] & 0x1ff_ffff) << 32 | u64::from(registers[0x6c1]);
         let payload = registers[0x6c2];
         let operation = argument & 3;
         if operation != 0 && operation != 2 {
@@ -519,9 +519,8 @@ impl Context<'_> {
             && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
         {
             // The slots the grid's list word placeholders name stay for its launches.
-            self.with_renderer(Class::Compute, |renderer, state| {
-                renderer.nx2_note_inline_qmd_grid(state, device, qmd[12], qmd[13], qmd[14]);
-            });
+            let renderer = &mut self.shared.renderer;
+            renderer.nx2_note_inline_qmd_grid(device, qmd[12], qmd[13], qmd[14]);
         }
         if control & 1 << 24 != 0 || qmd[4] & 1 << 12 == 0 {
             let register = |context: &mut Self, value: u32| {
@@ -559,9 +558,7 @@ impl Context<'_> {
         compute.regs.code_loc.address_low = qmd[48];
         compute.regs.code_loc.address_high = qmd[49] & 0x1_ffff;
         let Some(launch) = LaunchParams::of(qmd) else {
-            log::error(format_args!(
-                "Native compute constant address exceeds supported GPU width"
-            ));
+            log::error(format_args!("Native compute constant address exceeds supported GPU width"));
             return false;
         };
         compute.launch_description = launch;

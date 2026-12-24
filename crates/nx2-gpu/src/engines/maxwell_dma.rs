@@ -6,13 +6,8 @@
 //
 // Left out:
 // - `WritesOfLaunch` (maxwell_dma.cpp:106-192), which only the front half of the split graphics thread asks;
-// - `SyncLegacyOrigins` (81-104), for states that Lichii saved before it had the origins of 32 bits;
 // - the traces (221-259).
-#![allow(
-    missing_docs,
-    non_camel_case_types,
-    reason = "the names are those of the C++ file"
-)]
+#![allow(missing_docs, non_camel_case_types, reason = "the names are those of the C++ file")]
 
 use bytemuck::{Pod, Zeroable};
 
@@ -400,6 +395,18 @@ impl Regs {
         };
         true
     }
+
+    /// `SyncLegacyOrigins`: for states of before there were origins of 32 bits.
+    pub(crate) fn sync_legacy_origins(&mut self) {
+        let registers = self.reg_array_mut();
+        for (x, y, packed) in [(DST_X, DST_Y, DST_ORIGIN_PACKED), (SRC_X, SRC_Y, SRC_ORIGIN_PACKED)]
+        {
+            if registers[x] == 0 && registers[y] == 0 && registers[packed] != 0 {
+                registers[x] = registers[packed] & 0xffff;
+                registers[y] = registers[packed] >> 16;
+            }
+        }
+    }
 }
 
 /// `MaxwellDMA`.
@@ -472,8 +479,10 @@ impl Context<'_> {
                 (false, false) => self.copy_block_linear_to_block_linear(&regs),
                 (true, true) => {
                     for line in 0..regs.line_count {
-                        let source_line = line_address(regs.offset_in.address(), line, regs.pitch_in);
-                        let dest_line = line_address(regs.offset_out.address(), line, regs.pitch_out);
+                        let source_line =
+                            line_address(regs.offset_in.address(), line, regs.pitch_in);
+                        let dest_line =
+                            line_address(regs.offset_out.address(), line, regs.pitch_out);
                         self.copy_block(dest_line, source_line, regs.line_length_in as usize, WHO);
                     }
                 }

@@ -122,8 +122,9 @@ pub trait GpuPort: Send + Sync {
     /// Closes it. Work that was handed in is still done.
     fn close_channel(&self, channel: u32);
     /// Hands in command lists: GPFIFO entries as the driver writes them. They start when all of `wait` are reached. The words
-    /// are read from memory when they run, not at this call: a list can be written while its channel waits. Once they
-    /// are done, each syncpoint in `raise` goes up by the number beside it, whatever other channels still do.
+    /// are copied at this call, since games write the next lists over those that they handed in. They are read again when the
+    /// channel has stopped at a wait since, as a list can be written while its channel waits. Once they are done, each
+    /// syncpoint in `raise` goes up by the number beside it, whatever other channels still do.
     fn submit(
         &self,
         channel: u32,
@@ -131,6 +132,13 @@ pub trait GpuPort: Send + Sync {
         wait: &[Fence],
         raise: &[(u32, u32)],
     ) -> Result<(), SubmitError>;
+    /// Memory of 0x2000 bytes at `start` that the graphics processor can write is there now, or is gone. Lichii takes the
+    /// second page of such memory for a mirror of the semaphores in the first, and writes each release to both
+    /// (`Nx2AddSemaphoreRegion`, `Nx2RemoveSemaphoreRegion`).
+    fn semaphore_region(&self, start: GpuVa, is_there: bool) {
+        let _ = (start, is_there);
+        crate::log::missing("semaphore regions (GpuPort::semaphore_region)");
+    }
     /// Calls `f` when a channel cannot go on: its command list did something that is not allowed.
     fn on_channel_error(&self, channel: u32, f: Box<dyn FnOnce() + Send>);
     /// The graphics processor's time in nanoseconds, as its reports give it.

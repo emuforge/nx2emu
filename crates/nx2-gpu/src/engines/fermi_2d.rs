@@ -5,11 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Left out: the traces (fermi_2d.cpp:67-90, 197-200).
-#![allow(
-    missing_docs,
-    non_upper_case_globals,
-    reason = "the names are those of the C++ file"
-)]
+#![allow(missing_docs, non_upper_case_globals, reason = "the names are those of the C++ file")]
 
 use bytemuck::{Pod, Zeroable};
 
@@ -202,7 +198,8 @@ impl Regs {
 impl Context<'_> {
     /// `Fermi2D::CallMethod`.
     pub(crate) fn fermi_2d_call_method(&mut self, method: usize, method_argument: u32) {
-        let Some(register) = self.channel.engines.fermi_2d.regs.reg_array_mut().get_mut(method) else {
+        let Some(register) = self.channel.engines.fermi_2d.regs.reg_array_mut().get_mut(method)
+        else {
             return log::error(format_args!("the 2D engine has no register {method:#x}"));
         };
         *register = method_argument;
@@ -269,7 +266,9 @@ impl Context<'_> {
         let mut config = Config {
             operation: regs.operation,
             filter: args.filter(),
-            must_accelerate: du_dx != NULL_DERIVATIVE || dv_dy != NULL_DERIVATIVE || delegate_to_gpu,
+            must_accelerate: du_dx != NULL_DERIVATIVE
+                || dv_dy != NULL_DERIVATIVE
+                || delegate_to_gpu,
             dst_x0: args.dst_x0,
             dst_y0: args.dst_y0,
             dst_x1: args.dst_x0.wrapping_add(args.dst_width),

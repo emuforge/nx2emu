@@ -17,15 +17,23 @@ use nx2_mem::PhysicalMemory;
 use nx2_types::{Fence, GpuVa, PAddr};
 
 use crate::behind::{Behind, Notes, Payload};
+use crate::cache_types::CacheType;
 use crate::classes::METHODS;
+use crate::engines::const_buffer_info::ConstBufferInfo;
+use crate::engines::fermi_2d::{Config, Surface};
+use crate::engines::maxwell_dma::{BufferOperand, ImageCopy, ImageOperand};
+use crate::log;
+use crate::memory_manager::{DAddr, GPUVAddr};
+use crate::native_qmd::{self, Descriptor};
+use crate::nx2::Semaphores;
 use crate::port::Layer;
-use crate::qmd;
+use crate::query_cache::types::QueryType;
 use crate::renderer::{
-    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, Later, Query, QueryKind,
-    Renderer, Upcoming,
+    Clear, Copy2d, Dirty, Dispatch, Draw, DrawKind, EngineState, Frame, GpuQuery, Later, Query,
+    QueryKind, Renderer, Upcoming,
 };
 use crate::space::{Change, Memory, Space};
-use crate::state::{Bound, Constants, GROUPS, RootTables, SLOTS, State};
+use crate::state::{Bound, Constants, GpuMemory, RootTables, SLOTS, Source, State};
 
 /// Calls that go to the thread at once, when it has something to do anyway.
 const TOGETHER: usize = 64;
@@ -96,7 +104,7 @@ enum Command {
     /// With the number of the space.
     Release(u32, Payload),
     /// A launch of a recording's snapshot.
-    Restore(u64, qmd::State),
+    Restore(u64, native_qmd::State),
     ResetCounter(QueryKind),
     Fence(Call),
     WaitForIdle,
@@ -139,7 +147,7 @@ impl Mirror {
     fn new() -> Self {
         Self {
             registers: vec![0; METHODS],
-            constants: Box::new([[None; SLOTS]; GROUPS]),
+            constants: Box::default(),
             tables: Box::new([[0; 64]; 8]),
             dirty: Dirty::default(),
         }
@@ -156,12 +164,15 @@ struct Ahead {
 
 /// Notes the groups of `now` that are not as in `sent`.
 fn compare(now: &[u32], sent: &mut [u32], words: &mut Vec<u32>) {
-    let groups = now.as_chunks::<GROUP>().0.iter().zip(sent.as_chunks_mut::<GROUP>().0);
+    // The last group of a class can be shorter. What is behind it stays 0.
+    let groups = now.chunks(GROUP).zip(sent.chunks_mut(GROUP));
     for (index, (now, sent)) in groups.enumerate() {
+        let sent = &mut sent[..now.len()];
         if now != sent {
             words.push(index as u32);
             words.extend_from_slice(now);
-            *sent = *now;
+            words.extend(std::iter::repeat_n(0, GROUP - now.len()));
+            sent.copy_from_slice(now);
         }
     }
 }
@@ -289,27 +300,31 @@ impl Thread {
     }
 
     fn engine(&mut self, state: &mut State<'_>, work: Work) -> Command {
-        self.follow_both(state.memory, state.number, state.space);
-        let mirror = *self.known.entry(state.registers.as_ptr().addr()).or_insert_with(|| {
+        let GpuMemory { number, space, memory, .. } = state.gpu_memory;
+        self.follow_both(memory, number, space);
+        let mirror = *self.known.entry(state.registers().as_ptr().addr()).or_insert_with(|| {
             self.sent.push(Mirror::new());
             self.sent.len() - 1
         });
         let sent = &mut self.sent[mirror];
         let words = &mut self.chunk.words;
         let start = words.len();
-        compare(state.registers, &mut sent.registers, words);
+        compare(state.registers(), &mut sent.registers, words);
         let registers = start..words.len();
-        if let Bound::Threed(constants) = &state.bound {
-            let all = constants.iter().flatten().zip(sent.constants.iter_mut().flatten());
-            for (index, (now, sent)) in all.enumerate().filter(|(_, (now, sent))| now != sent) {
-                let (at, size) = now.unwrap_or_default();
-                let is_bound = u32::from(now.is_some());
-                words.extend([index as u32, is_bound, at.0 as u32, (at.0 >> 32) as u32, size]);
-                *sent = *now;
+        if let Bound::Threed(constants) = state.bound() {
+            let now = constants.iter().flat_map(|stage| &stage.const_buffers);
+            let sent = sent.constants.iter_mut().flat_map(|stage| &mut stage.const_buffers);
+            for (index, (now, sent)) in now.zip(sent).enumerate() {
+                if now != sent {
+                    let ConstBufferInfo { address, size, enabled } = *now;
+                    let at = [address as u32, (address >> 32) as u32];
+                    words.extend([index as u32, enabled.into(), at[0], at[1], size]);
+                    *sent = *now;
+                }
             }
         }
         let constants = registers.end..words.len();
-        if let Some(tables) = state.root_tables {
+        if let Some(tables) = state.root_tables() {
             compare(tables.as_flattened(), sent.tables.as_flattened_mut(), words);
         }
         let differences = Differences {
@@ -317,10 +332,10 @@ impl Thread {
             registers,
             tables: constants.end..words.len(),
             constants,
-            has_tables: state.root_tables.is_some(),
-            is_threed: matches!(state.bound, Bound::Threed(_)),
-            dirty: std::mem::take(state.dirty),
-            number: state.number,
+            has_tables: state.root_tables().is_some(),
+            is_threed: matches!(state.bound(), Bound::Threed(_)),
+            dirty: state.take_dirty(),
+            number,
         };
         Command::Engine(differences, work)
     }
@@ -368,9 +383,10 @@ fn follow<'a>(mirrors: &'a mut Vec<Mirror>, it: &Differences, words: &[u32]) -> 
     let mirror = &mut mirrors[it.mirror];
     renew(&words[it.registers.clone()], &mut mirror.registers);
     for &[index, is_bound, low, high, size] in words[it.constants.clone()].as_chunks::<5>().0 {
-        let at = GpuVa(u64::from(high) << 32 | u64::from(low));
+        let address = u64::from(high) << 32 | u64::from(low);
         let index = index as usize;
-        mirror.constants[index / SLOTS][index % SLOTS] = (is_bound != 0).then_some((at, size));
+        mirror.constants[index / SLOTS].const_buffers[index % SLOTS] =
+            ConstBufferInfo { address, size, enabled: is_bound != 0 };
     }
     renew(&words[it.tables.clone()], mirror.tables.as_flattened_mut());
     mirror.dirty = mirror.dirty | it.dirty;
@@ -378,12 +394,13 @@ fn follow<'a>(mirrors: &'a mut Vec<Mirror>, it: &Differences, words: &[u32]) -> 
 }
 
 /// The launch at an address, as far as it is known now.
-fn upcoming(state: &State<'_>, at: u64, later: &Later) -> Option<qmd::Words> {
+fn upcoming(state: &State<'_>, at: u64, later: &Later) -> Option<Descriptor> {
     let mut bytes = [0; 256];
+    let physical = &state.gpu_memory.memory.physical;
     let (at, _) = state
         .translate(GpuVa(at))
-        .filter(|&(at, left)| left >= 256 && state.memory.physical.contains(at, 256))?;
-    state.memory.physical.copy_out(at, &mut bytes);
+        .filter(|&(at, left)| left >= 256 && physical.contains(at, 256))?;
+    physical.copy_out(at, &mut bytes);
     later.over(at, &mut bytes);
     let words = bytes.as_chunks::<4>().0;
     Some(std::array::from_fn(|index| u32::from_le_bytes(words[index])))
@@ -396,15 +413,14 @@ fn state<'a>(
     spaces: &'a BTreeMap<u32, Space>,
     memory: &'a Memory,
 ) -> State<'a> {
-    State {
+    let source = Source::Mirror {
         registers: &mirror.registers,
         dirty: &mut mirror.dirty,
         bound: if it.is_threed { Bound::Threed(&mirror.constants) } else { Bound::None },
         root_tables: it.has_tables.then_some(&*mirror.tables),
-        number: it.number,
-        space: spaces.get(&it.number),
-        memory,
-    }
+    };
+    let (number, space) = (it.number, spaces.get(&it.number));
+    State::new(source, GpuMemory { number, space, memory, caching: None })
 }
 
 impl Worker {
@@ -464,7 +480,8 @@ impl Worker {
             Command::ResetCounter(counter) => renderer.reset_counter(counter),
             Command::Release(number, payload) => {
                 let space = self.spaces.get(&number);
-                self.behind.release(renderer.as_mut(), &self.memory, space, &payload);
+                // That it goes nowhere is in the notes.
+                let _ = self.behind.release(renderer.as_mut(), &self.memory, space, &payload);
             }
             Command::Restore(address, launch) => {
                 self.behind.launches.states.insert(address, launch);
@@ -573,7 +590,9 @@ impl Worker {
                     } else if let Work::Signal(at, _) = work
                         && let Some(qmd) = upcoming(&state, *at, &ahead.later)
                     {
-                        state.bound = Bound::Compute(&qmd);
+                        if let Source::Mirror { bound, .. } = &mut state.source {
+                            *bound = Bound::Compute(&qmd);
+                        }
                         let launch = Dispatch { qmd: &qmd };
                         self.renderer.prepare(&state, Upcoming::Launch(&launch), &ahead.later);
                     }
@@ -593,7 +612,9 @@ enum Way {
 }
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
-pub struct Queue(Way, Arc<AtomicBool>);
+///
+/// One that is written after Lichii's rasterizer is always called directly, as in Lichii without its split thread.
+pub struct Queue(Way, Arc<AtomicBool>, bool);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
@@ -608,14 +629,326 @@ impl Queue {
     /// Calls the renderer on the thread that the front end is on.
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
-        Self(Way::Direct(renderer, Box::default()), Arc::default())
+        let is_rasterizer = renderer.is_rasterizer();
+        Self(Way::Direct(renderer, Box::default()), Arc::default(), is_rasterizer)
     }
 
-    /// Starts a thread for the renderer. It ends, with all work done, when this is dropped, but for [`Queue::ending`].
+    /// Starts a thread for the renderer, unless [`Renderer::is_rasterizer`] is true. It ends, with all work done, when this is
+    /// dropped, but for [`Queue::ending`].
     #[must_use]
     pub fn with_thread(renderer: Box<dyn Renderer>, physical: PhysicalMemory) -> Self {
+        if renderer.is_rasterizer() {
+            return Self::direct(renderer);
+        }
         let ending = Arc::<AtomicBool>::default();
-        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending)
+        Self(Way::Thread(Box::new(Thread::new(renderer, physical, ending.clone()))), ending, false)
+    }
+
+    /// [`Renderer::is_rasterizer`].
+    pub(crate) const fn is_rasterizer(&self) -> bool {
+        self.2
+    }
+
+    /// The renderer when it is called directly. One that has a thread is not a rasterizer, and what only those are asked has
+    /// the answer of the default bodies of [`Renderer`] then.
+    fn here(&mut self) -> Option<&mut dyn Renderer> {
+        match &mut self.0 {
+            Way::Direct(renderer, _) => Some(renderer.as_mut()),
+            Way::Thread(_) => None,
+        }
+    }
+
+    pub(crate) fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {
+        if let Some(renderer) = self.here() {
+            renderer.set_semaphores(semaphores);
+        }
+    }
+
+    pub(crate) fn initialize_channel(&mut self, id: i32, state: &mut State<'_>) {
+        if let Some(renderer) = self.here() {
+            renderer.initialize_channel(id, state);
+        }
+    }
+
+    pub(crate) fn bind_channel(&mut self, id: i32, state: &mut State<'_>) {
+        if let Some(renderer) = self.here() {
+            renderer.bind_channel(id, state);
+        }
+    }
+
+    pub(crate) fn release_channel(&mut self, id: i32) {
+        if let Some(renderer) = self.here() {
+            renderer.release_channel(id);
+        }
+    }
+
+    pub(crate) fn draw_texture(&mut self, state: &mut State<'_>) {
+        match self.here() {
+            Some(renderer) => renderer.draw_texture(state),
+            None => log::missing("DrawTexture"),
+        }
+    }
+
+    pub(crate) fn dispatch_compute(&mut self, state: &mut State<'_>, qmd: &Dispatch<'_>) -> bool {
+        self.here().is_some_and(|renderer| renderer.dispatch_compute(state, qmd))
+    }
+
+    pub(crate) fn reset_counter_type(&mut self, state: &mut State<'_>, query_type: QueryType) {
+        passed_on!(self, renderer => renderer.reset_counter_type(state, query_type), thread => {
+            if let Some(counter) = QueryKind::of(query_type) {
+                thread.push(Command::ResetCounter(counter));
+            }
+        });
+    }
+
+    pub(crate) fn query_report(&mut self, state: &mut State<'_>, query: &GpuQuery) {
+        if let Some(renderer) = self.here() {
+            renderer.query_report(state, query);
+        }
+    }
+
+    pub(crate) fn bind_graphics_uniform_buffer(
+        &mut self,
+        state: &mut State<'_>,
+        stage: usize,
+        index: u32,
+        gpu_addr: GPUVAddr,
+        size: u32,
+    ) {
+        if let Some(renderer) = self.here() {
+            renderer.bind_graphics_uniform_buffer(state, stage, index, gpu_addr, size);
+        }
+    }
+
+    pub(crate) fn disable_graphics_uniform_buffer(
+        &mut self,
+        state: &mut State<'_>,
+        stage: usize,
+        index: u32,
+    ) {
+        if let Some(renderer) = self.here() {
+            renderer.disable_graphics_uniform_buffer(state, stage, index);
+        }
+    }
+
+    pub(crate) fn signal_fence(&mut self, func: Call) {
+        passed_on!(self, renderer => renderer.signal_fence(func), thread => {
+            thread.push(Command::Fence(func));
+        });
+    }
+
+    pub(crate) fn signal_sync_point(&mut self, func: Call) {
+        passed_on!(self, renderer => renderer.signal_sync_point(func), thread => {
+            thread.push(Command::Fence(func));
+        });
+    }
+
+    pub(crate) fn signal_reference(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.signal_reference();
+        }
+    }
+
+    pub(crate) fn release_fences(&mut self, force: bool) {
+        passed_on!(self, renderer => renderer.release_fences(force), thread => {
+            thread.push(Command::Submit);
+            thread.send();
+        });
+    }
+
+    pub(crate) fn has_pending_fences(&self) -> bool {
+        match &self.0 {
+            Way::Direct(renderer, _) => renderer.has_pending_fences(),
+            Way::Thread(_) => false,
+        }
+    }
+
+    pub(crate) fn flush_commands(&mut self) {
+        passed_on!(self, renderer => renderer.flush_commands(), thread => {
+            thread.push(Command::Submit);
+            thread.send();
+        });
+    }
+
+    pub(crate) fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        match self.here() {
+            Some(renderer) => renderer.flush_region(addr, size, which),
+            None => self.flush(PAddr(addr), size),
+        }
+    }
+
+    pub(crate) fn flush_query_results(&mut self, addr: DAddr, size: u64) {
+        match self.here() {
+            Some(renderer) => renderer.flush_query_results(addr, size),
+            None => self.flush(PAddr(addr), size),
+        }
+    }
+
+    pub(crate) fn finish_read(&mut self, addr: DAddr, size: u64) {
+        if let Some(renderer) = self.here() {
+            renderer.finish_read(addr, size);
+        }
+    }
+
+    pub(crate) fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
+        match self.here() {
+            Some(renderer) => renderer.must_flush_region(addr, size, which),
+            None => self.newer().iter().any(|range| range.start < addr + size && addr < range.end),
+        }
+    }
+
+    pub(crate) fn may_be_gpu_written(&mut self, addr: DAddr, size: u64) -> bool {
+        self.here().is_none_or(|renderer| renderer.may_be_gpu_written(addr, size))
+    }
+
+    pub(crate) fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        match self.here() {
+            Some(renderer) => renderer.invalidate_region(addr, size, which),
+            None => self.invalidate(PAddr(addr), size),
+        }
+    }
+
+    pub(crate) fn prepare_region_write(&mut self, addr: DAddr, size: u64, which: CacheType) {
+        if let Some(renderer) = self.here() {
+            renderer.prepare_region_write(addr, size, which);
+        }
+    }
+
+    pub(crate) fn inner_invalidation(&mut self, sequences: &[(DAddr, usize)]) {
+        if let Some(renderer) = self.here() {
+            renderer.inner_invalidation(sequences);
+        }
+    }
+
+    pub(crate) fn invalidate_inline_data(&mut self, sequences: &[(DAddr, usize)]) {
+        if let Some(renderer) = self.here() {
+            renderer.invalidate_inline_data(sequences);
+        }
+    }
+
+    pub(crate) fn invalidate_gpu_cache(&mut self) {
+        match self.here() {
+            Some(renderer) => renderer.invalidate_gpu_cache(),
+            None => log::missing("InvalidateGPUCache"),
+        }
+    }
+
+    pub(crate) fn unmap_memory(&mut self, addr: DAddr, size: u64) {
+        if let Some(renderer) = self.here() {
+            renderer.unmap_memory(addr, size);
+        }
+    }
+
+    pub(crate) fn modify_gpu_memory(&mut self, as_id: usize, addr: GPUVAddr, size: u64) {
+        if let Some(renderer) = self.here() {
+            renderer.modify_gpu_memory(as_id, addr, size);
+        }
+    }
+
+    pub(crate) fn fragment_barrier(&mut self) {
+        passed_on!(self, renderer => renderer.fragment_barrier(), thread => {
+            thread.push(Command::WaitForIdle);
+        });
+    }
+
+    pub(crate) fn tiled_cache_barrier(&mut self) {
+        passed_on!(self, renderer => renderer.tiled_cache_barrier(), thread => {
+            thread.push(Command::WaitForIdle);
+        });
+    }
+
+    pub(crate) fn accelerate_conditional_rendering(&mut self, state: &mut State<'_>) -> bool {
+        self.here().is_some_and(|renderer| renderer.accelerate_conditional_rendering(state))
+    }
+
+    pub(crate) fn accelerate_surface_copy(
+        &mut self,
+        state: &mut State<'_>,
+        src: &Surface,
+        dst: &Surface,
+        config: &Config,
+    ) -> bool {
+        match self.here() {
+            Some(renderer) => renderer.accelerate_surface_copy(state, src, dst, config),
+            None => self.copy(state, Copy2d::Blit),
+        }
+    }
+
+    pub(crate) fn accelerate_inline_to_memory(
+        &mut self,
+        state: &mut State<'_>,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        if let Some(renderer) = self.here() {
+            renderer.accelerate_inline_to_memory(state, address, memory);
+        }
+    }
+
+    pub(crate) fn buffer_clear(
+        &mut self,
+        state: &mut State<'_>,
+        address: GPUVAddr,
+        amount: u64,
+        value: u32,
+    ) -> bool {
+        self.here().is_some_and(|renderer| renderer.buffer_clear(state, address, amount, value))
+    }
+
+    pub(crate) fn buffer_copy(
+        &mut self,
+        state: &mut State<'_>,
+        src: GPUVAddr,
+        dst: GPUVAddr,
+        amount: u64,
+    ) -> bool {
+        self.here().is_some_and(|renderer| renderer.buffer_copy(state, src, dst, amount))
+    }
+
+    pub(crate) fn image_to_buffer(
+        &mut self,
+        state: &mut State<'_>,
+        copy_info: &ImageCopy,
+        src: &ImageOperand,
+        dst: &BufferOperand,
+    ) -> bool {
+        self.here().is_some_and(|renderer| renderer.image_to_buffer(state, copy_info, src, dst))
+    }
+
+    pub(crate) fn buffer_to_image(
+        &mut self,
+        state: &mut State<'_>,
+        copy_info: &ImageCopy,
+        src: &BufferOperand,
+        dst: &ImageOperand,
+    ) -> bool {
+        self.here().is_some_and(|renderer| renderer.buffer_to_image(state, copy_info, src, dst))
+    }
+
+    pub(crate) fn uses_maxwell_gob_layout(
+        &mut self,
+        state: &mut State<'_>,
+        address: GPUVAddr,
+        size: usize,
+    ) -> bool {
+        self.here().is_some_and(|it| it.uses_maxwell_gob_layout(state, address, size as u64))
+    }
+
+    pub(crate) fn mark_native_layout(
+        &mut self,
+        state: &mut State<'_>,
+        address: GPUVAddr,
+        size: usize,
+    ) {
+        if let Some(renderer) = self.here() {
+            renderer.mark_native_layout(state, address, size as u64);
+        }
+    }
+
+    pub(crate) fn nx2_note_inline_qmd_grid(&mut self, device_addr: DAddr, x: u32, y: u32, z: u32) {
+        if let Some(renderer) = self.here() {
+            renderer.nx2_note_inline_qmd_grid(device_addr, x, y, z);
+        }
     }
 
     /// Set by whoever turns the console off: what is not drawn yet is left out then.
@@ -633,9 +966,12 @@ impl Queue {
         });
     }
 
-    pub(crate) fn clear(&mut self, state: &mut State<'_>, clear: &Clear) {
-        passed_on!(self, renderer => renderer.clear(state, clear), thread => {
-            let command = thread.engine(state, Work::Clear(*clear));
+    /// `Clear`. What is cleared is in the registers.
+    pub(crate) fn clear(&mut self, state: &mut State<'_>, layers: u32) {
+        let flags = state.registers()[crate::engines::maxwell_3d::reg_index::CLEAR_SURFACE];
+        let clear = Clear { flags, layers };
+        passed_on!(self, renderer => renderer.clear(state, &clear), thread => {
+            let command = thread.engine(state, Work::Clear(clear));
             thread.push(command);
         });
     }
@@ -652,7 +988,7 @@ impl Queue {
     }
 
     /// Puts a launch of a recording's snapshot back.
-    pub(crate) fn restore(&mut self, at: u64, launch: qmd::State) {
+    pub(crate) fn restore(&mut self, at: u64, launch: native_qmd::State) {
         match &mut self.0 {
             Way::Direct(_, behind) => _ = behind.launches.states.insert(at, launch),
             Way::Thread(thread) => thread.push(Command::Restore(at, launch)),
@@ -668,7 +1004,8 @@ impl Queue {
     ) {
         match &mut self.0 {
             Way::Direct(renderer, behind) => {
-                behind.release(renderer.as_mut(), memory, space, &payload);
+                // That it goes nowhere is in the notes.
+                let _ = behind.release(renderer.as_mut(), memory, space, &payload);
             }
             Way::Thread(thread) => {
                 thread.follow_both(memory, number, space);
@@ -704,12 +1041,6 @@ impl Queue {
     pub(crate) fn query(&mut self, query: &Query) {
         passed_on!(self, renderer => renderer.query(query), thread => {
             thread.push(Command::Query(*query));
-        });
-    }
-
-    pub(crate) fn reset_counter(&mut self, counter: QueryKind) {
-        passed_on!(self, renderer => renderer.reset_counter(counter), thread => {
-            thread.push(Command::ResetCounter(counter));
         });
     }
 
@@ -799,7 +1130,9 @@ mod tests {
     use nx2_types::PAGE_SIZE;
 
     use super::*;
+    use crate::engines::maxwell_3d::reg_index;
     use crate::renderer::ShaderStage;
+    use crate::state::GROUPS;
 
     const STAGES: [ShaderStage; 4] =
         [ShaderStage::Vertex, ShaderStage::Geometry, ShaderStage::Fragment, ShaderStage::Compute];
@@ -823,7 +1156,7 @@ mod tests {
         state.registers().iter().for_each(|&word| add(word.into()));
         for stage in STAGES {
             for slot in 0..SLOTS as u32 {
-                let (at, size) = state.constant_buffer(stage, slot).unwrap_or_default();
+                let (at, size) = state.constant_buffer(stage, slot).unwrap_or((GpuVa(0), 0));
                 add(at.0 << 20 ^ u64::from(size));
             }
         }
@@ -984,7 +1317,7 @@ mod tests {
         let physical = PhysicalMemory::new(1 << 20);
         let mut words = Random(5);
         for launch in 0..(1 << 20) / 256 {
-            let mut qmd: qmd::Words = std::array::from_fn(|_| words.next(1 << 32) as u32);
+            let mut qmd: Descriptor = std::array::from_fn(|_| words.next(1 << 32) as u32);
             (qmd[18], qmd[4]) = (qmd[18] & !0xff | 0x30, (words.next(2) as u32) << 14);
             if words.next(3) != 0 {
                 qmd[16] = 0;
@@ -1006,7 +1339,7 @@ mod tests {
         let mut engines: Vec<_> = (0..4)
             .map(|index| Engine {
                 registers: vec![0; METHODS],
-                constants: Box::new([[None; SLOTS]; GROUPS]),
+                constants: Box::default(),
                 tables: (index == 1).then(|| Box::new([[0; 64]; 8])),
                 dirty: Dirty::ALL,
             })
@@ -1020,10 +1353,10 @@ mod tests {
                 engine.dirty = engine.dirty | Dirty(1 << random.next(10));
             }
             if random.next(3) == 0 {
-                let bound = (GpuVa(random.next(1 << 40)), random.next(0x1_0000) as u32);
+                let (address, size) = (random.next(1 << 40), random.next(0x1_0000) as u32);
                 let place = [random.next(GROUPS as u64), random.next(SLOTS as u64)];
-                engine.constants[place[0] as usize][place[1] as usize] =
-                    (random.next(4) != 0).then_some(bound);
+                engine.constants[place[0] as usize].const_buffers[place[1] as usize] =
+                    ConstBufferInfo { address, size, enabled: random.next(4) != 0 };
             }
             if random.next(4) == 0 {
                 let table = engine.tables.get_or_insert_with(|| Box::new([[0; 64]; 8]));
@@ -1053,15 +1386,19 @@ mod tests {
                 }
             }
             let is_compute = random.next(4) == 0;
-            let mut state = State {
+            // What a clear takes. The queue reads it out of the registers.
+            engine.registers[reg_index::CLEAR_SURFACE] = step;
+            let source = Source::Mirror {
                 registers: &engine.registers,
                 dirty: &mut engine.dirty,
                 bound: if is_compute { Bound::None } else { Bound::Threed(&engine.constants) },
                 root_tables: engine.tables.as_deref(),
-                number: number as u32,
-                space: (number != 2 || step % 2 == 0).then_some(&spaces[number]),
-                memory: &memory,
             };
+            let space = (number != 2 || step % 2 == 0).then_some(&spaces[number]);
+            let mut state = State::new(
+                source,
+                GpuMemory { number: number as u32, space, memory: &memory, caching: None },
+            );
             let at = PAddr(random.next(1 << 12));
             match random.next(20) {
                 _ if is_compute => {
@@ -1077,9 +1414,9 @@ mod tests {
                             .then(|| (random.next(8) as u32, step % 2 == 0)),
                         who: "a test",
                     };
-                    queue.release(&memory, (number as u32, state.space), payload);
+                    queue.release(&memory, (number as u32, space), payload);
                 }
-                0 => queue.clear(&mut state, &Clear { flags: step, layers: 1 }),
+                0 => queue.clear(&mut state, 1),
                 1 => answers.push(format!("{}", queue.copy(&mut state, Copy2d::Blit))),
                 2 => {
                     let mut out = [9; 5];
@@ -1090,7 +1427,7 @@ mod tests {
                 4 => queue.invalidate(at, 9),
                 5 => queue.inline_write(at, &step.to_le_bytes()[..random.next(5) as usize]),
                 6 => queue.wait_for_idle(),
-                7 => queue.reset_counter(QueryKind::SamplesPassed),
+                7 => queue.reset_counter_type(&mut state, QueryType::ZPassPixelCount64),
                 8 => {
                     let (done, wait) = channel();
                     queue.fence(Box::new(move || done.send(step).unwrap()));
@@ -1152,23 +1489,22 @@ mod tests {
         };
         let mut queue = Queue::with_thread(Box::new(looks), physical.clone());
         let memory = Memory { physical, device: None };
-        let (registers, constants) = (vec![0; METHODS], Box::new([[None; SLOTS]; GROUPS]));
+        let (registers, constants) = (vec![0; METHODS], Box::<Constants>::default());
         let mut dirty = Dirty::ALL;
-        let mut state = State {
+        let source = Source::Mirror {
             registers: &registers,
             dirty: &mut dirty,
             bound: Bound::Threed(&constants),
             root_tables: None,
-            number: 0,
-            space: None,
-            memory: &memory,
         };
-        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        let gpu_memory = GpuMemory { number: 0, space: None, memory: &memory, caching: None };
+        let mut state = State::new(source, gpu_memory);
+        queue.clear(&mut state, 1);
         queue.flush(PAddr(0), 1);
         let before = seen.lock().unwrap().len();
         assert!(before >= 2);
         queue.ending().store(true, Ordering::Relaxed);
-        queue.clear(&mut state, &Clear { flags: 1, layers: 1 });
+        queue.clear(&mut state, 1);
         assert!(queue.copy(&mut state, Copy2d::Blit));
         drop(queue);
         let seen = seen.lock().unwrap();

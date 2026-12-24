@@ -292,18 +292,19 @@ const fn is_method_executable(method: usize) -> bool {
             | LOAD_MME_INSTRUCTION
             | LOAD_MME_START_ADDRESS
             | FALCON_4
-            | CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END
-            | reg_index::TOPOLOGY_OVERRIDE
-            | reg_index::CLEAR_SURFACE
-            | REPORT_SEMAPHORE_QUERY
-            | RENDER_ENABLE_MODE
-            | reg_index::CLEAR_REPORT_VALUE
-            | reg_index::SYNC_INFO
-            | reg_index::LAUNCH_DMA
-            | reg_index::INLINE_DATA
-            | reg_index::FRAGMENT_BARRIER
-            | reg_index::INVALIDATE_TEXTURE_DATA_CACHE
-            | reg_index::TILED_CACHE_BARRIER
+            | CONST_BUFFER_DATA
+            ..=CONST_BUFFER_DATA_END
+                | reg_index::TOPOLOGY_OVERRIDE
+                | reg_index::CLEAR_SURFACE
+                | REPORT_SEMAPHORE_QUERY
+                | RENDER_ENABLE_MODE
+                | reg_index::CLEAR_REPORT_VALUE
+                | reg_index::SYNC_INFO
+                | reg_index::LAUNCH_DMA
+                | reg_index::INLINE_DATA
+                | reg_index::FRAGMENT_BARRIER
+                | reg_index::INVALIDATE_TEXTURE_DATA_CACHE
+                | reg_index::TILED_CACHE_BARRIER
     )
 }
 
@@ -469,7 +470,7 @@ impl Context<'_> {
             reg_index::WAIT_FOR_IDLE => self.wait_for_idle(),
             reg_index::SHADOW_RAM_CONTROL => {
                 maxwell_3d.shadow_state.reg_array_mut()[method] = nonshadow_argument;
-            },
+            }
             LOAD_MME_INSTRUCTION_PTR => self.shared.macros[0].clear_code(argument),
             LOAD_MME_INSTRUCTION => self.shared.add_code(0, argument),
             LOAD_MME_START_ADDRESS => {
@@ -495,14 +496,14 @@ impl Context<'_> {
             }
             reg_index::INLINE_DATA => self.upload_process_data(class, argument, is_last_call),
             reg_index::FRAGMENT_BARRIER => {
-                self.render(class, |renderer, state| renderer.fragment_barrier(state));
+                self.render(class, |renderer, _| renderer.fragment_barrier());
             }
             reg_index::INVALIDATE_TEXTURE_DATA_CACHE => {
-                self.render(class, |renderer, state| renderer.invalidate_gpu_cache(state));
+                self.render(class, |renderer, _| renderer.invalidate_gpu_cache());
                 self.wait_for_idle();
             }
             reg_index::TILED_CACHE_BARRIER => {
-                self.render(class, |renderer, state| renderer.tiled_cache_barrier(state));
+                self.render(class, |renderer, _| renderer.tiled_cache_barrier());
             }
             _ => match bind_group(method) {
                 Some(stage) => self.process_cb_bind(stage),
@@ -527,23 +528,11 @@ impl Context<'_> {
                 if query.short_query() != 0 {
                     flags |= QueryPropertiesFlags::IsAFence;
                 }
-                self.query(
-                    Class::Threed,
-                    sequence_address,
-                    query_type,
-                    flags,
-                    payload,
-                    subreport,
-                );
+                self.query(Class::Threed, sequence_address, query_type, flags, payload, subreport);
             }
-            report_semaphore::Operation::ReportOnly => self.query(
-                Class::Threed,
-                sequence_address,
-                query_type,
-                flags,
-                payload,
-                subreport,
-            ),
+            report_semaphore::Operation::ReportOnly => {
+                self.query(Class::Threed, sequence_address, query_type, flags, payload, subreport)
+            }
             // TODO(Blinkhawk): Under Acquire, the GPU waits for the CPU to write a value that
             // matches the current payload.
             other => self.shared.unknown(format!("3D query operation {}", other.0)),
@@ -666,8 +655,7 @@ impl Context<'_> {
         }
         // Don't allow writing past the end of the buffer.
         let room = size.saturating_sub(offset) as usize / 4;
-        let bytes: Vec<u8> =
-            words.iter().take(room).flat_map(|word| word.to_le_bytes()).collect();
+        let bytes: Vec<u8> = words.iter().take(room).flat_map(|word| word.to_le_bytes()).collect();
         if !bytes.is_empty() {
             let address = const_buffer.address() + u64::from(offset);
             self.write_block_cached(address, &bytes, Order::List, "a constant");

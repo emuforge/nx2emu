@@ -4,7 +4,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#![allow(missing_docs, non_upper_case_globals, clippy::manual_range_contains, reason = "the names and the shape are those of the C++ file")]
+#![allow(
+    missing_docs,
+    non_upper_case_globals,
+    clippy::manual_range_contains,
+    reason = "the names and the shape are those of the C++ file"
+)]
 
 /// `Maxwell3D::Regs::NUM_REGS`.
 pub const NUM_REGS: usize = 0xE00;
@@ -116,13 +121,7 @@ pub fn fill_block(table: &mut Table, begin: usize, num: usize, dirty_index: u8) 
 }
 
 /// `FillBlock` over both tables.
-pub fn fill_block_tables(
-    tables: &mut Tables,
-    begin: usize,
-    num: usize,
-    index_a: u8,
-    index_b: u8,
-) {
+pub fn fill_block_tables(tables: &mut Tables, begin: usize, num: usize, index_a: u8, index_b: u8) {
     fill_block(&mut tables[0], begin, num, index_a);
     fill_block(&mut tables[1], begin, num, index_b);
 }

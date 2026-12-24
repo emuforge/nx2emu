@@ -1966,8 +1966,7 @@ impl VTGWarpWatermarks {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
-pub struct SampleMask {
-}
+pub struct SampleMask {}
 pub mod sample_mask {
     use super::*;
     #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -2594,8 +2593,7 @@ pub struct IteratedBlendConstants {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 #[repr(C)]
-pub struct UserClip {
-}
+pub struct UserClip {}
 pub mod user_clip {
     use super::*;
     #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -2662,7 +2660,9 @@ pub mod user_clip {
     }
     pub mod op {
         use super::*;
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable)]
+        #[derive(
+            Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable,
+        )]
         #[repr(transparent)]
         pub struct ClipOrCull(pub u32);
         impl ClipOrCull {
@@ -4927,7 +4927,10 @@ impl VertexAttribute {
             Size::Size_R32_G32 | Size::Size_R16_G16 | Size::Size_R8_G8 | Size::Size_G8_R8 => 2,
             Size::Size_R32 | Size::Size_R16 | Size::Size_R8 | Size::Size_A8 => 1,
             _ => {
-                crate::log::error(format_args!("VertexAttribute::ComponentCount: size {:?}", self.size()));
+                crate::log::error(format_args!(
+                    "VertexAttribute::ComponentCount: size {:?}",
+                    self.size()
+                ));
                 1
             }
         }
@@ -4950,7 +4953,10 @@ impl VertexAttribute {
             Size::Size_R8_G8 | Size::Size_G8_R8 | Size::Size_R16 => 2,
             Size::Size_R8 | Size::Size_A8 => 1,
             _ => {
-                crate::log::error(format_args!("VertexAttribute::SizeInBytes: size {:?}", self.size()));
+                crate::log::error(format_args!(
+                    "VertexAttribute::SizeInBytes: size {:?}",
+                    self.size()
+                ));
                 1
             }
         }
