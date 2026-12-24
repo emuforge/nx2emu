@@ -236,7 +236,15 @@ impl Lift {
     }
 
     pub(super) fn sum_rounded(&mut self, a: Value, b: Value, to: Rounding, flush: bool) -> Value {
-        if to == Rounding::Even {
+        // Nothing is lost with a zero. Down, only what is no zero or -0 plus 0 differs in its sign from the nearest.
+        let is = |value: Value, number: u32| self.program.op(value) == Op::Const(number);
+        let (zero, minus) = (is(a, 0) || is(b, 0), is(a, SIGN) || is(b, SIGN));
+        if to == Rounding::Down && zero {
+            let other = if is(b, 0) { a } else { b };
+            return self.with(Op::FloatAdd { flush }, other, SIGN);
+        }
+        let exact = to != Rounding::Down && (zero || minus);
+        if to == Rounding::Even || exact {
             return self.emit(Op::FloatAdd { flush }, &[a, b]);
         }
         let (a, b) = (self.flushed(a, flush), self.flushed(b, flush));
