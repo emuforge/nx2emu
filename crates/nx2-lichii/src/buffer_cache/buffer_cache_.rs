@@ -796,6 +796,22 @@ impl BufferCache {
         G_READ_DOWNLOADS.fetch_add(1, Ordering::Release);
     }
 
+    /// The tick of the newest read download over the range: those before it are written first. None is left out but the
+    /// unfinished ones where only finished ones count.
+    pub fn read_download_tick(
+        &self,
+        runtime: &Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> Option<u64> {
+        let finished_only = T_FINISHED_READS_ONLY.get();
+        let download = self.read_downloads.iter().rfind(|download| {
+            download.write_ranges.intersects(device_addr, size)
+                && (!finished_only || runtime.is_free(download.tick))
+        })?;
+        Some(download.tick)
+    }
+
     /// Writes the `download_memory_for_read` copies over [device_addr, device_addr + size), and
     /// those submitted before them, to guest memory, waiting for the host GPU if it must. Returns
     /// how long it waited for the host GPU (at least 1 ns if it did), or nothing when no download
@@ -806,17 +822,7 @@ impl BufferCache {
         device_addr: DAddr,
         size: u64,
     ) -> Option<u64> {
-        // The newest one over the range: those before it are written first.
-        let finished_only = T_FINISHED_READS_ONLY.get();
-        let tick = self
-            .read_downloads
-            .iter()
-            .filter(|download| {
-                download.write_ranges.intersects(device_addr, size)
-                    && (!finished_only || runtime.is_free(download.tick))
-            })
-            .next_back()?
-            .tick;
+        let tick = self.read_download_tick(runtime, device_addr, size)?;
         let mut waited = 0;
         if !runtime.is_free(tick) {
             let wait_start = Instant::now();
@@ -1020,7 +1026,7 @@ impl BufferCache {
 impl BufferCache {
     /// Writes the read downloads up to `tick` to guest memory, oldest first (the host GPU past
     /// `tick`).
-    fn write_read_downloads(&mut self, _runtime: &mut Runtime<'_>, tick: u64) {
+    pub fn write_read_downloads(&mut self, _runtime: &mut Runtime<'_>, tick: u64) {
         let completed =
             self.read_downloads.iter().take_while(|download| download.tick <= tick).count();
         // Drop bytes from earlier completed downloads that a later completed download in the same

@@ -4419,6 +4419,20 @@ impl RasterizerVulkan {
         self.flush_queries(addr, size);
     }
 
+    /// What [`Self::finish_read`] of the range would wait for, submitted. The caller can wait for it without the renderer.
+    pub fn submit_read(&mut self, addr: DAddr, size: u64) -> Option<u64> {
+        let tick = buffers!(self, read_download_tick(addr, size))?;
+        if !self.scheduler.is_submitted(tick) {
+            self.scheduler.flush(&mut self.state_tracker);
+        }
+        Some(tick)
+    }
+
+    /// The rest of [`Self::finish_read`], for the reads up to `tick`, which the card has done.
+    pub fn land_reads(&mut self, tick: u64) {
+        buffers!(self, write_read_downloads(tick));
+    }
+
     pub fn finish_read(&mut self, addr: DAddr, size: u64) {
         buffers!(self, finish_read_downloads(addr, size));
     }

@@ -368,11 +368,13 @@ impl Inner {
 struct Reader(Weak<Mutex<Inner>>);
 
 impl ReadBack for Reader {
-    /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. The GPU thread flushes
-    /// there and the reading thread waits for the downloads: here the reading thread does both, with the renderer's lock.
+    /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. In Lichii the GPU thread
+    /// submits the downloads and goes on, and the reading thread waits for them. Here the reading thread does both, and has
+    /// the renderer's lock for the first only.
     fn read_back(&self, page: PAddr) {
-        let Some(inner) = self.0.upgrade() else { return };
-        let mut inner = lock(&inner);
+        let Some(renderer) = self.0.upgrade() else { return };
+        let mut last = None;
+        let mut inner = lock(&renderer);
         let rasterizer = &mut inner.renderer.rasterizer;
         rasterizer.note_cpu_writes();
         let device_memory = Arc::clone(&rasterizer.device_memory);
@@ -388,8 +390,14 @@ impl ReadBack for Reader {
                 rasterizer.invalidate_gpu_cache();
                 rasterizer.flush_region_for_read(area.start_address, size);
             }
-            rasterizer.finish_read(area.start_address, size);
+            last = last.max(rasterizer.submit_read(area.start_address, size));
         });
+        if let Some(tick) = last {
+            let card = Arc::clone(rasterizer.scheduler.get_master_semaphore());
+            drop(inner);
+            card.wait(tick);
+            lock(&renderer).renderer.rasterizer.land_reads(tick);
+        }
     }
 }
 
