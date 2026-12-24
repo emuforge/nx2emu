@@ -18,10 +18,11 @@ use nx2_types::PAGE_SIZE;
 use nx2_cpu::ThreadContext;
 
 use crate::Counts;
+use crate::core::Core;
 use crate::trace::Trace;
 use crate::translate::{
     self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC,
-    WORD_BUDGET, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_SPACE, WORD_STACK,
+    WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_STACK,
     WORD_VERSIONS, WORDS,
 };
 
@@ -87,11 +88,11 @@ impl Table {
         &self.entries[WORD_MXCSR]
     }
 
-    /// What atomic accesses are done with. The address space has to be there while the core is inside.
-    pub fn atomic(&self, function: Atomic, space: &AddressSpace) {
+    /// What atomic accesses are done with. The core stays where it is while it is inside.
+    pub fn atomic(&self, function: Atomic, core: &Core) {
         self.entries[WORD_ATOMIC].store(function as usize as u64, Relaxed);
-        self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
-        self.entries[WORD_VERSIONS].store(space.versions().as_ptr() as u64, Relaxed);
+        self.entries[WORD_CORE].store(&raw const *core as u64, Relaxed);
+        self.entries[WORD_VERSIONS].store(core.space.versions().as_ptr() as u64, Relaxed);
     }
 
     /// What the interpreter's arithmetic is done with. The counts have to be there while the core is inside.

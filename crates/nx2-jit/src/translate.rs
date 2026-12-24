@@ -12,9 +12,9 @@ pub use integer::structure_size;
 use std::mem::offset_of;
 
 use nx2_cpu::{Op, ThreadContext, decode};
-use nx2_mem::AddressSpace;
 
 use crate::Counts;
+use crate::core::Core;
 use crate::fault::Stopped;
 use crate::trace::{Step, Trace, jump, reads_flags, writes_flags};
 
@@ -31,8 +31,8 @@ pub const WORD_BUDGET: usize = 0;
 pub const WORD_STACK: usize = 1;
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = 2;
-/// What an atomic access is done with: the address space, and a function, which is an [`Atomic`].
-pub const WORD_SPACE: usize = 4;
+/// What an atomic access is done with: the core, and a function, which is an [`Atomic`].
+pub const WORD_CORE: usize = 4;
 pub const WORD_ATOMIC: usize = 5;
 /// The versions of [`nx2_mem::Version`].
 pub const WORD_VERSIONS: usize = 6;
@@ -88,8 +88,7 @@ pub const EXIT_LATE: u64 = 5;
 pub const EXIT_ATOMIC: u64 = 6;
 
 /// Does an instruction, whose operation has a number in [`ATOMIC`]. It gives 0 when it was done.
-pub type Atomic =
-    unsafe extern "C" fn(t: *mut ThreadContext, space: *const AddressSpace, u32, usize) -> u32;
+pub type Atomic = unsafe extern "C" fn(t: *mut ThreadContext, *const Core, u32, usize) -> u32;
 pub const ATOMIC: [Op; 7] =
     [Op::Ldxr, Op::Ldxp, Op::Stxr, Op::Stxp, Op::Cas, Op::Casp, Op::AtomicOp];
 
@@ -555,7 +554,7 @@ pub fn shared() -> Shared {
         start
     };
     let outside = calls(WORD_ARITHMETIC, WORD_COUNTS);
-    let atomic = calls(WORD_ATOMIC, WORD_SPACE);
+    let atomic = calls(WORD_ATOMIC, WORD_CORE);
     // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
     let look_up = code.len();
     code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);

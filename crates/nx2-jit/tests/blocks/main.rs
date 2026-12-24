@@ -150,6 +150,54 @@ fn atomic_accesses_are_as_in_the_interpreter() {
     }
 }
 
+/// LD1 to LD4 and ST1 to ST4 of whole registers and of elements, with registers that go on behind V31, and loads that end
+/// behind the last page.
+#[test]
+fn structures_are_as_in_the_interpreter() {
+    let mut words = Vec::new();
+    for q in 0..2 {
+        for load in 0..2 {
+            for low in 0..64 {
+                // The kind and the size, and for elements the kind with its number: x0 is the base, V30 the first one.
+                words.push(0x0c00_001e | q << 30 | load << 22 | low << 10);
+                words.push(0x0c9f_001e | q << 30 | load << 22 | low << 10);
+                for two in 0..2 {
+                    words.push(0x0d00_001e | q << 30 | load << 22 | two << 21 | low << 10);
+                    words.push(0x0d82_001e | q << 30 | load << 22 | two << 21 | low << 10);
+                }
+            }
+        }
+    }
+    let run = |cpu: &mut dyn Cpu, space: &AddressSpace, x0: u64| {
+        for n in 0..0x1000 {
+            space.memory().write(PAddr(0x1000 + n), (n * 7 + n / 256) as u8);
+        }
+        let mut t = at(CODE);
+        (t.x[0], t.x[2]) = (x0, 0x123);
+        (0..32).for_each(|n| t.v[n] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10 * (n as u128 + 1));
+        let exit = cpu.run(&mut t, 10);
+        let memory: Vec<u8> = (0..0x1000).map(|n| space.memory().read(PAddr(0x1000 + n))).collect();
+        (exit, t.pc, t.x, t.v, memory)
+    };
+    let mut known = 0;
+    let jit = jit();
+    for &word in words.iter().filter(|&&word| nx2_cpu::decode(word).is_some()) {
+        let space = space_with(&[word, 0xd420_0000]);
+        let mut interpreter = Interpreter::new(space.clone(), Arc::new(Still));
+        let mut core = jit.core(&space, Arc::new(Still));
+        for x0 in [DATA, DATA + 0x33, DATA + 0xffb] {
+            // What a store leaves in the page when the next one faults is open.
+            if x0 == DATA + 0xffb && word >> 22 & 1 == 0 {
+                continue;
+            }
+            let expected = run(&mut interpreter, &space, x0);
+            known += usize::from(expected.0 == Exit::Breakpoint(0));
+            assert_eq!(run(&mut *core, &space, x0), expected, "{word:08x} at {x0:x}");
+        }
+    }
+    assert!(known > 1000, "only {known} of them exist");
+}
+
 /// A function that calls itself 300 times, one that returns to another place, and calls that never return.
 #[test]
 fn returns_go_where_the_program_says() {

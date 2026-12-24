@@ -65,13 +65,14 @@ unsafe extern "C" fn outside(t: *mut ThreadContext, counts: *const Counts, op: u
 /// An [`Atomic`](crate::translate::Atomic).
 unsafe extern "C" fn atomic(
     t: *mut ThreadContext,
-    space: *const AddressSpace,
+    core: *const Core,
     word: u32,
     kind: usize,
 ) -> u32 {
     // SAFETY: generated code gives what it got from `run_code`, which has both while the code runs.
-    let (t, space) = unsafe { (&mut *t, &*space) };
-    atomic_access(space, t, ATOMIC[kind], word).is_err().into()
+    let (t, core) = unsafe { (&mut *t, &*core) };
+    core.counts.interpreted[ATOMIC[kind] as usize].fetch_add(1, Relaxed);
+    atomic_access(&core.space, t, ATOMIC[kind], word).is_err().into()
 }
 
 /// How generated code came back.
@@ -135,7 +136,7 @@ impl Core {
         self.table.budget().store(given, Relaxed);
         self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);
-        self.table.atomic(atomic, &self.space);
+        self.table.atomic(atomic, self);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code =
             found.unwrap_or_else(|| self.cache.block(&self.table, pc, link, || self.trace(pc)));

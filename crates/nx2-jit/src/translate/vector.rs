@@ -160,7 +160,7 @@ impl Block {
     }
 
     /// The host's register for Vn, whose value is there when `load` is set.
-    fn hold_vector(&mut self, guest: u32, load: bool) -> Reg {
+    pub(super) fn hold_vector(&mut self, guest: u32, load: bool) -> Reg {
         let same = |held: &HeldVector| held.guest == guest;
         let found = VECTORS
             .into_iter()
@@ -191,7 +191,7 @@ impl Block {
     }
 
     /// The host's `reg` is Vn from now on, with zeros above `size` bytes.
-    fn is_now(&mut self, reg: Reg, guest: u32, size: u32) {
+    pub(super) fn is_now(&mut self, reg: Reg, guest: u32, size: u32) {
         self.used.vectors.1 |= 1 << guest;
         self.held.vectors[reg as usize] =
             Some(HeldVector { guest, changed: true, used: self.now + 1, size });
@@ -232,7 +232,7 @@ impl Block {
     }
 
     /// An SSE instruction of the map 0x0f3a.
-    fn sse_3a(&mut self, wide: bool, opcode: u8, reg: Reg, rm: Reg, number: u32) {
+    pub(super) fn sse_3a(&mut self, wide: bool, opcode: u8, reg: Reg, rm: Reg, number: u32) {
         self.byte(0x66);
         let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3) << 2 | rm >> 3;
         self.code.extend((rex != 0x40).then_some(rex));
@@ -378,7 +378,7 @@ impl Block {
     }
 
     /// An AVX instruction with a register of its own for the result. A number alone has the rest of its register from `a`.
-    fn three(&mut self, prefix: u8, opcode: u8, to: Reg, a: Reg, b: Reg) {
+    pub(super) fn three(&mut self, prefix: u8, opcode: u8, to: Reg, a: Reg, b: Reg) {
         let prefix = match prefix {
             0x66 => 1,
             0xf3 => 2,
