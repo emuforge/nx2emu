@@ -117,13 +117,13 @@ struct Store {
 
 /// Records the reads translation makes through it, forwarding everything to `inner`.
 pub struct Recorder<'a> {
-    inner: &'a mut dyn Environment,
+    inner: &'a mut (dyn Environment + Send),
     reads: Vec<Read>,
     logged: HashSet<(ReadKind, u32, u32, u32)>,
 }
 
 impl<'a> Recorder<'a> {
-    pub fn new(inner: &'a mut dyn Environment) -> Self {
+    pub fn new(inner: &'a mut (dyn Environment + Send)) -> Self {
         Self { inner, reads: Vec::new(), logged: HashSet::new() }
     }
 
