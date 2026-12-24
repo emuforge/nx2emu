@@ -753,3 +753,38 @@ fn an_image_that_has_little_memory_takes_little_on_the_card() {
         }
     });
 }
+
+#[test]
+fn vertices_can_be_in_several_pieces_of_memory() {
+    // The first three corners are in one piece, the last is in another, and behind it is nothing.
+    const FAR: u64 = 0x4000_0000;
+    const PLACES: [u64; 2] = [0x30_0000, 0x34_0000];
+    let draw = Draw {
+        kind: DrawKind::Array { first: 0, count: 4 },
+        topology: 7,
+        first_instance: 0,
+        instances: 1,
+        inline_indices: &[],
+    };
+    each_card(&[], |bench| {
+        let mut state = drawing(&bench.guest);
+        state.1 = vec![[FAR, PLACES[0], 48], [FAR + 48, PLACES[1], 0x1000]];
+        state.set(0x1c04, ((VA + FAR) >> 32) as u32).set(0x1c08, (VA + FAR) as u32);
+        let colour = [255, 0, 0, 255];
+        bench.guest.copy_in(PAddr(CONSTANTS + 0x10), &bytes_of(&[1.0, 0.0, 0.0, 1.0]));
+        for size in [16, 32, 48] {
+            let bytes = bytes_of(&corners([0, 0, size, size], 0.0).concat());
+            // The second time and later, it is written as a command would, between draws.
+            bench.renderer.inline_write(PAddr(PLACES[0]), &bytes[..48]);
+            bench.renderer.inline_write(PAddr(PLACES[1]), &bytes[48..]);
+            bench.renderer.draw(&mut state, &draw);
+        }
+        let seen = bench.target(COLOURS, 0, COLOUR);
+        for (at, pixel) in seen.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (at as u32 % SIZE[0], at as u32 / SIZE[0]);
+            let expected = if x < 48 && y < 48 { colour } else { [0; 4] };
+            assert_eq!(*pixel, expected, "{x}, {y}: {:?}", bench.renderer.report());
+        }
+        assert!(bench.renderer.report().left_out.is_empty());
+    });
+}

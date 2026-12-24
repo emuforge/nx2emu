@@ -30,6 +30,7 @@ mod tiles;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,8 @@ pub struct Report {
     pub left_out: BTreeMap<String, u64>,
     /// What programs named that is not there, and saw as zeros.
     pub empty: BTreeMap<String, u64>,
+    /// How often an image was loaded from guest memory, by the image.
+    pub loaded: BTreeMap<String, u64>,
     /// How often an image went to guest memory because something else reads its bytes, by the image.
     pub stored: BTreeMap<String, u64>,
     /// Images that were dropped to have room for others.
@@ -271,6 +274,12 @@ impl VulkanRenderer {
         lock(&self.inner).telling = each.map(|each| Telling { uses: Vec::new(), each });
     }
 
+    /// Writes each program that is translated from now on to a folder: `N.bin` as the console has it, from its header on, and
+    /// `N.spv` as the card gets it. N is its number in what [`VulkanRenderer::tell`] tells.
+    pub fn keep_programs(&self, folder: &Path) {
+        lock(&self.inner).programs.folder = Some(folder.to_owned());
+    }
+
     /// Fills memory with a value of 32 bits on the card, in order with the draws. Address and size are multiples of 4.
     pub fn fill(&mut self, at: PAddr, size: u64, value: u32) {
         lock(&self.inner).run("filling memory", |inner| {
@@ -403,10 +412,7 @@ impl Inner {
         self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         let is_stored = target.store(&mut self.recorder, &mut self.buffers)?;
-        let name = format!(
-            "{:?} of {} x {} at {:#x}",
-            shape.format, shape.width, shape.height, shape.at.0
-        );
+        let name = shape.name();
         if is_stored {
             *self.report.stored.entry(name).or_default() += 1;
             self.spread();
@@ -624,6 +630,7 @@ impl Inner {
         self.buffers.drawn = self.targets.only_here();
         let target = self.targets.target(index);
         let is_loaded = target.load(&mut self.recorder, &mut self.buffers)?;
+        *self.report.loaded.entry(target.shape.name()).or_default() += 1;
         if !is_loaded {
             place.memory().iter().for_each(|range| self.buffers.watch(range));
             self.say(

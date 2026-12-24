@@ -13,6 +13,9 @@ use std::mem::offset_of;
 use nx2_cpu::{Op, ThreadContext, decode};
 use nx2_mem::AddressSpace;
 
+use crate::Counts;
+use crate::trace::{Trace, jump, reads_flags, writes_flags};
+
 // The guest's registers by number: X0 to X30, and these.
 const REG_SP: usize = 31;
 const REG_PC: usize = 32;
@@ -29,8 +32,13 @@ pub const WORD_STACK: usize = WORD_BUDGET + 1;
 /// What an atomic access is done with: the address space, and a function, which is an [`Atomic`].
 pub const WORD_SPACE: usize = WORD_STACK + 3;
 pub const WORD_ATOMIC: usize = WORD_SPACE + 1;
+/// Where the interpreter's arithmetic is called: the host's address of what [`entry`] made for it, a function, which is an
+/// [`Outside`], and its counts.
+pub const WORD_OUTSIDE: usize = WORD_ATOMIC + 1;
+pub const WORD_ARITHMETIC: usize = WORD_OUTSIDE + 1;
+pub const WORD_COUNTS: usize = WORD_ARITHMETIC + 1;
 /// The words of a table.
-pub const WORDS: usize = WORD_ATOMIC + 1;
+pub const WORDS: usize = WORD_COUNTS + 1;
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = WORD_STACK + 1;
 
@@ -57,6 +65,9 @@ pub type Atomic =
 pub const ATOMIC: [Op; 7] =
     [Op::Ldxr, Op::Ldxp, Op::Stxr, Op::Stxp, Op::Cas, Op::Casp, Op::AtomicOp];
 
+/// Does an arithmetic instruction, whose operation is given by its number.
+pub type Outside = unsafe extern "C" fn(t: *mut ThreadContext, *const Counts, usize, word: u32);
+
 /// The longest block, in instructions.
 pub const LONGEST: usize = 64;
 /// The bits of an address space.
@@ -67,6 +78,8 @@ pub struct Translated {
     pub code: Vec<u8>,
     /// Where each link goes at first.
     pub stubs: Vec<u32>,
+    /// The link of a loop to its own start, and where that is. Its stub is for when the block is taken away.
+    pub again: Option<(u32, u32)>,
     pub places: Vec<Place>,
 }
 
@@ -201,13 +214,14 @@ pub fn can(op: Op, word: u32) -> bool {
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
         Crc32 => true,
         _ if ATOMIC.contains(&op) => true,
-        _ => vector::can(op, word),
+        // Without a translation, a block calls the interpreter's function for arithmetic.
+        _ => is_vector(op) || vector::can(op, word),
     }
 }
 
-/// Whether generated code can give this instruction to the interpreter for its numbers, and not for its address.
-pub fn is_arithmetic(word: u32) -> bool {
-    supported(word).is_some_and(|op| !accesses_memory(op) && vector::can(op, word))
+/// Everything from here on in the decoder's table is arithmetic of numbers and vectors.
+fn is_vector(op: Op) -> bool {
+    op as usize >= Op::FmovReg as usize
 }
 
 /// Whether this processor has the instructions that generated code uses.
@@ -265,6 +279,10 @@ struct Block {
     held: [Option<Held>; 16],
     /// Host registers that this instruction uses.
     pinned: u16,
+    /// The guest registers that were held at any time, and those that changed, one bit each.
+    used: (u64, u64),
+    /// All that is held stays where it is, as the block is a loop.
+    fixed: bool,
     now: usize,
     length: usize,
     flags: Flags,
@@ -277,76 +295,81 @@ struct Block {
     places: Vec<Place>,
     /// Guest registers with an address that cannot reach past the space around the view, one bit each.
     checked: u64,
-    /// FPCR is known to be 0 in this block.
-    default_mode: bool,
+    /// What was held before the arithmetic of this instruction, and the ends of the jumps to where it is given up.
+    before: [Option<Held>; 16],
+    given_up: Vec<usize>,
+    cold: Vec<Cold>,
+    sides: Vec<Side>,
+    again: Option<Again>,
 }
 
-/// The code of one block, whose words are all [`supported`]. X86-64 comes to it with a jump, with RDI, RSI and R15 as
-/// they are named above. `first_link` is the number of its first link, whose slot is `slots` bytes from the code's start.
-pub fn translate(pc: u64, words: &[u32], first_link: u32, slots: i64) -> Translated {
-    // Which flags are wanted, from the end.
-    let mut wanted = vec![true; words.len() + 1];
-    for (n, &word) in words.iter().enumerate().rev() {
-        let op = decode(word).expect("it is supported");
-        // What can go to the interpreter needs all of them.
-        let reads = matches!(op, Op::BCond | Op::CondCmp | Op::CondSel)
-            || accesses_memory(op)
-            || ATOMIC.contains(&op)
-            || vector::can(op, word);
-        let writes = match op {
-            Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
-            Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
-            _ => matches!(op, Op::CondCmp | Op::Fcmp),
-        };
-        wanted[n] = reads || wanted[n + 1] && !writes;
-    }
-    let mut block = Block {
-        code: Vec::with_capacity(words.len() * 16 + 64),
-        held: [None; 16],
-        pinned: 0,
-        now: 0,
-        length: words.len(),
-        flags: Flags::Memory,
-        wanted: (true, true),
-        pc,
-        slots,
-        links: Vec::new(),
-        places: Vec::new(),
-        checked: 0,
-        default_mode: false,
-    };
-    // Time that is up: go back before anything is done.
-    block.rm(0, true, 0x8b, RAX, Block::table(WORD_BUDGET), false);
-    block.ri(true, 5, RAX, words.len() as i32);
-    block.code.extend([0x0f, 0x8c, 0, 0, 0, 0]);
-    let late = block.code.len();
-    block.rm(0, true, 0x89, RAX, Block::table(WORD_BUDGET), false);
-    let mut ended = false;
-    for (n, &word) in words.iter().enumerate() {
-        let op = decode(word).expect("it is supported");
-        (block.pinned, block.now, block.wanted) = (0, n, (wanted[n], wanted[n + 1]));
-        ended = block.instruction(op, word);
-        block.pc += 4;
-    }
-    if !ended {
-        block.flush();
-        block.go_on(block.pc);
-    }
-    let distance = (block.code.len() - late) as i32;
-    block.code[late - 4..late].copy_from_slice(&distance.to_le_bytes());
-    block.leave(pc, EXIT_LATE);
+/// How a loop goes to its start: the number of the link, and where it goes, now and when the block is taken away.
+#[derive(Clone, Copy)]
+struct Again {
+    link: usize,
+    head: usize,
+    out: usize,
+}
+
+/// A way out of the middle of a block: the end of the jump that leads here, what is held, and how many instructions were
+/// counted and not done.
+struct Side {
+    from: usize,
+    held: [Option<Held>; 16],
+    flags: Flags,
+    target: u64,
+    left: usize,
+}
+
+/// An instruction that was given up: the jumps that lead here, where it goes on, and what is held before and after it.
+struct Cold {
+    from: Vec<usize>,
+    back: usize,
+    before: [Option<Held>; 16],
+    after: [Option<Held>; 16],
+    op: Op,
+    word: u32,
+}
+
+/// The code of a block. X86-64 comes to it with a jump, with RDI, RSI and R15 as they are named above. `first_link` is the
+/// number of its first link, whose slot is `slots` bytes from the code's start.
+pub fn translate(trace: &Trace, first_link: u32, slots: i64) -> Translated {
+    let again = loops(trace).then(|| {
+        // What it holds is known when it has been translated once.
+        let mut block = Block::new(trace, slots);
+        block.body(trace, None);
+        block.used
+    });
+    let used = again.filter(|used| used.0.count_ones() as usize <= POOL.len());
+    let mut block = Block::new(trace, slots);
+    block.body(trace, used);
     let stubs = (0..block.links.len())
         .map(|n| {
+            if let Some(again) = block.again.filter(|again| again.link == n) {
+                return again.out as u32;
+            }
             let start = block.code.len() as u32;
             block.leave(block.links[n], EXIT_LINK | u64::from(first_link + n as u32) << 8);
             start
         })
         .collect();
-    Translated { code: block.code, stubs, places: block.places }
+    let again = block.again.map(|again| (again.link as u32, again.head as u32));
+    Translated { code: block.code, stubs, again, places: block.places }
 }
 
-/// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends.
-pub fn entry() -> (Vec<u8>, usize) {
+/// Whether the block's end goes to its start, where nobody needs the flags.
+fn loops(trace: &Trace) -> bool {
+    let (Some(first), Some(last)) = (trace.steps.first(), trace.steps.last()) else { return false };
+    match jump(last) {
+        Some((target, true)) => target == first.pc && !last.flags,
+        Some((target, false)) => target == first.pc && !trace.flags,
+        None => false,
+    }
+}
+
+/// `extern "C" fn(context, view, table, code) -> exit`, which calls a block, and where the call ends. Behind it is what a
+/// block calls for the interpreter's arithmetic, with the operation and the word in RDX and RCX.
+pub fn entry() -> (Vec<u8>, usize, usize) {
     // An instruction with a word of the table, whose address is in RDX or R15.
     let table = |code: &mut Vec<u8>, bytes: &[u8], word: usize| {
         code.extend(bytes);
@@ -363,10 +386,186 @@ pub fn entry() -> (Vec<u8>, usize) {
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
     code.extend([0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
-    (code, back)
+    let outside = code.len();
+    code.extend([0x57, 0x56]); // PUSH RDI and RSI
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
+    table(&mut code, &[0x49, 0x8b, 0xb7], WORD_COUNTS); // MOV RSI
+    table(&mut code, &[0x41, 0xff, 0x97], WORD_ARITHMETIC); // CALL
+    table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
+    code.extend([0x5e, 0x5f, 0xc3]);
+    (code, back, outside)
 }
 
 impl Block {
+    fn new(trace: &Trace, slots: i64) -> Self {
+        Self {
+            code: Vec::with_capacity(trace.steps.len() * 32 + 64),
+            held: [None; 16],
+            pinned: 0,
+            used: (0, 0),
+            fixed: false,
+            now: 0,
+            length: trace.steps.len(),
+            flags: Flags::Memory,
+            wanted: (true, true),
+            pc: trace.steps.first().map_or(0, |step| step.pc),
+            slots,
+            links: Vec::new(),
+            places: Vec::new(),
+            checked: 0,
+            before: [None; 16],
+            given_up: Vec::new(),
+            cold: Vec::new(),
+            sides: Vec::new(),
+            again: None,
+        }
+    }
+
+    /// Takes the block's instructions from those that may still be done. Gives the end of the jump for when there are too few.
+    fn count(&mut self) -> usize {
+        self.rm(0, true, 0x8b, RAX, Self::table(WORD_BUDGET), false);
+        self.ri(true, 5, RAX, self.length as i32);
+        self.code.extend([0x0f, 0x8c, 0, 0, 0, 0]); // JL
+        let late = self.code.len();
+        self.rm(0, true, 0x89, RAX, Self::table(WORD_BUDGET), false);
+        late
+    }
+
+    /// Instructions that were counted, and are not done. Changes the host's flags.
+    fn give_back(&mut self, count: usize) {
+        if count != 0 {
+            self.rm(0, true, 0x83, 0, Self::table(WORD_BUDGET), false); // ADD
+            self.byte(count as u8);
+        }
+    }
+
+    /// The jump that ends at `from` goes to what comes next.
+    fn arrive(&mut self, from: usize) {
+        let distance = (self.code.len() - from) as i32;
+        self.code[from - 4..from].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    /// All but the links' stubs. A loop has all registers of `used` loaded before it starts, and written back when it ends.
+    fn body(&mut self, trace: &Trace, used: Option<(u64, u64)>) {
+        // Which flags are wanted, from the end.
+        let mut wanted = vec![trace.flags; trace.steps.len() + 1];
+        for (n, step) in trace.steps.iter().enumerate().rev() {
+            let conditional = jump(step).is_some_and(|(_, conditional)| conditional);
+            // What can go to the interpreter for its address needs all of them.
+            let reads = reads_flags(step.op)
+                || accesses_memory(step.op)
+                || ATOMIC.contains(&step.op)
+                || conditional && step.flags;
+            wanted[n] = reads || wanted[n + 1] && !writes_flags(step.op, step.word);
+        }
+        let start = self.pc;
+        // Time that is up: go back before anything is done.
+        let late = self.count();
+        if let Some((held, changed)) = used {
+            self.fixed = true;
+            let guests = (0..64).filter(|guest| held >> guest & 1 == 1);
+            for (reg, guest) in POOL.into_iter().zip(guests) {
+                let changed = changed >> guest & 1 == 1;
+                self.held[reg as usize] = Some(Held { guest, changed, used: 0 });
+            }
+            self.load_all();
+        }
+        let head = self.code.len();
+        let mut end = Some(start);
+        for (n, step) in trace.steps.iter().enumerate() {
+            (self.pinned, self.now, self.wanted) = (0, n, (wanted[n], wanted[n + 1]));
+            self.pc = step.pc;
+            let next = trace.steps.get(n + 1).map(|step| step.pc);
+            end = Some(step.pc.wrapping_add(4));
+            let Some((target, conditional)) = jump(step) else {
+                if step.op == Op::BranchReg && next.is_some() {
+                    // It returns to a call in this block.
+                } else if self.instruction(step.op, step.word) {
+                    end = None;
+                }
+                continue;
+            };
+            if !conditional {
+                if step.op == Op::B && bit(step.word, 31) {
+                    let link = self.result(30);
+                    self.number(link, step.pc.wrapping_add(4));
+                }
+                end = Some(target);
+                continue;
+            }
+            let holds = self.holds(step.op, step.word);
+            if self.fixed && next.is_none() {
+                self.side(holds ^ 1, step.pc.wrapping_add(4), trace.flags);
+                end = Some(target);
+            } else {
+                self.side(holds, target, step.flags);
+            }
+        }
+        if let Some(end) = end {
+            if self.fixed {
+                // Nobody needs the flags, or it would be no loop.
+                self.flags = Flags::Memory;
+                let late = self.count();
+                self.go_on(start);
+                // Other cores see it when the block is taken away, as with all links.
+                let out = self.code.len();
+                self.again = Some(Again { link: self.links.len() - 1, head, out });
+                self.give_back(self.length);
+                self.arrive(late);
+                self.flush();
+                self.go_on(start);
+            } else {
+                if !trace.flags {
+                    self.flags = Flags::Memory;
+                }
+                self.flush();
+                self.go_on(end);
+            }
+        }
+        for side in std::mem::take(&mut self.sides) {
+            self.arrive(side.from);
+            (self.held, self.flags) = (side.held, side.flags);
+            self.flush();
+            self.give_back(side.left);
+            self.go_on(side.target);
+        }
+        self.cold_code();
+        self.arrive(late);
+        self.leave(start, EXIT_LATE);
+    }
+
+    /// The host's condition for a conditional jump.
+    fn holds(&mut self, op: Op, word: u32) -> u8 {
+        let (wide, register) = (bit(word, 31), bits(word, 0, 5));
+        if op == Op::BCond {
+            return self.condition(bits(word, 0, 4));
+        }
+        self.clobber();
+        let value = self.x(register, RDX);
+        if op == Op::Cbz {
+            self.rr(wide, 0x85, value, value);
+            0x4 | u8::from(bit(word, 24))
+        } else {
+            self.opcode(0, wide, 0x0fba, 0, 0, value, false); // BT
+            self.byte(0xe0 | value & 7);
+            self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
+            0x3 ^ u8::from(bit(word, 24))
+        }
+    }
+
+    /// Goes to `target` when the host's condition holds.
+    fn side(&mut self, holds: u8, target: u64, flags: bool) {
+        self.code.extend([0x0f, 0x80 | holds, 0, 0, 0, 0]);
+        self.sides.push(Side {
+            from: self.code.len(),
+            held: self.held,
+            flags: if flags { self.flags } else { Flags::Memory },
+            target,
+            left: self.length - self.now - 1,
+        });
+    }
+
     fn byte(&mut self, byte: u8) {
         self.code.push(byte);
     }
@@ -526,6 +725,7 @@ impl Block {
             .into_iter()
             .find(|&r| matches!(self.held[r as usize], Some(held) if held.guest == guest));
         let reg = found.unwrap_or_else(|| {
+            assert!(!self.fixed, "a loop holds all that it uses");
             let free = POOL.into_iter().filter(|&r| self.pinned >> r & 1 == 0);
             let oldest = |&r: &Reg| self.held[r as usize].map_or(0, |held| held.used);
             let reg = free.min_by_key(oldest).expect("no instruction needs this many");
@@ -537,7 +737,9 @@ impl Block {
             reg
         });
         self.pinned |= 1 << reg;
+        self.used.0 |= 1 << guest;
         if changed {
+            self.used.1 |= 1 << guest;
             self.checked &= !(1 << guest);
         }
         let held = self.held[reg as usize].as_mut().expect("it was just set");
@@ -800,7 +1002,6 @@ impl Block {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let pc = self.pc;
         let next = pc.wrapping_add(4);
-        let jump = |field, size| pc.wrapping_add_signed(sign_extend(field, size) << 2);
         match op {
             Op::Hint | Op::Prfm => {}
             Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
@@ -1111,47 +1312,6 @@ impl Block {
                 let to = self.result(d);
                 self.rm(0, true, 0x8b, to, Self::slot(REG_TPIDR + register), false);
             }
-            Op::B => {
-                if bit(word, 31) {
-                    let link = self.result(30);
-                    self.number(link, next);
-                }
-                self.flush();
-                self.go_on(jump(bits(word, 0, 26), 26));
-                return true;
-            }
-            Op::BCond => {
-                let holds = self.condition(bits(word, 0, 4));
-                let target = jump(bits(word, 5, 19), 19);
-                if holds == CC_ALWAYS {
-                    self.flush();
-                    self.go_on(target);
-                } else {
-                    self.code.extend([0x0f, 0x90 | holds, 0xc2]); // SETcc DL
-                    self.flush();
-                    self.code.extend([0x84, 0xd2]);
-                    self.either(0x5, target, next);
-                }
-                return true;
-            }
-            Op::Cbz | Op::Tbz => {
-                let mut value = if d == 31 { RDX } else { self.x(d, RDX) };
-                self.flush();
-                if d == 31 {
-                    value = RDX;
-                    self.number(RDX, 0);
-                }
-                if op == Op::Cbz {
-                    self.rr(wide, 0x85, value, value);
-                    self.either(0x4 | u8::from(bit(word, 24)), jump(bits(word, 5, 19), 19), next);
-                } else {
-                    self.opcode(0, wide, 0x0fba, 0, 0, value, false); // BT
-                    self.byte(0xe0 | value & 7);
-                    self.byte(bits(word, 19, 5) as u8 | u8::from(wide) << 5);
-                    self.either(0x3 ^ u8::from(bit(word, 24)), jump(bits(word, 5, 14), 14), next);
-                }
-                return true;
-            }
             Op::BranchReg => {
                 let kind = bits(word, 21, 2);
                 let target = self.x(if kind == 2 && bit(word, 11) { 30 } else { n }, RDX);
@@ -1222,11 +1382,10 @@ impl Block {
     /// An access for which others must not write in between: a function does it, as memory notes each of them.
     fn atomic(&mut self, op: Op, word: u32) {
         self.save_flags();
-        for reg in POOL {
-            self.write_back(reg);
-            if let Some(held) = &mut self.held[reg as usize] {
-                held.changed = false;
-            }
+        self.write_all_back();
+        for held in self.held.iter_mut().flatten() {
+            // A loop writes back all that it changes anywhere.
+            held.changed &= self.fixed;
         }
         self.code.extend([0x57, 0x56, 0x48, 0x83, 0xec, 8]); // PUSH RDI and RSI, SUB RSP, 8
         self.rm(0, true, 0x8b, RSI, Self::table(WORD_SPACE), false);
@@ -1247,6 +1406,9 @@ impl Block {
             _ => 1 << bits(word, 0, 5),
         } & 0x7fff_ffff_u64;
         self.checked &= !changed;
+        if self.fixed {
+            return self.load_all();
+        }
         for reg in POOL {
             let held = &mut self.held[reg as usize];
             // The host's functions keep the others.
@@ -1429,8 +1591,19 @@ impl Block {
     /// Writes back what has changed. The host registers keep their values, apart from RAX and RCX.
     fn flush(&mut self) {
         self.save_flags();
+        self.write_all_back();
+    }
+
+    fn write_all_back(&mut self) {
+        POOL.into_iter().for_each(|reg| self.write_back(reg));
+    }
+
+    /// Loads all that is held, after something else has changed the context.
+    fn load_all(&mut self) {
         for reg in POOL {
-            self.write_back(reg);
+            if let Some(held) = self.held[reg as usize] {
+                self.rm(0, true, 0x8b, reg, Self::slot(held.guest as usize), false);
+            }
         }
     }
 
@@ -1449,13 +1622,6 @@ impl Block {
         self.code.extend([0xff, 0x25]); // JMP [RIP + offset]
         let distance = slot - (self.code.len() as i64 + 4);
         self.code.extend((distance as i32).to_le_bytes());
-    }
-
-    /// Goes to `target` if the host's condition holds, and to `next` if not.
-    fn either(&mut self, holds: u8, target: u64, next: u64) {
-        self.code.extend([0x70 | holds, 6]);
-        self.go_on(next);
-        self.go_on(target);
     }
 
     /// Goes to the block at the address in RDX when the table has it.

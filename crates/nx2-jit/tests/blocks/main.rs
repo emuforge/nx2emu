@@ -44,6 +44,13 @@ fn made_blocks_do_the_same_as_in_the_interpreter() {
 }
 
 #[test]
+fn made_programs_do_the_same_as_in_the_interpreter() {
+    let mut sums = made::Sums::default();
+    made::compare_programs(&jit(), &made::programs(1, 2000), &mut sums);
+    assert!(sums.wrong.is_empty(), "{sums}");
+}
+
+#[test]
 fn a_fault_and_a_watched_page_are_as_in_the_interpreter() {
     // str x1, [x0]; adds x5, x1, x1; ldr x2, [x0]; ldr x3, [x4, #8]; brk #0
     let code = [0xf900_0001, 0xab01_0025, 0xf940_0002, 0xf940_0483, 0xd420_0000];
@@ -110,19 +117,20 @@ fn what_is_not_translated_is_counted_by_name() {
 }
 
 /// Six cores run a loop that calls a function. Each time the function changes, no core runs the old one any more once it
-/// has seen the change, as a program expects that does it with IC IVAU and a flag.
+/// has seen the change, as a program expects that does it with IC IVAU, a flag, and ISB behind the flag.
 #[test]
 fn six_cores_see_changed_code() {
-    // The loop: ldar x3, [x0]; bl 0x1100; ldar x4, [x0]; sub x4, x4, x3; cbnz x4, loop; cmp x2, x3; b.ge loop; brk #1
+    // The loop: ldar x3, [x0]; isb; bl 0x1100; ldar x4, [x0]; sub x4, x4, x3; cbnz x4, loop; cmp x2, x3; b.ge loop; brk #1
     // The function: movz x2, #N; ret
     let code = [
         0xc8df_fc03_u32,
-        0x9400_003f,
+        0xd503_3fdf,
+        0x9400_003e,
         0xc8df_fc04,
         0xcb03_0084,
-        0xb5ff_ff84,
+        0xb5ff_ff64,
         0xeb03_005f,
-        0x54ff_ff4a,
+        0x54ff_ff2a,
         0xd420_0020,
     ];
     let function = |n: u32| 0xd280_0002 | n << 5;
@@ -157,6 +165,26 @@ fn six_cores_see_changed_code() {
             }
         }
         stop.store(true, Ordering::Relaxed);
+    });
+}
+
+/// A loop that only ends when the function in it has changed, and that has nearly no end of instructions to do.
+#[test]
+fn a_loop_sees_that_its_code_has_changed() {
+    // bl 0x1100; cmp x2, #1; b.ne loop; brk #0, and the function: movz x2, #0; ret
+    let space = space_with(&[0x9400_0040, 0xf100_045f, 0x54ff_ffc1, 0xd420_0000]);
+    write(&space, 0x100, &[0xd280_0002, 0xd65f_03c0]);
+    let jit = jit();
+    let (mut one, mut other) =
+        (jit.core(&space, Arc::new(Still)), jit.core(&space, Arc::new(Still)));
+    std::thread::scope(|scope| {
+        let end = scope.spawn(move || one.run(&mut at(CODE), 1 << 50));
+        while jit.counts().blocks() == 0 {
+            std::thread::yield_now();
+        }
+        write(&space, 0x100, &[0xd280_0022]);
+        other.invalidate(VAddr(CODE + 0x100), 4);
+        assert_eq!(end.join().unwrap(), Exit::Breakpoint(0));
     });
 }
 
@@ -222,5 +250,6 @@ fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     let mut t = at(CODE);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
     assert_eq!((t.x[0], t.v[0], t.fpsr), (1, 0x7fc0_0000, 1));
-    assert_eq!((jit.counts().faults(), jit.counts().checked()), (1, 1));
+    assert_eq!(jit.counts().interpreted(), [(Op::FdivScalar, 1)]);
+    assert_eq!((jit.counts().faults(), jit.counts().checked()), (0, 1));
 }

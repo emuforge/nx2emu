@@ -2,9 +2,9 @@
 //!
 //! Everything changes under one lock. Without it, cores only run code, and read their own table and the links' slots,
 //! each of which is one number that is changed at once. So a block is taken away by taking away the ways to it: a core
-//! that is in it comes to its end, which is at most [`LONGEST`] instructions away, and finds it no more.
+//! that is in it comes to its end, or to that of a loop's body, and finds it no more.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Relaxed, SeqCst},
@@ -12,18 +12,30 @@ use std::sync::atomic::{
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use nx2_mem::AddressSpace;
+use nx2_types::PAGE_SIZE;
 
 use nx2_cpu::ThreadContext;
 
+use crate::Counts;
+use crate::trace::{JUMPS, Trace};
 use crate::translate::{
-    self, Atomic, ENTRIES, LONGEST, Place, WORD_ATOMIC, WORD_BUDGET, WORD_MXCSR, WORD_SPACE,
-    WORD_STACK, WORDS,
+    self, Atomic, ENTRIES, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC, WORD_BUDGET, WORD_COUNTS,
+    WORD_MXCSR, WORD_OUTSIDE, WORD_SPACE, WORD_STACK, WORDS,
 };
 
-/// A block has at most two.
+/// A block has one for each conditional jump, and one at its end.
 const LINKS: usize = 1 << 21;
 /// For a block with everything that belongs to it. Checked when one is added.
-const LONGEST_CODE: usize = 0x4000;
+const LONGEST_CODE: usize = 0x8000;
+
+/// The numbers of the pages that these are in, each once.
+fn pages_of(parts: &[(u64, u64)]) -> Vec<u64> {
+    let all = parts.iter().flat_map(|(at, size)| at / PAGE_SIZE..=(at + size - 1) / PAGE_SIZE);
+    let mut pages: Vec<_> = all.collect();
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
 
 /// What the cache keeps of a core.
 pub struct Table {
@@ -78,6 +90,12 @@ impl Table {
         self.entries[WORD_SPACE].store(&raw const *space as u64, Relaxed);
     }
 
+    /// What the interpreter's arithmetic is done with. The counts have to be there while the core is inside.
+    pub fn arithmetic(&self, function: Outside, counts: &Counts) {
+        self.entries[WORD_ARITHMETIC].store(function as usize as u64, Relaxed);
+        self.entries[WORD_COUNTS].store(&raw const *counts as u64, Relaxed);
+    }
+
     /// The host's stack pointer where generated code returns.
     pub fn stack(&self) -> &AtomicU64 {
         &self.entries[WORD_STACK]
@@ -90,13 +108,17 @@ impl Table {
 
 struct Block {
     code: usize,
-    words: usize,
+    /// What it depends on: addresses and bytes.
+    parts: Box<[(u64, u64)]>,
+    /// The link to its own start, when it is a loop.
+    again: Option<u32>,
 }
 
 struct Made {
     code: usize,
     pc: u64,
-    words: usize,
+    /// The address of each instruction, seen from `pc`.
+    steps: Box<[i32]>,
     places: Box<[Place]>,
 }
 
@@ -106,7 +128,9 @@ struct State {
     start: usize,
     used: usize,
     /// By their addresses.
-    blocks: BTreeMap<u64, Block>,
+    blocks: HashMap<u64, Block>,
+    /// The blocks that depend on something in a page, by the page's number.
+    pages: HashMap<u64, Vec<u64>>,
     /// The code of all blocks since the start, also of those that were taken away, in the order of their code.
     made: Vec<Made>,
     /// Where each link goes while its block is not known.
@@ -124,6 +148,8 @@ pub struct Cache {
     size: usize,
     /// Where the call of the first block returns.
     pub back: usize,
+    /// Where blocks call the interpreter's arithmetic.
+    outside: usize,
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
@@ -152,11 +178,12 @@ impl Cache {
         // SAFETY: it is a new mapping, which replaces none.
         let memory = unsafe { libc::mmap(std::ptr::null_mut(), size, all, flags, -1, 0) };
         assert!(memory != libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
-        let (entry, back) = translate::entry();
+        let (entry, back, outside) = translate::entry();
         let cache = Self {
             memory: memory.cast(),
             size,
             back: memory as usize + 8 * LINKS + back,
+            outside: memory as usize + 8 * LINKS + outside,
             state: Mutex::default(),
             blocks,
             turn: Mutex::default(),
@@ -176,6 +203,7 @@ impl Cache {
 
     pub fn table(&self) -> Arc<Table> {
         let table = Arc::new(Table::new());
+        table.entries[WORD_OUTSIDE].store(self.outside as u64, Relaxed);
         let mut state = self.lock();
         // Those of cores that are gone.
         state.tables.retain(|table| Arc::strong_count(table) > 1);
@@ -206,7 +234,7 @@ impl Cache {
         unsafe { &*self.memory.cast::<AtomicU64>().add(link as usize) }
     }
 
-    /// The code for the block at `pc`. It is made from `words` when it is not there. The core of `table` can still be inside,
+    /// The code for the block at `pc`. It is made from `trace` when it is not there. The core of `table` can still be inside,
     /// so that `link` means what it did there, and it is inside when this returns. It finds the block by itself the next
     /// time, and so does the link.
     pub fn block(
@@ -214,7 +242,7 @@ impl Cache {
         table: &Table,
         pc: u64,
         mut link: Option<u32>,
-        words: impl FnOnce() -> Vec<u32>,
+        trace: impl FnOnce() -> Trace,
     ) -> usize {
         let mut state = self.lock();
         if state.full {
@@ -224,13 +252,13 @@ impl Cache {
                 state = self.wait(state);
             }
         }
-        if state.used + LONGEST_CODE > self.size || state.stubs.len() + 2 > LINKS {
+        if state.used + LONGEST_CODE > self.size || state.stubs.len() + JUMPS + 1 > LINKS {
             link = None;
             table.leave();
             state = self.start_again(state);
         }
         let known = state.blocks.get(&pc).map(|block| block.code);
-        let code = known.unwrap_or_else(|| self.make(&mut state, pc, &words()));
+        let code = known.unwrap_or_else(|| self.make(&mut state, pc, &trace()));
         if let Some(link) = link {
             self.slot(link).store(code as u64, SeqCst);
             state.to.entry(pc).or_default().push(link);
@@ -242,18 +270,27 @@ impl Cache {
         code
     }
 
-    fn make(&self, state: &mut State, pc: u64, words: &[u32]) -> usize {
+    fn make(&self, state: &mut State, pc: u64, trace: &Trace) -> usize {
         let first = state.stubs.len();
         let slots = 8 * first as i64 - state.used as i64;
-        let made = translate::translate(pc, words, first as u32, slots);
+        let made = translate::translate(trace, first as u32, slots);
         let code = self.put(state, &made.code);
         for (link, &stub) in (first..).zip(&made.stubs) {
             let stub = code + stub as usize;
             self.slot(link as u32).store(stub as u64, SeqCst);
             state.stubs.push(stub);
         }
-        state.made.push(Made { code, pc, words: words.len(), places: made.places.into() });
-        state.blocks.insert(pc, Block { code, words: words.len() });
+        let again = made.again.map(|(link, head)| {
+            let link = first as u32 + link;
+            self.slot(link).store((code + head as usize) as u64, SeqCst);
+            link
+        });
+        let steps = trace.steps.iter().map(|step| step.pc.wrapping_sub(pc) as i32).collect();
+        state.made.push(Made { code, pc, steps, places: made.places.into() });
+        for page in pages_of(&trace.parts) {
+            state.pages.entry(page).or_default().push(pc);
+        }
+        state.blocks.insert(pc, Block { code, parts: trace.parts.as_slice().into(), again });
         self.blocks.fetch_add(1, SeqCst);
         code
     }
@@ -281,8 +318,13 @@ impl Cache {
     }
 
     fn take_away(&self, state: &mut State, pc: u64) {
-        state.blocks.remove(&pc);
-        for link in state.to.remove(&pc).unwrap_or_default() {
+        let Some(block) = state.blocks.remove(&pc) else { return };
+        for page in pages_of(&block.parts) {
+            if let Some(all) = state.pages.get_mut(&page) {
+                all.retain(|&other| other != pc);
+            }
+        }
+        for link in state.to.remove(&pc).unwrap_or_default().into_iter().chain(block.again) {
             self.slot(link).store(state.stubs[link as usize] as u64, SeqCst);
         }
         let index = Table::index(pc);
@@ -296,22 +338,34 @@ impl Cache {
     /// Takes away what was made from code in `size` bytes at `start`. No core starts such a block from now on.
     pub fn invalidate(&self, start: u64, size: u64) {
         let mut state = self.lock();
-        let before = start.saturating_sub(4 * LONGEST as u64);
-        let touched: Vec<u64> = state
-            .blocks
-            .range(before..start.saturating_add(size))
-            .filter(|(pc, block)| *pc + 4 * block.words as u64 > start)
-            .map(|(&pc, _)| pc)
+        let end = start.saturating_add(size);
+        let pages = start / PAGE_SIZE..=end.saturating_sub(1) / PAGE_SIZE;
+        // By the smaller number of pages.
+        let near: Vec<u64> = if pages.end() - pages.start() < state.pages.len() as u64 {
+            pages.filter_map(|page| state.pages.get(&page)).flatten().copied().collect()
+        } else {
+            let inside = state.pages.iter().filter(|(page, _)| pages.contains(page));
+            inside.flat_map(|(_, all)| all).copied().collect()
+        };
+        let touched: Vec<u64> = near
+            .into_iter()
+            .filter(|pc| {
+                let parts = state.blocks.get(pc).map_or(&[][..], |block| &block.parts);
+                parts.iter().any(|&(at, size)| at < end && at + size > start)
+            })
             .collect();
         touched.into_iter().for_each(|pc| self.take_away(&mut state, pc));
     }
 
-    /// What is known of the host address `code`, the address of its block and the length of it. The core has to be inside.
+    /// What is known of the host address `code`, the address of its instruction, and the length of its block. The core has to
+    /// be inside.
     pub fn place(&self, code: usize) -> (Place, u64, usize) {
         let state = self.lock();
         let made = &state.made[state.made.partition_point(|made| made.code <= code) - 1];
         let after = made.places.partition_point(|place| place.at as usize <= code - made.code);
-        (made.places[after - 1], made.pc, made.words)
+        let place = made.places[after - 1];
+        let step = made.steps[place.index as usize];
+        (place, made.pc.wrapping_add_signed(step.into()), made.steps.len())
     }
 
     /// Runs from the block at `code` on, until something has to be done outside.

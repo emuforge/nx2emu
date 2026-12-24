@@ -57,6 +57,15 @@ that touches several makes them one.
 of a place in a GOB are x5 y2 x4 y1 y0 x3 x2 x1 x0. On the first Switch x4 and y1 are the other way round. Textures of BC7 and arrays of
 cubes whose header has the hint bit have that older order, as Lichii found.
 
+**ASTC.** Desktop cards cannot read it, so `astc.rs` decodes it to 8 bits a part when an image is loaded. This takes four times the
+memory with blocks of 4 x 4, and more with larger ones. Texels in sRGB are rounded like the others, after Lichii, where the
+specification rounds them in another way, so they can be one step off. Blocks with more range (HDR) are zeros, and are counted. Lichii
+gives them colours between 0 and 1.
+
+**Images with little memory.** The console's virtual textures can be larger than the card, with memory for a few parts. An image with
+16 MB or more without guest memory gets memory on the card only for the parts that have some (sparse residency). The rest reads as
+zeros, and writes there are lost. The limit of 16 MB is a choice. A card without this, such as llvmpipe, makes the whole image or fails.
+
 ## One memory as many images
 
 An image is found by where its bytes are, its format, size and blocks. Its bytes can be in several pieces of memory. Where a piece has no
@@ -115,19 +124,20 @@ reading.
 
 ## Compared with Lichii
 
-`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. Lichii's replays put two filters over
-theirs (FXAA and ScaleForce). `EDEN_NX2_FRAME_DUMP` gives its targets without them, for frames that draw something, but not for the first
-one. These are the pixels that differ in Lichii's three synthetic recordings, of 36,864, by its dump of frames 1 to 3:
+`nx2emu-dev replay TRACE --frames FOLDER [--card NAME]` writes the pictures of a recording. With `--steps PICTURE` it also prints
+what each draw, clear and launch before that picture used, and writes the first colour target after each.
+
+The references are Lichii's replays without the two filters that it puts over pictures (FXAA and ScaleForce).
 
 | Recording | llvmpipe | Arc A750 |
 |---|---|---|
-| `sample` (clears; frame 2 has no dump) | 0, 0 | 0, 0 |
-| `draws` | 0, 0, 0 | 6,108, 4,297, 4,860 |
-| `uploads` | 0, 0, 0 | 7,936, 6,753, 6,945 |
+| `sample`, `draws` and `uploads`, made by Lichii | 4 of 4 pictures each are the same | the same |
+| Loading map of Mario Kart World | not run | 0 of 30 are the same |
 
-On the A750 each difference is one step of 255. In `draws`, Lichii's value is always the lower one, and ours is closer to what
-both have on llvmpipe. Why Lichii's is lower there is not known. The two pictures of `sample` that the processor wrote are the
-same as the formula they were made with.
+- The A750 needs `INTEL_DEBUG=nofc` for this. Mesa's fast clears change a target's colours by one step of 255.
+- In the loading map every picture shows the map in step with Lichii's, and a colour's part differs by 2.5 of 255 on average, most at
+  edges. Lichii decodes ASTC and packs it again as BC3, which loses quality, and we keep the decoded texels. That this is the whole
+  difference is a guess: there is no reference without BC3 yet.
 
 ## Not there yet
 

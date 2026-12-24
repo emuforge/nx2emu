@@ -93,6 +93,12 @@ fn main() {
                 made::compare(&jit, &blocks, &mut sums);
             }
             println!("made here: {sums}\n{}", jit.counts());
+            let mut sums = made::Sums::default();
+            for (seed, first) in (1000..).zip((0..count / 4).step_by(PART)) {
+                let programs = made::programs(seed, PART.min(count / 4 - first));
+                made::compare_programs(&jit, &programs, &mut sums);
+            }
+            println!("programs: {sums}");
             for file in files {
                 let mut sums = made::Sums::default();
                 made::compare(&jit, &read_file(file), &mut sums);

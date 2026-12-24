@@ -10,16 +10,24 @@ const PRIMITIVES: usize = 36;
 /// Where the bank has two coordinates for each vertex, and three corners for each primitive.
 const PLACES: usize = 0x400;
 const CORNERS: usize = 0x8000;
+/// The bytes of the bank.
+const END: usize = 0x9000;
 /// How many mesh workgroups have places of their own.
 const GROUPS: usize = 8;
 
-/// Each lane writes a word, and the first two write the number of workgroups and where the task's places start.
+/// Each lane writes a word, from the bank and from memory, also from behind the ends of both, and the first two write the number of workgroups and where the task's places start.
 const TASK: &str = "
     S2R R0, 0x0
     ISBERD.B32.ATTR R1, RZ, 0x0
     SHF.L.U32 R2, R0, 0x2, RZ
     LDC.B32 R3, R2, c[0x0][0x40]
     IMAD.U32 R3, PT, R3, 0x10dcd, R1, P0
+    LDC.B32 R7, R2, c[0x0][0xa000]
+    ULDC.B64 UR4, c[0x0][0x20]
+    LDG.UR64.B32 R8, PT, R2, UR4, 0x200, PT
+    LDG.UR64.B32 R9, PT, R2, UR4, 0xa000, PT
+    IADD3 R3, PT, PT, R3, R7, R8, !PT, !PT
+    IADD3 R3, PT, PT, R3, R9, RZ, !PT, !PT
     ISBEWR.B32.ATTR.O R2, 0x10, R3
     ISETP.U32.AND.EQ P0, PT, R0, 0x1, PT, PT
     ISETP.U32.AND.EQ P1, PT, R0, RZ, PT, PT
@@ -150,9 +158,12 @@ fn tasks_and_meshes() {
     };
     let mut unclear = 0;
     let mut drawn_pixels = 0;
+    let mut compared = [0; 2];
     for round in rounds(12) {
         let mut random = Random(seed(7000) + u64::from(round));
-        let mut bank: Vec<u32> = (0..0x1_0000 / 4).map(|_| random.next()).collect();
+        let mut bank: Vec<u32> = (0..END / 4).map(|_| random.next()).collect();
+        (bank[POINTER as usize / 4], bank[POINTER as usize / 4 + 1]) =
+            (MEMORY as u32, (MEMORY >> 32) as u32);
         for (at, count) in (0..TASKS).enumerate() {
             bank[at] = random.below(3) + u32::from(round % 4 != 0) * (count % 2);
         }
@@ -189,16 +200,22 @@ fn tasks_and_meshes() {
             (Stage::Mesh, drawn(&mesh_text, header(0xf0, 3))),
             (Stage::Fragment, drawn(PIXEL, pixel_header)),
         ];
-        let translations: Vec<Translation> = (0..)
-            .zip(&mut programs)
-            .map(|(set, (stage, drawn))| {
-                let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
-                let made = translate(*stage, set, drawn, &host).expect("a translation");
-                validate(&made.spirv);
-                made
-            })
-            .collect();
-        assert_eq!((translations[1].outputs, translations[1].primitive_outputs), (0xa3, 0xa0));
+        // With descriptors, and by address.
+        let ways = [false, true].map(|meshes_by_address| -> Vec<Translation> {
+            (0..)
+                .zip(&mut programs)
+                .map(|(set, (stage, drawn))| {
+                    let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+                    let host = HostProfile { meshes_by_address, ..host };
+                    let made = translate(*stage, set, drawn, &host).expect("a translation");
+                    validate(&made.spirv);
+                    made
+                })
+                .collect()
+        });
+        for way in &ways {
+            assert_eq!((way[1].outputs, way[1].primitive_outputs), (0xa3, 0xa0));
+        }
 
         // For each pixel its values, or that it is not clear which they are.
         let mut expected = vec![Some([CLEAR; 4]); SIDE * SIDE];
@@ -241,34 +258,32 @@ fn tasks_and_meshes() {
         }
         unclear += expected.iter().filter(|pixel| pixel.is_none()).count();
         drawn_pixels += expected.iter().flatten().filter(|pixel| pixel[0] != CLEAR).count();
-        let Some(gpu) = gpu.as_ref().filter(|gpu| gpu.meshes.is_some() && gpu.has_mesh_sets) else {
-            continue;
-        };
-        let name = format!("Mesh {round}");
-        let [color, ..] = gpu.draw(
-            &programs.iter().map(|(stage, _)| *stage).zip(&translations).collect::<Vec<_>>(),
-            &bank,
-            &What::Meshes(TASKS),
-            TexelKind::Float,
-            &name,
-        );
-        let found = color.as_chunks::<4>().0.iter().map(|pixel| pixel.map(f32::from_bits));
-        for (at, (expected, found)) in expected.iter().zip(found).enumerate() {
-            let Some(expected) = expected else { continue };
-            let place = (at % SIDE, at / SIDE);
-            assert_eq!(*expected, found, "{}: {name}, pixel {place:?}", gpu.name);
+        let Some(gpu) = gpu.as_ref().filter(|gpu| gpu.meshes.is_some()) else { continue };
+        for (by_address, translations) in [false, true].into_iter().zip(&ways) {
+            if !(if by_address { gpu.has_addresses } else { gpu.has_mesh_sets }) {
+                continue;
+            }
+            compared[usize::from(by_address)] += 1;
+            let name = format!("Mesh {round}, by address: {by_address}");
+            let [color, ..] = gpu.draw(
+                &programs.iter().map(|(stage, _)| *stage).zip(translations).collect::<Vec<_>>(),
+                &bank,
+                &What::Meshes(TASKS),
+                TexelKind::Float,
+                &name,
+            );
+            let found = color.as_chunks::<4>().0.iter().map(|pixel| pixel.map(f32::from_bits));
+            for (at, (expected, found)) in expected.iter().zip(found).enumerate() {
+                let Some(expected) = expected else { continue };
+                let place = (at % SIDE, at / SIDE);
+                assert_eq!(*expected, found, "{}: {name}, pixel {place:?}", gpu.name);
+            }
         }
     }
     assert!(drawn_pixels > 0, "nothing was drawn");
-    if gpu.as_ref().is_none_or(|gpu| gpu.meshes.is_none() || !gpu.has_mesh_sets) {
-        eprintln!(
-            "{}: mesh programs cannot run on it, so nothing was compared",
-            name_of(gpu.as_ref())
-        );
-        return;
-    }
+    let [with_sets, by_address] = compared;
     eprintln!(
-        "{}: meshes from seed {}; {drawn_pixels} pixels drawn, and {unclear} not compared, as an edge goes through their middle",
+        "{}: meshes from seed {}: {with_sets} rounds with descriptors and {by_address} by address; {drawn_pixels} pixels drawn, and {unclear} not compared, as an edge goes through their middle",
         name_of(gpu.as_ref()),
         seed(7000)
     );

@@ -93,7 +93,21 @@ fn tell(renderer: &VulkanRenderer, file: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keeps the programs that steps name by their numbers.
+pub fn keep_programs(renderer: &VulkanRenderer, folder: &Path) {
+    let folder = folder.join("programs");
+    match std::fs::create_dir_all(&folder) {
+        Ok(()) => renderer.keep_programs(&folder),
+        Err(why) => eprintln!("{}: {why}", folder.display()),
+    }
+}
+
 impl Watcher for Watch {
+    fn started(&mut self, renderer: &VulkanRenderer) {
+        if self.steps.is_some() {
+            keep_programs(renderer, &self.folder);
+        }
+    }
     fn shown(&mut self, renderer: &mut VulkanRenderer) {
         let (number, at) = (self.shown.len() as u32, self.start.elapsed());
         self.shown.push(at);
