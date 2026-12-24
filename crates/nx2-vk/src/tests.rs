@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use nx2_gpu::{Dirty, Mappings, ShaderStage, SpaceKind};
 use nx2_mem::{AddressSpace, Permission};
-use nx2_types::{GpuVa, VAddr};
+use nx2_types::{COUNTER_HZ, GpuVa, VAddr};
 
 use super::*;
+
+mod draws;
 
 const MEMORY: u64 = 16 << 20;
 /// Where graphics addresses start in the tests.
@@ -62,8 +64,11 @@ impl EngineState for State {
     fn take_dirty(&mut self) -> Dirty {
         Dirty::ALL
     }
-    fn constant_buffer(&self, _: ShaderStage, _: u32) -> Option<(GpuVa, u32)> {
-        None
+    /// Bank 3 of each stage is the buffer that the registers for writes name.
+    fn constant_buffer(&self, _: ShaderStage, bank: u32) -> Option<(GpuVa, u32)> {
+        let [size, high, low] = [0x2380, 0x2384, 0x2388].map(|at| self.0[at / 4]);
+        let at = GpuVa(u64::from(high) << 32 | u64::from(low));
+        (bank == 3 && size != 0).then_some((at, size))
     }
     fn translate(&self, at: GpuVa) -> Option<(PAddr, u64)> {
         let at = at.0.checked_sub(VA).filter(|&at| at < MEMORY)?;
@@ -74,6 +79,18 @@ impl EngineState for State {
     }
     fn mappings(&self) -> Mappings {
         Mappings { space: 1, changes: 0 }
+    }
+}
+
+/// A clock that stands at 3 seconds.
+struct Stopped;
+
+impl Clock for Stopped {
+    fn ticks(&self) -> u64 {
+        COUNTER_HZ * 3
+    }
+    fn unix_seconds(&self) -> i64 {
+        0
     }
 }
 
@@ -91,7 +108,8 @@ impl Bench {
             let said = said.clone();
             Arc::new(move |line: &str| said.lock().unwrap().push(line.to_owned()))
         };
-        Ok(Self { renderer: VulkanRenderer::new(guest.clone(), options, log)?, guest, said })
+        let renderer = VulkanRenderer::new(guest.clone(), options, Arc::new(Stopped), log)?;
+        Ok(Self { renderer, guest, said })
     }
 
     /// One layer of the target at an address, as the card has it.
@@ -123,7 +141,6 @@ impl Bench {
 }
 
 const COLOUR: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
-const NEW: &str = "graphics card: a new target starts black, without what guest memory has there";
 
 /// Runs `test` on each card. After it the log has only `expected` lines, and the validation layer said nothing, also not
 /// when everything was destroyed.
@@ -276,7 +293,7 @@ const FORMATS: &[(u32, As, Bits)] = {
 fn a_clear_stores_its_colour_in_every_format() {
     let known: Vec<_> = format::colours().collect();
     assert_eq!(known, FORMATS.iter().map(|format| format.0).collect::<Vec<_>>());
-    each_card(&[NEW], |bench| {
+    each_card(&[], |bench| {
         for (index, &(number, how, bits)) in FORMATS.iter().enumerate() {
             // What is stored, and the register's value for it, which the format can hold exactly.
             let mut random = Random(number);
@@ -383,7 +400,7 @@ fn random_limits(state: &mut State, random: &mut Random, size: [u32; 2]) -> [u32
 fn clears_write_the_pixels_channels_and_layers_that_the_registers_name() {
     let size = [37u32, 23];
     let layers = 5;
-    each_card(&[NEW], |bench| {
+    each_card(&[], |bench| {
         // Bytes, BGRA bytes, integers of 32 bits, and a volume. Two are bound together.
         for (at, number, order, volume) in [
             (0u64, 0xd5, [0usize, 1, 2, 3], false),
@@ -435,7 +452,9 @@ fn clears_write_the_pixels_channels_and_layers_that_the_registers_name() {
 fn depth_and_stencil_are_cleared_apart_and_by_the_stencil_mask() {
     let (size, layers) = ([19u32, 31], 3);
     let (depth, stencil) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
-    each_card(&[NEW], |bench| {
+    let line =
+        "graphics card: a target with a stencil or 24 bits of depth does not get guest memory yet";
+    each_card(&[line], |bench| {
         println!("24-bit depth: {}", bench.has(vk::Format::D24_UNORM_S8_UINT));
         for (at, number, has_depth, has_stencil) in [
             (0u64, 0x0a, true, false),
@@ -511,7 +530,7 @@ fn depth_and_stencil_are_cleared_apart_and_by_the_stencil_mask() {
 
 #[test]
 fn a_target_that_is_presented_is_the_frame_with_its_crop_and_the_right_way_up() {
-    each_card(&[NEW], |bench| {
+    each_card(&[], |bench| {
         assert_eq!(bench.renderer.read_frame(), None);
         for (at, number, order, srgb) in [
             (0u64, 0xd5, [0usize, 1, 2], false),
@@ -571,11 +590,10 @@ fn a_target_that_is_presented_is_the_frame_with_its_crop_and_the_right_way_up() 
 #[test]
 fn what_is_not_supported_is_said_once_and_shows_no_old_picture() {
     let lines = [
-        NEW,
         "graphics card: a target with several samples in a pixel is not supported yet",
         "graphics card: colour format 0xff is not supported",
         "graphics card: a target without memory is left out",
-        "graphics card: a picture that nothing was drawn to is not shown yet",
+        "graphics card: pictures of format 9 are not supported",
         "graphics card: a payload outside of main memory is left out",
     ];
     each_card(&lines, |bench| {
@@ -595,6 +613,7 @@ fn what_is_not_supported_is_said_once_and_shows_no_old_picture() {
             bench.renderer.present(&[layer], &[], &translate);
             assert!(bench.renderer.read_frame().is_some());
             layer.address = GpuVa(0x10_0000);
+            layer.format = 9;
             bench.renderer.present(&[layer], &[], &translate);
             assert_eq!(bench.renderer.read_frame(), None);
             bench.renderer.query(&payload(MEMORY - 4, 1));
@@ -613,6 +632,7 @@ fn a_target_knows_when_another_was_drawn_over_its_bytes() {
             height,
             layers: 1,
             volume: false,
+            tiles: Tiles::default(),
         };
         // The second starts inside of the first, and the third right behind it.
         let first = shape(0, vk::Format::R8G8B8A8_UNORM, 64);
@@ -621,12 +641,12 @@ fn a_target_knows_when_another_was_drawn_over_its_bytes() {
         let mut inner = lock(&bench.renderer.inner);
         let Inner { targets, recorder, .. } = &mut *inner;
         for (step, (shape, expected)) in [
-            (first, Found::New),
-            (third, Found::New),
+            (first, Found::Alone),
+            (third, Found::Alone),
             (second, Found::Alias),
-            (third, Found::Known),
+            (third, Found::Alone),
             (first, Found::Alias),
-            (first, Found::Known),
+            (first, Found::Alone),
             (second, Found::Alias),
         ]
         .into_iter()
@@ -818,7 +838,7 @@ fn a_fence_is_called_in_order_and_after_the_payloads_before_it() {
 
 #[test]
 fn memory_that_was_used_for_a_moment_is_used_again() {
-    each_card(&[NEW], |bench| {
+    each_card(&[], |bench| {
         let mut state = State::new();
         state.colour(0, 0, 0xd5, [512, 512, 1], false);
         let clear = Clear { flags: flags(0xf, 0, 0), layers: 1 };
@@ -867,7 +887,8 @@ fn the_validation_layer_is_heard() {
 
     // Two writes to the same bytes with nothing between them: the check of barriers is on too.
     let messages = gpu.messages.clone();
-    let mut recorder = Recorder::new(Arc::new(gpu), PhysicalMemory::new(PAGE_SIZE)).unwrap();
+    let mut recorder =
+        Recorder::new(Arc::new(gpu), PhysicalMemory::new(PAGE_SIZE), Arc::new(Stopped)).unwrap();
     let usage = vk::BufferUsageFlags::TRANSFER_DST;
     let buffer = recorder.buffer(16, usage, memory::Purpose::Card).unwrap();
     let commands = recorder.commands().unwrap();

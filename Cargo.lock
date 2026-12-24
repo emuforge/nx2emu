@@ -497,6 +497,9 @@ version = "0.1.0"
 dependencies = [
  "nx2-core",
  "nx2-gpu",
+ "nx2-types",
+ "nx2-vk",
+ "png",
 ]
 
 [[package]]

@@ -43,10 +43,7 @@ pub struct Area {
 
 impl Area {
     fn vulkan(&self) -> vk::Rect2D {
-        vk::Rect2D {
-            offset: vk::Offset2D { x: self.rect.left as i32, y: self.rect.top as i32 },
-            extent: vk::Extent2D { width: self.rect.width(), height: self.rect.height() },
-        }
+        self.rect.vulkan()
     }
 }
 

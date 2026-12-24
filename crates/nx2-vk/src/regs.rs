@@ -1,7 +1,10 @@
 //! The registers of the 3D engine that targets and clears need, by their byte offsets in NVIDIA's class headers
 //! (`clc597.h` and its successors in open-gpu-doc).
 
+use ash::vk;
 use nx2_types::GpuVa;
+
+use crate::tiles::Tiles;
 
 /// Reads registers. One that is not there is zero.
 #[derive(Clone, Copy)]
@@ -22,8 +25,8 @@ pub struct Surface {
     pub layers: u32,
     /// It is a volume.
     pub volume: bool,
-    /// Its rows lie one after another, and not in blocks.
-    pub linear: bool,
+    /// How its pixels lie in memory. Of a linear one, `pitch` is the same as `width`.
+    pub tiles: Tiles,
     /// The layer that counts as the first.
     pub first_layer: u32,
 }
@@ -42,7 +45,8 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn and(self, other: Self) -> Self {
+    /// What both have in common.
+    pub fn and(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -53,6 +57,13 @@ impl Rect {
     /// Whether there is no pixel in it.
     pub fn is_empty(self) -> bool {
         self.left >= self.right || self.top >= self.bottom
+    }
+    /// The same for Vulkan.
+    pub fn vulkan(self) -> vk::Rect2D {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: self.left as i32, y: self.top as i32 },
+            extent: vk::Extent2D { width: self.width(), height: self.height() },
+        }
     }
     /// Its width.
     pub fn width(self) -> u32 {
@@ -92,17 +103,34 @@ impl ClearFlags {
 }
 
 /// Two numbers of 16 bits: the low half and the high half.
-fn halves(word: u32) -> (u32, u32) {
+pub fn halves(word: u32) -> (u32, u32) {
     (word & 0xffff, word >> 16)
 }
 
 impl Regs<'_> {
-    fn get(self, offset: usize) -> u32 {
+    /// The register at an offset.
+    pub fn get(self, offset: usize) -> u32 {
         self.0.get(offset / 4).copied().unwrap_or(0)
     }
 
-    fn address(self, offset: usize) -> GpuVa {
+    /// A register that holds a float.
+    pub fn float(self, offset: usize) -> f32 {
+        f32::from_bits(self.get(offset))
+    }
+
+    /// The address in two registers, the high half first.
+    pub fn address(self, offset: usize) -> GpuVa {
         GpuVa(u64::from(self.get(offset)) << 32 | u64::from(self.get(offset + 4)))
+    }
+
+    /// A register for the size of blocks, with those for the distance of layers and for the width.
+    fn tiles(size: u32, layer: u32, width: u32) -> Tiles {
+        Tiles {
+            height: size >> 4 & 7,
+            depth: size >> 8 & 7,
+            layer: u64::from(layer) << 2,
+            pitch: if size >> 12 & 1 != 0 { width } else { 0 },
+        }
     }
 
     /// Colour target `index` (0 to 7). `None` when its format is 0, which turns it off.
@@ -117,7 +145,7 @@ impl Regs<'_> {
             height: self.get(at + 0xc),
             layers: (self.get(at + 0x18) & 0xffff).max(1),
             volume: tiles >> 16 & 1 != 0,
-            linear: tiles >> 12 & 1 != 0,
+            tiles: Self::tiles(tiles, self.get(at + 0x1c), self.get(at + 8)),
             first_layer: self.get(at + 0x20) & 0xffff,
         })
     }
@@ -135,7 +163,7 @@ impl Regs<'_> {
             height: self.get(0x122c),
             layers: if single { 1 } else { (layers & 0xffff).max(1) },
             volume,
-            linear: tiles >> 12 & 1 != 0,
+            tiles: Self::tiles(tiles, self.get(0xff0), self.get(0x1228)),
             first_layer: self.get(0x179c) & 0xffff,
         })
     }
