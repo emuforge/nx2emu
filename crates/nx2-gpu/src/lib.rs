@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 pub mod classes;
+pub mod mme;
 mod null;
 mod port;
 pub mod pushbuffer;
+pub mod qmd;
 mod renderer;
 pub mod space;
 pub mod trace;
