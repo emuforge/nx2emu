@@ -6,6 +6,7 @@
 //! **No reference to guest memory is ever given out.** Six guest cores and the graphics processor write it at
 //! any moment, so every access is a copy, made of atomic operations. A copy of more than eight bytes can
 //! see half of another thread's write, as on the console. [`AddressSpace::compare_exchange`] is one operation.
+//! [`AddressSpace::load_exclusive`] and [`AddressSpace::store_exclusive`] are the two halves of an exclusive access.
 //!
 //! [`Tracker`] tells the renderer which pages the guest wrote, and calls it before the guest reads what only
 //! the graphics card has.
@@ -17,6 +18,7 @@
 mod compare;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fast;
+mod monitor;
 #[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 mod slow;
 #[cfg(test)]
@@ -25,6 +27,7 @@ mod types;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use fast::{AddressSpace, PhysicalMemory, Tracker};
+pub use monitor::Mark;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub use slow::{AddressSpace, PhysicalMemory, Tracker};
 pub use types::{Atomic, Fault, FaultKind, MapError, Permission, ReadBack, Region};
