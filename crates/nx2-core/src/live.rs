@@ -10,7 +10,8 @@ use nx2_gpu::{Display, DisplaySettings, Frame};
 use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
-    Applet, Card, Drawing, Machine, Options, SoundOut, Stopped, Times, Title, Watcher, hid,
+    Applet, Card, Drawing, Machine, Options, Settings, SoundOut, Stopped, Times, Title, Watcher,
+    hid,
 };
 
 /// How a console is started.
@@ -19,14 +20,12 @@ pub struct Start {
     pub saves: PathBuf,
     /// Which card draws.
     pub card: Card,
+    /// What the player chose.
+    pub settings: Settings,
     /// Where the sound goes.
     pub sound: Arc<dyn SoundOut>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
-    /// It starts out of its dock. [`Live::set_docked`] changes it.
-    pub handheld: bool,
-    /// How often the display refreshes, and the most pictures a second. [`Live::set_display`] changes it.
-    pub display: DisplaySettings,
     /// Called on a thread of the console when there is a new picture. It is short.
     pub on_picture: Arc<dyn Fn() + Send + Sync>,
 }
@@ -89,11 +88,10 @@ impl Live {
             title,
             Options {
                 drawing: Drawing::Card(start.card, newest, log),
+                settings: start.settings,
                 saves: Some(start.saves),
                 sound: Some(start.sound),
                 times: start.times,
-                handheld: start.handheld,
-                display: start.display,
                 cpu: Some(crate::fastest_cpu()),
                 ..Options::default()
             },
@@ -154,9 +152,9 @@ impl Live {
         self.applet.set_docked(docked);
     }
 
-    /// Sets how often the display refreshes, and the most pictures a second. It counts from the next picture on.
-    pub fn set_display(&self, display: DisplaySettings) {
-        self.display.set(display);
+    /// Changes how many pictures a second the game can show at most. 0 is no limit.
+    pub fn set_fps_limit(&self, fps_limit: u32) {
+        self.display.set(DisplaySettings { fps_limit, ..self.display.settings() });
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws

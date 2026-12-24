@@ -27,6 +27,7 @@ pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 pub use nx2_lichii::Options as Card;
 pub use nx2_services::{Applet, SoundOut, hid};
+pub use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
 pub use times::Times;
 pub use watched::{Watched, Watcher};
 
@@ -38,7 +39,7 @@ pub enum Drawing {
     End,
     /// They run, macros too, with nothing drawn or computed.
     Count,
-    /// They are drawn on a card. The last gets the renderer's log.
+    /// They are drawn on a card. The last gets the renderer's log. [`Options::settings`] go before those in here.
     Card(nx2_lichii::Options, Box<dyn Watcher>, nx2_lichii::Log),
 }
 
@@ -59,6 +60,8 @@ pub struct Options {
     pub trace: Option<Trace>,
     /// What becomes of the command lists.
     pub drawing: Drawing,
+    /// What the player chose.
+    pub settings: Settings,
     /// The folder for saves. It is made when the game first needs it. Without one, saves last as long as the machine.
     pub saves: Option<PathBuf>,
     /// Makes the processor's cores. Without it, they are the interpreter.
@@ -67,10 +70,6 @@ pub struct Options {
     pub sound: Option<Arc<dyn SoundOut>>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
-    /// It starts out of its dock. [`Applet::set_docked`] changes it while a game runs.
-    pub handheld: bool,
-    /// How often the display refreshes, and the most pictures a second. [`Display::set`] changes it.
-    pub display: DisplaySettings,
 }
 
 /// A console with a game in it.
@@ -120,11 +119,12 @@ impl Machine {
             Drawing::Count => {
                 Some(Box::new(NullRenderer::new(memory.clone(), drop).with_clock(clock.clone())))
             }
-            Drawing::Card(options, watcher, log) => {
+            Drawing::Card(mut card, watcher, log) => {
+                card.settings = options.settings;
                 let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
                 let guest = memory.clone();
                 let renderer =
-                    VulkanRenderer::new(guest, &options, clock.clone(), log, regions, ranges)
+                    VulkanRenderer::new(guest, &card, clock.clone(), log, regions, ranges)
                         .map_err(|why| why.to_string())?;
                 Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
@@ -152,7 +152,8 @@ impl Machine {
             strict: options.strict,
         };
         let mut profile = Profile::default();
-        (profile.docked, profile.display) = (!options.handheld, options.display);
+        profile.docked = options.settings.docked;
+        profile.display.fps_limit = options.settings.fps_limit;
         let services = Console::with_profile(config, profile);
         let display = services.display().clone();
         let pads = services.pads().clone();
