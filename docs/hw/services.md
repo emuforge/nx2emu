@@ -133,14 +133,17 @@ None: 2 TransmitHashedLog, 3 DevNotify, 11 Unknown11.
 | 1 | SetDeviceLocationName | 36 | 0 | works |
 | 2 | GetTotalLocationNameCount | 0 | 4 | works |
 | 3 | LoadLocationNameList | 4 | 4 | works |
+| 4 | LoadTimeZoneRule | 36 | 0 | works |
 | 6 | GetDeviceLocationNameAndUpdatedTime | 0 | 64 | works |
 | 7 | SetDeviceLocationNameWithTimeZoneRule | 36 | 0 | works |
 | 8 | ParseTimeZoneBinary | 0 | 0 | works |
 | 20 | GetDeviceLocationNameOperationEventReadableHandle | 0 | 0 | works |
+| 100 | ToCalendarTime | 8 | 32 | works |
 | 101 | ToCalendarTimeWithMyRule | 8 | 32 | works |
+| 201 | ToPosixTime | 8 | 4 | works |
 | 202 | ToPosixTimeWithMyRule | 8 | 4 | works |
 
-None: 4 LoadTimeZoneRule, 5 GetTimeZoneRuleVersion, 100 ToCalendarTime, 201 ToPosixTime.
+None: 5 GetTimeZoneRuleVersion.
 
 ## appletOE
 

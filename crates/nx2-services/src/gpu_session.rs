@@ -78,8 +78,8 @@ impl GpuSession {
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<4>(call)?;
         let rest = call.request.data[16..].as_chunks::<4>().0;
-        if rest.iter().any(|word| *word != [0; 4]) {
-            let rest: Vec<_> = rest.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        let rest: Vec<_> = rest.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        if !matches!(rest[..], [] | [0, 1]) {
             let what = "graphics processor session 101: words 4 on are not understood";
             call.journal.once(format!("{what}: {rest:x?}"));
         }
@@ -98,15 +98,21 @@ impl GpuSession {
         done()
     }
     /// It is done at once: work that the game hands in from here on sees the memory.
+    ///
+    /// After the offset come what the requests of 216 have, too: whether the memory is only read, whether it is cached, the
+    /// wanted kind, and the other kind. That is a guess from their order and their values.
     fn map(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<16>(call)?;
         let ready = self.job(words[15], call)?;
-        if words[8..15].iter().any(|word| *word != 0) {
-            let what = "graphics processor session 211: words 8 to 14 are not understood";
-            call.journal.once(format!("{what}: {:x?}", &words[8..15]));
+        // The last is a byte, with something else behind it.
+        let rest = [words[8], words[12], words[13], words[14] & 0xff];
+        if rest != [0, 0, 1, 1] {
+            let what = "graphics processor session 211: words 8 and 12 to 14 are not understood";
+            call.journal.once(format!("{what}: {rest:x?}"));
         }
         let range = (long(&words, 1), long(&words, 3));
-        self.spaces.map(words[0], range, words[5], (long(&words, 6), 0))?;
+        let kind = words[10] as u8;
+        self.spaces.map(words[0], range, words[5], (long(&words, 6), kind))?;
         ready.signal();
         done()
     }
@@ -277,7 +283,8 @@ mod tests {
     }
 
     fn map((space, memory): (u32, u32), at: Range<u64>, offset: u64, job: u32) -> Vec<u8> {
-        let rest = words(&[memory, offset as u32, 0, 0, 0, 0, 0, 0, 0, 0, job]);
+        // Values that a game sent, with what it left behind two of the bytes.
+        let rest = words(&[memory, offset as u32, 0, 0, 1, 0x4943_4606, 6, 0, 1, 0x4943_4601, job]);
         [range(space, at), rest].concat()
     }
 
@@ -353,6 +360,7 @@ mod tests {
         }
         assert_eq!([s.page(1, part), s.page(1, part + PAGE)], [Some(own[2]), Some(own[3])]);
         assert_eq!([s.page(0, part), s.page(1, AT_GPU)], [None; 2]);
+        assert_eq!(s.port.page(s.ids[0], AT_GPU), Some((PAddr(own[0]), 6)));
         assert_eq!(s.page(1, part + 2 * PAGE), None);
     }
 
@@ -507,7 +515,7 @@ mod tests {
         s.gpu.gives(&mut s.kernel, 212, &kind, &[0xdb, 0, 0, 0]);
         s.work();
         let kinds = [0, 1, 2].map(|n| s.port.page(s.ids[0], AT_GPU + n * PAGE).map(|p| p.1));
-        assert_eq!(kinds, [Some(0), Some(0xdb), Some(0)]);
+        assert_eq!(kinds, [Some(6), Some(0xdb), Some(6)]);
         s.done(1);
         s.does(213, &[&part[..], &words(&[0, 1])].concat());
         assert!(!s.done(1));
