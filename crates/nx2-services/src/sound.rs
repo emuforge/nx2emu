@@ -1,10 +1,11 @@
 //! `aud:u` and `audren:u`: the sound renderer as a game sees it, and the devices.
 //!
-//! `nx2-audio` mixes it, in time. Nothing plays it yet.
+//! `nx2-audio` mixes it, and a [`SoundOut`] of the front end plays it.
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use nx2_audio::Output;
 use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object, Signal};
 use nx2_mem::AddressSpace;
 use nx2_types::{COUNTER_HZ, Clock, ResultCode};
@@ -58,6 +59,90 @@ impl Shape {
     }
 }
 
+/// Where the console's sound goes: left and right in turn, 48,000 pairs in a second.
+pub trait SoundOut: Send + Sync {
+    /// Takes sound. It never waits, and only one thread at a time calls it.
+    fn push(&self, samples: &[i16]);
+    /// How many pairs it has that were not played yet.
+    fn queued(&self) -> usize;
+    /// How many pairs it plays at once.
+    fn period(&self) -> usize;
+}
+
+/// The front end's output. It belongs to the renderer that was opened last.
+struct Speaker {
+    out: Arc<dyn SoundOut>,
+    /// The number of that renderer.
+    newest: Mutex<u64>,
+}
+
+/// Six channels become two with the factors that Lichii has for a game that says none. Of others, the first two are taken.
+fn stereo(sound: &Output, volume: f32) -> Vec<i16> {
+    let (channels, samples) = (sound.channels, &sound.samples);
+    let pair = |from: &[i16]| match *from {
+        [left, right, center, low, back_left, back_right] => {
+            let [center, low] = [f32::from(center) * 0.596, f32::from(low) * 0.354];
+            let side = |front, back| f32::from(front) + center + low + f32::from(back) * 0.707;
+            [side(left, back_left), side(right, back_right)]
+        }
+        [one] => [f32::from(one); 2],
+        [left, right, ..] => [f32::from(left), f32::from(right)],
+        [] => [0.; 2],
+    };
+    // The conversion cuts what is too loud.
+    samples.chunks_exact(channels.max(1)).flat_map(pair).map(|s| (s * volume) as i16).collect()
+}
+
+/// Ticks of a frame of 5 ms.
+const FRAME: u64 = COUNTER_HZ / 200;
+
+/// When the next frame is due.
+struct Pace {
+    /// Ticks of the console's clock up to which it has played.
+    until: u64,
+    /// Pairs in the output when it was last seen, and when it last had played some.
+    queued: usize,
+    played: u64,
+}
+
+impl Pace {
+    fn new(now: u64) -> Self {
+        Self { until: now, queued: 0, played: now }
+    }
+
+    /// One frame each 5 ms. What a host has missed that was late by more than 20 is not played.
+    fn by_clock(&mut self, now: u64) -> bool {
+        self.until = self.until.max(now.saturating_sub(20 * FRAME));
+        let due = now.saturating_sub(self.until) >= FRAME;
+        self.until += if due { FRAME } else { 0 };
+        due
+    }
+
+    /// Whether to play a frame, and whether the output gets it. The output's clock is the one that counts, so the queue
+    /// is kept at what it plays at once and 10 ms. When it plays nothing, the game still goes on, by the console's clock.
+    fn by_output(&mut self, now: u64, out: &dyn SoundOut) -> (bool, bool) {
+        const PAIRS: usize = 240;
+        let (queued, period) = (out.queued(), out.period());
+        if queued < self.queued {
+            self.played = now;
+        }
+        self.queued = queued;
+        if queued >= period + 2 * PAIRS {
+            let patience = (4 * period as u64 * COUNTER_HZ / 48_000).max(COUNTER_HZ / 10);
+            return (now.saturating_sub(self.played) > patience && self.by_clock(now), false);
+        }
+        // At most a third faster than the clock, but for what is played at once. While the console stands still, this ends.
+        let most = (period / PAIRS) as u64 + 2;
+        self.until = self.until.max(now.saturating_sub(most * FRAME));
+        let due = now.saturating_sub(self.until) >= FRAME * 3 / 4;
+        if due {
+            self.until += FRAME * 3 / 4;
+            self.queued += PAIRS;
+        }
+        (due, due)
+    }
+}
+
 struct State {
     shape: Shape,
     mixer: nx2_audio::Renderer,
@@ -66,14 +151,13 @@ struct State {
     active: bool,
     /// Frames that were played.
     frames: u64,
-    /// Ticks of the console's clock up to which it has played.
-    until: u64,
+    pace: Pace,
     /// Address and size of the memory that a game has attached.
     pools: Vec<(u64, u64)>,
 }
 
 impl State {
-    fn new(shape: Shape, memory: AddressSpace) -> Self {
+    fn new(shape: Shape, memory: AddressSpace, now: u64) -> Self {
         /// The host's.
         const CHANNELS: usize = 2;
         let nx2_audio::Shape { voices, effects, .. } = shape.mixer;
@@ -83,27 +167,25 @@ impl State {
             memory,
             active: false,
             frames: 0,
-            until: 0,
+            pace: Pace::new(now),
             pools: vec![(0, 0); effects + voices * 4],
         }
     }
 
-    /// Plays up to a time in ticks, and says whether that was a frame or more.
-    fn play_until(&mut self, now: u64) -> bool {
-        const FRAME: u64 = COUNTER_HZ / 200;
-        /// What a host that was late by more than this has missed is not played.
-        const MOST: u64 = 20;
-        let due = now.saturating_sub(self.until) / FRAME;
-        self.until = if due > MOST { now } else { self.until + due * FRAME };
-        if due == 0 || !self.active {
-            return false;
+    /// The next frame, when it is due. The second is whether the output gets it.
+    fn frame(&mut self, now: u64, out: Option<&dyn SoundOut>) -> Option<(Vec<Output>, bool)> {
+        if !self.active {
+            self.pace = Pace::new(now);
+            return None;
         }
-        for _ in 0..due.min(MOST) {
+        let (due, wanted) = match out {
+            Some(out) => self.pace.by_output(now, out),
+            None => (self.pace.by_clock(now), false),
+        };
+        due.then(|| {
             self.frames += 1;
-            // TODO: the app takes this.
-            drop(self.mixer.frame(&self.memory));
-        }
-        true
+            (self.mixer.frame(&self.memory), wanted)
+        })
     }
 
     /// `RequestUpdate`: a header with the sizes of the parts, then the parts. The answer is built like it.
@@ -207,14 +289,40 @@ struct Playing {
     state: Mutex<State>,
     clock: Arc<dyn Clock>,
     rendered: Arc<dyn Signal>,
+    speaker: Option<Arc<Speaker>>,
+    /// Which renderer this is.
+    number: u64,
+    volume: Arc<Mutex<f32>>,
 }
 
 impl Playing {
+    /// Plays the frames that are due. The game can give an update between two of them.
     fn go_on(&self) {
-        let played = lock(&self.state).play_until(self.clock.ticks());
-        if played {
+        loop {
+            // Held until the sound is in, so that no two renderers push.
+            let newest = self.speaker.as_ref().map(|speaker| (speaker, lock(&speaker.newest)));
+            let out = newest.as_ref().filter(|(_, newest)| **newest == self.number);
+            let out = out.map(|(speaker, _)| &*speaker.out);
+            let frame = lock(&self.state).frame(self.clock.ticks(), out);
+            let Some((sounds, wanted)) = frame else { return };
+            if let Some(out) = out.filter(|_| wanted) {
+                out.push(&self.together(&sounds));
+            }
+            drop(newest);
             self.rendered.signal();
         }
+    }
+
+    /// The sound of all devices. A frame without a device is silent.
+    fn together(&self, sounds: &[Output]) -> Vec<i16> {
+        let volume = *lock(&self.volume);
+        let mut all = vec![0; 480];
+        for sound in sounds {
+            for (all, sample) in all.iter_mut().zip(stereo(sound, volume)) {
+                *all = i16::saturating_add(*all, sample);
+            }
+        }
+        all
     }
 
     /// Goes on in time until the renderer is closed. While the console's clock stands still, so does this.
@@ -237,12 +345,14 @@ pub struct Sound {
     last: Arc<Mutex<Weak<Playing>>>,
     /// Of the one output that has a volume.
     volume: Arc<Mutex<f32>>,
+    speaker: Option<Arc<Speaker>>,
 }
 
 impl Sound {
-    pub(crate) fn new(alone: bool) -> Self {
+    pub(crate) fn new(alone: bool, out: Option<Arc<dyn SoundOut>>) -> Self {
         Self {
             alone,
+            speaker: out.map(|out| Arc::new(Speaker { out, newest: Mutex::new(0) })),
             #[cfg(test)]
             last: Arc::new(Mutex::new(Weak::new())),
             volume: Arc::new(Mutex::new(1.)),
@@ -282,14 +392,24 @@ impl RendererManager {
             return Err(BAD_HANDLE.into());
         };
         call.kernel.keep_memory(memory);
-        call.journal.once("sound: it is mixed, but not played".to_owned());
+        if self.0.speaker.is_none() {
+            call.journal.once("sound: it is mixed, but not played".to_owned());
+        }
         let rendered = call.kernel.create_event();
         let clock = call.kernel.clock().clone();
-        let mut state = State::new(shape, call.kernel.memory().clone());
-        state.until = clock.ticks();
-        let rendered_signal = call.kernel.signaller(rendered);
-        let playing =
-            Arc::new(Playing { state: Mutex::new(state), clock, rendered: rendered_signal });
+        let state = State::new(shape, call.kernel.memory().clone(), clock.ticks());
+        let playing = Arc::new(Playing {
+            state: Mutex::new(state),
+            clock,
+            rendered: call.kernel.signaller(rendered),
+            number: self.0.speaker.as_ref().map_or(0, |speaker| {
+                let mut newest = lock(&speaker.newest);
+                *newest += 1;
+                *newest
+            }),
+            speaker: self.0.speaker.clone(),
+            volume: self.0.volume.clone(),
+        });
         #[cfg(test)]
         {
             *lock(&self.0.last) = Arc::downgrade(&playing);
@@ -626,8 +746,12 @@ mod tests {
     const SIZE: usize = 0x40 + 5 * 0x10 + 0x10 + 0x90 + 0x20 + 0x10 + 0xb0 + 0x10;
 
     fn setup() -> Setup {
+        setup_with(None)
+    }
+
+    fn setup_with(out: Option<Arc<dyn SoundOut>>) -> Setup {
         let mut kernel = FakeKernel::new();
-        let sound = Sound::new(false);
+        let sound = Sound::new(false, out);
         let mut client = Probe::new(AudioClient(sound.clone()));
         let mut manager: Probe<RendererManager> = client.opens(&mut kernel, 2, &[]);
         let size = manager.call(&mut kernel, 1, &shape(b'@')).data;
@@ -787,6 +911,117 @@ mod tests {
         assert_eq!(kernel.events(), 0);
     }
 
+    #[test]
+    fn six_channels_become_two() {
+        let sound = |channels, samples: &[i16]| Output {
+            name: String::new(),
+            channels,
+            samples: samples.to_vec(),
+        };
+        let six = sound(6, &[1000, 2000, 100, 10, 200, 400, -30000, 0, -30000, 0, 0, 30000]);
+        assert_eq!(stereo(&six, 1.), [1204, 2345, -32768, 3330]);
+        assert_eq!(stereo(&six, 0.5), [602, 1172, -23940, 1665]);
+        assert_eq!(stereo(&sound(2, &[1, -2, 3, 4]), 1.), [1, -2, 3, 4]);
+        assert_eq!(stereo(&sound(1, &[5, 6]), 1.), [5, 5, 6, 6]);
+    }
+
+    #[derive(Default)]
+    struct Device {
+        queue: Mutex<Vec<i16>>,
+        /// Pairs that it was given.
+        given: Mutex<usize>,
+    }
+
+    impl Device {
+        fn plays(&self, pairs: usize) -> usize {
+            let mut queue = lock(&self.queue);
+            let count = queue.len().min(pairs * 2);
+            queue.drain(..count).count() / 2
+        }
+    }
+
+    impl SoundOut for Device {
+        fn push(&self, samples: &[i16]) {
+            *lock(&self.given) += samples.len() / 2;
+            lock(&self.queue).extend_from_slice(samples);
+        }
+        fn queued(&self) -> usize {
+            lock(&self.queue).len() / 2
+        }
+        fn period(&self) -> usize {
+            512
+        }
+    }
+
+    /// A device whose clock is a hundredth slower or faster than the console's always has enough, and never more and more.
+    #[test]
+    fn the_output_sets_the_pace() {
+        for rate in [47_520, 48_480] {
+            let device = Arc::new(Device::default());
+            let s = setup_with(Some(device.clone()));
+            let playing = lock(&s.sound.last).upgrade().expect("it is open");
+            playing.go_on();
+            assert_eq!(device.queued(), 0, "it was not started");
+            lock(&playing.state).active = true;
+            let (mut owed, mut played) = (0, 0);
+            for millisecond in 0..20_000 {
+                s.kernel.ticks_pass(COUNTER_HZ / 1000);
+                playing.go_on();
+                owed += rate;
+                if millisecond > 100 && owed >= 512_000 {
+                    owed -= 512_000;
+                    assert_eq!(device.plays(512), 512, "after {millisecond} ms");
+                    played += 512;
+                }
+                owed = owed.min(512_000);
+                assert!(device.queued() < 512 + 3 * 240);
+            }
+            assert_eq!(*lock(&device.given), played + device.queued());
+            assert!(played > 19 * rate / 1000 * 1000);
+        }
+    }
+
+    #[test]
+    fn a_device_that_stands_still_does_not_stop_the_game() {
+        let device = Arc::new(Device::default());
+        let s = setup_with(Some(device.clone()));
+        let playing = lock(&s.sound.last).upgrade().expect("it is open");
+        lock(&playing.state).active = true;
+        let pass = |count| {
+            for _ in 0..count {
+                s.frames(1);
+            }
+            lock(&playing.state).frames
+        };
+        let before = pass(100);
+        assert!((70..=106).contains(&before), "{before}");
+        assert_eq!(pass(200), before + 200);
+        // It gets no more than it would keep. When it plays again, it gets sound again.
+        assert!(device.queued() < 512 + 3 * 240);
+        let given = *lock(&device.given);
+        device.plays(512);
+        pass(5);
+        assert!(*lock(&device.given) > given);
+        // A console that stands still ends it, too.
+        let now = pass(20);
+        device.plays(10_000);
+        (0..100).for_each(|_| s.frames(0));
+        assert!(lock(&playing.state).frames <= now + 6);
+    }
+
+    /// The renderer that was opened last has the output, and the other one goes on without it.
+    #[test]
+    fn one_renderer_has_the_output() {
+        let device = Arc::new(Device::default());
+        let s = setup_with(Some(device.clone()));
+        let old = lock(&s.sound.last).upgrade().expect("it is open");
+        lock(&old.state).active = true;
+        *lock(&old.speaker.as_ref().expect("there is one").newest) += 1;
+        s.kernel.ticks_pass(3 * FRAME);
+        old.go_on();
+        assert_eq!((lock(&old.state).frames, device.queued()), (3, 0));
+    }
+
     /// With the console's clock that stands still, nothing is played. A renderer that is closed ends its thread.
     #[test]
     fn it_goes_on_alone() {
@@ -795,12 +1030,16 @@ mod tests {
         let mut state = State::new(
             Shape::read(&shape(b'@').try_into().expect("its size")).expect("good"),
             kernel.space.clone(),
+            kernel.clock().ticks(),
         );
-        (state.active, state.until) = (true, kernel.clock().ticks());
+        state.active = true;
         let playing = Arc::new(Playing {
             state: Mutex::new(state),
             clock: kernel.clock().clone(),
             rendered: kernel.signaller(rendered),
+            speaker: None,
+            number: 0,
+            volume: Arc::new(Mutex::new(1.)),
         });
         let weak = Arc::downgrade(&playing);
         let thread = std::thread::spawn(move || Playing::run(&weak));
@@ -824,7 +1063,7 @@ mod tests {
     #[test]
     fn devices() {
         let kernel = &mut FakeKernel::new();
-        let mut manager = Probe::new(RendererManager(Sound::new(false)));
+        let mut manager = Probe::new(RendererManager(Sound::new(false, None)));
         let _: Probe<AudioDevice> = manager.opens(kernel, 2, &[0; 8]);
         let mut device: Probe<AudioDevice> = manager.opens(kernel, 4, &[0; 16]);
         let names = [buffer(0, 0x300, Write, false)];
