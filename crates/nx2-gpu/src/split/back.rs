@@ -184,6 +184,7 @@ impl BackState {
         let is_ending = self.ending.load(Ordering::Relaxed);
         let mut words = &batch.words[..];
         let state_writes = &batch.state_writes[..];
+        let state_dirty = &batch.state_dirty[..];
         let cb_words = &batch.cb_words[..];
         let mut pos = batch.start;
         let mut last_progress = pos;
@@ -217,7 +218,14 @@ impl BackState {
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
-                    context.do_entry(&first, &mut words, state_writes, cb_words, is_ending);
+                    context.do_entry(
+                        &first,
+                        &mut words,
+                        state_writes,
+                        state_dirty,
+                        cb_words,
+                        is_ending,
+                    );
                     pos += step;
                     if ring.waiting_target() <= pos {
                         ring.notify_mid_batch(pos);
@@ -288,6 +296,7 @@ impl BackState {
                             Entry::StateBlock {
                                 start,
                                 count,
+                                dirty_idx,
                                 has_fast_draw_break,
                                 first_break_method,
                                 groups,
@@ -296,6 +305,7 @@ impl BackState {
                                     &state_writes[start as usize..start as usize + count as usize];
                                 context.maxwell_3d_store_state_registers(
                                     slice,
+                                    &state_dirty[dirty_idx as usize],
                                     has_fast_draw_break,
                                     first_break_method,
                                     groups,
@@ -468,6 +478,7 @@ impl Context<'_> {
         entry: &Entry<BackState>,
         words: &mut &[u32],
         state_writes: &[u64],
+        state_dirty: &[[u64; 4]],
         cb_words: &[u32],
         is_ending: bool,
     ) {
@@ -483,10 +494,18 @@ impl Context<'_> {
             Entry::Method { class, method, argument, is_last_call } => {
                 self.do_method(class, method.into(), argument, is_last_call);
             }
-            Entry::StateBlock { start, count, has_fast_draw_break, first_break_method, groups } => {
+            Entry::StateBlock {
+                start,
+                count,
+                dirty_idx,
+                has_fast_draw_break,
+                first_break_method,
+                groups,
+            } => {
                 let slice = &state_writes[start as usize..start as usize + count as usize];
                 self.maxwell_3d_store_state_registers(
                     slice,
+                    &state_dirty[dirty_idx as usize],
                     has_fast_draw_break,
                     first_break_method,
                     groups,

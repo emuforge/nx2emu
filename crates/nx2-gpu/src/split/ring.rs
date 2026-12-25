@@ -58,10 +58,12 @@ pub(crate) enum Entry<T> {
     /// Words for one method. They are the next `count` of [`Batch::words`].
     Multi { class: Class, method: u16, count: u32, pending: u32 },
     /// Coalesced block of non-executable 3D state register writes (`Kind::State`).
-    /// Packed `(method as u64) | ((value as u64) << 32)` words live in `Batch::state_writes[start..start+count]`.
+    /// Packed `(method as u64) | ((value as u64) << 32)` words live in `Batch::state_writes[start..start+count]`,
+    /// and its pre-accumulated 256-bit dirty flag mask lives in `Batch::state_dirty[dirty_idx]`.
     StateBlock {
         start: u32,
         count: u16,
+        dirty_idx: u16,
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
@@ -104,6 +106,7 @@ pub(crate) struct Batch<T> {
     pub entries: Vec<Entry<T>>,
     pub words: Vec<u32>,
     pub state_writes: Vec<u64>,
+    pub state_dirty: Vec<[u64; 4]>,
     pub cb_words: Vec<u32>,
     /// The position before its first entry.
     pub start: u64,
@@ -117,6 +120,7 @@ impl<T> Default for Batch<T> {
             entries: Vec::with_capacity(TOGETHER),
             words: Vec::new(),
             state_writes: Vec::with_capacity(STATE_WRITES_PUBLISH),
+            state_dirty: Vec::with_capacity(TOGETHER),
             cb_words: Vec::with_capacity(CB_WORDS_PUBLISH),
             start: 0,
             end: 0,
@@ -129,6 +133,7 @@ impl<T> Batch<T> {
         self.entries.clear();
         self.words.clear();
         self.state_writes.clear();
+        self.state_dirty.clear();
         self.cb_words.clear();
         self.start = 0;
         self.end = 0;
@@ -376,10 +381,13 @@ impl<T> Front<T> {
         value: u32,
         breaks_fast_draw: bool,
         groups: Dirty,
+        dirty: (u8, u8),
     ) {
         let packed = (method as u64) | (u64::from(value) << 32);
+        let (d0, d1) = dirty;
         if let Some(Entry::StateBlock {
             count,
+            dirty_idx,
             has_fast_draw_break,
             first_break_method,
             groups: block_groups,
@@ -388,6 +396,9 @@ impl<T> Front<T> {
             && *count < MAX_STATE_BLOCK
         {
             self.batch.state_writes.push(packed);
+            let mask = &mut self.batch.state_dirty[*dirty_idx as usize];
+            mask[usize::from(d0 >> 6)] |= 1_u64 << (d0 & 63);
+            mask[usize::from(d1 >> 6)] |= 1_u64 << (d1 & 63);
             *count += 1;
             *block_groups = *block_groups | groups;
             if breaks_fast_draw && !*has_fast_draw_break {
@@ -402,9 +413,15 @@ impl<T> Front<T> {
         }
         let start = self.batch.state_writes.len() as u32;
         self.batch.state_writes.push(packed);
+        let dirty_idx = self.batch.state_dirty.len() as u16;
+        let mut mask = [0u64; 4];
+        mask[usize::from(d0 >> 6)] |= 1_u64 << (d0 & 63);
+        mask[usize::from(d1 >> 6)] |= 1_u64 << (d1 & 63);
+        self.batch.state_dirty.push(mask);
         self.push(Entry::StateBlock {
             start,
             count: 1,
+            dirty_idx,
             has_fast_draw_break: breaks_fast_draw,
             first_break_method: if breaks_fast_draw { method as u32 } else { 0 },
             groups,
@@ -497,11 +514,14 @@ impl<T> Front<T> {
         self.push(Entry::AddInstances { count: 1, topology });
     }
 
-    /// What is sent after this is for a channel.
-    pub fn select(&mut self, channel: i32) {
+    /// What is sent after this is for a channel. Returns `true` if a channel switch entry was sent.
+    pub fn select(&mut self, channel: i32) -> bool {
         if self.channel != Some(channel) {
             self.channel = Some(channel);
             self.push(Entry::Channel(channel));
+            true
+        } else {
+            false
         }
     }
 
@@ -992,8 +1012,8 @@ mod tests {
     #[test]
     fn coalesced_state_cb_and_instances_preserve_order_and_values() {
         let (mut front, thread) = start();
-        front.state_write(10, 100, false, Dirty::ALL);
-        front.state_write(11, 200, true, Dirty::TARGETS);
+        front.state_write(10, 100, false, Dirty::ALL, (0, 0));
+        front.state_write(11, 200, true, Dirty::TARGETS, (0, 0));
         front.cb_data_write(0, 300, false);
         front.cb_data_write(4, 400, false);
         front.cb_bind(0, 500, false);
@@ -1061,8 +1081,8 @@ mod tests {
         });
 
         // Entry 1..=2: target position we wait for.
-        front.state_write(0x10, 1, false, Dirty(0));
-        front.state_write(0x11, 2, false, Dirty(0));
+        front.state_write(0x10, 1, false, Dirty(0), (0, 0));
+        front.state_write(0x11, 2, false, Dirty(0), (0, 0));
         let target = front.position();
         // Entry 3 in the SAME batch blocks on `gate` until the front wakes from `wait_until(target)`.
         front.defer(move |_| {

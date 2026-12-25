@@ -431,8 +431,9 @@ impl Writes {
     }
 
     /// Inline single-register accumulation for fused state-register write loops
-    /// (`Nx2RenderView::Writes::NoteUncheckedInto`). Guarded by `< NUM_REGS` so LLVM eliminates
-    /// bounds checks on `WATCH_MASK`, `self.dirty`, and `self.key_mask`.
+    /// (`Nx2RenderView::Writes::NoteUncheckedInto`). Guarded by `< NUM_REGS` and branchless on
+    /// `WATCH_MASK` (`key_mask` is always a subset of `WATCH_MASK`) so LLVM eliminates bounds
+    /// checks and avoids mispredicts on mixed watched/unwatched `CONST_BUFFER` blocks.
     #[inline]
     pub fn note_unchecked_into(&mut self, index: usize, words_mask: &mut u64, key: &mut u64) {
         if index >= NUM_REGS {
@@ -441,11 +442,9 @@ impl Writes {
         let word = index >> 6;
         let bit = 1_u64 << (index & 63);
         let masked = WATCH_MASK[word] & bit;
-        if masked != 0 {
-            self.dirty[word] |= masked;
-            *words_mask |= 1_u64 << word;
-            *key |= self.key_mask[word] & bit;
-        }
+        self.dirty[word] |= masked;
+        *words_mask |= u64::from(masked != 0) << word;
+        *key |= self.key_mask[word] & bit;
     }
 
     #[must_use]

@@ -55,6 +55,16 @@ impl Slot {
         cached_page: DAddr::MAX,
         cached_place: None,
     };
+
+    #[inline]
+    fn matches(&self, key: &Key, full_fast_draw: bool) -> bool {
+        self.valid
+            && self.key.address == key.address
+            && self.key.size == key.size
+            && self.key.host_serial == key.host_serial
+            && self.key.space == key.space
+            && (!full_fast_draw || self.key.headers == key.headers)
+    }
 }
 
 /// The constant buffers that were last translated.
@@ -73,13 +83,18 @@ impl Default for BoundConstantBuffers {
 impl BoundConstantBuffers {
     /// The slot of a buffer, which is the first one then, or a new one with the device address that `translate` gives.
     #[inline]
-    fn get(&mut self, key: Key, translate: impl FnOnce() -> Option<DAddr>) -> &mut Slot {
+    fn get(
+        &mut self,
+        key: Key,
+        full_fast_draw: bool,
+        translate: impl FnOnce() -> Option<DAddr>,
+    ) -> &mut Slot {
         // Fast path: slot 0 hit (~90%+ of consecutive constant buffer writes).
-        if self.slots[0].valid && self.slots[0].key == key {
+        if self.slots[0].matches(&key, full_fast_draw) {
             return &mut self.slots[0];
         }
         for i in 1..SLOTS {
-            if self.slots[i].valid && self.slots[i].key == key {
+            if self.slots[i].matches(&key, full_fast_draw) {
                 self.slots.swap(0, i);
                 return &mut self.slots[0];
             }
@@ -153,7 +168,7 @@ impl Context<'_> {
         };
         let (header_spans, sampler_spans) =
             (&mut maxwell_3d.fast_draw_header_spans, &mut maxwell_3d.fast_draw_sampler_spans);
-        let bound = maxwell_3d.bound_constant_buffers.get(key, || {
+        let bound = maxwell_3d.bound_constant_buffers.get(key, full_fast_draw, || {
             let serial = (number as usize, memory.mapping_changes(space));
             let memory = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
             translate(&memory, &key, header_spans, sampler_spans)

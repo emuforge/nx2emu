@@ -16,8 +16,18 @@ const COARSE: (u32, u32, u64) = (16, 12, 16 << 20);
 /// `MaxPlacedWriters`: circular ring capacity for in-flight placed compute/copy writers.
 const PLACED_WRITERS: usize = 2048;
 const PLACED_WRITERS_MASK: usize = PLACED_WRITERS - 1;
+/// Direct-mapped 4 KiB page max-position prefilter for `placed_writers` (O(1) non-overlap reject).
+const PLACED_PAGE_SLOTS: usize = 1024;
+const PLACED_PAGE_MASK: usize = PLACED_PAGE_SLOTS - 1;
+/// Ranges larger than 64 KiB stamp `placed_large_pos` instead of walking >16 page slots.
+const PLACED_HINT_MAX_BYTES: u64 = 64 * 1024;
 /// `WriteWays`.
 const WAYS: usize = 4;
+
+#[inline]
+const fn placed_page_slot(page: u64) -> usize {
+    (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & PLACED_PAGE_MASK
+}
 /// Notes of semaphores are cleared of what is done when there are more.
 const SEMAPHORES: usize = 4096;
 
@@ -142,6 +152,13 @@ pub(crate) struct Writes {
     placed_writers: Box<[PlacedWriter; PLACED_WRITERS]>,
     placed_head: u64,
     placed_tail: u64,
+    /// Upper index (exclusive) in `placed_writers` of entries with `position <= self.sync`.
+    placed_synced_tail: u64,
+    /// O(1) 4 KiB page max-position prefilter over `placed_writers` (zero false negatives; any
+    /// slot `> floor` falls through to exact reverse scan of `placed_writers`).
+    placed_page_max: Box<[u64; PLACED_PAGE_SLOTS]>,
+    /// Latest `position` of any placed writer whose size exceeded [`PLACED_HINT_MAX_BYTES`].
+    placed_large_pos: u64,
     /// `last_writer_position`, `synced_writer_position`: compute work and copies whose place is not known, and those of them
     /// that came before the last wait.
     writer: u64,
@@ -166,6 +183,9 @@ impl Default for Writes {
             placed_writers: Box::new([PlacedWriter::default(); PLACED_WRITERS]),
             placed_head: 0,
             placed_tail: 0,
+            placed_synced_tail: 0,
+            placed_page_max: Box::new([0; PLACED_PAGE_SLOTS]),
+            placed_large_pos: 0,
             writer: 0,
             synced_writer: 0,
             sync: 0,
@@ -254,6 +274,26 @@ impl Writes {
         self.writer = self.writer.max(position);
     }
 
+    #[inline]
+    fn stamp_placed_hint(&mut self, begin: DAddr, end: DAddr, position: u64) {
+        let size = end.saturating_sub(begin);
+        if size == 0 {
+            return;
+        }
+        if size <= PLACED_HINT_MAX_BYTES {
+            let first = begin >> 12;
+            let last = (end - 1) >> 12;
+            for page in first..=last {
+                let slot = placed_page_slot(page);
+                if position > self.placed_page_max[slot] {
+                    self.placed_page_max[slot] = position;
+                }
+            }
+        } else if position > self.placed_large_pos {
+            self.placed_large_pos = position;
+        }
+    }
+
     /// `NotePlacedWriter` (`gpu_split.cpp:1201-1246`): records an exact compute/copy destination
     /// range `[at, at + size)` in the circular in-flight ring, coalescing same-epoch writes and
     /// pruning completed entries (`<= ran`).
@@ -270,10 +310,14 @@ impl Writes {
             if back.position == position && at <= back.end && back.begin <= end {
                 back.begin = back.begin.min(at);
                 back.end = back.end.max(end);
+                self.stamp_placed_hint(at, end, position);
                 return;
             }
             if back.position > self.sync && at >= back.begin && end <= back.end {
-                back.position = back.position.max(position);
+                let (b_begin, b_end) = (back.begin, back.end);
+                let new_pos = back.position.max(position);
+                back.position = new_pos;
+                self.stamp_placed_hint(b_begin, b_end, new_pos);
                 return;
             }
         }
@@ -282,6 +326,9 @@ impl Writes {
             let evicted =
                 self.placed_writers[(self.placed_head as usize) & PLACED_WRITERS_MASK].position;
             self.placed_head += 1;
+            if self.placed_synced_tail < self.placed_head {
+                self.placed_synced_tail = self.placed_head;
+            }
             self.writer = self.writer.max(evicted);
             if evicted <= self.sync {
                 self.synced_writer = self.synced_writer.max(evicted);
@@ -290,8 +337,13 @@ impl Writes {
         self.placed_writers[(self.placed_tail as usize) & PLACED_WRITERS_MASK] =
             PlacedWriter { begin: at, end, position };
         self.placed_tail += 1;
+        if position <= self.sync && self.placed_synced_tail + 1 == self.placed_tail {
+            self.placed_synced_tail = self.placed_tail;
+        }
+        self.stamp_placed_hint(at, end, position);
     }
 
+    #[inline]
     fn prune_placed(&mut self, ran: u64) {
         while self.placed_head != self.placed_tail
             && self.placed_writers[(self.placed_head as usize) & PLACED_WRITERS_MASK].position
@@ -299,47 +351,82 @@ impl Writes {
         {
             self.placed_head += 1;
         }
+        if self.placed_synced_tail < self.placed_head {
+            self.placed_synced_tail = self.placed_head;
+        }
     }
 
     /// `SyncedWritersPending`: fast check for whether any synced compute/copy writer is still
     /// ahead of `ran`, letting `front_list` skip per-range lookups completely when false.
     #[inline]
     pub fn has_synced_writers_pending(&self, ran: u64) -> bool {
-        self.sync > ran && (self.synced_writer > ran || self.placed_head != self.placed_tail)
+        self.sync > ran && (self.synced_writer > ran || self.placed_head < self.placed_synced_tail)
     }
 
     /// `PlacedWritersTarget` (`gpu_split.cpp:1260-1287`): latest in-flight placed writer with
-    /// `ran < position <= max_position` overlapping `[at, at + size)`.
-    fn placed_writers_target(&self, at: DAddr, size: u64, max_position: u64, ran: u64) -> u64 {
-        if self.placed_head == self.placed_tail || size == 0 || max_position <= ran {
+    /// `floor < position <= max_position` overlapping `[at, at + size)`. Uses an O(1) 4 KiB page
+    /// max-position prefilter and reverse early-exit scan since entries are ordered by `position`.
+    #[inline]
+    fn placed_writers_target(
+        &self,
+        at: DAddr,
+        size: u64,
+        max_position: u64,
+        floor: u64,
+        upper: u64,
+    ) -> u64 {
+        if self.placed_head >= upper || size == 0 || max_position <= floor {
             return 0;
         }
         let end = at.saturating_add(size);
-        let mut target = 0;
-        let mut i = self.placed_head;
-        while i != self.placed_tail {
-            let w = self.placed_writers[(i as usize) & PLACED_WRITERS_MASK];
-            i += 1;
-            if w.position <= ran {
-                continue;
+        // O(1) non-overlap reject when no >64 KiB placed write is ahead of `floor`.
+        if size <= PLACED_HINT_MAX_BYTES && self.placed_large_pos <= floor {
+            let first = at >> 12;
+            let last = (end - 1) >> 12;
+            let mut hint = 0u64;
+            for page in first..=last {
+                hint = hint.max(self.placed_page_max[placed_page_slot(page)]);
             }
-            if w.position > max_position {
-                break;
-            }
-            if w.begin < end && at < w.end {
-                target = target.max(w.position);
+            if hint <= floor {
+                return 0;
             }
         }
-        target
+        // Entries are ordered by increasing `position`: scanning backwards returns on the very
+        // first overlap and stops as soon as `w.position <= floor`.
+        let mut i = upper;
+        while i > self.placed_head {
+            i -= 1;
+            let w = self.placed_writers[(i as usize) & PLACED_WRITERS_MASK];
+            if w.position <= floor {
+                break;
+            }
+            if w.position > max_position {
+                continue;
+            }
+            if w.begin < end && at < w.end {
+                return w.position;
+            }
+        }
+        0
     }
 
     /// `NoteSync`: what comes after this is fetched when the work before it is done.
-    pub const fn note_sync(&mut self, position: u64) {
+    pub fn note_sync(&mut self, position: u64) {
         if position > self.sync {
             self.sync = position;
         }
         if self.writer > self.synced_writer {
             self.synced_writer = self.writer;
+        }
+        if self.placed_synced_tail < self.placed_head {
+            self.placed_synced_tail = self.placed_head;
+        }
+        while self.placed_synced_tail < self.placed_tail
+            && self.placed_writers[(self.placed_synced_tail as usize) & PLACED_WRITERS_MASK]
+                .position
+                <= self.sync
+        {
+            self.placed_synced_tail += 1;
         }
     }
 
@@ -384,26 +471,30 @@ impl Writes {
     /// `WaitForSyncedListWrites` (`gpu_split.cpp:1297-1309`): target position a command list at
     /// `[at, at + size)` must wait for, checking only synced unplaced writers and exact in-flight
     /// placed writers (never `fine`/`coarse`/`semaphore_granules` false positives).
+    #[inline]
     pub fn list_target(&mut self, at: DAddr, size: u64, ran: u64) -> u64 {
         if size == 0 || self.sync <= ran {
             return 0;
         }
         self.prune_placed(ran);
-        let placed = if self.synced_writer >= self.sync {
+        let floor = self.synced_writer.max(ran);
+        let placed = if floor >= self.sync {
             0
         } else {
-            self.placed_writers_target(at, size, self.sync, ran)
+            self.placed_writers_target(at, size, self.sync, floor, self.placed_synced_tail)
         };
         self.synced_writer.max(placed)
     }
 
     /// Last compute launch or copy that can write `[at, at + size)` (placed or unplaced),
     /// excluding 3D draws (`self.anywhere`).
+    #[inline]
     pub fn writer_target(&self, at: DAddr, size: u64, ran: u64) -> u64 {
         if size == 0 {
             return 0;
         }
-        self.writer.max(self.placed_writers_target(at, size, u64::MAX, ran))
+        let floor = self.writer.max(ran);
+        self.writer.max(self.placed_writers_target(at, size, u64::MAX, floor, self.placed_tail))
     }
 
     /// Whether launches that came before the last wait, and that the back did not all do, are all that a list still waits for.
@@ -412,7 +503,8 @@ impl Writes {
             return false;
         }
         let other = self.other_target(at, size).min(self.sync);
-        other <= ran && self.placed_writers_target(at, size, self.sync, ran) > ran
+        other <= ran
+            && self.placed_writers_target(at, size, self.sync, ran, self.placed_synced_tail) > ran
     }
 
     /// `InMemory`: whether `write` has landed in guest memory (ran on back, and if fenced, its
@@ -621,6 +713,30 @@ mod tests {
         assert_eq!(writes.list_target(0x1000, 4, 0), 3);
         // Once the back passes the sync position, list_target returns 0 immediately.
         assert_eq!(writes.list_target(0x1000, 4, 4), 0);
+    }
+
+    #[test]
+    fn placed_prefilter_and_reverse_scan_handle_post_sync_and_coalesced_writes() {
+        let mut writes = Writes::default();
+        // Synced write on page 0x10_0000, then post-sync writes on other pages.
+        writes.note_place(0x10_0000, 0x200, 5, 0);
+        writes.note_place(0x20_0000, 0x400, 7, 0);
+        writes.note_sync(10);
+        assert!(writes.has_synced_writers_pending(0));
+        // Unrelated page rejects in O(1) via placed_page_max.
+        assert_eq!(writes.list_target(0x30_0000, 0x100, 0), 0);
+        // Overlapping synced pages return exact positions.
+        assert_eq!(writes.list_target(0x10_0100, 0x100, 0), 5);
+        assert_eq!(writes.list_target(0x20_0300, 0x100, 0), 7);
+        // Once ran passes 7, both synced writers prune away and post-sync writes do not trigger
+        // `has_synced_writers_pending`.
+        writes.note_place(0x40_0000, 0x200, 15, 7);
+        assert!(!writes.has_synced_writers_pending(7));
+        assert_eq!(writes.writer_target(0x40_0100, 0x100, 7), 15);
+        // Coalesced post-sync sub-range updates position and hint cleanly.
+        writes.note_place(0x40_0080, 0x40, 20, 7);
+        assert_eq!(writes.writer_target(0x40_0000, 0x40, 7), 20);
+        assert_eq!(writes.writer_target(0x50_0000, 0x40, 7), 0);
     }
 
     #[test]

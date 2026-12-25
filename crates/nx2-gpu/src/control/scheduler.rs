@@ -18,8 +18,13 @@ impl Context<'_> {
     pub(crate) fn bind_channel(&mut self) {
         let id = self.channel.id;
         if let Some(split) = self.shared.split.as_deref_mut() {
-            split.ring.select(id);
-            return self.shared.break_fast_draw();
+            // `Entry::Channel(id)` already calls `context.bind_channel()` -> `break_unsplit(Call)`
+            // on the back thread, so only push an explicit `FastDrawBreak` when the channel stayed
+            // the same.
+            if !split.ring.select(id) {
+                self.shared.break_fast_draw();
+            }
+            return;
         }
         nx2_fast_draw::break_unsplit(Reason::Call);
         if self.shared.renderer.is_rasterizer() && self.shared.bound_channel.replace(id) != Some(id)
@@ -78,7 +83,25 @@ impl Gpu {
         let mut channel = Channel::new(id, space);
         channel.dma_pusher.suspensions = suspensions;
         if let Some(split) = &mut self.shared.split {
-            split.ring.defer(move |back| back.gpu.open(id, space));
+            if !self.shared.dirty_tables_synced {
+                if let Some(Some(tables)) = split.ring.run(move |back| {
+                    back.gpu.open(id, space);
+                    back.gpu.channels.get(&id).map(|c| c.engines.maxwell_3d.dirty.tables.clone())
+                }) {
+                    for i in 0..crate::engines::maxwell_3d::NUM_REGS {
+                        self.shared.dirty_bits[i] = (tables[0][i], tables[1][i]);
+                    }
+                    channel.engines.maxwell_3d.dirty.tables = tables;
+                    self.shared.dirty_tables_synced = true;
+                }
+            } else {
+                split.ring.defer(move |back| back.gpu.open(id, space));
+                let tables = &mut channel.engines.maxwell_3d.dirty.tables;
+                for (i, &(d0, d1)) in self.shared.dirty_bits.iter().enumerate() {
+                    tables[0][i] = d0;
+                    tables[1][i] = d1;
+                }
+            }
         } else if self.shared.renderer.is_rasterizer() {
             Context { shared: &mut self.shared, channel: &mut channel }.with_renderer(
                 Class::Threed,

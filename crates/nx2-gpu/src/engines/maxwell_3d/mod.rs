@@ -400,11 +400,14 @@ impl Context<'_> {
     }
 
     /// Coalesced back-side state register block write (`Maxwell3D::StoreStateRegisters`).
-    /// Each packed word holds `(method as u64) | ((value as u64) << 32)`.
+    /// Each packed word holds `(method as u64) | ((value as u64) << 32)`. Applies the
+    /// front-accumulated 256-bit `dirty_mask` once per block instead of probing `dirty.tables` on
+    /// every register (matching Lichii `maxwell_3d.cpp:912-1005`).
     #[inline]
     pub(crate) fn maxwell_3d_store_state_registers(
         &mut self,
         writes: &[u64],
+        dirty_mask: &[u64; 4],
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
@@ -423,12 +426,7 @@ impl Context<'_> {
             ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
-        let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-        let t0: &[u8; NUM_REGS] = &tables[0];
-        let t1: &[u8; NUM_REGS] = &tables[1];
-        // Fuse register store, dirty flag raises, and `render_view_writes` tracking in a single
-        // pass with hoisted `track_shadow` and a single `< NUM_REGS` guard per entry so LLVM
-        // proves all 7 fixed-array accesses in bounds (matching Lichii `maxwell_3d.cpp:912-999`).
+        // Tight register + shadow + render_view loop with zero `dirty.tables` touches.
         match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
             (true, Some(rv)) => {
                 let mut words_mask = rv.dirty_words_mask();
@@ -441,8 +439,6 @@ impl Context<'_> {
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
-                    flags[usize::from(t0[method])] = true;
-                    flags[usize::from(t1[method])] = true;
                     rv.note_unchecked_into(method, &mut words_mask, &mut key);
                 }
                 rv.commit_noted(words_mask, key);
@@ -456,8 +452,6 @@ impl Context<'_> {
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
-                    flags[usize::from(t0[method])] = true;
-                    flags[usize::from(t1[method])] = true;
                 }
             }
             (false, Some(rv)) => {
@@ -470,8 +464,6 @@ impl Context<'_> {
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
-                    flags[usize::from(t0[method])] = true;
-                    flags[usize::from(t1[method])] = true;
                     rv.note_unchecked_into(method, &mut words_mask, &mut key);
                 }
                 rv.commit_noted(words_mask, key);
@@ -484,9 +476,16 @@ impl Context<'_> {
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
-                    flags[usize::from(t0[method])] = true;
-                    flags[usize::from(t1[method])] = true;
                 }
+            }
+        }
+        let flags = &mut maxwell_3d.dirty.flags;
+        for (word, &bits) in dirty_mask.iter().enumerate() {
+            let mut bits = bits;
+            let base = word * 64;
+            while bits != 0 {
+                flags[base + bits.trailing_zeros() as usize] = true;
+                bits &= bits - 1;
             }
         }
     }

@@ -484,8 +484,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
+                    let dirty = self.shared.dirty_bits[method];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
                     }
                     return;
                 }
@@ -498,8 +499,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
+                    let dirty = self.shared.dirty_bits[method];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
                     }
                     return;
                 }
@@ -585,9 +587,10 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
+                    let dirty = self.shared.dirty_bits[method];
                     self.named(class, method);
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
                     }
                     return;
                 }
@@ -601,9 +604,10 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
+                    let dirty = self.shared.dirty_bits[method];
                     self.named(class, method);
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
                     }
                     return;
                 }
@@ -690,11 +694,12 @@ impl Context<'_> {
             front.in_instance_loop = false;
             let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
             let groups = self.shared.groups[method];
+            let dirty = self.shared.dirty_bits[method];
             if (flags & FLAG_KNOWN) == 0 {
                 self.named(class, method);
             }
             if let Some(split) = self.shared.split() {
-                split.ring.state_write(method, value, breaks_fast_draw, groups);
+                split.ring.state_write(method, value, breaks_fast_draw, groups, dirty);
             }
             return;
         }
@@ -874,12 +879,15 @@ impl Context<'_> {
             let tracked = control != ShadowRamControl::Passthrough;
             for (i, &arg) in args.iter().enumerate() {
                 let m = start_method + i;
+                if m >= NUM_REGS {
+                    break;
+                }
                 let flags = self.shared.front_threed_flags[m];
                 if (flags & FLAG_EXECUTABLE) == 0 && (flags & FLAG_KNOWN) != 0 {
                     let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-                    let reg_slot = &mut maxwell_3d.regs.reg_array_mut()[m];
+                    let reg_slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[m];
                     if tracked {
-                        let sh_slot = &mut maxwell_3d.shadow_state.reg_array_mut()[m];
+                        let sh_slot = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()[m];
                         if *reg_slot == arg && *sh_slot == arg {
                             continue;
                         }
@@ -894,8 +902,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[m];
+                    let dirty = self.shared.dirty_bits[m];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(m, arg, breaks_fast_draw, groups);
+                        split.ring.state_write(m, arg, breaks_fast_draw, groups, dirty);
                     }
                     continue;
                 }

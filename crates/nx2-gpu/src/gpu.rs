@@ -293,6 +293,11 @@ pub struct Shared {
     /// Precomputed 1-byte per-method flags for `Context::front_threed` (avoids `LazyLock` atomic
     /// check on every 3D register write).
     pub(crate) front_threed_flags: Box<[u8; MACRO_REGISTERS_START]>,
+    /// Interleaved `(table0, table1)` dirty flag indices per 3D register, synced from the back
+    /// channel's renderer `StateTracker` on first split channel open so `front` pre-accumulates
+    /// 256-bit dirty masks per `StateBlock` (matching Lichii `WriteStateRegisters`).
+    pub(crate) dirty_bits: Box<[(u8, u8); MACRO_REGISTERS_START]>,
+    pub(crate) dirty_tables_synced: bool,
     /// Writes that the renderer's caches were not told of yet, by address space.
     pub(crate) caching: CachingMap,
     /// The channel that the renderer was told of last.
@@ -667,6 +672,11 @@ impl Gpu {
     ) -> Self {
         let ending = renderer.ending();
         renderer.set_semaphores(semaphores.clone());
+        let default_dirty = crate::engines::maxwell_3d::DirtyState::default();
+        let mut dirty_bits = Box::new([(0u8, 0u8); MACRO_REGISTERS_START]);
+        for i in 0..MACRO_REGISTERS_START {
+            dirty_bits[i] = (default_dirty.tables[0][i], default_dirty.tables[1][i]);
+        }
         let shared = Shared {
             memory,
             spaces: SpaceMap::default(),
@@ -682,6 +692,8 @@ impl Gpu {
             macros: Default::default(),
             groups: groups(),
             front_threed_flags: Box::new(split::front_threed_flags_table()),
+            dirty_bits,
+            dirty_tables_synced: false,
             caching: CachingMap::default(),
             bound_channel: None,
             busy: false,
@@ -716,9 +728,9 @@ impl Gpu {
 
     fn push(&mut self, channel: i32, list: CommandList) -> bool {
         let Some(channel) = self.channels.get_mut(&channel) else { return false };
-        // As for a `SubmitListCommand` (gpu_thread.cpp:253-258).
+        // As for a `SubmitListCommand` (gpu_thread.cpp:253-258): `Reason::Call` already invokes
+        // `note_sync()`, so a separate `note_fast_draw_sync()` entry is redundant.
         self.shared.break_fast_draw();
-        self.shared.note_fast_draw_sync();
         let space = self.shared.spaces.get(&channel.space);
         channel.dma_pusher.push(MemoryManager { space, memory: &self.shared.memory }, list);
         true

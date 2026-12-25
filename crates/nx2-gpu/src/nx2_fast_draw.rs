@@ -436,7 +436,9 @@ pub fn with_delta<R>(f: impl FnOnce(&mut Delta) -> R) -> R {
 
 /// Adds [begin, end) to a delta's range list: extends a range it touches or overlaps, else appends
 /// it. A full list widens the range that grows least instead (true then).
-#[inline]
+/// Fast path handles empty list and sequential extension of the newest entry inline; older-slot
+/// scanning and full-list widening live out-of-line in [`append_range_slow`].
+#[inline(always)]
 fn append_range(
     begins: &mut [u64; Delta::MAX_WRITES],
     ends: &mut [u64; Delta::MAX_WRITES],
@@ -445,31 +447,48 @@ fn append_range(
     end: u64,
 ) -> bool {
     let used = (*count as usize).min(Delta::MAX_WRITES);
-    if used > 0 {
-        // Fast path: sequential constant-buffer writes almost always extend the newest entry.
-        let last = used - 1;
-        if begin <= ends[last] && begins[last] <= end {
-            begins[last] = begins[last].min(begin);
-            ends[last] = ends[last].max(end);
+    if used == 0 {
+        begins[0] = begin;
+        ends[0] = end;
+        *count = 1;
+        return false;
+    }
+    let last = used - 1;
+    if begin <= ends[last] && begins[last] <= end {
+        begins[last] = begins[last].min(begin);
+        ends[last] = ends[last].max(end);
+        return false;
+    }
+    append_range_slow(begins, ends, count, used, begin, end)
+}
+
+#[cold]
+#[inline(never)]
+fn append_range_slow(
+    begins: &mut [u64; Delta::MAX_WRITES],
+    ends: &mut [u64; Delta::MAX_WRITES],
+    count: &mut u32,
+    used: usize,
+    begin: u64,
+    end: u64,
+) -> bool {
+    let last = used - 1;
+    for i in 0..last {
+        if begin <= ends[i] && begins[i] <= end {
+            begins[i] = begins[i].min(begin);
+            ends[i] = ends[i].max(end);
             return false;
-        }
-        for i in 0..last {
-            if begin <= ends[i] && begins[i] <= end {
-                begins[i] = begins[i].min(begin);
-                ends[i] = ends[i].max(end);
-                return false;
-            }
         }
     }
     if used < Delta::MAX_WRITES {
         begins[used] = begin;
         ends[used] = end;
-        *count += 1;
+        *count = (used + 1) as u32;
         return false;
     }
     let mut best = 0;
     let mut best_growth = u64::MAX;
-    for i in 0..used {
+    for i in 0..Delta::MAX_WRITES {
         let growth = (ends[i].max(end) - begins[i].min(begin)) - (ends[i] - begins[i]);
         if growth < best_growth {
             best = i;
