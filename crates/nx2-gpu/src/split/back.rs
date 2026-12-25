@@ -84,7 +84,7 @@ impl BackState {
             let next = match ring.try_next() {
                 Some(next) => next,
                 None => {
-                    if !self.lists.is_empty() {
+                    if !self.lists.is_empty() || ring.take_flush_request() {
                         self.gpu.shared.renderer.flush_deferred();
                     } else {
                         self.gpu.shared.renderer.flush_deferred_if_due();
@@ -118,8 +118,12 @@ impl BackState {
                     self.take(&mut batch, &ring);
                     self.gpu.shared.renderer.end_batch();
                     ring.done(batch);
+                    if ring.take_flush_request() {
+                        self.gpu.shared.renderer.flush_deferred();
+                    }
                 }
                 Next::Nothing => {
+                    let _ = ring.take_flush_request();
                     self.gpu.shared.renderer.flush_deferred();
                 }
                 Next::End => break,

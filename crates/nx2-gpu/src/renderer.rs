@@ -424,6 +424,19 @@ pub trait View: Send + Sync {
         let _ = (addr, out, past_sync, pending_tick);
         None
     }
+    /// Marks a GPU-written device page as carrying command lists (`Nx2MarkCommandListPage`,
+    /// Lichii `dma_pusher.cpp:1496`) directly on the front thread.
+    fn mark_command_list_page(&self, addr: DAddr) {
+        let _ = addr;
+    }
+    /// Queries a host GPU timeline tick directly on the front thread (`IsGpuTickDone`, Lichii
+    /// `vk_rasterizer.cpp:4636-4646`). Returns `Some((is_free, is_submitted))`, or `None` if
+    /// unsupported. When `!is_submitted`, the front asks the back to flush deferred work via
+    /// `ring.request_flush()` instead of sending `urge(back.read_list)`.
+    fn gpu_tick_status(&self, tick: u64) -> Option<(bool, bool)> {
+        let _ = tick;
+        None
+    }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {
         None

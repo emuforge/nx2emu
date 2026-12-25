@@ -607,9 +607,9 @@ impl Worker {
     }
 
     /// `Nx2PendingWake` + `WordStored` polling (gpu_thread.cpp:133-173): while a channel waits for
-    /// a CPU-released semaphore word within the first 500 us since progress, hardware-poll the
-    /// watched words every 2 us (checking for incoming jobs without blocking) before falling back
-    /// to OS sleep.
+    /// a CPU-released semaphore word or direct GPU command-list copy tick within the first 500 us
+    /// since progress, poll every 2 us (checking for incoming jobs without blocking) before
+    /// falling back to OS sleep.
     fn wait_job_or_word(
         &self,
         jobs: &Receiver<Job>,
@@ -618,16 +618,20 @@ impl Worker {
         if self.gpu.shared.semaphores.any_latched() {
             return Err(RecvTimeoutError::Timeout);
         }
-        let can_word_poll = self.gpu.shared.split.is_some()
-            && self.gpu.shared.semaphores.has_waiters()
+        let has_pending_ticks = self.gpu.channels.values().any(|channel| {
+            matches!(channel.hold, Some(Hold::List { .. })) && channel.front.list.is_none()
+        });
+        let can_fast_poll = self.gpu.shared.split.is_some()
+            && (self.gpu.shared.semaphores.has_waiters() || has_pending_ticks)
             && self.moved.elapsed() < POLLS_FAST_FOR;
-        if !can_word_poll {
+        if !can_fast_poll {
             return jobs.recv_timeout(after);
         }
         let now = Instant::now();
         let poll_end =
             (now + PENDING_POLL_PERIOD).min(self.moved + POLLS_FAST_FOR).min(now + after);
         let device_memory = self.gpu.shared.memory.device_memory();
+        let split = self.gpu.shared.split.as_deref();
         loop {
             match jobs.try_recv() {
                 Ok(job) => return Ok(job),
@@ -638,6 +642,19 @@ impl Worker {
             }
             if self.gpu.shared.semaphores.word_stored(&device_memory) {
                 return Err(RecvTimeoutError::Timeout);
+            }
+            if has_pending_ticks && let Some(split) = split {
+                for channel in self.gpu.channels.values() {
+                    if let Some(Hold::List { tick }) = channel.hold
+                        && channel.front.list.is_none()
+                    {
+                        match split.view.gpu_tick_status(tick) {
+                            Some((true, _)) | None => return Err(RecvTimeoutError::Timeout),
+                            Some((false, false)) => split.ring.request_flush(),
+                            Some((false, true)) => {}
+                        }
+                    }
+                }
             }
             let step_end = (Instant::now() + WORD_CHECK_PERIOD).min(poll_end);
             while Instant::now() < step_end {
@@ -698,12 +715,19 @@ impl Worker {
         let is_split = self.gpu.shared.split.is_some();
         // The back wakes this thread for them.
         let is_woken = |channel: &Channel| match channel.hold {
-            None | Some(Hold::List { .. }) => true,
+            None => true,
+            Some(Hold::List { .. }) => channel.front.list.is_some(),
             Some(Hold::Memory { .. }) => channel.front.is_coming,
             Some(Hold::Syncpoint { .. }) => false,
         };
+        let has_pending_ticks = self.gpu.channels.values().any(|channel| {
+            matches!(channel.hold, Some(Hold::List { .. })) && channel.front.list.is_none()
+        });
         Some(match renderer.is_rasterizer() || is_split {
             true if is_split && self.gpu.channels.values().all(is_woken) => POLL_SLOW,
+            true if is_split && has_pending_ticks && self.moved.elapsed() < POLLS_FAST_FOR => {
+                POLL_FAST
+            }
             true if is_split && self.moved.elapsed() < POLLS_FAST_FOR => POLL_FOR_GAME,
             true if self.moved.elapsed() < POLLS_FAST_FOR => POLL_FAST,
             true => POLL_SLOW,

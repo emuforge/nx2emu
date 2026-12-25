@@ -32,9 +32,9 @@ const MAX_STATE_BLOCK: u16 = 128;
 /// Max words coalesced into one `CbData` entry (matches Lichii's 64-word block).
 const MAX_CB_BLOCK: u16 = 64;
 /// Spin budget before parking in the kernel.
-const SPIN_BUDGET: Duration = Duration::from_micros(30);
+const SPIN_BUDGET: Duration = Duration::from_micros(15);
 /// Fast spin iterations before calling `Instant::now()` (avoids vDSO calls on sub-us waits).
-const FAST_SPIN_ITERS: u32 = 128;
+const FAST_SPIN_ITERS: u32 = 64;
 
 /// Cache-line padded wrapper preventing false sharing between producer and consumer atomics.
 #[repr(align(128))]
@@ -184,6 +184,9 @@ struct Common<T> {
     is_gone: AtomicBool,
     /// The position that the front sleeps for, or `u64::MAX`.
     target: AtomicU64,
+    /// Lightweight flush request from front (`GpuSplit::RequestIdleHook`), e.g. when a pending
+    /// GPU command-list copy tick has not been submitted to Vulkan yet.
+    flush_requested: AtomicBool,
     back_wake: Wake,
     front_wake: Wake,
 }
@@ -212,6 +215,7 @@ impl<T> Common<T> {
             front_gone: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
             target: AtomicU64::new(u64::MAX),
+            flush_requested: AtomicBool::new(false),
             back_wake: Wake::default(),
             front_wake: Wake::default(),
         }
@@ -689,6 +693,15 @@ impl<T> Front<T> {
         self.urge(after, move |state| _ = send.send(f(state)));
         answer.recv().ok()
     }
+
+    /// Asks the back thread to flush deferred Vulkan work at its next boundary
+    /// (`GpuSplit::RequestIdleHook`), without queueing an urgent callback or suspending `front`.
+    #[inline]
+    pub fn request_flush(&self) {
+        if !self.common.flush_requested.swap(true, Ordering::SeqCst) {
+            self.common.wake_back();
+        }
+    }
 }
 
 /// What [`Back::next`] found.
@@ -742,6 +755,10 @@ impl<T> Back<T> {
                 self.common.is_idle.store(false, Ordering::Relaxed);
                 return next;
             }
+            if self.common.flush_requested.load(Ordering::Acquire) {
+                self.common.is_idle.store(false, Ordering::Relaxed);
+                return Next::Nothing;
+            }
             std::hint::spin_loop();
         }
         let spin_budget = match wait {
@@ -755,6 +772,10 @@ impl<T> Back<T> {
                 if let Some(next) = self.try_next() {
                     self.common.is_idle.store(false, Ordering::Relaxed);
                     return next;
+                }
+                if self.common.flush_requested.load(Ordering::Acquire) {
+                    self.common.is_idle.store(false, Ordering::Relaxed);
+                    return Next::Nothing;
                 }
                 std::hint::spin_loop();
             }
@@ -770,6 +791,7 @@ impl<T> Back<T> {
             loop {
                 if read_seq < common.published.0.load(Ordering::SeqCst)
                     || common.front_gone.load(Ordering::SeqCst)
+                    || common.flush_requested.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -811,6 +833,14 @@ impl<T> Back<T> {
         let ready = ready.map(|(_, call)| call).collect();
         self.common.has_urgent.store(!urgent.is_empty(), Ordering::SeqCst);
         ready
+    }
+
+    /// Returns `true` if the front requested a deferred Vulkan flush (`request_flush`) and clears
+    /// the flag.
+    #[inline]
+    pub fn take_flush_request(&self) -> bool {
+        self.common.flush_requested.load(Ordering::Relaxed)
+            && self.common.flush_requested.swap(false, Ordering::AcqRel)
     }
 
     /// Position the front is currently waiting for (`u64::MAX` when no wait is active).
@@ -1049,5 +1079,23 @@ mod tests {
         let mut expected = vec![10, 20, 30, 40, 50, 60];
         expected.extend(100..180);
         assert_eq!(thread.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn request_flush_wakes_sleeping_back() {
+        let (front, mut back) = ring::<()>();
+        let (tx, rx) = channel();
+        let thread = std::thread::spawn(move || {
+            let next = back.next(None);
+            assert!(matches!(next, Next::Nothing));
+            assert!(back.take_flush_request());
+            assert!(!back.take_flush_request());
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        front.request_flush();
+        rx.recv_timeout(Duration::from_secs(2)).expect("back woke on request_flush");
+        drop(front);
+        thread.join().unwrap();
     }
 }

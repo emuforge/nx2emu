@@ -240,6 +240,9 @@ pub struct Shared {
     pub(crate) macros: [Macros; 2],
     /// Which registers of the 3D class are in which group.
     pub(crate) groups: Vec<Dirty>,
+    /// Precomputed 1-byte per-method flags for `Context::front_threed` (avoids `LazyLock` atomic
+    /// check on every 3D register write).
+    pub(crate) front_threed_flags: Box<[u8; MACRO_REGISTERS_START]>,
     /// Writes that the renderer's caches were not told of yet, by address space.
     pub(crate) caching: CachingMap,
     /// The channel that the renderer was told of last.
@@ -628,6 +631,7 @@ impl Gpu {
             native_qmd: NativeQmdScheduler::default(),
             macros: Default::default(),
             groups: groups(),
+            front_threed_flags: Box::new(split::front_threed_flags_table()),
             caching: CachingMap::default(),
             bound_channel: None,
             busy: false,

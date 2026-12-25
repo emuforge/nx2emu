@@ -44,9 +44,24 @@ impl Context<'_> {
 impl Context<'_> {
     /// Whether the words of the list that the channel waits for are there.
     pub(crate) fn is_list_done(&mut self, tick: u64) -> bool {
-        match self.is_front() {
-            true => self.has_front_list(),
-            false => self.shared.renderer.is_gpu_tick_done(tick),
+        if !self.is_front() {
+            return self.shared.renderer.is_gpu_tick_done(tick);
+        }
+        if self.channel.front.list.is_some() {
+            return self.has_front_list();
+        }
+        let Some(split) = self.shared.split.as_deref_mut() else {
+            return true;
+        };
+        match split.view.gpu_tick_status(tick) {
+            Some((true, _)) => true,
+            Some((false, submitted)) => {
+                if !submitted {
+                    split.ring.request_flush();
+                }
+                false
+            }
+            None => true,
         }
     }
 }

@@ -749,6 +749,65 @@ struct Host<'a, 'b> {
     guard: Option<&'a mut BackMacroGuard>,
 }
 
+/// Specialized zero-branch macro host for split-front 3D execution (99% of macro calls).
+struct FrontThreedHost<'a, 'b> {
+    context: &'a mut Context<'b>,
+    unchanged: &'static [u8],
+}
+
+impl mme::Host for FrontThreedHost<'_, '_> {
+    #[inline]
+    fn registers(&self) -> Registers<'_> {
+        let maxwell_3d = &self.context.channel.engines.maxwell_3d;
+        let has_back_owned = self.context.channel.front.has_any_back_owned();
+        let methods: &[u8] = if has_back_owned {
+            self.context.channel.front.fast_skip_mask()
+        } else {
+            self.unchanged
+        };
+        let shadow = match maxwell_3d.shadow_state.shadow_ram_control {
+            ShadowRamControl::Replay => None,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                Some(Some(maxwell_3d.shadow_state.reg_array()))
+            }
+            _ => Some(None),
+        };
+        let unchanged = shadow.map(|shadow| Unchanged { methods, shadow });
+        let fast_read = has_back_owned.then(|| self.context.channel.front.fast_read_mask());
+        Registers { values: maxwell_3d.regs.reg_array(), fast_read, unchanged }
+    }
+
+    #[inline]
+    fn read_register(&mut self, method: u32) -> u32 {
+        self.context.front_register(method as usize)
+    }
+
+    #[inline]
+    fn left_out(&mut self, count: u32) {
+        self.context.shared.counts.macro_methods += u64::from(count);
+    }
+
+    #[inline]
+    fn write(
+        &mut self,
+        method: u32,
+        value: u32,
+        fifo: &mut Vec<u32>,
+        data_ram: &mut [u32],
+    ) -> bool {
+        let method = method as usize;
+        if method >= MACRO_REGISTERS_START {
+            return false;
+        }
+        self.context.shared.counts.macro_methods += 1;
+        self.context.front_threed(method, value, true);
+        if MOVES_DATA.contains(&method) {
+            self.context.macro_dma(Class::Threed, method, value, fifo, data_ram);
+        }
+        true
+    }
+}
+
 impl Context<'_> {
     /// Which code the macro of a method is in, and where it starts.
     pub(crate) fn macro_entry(&self, class: Class, method: usize) -> (usize, u32) {
@@ -791,9 +850,13 @@ impl Context<'_> {
         let macros = &mut self.shared.macros[code];
         macros.prepare();
         if let Some(program) = macros.program.take() {
-            let mut host = Host { context: self, class, guard: None };
-            let result =
-                program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host);
+            let result = if self.is_front() && class == Class::Threed {
+                let mut host = FrontThreedHost { context: self, unchanged: &UNCHANGED };
+                program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host)
+            } else {
+                let mut host = Host { context: self, class, guard: None };
+                program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host)
+            };
             self.shared.macros[code].program = Some(program);
             if let Err(why) = result {
                 self.shared.unknown(format!("a macro at {start:#x} stops: {why}"));
@@ -903,6 +966,7 @@ impl Context<'_> {
     }
 
     /// The methods that move data between memory and the macros' own (`SET_MME_MEM_ADDRESS_A` and those behind it).
+    #[cold]
     fn macro_dma(
         &mut self,
         class: Class,

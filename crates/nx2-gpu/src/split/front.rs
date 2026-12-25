@@ -92,6 +92,12 @@ static FRONT_THREED_FLAGS: LazyLock<[u8; MACRO_REGISTERS_START]> = LazyLock::new
     table
 });
 
+/// Copies the precomputed `FRONT_THREED_FLAGS` LUT once into `Shared` so hot calls avoid
+/// `LazyLock` atomic checks.
+pub(crate) fn front_threed_flags_table() -> [u8; MACRO_REGISTERS_START] {
+    *FRONT_THREED_FLAGS
+}
+
 /// `SYNC_INFO` and the like, which [`Context::front_threed`] only sends on.
 const fn is_only_sent(method: usize) -> bool {
     matches!(
@@ -132,7 +138,7 @@ pub(crate) struct ChannelFront {
     /// Ring position of the latest back-executed macro for this channel.
     back_last: u64,
     /// The words of the list that the channel waits for.
-    list: Option<ListSlot>,
+    pub(crate) list: Option<ListSlot>,
     /// Why the list is waited for.
     pub why: &'static str,
     /// The value that is waited for is one that the back releases, which wakes the front.
@@ -145,6 +151,9 @@ pub(crate) struct ChannelFront {
     memory_upload: UploadKeeper,
     /// Single-entry GPU-page -> device-page cache for front `CONST_BUFFER_DATA` `Wrote::At` notes.
     last_cb_page: (u32, u64, GPUVAddr, DAddr),
+    /// Set when resuming from a direct front `Hold::List { tick }` (`resumed_list_read` in Lichii
+    /// `dma_pusher.h:396`) so `front_list` does not re-wait on other channels' writers.
+    pub(crate) resumed_list_read: bool,
 }
 
 impl ChannelFront {
@@ -229,6 +238,7 @@ impl Default for ChannelFront {
             upload: UploadKeeper::default(),
             memory_upload: UploadKeeper::default(),
             last_cb_page: (u32::MAX, u64::MAX, u64::MAX, 0),
+            resumed_list_read: false,
         }
     }
 }
@@ -239,8 +249,17 @@ pub(crate) enum FrontList {
     Copied,
     Words(Vec<u32>),
     Unmapped,
+    /// A GPU command-list copy is still in flight until `tick`; channel suspends directly on the
+    /// front without waking `GPUBack` (`DmaPusher::pending_list_tick`).
+    PendingTick(u64),
     /// The back looks for them.
     Later,
+}
+
+enum FrontReadList {
+    Words(Vec<u32>),
+    Pending(u64),
+    Unknown,
 }
 
 /// The place that data of a list goes to, by the upload registers of a class (`UploadedRange`).
@@ -443,22 +462,18 @@ impl Context<'_> {
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     #[inline]
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
-        let class = Class::Threed;
-        let flags = FRONT_THREED_FLAGS[method];
+        let flags = self.shared.front_threed_flags[method];
         let has_back_owned = self.channel.front.has_any_back_owned();
-        // Ultra-fast path for plain non-executable 3D state writes in Track / TrackWithFilter /
+        // Ultra-fast path for known non-executable 3D state writes in Track / TrackWithFilter /
         // Passthrough mode (90%+ of all 3D methods, matching Lichii `maxwell_3d.cpp:2362-2381`).
-        if (flags & FLAG_EXECUTABLE) == 0 && !has_back_owned {
-            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+        if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !has_back_owned {
+            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+            let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
                 ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
-                    let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                     let reg_slot = &mut maxwell_3d.regs.reg_array_mut()[method];
                     let sh_slot = &mut maxwell_3d.shadow_state.reg_array_mut()[method];
                     if *reg_slot == argument && *sh_slot == argument {
-                        if (flags & FLAG_KNOWN) == 0 {
-                            self.named(class, method);
-                        }
                         return;
                     }
                     *reg_slot = argument;
@@ -466,29 +481,75 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    if (flags & FLAG_KNOWN) == 0 {
-                        self.named(class, method);
-                    }
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(method, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
                 ShadowRamControl::Passthrough => {
-                    let slot = &mut self.channel.engines.maxwell_3d.regs.reg_array_mut()[method];
+                    let slot = &mut maxwell_3d.regs.reg_array_mut()[method];
                     if *slot == argument {
-                        if (flags & FLAG_KNOWN) == 0 {
-                            self.named(class, method);
-                        }
                         return;
                     }
                     *slot = argument;
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    if (flags & FLAG_KNOWN) == 0 {
-                        self.named(class, method);
+                    if let Some(split) = self.shared.split() {
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
                     }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.front_threed_slow(method, argument, is_last_call, flags, has_back_owned);
+    }
+
+    #[inline(never)]
+    fn front_threed_slow(
+        &mut self,
+        method: usize,
+        argument: u32,
+        is_last_call: bool,
+        flags: u8,
+        has_back_owned: bool,
+    ) {
+        let class = Class::Threed;
+        // Plain non-executable unknown 3D state write in Track / TrackWithFilter / Passthrough.
+        if (flags & FLAG_EXECUTABLE) == 0 && !has_back_owned {
+            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+            let control = maxwell_3d.shadow_state.shadow_ram_control;
+            match control {
+                ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                    let reg_slot = &mut maxwell_3d.regs.reg_array_mut()[method];
+                    let sh_slot = &mut maxwell_3d.shadow_state.reg_array_mut()[method];
+                    if *reg_slot == argument && *sh_slot == argument {
+                        self.named(class, method);
+                        return;
+                    }
+                    *reg_slot = argument;
+                    *sh_slot = argument;
+                    self.channel.front.in_instance_loop = false;
+                    let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
+                    let groups = self.shared.groups[method];
+                    self.named(class, method);
+                    if let Some(split) = self.shared.split() {
+                        split.ring.state_write(method, argument, breaks_fast_draw, groups);
+                    }
+                    return;
+                }
+                ShadowRamControl::Passthrough => {
+                    let slot = &mut maxwell_3d.regs.reg_array_mut()[method];
+                    if *slot == argument {
+                        self.named(class, method);
+                        return;
+                    }
+                    *slot = argument;
+                    self.channel.front.in_instance_loop = false;
+                    let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
+                    let groups = self.shared.groups[method];
+                    self.named(class, method);
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(method, argument, breaks_fast_draw, groups);
                     }
@@ -808,10 +869,9 @@ impl Context<'_> {
             )
         {
             let tracked = control != ShadowRamControl::Passthrough;
-            let table = &*FRONT_THREED_FLAGS;
             for (i, &arg) in args.iter().enumerate() {
                 let m = start_method + i;
-                let flags = table[m];
+                let flags = self.shared.front_threed_flags[m];
                 if (flags & FLAG_EXECUTABLE) == 0 && (flags & FLAG_KNOWN) != 0 {
                     let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                     let reg_slot = &mut maxwell_3d.regs.reg_array_mut()[m];
@@ -1601,11 +1661,13 @@ impl Context<'_> {
     /// Attempts to read a GPU-written command list directly on the front thread via
     /// [`crate::renderer::View::try_read_gpu_written_command_list`] (matching Lichii
     /// `dma_pusher.cpp:1492-1565`) without suspending the channel or interrupting the back.
-    fn try_read_front_gpu_written_list(&mut self, at: GPUVAddr, size: usize) -> Option<Vec<u32>> {
+    fn try_read_front_gpu_written_list(&mut self, at: GPUVAddr, size: usize) -> FrontReadList {
         use crate::renderer::GpuWrittenList;
         let space = self.shared.spaces.get(&self.channel.space);
         let memory = MemoryManager { space, memory: &self.shared.memory };
-        let split = self.shared.split.as_deref_mut()?;
+        let Some(split) = self.shared.split.as_deref_mut() else {
+            return FrontReadList::Unknown;
+        };
         let bytes = size * 4;
         let mut out = vec![0u8; bytes];
         let end = at + bytes as u64;
@@ -1613,16 +1675,20 @@ impl Context<'_> {
         let mut past_sync = false;
         while chunk < end {
             let chunk_end = end.min((chunk & !0xfff) + 0x1000);
-            let device = memory.gpu_to_cpu_address(chunk)?;
+            let Some(device) = memory.gpu_to_cpu_address(chunk) else {
+                return FrontReadList::Unknown;
+            };
             let part = &mut out[(chunk - at) as usize..(chunk_end - at) as usize];
             if split.view.may_be_gpu_written(device, part.len() as u64) {
                 let mut tick = 0;
-                let mut where_at = split.view.try_read_gpu_written_command_list(
+                let Some(mut where_at) = split.view.try_read_gpu_written_command_list(
                     device,
                     part,
                     past_sync,
                     Some(&mut tick),
-                )?;
+                ) else {
+                    return FrontReadList::Unknown;
+                };
                 if where_at == GpuWrittenList::NeedsSync {
                     let sync_target = split.writes.sync_position().min(split.ring.position());
                     let start = Instant::now();
@@ -1630,30 +1696,56 @@ impl Context<'_> {
                         split.waits.add("a list, until the back is there", start.elapsed());
                     }
                     past_sync = true;
-                    where_at = split.view.try_read_gpu_written_command_list(
+                    let Some(retry) = split.view.try_read_gpu_written_command_list(
                         device,
                         part,
                         true,
                         Some(&mut tick),
-                    )?;
+                    ) else {
+                        return FrontReadList::Unknown;
+                    };
+                    where_at = retry;
+                }
+                if where_at == GpuWrittenList::Pending {
+                    match split.view.gpu_tick_status(tick) {
+                        Some((true, _)) => {
+                            let Some(retry) = split.view.try_read_gpu_written_command_list(
+                                device,
+                                part,
+                                past_sync,
+                                Some(&mut tick),
+                            ) else {
+                                return FrontReadList::Unknown;
+                            };
+                            where_at = retry;
+                        }
+                        Some((false, submitted)) => {
+                            if !submitted {
+                                split.ring.request_flush();
+                            }
+                            return FrontReadList::Pending(tick);
+                        }
+                        None => return FrontReadList::Unknown,
+                    }
                 }
                 match where_at {
                     GpuWrittenList::Copied => {}
                     GpuWrittenList::Synced => {
                         if !memory.read_block_unsafe(chunk, part) {
-                            return None;
+                            return FrontReadList::Unknown;
                         }
                     }
-                    GpuWrittenList::Pending
-                    | GpuWrittenList::Unknown
-                    | GpuWrittenList::NeedsSync => return None,
+                    GpuWrittenList::Pending => return FrontReadList::Pending(tick),
+                    GpuWrittenList::Unknown | GpuWrittenList::NeedsSync => {
+                        return FrontReadList::Unknown;
+                    }
                 }
             } else if !memory.read_block_unsafe(chunk, part) {
-                return None;
+                return FrontReadList::Unknown;
             }
             chunk = chunk_end;
         }
-        Some(crate::trace::words(&out))
+        FrontReadList::Words(crate::trace::words(&out))
     }
 
     /// The words of a list. `is_copied`: those from when it was handed in are right, unless the card or an image wrote there.
@@ -1665,6 +1757,7 @@ impl Context<'_> {
         is_copied: bool,
         is_new: bool,
     ) -> FrontList {
+        let resumed = std::mem::take(&mut self.channel.front.resumed_list_read);
         if let Some(slot) = self.channel.front.list.take() {
             let answer = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             return match answer {
@@ -1737,9 +1830,29 @@ impl Context<'_> {
             }
         }
         if is_newer {
-            // Lichii `dma_pusher.cpp:1509` (`WaitForListCopyWriters`): wait inline for any
-            // compute/copy writer overlapping this GPU-written command list before reading copies.
-            let copy_target = {
+            // Lichii `dma_pusher.cpp:722`: try GPU list-word slot placeholders BEFORE waiting on
+            // `WaitForListCopyWriters`, so culled/indirect dispatches never stall on `draws`.
+            if is_new && let Some(words) = self.take_list_words(at, size) {
+                return FrontList::Words(words);
+            }
+            // Lichii `dma_pusher.cpp:1496`: mark GPU-written command list pages directly on front.
+            if let Some(split) = self.shared.split() {
+                for (run_place, part) in runs.iter() {
+                    let mut page = run_place & !0xfff;
+                    let run_end = run_place + part.len() as u64;
+                    while page < run_end {
+                        if split.view.may_be_gpu_written(page, 0x1000) {
+                            split.view.mark_command_list_page(page);
+                        }
+                        page += 0x1000;
+                    }
+                }
+            }
+            // Lichii `dma_pusher.cpp:1507-1509` (`WaitForListCopyWriters`): skipped when resuming
+            // after `PendingTick`, since this list's writer already ran before suspension.
+            let copy_target = if resumed {
+                0
+            } else {
                 let Some(split) = self.shared.split() else { return FrontList::Unmapped };
                 let ran_now = split.ring.last_run();
                 let mut writers = target;
@@ -1763,16 +1876,18 @@ impl Context<'_> {
                     split.waits.add("a list, until the back is there", start.elapsed());
                 }
             }
-            let kept = self.shared.split().and_then(|split| split.kept_list_runs(&runs, size));
-            let words =
-                kept.or_else(|| self.try_read_front_gpu_written_list(at, size)).or_else(|| {
-                    match is_new {
-                        true => self.take_list_words(at, size),
-                        false => None,
-                    }
-                });
-            if let Some(words) = words {
+            if let Some(words) =
+                self.shared.split().and_then(|split| split.kept_list_runs(&runs, size))
+            {
                 return FrontList::Words(words);
+            }
+            match self.try_read_front_gpu_written_list(at, size) {
+                FrontReadList::Words(words) => return FrontList::Words(words),
+                FrontReadList::Pending(tick) => {
+                    self.channel.front.why = "a list copy on the card";
+                    return FrontList::PendingTick(tick);
+                }
+                FrontReadList::Unknown => {}
             }
             let Some(split) = self.shared.split() else { return FrontList::Unmapped };
             self.channel.front.why = "a list that the card wrote";

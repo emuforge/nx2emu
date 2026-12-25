@@ -248,9 +248,11 @@ impl Packet {
         self.seed.clear();
         self.words.clear();
         self.binds.clear();
-        self.consumed = [false; 256];
+        if !self.events_only {
+            self.consumed = [false; 256];
+            self.cleared = [false; 256];
+        }
         self.raised = [false; 256];
-        self.cleared = [false; 256];
         self.draw = DrawValues::default();
         self.values = EngineValues::default();
         self.has_values = false;
@@ -321,18 +323,9 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
         let raised = &packet.raised;
         if packet.events_only {
             // Unlend fast path: `consumed` and `cleared` are always empty, so OR `raised`
-            // directly in 8-byte chunks (auto-vectorizes to AVX2 `vpor`).
-            for (d_chunk, r_chunk) in
-                flags.as_chunks_mut::<8>().0.iter_mut().zip(raised.as_chunks::<8>().0)
-            {
-                let d = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(d_chunk[k])));
-                let r = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(r_chunk[k])));
-                if r != 0 {
-                    let out = (d | r).to_ne_bytes();
-                    for k in 0..8 {
-                        d_chunk[k] = out[k] != 0;
-                    }
-                }
+            // directly (auto-vectorizes to 8 AVX2 `vpor` instructions).
+            for (dst, &src) in flags.iter_mut().zip(raised.iter()) {
+                *dst |= src;
             }
         } else {
             let consumed = &packet.consumed;
@@ -602,24 +595,16 @@ impl Writes {
             self.key_words_written = true;
         }
         if events {
-            // Unlend fast path: write `src_flags & FORWARDED` directly into `packet.raised`
-            // in 8-byte chunks without touching `consumed` or `cleared` (saves 768 B/draw).
+            // Unlend fast path: copy `src_flags` directly into `packet.raised` (single 256-byte
+            // SIMD memcpy) and clear the 34 non-forwarded entries, without touching `consumed` or
+            // `cleared` (saves 768 B/draw).
             packet.events_only = true;
-            for ((dst, src), fwd) in packet
-                .raised
-                .as_chunks_mut::<8>()
-                .0
-                .iter_mut()
-                .zip(src_flags.as_chunks::<8>().0)
-                .zip(FORWARDED.as_chunks::<8>().0)
-            {
-                let s = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(src[k])));
-                let f = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(fwd[k])));
-                let out = (s & f).to_ne_bytes();
-                for k in 0..8 {
-                    dst[k] = out[k] != 0;
-                }
-            }
+            packet.raised.copy_from_slice(src_flags);
+            packet.raised[dirty_flags::NullEntry as usize] = false;
+            packet.raised[dirty_flags::IndexBuffer as usize] = false;
+            packet.raised[dirty_flags::VertexBuffer0 as usize
+                ..dirty_flags::VertexBuffer0 as usize + NUM_VERTEX_ARRAYS]
+                .fill(false);
             return;
         }
         packet.consumed = self.consumed;

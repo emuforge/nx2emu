@@ -30,7 +30,7 @@ use std::time::Duration;
 pub(crate) use back::{BackState, ListSlot};
 use back::{LIST_PAGE, ListPages};
 pub(crate) use elsewhere::Elsewhere;
-pub(crate) use front::{AcquireCheck, ChannelFront, FrontList};
+pub(crate) use front::{AcquireCheck, ChannelFront, FrontList, front_threed_flags_table};
 
 use crate::gpu::{Context, Counts, Gpu};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};

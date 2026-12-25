@@ -371,11 +371,15 @@ impl Context<'_> {
             if !self.is_list_done(tick) {
                 return false;
             }
+            if self.is_front() && self.channel.front.list.is_none() {
+                self.channel.front.resumed_list_read = true;
+            }
             self.channel.hold = None;
         }
         // Only a resume counts, and whether it was one shows in the count.
         let before = self.channel.dma_pusher.suspensions.load(Ordering::Acquire);
         if !self.has_reached_syncpoints() || !self.resume_acquire() {
+            self.channel.front.resumed_list_read = false;
             return false;
         }
         let now = self.channel.dma_pusher.suspensions.load(Ordering::Acquire);
@@ -582,6 +586,10 @@ impl Context<'_> {
                 FrontList::Copied => None,
                 FrontList::Words(words) => Some(words),
                 FrontList::Unmapped => Some(Vec::new()),
+                FrontList::PendingTick(tick) => {
+                    self.hold_list(tick, subindex, resume_offset);
+                    return false;
+                }
                 FrontList::Later => {
                     self.hold_list(0, subindex, resume_offset);
                     return false;
