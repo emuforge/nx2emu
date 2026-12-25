@@ -4661,14 +4661,20 @@ impl RasterizerVulkan {
     /// The writes of the guest's cores to pages the caches hold: what each write trap does in C++, before the command that
     /// may read them.
     pub fn note_cpu_writes(&mut self) {
-        self.note_landed_words();
+        if !self.landed_words.texture_cache.is_empty()
+            || !self.landed_words.pipeline_cache.is_empty()
+        {
+            self.note_landed_words();
+        }
         let mut pages = Vec::new();
         while let Some(range) = self.gpu.next_written(&self.device_memory) {
             let collect = self.on_cpu_write(range.0, range.1);
             self.gpu.noted_written(range, collect);
             pages.push(range.0);
         }
-        self.device_memory.watch_cached(&pages);
+        if !pages.is_empty() {
+            self.device_memory.watch_cached(&pages);
+        }
     }
 
     /// The rest of `invalidate_inline_data` for the words that `CachesFlush::land_owed_words` landed.
@@ -4810,6 +4816,10 @@ impl RasterizerVulkan {
 
     pub fn flush_deferred(&mut self) {
         self.scheduler.flush_deferred(&mut self.state_tracker);
+    }
+
+    pub fn flush_deferred_if_due(&mut self) {
+        self.scheduler.flush_deferred_if_due(&mut self.state_tracker);
     }
 
     pub fn flush_query_results(&mut self, addr: DAddr, size: u64) {

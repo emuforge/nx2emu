@@ -374,16 +374,21 @@ impl Inner {
 }
 
 /// Brings back what the card wrote, for the guest's threads.
-struct Reader(Weak<Mutex<Inner>>);
+struct Reader {
+    inner: Weak<Mutex<Inner>>,
+    waiting: Arc<AtomicBool>,
+}
 
 impl ReadBack for Reader {
     /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. In Lichii the GPU thread
     /// submits the downloads and goes on, and the reading thread waits for them. Here the reading thread does both, and has
     /// the renderer's lock for the first only.
     fn read_back(&self, page: PAddr) {
-        let Some(renderer) = self.0.upgrade() else { return };
+        let Some(renderer) = self.inner.upgrade() else { return };
         let mut last = None;
+        self.waiting.store(true, Ordering::Release);
         let mut inner = lock(&renderer);
+        self.waiting.store(false, Ordering::Release);
         let rasterizer = &mut inner.renderer.rasterizer;
         rasterizer.note_cpu_writes();
         let device_memory = Arc::clone(&rasterizer.device_memory);
@@ -405,7 +410,37 @@ impl ReadBack for Reader {
             let card = Arc::clone(rasterizer.scheduler.get_master_semaphore());
             drop(inner);
             card.wait(tick);
-            lock(&renderer).renderer.rasterizer.land_reads(tick);
+            self.waiting.store(true, Ordering::Release);
+            let mut inner = lock(&renderer);
+            self.waiting.store(false, Ordering::Release);
+            inner.renderer.rasterizer.land_reads(tick);
+        }
+    }
+}
+
+/// Access to [`Inner`], either reusing the batch-scoped guard or locking on demand.
+enum InnerAccess<'a> {
+    Held(&'a mut Inner),
+    Guard(MutexGuard<'a, Inner>),
+}
+
+impl std::ops::Deref for InnerAccess<'_> {
+    type Target = Inner;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Held(inner) => inner,
+            Self::Guard(guard) => guard,
+        }
+    }
+}
+
+impl std::ops::DerefMut for InnerAccess<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Held(inner) => inner,
+            Self::Guard(guard) => guard,
         }
     }
 }
@@ -413,12 +448,23 @@ impl ReadBack for Reader {
 /// The number that the folder of [`Options::cache`] stands for: that is a title's own already, and 0 loads nothing.
 const TITLE_OF_CACHE: u64 = 1;
 
+/// Holds the batch-scoped `MutexGuard` on the GPU thread. Always `None` outside
+/// `begin_batch`..`end_batch` so `VulkanRenderer` can safely move between threads.
+struct HeldGuard(Option<MutexGuard<'static, Inner>>);
+
+// SAFETY: `HeldGuard` is always `None` when `VulkanRenderer` is constructed or moved between
+// threads; `begin_batch` and `end_batch` run on the same thread.
+unsafe impl Send for HeldGuard {}
+
 /// Draws with Vulkan, as Lichii's rasterizer does.
 ///
 /// The functions that [`Renderer::signal_fence`] and its like get are called in [`Renderer::release_fences`], and with the
 /// other calls that release fences.
 pub struct VulkanRenderer {
+    // Declared before `inner` so Rust always drops any held guard before `inner` itself.
+    held: HeldGuard,
     inner: Arc<Mutex<Inner>>,
+    reader_waiting: Arc<AtomicBool>,
     guest: PhysicalMemory,
     device_memory: Arc<MaxwellDeviceMemoryManager>,
 }
@@ -471,8 +517,12 @@ impl VulkanRenderer {
             said: HashSet::new(),
         };
         let inner = Arc::new(Mutex::new(inner));
-        guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
-        Ok(Self { inner, guest, device_memory })
+        let reader_waiting = Arc::new(AtomicBool::new(false));
+        guest.tracker().set_read_back(Some(Arc::new(Reader {
+            inner: Arc::downgrade(&inner),
+            waiting: Arc::clone(&reader_waiting),
+        })));
+        Ok(Self { held: HeldGuard(None), inner, reader_waiting, guest, device_memory })
     }
 
     /// The card's name with its driver.
@@ -596,7 +646,7 @@ impl VulkanRenderer {
     /// Fills memory with a value of 32 bits, in order with the draws: the processor does it, once the card is done with the
     /// range. Address and size are multiples of 4.
     pub fn fill(&mut self, at: PAddr, size: u64, value: u32) {
-        let mut inner = lock(&self.inner);
+        let mut inner = self.inner_raw();
         let rasterizer = &mut inner.renderer.rasterizer;
         rasterizer.flush_region(at.0, size, CacheType::ALL);
         let bytes = value.to_le_bytes().repeat(size as usize / 4);
@@ -604,17 +654,43 @@ impl VulkanRenderer {
         rasterizer.invalidate_region(at.0, size, CacheType::ALL);
     }
 
+    /// Accesses [`Inner`] via the batch-scoped guard when held, or locks on demand.
+    #[inline(always)]
+    fn inner_raw(&mut self) -> InnerAccess<'_> {
+        if self.held.0.is_some() {
+            if self.reader_waiting.load(Ordering::Acquire) {
+                self.held.0 = None;
+                std::thread::yield_now();
+                self.acquire_held();
+            }
+            return InnerAccess::Held(self.held.0.as_deref_mut().expect("held guard"));
+        }
+        InnerAccess::Guard(lock(&self.inner))
+    }
+
     /// The renderer for a command, with the processor's writes before it noted.
-    fn inner(&self) -> MutexGuard<'_, Inner> {
-        let mut inner = lock(&self.inner);
+    #[inline(always)]
+    fn inner(&mut self) -> InnerAccess<'_> {
+        let mut inner = self.inner_raw();
         inner.renderer.rasterizer.note_cpu_writes();
         inner
+    }
+
+    fn acquire_held(&mut self) {
+        if self.held.0.is_some() {
+            return;
+        }
+        let guard = lock(&self.inner);
+        // SAFETY: `self.inner` is heap-pinned behind `Arc<Mutex<Inner>>`, `held` is declared before
+        // `inner` and explicitly cleared in `end_batch` and `Drop`, and never escapes `self`.
+        let guard: MutexGuard<'static, Inner> = unsafe { std::mem::transmute(guard) };
+        self.held.0 = Some(guard);
     }
 
     /// Calls `f` with the engines and the memory manager of a command's channel. Without those, which the front end says, it
     /// does nothing.
     fn with_channel<R: Default>(
-        &self,
+        &mut self,
         state: &mut dyn EngineState,
         f: impl FnOnce(&mut Inner, &mut ChannelInfo<'_>) -> R,
     ) -> R {
@@ -635,6 +711,7 @@ impl VulkanRenderer {
 impl Drop for VulkanRenderer {
     /// Waits for the card and calls the fences that are left. What only the card has is gone.
     fn drop(&mut self) {
+        self.held.0 = None;
         self.guest.tracker().set_read_back(None);
         let mut inner = lock(&self.inner);
         let Inner { renderer, shares, .. } = &mut *inner;
@@ -716,7 +793,7 @@ impl Renderer for VulkanRenderer {
     }
 
     fn set_semaphores(&mut self, semaphores: Arc<Semaphores>) {
-        lock(&self.inner).renderer.rasterizer.gpu.set_semaphores(semaphores);
+        self.inner_raw().renderer.rasterizer.gpu.set_semaphores(semaphores);
     }
 
     fn initialize_channel(&mut self, id: i32, state: &mut dyn EngineState) {
@@ -896,6 +973,10 @@ impl Renderer for VulkanRenderer {
     }
 
     fn has_pending_fences(&self) -> bool {
+        if let Some(inner) = self.held.0.as_deref() {
+            return inner.renderer.rasterizer.fence_manager.has_pending_fences()
+                || inner.renderer.rasterizer.scheduler.has_flush_pending();
+        }
         let inner = lock(&self.inner);
         inner.renderer.rasterizer.fence_manager.has_pending_fences()
             || inner.renderer.rasterizer.scheduler.has_flush_pending()
@@ -911,6 +992,18 @@ impl Renderer for VulkanRenderer {
 
     fn flush_deferred(&mut self) {
         self.inner().renderer.rasterizer.flush_deferred();
+    }
+
+    fn flush_deferred_if_due(&mut self) {
+        self.inner().renderer.rasterizer.flush_deferred_if_due();
+    }
+
+    fn begin_batch(&mut self) {
+        self.acquire_held();
+    }
+
+    fn end_batch(&mut self) {
+        self.held.0 = None;
     }
 
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {
@@ -1121,7 +1214,7 @@ impl Renderer for VulkanRenderer {
     }
 
     fn mappings_changed(&mut self, as_id: usize, memory: front::MemoryManager<'_>) {
-        lock(&self.inner).managers.follow(as_id as u32, memory);
+        self.inner_raw().managers.follow(as_id as u32, memory);
     }
 
     fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {

@@ -67,14 +67,33 @@ const fn div_ceil_log2(value: u32, align_log2: u32) -> u32 {
 /// Where each 16-byte unit of a GOB row lies within the GOB, by row (y & 7) and unit (x / 16 & 3). The 16 bytes of a unit
 /// are contiguous. A GOB's own offset is a multiple of `GOB_SIZE`, so the native tiling's swap of bits 5 and 6 only moves
 /// units within it.
-fn gob_unit_offsets(native_tiling: bool) -> [u32; GOB_SIZE_Y as usize * 4] {
-    std::array::from_fn(|index| {
-        let (row, unit) = (index as u32 / 4, index as u32 % 4);
-        native_gob_offset(
+const fn build_gob_unit_offsets(native_tiling: bool) -> [u32; GOB_SIZE_Y as usize * 4] {
+    let mut table = [0u32; GOB_SIZE_Y as usize * 4];
+    let mut index = 0usize;
+    while index < table.len() {
+        let row = (index as u32) / 4;
+        let unit = (index as u32) % 4;
+        table[index] = native_gob_offset(
             pdep(SWIZZLE_X_BITS, unit * 16) | pdep(SWIZZLE_Y_BITS, row),
             native_tiling,
-        )
-    })
+        );
+        index += 1;
+    }
+    table
+}
+
+const GOB_UNIT_OFFSETS_LEGACY: [u32; GOB_SIZE_Y as usize * 4] = build_gob_unit_offsets(false);
+const GOB_UNIT_OFFSETS_NATIVE: [u32; GOB_SIZE_Y as usize * 4] = build_gob_unit_offsets(true);
+
+const fn gob_unit_offsets(native_tiling: bool) -> &'static [u32; GOB_SIZE_Y as usize * 4] {
+    if native_tiling { &GOB_UNIT_OFFSETS_NATIVE } else { &GOB_UNIT_OFFSETS_LEGACY }
+}
+
+/// Copies a fixed 16-byte GOB unit without calling into libc `memcpy`.
+#[inline(always)]
+fn copy_unit16(dst: &mut [u8], to: usize, src: &[u8], from: usize) {
+    let bytes: [u8; 16] = src[from..from + 16].try_into().unwrap();
+    dst[to..to + 16].copy_from_slice(&bytes);
 }
 
 /// `std::memcpy(&output[to], &input[from], size)`. A place outside of the two is said and left out.
@@ -143,6 +162,41 @@ fn swizzle_subrect_impl(
                 let row_offsets = &unit_offsets[((y & (GOB_SIZE_Y - 1)) * 4) as usize..][..4];
                 let x_begin = origin_x * bytes_per_pixel;
                 let x_end = (origin_x + extent_x) * bytes_per_pixel;
+                if (x_begin | x_end) & 15 == 0 && x_begin < x_end {
+                    let base_zy = offset_z.wrapping_add(offset_y);
+                    let last_x = x_end - 16;
+                    let max_swz = base_zy
+                        .wrapping_add((last_x >> GOB_SIZE_X_SHIFT) << x_shift)
+                        .wrapping_add(GOB_SIZE) as usize;
+                    let lin_end = row_linear.wrapping_add(x_end - x_begin) as usize;
+                    if to_linear && max_swz <= output.len() && lin_end <= input.len() {
+                        let mut x = x_begin;
+                        let mut lin = row_linear as usize;
+                        while x < x_end {
+                            let swz = base_zy
+                                .wrapping_add((x >> GOB_SIZE_X_SHIFT) << x_shift)
+                                .wrapping_add(row_offsets[((x >> 4) & 3) as usize])
+                                as usize;
+                            copy_unit16(output, swz, input, lin);
+                            x += 16;
+                            lin += 16;
+                        }
+                        continue;
+                    } else if !to_linear && max_swz <= input.len() && lin_end <= output.len() {
+                        let mut x = x_begin;
+                        let mut lin = row_linear as usize;
+                        while x < x_end {
+                            let swz = base_zy
+                                .wrapping_add((x >> GOB_SIZE_X_SHIFT) << x_shift)
+                                .wrapping_add(row_offsets[((x >> 4) & 3) as usize])
+                                as usize;
+                            copy_unit16(output, lin, input, swz);
+                            x += 16;
+                            lin += 16;
+                        }
+                        continue;
+                    }
+                }
                 let mut x = x_begin;
                 while x < x_end {
                     let run = (16 - (x & 15)).min(x_end - x);

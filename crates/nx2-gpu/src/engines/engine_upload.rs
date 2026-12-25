@@ -273,15 +273,34 @@ impl Context<'_> {
         who: &str,
         change: impl FnOnce(&mut [u8]),
     ) {
-        let mut data = vec![0; size];
+        self.cached_write_overwrite(at, size, is_safe, false, who, change);
+    }
+
+    /// Like [`Self::cached_write`], reusing a persistent scratch buffer and skipping the initial
+    /// guest memory readback when `overwrite_whole` guarantees `change` writes every byte of `0..size`.
+    pub(crate) fn cached_write_overwrite(
+        &mut self,
+        at: GPUVAddr,
+        size: usize,
+        is_safe: bool,
+        overwrite_whole: bool,
+        who: &str,
+        change: impl FnOnce(&mut [u8]),
+    ) {
+        const MAX_KEEP_SCRATCH: usize = 32 << 20;
+        let mut data = std::mem::take(&mut self.shared.dma_dst_scratch);
+        data.resize(size, 0);
         // One that is not written after Lichii's has to be asked for the destination too: see `Renderer::copy`.
         if is_safe || !self.shared.renderer.is_rasterizer() {
-            self.read_block(at, &mut data, CacheType::ALL);
-        } else {
-            self.read_block_unsafe(at, &mut data);
+            self.read_block(at, &mut data[..size], CacheType::ALL);
+        } else if !overwrite_whole {
+            self.read_block_unsafe(at, &mut data[..size]);
         }
-        change(&mut data);
-        self.write_block_cached(at, &data, Order::Copy, who);
+        change(&mut data[..size]);
+        self.write_block_cached(at, &data[..size], Order::Copy, who);
+        if data.capacity() <= MAX_KEEP_SCRATCH {
+            self.shared.dma_dst_scratch = data;
+        }
     }
 
     /// `RasterizerInterface::AccelerateInlineToMemory`: data of the list goes to memory, in order with the work before it.

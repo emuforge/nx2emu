@@ -82,7 +82,11 @@ impl BackState {
             let next = match ring.try_next() {
                 Some(next) => next,
                 None => {
-                    self.gpu.shared.renderer.flush_deferred();
+                    if !self.lists.is_empty() {
+                        self.gpu.shared.renderer.flush_deferred();
+                    } else {
+                        self.gpu.shared.renderer.flush_deferred_if_due();
+                    }
                     let has_waits =
                         !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
                     let start = Instant::now();
@@ -110,10 +114,14 @@ impl BackState {
             };
             match next {
                 Next::Batch(mut batch) => {
+                    self.gpu.shared.renderer.begin_batch();
                     self.take(&mut batch);
+                    self.gpu.shared.renderer.end_batch();
                     ring.done(batch);
                 }
-                Next::Nothing => {}
+                Next::Nothing => {
+                    self.gpu.shared.renderer.flush_deferred();
+                }
                 Next::End => break,
             }
             for call in ring.urgent() {
@@ -201,6 +209,7 @@ impl BackState {
         let answer = match words {
             Some(Some(ListWords::Later(tick))) => {
                 read.tick = Some(tick);
+                self.gpu.shared.renderer.flush_deferred();
                 return false;
             }
             Some(answer) => answer,

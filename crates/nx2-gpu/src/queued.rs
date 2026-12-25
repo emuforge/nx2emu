@@ -802,6 +802,24 @@ impl Queue {
         }
     }
 
+    pub(crate) fn flush_deferred_if_due(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.flush_deferred_if_due();
+        }
+    }
+
+    pub(crate) fn begin_batch(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.begin_batch();
+        }
+    }
+
+    pub(crate) fn end_batch(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.end_batch();
+        }
+    }
+
     pub(crate) fn flush_commands(&mut self) {
         passed_on!(self, renderer => renderer.flush_commands(), thread => {
             thread.push(Command::Submit);

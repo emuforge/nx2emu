@@ -631,6 +631,15 @@ pub trait Renderer: Send {
     }
     /// Submits any Vulkan work whose submission was deferred while batching on the split back thread.
     fn flush_deferred(&mut self) {}
+    /// Submits deferred Vulkan work only if the batching window has elapsed.
+    fn flush_deferred_if_due(&mut self) {
+        self.flush_deferred();
+    }
+    /// Marks the start of a contiguous batch of commands from the back thread (allows holding
+    /// internal renderer locks across the batch).
+    fn begin_batch(&mut self) {}
+    /// Marks the end of a contiguous batch started by [`Self::begin_batch`].
+    fn end_batch(&mut self) {}
     /// `FlushQueryResults`: reports of the range are written to guest memory.
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {
         self.flush_region(addr, size, CacheType::QUERY_CACHE);

@@ -225,6 +225,10 @@ pub struct Shared {
     pub(crate) split: Option<Box<Split>>,
     /// This is the back.
     pub(crate) is_back: bool,
+    /// Reusable scratch buffers for CPU DMA / upload swizzling (avoids per-copy heap page faults).
+    pub(crate) dma_src_scratch: Vec<u8>,
+    pub(crate) dma_dst_scratch: Vec<u8>,
+    pub(crate) dma_mid_scratch: Vec<u8>,
 }
 
 impl Shared {
@@ -602,6 +606,9 @@ impl Gpu {
             ending,
             split: None,
             is_back: false,
+            dma_src_scratch: Vec::new(),
+            dma_dst_scratch: Vec::new(),
+            dma_mid_scratch: Vec::new(),
         };
         Self { shared, channels: BTreeMap::new() }
     }

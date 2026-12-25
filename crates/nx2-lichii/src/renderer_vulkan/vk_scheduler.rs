@@ -1767,6 +1767,30 @@ impl Scheduler {
         }
     }
 
+    /// Submits deferred work only if the deferred batching window has elapsed.
+    pub fn flush_deferred_if_due(&mut self, state_tracker: &mut StateTracker) {
+        if !self.flush_pending {
+            return;
+        }
+        static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
+            std::env::var("EDEN_NX2_FENCE_FLUSH_US")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(500)
+        });
+        let interval_us = *INTERVAL_US;
+        let due = interval_us <= 0
+            || self
+                .last_flush
+                .is_none_or(|last| last.elapsed() >= Duration::from_micros(interval_us as u64));
+        if due {
+            self.join_recorders();
+            if self.flush_pending {
+                self.flush(state_tracker);
+            }
+        }
+    }
+
     /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
     /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
     pub fn idle_gpu_awaits_work(&mut self) -> bool {

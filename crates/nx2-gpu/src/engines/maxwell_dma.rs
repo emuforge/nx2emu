@@ -18,7 +18,9 @@ use crate::log;
 use crate::memory_manager::{GPUVAddr, Order, is_pitch_kind};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::renderer::Copy2d;
-use crate::textures::decoders::{calculate_size, swizzle_subrect, unswizzle_subrect};
+use crate::textures::decoders::{
+    GOB_SIZE_X, GOB_SIZE_Y, calculate_size, swizzle_subrect, unswizzle_subrect,
+};
 
 /// Who writes, for what is not understood.
 const WHO: &str = "a copy of the copy engine";
@@ -631,12 +633,16 @@ impl Context<'_> {
 
         // Before the read below, which can flush a GPU-written image and clear what this checks.
         let src_native = self.native_tiling_at(src_address, src_size);
-        let mut source = vec![0; src_size];
-        self.read_block(src_address, &mut source, CacheType::ALL);
-        self.cached_write(dst_operand.address, dst_size, false, WHO, |to| {
+        let mut source = std::mem::take(&mut self.shared.dma_src_scratch);
+        source.resize(src_size, 0);
+        self.read_block(src_address, &mut source[..src_size], CacheType::ALL);
+        let overwrite_whole = x_elements.wrapping_mul(bytes_per_pixel) == dst_operand.pitch
+            && regs.line_count <= height.saturating_sub(y_offset)
+            && src_params.depth <= 1;
+        self.cached_write_overwrite(dst_operand.address, dst_size, false, overwrite_whole, WHO, |to| {
             unswizzle_subrect(
                 to,
-                &source,
+                &source[..src_size],
                 bytes_per_pixel,
                 width,
                 height,
@@ -656,6 +662,9 @@ impl Context<'_> {
                 apply_accelerated_remap_rows(to, x_elements, remap_lines, pitch, remap.kind);
             }
         });
+        if source.capacity() <= 32 << 20 {
+            self.shared.dma_src_scratch = source;
+        }
     }
 
     fn copy_pitch_to_block_linear(&mut self, regs: &Regs) {
@@ -730,26 +739,40 @@ impl Context<'_> {
             && x_elements >= width
             && regs.line_count >= height
             && dst_params.depth <= 1;
-        let mut source = vec![0; src_size];
-        self.read_block(src_addr, &mut source, CacheType::ALL);
-        self.cached_write(dst_addr, dst_size, !covers_full_surface, WHO, |to| {
-            swizzle_subrect(
-                to,
-                &source,
-                bytes_per_pixel,
-                width,
-                height,
-                dst_params.depth,
-                x_offset,
-                y_offset,
-                x_elements,
-                regs.line_count,
-                block_size.height(),
-                block_size.depth(),
-                pitch_in,
-                dst_native,
-            );
-        });
+        let overwrite_whole = covers_full_surface
+            && width.wrapping_mul(bytes_per_pixel).is_multiple_of(GOB_SIZE_X)
+            && height.is_multiple_of(GOB_SIZE_Y << block_size.height());
+        let mut source = std::mem::take(&mut self.shared.dma_src_scratch);
+        source.resize(src_size, 0);
+        self.read_block(src_addr, &mut source[..src_size], CacheType::ALL);
+        self.cached_write_overwrite(
+            dst_addr,
+            dst_size,
+            !covers_full_surface,
+            overwrite_whole,
+            WHO,
+            |to| {
+                swizzle_subrect(
+                    to,
+                    &source[..src_size],
+                    bytes_per_pixel,
+                    width,
+                    height,
+                    dst_params.depth,
+                    x_offset,
+                    y_offset,
+                    x_elements,
+                    regs.line_count,
+                    block_size.height(),
+                    block_size.depth(),
+                    pitch_in,
+                    dst_native,
+                );
+            },
+        );
+        if source.capacity() <= 32 << 20 {
+            self.shared.dma_src_scratch = source;
+        }
         if dst_native {
             self.mark_native_layout(dst_addr, dst_size);
         }
@@ -799,17 +822,20 @@ impl Context<'_> {
         let dst_size = surface_size(&dst, bytes_per_pixel, dst_width);
 
         let pitch = x_elements.wrapping_mul(bytes_per_pixel);
-        let mut intermediate = vec![0; pitch.wrapping_mul(regs.line_count) as usize];
+        let mid_size = pitch.wrapping_mul(regs.line_count) as usize;
+        let mut intermediate = std::mem::take(&mut self.shared.dma_mid_scratch);
+        intermediate.resize(mid_size, 0);
 
         // Before the reads below, which can flush GPU-written images and clear what this checks.
         let src_native = self.native_tiling_at(src_address, src_size);
         let dst_native = self.native_tiling_at(dst_address, dst_size);
-        let mut source = vec![0; src_size];
-        self.read_block(src_address, &mut source, CacheType::ALL);
+        let mut source = std::mem::take(&mut self.shared.dma_src_scratch);
+        source.resize(src_size, 0);
+        self.read_block(src_address, &mut source[..src_size], CacheType::ALL);
         self.cached_write(dst_address, dst_size, true, WHO, |to| {
             unswizzle_subrect(
-                &mut intermediate,
-                &source,
+                &mut intermediate[..mid_size],
+                &source[..src_size],
                 bytes_per_pixel,
                 src_width,
                 src.height,
@@ -825,7 +851,7 @@ impl Context<'_> {
             );
             swizzle_subrect(
                 to,
-                &intermediate,
+                &intermediate[..mid_size],
                 bytes_per_pixel,
                 dst_width,
                 dst.height,
@@ -840,6 +866,12 @@ impl Context<'_> {
                 dst_native,
             );
         });
+        if source.capacity() <= 32 << 20 {
+            self.shared.dma_src_scratch = source;
+        }
+        if intermediate.capacity() <= 32 << 20 {
+            self.shared.dma_mid_scratch = intermediate;
+        }
         if dst_native {
             self.mark_native_layout(dst_address, dst_size);
         }

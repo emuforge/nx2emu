@@ -249,6 +249,15 @@ impl Renderer for Watched {
     fn flush_deferred(&mut self) {
         self.renderer.flush_deferred();
     }
+    fn flush_deferred_if_due(&mut self) {
+        self.renderer.flush_deferred_if_due();
+    }
+    fn begin_batch(&mut self) {
+        self.renderer.begin_batch();
+    }
+    fn end_batch(&mut self) {
+        self.renderer.end_batch();
+    }
     fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
         self.renderer.note_gpu_written_command_list_synced(page);
     }
