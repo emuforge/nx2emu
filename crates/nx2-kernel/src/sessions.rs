@@ -401,6 +401,7 @@ impl Machine {
             for session in reply.sessions {
                 answer.moved.push(self.open(session)?);
             }
+            answer.moved.extend(std::iter::repeat_n(0, reply.null_moves));
         }
         Ok(answer)
     }

@@ -318,7 +318,7 @@ impl Interface for DisplaySession {
         fixed(104, "QueryDisplayHdrStatus", 8, 12, Self::dynamic_range),
         fixed(105, "QueryDisplayHdrPaperWhite", 8, 4, Self::white),
         real(106, "GetBufferMaxResolution", 8, 8, Self::max_resolution),
-        named(107, "Unknown107"),
+        guess(107, "Unknown107", 0, ZEROS, Self::unknown),
         named(108, "Unknown108"),
         guess(111, "Unknown111", 0, ZEROS, Self::unknown),
         named(112, "Unknown112"),
@@ -350,7 +350,7 @@ impl Interface for DisplaySession {
         guess(351, "Unknown351", 0, ZEROS, Self::unknown),
         named(352, "Unknown352"),
         named(353, "Unknown353"),
-        named(354, "Unknown354"),
+        guess(354, "Unknown354", 0, ZEROS, Self::unknown),
         named(355, "Unknown355"),
         named(356, "Unknown356"),
         named(358, "Unknown358"),
@@ -463,7 +463,7 @@ mod tests {
         display.gives(kernel, 1, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 3, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 5, &[], &[7, 0, 0, 0]);
-        for command in [51, 101, 111, 201, 251, 351] {
+        for command in [51, 101, 107, 111, 201, 251, 351, 354] {
             display.gives(kernel, command, b"default\0", &[0; ZEROS]);
         }
         display.gives(kernel, 212, &[0; 8], &[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);

@@ -466,6 +466,9 @@ impl SelfController {
     fn unknown_230(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u16(0).reply()
     }
+    fn zeroed(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bytes(4, &[0; 128]).reply()
+    }
 }
 
 impl Interface for SelfController {
@@ -531,12 +534,12 @@ impl Interface for SelfController {
         guess(240, "Unknown240", 4, 0, Self::nothing),
         named(1000, "GetDebugStorageChannel"),
         guess(2000, "GetGraphicsSystemSession (Switch 2)", 0, 0, Self::graphics),
-        named(2100, "Unknown2100"),
-        named(2200, "Unknown2200"),
-        named(2300, "Unknown2300"),
-        named(2400, "Unknown2400"),
-        named(2401, "Unknown2401"),
-        named(2402, "Unknown2402"),
+        guess(2100, "Unknown2100 (guessed)", 0, 128, Self::zeroed),
+        guess(2200, "Unknown2200 (guessed)", 0, 128, Self::zeroed),
+        guess(2300, "Unknown2300 (guessed)", 0, 128, Self::zeroed),
+        guess(2400, "Unknown2400 (guessed)", 0, 128, Self::zeroed),
+        guess(2401, "Unknown2401 (guessed)", 0, 128, Self::zeroed),
+        guess(2402, "Unknown2402 (guessed)", 0, 128, Self::zeroed),
     ];
 }
 
@@ -1154,6 +1157,9 @@ mod tests {
         own.event(kernel, 91, &[]);
         own.gives(kernel, 230, &[0; 4], &[0; 4]);
         let _: Probe<GraphicsServer> = own.hands(kernel, 2000, &[]);
+        for command in [2100, 2200, 2300, 2400, 2401, 2402] {
+            own.gives(kernel, command, &[], &[0; 128]);
+        }
         own.all_tried(kernel);
     }
 

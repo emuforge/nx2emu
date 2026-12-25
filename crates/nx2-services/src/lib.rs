@@ -18,7 +18,9 @@ mod aoc;
 mod apm;
 mod applet;
 mod applets;
+mod auddmg;
 mod background;
+mod bsd;
 mod channel;
 mod control;
 mod display;
@@ -32,6 +34,7 @@ pub mod hid;
 mod images;
 mod language;
 mod lm;
+mod nfp;
 mod nifm;
 mod nvdrv;
 mod opus;
@@ -194,6 +197,14 @@ impl Console {
         ports
             .register("audren:u", move |_| sound::RendererManager(sound.clone()))
             .expect("each name is registered once");
+        let sysmix = auddmg::SysmixState::new();
+        let sysmix_dm = sysmix.clone();
+        ports
+            .register("auddmg:u", move |_| auddmg::AudioDeviceManager(sysmix_dm.clone()))
+            .expect("each name is registered once");
+        ports
+            .register("audsmx:u", move |_| auddmg::SoundMixer(sysmix.clone()))
+            .expect("each name is registered once");
         ports.register("hwopus", |_| opus::OpusDecoders).expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
@@ -257,6 +268,8 @@ fn register(ports: &ports::Ports, shared: &am::Shared, program: u64) -> Result<(
     })?;
     ports.register("lm", |_| lm::LogManager)?;
     ports.register("nifm:u", |_| nifm::Network)?;
+    ports.register("nfp:user", |_| nfp::NfpUser)?;
+    ports.register("bsd:u", |_| bsd::Sockets::default())?;
     ports.register("prepo:u", |_| prepo::PlayReports)?;
     ports.register("friend:u", |_| friends::Friends)
 }

@@ -255,6 +255,10 @@ impl GraphicsServer {
     fn features(&mut self, call: &mut Call<'_>) -> Answer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
+    /// One bit of session state, clear (after Lichii `nx2_gsv.h`).
+    fn session_flag(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(0).reply()
+    }
     fn driver(&mut self, call: &mut Call<'_>) -> Answer {
         handle(DriverSession::new(self.graphics.spaces.clone()), call)
     }
@@ -453,7 +457,7 @@ impl Interface for GraphicsServer {
         named(123, "Unknown123"),
         named(124, "Unknown124"),
         named(125, "Unknown125"),
-        named(126, "GetSessionFlag"),
+        guess(126, "GetSessionFlag (guessed)", 0, 4, Self::session_flag),
         named(131, "Unknown131"),
         named(133, "Unknown133"),
         named(187, "Unknown187"),
@@ -520,7 +524,7 @@ impl Interface for GraphicsServer {
         guess(901, "VideoInitialize (guessed)", 0, 0, Self::nothing),
         guess(902, "OpenVideoDecoderSession (guessed)", 0, 0, Self::video),
         guess(903, "VideoFinalize (guessed)", 0, 0, Self::nothing),
-        named(905, "OpenVideoDecoderSessionWithFlag"),
+        guess(905, "OpenVideoDecoderSessionWithFlag (guessed)", 0, 0, Self::video),
         guess(906, "OpenVideoDecoderSessionWithVersion", 0, 0, Self::video),
         real(911, "CreateDecoderImage", 72, 4, Self::create_video_image),
         real(912, "DestroyDecoderImage", 4, 0, Self::destroy_image),
@@ -534,7 +538,7 @@ impl Interface for GraphicsServer {
         named(1091, "Unknown1091"),
         fixed(1101, "CheckPermission1101", 0, 0, Self::nothing),
         fixed(1102, "CheckPermission1102", 0, 0, Self::nothing),
-        named(1111, "SetFeatureVersion"),
+        fixed(1111, "SetFeatureVersion", 4, 0, Self::nothing),
         named(1112, "Unknown1112"),
         named(1113, "Unknown1113"),
         named(1121, "OpenGpuTimeSession"),
@@ -749,8 +753,10 @@ mod tests {
         let _: Probe<DisplaySession> = server.hands(kernel, 305, &[0; 8]);
         server.gives(kernel, 434, &[1, 0, 0, 0], &[]);
         server.gives(kernel, 5, &[], &[]);
+        server.gives(kernel, 126, &[], &[0; 4]);
+        server.gives(kernel, 1111, &[1, 0, 0, 0], &[]);
         let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
-        for (first, open) in [(901, 902), (1001, 1002), (903, 906)] {
+        for (first, open) in [(901, 902), (1001, 1002), (903, 905), (903, 906)] {
             server.gives(kernel, first, &[], &[]);
             let _: Probe<VideoServer> = server.hands(kernel, open, &[]);
         }

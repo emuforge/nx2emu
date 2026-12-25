@@ -3,7 +3,7 @@
 use nx2_kernel::ipc::{Give, KernelCalls, Reply};
 use nx2_types::ResultCode;
 
-use crate::framework::{Answer, Call, Command, Events, Interface, Out, done, fixed, named, real};
+use crate::framework::{Answer, Call, Command, Events, Interface, Out, done, fixed, guess, named, real};
 
 const PENDING: ResultCode = ResultCode::new(110, 111);
 const DISABLED: ResultCode = ResultCode::new(110, 1111);
@@ -55,6 +55,9 @@ impl GeneralService {
     }
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
+    }
+    fn zeroed(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bytes(4, &[0; 128]).reply()
     }
 }
 
@@ -110,7 +113,7 @@ impl Interface for GeneralService {
         named(50, "IsRewriteFeatureEnabled"),
         named(51, "CreateRewriteRule"),
         named(52, "DestroyRewriteRule"),
-        named(101, "Unknown101"),
+        guess(101, "Unknown101 (guessed)", 0, 128, Self::zeroed),
     ];
 }
 
@@ -226,6 +229,7 @@ mod tests {
         }
         general.gives(kernel, 33, &[], &[]);
         general.gives(kernel, 34, &[1], &[]);
+        general.gives(kernel, 101, &[], &[0; 128]);
 
         let mut request: Probe<NetworkRequest> = general.opens(kernel, 4, &[2, 0, 0, 0]);
         general.all_tried(kernel);

@@ -267,8 +267,14 @@ None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCra
 | 230 | Unknown230 | 4 | 2 | guess |
 | 240 | Unknown240 | 4 | 0 | guess |
 | 2000 | GetGraphicsSystemSession (Switch 2) | 0 | 0 | guess |
+| 2100 | Unknown2100 (guessed) | 0 | 128 | guess |
+| 2200 | Unknown2200 (guessed) | 0 | 128 | guess |
+| 2300 | Unknown2300 (guessed) | 0 | 128 | guess |
+| 2400 | Unknown2400 (guessed) | 0 | 128 | guess |
+| 2401 | Unknown2401 (guessed) | 0 | 128 | guess |
+| 2402 | Unknown2402 (guessed) | 0 | 128 | guess |
 
-None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel, 2100 Unknown2100, 2200 Unknown2200, 2300 Unknown2300, 2400 Unknown2400, 2401 Unknown2401, 2402 Unknown2402.
+None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel.
 
 ## IWindowController
 
@@ -533,8 +539,9 @@ None: 0 CountAddOnContentByApplicationId, 1 ListAddOnContentByApplicationId, 4 G
 | 25 | GetSsidListVersion | 0 | 4 | fixed |
 | 33 | ConfirmSystemAvailability | 0 | 0 | fixed |
 | 34 | SetBackgroundRequestEnabled | 0 | 0 | fixed |
+| 101 | Unknown101 (guessed) | 0 | 128 | guess |
 
-None: 2 CreateScanRequest, 5 GetCurrentNetworkProfile, 6 EnumerateNetworkInterfaces, 7 EnumerateNetworkProfiles, 8 GetNetworkProfile, 9 SetNetworkProfile, 10 RemoveNetworkProfile, 11 GetScanDataOld, 13 GetCurrentAccessPointOld, 14 CreateTemporaryNetworkProfile, 16 SetWirelessCommunicationEnabled, 19 SetEthernetCommunicationEnabled, 23 PutToSleep, 24 WakeUp, 26 SetExclusiveClient, 27 GetDefaultIpSetting, 28 SetDefaultIpSetting, 29 SetWirelessCommunicationEnabledForTest, 30 SetEthernetCommunicationEnabledForTest, 31 GetTelemetorySystemEventReadableHandle, 32 GetTelemetryInfo, 35 GetScanData, 36 GetCurrentAccessPoint, 37 Shutdown, 38 GetAllowedChannels, 39 NotifyApplicationSuspended, 40 SetAcceptableNetworkTypeFlag, 41 GetAcceptableNetworkTypeFlag, 42 NotifyConnectionStateChanged, 43 SetWowlDelayedWakeTime, 44 IsWiredConnectionAvailable, 45 IsNetworkEmulationFeatureEnabled, 46 SelectActiveNetworkEmulationProfileIdForDebug, 47 GetScanData, 50 IsRewriteFeatureEnabled, 51 CreateRewriteRule, 52 DestroyRewriteRule, 101 Unknown101.
+None: 2 CreateScanRequest, 5 GetCurrentNetworkProfile, 6 EnumerateNetworkInterfaces, 7 EnumerateNetworkProfiles, 8 GetNetworkProfile, 9 SetNetworkProfile, 10 RemoveNetworkProfile, 11 GetScanDataOld, 13 GetCurrentAccessPointOld, 14 CreateTemporaryNetworkProfile, 16 SetWirelessCommunicationEnabled, 19 SetEthernetCommunicationEnabled, 23 PutToSleep, 24 WakeUp, 26 SetExclusiveClient, 27 GetDefaultIpSetting, 28 SetDefaultIpSetting, 29 SetWirelessCommunicationEnabledForTest, 30 SetEthernetCommunicationEnabledForTest, 31 GetTelemetorySystemEventReadableHandle, 32 GetTelemetryInfo, 35 GetScanData, 36 GetCurrentAccessPoint, 37 Shutdown, 38 GetAllowedChannels, 39 NotifyApplicationSuspended, 40 SetAcceptableNetworkTypeFlag, 41 GetAcceptableNetworkTypeFlag, 42 NotifyConnectionStateChanged, 43 SetWowlDelayedWakeTime, 44 IsWiredConnectionAvailable, 45 IsNetworkEmulationFeatureEnabled, 46 SelectActiveNetworkEmulationProfileIdForDebug, 47 GetScanData, 50 IsRewriteFeatureEnabled, 51 CreateRewriteRule, 52 DestroyRewriteRule.
 
 ## IRequest
 
@@ -827,6 +834,16 @@ Nothing is answered yet.
 | 1001 | GetNpadCommunicationMode | 8 | 8 | fixed |
 | 1003 | IsFirmwareUpdateNeededForNotification | 16 | 1 | fixed |
 | 1004 | SetTouchScreenResolution | 16 | 0 | fixed |
+| 3110 | InitializeJcms | 0 | 0 | fixed |
+| 3111 | FinalizeJcms | 0 | 0 | fixed |
+| 3112 | StartJcms | 0 | 0 | fixed |
+| 3113 | StopJcms | 0 | 0 | fixed |
+| 3130 | InitializeNmouse | 0 | 0 | fixed |
+| 3131 | FinalizeNmouse | 0 | 0 | fixed |
+| 3132 | SetNmousePointerRanges | 0 | 0 | fixed |
+| 3139 | InitializeNmouse2 | 0 | 0 | fixed |
+| 3140 | SetNmousePointerPosition | 0 | 0 | fixed |
+| 3150 | SetMouseLibraryVersion | 0 | 0 | fixed |
 
 None: 26 ActivateDebugMouse, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 92 SetGestureOutputRanges, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1002 SetTouchScreenConfiguration, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
 
@@ -954,6 +971,7 @@ In the shorter form of messages (TIPC).
 | 112 | DestroyNativeMemory | 4 | 0 | works |
 | 114 | BindNativeMemory | 20 | 0 | works |
 | 115 | QueryGrantedFeatures | 8 | 8 | fixed |
+| 126 | GetSessionFlag (guessed) | 0 | 4 | guess |
 | 201 | CheckPermission201 | 0 | 0 | fixed |
 | 202 | OpenSyncptSession | 0 | 0 | guess |
 | 204 | AttachSyncptMemory | 8 | 0 | guess |
@@ -978,6 +996,7 @@ In the shorter form of messages (TIPC).
 | 901 | VideoInitialize (guessed) | 0 | 0 | guess |
 | 902 | OpenVideoDecoderSession (guessed) | 0 | 0 | guess |
 | 903 | VideoFinalize (guessed) | 0 | 0 | guess |
+| 905 | OpenVideoDecoderSessionWithFlag (guessed) | 0 | 0 | guess |
 | 906 | OpenVideoDecoderSessionWithVersion | 0 | 0 | guess |
 | 911 | CreateDecoderImage | 72 | 4 | works |
 | 912 | DestroyDecoderImage | 4 | 0 | works |
@@ -987,6 +1006,7 @@ In the shorter form of messages (TIPC).
 | 1002 | OpenVideoDecoderSession2 (guessed) | 0 | 0 | guess |
 | 1101 | CheckPermission1101 | 0 | 0 | fixed |
 | 1102 | CheckPermission1102 | 0 | 0 | fixed |
+| 1111 | SetFeatureVersion | 4 | 0 | fixed |
 | 1402 | OpenNvsrvSession | 0 | 0 | guess |
 | 1501 | CheckPermission1501 | 0 | 0 | fixed |
 | 1502 | CheckPermission1502 | 0 | 0 | fixed |
@@ -994,7 +1014,7 @@ In the shorter form of messages (TIPC).
 | 1510 | CalculateRequirements | 68 | 16 | works |
 | 1601 | CheckPermission1601 | 0 | 0 | fixed |
 
-None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 126 GetSessionFlag, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 905 OpenVideoDecoderSessionWithFlag, 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1111 SetFeatureVersion, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
 
 ## graphics driver server
 
@@ -1059,6 +1079,7 @@ In the shorter form of messages (TIPC).
 | 104 | QueryDisplayHdrStatus | 8 | 12 | fixed |
 | 105 | QueryDisplayHdrPaperWhite | 8 | 4 | fixed |
 | 106 | GetBufferMaxResolution | 8 | 8 | works |
+| 107 | Unknown107 | 0 | 128 | guess |
 | 111 | Unknown111 | 0 | 128 | guess |
 | 201 | Unknown201 | 0 | 128 | guess |
 | 212 | GetLayerBufferBits | 8 | 8 | guess |
@@ -1079,8 +1100,9 @@ In the shorter form of messages (TIPC).
 | 272 | UnbindDisplayModeCapabilityEvent | 12 | 0 | works |
 | 301 | SetDisplayModeCapability | 24 | 0 | works |
 | 351 | Unknown351 | 0 | 128 | guess |
+| 354 | Unknown354 | 0 | 128 | guess |
 
-None: 13 Unknown13, 102 Unknown102, 107 Unknown107, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 302 Unknown302, 352 Unknown352, 353 Unknown353, 354 Unknown354, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
+None: 13 Unknown13, 102 Unknown102, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 302 Unknown302, 352 Unknown352, 353 Unknown353, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
 
 ## syncpoint server
 
@@ -1130,6 +1152,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `bsd:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `nfp:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

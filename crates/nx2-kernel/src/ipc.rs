@@ -119,6 +119,9 @@ pub struct Reply {
     pub copies: Vec<Give>,
     /// New sessions, which are moved to the caller, or are objects of its domain.
     pub sessions: Vec<Box<dyn Session>>,
+    /// Null move-handle slots included in the reply (for TIPC commands such as `sm:GetService`
+    /// whose error reply still carries a zeroed handle descriptor before the result word).
+    pub null_moves: usize,
     /// How many bytes were written to each pointer buffer that goes out, for the message's descriptors.
     pub pointer_sizes: Vec<u64>,
 }

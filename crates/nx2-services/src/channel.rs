@@ -104,6 +104,7 @@ impl Channel {
         const LIST: u16 = call(b'H', 0x1a);
         const SUBMIT: u16 = call(b'H', 0x1b);
         const TIME_SLICE: u16 = call(b'H', 0x1d);
+        const WATCHDOG_OR_1F: u16 = call(b'H', 0x1f);
         const FIRST_CALL: u16 = call(b'H', 0x20);
         const SET_CLIENT_DATA: u16 = call(b'G', 0x14);
         const CLIENT_DATA: u16 = call(b'G', 0x15);
@@ -118,6 +119,9 @@ impl Channel {
             TIME_SLICE => data.word(0).and_then(|time| match time {
                 1000..=5000 => Ok(()),
                 _ => Err(codes::BAD_PARAMETER),
+            }),
+            WATCHDOG_OR_1F => data.long(0).map(|value| {
+                journal.once(format!("channel call 'H' 0x1f with {value:#x} is not understood"));
             }),
             FIRST_CALL => data.word(0).map(|value| {
                 journal.once(format!("channel call 'H' 0x20 with {value:#x} is not understood"));

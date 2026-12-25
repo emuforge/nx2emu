@@ -1,6 +1,6 @@
 //! `sm:`, which opens the other services by their names.
 
-use nx2_kernel::ipc::Reply;
+use nx2_kernel::ipc::{Protocol, Reply};
 use nx2_types::ResultCode;
 
 use crate::framework::{Answer, Call, Command, Interface, done, fixed, named, real};
@@ -26,12 +26,22 @@ impl ServiceManager {
     }
 
     fn get_service(&mut self, call: &mut Call<'_>) -> Answer {
-        if !self.initialized {
-            return Err(INVALID_CLIENT.into());
+        let result = (|| {
+            if !self.initialized {
+                return Err(INVALID_CLIENT);
+            }
+            let name = service_name(call.params().bytes(1)?)?;
+            self.ports.open(&name, call.kernel, call.journal)
+        })();
+        match result {
+            Ok(session) => Ok(Reply { sessions: vec![session], ..Reply::ok() }),
+            Err(code) if call.request.protocol == Protocol::Tipc => {
+                // TIPC GetService always includes a 1-handle move descriptor (null on error)
+                // before the result word (Lichii `SM::GetServiceTipc`).
+                Ok(Reply { result: code, null_moves: 1, ..Reply::ok() })
+            }
+            Err(code) => Err(code.into()),
         }
-        let name = service_name(call.params().bytes(1)?)?;
-        let session = self.ports.open(&name, call.kernel, call.journal)?;
-        Ok(Reply { sessions: vec![session], ..Reply::ok() })
     }
 }
 

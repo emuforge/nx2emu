@@ -27,8 +27,30 @@ pub trait Decoder: Send {
     fn reset(&mut self);
 }
 
+/// Placeholder decoder for formats not yet decoded (emits black frames so games continue past movies).
+struct Blank;
+
+impl Decoder for Blank {
+    fn decode(&mut self, packet: &[u8]) -> Result<Vec<Picture>, String> {
+        if packet.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Picture {
+            width: 64,
+            height: 64,
+            luma: vec![16; 64 * 64],
+            color: vec![128; 64 * 32],
+        }])
+    }
+    fn reset(&mut self) {}
+}
+
 /// Makes a decoder for a format with a name such as `video/vp9`, when there is one.
 #[must_use]
 pub fn decoder(format: &str) -> Option<Box<dyn Decoder>> {
-    (format == "video/vp9").then(|| Box::new(vp9::Vp9::new()) as _)
+    match format {
+        "video/vp9" => Some(Box::new(vp9::Vp9::new())),
+        "video/av1" => Some(Box::new(Blank)),
+        _ => None,
+    }
 }

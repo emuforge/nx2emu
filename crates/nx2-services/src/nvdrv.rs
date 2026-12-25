@@ -274,6 +274,7 @@ impl DriverSession {
     fn group(&self, ioctl: u16, data: &Data, call: &Call<'_>) -> Said {
         const ADD_CHANNEL: u16 = self::call(b'T', 0xb);
         const TURNS: u16 = self::call(b'T', 0x8);
+        const GROUP_2: u16 = self::call(b'T', 0x2);
         Some(match ioctl {
             // The channel, its context in the group, and 16 bytes that are not used.
             ADD_CHANNEL => data.word(20).and_then(|_| match self.devices.get(&data.word(0)?) {
@@ -283,6 +284,9 @@ impl DriverSession {
             // In the header it is how often the group has its turn. Its size is another one there.
             TURNS => data.word(0).map(|value| {
                 call.journal.once(format!("group call 'T' 0x8 with {value:#x} does nothing"));
+            }),
+            GROUP_2 => data.word(0).map(|value| {
+                call.journal.once(format!("group call 'T' 0x2 with {value:#x} does nothing"));
             }),
             _ => return None,
         })

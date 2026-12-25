@@ -1146,6 +1146,16 @@ impl Interface for Controllers {
         named(1285, "GetButtonConfigStorageFull"),
         named(1286, "GetButtonConfigStorageLeft"),
         named(1287, "GetButtonConfigStorageRight"),
+        fixed(3110, "InitializeJcms", 0, 0, Self::nothing),
+        fixed(3111, "FinalizeJcms", 0, 0, Self::nothing),
+        fixed(3112, "StartJcms", 0, 0, Self::nothing),
+        fixed(3113, "StopJcms", 0, 0, Self::nothing),
+        fixed(3130, "InitializeNmouse", 0, 0, Self::nothing),
+        fixed(3131, "FinalizeNmouse", 0, 0, Self::nothing),
+        fixed(3132, "SetNmousePointerRanges", 0, 0, Self::nothing),
+        fixed(3139, "InitializeNmouse2", 0, 0, Self::nothing),
+        fixed(3140, "SetNmousePointerPosition", 0, 0, Self::nothing),
+        fixed(3150, "SetMouseLibraryVersion", 0, 0, Self::nothing),
     ];
 }
 
@@ -1577,7 +1587,11 @@ mod tests {
         for command in (67..=72).chain(79..=83).chain([107, 108]).chain(122..=125) {
             let _ = s.hid.call(kernel, command, &[0; 24]);
         }
-        for command in (128..=133).chain(200..=202).chain(204..=208).chain([211, 212, 1001]) {
+        for command in (128..=133)
+            .chain(200..=202)
+            .chain(204..=208)
+            .chain([211, 212, 1001, 3110, 3111, 3112, 3113, 3130, 3131, 3132, 3139, 3140, 3150])
+        {
             let _ = s.hid.call(kernel, command, &[0; 32]);
         }
         s.hid.gives(kernel, 101, &[0; 8], &[7, 0, 0, 0]);
