@@ -1,15 +1,17 @@
 //! `nx2:vdec` and `nx2:vdecsvc`: movies. A game takes the packets out of its own file, sends them here, lends images for the
 //! pictures, and is told by a syncpoint when there is a picture in one.
 //!
-//! The commands and what they mean are from Lichii. `nx2-video` turns the packets into pictures.
+//! The commands, `MovieClock` pacing, and what they mean are from Lichii (`nx2_gsv.h` and `nx2_movie_clock.h`).
+//! `nx2-video` turns the packets into pictures.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use nx2_gpu::Syncpoints;
 use nx2_kernel::ipc::{EventId, KernelCalls, Object, Signal};
-use nx2_types::{Fence, ResultCode};
+use nx2_types::{COUNTER_HZ, Clock, Fence, ResultCode};
 use nx2_video::{Decoder, Picture};
 
 use crate::framework::{Answer, Call, Command, Interface, Journal, Out, done, event, real};
@@ -27,9 +29,123 @@ const EMPTY: ResultCode = ResultCode(0x1c_286f);
 const MOST_PACKETS: usize = 24;
 /// Pictures that are kept while no image is free.
 const MOST_AHEAD: usize = 2;
+/// Maximum consecutive late frames dropped before outputting one (Lichii `MaxDroppedInARow`).
+const MAX_DROPPED_IN_A_ROW: u32 = 30;
+/// A client holding more output images than this paces frames itself (Lichii `MaxHeldForPacing`).
+const MAX_HELD_FOR_PACING: usize = 2;
 
-/// Makes a decoder for a name such as `video/vp9`, when there is one.
-pub(crate) type Decoders = Arc<dyn Fn(&str) -> Option<Box<dyn Decoder>> + Send + Sync>;
+/// Makes a decoder for a format name such as `video/vp9` or `video/av1` and configured size.
+pub(crate) type Decoders = Arc<dyn Fn(&str, u32, u32) -> Option<Box<dyn Decoder>> + Send + Sync>;
+
+/// The clock a video decoder session (`nx2:vdecsvc`) drops late frames by (after Lichii `Nx2MovieClock`).
+///
+/// Tracks the PTS the movie's audio has reached in host microseconds so unpaced players (which show one
+/// decoded frame per rendered frame without skipping) stay in sync with audio instead of falling behind,
+/// while paced players that hold frames until their own audio clock catches up are followed cleanly.
+#[derive(Default)]
+struct MovieClock {
+    /// Host time minus PTS of the frame the clock started from.
+    offset: Option<i64>,
+    last_acquire: i64,
+    last_acquired_pts: u64,
+    last_acquire_presents: u64,
+    last_acquire_interval: i64,
+}
+
+impl MovieClock {
+    /// A longer gap between acquires is a pause; restarts the clock.
+    const PAUSE_GAP: i64 = 1_000_000;
+    /// A longer lag is a jump in the stream; restarts the clock.
+    const MAX_CATCH_UP: i64 = 3_000_000;
+    /// A client holding its last acquired frame through this many presents paces frames itself.
+    const PACED_PRESENTS: u64 = 2;
+
+    fn reset(&mut self) {
+        self.offset = None;
+        self.last_acquire_interval = 0;
+    }
+
+    fn acquired(&mut self, now: i64, pts: u64, pause_end: i64, presents: u64, frame_interval: i64) {
+        let acquired_offset = now.saturating_sub(pts as i64);
+        let restart = match self.offset {
+            None => true,
+            Some(off) => {
+                now - self.last_acquire > Self::PAUSE_GAP
+                    || pause_end > self.last_acquire
+                    || pts < self.last_acquired_pts
+                    || acquired_offset - off > Self::MAX_CATCH_UP
+            }
+        };
+        if restart {
+            self.offset = Some(acquired_offset);
+        }
+        self.last_acquire = now;
+        self.last_acquired_pts = pts;
+        self.last_acquire_presents = presents;
+        self.last_acquire_interval = frame_interval.max(0);
+    }
+
+    fn set_frame_interval(&mut self, pts: u64, frame_interval: i64) {
+        if self.offset.is_some()
+            && self.last_acquire_interval == 0
+            && self.last_acquired_pts == pts
+            && frame_interval > 0
+        {
+            self.last_acquire_interval = frame_interval;
+        }
+    }
+
+    /// Returns whether the client releasing `released` still holds its last acquired image, and if so
+    /// whether `released` is that frame's own image.
+    fn held_release(
+        acquired: Option<u32>,
+        released: u32,
+        registered: &BTreeSet<u32>,
+        free: &VecDeque<Free>,
+        ready: &VecDeque<Ready>,
+    ) -> Option<bool> {
+        let held = acquired?;
+        if !registered.contains(&held)
+            || free.iter().any(|f| f.image == held)
+            || ready.iter().any(|r| r.image == held)
+        {
+            return None;
+        }
+        Some(held == released)
+    }
+
+    fn released(&mut self, now: i64, presents: u64, own_image: bool, frame_interval: i64) {
+        let held = presents.saturating_sub(self.last_acquire_presents);
+        let interval = if self.last_acquire_interval > 0 {
+            self.last_acquire_interval
+        } else {
+            frame_interval
+        };
+        let paced = if own_image {
+            held > Self::PACED_PRESENTS
+                && interval > 0
+                && now.saturating_sub(self.last_acquire) >= interval * 3 / 2
+        } else {
+            held >= Self::PACED_PRESENTS
+        };
+        if self.offset.is_some() && paced {
+            self.offset = Some(now.saturating_sub(self.last_acquired_pts as i64));
+        }
+    }
+
+    fn due(&self, now: i64, pause_end: i64) -> Option<u64> {
+        let off = self.offset?;
+        let due = now.saturating_sub(off);
+        if due < 0 || now - self.last_acquire > Self::PAUSE_GAP || pause_end > self.last_acquire {
+            return None;
+        }
+        Some(due as u64)
+    }
+
+    fn last_acquired_pts(&self) -> u64 {
+        self.last_acquired_pts
+    }
+}
 
 #[derive(PartialEq, Eq)]
 struct Packet {
@@ -44,6 +160,7 @@ struct Frame {
     picture: Option<Picture>,
     time: u64,
     end: bool,
+    frame_interval: u64,
 }
 
 /// An image that waits for a picture.
@@ -62,6 +179,7 @@ struct Ready {
     size: [u32; 2],
     time: u64,
     end: bool,
+    frame_interval: u64,
 }
 
 #[derive(Default)]
@@ -72,6 +190,8 @@ struct State {
     frames: VecDeque<Frame>,
     free: VecDeque<Free>,
     ready: VecDeque<Ready>,
+    registered: BTreeSet<u32>,
+    acquired_image: Option<u32>,
     last: Ready,
     /// An image is being written, and whether the syncpoint counted it already.
     writing: Option<bool>,
@@ -83,11 +203,24 @@ struct State {
     ended: [bool; 2],
     event: Option<Arc<dyn Signal>>,
     closed: bool,
+    /// Optional Annex-B SPS/PPS prefix sent via `Configure` for H.264 streams.
+    config_data: Vec<u8>,
+    config_sent: bool,
+    /// Movie pacing clock for dropping overtaken frames when playback lags behind audio.
+    clock: MovieClock,
+    last_decoded_pts: Option<u64>,
+    frame_interval: u64,
+    dropped_in_a_row: u32,
 }
 
 impl State {
     fn has_room(&self) -> bool {
         self.running && self.ended == [false; 2] && self.packets.len() < MOST_PACKETS
+    }
+
+    /// Output images currently held by the client (registered, neither free nor awaiting `GetOutputInfo`).
+    fn client_held_images(&self) -> usize {
+        self.registered.len().saturating_sub(self.free.len() + self.ready.len())
     }
 
     /// Whether it took the packet.
@@ -114,6 +247,8 @@ struct Shared {
     /// It counts the images that have a picture.
     syncpoint: u32,
     images: Arc<Images>,
+    clock: Arc<dyn Clock>,
+    presents: Arc<AtomicU64>,
     journal: Journal,
 }
 
@@ -124,6 +259,14 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    fn host_time_us(&self) -> i64 {
+        ((u128::from(self.clock.ticks()) * 1_000_000) / u128::from(COUNTER_HZ)) as i64
+    }
+
+    fn present_count(&self) -> u64 {
+        self.presents.load(Ordering::Relaxed)
+    }
+
     /// Tells of all images that were lent, also those without a picture. They keep their turn.
     fn count_all(&self, state: &mut State) {
         state.free.iter_mut().for_each(|free| free.counted = true);
@@ -148,21 +291,87 @@ impl Shared {
         }
     }
 
+    /// Drops decoded frames already overtaken by a newer decoded frame (Lichii `DropOvertakenFrames`).
+    ///
+    /// Returns `true` when only a single late frame remains and more input is queued, signaling the
+    /// decode loop to decode the next packet before filling an output image.
+    fn drop_overtaken_frames(&self, state: &mut State) -> bool {
+        let Some(front_pts) = state.frames.front().map(|f| f.time) else {
+            return false;
+        };
+        let Some(due) = state.clock.due(self.host_time_us(), 0) else {
+            state.dropped_in_a_row = 0;
+            return false;
+        };
+        if front_pts < state.clock.last_acquired_pts()
+            || state.client_held_images() > MAX_HELD_FOR_PACING
+        {
+            state.dropped_in_a_row = 0;
+            return false;
+        }
+        while state.frames.len() >= 2 && state.dropped_in_a_row < MAX_DROPPED_IN_A_ROW {
+            let front = &state.frames[0];
+            let next = &state.frames[1];
+            if front.end || front.picture.is_none() || next.time <= front.time || next.time > due {
+                break;
+            }
+            state.frames.pop_front();
+            state.dropped_in_a_row += 1;
+        }
+        let front = state.frames.front().expect("frames is non-empty");
+        state.frames.len() == 1
+            && !state.packets.is_empty()
+            && !front.end
+            && state.dropped_in_a_row < MAX_DROPPED_IN_A_ROW
+            && front.time.saturating_add(state.frame_interval) < due
+    }
+
     fn run(&self, mut decoder: Box<dyn Decoder>) {
         let mut state = lock(&self.state);
         while !state.closed {
             if std::mem::take(&mut state.flushed) {
                 state.frames.clear();
+                state.config_sent = false;
+                state.last_decoded_pts = None;
+                state.dropped_in_a_row = 0;
                 drop(state);
                 decoder.reset();
                 state = lock(&self.state);
-            } else if let (Some(_), Some(_)) = (state.frames.front(), state.free.front()) {
+            } else if !state.frames.is_empty()
+                && !state.free.is_empty()
+                && !self.drop_overtaken_frames(&mut state)
+            {
+                state.dropped_in_a_row = 0;
                 state = self.fill(state);
-            } else if state.frames.len() < MOST_AHEAD
+            } else if (state.frames.len() < MOST_AHEAD
+                || (!state.frames.is_empty() && !state.free.is_empty()))
                 && let Some(packet) = state.packets.pop_front()
             {
+                let prefix = if !state.config_sent
+                    && !state.config_data.is_empty()
+                    && !packet.data.is_empty()
+                {
+                    state.config_sent = true;
+                    Some(state.config_data.clone())
+                } else {
+                    None
+                };
+                if packet.end {
+                    state.config_sent = false;
+                }
                 drop(state);
-                let pictures = decoder.decode(&packet.data);
+                let mut pictures = if let Some(mut combined) = prefix {
+                    combined.extend_from_slice(&packet.data);
+                    decoder.decode(&combined)
+                } else {
+                    decoder.decode(&packet.data)
+                };
+                if packet.end
+                    && let Ok(ref mut list) = pictures
+                    && let Ok(drained) = decoder.drain()
+                {
+                    list.extend(drained);
+                }
                 state = lock(&self.state);
                 self.decoded(&mut state, packet, pictures);
             } else if state.has_room()
@@ -186,13 +395,41 @@ impl Shared {
             self.journal.once(format!("video: a packet was not decoded: {why}"));
             Vec::new()
         });
-        let frame = |picture| Frame { picture, time: packet.time, end: false };
-        state.frames.extend(pictures.into_iter().map(Some).map(frame));
+        for picture in pictures {
+            let pts = packet.time;
+            if let Some(last_pts) = state.last_decoded_pts
+                && pts > last_pts
+                && pts - last_pts <= 100_000
+            {
+                let interval = pts - last_pts;
+                state.frame_interval = interval;
+                if state.frames.back().is_some_and(|f| f.time == last_pts) {
+                    state.frames.back_mut().expect("checked").frame_interval = interval;
+                } else if state.ready.back().is_some_and(|r| r.time == last_pts) {
+                    state.ready.back_mut().expect("checked").frame_interval = interval;
+                } else {
+                    state.clock.set_frame_interval(last_pts, interval as i64);
+                }
+            }
+            state.last_decoded_pts = Some(pts);
+            state.frames.push_back(Frame {
+                picture: Some(picture),
+                time: pts,
+                end: false,
+                frame_interval: 0,
+            });
+        }
         if packet.end {
             if state.frames.is_empty() {
-                state.frames.push_back(frame(None));
+                state.frames.push_back(Frame {
+                    picture: None,
+                    time: packet.time,
+                    end: true,
+                    frame_interval: 0,
+                });
+            } else {
+                state.frames.back_mut().expect("there is one").end = true;
             }
-            state.frames.back_mut().expect("there is one").end = true;
         }
     }
 
@@ -223,7 +460,13 @@ impl Shared {
         }
         let size = self.write(free.image, frame.picture.as_ref());
         let mut state = lock(&self.state);
-        let ready = Ready { image: free.image, size, time: frame.time, end: frame.end };
+        let ready = Ready {
+            image: free.image,
+            size,
+            time: frame.time,
+            end: frame.end,
+            frame_interval: frame.frame_interval,
+        };
         state.last = ready;
         state.ready.push_back(ready);
         // A flush meanwhile begins something new.
@@ -238,10 +481,16 @@ impl Shared {
     }
 }
 
+/// Checks whether a buffer begins with an H.264 Annex-B start code (`00 00 01` or `00 00 00 01`).
+fn is_annex_b(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
 /// `nx2:vdec`: it only opens the other one.
 pub(crate) struct VideoServer {
     pub images: Arc<Images>,
     pub syncpoints: Arc<dyn Syncpoints>,
+    pub presents: Arc<AtomicU64>,
     pub decoders: Decoders,
 }
 
@@ -255,6 +504,8 @@ impl VideoServer {
             syncpoints: self.syncpoints.clone(),
             syncpoint,
             images: self.images.clone(),
+            clock: call.kernel.clock().clone(),
+            presents: self.presents.clone(),
             journal: call.journal.clone(),
         });
         let decoders = self.decoders.clone();
@@ -288,15 +539,34 @@ impl VideoDecoder {
         }
     }
 
-    /// The name of the format. The width, the height, the rate and a fourth number are not needed.
+    /// The name of the format (or Annex-B SPS/PPS config for H.264) and configured width, height, rate.
     fn configure(&mut self, call: &mut Call<'_>) -> Answer {
+        let params = words::<4>(call).unwrap_or([0; 4]);
+        let (width, height) = (params[0], params[1]);
         let raw = call.read(0)?;
-        let name = String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap_or_default());
+        let mut config_data = Vec::new();
+        let mut name = String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap_or_default())
+            .chars()
+            .take(64)
+            .filter(|c| !c.is_control())
+            .collect::<String>();
+        if name.is_empty() && is_annex_b(&raw) {
+            name = "video/avc".into();
+            config_data = raw;
+        }
+        {
+            let state = &mut *lock(&self.shared.state);
+            state.config_data = config_data;
+            state.config_sent = false;
+            state.clock.reset();
+            state.last_decoded_pts = None;
+            state.dropped_in_a_row = 0;
+        }
         if self.codec.as_deref() == Some(&*name) {
             return done();
         }
-        let name: String = name.chars().take(64).filter(|c| !c.is_control()).collect();
-        let decoder = if self.codec.is_none() { (self.decoders)(&name) } else { None };
+        let decoder =
+            if self.codec.is_none() { (self.decoders)(&name, width, height) } else { None };
         let Some(decoder) = decoder else {
             call.journal.missing(format!("video: there is no decoder for {name:?}"))?;
             return Err(results::UNKNOWN.into());
@@ -331,6 +601,9 @@ impl VideoDecoder {
         let state = &mut *lock(&self.shared.state);
         state.packets.clear();
         (state.refused, state.flushed, state.ended) = (None, true, [false; 2]);
+        state.clock.reset();
+        state.last_decoded_pts = None;
+        state.dropped_in_a_row = 0;
         if call.request.command == STOP {
             state.running = false;
             self.shared.count_all(state);
@@ -342,6 +615,8 @@ impl VideoDecoder {
     fn finish(&mut self, _: &mut Call<'_>) -> Answer {
         let state = &mut *lock(&self.shared.state);
         state.running = false;
+        state.clock.reset();
+        state.last_decoded_pts = None;
         self.shared.count_all(state);
         done()
     }
@@ -351,6 +626,7 @@ impl VideoDecoder {
         self.shared.images.video(image)?;
         let state = &mut *lock(&self.shared.state);
         state.goal = state.goal.wrapping_add(1);
+        state.registered.insert(image);
         state.free.push_back(Free { image, after, counted: false });
         // A game gives images back after the end and after a stop, and waits for them.
         if self.taken != 0 && !state.running {
@@ -367,11 +643,32 @@ impl VideoDecoder {
     /// The image, a word that is not known, and the fence of the game's own reads.
     fn give_back(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<6>(call)?;
-        self.lend(words[0], fence(words[2], words[4]))
+        let image = words[0];
+        {
+            let state = &mut *lock(&self.shared.state);
+            if let Some(own_image) = MovieClock::held_release(
+                state.acquired_image,
+                image,
+                &state.registered,
+                &state.free,
+                &state.ready,
+            ) {
+                let frame_interval = state.frame_interval as i64;
+                state.clock.released(
+                    self.shared.host_time_us(),
+                    self.shared.present_count(),
+                    own_image,
+                    frame_interval,
+                );
+            }
+        }
+        self.lend(image, fence(words[2], words[4]))
     }
     fn unregister(&mut self, call: &mut Call<'_>) -> Answer {
         let image = call.params().u32()?;
-        lock(&self.shared.state).free.retain(|free| free.image != image);
+        let state = &mut *lock(&self.shared.state);
+        state.free.retain(|free| free.image != image);
+        state.registered.remove(&image);
         done()
     }
 
@@ -390,8 +687,20 @@ impl VideoDecoder {
 
     /// The image with the next picture: its number, the size twice, 0, the time in nanoseconds, and whether it is the last.
     fn output(&mut self, _: &mut Call<'_>) -> Answer {
-        let ready = lock(&self.shared.state).ready.pop_front().ok_or(EMPTY)?;
-        let Ready { image, size: [width, height], time, end } = ready;
+        let ready = {
+            let state = &mut *lock(&self.shared.state);
+            let ready = state.ready.pop_front().ok_or(EMPTY)?;
+            state.clock.acquired(
+                self.shared.host_time_us(),
+                ready.time,
+                0,
+                self.shared.present_count(),
+                ready.frame_interval as i64,
+            );
+            state.acquired_image = Some(ready.image);
+            ready
+        };
+        let Ready { image, size: [width, height], time, end, .. } = ready;
         let mut words = [0; 16];
         words[..6].copy_from_slice(&[image, width, height, width, height, 0]);
         let time = time.wrapping_mul(1000);
@@ -463,6 +772,7 @@ mod tests {
     struct Setup {
         kernel: FakeKernel,
         gpu: Arc<FakeGpu>,
+        presents: Arc<AtomicU64>,
         server: Probe<GraphicsServer>,
         decoder: Probe<VideoDecoder>,
         image: u32,
@@ -485,7 +795,9 @@ mod tests {
         let mut kernel = FakeKernel::new();
         let gpu = Arc::new(FakeGpu::default());
         let mut graphics = Graphics::in_dock(gpu.clone());
-        graphics.decoders = Arc::new(|name| (name == "video/vp9").then(|| Box::new(Fake) as _));
+        let presents = graphics.presents.clone();
+        graphics.decoders =
+            Arc::new(|name, _, _| (name == "video/vp9").then(|| Box::new(Fake) as _));
         let mut server = Probe::new(GraphicsServer::new(graphics)).tipc();
         let k = &mut kernel;
         server.gives(k, 991, &wish(1, &[2]), &bytes(&[0x8000, 0, 0x2000, 0]));
@@ -504,7 +816,7 @@ mod tests {
         let name = [buffer(0x7000, 10, In, false)];
         decoder.gives_with(k, 101, &bytes(&[4, 4, 60, 0]), &name, &[]);
         decoder.gives_with(k, 101, &bytes(&[4, 4, 60, 0]), &name, &[]);
-        Setup { kernel, gpu, server, decoder, image: 1 }
+        Setup { kernel, gpu, presents, server, decoder, image: 1 }
     }
 
     impl Setup {
@@ -690,5 +1002,44 @@ mod tests {
         s.server.fails(k, 428, &bytes(&[s.image]), codes::NOT_THERE);
         s.server.gives(k, 912, &bytes(&[s.image]), &[]);
         s.server.fails(k, 961, &bytes(&[s.image]), codes::NOT_THERE);
+    }
+
+    #[test]
+    fn movie_clock_drops_overtaken_frames_and_follows_paced_clients() {
+        // Unit check on MovieClock pacing rules.
+        let mut clock = MovieClock::default();
+        assert_eq!(clock.due(100_000, 0), None);
+        clock.acquired(100_000, 0, 0, 10, 33_333);
+        assert_eq!(clock.due(200_000, 0), Some(100_000));
+        // Unpaced release after 1 present does not shift the clock.
+        clock.released(150_000, 11, false, 33_333);
+        assert_eq!(clock.due(200_000, 0), Some(100_000));
+        // Paced release of an older image after >= 2 presents shifts the clock back to last_acquired_pts.
+        clock.released(200_000, 12, false, 33_333);
+        assert_eq!(clock.due(200_000, 0), Some(0));
+        // Single-image paced client: must hold > 2 presents AND >= 1.5 * interval.
+        clock.acquired(200_000, 33_333, 0, 12, 33_333);
+        clock.released(240_000, 15, true, 33_333); // 40ms < 50ms -> not shifted (offset stays 200_000)
+        assert_eq!(clock.due(260_000, 0), Some(60_000));
+        clock.released(260_000, 15, true, 33_333); // 60ms >= 50ms and 3 > 2 presents -> shifted
+        assert_eq!(clock.due(260_000, 0), Some(33_333));
+
+        // End-to-end late-frame drop in VideoDecoder: unpaced client falls 100 ms behind.
+        let mut s = setup();
+        s.decoder.gives(&mut s.kernel, 6, &[], &[]);
+        assert_eq!(s.submit(1, 0, false), ResultCode::SUCCESS);
+        let first = s.lend(1);
+        s.until(first);
+        assert_eq!(s.output(), Some((1, 0, false)));
+        // Queue 33ms, 66ms, 99ms, and 132ms frames while host time advances 105ms with only 1 present.
+        for (i, pts) in [(2, 33_000), (3, 66_000), (4, 99_000), (5, 132_000)] {
+            assert_eq!(s.submit(i, pts, i == 5), ResultCode::SUCCESS);
+        }
+        s.kernel.ticks_pass(COUNTER_HZ * 105 / 1000);
+        s.presents.fetch_add(1, Ordering::Relaxed);
+        let next = s.give_back(1);
+        s.until(next);
+        // 33ms and 66ms were overtaken by 99ms (<= 105ms due), so 99ms is delivered next.
+        assert_eq!(s.output(), Some((1, 99, false)));
     }
 }

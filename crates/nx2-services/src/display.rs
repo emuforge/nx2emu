@@ -177,6 +177,7 @@ impl DisplaySession {
             lock(&self.shown)[recorder] = (free.value, None);
         }
         let times = self.shown.clone();
+        self.graphics.presents.fetch_add(1, Ordering::Relaxed);
         gpu.present(Present {
             layers: vec![layer],
             fences: fence(words[20], words[22]).into_iter().collect(),

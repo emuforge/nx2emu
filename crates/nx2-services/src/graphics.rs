@@ -39,6 +39,8 @@ pub(crate) fn handle<T: Interface>(object: T, call: &Call<'_>) -> Answer {
 pub(crate) struct Graphics {
     pub refresh: Arc<Refresh>,
     pub display: Arc<Display>,
+    /// Total frames presented across display sessions (used by `nx2:vdecsvc` movie clock pacing).
+    pub presents: Arc<AtomicU64>,
     /// Whether the console is in its dock.
     pub applet: Applet,
     pub spaces: Arc<Spaces>,
@@ -56,10 +58,11 @@ impl Graphics {
         let refresh = Arc::new(Refresh::default());
         let events = refresh.clone();
         gpu.on_refresh(Some(Arc::new(move |_| events.signal())));
-        let decoders: Decoders = Arc::new(nx2_video::decoder);
+        let decoders: Decoders = Arc::new(nx2_video::decoder_for);
         let display = gpu.display();
+        let presents = Arc::default();
         let spaces = Arc::new(Spaces::new(gpu));
-        Self { spaces, refresh, display, applet, syncpoints, pages, decoders }
+        Self { spaces, refresh, display, presents, applet, syncpoints, pages, decoders }
     }
 
     #[cfg(test)]
@@ -346,6 +349,7 @@ impl GraphicsServer {
         let server = VideoServer {
             images: self.images.clone(),
             syncpoints: self.graphics.syncpoints.clone(),
+            presents: self.graphics.presents.clone(),
             decoders: self.graphics.decoders.clone(),
         };
         handle(server, call)
