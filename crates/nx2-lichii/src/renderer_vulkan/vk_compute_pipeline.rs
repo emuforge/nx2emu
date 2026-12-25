@@ -1317,7 +1317,11 @@ impl ComputePipeline {
                 context.scheduler.invalidate_bindless();
                 (true, bindless_bda != 0)
             } else {
-                context.scheduler.update_bindless_compute(bindless_bda)
+                let res = context.scheduler.update_bindless_compute(bindless_bda);
+                if !self.is_built() {
+                    context.scheduler.invalidate_bindless();
+                }
+                res
             }
         } else {
             (false, false)

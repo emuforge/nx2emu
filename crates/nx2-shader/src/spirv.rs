@@ -781,6 +781,7 @@ impl Writer<'_> {
             put(&mut self.globals, op::Variable, &[kind, variable, class]);
             variable
         });
+        self.others.extend([last, own]);
         self.meetings = Some([last, own]);
         let (workgroup, relaxed) = (self.number(2), zero);
         self.plain(op::Store, &[own, zero]);

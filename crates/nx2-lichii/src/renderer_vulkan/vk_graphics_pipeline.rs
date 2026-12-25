@@ -4905,6 +4905,12 @@ impl GraphicsPipeline {
             let (bind_set, push_bda) = scheduler.update_bindless_graphics(binding.bindless_bda);
             binding.bindless_bind_set = bind_set;
             binding.bindless_push_bda = push_bda;
+            // If this pipeline is not built yet, the worker closure may return early when
+            // `missing` is true and skip binding Set 0 / pushing BDA; force the next draw to
+            // re-emit both.
+            if !self.is_built() || self.failed() {
+                scheduler.invalidate_bindless();
+            }
         }
 
         let mut update_descriptors = true;
