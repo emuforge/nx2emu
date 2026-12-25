@@ -129,6 +129,9 @@ impl BackState {
             if self.gpu.shared.renderer.has_pending_fences() {
                 self.gpu.shared.renderer.release_fences(false);
             }
+            if !self.gpu.shared.renderer.has_pending_fences() {
+                ring.mark_fences_landed();
+            }
             self.read_lists();
             self.tell();
         }

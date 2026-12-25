@@ -149,6 +149,8 @@ struct Common<T> {
     has_urgent: AtomicBool,
     /// The position up to which the back did everything.
     consumed: CachePadded<AtomicU64>,
+    /// The position up to which all queued GPU fence operations have landed in guest memory.
+    fenced_landed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
     is_idle: AtomicBool,
     /// The front sleeps until there is something to do.
@@ -181,6 +183,7 @@ impl<T> Common<T> {
             urgent: Mutex::default(),
             has_urgent: AtomicBool::new(false),
             consumed: CachePadded(AtomicU64::new(0)),
+            fenced_landed: CachePadded(AtomicU64::new(0)),
             is_idle: AtomicBool::new(false),
             front_sleeps: AtomicBool::new(false),
             front_gone: AtomicBool::new(false),
@@ -258,6 +261,12 @@ impl<T> Front<T> {
     #[inline]
     pub fn last_run(&self) -> u64 {
         self.common.consumed.0.load(Ordering::Acquire)
+    }
+
+    /// Position up to which all back fence operations have landed in guest memory.
+    #[inline]
+    pub fn fenced_landed(&self) -> u64 {
+        self.common.fenced_landed.0.load(Ordering::Acquire)
     }
 
     /// `Ran`: whether the back did everything before a position.
@@ -681,6 +690,13 @@ impl<T> Back<T> {
         let ready = ready.map(|(_, call)| call).collect();
         self.common.has_urgent.store(!urgent.is_empty(), Ordering::SeqCst);
         ready
+    }
+
+    /// Marks all back fence operations up to the current `consumed` position as landed.
+    #[inline]
+    pub fn mark_fences_landed(&self) {
+        let consumed = self.common.consumed.0.load(Ordering::Acquire);
+        self.common.fenced_landed.0.fetch_max(consumed, Ordering::Release);
     }
 
     /// Gives a batch back whose entries are all done.

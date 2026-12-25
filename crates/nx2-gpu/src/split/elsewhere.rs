@@ -1,10 +1,12 @@
 //! What the front of the split has in the place of a renderer.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use nx2_types::{Fence, PAddr};
 
 use crate::log;
+use crate::nx2::Semaphores;
 use crate::port::Layer;
 use crate::renderer::{Clear, Copy2d, Dispatch, Draw, EngineState, Frame, Query, Renderer};
 
@@ -18,6 +20,10 @@ fn missing(what: &str) {
 impl Renderer for Elsewhere {
     fn is_rasterizer(&self) -> bool {
         true
+    }
+    fn set_semaphores(&mut self, _: Arc<Semaphores>) {
+        // The real renderer on the split back already received the shared `Arc<Semaphores>` in
+        // `Split::start` -> `Gpu::back`.
     }
     fn has_pending_fences(&self) -> bool {
         false

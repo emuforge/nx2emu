@@ -213,11 +213,6 @@ impl Writes {
         self.last_mapping_change
     }
 
-    /// `LastAnyWrite`.
-    pub const fn last_any_write(&self) -> u64 {
-        self.anywhere
-    }
-
     /// `NoteUnnotedReleases`.
     pub fn note_unnoted_releases(&mut self, position: u64) {
         self.unnoted_releases = self.unnoted_releases.max(position);
@@ -311,10 +306,26 @@ impl Writes {
             .max(self.huge_places.target(at, size))
     }
 
+    /// Last compute launch or copy that can write `[at, at + size)` (placed or unplaced),
+    /// excluding 3D draws (`self.anywhere`).
+    pub fn writer_target(&self, at: DAddr, size: u64) -> u64 {
+        if size == 0 {
+            return 0;
+        }
+        self.writer.max(self.launch_target(at, size))
+    }
+
     /// Whether launches that came before the last wait, and that the back did not all do, are all that a list still waits for.
     pub fn is_launch_target(&self, at: DAddr, size: u64, ran: u64) -> bool {
         let other = self.synced_writer.max(self.placed(at, size).min(self.sync));
         other <= ran && self.launch_target(at, size).min(self.sync) > ran
+    }
+
+    /// `InMemory`: whether `write` has landed in guest memory (ran on back, and if fenced, its
+    /// fence operation has also completed).
+    #[inline]
+    pub const fn in_memory(write: SemaphoreWrite, ran: u64, fenced_landed: u64) -> bool {
+        write.position <= ran && (!write.fenced || write.position <= fenced_landed)
     }
 
     fn insert_semaphore(
@@ -322,14 +333,16 @@ impl Writes {
         at: DAddr,
         write: SemaphoreWrite,
         ran: u64,
+        fenced_landed: u64,
     ) {
+        let at = at & !3;
         if map.len() >= SEMAPHORES {
-            map.retain(|_, w| w.position > ran);
+            map.retain(|_, w| !Self::in_memory(*w, ran, fenced_landed));
         }
         if let Some(prev) = map.get(&at).copied()
             && !write.fenced
             && prev.fenced
-            && prev.position > ran
+            && !Self::in_memory(prev, ran, fenced_landed)
         {
             // An earlier fenced release may land after an immediate write: mark unknown/fenced.
             map.insert(
@@ -347,16 +360,28 @@ impl Writes {
         map.insert(at, write);
     }
 
-    /// `NoteSemaphoreWrite`. `ran` says how far the back is.
-    pub fn note_semaphore(&mut self, at: DAddr, write: SemaphoreWrite, ran: u64) {
-        Self::insert_semaphore(&mut self.semaphores, at, write, ran);
-        self.note_semaphore_range(at, 4, write.position);
+    /// `NoteSemaphoreWrite`. `ran` and `fenced_landed` say how far the back and its fences are.
+    pub fn note_semaphore(
+        &mut self,
+        at: DAddr,
+        write: SemaphoreWrite,
+        ran: u64,
+        fenced_landed: u64,
+    ) {
+        Self::insert_semaphore(&mut self.semaphores, at, write, ran, fenced_landed);
+        self.note_semaphore_range(at & !3, 4, write.position);
     }
 
     /// `NoteMirrorSemaphoreWrite`.
-    pub fn note_mirror_semaphore(&mut self, at: DAddr, write: SemaphoreWrite, ran: u64) {
-        Self::insert_semaphore(&mut self.mirror_semaphores, at, write, ran);
-        self.note_semaphore_range(at, 4, write.position);
+    pub fn note_mirror_semaphore(
+        &mut self,
+        at: DAddr,
+        write: SemaphoreWrite,
+        ran: u64,
+        fenced_landed: u64,
+    ) {
+        Self::insert_semaphore(&mut self.mirror_semaphores, at, write, ran, fenced_landed);
+        self.note_semaphore_range(at & !3, 4, write.position);
     }
 
     /// `NoteUnknownWrites`: notes each 4-byte word in `[at, at + size)` as unknown.
@@ -367,7 +392,7 @@ impl Writes {
         position: u64,
         landing: Landing,
         mirror: bool,
-        ran: u64,
+        (ran, fenced_landed): (u64, u64),
     ) {
         let write = SemaphoreWrite {
             position,
@@ -379,22 +404,29 @@ impl Writes {
         let mut offset = 0;
         while offset < size {
             if mirror {
-                self.note_mirror_semaphore(at + offset, write, ran);
+                self.note_mirror_semaphore(at + offset, write, ran, fenced_landed);
             } else {
-                self.note_semaphore(at + offset, write, ran);
+                self.note_semaphore(at + offset, write, ran, fenced_landed);
             }
             offset += 4;
         }
     }
 
-    /// `QueuedSemaphoreWriteAt`: the last direct release of a word that the front knows of.
-    pub fn semaphore(&self, at: DAddr) -> Option<SemaphoreWrite> {
-        self.semaphores.get(&at).copied()
+    /// `QueuedSemaphoreWriteAt`: the last direct release of a word that has NOT landed in memory yet.
+    pub fn semaphore(&self, at: DAddr, ran: u64, fenced_landed: u64) -> Option<SemaphoreWrite> {
+        let w = self.semaphores.get(&(at & !3)).copied()?;
+        (!Self::in_memory(w, ran, fenced_landed)).then_some(w)
     }
 
-    /// `QueuedMirrorSemaphoreWriteAt`: the last mirror release of a word that the front knows of.
-    pub fn mirror_semaphore(&self, at: DAddr) -> Option<SemaphoreWrite> {
-        self.mirror_semaphores.get(&at).copied()
+    /// `QueuedMirrorSemaphoreWriteAt`: the last mirror release of a word that has NOT landed yet.
+    pub fn mirror_semaphore(
+        &self,
+        at: DAddr,
+        ran: u64,
+        fenced_landed: u64,
+    ) -> Option<SemaphoreWrite> {
+        let w = self.mirror_semaphores.get(&(at & !3)).copied()?;
+        (!Self::in_memory(w, ran, fenced_landed)).then_some(w)
     }
 }
 
@@ -485,8 +517,37 @@ mod tests {
             at_least: false,
             fenced: false,
         };
-        writes.note_semaphore(0x1000, w, 0);
+        writes.note_semaphore(0x1000, w, 0, 0);
         assert_eq!(writes.memory_target(0x1004, 4), 10);
         assert_eq!(writes.other_target(0x1004, 4), 0);
+        assert!(writes.semaphore(0x1000, 9, 9).is_some());
+        assert!(writes.semaphore(0x1000, 10, 10).is_none());
+    }
+
+    #[test]
+    fn fenced_semaphore_clears_once_fences_land() {
+        let mut writes = Writes::default();
+        let w =
+            SemaphoreWrite { position: 20, payload: 7, known: true, at_least: false, fenced: true };
+        writes.note_semaphore(0x2000, w, 0, 0);
+        // Still queued before back runs it.
+        assert!(writes.semaphore(0x2000, 19, 0).is_some());
+        // Still pending after back runs it, until fences land.
+        assert!(writes.semaphore(0x2000, 20, 19).is_some());
+        // Cleared once both back and fences reach position 20.
+        assert!(writes.semaphore(0x2000, 20, 20).is_none());
+        // A later unfenced write does not become unknown once the earlier fenced write landed.
+        let w2 = SemaphoreWrite {
+            position: 30,
+            payload: 8,
+            known: true,
+            at_least: false,
+            fenced: false,
+        };
+        writes.note_semaphore(0x2000, w2, 20, 20);
+        let q = writes.semaphore(0x2000, 25, 20).unwrap();
+        assert!(q.known);
+        assert!(!q.fenced);
+        assert_eq!(q.payload, 8);
     }
 }

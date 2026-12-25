@@ -13,6 +13,7 @@
 // - `draw.begin` of the next instances is sent each time (`FrontSkipsLoopWrite`, `AddInstances`).
 
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::back::ListRead;
@@ -39,6 +40,7 @@ use crate::engines::puller::method;
 use crate::gpu::{Context, Shared};
 use crate::gpu_written_lists::ListWords;
 use crate::list_slots::is_placeholder;
+use crate::macro_engine::BackMacroGuard;
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::nx2::{ACQUIRE_GEQUAL, WRITE_LONG, matches};
 use crate::nx2_fast_draw::{self, Reason};
@@ -80,10 +82,14 @@ pub(crate) struct ChannelFront {
     draw_pending: bool,
     /// Whether the 3D engine is currently inside an active `draw.begin(Subsequent)` instance loop.
     in_instance_loop: bool,
-    /// Registers written by a back-executed memory-reading macro (`FrontRunOnBack`).
-    back_owned: Box<[bool; NUM_REGS]>,
-    /// Whether any entry in `back_owned` is currently true.
-    any_back_owned: bool,
+    /// Ring position of the latest back-executed macro that may have written each register
+    /// (`FrontState::back_regs`), 0 when owned by the front.
+    back_regs: Box<[u64; NUM_REGS]>,
+    /// Same for shadow RAM (`FrontState::back_shadow`), kept separate so a Passthrough write does
+    /// not discard a back-tracked shadow entry.
+    back_shadow: Box<[u64; NUM_REGS]>,
+    /// Number of registers with a non-zero `back_regs` or `back_shadow` entry.
+    back_owned_count: usize,
     /// Ring position of the latest back-executed macro for this channel.
     back_last: u64,
     /// The words of the list that the channel waits for.
@@ -98,13 +104,43 @@ pub(crate) struct ChannelFront {
     upload: UploadKeeper,
 }
 
+impl ChannelFront {
+    #[inline]
+    pub(crate) const fn has_any_back_owned(&self) -> bool {
+        self.back_owned_count != 0
+    }
+
+    #[inline]
+    fn is_back_owned(&self, method: usize) -> bool {
+        self.back_regs[method] != 0 || self.back_shadow[method] != 0
+    }
+
+    #[inline]
+    fn update_back_owned(&mut self, method: usize, reg_pos: Option<u64>, shadow_pos: Option<u64>) {
+        let before = self.is_back_owned(method);
+        if let Some(pos) = reg_pos {
+            self.back_regs[method] = pos;
+        }
+        if let Some(pos) = shadow_pos {
+            self.back_shadow[method] = pos;
+        }
+        let after = self.is_back_owned(method);
+        match (before, after) {
+            (false, true) => self.back_owned_count += 1,
+            (true, false) => self.back_owned_count -= 1,
+            _ => {}
+        }
+    }
+}
+
 impl Default for ChannelFront {
     fn default() -> Self {
         Self {
             draw_pending: true,
             in_instance_loop: false,
-            back_owned: Box::new([false; NUM_REGS]),
-            any_back_owned: false,
+            back_regs: Box::new([0; NUM_REGS]),
+            back_shadow: Box::new([0; NUM_REGS]),
+            back_owned_count: 0,
             back_last: 0,
             list: None,
             why: "a list",
@@ -186,6 +222,35 @@ impl Context<'_> {
         answer?
     }
 
+    /// Checks whether any back-executed macro escaped its analyzed write set; if so, demotes it
+    /// to front-only and resyncs all 3D registers and shadow RAM from the back (`FrontVerify`).
+    pub(crate) fn front_check_back_escapes(&mut self) {
+        if self.shared.macros[0].take_back_escapes() {
+            self.front_verify_back_registers();
+        }
+    }
+
+    /// Resyncs all 3D registers and shadow RAM from the back (`FrontVerify`).
+    fn front_verify_back_registers(&mut self) {
+        let after = self.channel.front.back_last;
+        if let Some((regs, shadow)) = self.on_back("back-macro verify", after, |ctx| {
+            (
+                ctx.channel.engines.maxwell_3d.regs.reg_array().to_vec(),
+                ctx.channel.engines.maxwell_3d.shadow_state.reg_array().to_vec(),
+            )
+        }) {
+            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+            maxwell_3d.regs.reg_array_mut().copy_from_slice(&regs);
+            maxwell_3d.shadow_state.reg_array_mut().copy_from_slice(&shadow);
+            for stage in 0..crate::engines::maxwell_3d::MAX_SHADER_STAGE {
+                maxwell_3d.invalidate_bind_stage(stage);
+            }
+        }
+        self.channel.front.back_regs.fill(0);
+        self.channel.front.back_shadow.fill(0);
+        self.channel.front.back_owned_count = 0;
+    }
+
     /// `FrontRunOnBack`: offloads a memory-reading 3D macro to the split back thread so the front
     /// does not stall waiting on GPU-written memory (e.g. culling/indirect draw parameters).
     pub(crate) fn front_try_run_on_back(&mut self, method: usize, parameters: &[u32]) -> bool {
@@ -196,7 +261,9 @@ impl Context<'_> {
         if code != 0 {
             return false;
         }
-        let Some(written_methods) = self.shared.macros[0].back_macro_writes(start) else {
+        let Some((written_methods, escaped_flag, escapes_counter)) =
+            self.shared.macros[0].back_macro_writes(start)
+        else {
             return false;
         };
         let generation = self.shared.macros[0].generation();
@@ -212,6 +279,7 @@ impl Context<'_> {
         }
         self.channel.front.in_instance_loop = false;
         let params = parameters.to_vec();
+        let guard_methods = written_methods.clone();
         let pos = {
             let space = self.shared.spaces.get(&self.channel.space);
             let memory = MemoryManager { space, memory: &self.shared.memory };
@@ -219,7 +287,20 @@ impl Context<'_> {
             split.defer(move |context| {
                 let mut params = params;
                 let mut data_ram = std::mem::take(&mut context.channel.engines.native_data_ram);
-                context.execute_macro(Class::Threed, method, &mut params, &mut data_ram);
+                // Flush any deferred draw before reading memory (`ConsumeSink`).
+                context.draw_deferred(false);
+                let mut guard = BackMacroGuard::new(&guard_methods);
+                context.execute_macro_with_guard(
+                    Class::Threed,
+                    method,
+                    &mut params,
+                    &mut data_ram,
+                    &mut guard,
+                );
+                if guard.escaped() {
+                    escaped_flag.store(true, Ordering::Release);
+                    escapes_counter.fetch_add(1, Ordering::Release);
+                }
                 context.draw_deferred(false);
                 context.channel.engines.native_data_ram = data_ram;
             });
@@ -228,12 +309,15 @@ impl Context<'_> {
         };
         let front = &mut self.channel.front;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let tracked = matches!(
+            maxwell_3d.shadow_state.shadow_ram_control,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
         front.back_last = pos;
         for m in written_methods {
             let idx = m as usize;
             if idx < NUM_REGS {
-                front.back_owned[idx] = true;
-                front.any_back_owned = true;
+                front.update_back_owned(idx, Some(pos), tracked.then_some(pos));
                 if let Some(stage) = bind_group(idx) {
                     maxwell_3d.invalidate_bind_stage(stage);
                 }
@@ -242,22 +326,71 @@ impl Context<'_> {
         true
     }
 
-    /// Syncs all `back_owned` registers from the back thread before a front-executed 3D macro runs.
-    pub(crate) fn front_sync_all_back_owned(&mut self) {
-        if !self.channel.front.any_back_owned {
+    /// Syncs only the `back_owned` registers that the front macro at `start` can actually read
+    /// (`FrontRegister` / `effects.register_reads`). Avoids stalling on back macros whose written
+    /// registers are never read by the upcoming front macro.
+    pub(crate) fn front_sync_for_macro(&mut self, start: u32) {
+        if !self.channel.front.has_any_back_owned() {
             return;
         }
-        let after = self.channel.front.back_last;
-        let indices: Vec<usize> = self
-            .channel
-            .front
-            .back_owned
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &owned)| owned.then_some(i))
-            .collect();
+        let (reads_known, reads) = {
+            let effects = self.shared.macros[0].macro_effects(start);
+            (effects.register_reads_known, effects.register_reads.clone())
+        };
+        if !reads_known {
+            return self.front_sync_all_back_owned();
+        }
+        let mut after = 0_u64;
+        let mut indices = Vec::new();
+        for r in reads {
+            let idx = r as usize;
+            if idx < NUM_REGS && self.channel.front.back_regs[idx] != 0 {
+                after = after.max(self.channel.front.back_regs[idx]);
+                indices.push(idx);
+            }
+        }
         if indices.is_empty() {
-            self.channel.front.any_back_owned = false;
+            return;
+        }
+        let ask_indices = indices.clone();
+        if let Some(synced) = self.on_back("back-macro registers", after, move |ctx| {
+            let regs = ctx.channel.engines.maxwell_3d.regs.reg_array();
+            ask_indices.into_iter().map(|i| (i, regs[i])).collect::<Vec<_>>()
+        }) {
+            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+            for (i, reg) in synced {
+                maxwell_3d.regs.reg_array_mut()[i] = reg;
+            }
+        }
+        for i in indices {
+            self.channel.front.update_back_owned(i, Some(0), None);
+        }
+    }
+
+    /// Syncs all `back_owned` registers from the back thread before a front-executed 3D macro runs.
+    pub(crate) fn front_sync_all_back_owned(&mut self) {
+        if !self.channel.front.has_any_back_owned() {
+            return;
+        }
+        let need_shadow = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control
+            == ShadowRamControl::Replay;
+        let mut after = 0_u64;
+        let mut indices = Vec::new();
+        for i in 0..NUM_REGS {
+            let pos = if need_shadow {
+                self.channel.front.back_regs[i].max(self.channel.front.back_shadow[i])
+            } else {
+                self.channel.front.back_regs[i]
+            };
+            if pos != 0 {
+                after = after.max(pos);
+                indices.push(i);
+            }
+        }
+        if indices.is_empty() {
+            if need_shadow {
+                self.channel.front.back_owned_count = 0;
+            }
             return;
         }
         let ask_indices = indices.clone();
@@ -269,27 +402,32 @@ impl Context<'_> {
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
             for (i, reg, sh) in synced {
                 maxwell_3d.regs.reg_array_mut()[i] = reg;
-                maxwell_3d.shadow_state.reg_array_mut()[i] = sh;
+                if need_shadow {
+                    maxwell_3d.shadow_state.reg_array_mut()[i] = sh;
+                }
             }
         }
         for i in indices {
-            self.channel.front.back_owned[i] = false;
+            self.channel.front.update_back_owned(i, Some(0), need_shadow.then_some(0));
         }
-        self.channel.front.any_back_owned = false;
+        if need_shadow {
+            self.channel.front.back_owned_count = 0;
+        }
     }
 
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
         let class = Class::Threed;
         let map_serial = if bind_group(method).is_some() { self.map_serial() } else { 0 };
-        let was_back_owned = self.channel.front.back_owned[method];
+        let was_back_owned = self.channel.front.is_back_owned(method);
         if was_back_owned {
-            if self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control
-                == ShadowRamControl::Replay
-            {
-                let after = self.channel.front.back_last;
+            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+            let back_shadow = self.channel.front.back_shadow[method];
+            let mut clear_shadow =
+                matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+            if control == ShadowRamControl::Replay && back_shadow != 0 {
                 if let Some((reg, sh)) =
-                    self.on_back("a back-macro shadow register", after, move |ctx| {
+                    self.on_back("a back-macro shadow register", back_shadow, move |ctx| {
                         (
                             ctx.channel.engines.maxwell_3d.regs.reg_array()[method],
                             ctx.channel.engines.maxwell_3d.shadow_state.reg_array()[method],
@@ -299,8 +437,9 @@ impl Context<'_> {
                     self.channel.engines.maxwell_3d.regs.reg_array_mut()[method] = reg;
                     self.channel.engines.maxwell_3d.shadow_state.reg_array_mut()[method] = sh;
                 }
+                clear_shadow = true;
             }
-            self.channel.front.back_owned[method] = false;
+            self.channel.front.update_back_owned(method, Some(0), clear_shadow.then_some(0));
         }
         let front = &mut self.channel.front;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
@@ -312,7 +451,10 @@ impl Context<'_> {
         if let Some(stage) = bind_group(method) {
             // `FrontCbBind` (maxwell_3d.cpp:2318-2356): only early-skip a repeated bind when
             // no deferred draw is pending, dirty table entries for this register are both zero,
-            // and both `regs[method]` and `shadow_state[method]` already match `value`.
+            // const_buffer regs are not back-owned, and both `regs` and `shadow_state` match.
+            let cb_back_owned = front.is_back_owned(reg_index::CONST_BUFFER)
+                || front.is_back_owned(reg_index::CONST_BUFFER + 1)
+                || front.is_back_owned(reg_index::CONST_BUFFER + 2);
             let slot = ((value >> 4) & 0x1f) as usize;
             let buffer = ConstBufferInfo {
                 address: maxwell_3d.regs.const_buffer.address(),
@@ -322,6 +464,7 @@ impl Context<'_> {
             let dirty0 = maxwell_3d.dirty.tables[0][method];
             let dirty1 = maxwell_3d.dirty.tables[1][method];
             if !was_back_owned
+                && !cb_back_owned
                 && !front.draw_pending
                 && dirty0 == 0
                 && dirty1 == 0
@@ -815,14 +958,14 @@ impl Context<'_> {
         (offset < 0x1000 && offset % 4 == 0).then_some((offset / 4) as u32)
     }
 
-    /// Merges direct and mirrored queued writes for a diverted semaphore word.
-    fn merged_queued_write(
-        split: &Split,
-        device: DAddr,
-        diverted: bool,
-    ) -> Option<super::writes::SemaphoreWrite> {
-        let mut queued = split.writes.semaphore(device);
-        if diverted && let Some(mirrored) = split.writes.mirror_semaphore(device) {
+    /// Merges direct and mirrored queued writes for a semaphore word (filtering out writes that
+    /// have already landed in memory via `InMemory`). Always considers `mirror_semaphores` because
+    /// when `!diverted` a mirrored release writes directly into guest memory at `device`.
+    fn merged_queued_write(split: &Split, device: DAddr) -> Option<super::writes::SemaphoreWrite> {
+        let ran = split.ring.last_run();
+        let fenced_landed = split.ring.fenced_landed();
+        let mut queued = split.writes.semaphore(device, ran, fenced_landed);
+        if let Some(mirrored) = split.writes.mirror_semaphore(device, ran, fenced_landed) {
             queued = match queued {
                 None => Some(mirrored),
                 Some(direct) => {
@@ -864,15 +1007,14 @@ impl Context<'_> {
         if !split.writes.unnoted_releases_landed(ran) {
             return Err(SettledUnsettled::Unnoted);
         }
-        let diverted = self.shared.semaphores.diverts(device);
         let other_target = split.writes.other_target(device, 4);
         let queue_semaphore_page = self.shared.semaphores.in_semaphore_first_page(address);
         let any_target = if queue_semaphore_page {
             other_target
         } else {
-            split.writes.last_any_write().min(split.ring.position())
+            other_target.max(split.writes.writer_target(device, 4)).min(split.ring.position())
         };
-        let queued = Self::merged_queued_write(split, device, diverted);
+        let queued = Self::merged_queued_write(split, device);
         if let Some(q) = queued
             && (!q.known || q.at_least)
         {
@@ -905,7 +1047,11 @@ impl Context<'_> {
         }
         if let Some(q) = queued {
             if q.fenced {
-                return Err(SettledUnsettled::Fenced { ran: split.ring.ran(q.position) });
+                return Err(SettledUnsettled::Fenced {
+                    ran: split.ring.ran(q.position),
+                    position: q.position,
+                    payload: q.known.then_some(q.payload),
+                });
             }
             return Ok((q.payload, Some(q.position)));
         }
@@ -944,6 +1090,16 @@ impl Context<'_> {
             self.shared.unknown("a channel waits where nothing is mapped".into());
             return AcquireCheck::Drain;
         };
+        // Track whether a queued or promised release is coming for front sleep accounting.
+        {
+            let semaphores = &self.shared.semaphores;
+            if let Some(split) = self.shared.split.as_deref() {
+                let queued = Self::merged_queued_write(split, device);
+                let is_queued = queued.is_some();
+                self.channel.front.is_coming = is_queued || semaphores.promised(device).is_some();
+            }
+        }
+        // A word the buffer cache may hold newer than guest memory must be read through the back.
         let may_be_gpu_written = self
             .shared
             .split
@@ -952,16 +1108,15 @@ impl Context<'_> {
         if may_be_gpu_written {
             return AcquireCheck::Drain;
         }
-        // Track whether a queued or promised release is coming for front sleep accounting.
-        {
-            let semaphores = &self.shared.semaphores;
-            if let Some(split) = self.shared.split.as_deref() {
-                let diverted = semaphores.diverts(device);
-                let queued = Self::merged_queued_write(split, device, diverted);
-                let is_queued = queued.is_some_and(|w| !split.ring.ran(w.position));
-                self.channel.front.is_coming = is_queued || semaphores.promised(device).is_some();
+        let read_current = |this: &Self| -> Option<u32> {
+            let mut word = [0; 4];
+            this.read_block_unsafe(address, &mut word);
+            let guest = u32::from_le_bytes(word);
+            if let Some(mirrored) = this.shared.semaphores.read(device, guest) {
+                return Some(mirrored);
             }
-        }
+            (!is_placeholder(guest)).then_some(guest)
+        };
         // ACQUIRE_EQUAL / ACQUIRE_MASK: word may go down, so use `SettledWordAt`.
         if operation != ACQUIRE_GEQUAL {
             return match self.settled_word_at(address, device) {
@@ -975,105 +1130,146 @@ impl Context<'_> {
                         AcquireCheck::NotMet
                     }
                 }
-                Err(SettledUnsettled::Fenced { ran }) if resumed_poll => {
-                    if !ran && let Some(split) = self.shared.split() {
-                        split.ring.publish();
+                Err(SettledUnsettled::Fenced { ran, position, payload }) => {
+                    // A known queued fenced release whose exact payload already meets this
+                    // acquire will land in FIFO order on the back before anything this channel
+                    // queues next: pass via `MetByQueued(position)` (same as `ACQUIRE_GEQUAL`)
+                    // so the producer channel cannot lap a suspended `ACQUIRE_EQUAL` waiter.
+                    if payload.is_some_and(|p| matches(operation, value, p)) {
+                        if ran
+                            && read_current(self).is_some_and(|cur| matches(operation, value, cur))
+                        {
+                            AcquireCheck::Met
+                        } else {
+                            AcquireCheck::MetByQueued(position)
+                        }
+                    } else if read_current(self).is_some_and(|cur| matches(operation, value, cur)) {
+                        AcquireCheck::Drain
+                    } else {
+                        if !ran && let Some(split) = self.shared.split() {
+                            split.ring.publish();
+                        }
+                        AcquireCheck::NotMet
                     }
-                    AcquireCheck::NotMet
                 }
                 Err(SettledUnsettled::CacheOnly(Some(word)))
                     if !matches(operation, value, word) =>
                 {
                     AcquireCheck::NotMet
                 }
-                Err(_) => AcquireCheck::Drain,
+                Err(_) => {
+                    // If the current word in memory does not match yet, waiting without draining
+                    // never passes early: `semaphores.on_write` / CPU polling / the 1 ms valve
+                    // will wake and re-check once the release actually lands.
+                    if read_current(self).is_some_and(|cur| !matches(operation, value, cur)) {
+                        if let Some(split) = self.shared.split() {
+                            split.ring.publish();
+                        }
+                        AcquireCheck::NotMet
+                    } else {
+                        AcquireCheck::Drain
+                    }
+                }
             };
         }
-        // ACQUIRE_GEQUAL: values only advance, check queued write + promises + guest memory.
+        // ACQUIRE_GEQUAL: values only advance, check queued write, promises, then memory.
         let diverted = self.shared.semaphores.diverts(device);
-        let read_current = |this: &Self| {
-            let mut word = [0; 4];
-            this.read_block_unsafe(address, &mut word);
-            let guest = u32::from_le_bytes(word);
-            if diverted {
-                this.shared.semaphores.read(device, guest).unwrap_or(guest)
-            } else {
-                guest
-            }
-        };
-        let queued = self
-            .shared
-            .split
-            .as_deref()
-            .and_then(|split| Self::merged_queued_write(split, device, diverted));
+        let queued =
+            self.shared.split.as_deref().and_then(|split| Self::merged_queued_write(split, device));
         if let Some(q) = queued {
             if q.known && matches(operation, value, q.payload) {
                 return AcquireCheck::MetByQueued(q.position);
             }
+            let ran = self.shared.split.as_deref().is_some_and(|split| split.ring.ran(q.position));
             if diverted && q.fenced {
-                if !matches(operation, value, read_current(self))
-                    && let Some(split) = self.shared.split()
-                {
+                if read_current(self).is_some_and(|cur| !matches(operation, value, cur)) {
                     if q.known && !q.at_least {
-                        if !split.ring.ran(q.position) {
+                        if !ran && let Some(split) = self.shared.split() {
                             split.ring.publish();
                         }
                         return AcquireCheck::NotMet;
                     }
-                    if resumed_poll && split.ring.ran(q.position) {
+                    if resumed_poll && ran {
                         return AcquireCheck::NotMet;
                     }
                 }
                 return AcquireCheck::Drain;
             }
-            let ran = self.shared.split.as_deref().is_some_and(|split| split.ring.ran(q.position));
             if !ran {
                 if q.known {
                     if !q.at_least {
+                        if let Some(split) = self.shared.split() {
+                            split.ring.publish();
+                        }
                         return AcquireCheck::NotMet;
                     }
-                    if matches(operation, value, read_current(self)) {
+                    if read_current(self).is_some_and(|cur| matches(operation, value, cur)) {
                         return AcquireCheck::Met;
                     }
                 }
                 return AcquireCheck::Drain;
             }
+            // Else a fenced release the back ran whose fence has yet to land decides nothing:
+            // fall through to memory, as once it landed.
         }
-        if self.shared.semaphores.promised(device).is_some_and(|p| p >= value) {
+        if self.shared.semaphores.promised(device).is_some_and(|p| matches(operation, value, p)) {
             let pos = self.shared.split.as_deref().map_or(0, |s| s.ring.position());
             return AcquireCheck::MetByQueued(pos);
         }
-        if matches(operation, value, read_current(self)) {
-            AcquireCheck::Met
-        } else {
-            AcquireCheck::NotMet
+        match read_current(self) {
+            Some(cur) if matches(operation, value, cur) => AcquireCheck::Met,
+            Some(_) => AcquireCheck::NotMet,
+            None => AcquireCheck::Drain,
         }
     }
 
-    /// Drains the split back to its current position and reads the semaphore word via the back
-    /// (including flushing any buffer-cache writes).
-    pub(crate) fn front_drain_and_read_semaphore(&mut self, address: GPUVAddr) -> u32 {
+    /// Asynchronously publishes pending split work and kicks deferred flushes / pending fences on
+    /// the back thread without stalling the front thread (used by the 1 ms `NotMet` safety valve).
+    pub(crate) fn front_kick_async(&mut self) {
+        if let Some(split) = self.shared.split() {
+            split.ring.publish();
+            split.ring.urge(0, |back| {
+                back.gpu.shared.renderer.flush_deferred();
+                back.gpu.shared.renderer.kick_pending_fences();
+            });
+        }
+    }
+
+    /// Single-round-trip drain on the back thread: waits for queued work, reads the semaphore word
+    /// (flushing caches if needed), optionally releases/kicks pending fences if still unmet, and
+    /// returns `(word, met)`.
+    pub(crate) fn front_drain_and_check_semaphore(
+        &mut self,
+        address: GPUVAddr,
+        operation: u32,
+        value: u32,
+        release_fences: Option<bool>,
+    ) -> (u32, bool) {
         let Some(split) = self.shared.split() else {
-            return self.front_semaphore_word(address);
+            let word = self.front_semaphore_word(address);
+            return (word, matches(operation, value, word));
         };
         let after = split.ring.position();
         self.on_back("a semaphore drain", after, move |context| {
-            context.read_semaphore_word(address)
-        })
-        .unwrap_or_else(|| self.front_semaphore_word(address))
-    }
-
-    /// Releases or kicks pending fences on the back thread.
-    pub(crate) fn front_release_fences(&mut self, force: bool) {
-        let Some(split) = self.shared.split() else { return };
-        let after = split.ring.position();
-        let _ = self.on_back("releasing fences", after, move |context| {
-            if force {
-                context.release_fences(true);
-            } else {
-                context.shared.renderer.kick_pending_fences();
+            let word = context.read_semaphore_word(address);
+            if matches(operation, value, word) {
+                return (word, true);
             }
-        });
+            if let Some(force) = release_fences {
+                if force {
+                    context.release_fences(true);
+                } else {
+                    context.shared.renderer.kick_pending_fences();
+                }
+                let word = context.read_semaphore_word(address);
+                return (word, matches(operation, value, word));
+            }
+            (word, false)
+        })
+        .unwrap_or_else(|| {
+            let word = self.front_semaphore_word(address);
+            (word, matches(operation, value, word))
+        })
     }
 
     /// `ReadSemaphoreWord`, for a message.
@@ -1224,5 +1420,5 @@ enum SettledUnsettled {
     Unnoted,
     Writes,
     CacheOnly(Option<u32>),
-    Fenced { ran: bool },
+    Fenced { ran: bool, position: u64, payload: Option<u32> },
 }

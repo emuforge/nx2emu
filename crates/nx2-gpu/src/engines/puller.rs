@@ -168,7 +168,6 @@ impl Context<'_> {
             return true;
         }
         if self.is_front() {
-            let mut valve = false;
             match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
             {
                 AcquireCheck::MetByQueued(release) => {
@@ -185,25 +184,61 @@ impl Context<'_> {
                     if acquire.last_drain.elapsed() < Duration::from_millis(1) {
                         return false;
                     }
-                    valve = true;
+                    // The word is not GPU-cached and nothing queued meets it yet: kick deferred
+                    // work and pending fences asynchronously on the back without stalling the
+                    // front thread (matching `front_kick` on baseline).
+                    let now = Instant::now();
+                    if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                        pending.last_drain = now;
+                        pending.last_fences = now;
+                    }
+                    self.front_kick_async();
+                    if self.shared.semaphores.latched(owner) {
+                        return true;
+                    }
+                    if !acquire.reported && acquire.since.elapsed() > Duration::from_secs(2) {
+                        let (current, met) = self.front_drain_and_check_semaphore(
+                            acquire.address,
+                            acquire.operation,
+                            acquire.value,
+                            Some(true),
+                        );
+                        if self.shared.semaphores.latched(owner) || met {
+                            return true;
+                        }
+                        if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                            pending.reported = true;
+                        }
+                        let PendingAcquire { address, value, operation, .. } = acquire;
+                        log::error(format_args!(
+                            "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
+                        ));
+                    }
+                    return false;
                 }
-                AcquireCheck::Drain => {}
-            }
-            let current = self.front_drain_and_read_semaphore(acquire.address);
-            if self.shared.semaphores.latched(owner) || acquire.matches(current) {
-                return true;
+                AcquireCheck::Drain => {
+                    if self.shared.semaphores.latched(owner) {
+                        return true;
+                    }
+                    // Respect the 1 ms safety valve for GPU-written / unsettled acquires.
+                    if acquire.last_drain.elapsed() < Duration::from_millis(1) {
+                        return false;
+                    }
+                }
             }
             let now = Instant::now();
-            if now - acquire.last_fences >= Duration::from_millis(1) {
-                if let Some(pending) = &mut self.channel.puller.pending_acquire {
-                    pending.last_fences = now;
-                }
-                self.front_release_fences(false);
-                if self.shared.semaphores.latched(owner)
-                    || acquire.matches(self.front_drain_and_read_semaphore(acquire.address))
-                {
-                    return true;
-                }
+            let kick = now - acquire.last_fences >= Duration::from_millis(1);
+            if kick && let Some(pending) = &mut self.channel.puller.pending_acquire {
+                pending.last_fences = now;
+            }
+            let (current, met) = self.front_drain_and_check_semaphore(
+                acquire.address,
+                acquire.operation,
+                acquire.value,
+                kick.then_some(false),
+            );
+            if self.shared.semaphores.latched(owner) || met {
+                return true;
             }
             if !acquire.reported && acquire.since.elapsed() > Duration::from_secs(2) {
                 if let Some(pending) = &mut self.channel.puller.pending_acquire {
@@ -214,7 +249,7 @@ impl Context<'_> {
                     "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
                 ));
             }
-            if valve && let Some(pending) = &mut self.channel.puller.pending_acquire {
+            if let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_drain = Instant::now();
             }
             return false;
@@ -343,9 +378,27 @@ impl Context<'_> {
             reported: false,
         };
         if self.is_front() {
+            let owner = self.channel.id;
+            // For non-monotonic acquires (ACQUIRE_EQUAL / ACQUIRE_MASK), register the waiter
+            // BEFORE checking guest memory so a concurrent release on the back thread (even if
+            // immediately overwritten by a newer release) latches this channel.
+            let mut registered = false;
+            if operation != ACQUIRE_GEQUAL
+                && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
+            {
+                registered = true;
+                if !self.shared.semaphores.add(owner, device, payload, operation) {
+                    log::error(format_args!(
+                        "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
+                    ));
+                }
+            }
             let check = self.front_check_acquire(address, operation, payload, false);
             match check {
                 AcquireCheck::MetByQueued(release) => {
+                    if registered {
+                        self.shared.semaphores.remove(owner);
+                    }
                     if let Some(split) = &mut self.shared.split {
                         split.writes.note_sync(release);
                     }
@@ -353,19 +406,16 @@ impl Context<'_> {
                     return;
                 }
                 AcquireCheck::Met => {
+                    if registered {
+                        self.shared.semaphores.remove(owner);
+                    }
                     self.shared.note_fast_draw_sync();
                     return;
                 }
-                AcquireCheck::Drain => {
-                    if acquire.matches(self.front_drain_and_read_semaphore(address)) {
-                        self.shared.note_fast_draw_sync();
-                        return;
-                    }
-                }
-                AcquireCheck::NotMet => {}
+                AcquireCheck::NotMet | AcquireCheck::Drain => {}
             }
-            let owner = self.channel.id;
-            if let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
+            if !registered
+                && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
                 && !self.shared.semaphores.add(owner, device, payload, operation)
             {
                 log::error(format_args!(
@@ -373,14 +423,33 @@ impl Context<'_> {
                 ));
             }
             if check == AcquireCheck::Drain {
-                self.front_release_fences(true);
-                if self.shared.semaphores.latched(owner)
-                    || acquire.matches(self.front_drain_and_read_semaphore(address))
-                {
+                let (_, met) =
+                    self.front_drain_and_check_semaphore(address, operation, payload, Some(true));
+                if self.shared.semaphores.latched(owner) || met {
+                    self.shared.note_fast_draw_sync();
                     return self.shared.semaphores.remove(owner);
                 }
-            } else if self.shared.semaphores.latched(owner) {
-                return self.shared.semaphores.remove(owner);
+            } else {
+                if self.shared.semaphores.latched(owner) {
+                    self.shared.note_fast_draw_sync();
+                    return self.shared.semaphores.remove(owner);
+                }
+                // Re-check after registering the waiter (closes the window between the first
+                // check and `semaphores.add` for monotonic acquires as well).
+                match self.front_check_acquire(address, operation, payload, false) {
+                    AcquireCheck::MetByQueued(release) => {
+                        if let Some(split) = &mut self.shared.split {
+                            split.writes.note_sync(release);
+                        }
+                        self.shared.note_fast_draw_sync();
+                        return self.shared.semaphores.remove(owner);
+                    }
+                    AcquireCheck::Met => {
+                        self.shared.note_fast_draw_sync();
+                        return self.shared.semaphores.remove(owner);
+                    }
+                    AcquireCheck::NotMet | AcquireCheck::Drain => {}
+                }
             }
             acquire.last_drain = Instant::now();
             self.shared.counts.holds += 1;

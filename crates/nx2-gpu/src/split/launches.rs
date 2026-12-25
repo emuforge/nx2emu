@@ -453,6 +453,7 @@ pub(super) struct ReleaseContext<'a> {
     pub memory: MemoryManager<'a>,
     pub position: u64,
     pub ran: u64,
+    pub fenced_landed: u64,
 }
 
 /// `FrontQmdView::NoteRelease` + `WordAt`: notes a QMD launch's semaphore release with exact
@@ -476,6 +477,7 @@ pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
     ctx.launches.mark_inline_overwritten(ctx.position, device, size);
     let position = ctx.position;
     let ran = ctx.ran;
+    let fenced_landed = ctx.fenced_landed;
     let mut note = |word: DAddr, payload: u32, known: bool, at_least: bool| {
         ctx.writes.note_semaphore(
             word,
@@ -487,6 +489,7 @@ pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
                 fenced: landing == Landing::Fenced,
             },
             ran,
+            fenced_landed,
         );
     };
     if reduction {
@@ -506,7 +509,14 @@ pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
     } else if four_words {
         note(device, release.payload, true, false);
         note(device + 4, 0, true, false);
-        ctx.writes.note_unknown_writes(device + 8, 8, position, landing, false, ran);
+        ctx.writes.note_unknown_writes(
+            device + 8,
+            8,
+            position,
+            landing,
+            false,
+            (ran, fenced_landed),
+        );
     } else if maximum {
         let bound = base.exact() || base.kind == BaseKind::LowerBound;
         let val = if bound { base.value.max(release.payload) } else { release.payload };
@@ -529,7 +539,7 @@ fn word_at(ctx: &ReleaseContext<'_>, address: GPUVAddr, device: DAddr, fenced: b
         return Base { value: 0, kind: BaseKind::Diverted };
     }
     let target = ctx.writes.other_target(device, 4);
-    let queued = ctx.writes.semaphore(device);
+    let queued = ctx.writes.semaphore(device, ctx.ran, ctx.fenced_landed);
     if let Some(q) = queued
         && !(q.fenced && ctx.ran >= q.position)
     {
@@ -544,7 +554,7 @@ fn word_at(ctx: &ReleaseContext<'_>, address: GPUVAddr, device: DAddr, fenced: b
     if ctx.view.may_be_gpu_written(device, 4) || ctx.ran < target {
         return Base { value: 0, kind: BaseKind::Unknown };
     }
-    let exact = queued.is_none() && ctx.writes.unnoted_releases_landed(ctx.ran);
+    let exact = queued.is_none() && ctx.writes.unnoted_releases_landed(ctx.fenced_landed);
     Base {
         value: ctx.memory.read_u32(address),
         kind: if exact { BaseKind::ExactMemory } else { BaseKind::LowerBound },

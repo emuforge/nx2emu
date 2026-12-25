@@ -184,6 +184,7 @@ impl Semaphores {
     /// `Nx2SemaphoreWaiters::Add`: `false`, and nothing is latched for `owner`, when [`MAX_WAITERS`] others wait already.
     #[must_use]
     pub fn add(&self, owner: i32, address: DAddr, value: u32, operation: u32) -> bool {
+        let address = address & !3;
         let mut waiters = lock(&self.waiters);
         waiters.retain(|slot| slot.owner != owner);
         if waiters.len() >= MAX_WAITERS {
@@ -232,6 +233,7 @@ impl Semaphores {
     /// Releases are written in bursts when fences signal, and waiters go on only between command
     /// lists, so an acquire-equal could miss its value. Writes latch the waiters they satisfy.
     pub fn on_write(&self, device_address: DAddr, value: u32) {
+        let device_address = device_address & !3;
         self.latch(device_address, value, |_| true);
         let mut promises = lock(&self.promises);
         if let Some((_, count)) = promises.get_mut(&device_address) {
@@ -292,9 +294,12 @@ impl Semaphores {
         self.is_woken.store(false, Ordering::SeqCst);
     }
 
-    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:134-137): the word is changed, and nobody is told.
-    pub(crate) fn reduce(word: &GuestWord, combine: impl FnOnce(u32) -> u32) {
-        word.write(combine(word.read()));
+    /// The fence of `ProcessNativeReportSemaphore` (kepler_compute.cpp:134-137): updates the word
+    /// and notifies any waiting channels so `ACQUIRE_EQUAL` waiters cannot miss a compute reduction.
+    pub(crate) fn reduce(&self, word: &GuestWord, combine: impl FnOnce(u32) -> u32) {
+        let value = combine(word.read());
+        word.write(value);
+        self.on_write(word.device_address, value);
     }
 
     /// A release that combines with the word in memory: what the fences of `ProcessNativeMethod` do for a QMD's

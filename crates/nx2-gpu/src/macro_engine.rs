@@ -8,9 +8,11 @@
 // Left out are the macros of the first Switch. With the graphics thread split, macros run on its front, whose masks of writes
 // that change nothing are here for both ways (`FrontState::fast_skip_mask`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nx2_jit::macros::{Instruction, LONGEST, Program, Unchanged};
 
@@ -46,9 +48,16 @@ pub(crate) struct Macros {
     /// The word of the code that is loaded next.
     pub next: usize,
     pub positions: Vec<u32>,
-    /// Cached `FrontRunOnBack` classification per macro start (valid for `effects_generation`).
+    /// Cached static effect analysis per macro start (valid for `effects_generation`).
     effects_generation: u64,
-    back_eligible: HashMap<u32, Option<Vec<u32>>>,
+    effects_cache: HashMap<u32, MacroEffects>,
+    /// Macro starts demoted to front-only after escaping their analyzed write set on the back.
+    back_demoted: HashSet<u32>,
+    /// Escape flags for back-eligible macros (`start` -> `escaped`).
+    back_escaped: HashMap<u32, Arc<AtomicBool>>,
+    /// Counter bumped on the back whenever any back-executed macro escapes its analyzed write set.
+    back_escapes: Arc<AtomicU64>,
+    back_escapes_seen: u64,
     /// Last `generation` synced to the split back's `macros[0]`.
     pub(crate) back_code_generation: u64,
     #[cfg(test)]
@@ -67,11 +76,37 @@ impl Default for Macros {
             next: 0,
             positions: vec![0; STARTS],
             effects_generation: u64::MAX,
-            back_eligible: HashMap::new(),
+            effects_cache: HashMap::new(),
+            back_demoted: HashSet::new(),
+            back_escaped: HashMap::new(),
+            back_escapes: Arc::new(AtomicU64::new(0)),
+            back_escapes_seen: 0,
             back_code_generation: u64::MAX,
             #[cfg(test)]
             is_never_compiled: false,
         }
+    }
+}
+
+/// Runtime write-set guard for a back-executed 3D macro (`MacroEngine::split_writes`).
+pub(crate) struct BackMacroGuard {
+    allowed: Box<[bool; MACRO_REGISTERS_START]>,
+    unexpected: u64,
+}
+
+impl BackMacroGuard {
+    pub(crate) fn new(methods: &[u32]) -> Self {
+        let mut allowed = Box::new([false; MACRO_REGISTERS_START]);
+        for &m in methods {
+            if let Some(slot) = allowed.get_mut(m as usize) {
+                *slot = true;
+            }
+        }
+        Self { allowed, unexpected: 0 }
+    }
+
+    pub(crate) const fn escaped(&self) -> bool {
+        self.unexpected != 0
     }
 }
 
@@ -86,28 +121,65 @@ impl Macros {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Returns the list of written registers if the 3D macro at `start` reads memory via
-    /// `DMA_READ_FIFOED` and is safe to offload to the split back (`FrontRunOnBack`).
-    pub(crate) fn back_macro_writes(&mut self, start: u32) -> Option<Vec<u32>> {
+    fn ensure_effects_generation(&mut self) {
         if self.effects_generation != self.generation {
-            self.back_eligible.clear();
+            self.effects_cache.clear();
+            self.back_escaped.clear();
             self.effects_generation = self.generation;
         }
-        if let Some(cached) = self.back_eligible.get(&start) {
-            return cached.clone();
+    }
+
+    /// Cached static effect summary for the macro at `start`.
+    pub(crate) fn macro_effects(&mut self, start: u32) -> &MacroEffects {
+        self.ensure_effects_generation();
+        if !self.effects_cache.contains_key(&start) {
+            let effects = analyze_effects(self.code.words(), start);
+            self.effects_cache.insert(start, effects);
         }
-        let effects = analyze_effects(self.code.words(), start);
-        let eligible = if effects.methods_known
+        &self.effects_cache[&start]
+    }
+
+    /// Checks whether any back-executed macro escaped its analyzed write set; demotes any
+    /// offenders to front-only and returns `true` when the caller must run `FrontVerify`.
+    pub(crate) fn take_back_escapes(&mut self) -> bool {
+        let seen = self.back_escapes.load(Ordering::Acquire);
+        if seen == self.back_escapes_seen {
+            return false;
+        }
+        self.back_escapes_seen = seen;
+        for (&start, flag) in &self.back_escaped {
+            if flag.load(Ordering::Relaxed) && self.back_demoted.insert(start) {
+                crate::log::error(format_args!(
+                    "Split back macro at {start:#x} wrote outside its analyzed registers; running on front from now on"
+                ));
+            }
+        }
+        true
+    }
+
+    /// Returns `(written_methods, per_macro_escaped_flag, shared_escapes_counter)` if the 3D macro
+    /// at `start` reads memory via `DMA_READ_FIFOED` and is safe to offload to the split back.
+    pub(crate) fn back_macro_writes(
+        &mut self,
+        start: u32,
+    ) -> Option<(Vec<u32>, Arc<AtomicBool>, Arc<AtomicU64>)> {
+        self.ensure_effects_generation();
+        if self.back_demoted.contains(&start) {
+            return None;
+        }
+        let effects = self.macro_effects(start);
+        if effects.methods_known
             && !effects.data_ram
             && effects.methods.binary_search(&(DMA_READ_FIFOED as u32)).is_ok()
             && effects.methods.iter().all(|&m| is_back_writable(m as usize))
         {
-            Some(effects.methods)
+            let methods = effects.methods.clone();
+            let flag =
+                self.back_escaped.entry(start).or_insert_with(|| Arc::new(AtomicBool::new(false)));
+            Some((methods, flag.clone(), self.back_escapes.clone()))
         } else {
             None
-        };
-        self.back_eligible.insert(start, eligible.clone());
-        eligible
+        }
     }
     /// `ClearCode`: an instruction has three words, and the pointer counts instructions.
     pub fn clear_code(&mut self, instruction: u32) {
@@ -243,14 +315,17 @@ fn is_back_writable(method: usize) -> bool {
 }
 
 /// Static effect summary of a Turing MME macro (`TuringMacroInterpreter::AnalyzeEffects`).
+#[derive(Clone, Debug)]
 pub(crate) struct MacroEffects {
     pub methods: Vec<u32>,
     pub methods_known: bool,
     pub data_ram: bool,
+    pub register_reads: Vec<u32>,
+    pub register_reads_known: bool,
 }
 
 /// Abstract-interprets a macro starting at `start` to determine all statically emitted method
-/// numbers and whether it touches data RAM (`macro_turing.h:270-550`).
+/// numbers, register reads, and whether it touches data RAM (`macro_turing.h:273-545`).
 pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Val(Option<u32>);
@@ -261,9 +336,28 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
         method: Val,
         inc: Val,
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FlowKind {
+        Next,
+        Jump,
+        Branch,
+        Stop,
+    }
+    #[derive(Clone, Copy)]
+    struct Flow {
+        kind: FlowKind,
+        pc: u32,
+        cancel_end: bool,
+    }
     let insts = code.as_chunks::<3>().0;
     let count = insts.len() as u32;
-    let mut effects = MacroEffects { methods: Vec::new(), methods_known: true, data_ram: false };
+    let mut effects = MacroEffects {
+        methods: Vec::new(),
+        methods_known: true,
+        data_ram: false,
+        register_reads: Vec::new(),
+        register_reads_known: true,
+    };
     let mut states: HashMap<u32, State> = HashMap::new();
     let mut loop_starts: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut work: Vec<u32> = Vec::new();
@@ -309,8 +403,9 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
     let mut steps = 0_u32;
     while let Some(idx) = work.pop() {
         steps += 1;
-        if steps > 4096 {
+        if steps > 8192 {
             effects.methods_known = false;
+            effects.register_reads_known = false;
             return effects;
         }
         let pc = idx / 2;
@@ -338,21 +433,40 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
         };
         for &mask in &masks[..mask_count] {
             let mut st = before;
+            let mut xs = [Val(None); 2];
+            let mut ys = [Val(None); 2];
+            for lane in 0..2 {
+                if (mask >> lane) & 1 != 0 {
+                    xs[lane] = get(&before, it.a[lane], lane);
+                    ys[lane] = get(&before, it.b[lane], lane);
+                }
+            }
             let mut alu = [Val(Some(0)); 2];
-            let mut targets: Vec<(u32, bool)> = Vec::new();
-            let mut falls_through = true;
+            let default_flow = Flow { kind: FlowKind::Next, pc: 0, cancel_end: false };
+            let mut flows = [[default_flow; 2]; 2];
+            let mut flow_counts = [1_usize; 2];
             for lane in 0..2 {
                 if (mask >> lane) & 1 == 0 {
                     continue;
                 }
-                let x = get(&before, it.a[lane], lane);
-                let y = get(&before, it.b[lane], lane);
+                let x = xs[lane];
+                let y = ys[lane];
                 let imm = it.imm[lane];
                 let op = it.op[lane];
+                let taken = |op: u32, a: u32, b: u32| -> bool {
+                    match op {
+                        17 | 25 => (a as i32) < (b as i32),
+                        18 | 26 => a < b,
+                        19 | 27 => (a as i32) <= (b as i32),
+                        20 | 28 => a <= b,
+                        _ => a == b,
+                    }
+                };
                 let val = match op {
-                    0 => match (x.0, y.0) {
+                    0 | 2 => match (x.0, y.0) {
                         (Some(a), Some(b)) => {
-                            let (r, c) = a.overflowing_add(b);
+                            let (r, c) =
+                                if op == 0 { a.overflowing_add(b) } else { a.overflowing_sub(b) };
                             st.carry = Val(Some(u32::from(c)));
                             Val(Some(r))
                         }
@@ -361,11 +475,26 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
                             Val(None)
                         }
                     },
-                    2 => match (x.0, y.0) {
-                        (Some(a), Some(b)) => {
-                            let (r, c) = a.overflowing_sub(b);
-                            st.carry = Val(Some(u32::from(c)));
+                    1 | 3 => match (x.0, y.0, st.carry.0) {
+                        (Some(a), Some(b), Some(c)) => {
+                            let r = if op == 1 {
+                                a.wrapping_add(b).wrapping_add(c)
+                            } else {
+                                a.wrapping_sub(b).wrapping_sub(c)
+                            };
                             Val(Some(r))
+                        }
+                        _ => Val(None),
+                    },
+                    4 | 6 => match (x.0, y.0) {
+                        (Some(a), Some(b)) => {
+                            let product = if op == 4 {
+                                (i64::from(a as i32) * i64::from(b as i32)) as u64
+                            } else {
+                                u64::from(a) * u64::from(b)
+                            };
+                            st.carry = Val(Some((product >> 32) as u32));
+                            Val(Some(product as u32))
                         }
                         _ => {
                             st.carry = Val(None);
@@ -385,40 +514,90 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
                         let (to, bits, from) = (imm >> 10 & 63, imm >> 5 & 31, imm & 31);
                         Val(x.0.zip(y.0).and_then(|(a, b)| {
                             (to < 32).then(|| {
-                                let bm = if bits == 32 { u32::MAX } else { (1_u32 << bits) - 1 };
+                                let bm = (1_u32 << bits) - 1;
                                 (a & !(bm << to)) | (((b >> from) & bm) << to)
                             })
                         }))
                     }
+                    17..=21 => {
+                        Val(x.0.zip(y.0).map(|(a, b)| if taken(op, a, b) { u32::MAX } else { 0 }))
+                    }
+                    22 => {
+                        match (x.0, y.0) {
+                            (Some(a), Some(b)) => {
+                                effects.register_reads.push(a.wrapping_add(b) & 0xffff);
+                            }
+                            _ => effects.register_reads_known = false,
+                        }
+                        Val(None)
+                    }
                     23 => {
-                        // Loop instruction.
                         if imm >= 2 {
                             let end_pc = pc.wrapping_add(imm - 1);
-                            let starts = loop_starts.entry(end_pc).or_default();
-                            if !starts.contains(&(pc + 1)) {
-                                starts.push(pc + 1);
+                            if end_pc < count {
+                                let starts = loop_starts.entry(end_pc).or_default();
+                                if !starts.contains(&(pc + 1)) {
+                                    starts.push(pc + 1);
+                                    for end_idx in [end_pc * 2, end_pc * 2 + 1] {
+                                        if states.contains_key(&end_idx) {
+                                            work.push(end_idx);
+                                        }
+                                    }
+                                }
                             }
-                            targets.push((pc.wrapping_add(imm), false));
+                            let mut fc = 0;
+                            if x.0.is_none_or(|a| a != 0) {
+                                flows[lane][fc] = default_flow;
+                                fc += 1;
+                            }
+                            if x.0.is_none_or(|a| a == 0) {
+                                flows[lane][fc] = Flow {
+                                    kind: FlowKind::Jump,
+                                    pc: pc.wrapping_add(imm),
+                                    cancel_end: false,
+                                };
+                                fc += 1;
+                            }
+                            flow_counts[lane] = fc;
                         }
                         Val(Some(0))
                     }
                     24 => {
-                        falls_through = false;
-                        targets.push((pc.wrapping_add(imm & 0x7fff), false));
+                        flows[lane][0] = Flow {
+                            kind: FlowKind::Jump,
+                            pc: pc.wrapping_add(imm & 0x7fff),
+                            cancel_end: false,
+                        };
+                        flow_counts[lane] = 1;
                         Val(Some(0))
                     }
                     25..=29 => {
-                        if let Some(off) = it.branch(lane) {
-                            let cancel = (imm >> 14) & 1 != 0;
-                            targets.push((pc.wrapping_add_signed(off), cancel));
+                        let offset = ((imm << 19) as i32) >> 19;
+                        let target = pc.wrapping_add_signed(offset);
+                        let jumps =
+                            x.0.zip(y.0).map(|(a, b)| taken(op, a, b) == ((imm & 0x8000) != 0));
+                        let mut fc = 0;
+                        if jumps.is_none_or(|j| j) {
+                            let cancel_end = (imm & 0x4000) != 0;
+                            flows[lane][fc] = if offset == -4096 {
+                                Flow { kind: FlowKind::Stop, pc: 0, cancel_end: false }
+                            } else {
+                                Flow { kind: FlowKind::Branch, pc: target, cancel_end }
+                            };
+                            fc += 1;
                         }
+                        if jumps.is_none_or(|j| !j) {
+                            flows[lane][fc] = default_flow;
+                            fc += 1;
+                        }
+                        flow_counts[lane] = fc;
                         Val(Some(0))
                     }
                     30 | 31 => {
                         effects.data_ram = true;
                         Val(None)
                     }
-                    _ => Val(None),
+                    _ => Val(Some(0)),
                 };
                 alu[lane] = val;
                 if it.to[lane] < 24 {
@@ -441,7 +620,7 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
                 if it.method[lane] != 0 {
                     let v = output(it.method[lane]);
                     st.method = Val(v.0.map(|m| m & 0xfff));
-                    st.inc = Val(v.0.map(|m| (m >> 12) & 0x3f));
+                    st.inc = Val(v.0.map(|m| (m >> 12) & 15));
                 }
                 if it.emit[lane] != 0 {
                     match st.method.0 {
@@ -451,30 +630,40 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
                     st.method = Val(st.method.0.zip(st.inc.0).map(|(m, i)| m.wrapping_add(i)));
                 }
             }
-            let next_last = it.end;
-            if falls_through && !last {
-                if let Some(starts) = loop_starts.get(&pc) {
-                    for &loop_start in starts {
-                        reach(loop_start, false, st, &mut states, &mut work);
-                    }
-                }
-                reach(pc.wrapping_add(1), next_last, st, &mut states, &mut work);
+            if last {
+                continue;
             }
-            for (target, cancel) in targets {
-                if !last || cancel {
-                    reach(
-                        target,
-                        if cancel { false } else { next_last },
-                        st,
-                        &mut states,
-                        &mut work,
-                    );
+            let repeats: Vec<u32> = loop_starts.get(&pc).cloned().unwrap_or_default();
+            for i in 0..flow_counts[0] {
+                for j in 0..flow_counts[1] {
+                    let mut next = pc.wrapping_add(1);
+                    let mut cancel_end = false;
+                    let mut stopped = false;
+                    for flow in [flows[0][i], flows[1][j]] {
+                        if matches!(flow.kind, FlowKind::Jump | FlowKind::Branch) {
+                            next = flow.pc;
+                        }
+                        if flow.kind == FlowKind::Branch {
+                            cancel_end = flow.cancel_end;
+                        }
+                        stopped |= flow.kind == FlowKind::Stop;
+                    }
+                    if stopped {
+                        continue;
+                    }
+                    let end_next = it.end && !cancel_end;
+                    reach(next, end_next, st, &mut states, &mut work);
+                    for &repeat in &repeats {
+                        reach(repeat, end_next, st, &mut states, &mut work);
+                    }
                 }
             }
         }
     }
     effects.methods.sort_unstable();
     effects.methods.dedup();
+    effects.register_reads.sort_unstable();
+    effects.register_reads.dedup();
     effects
 }
 
@@ -482,6 +671,7 @@ pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
 struct Host<'a, 'b> {
     context: &'a mut Context<'b>,
     class: Class,
+    guard: Option<&'a mut BackMacroGuard>,
 }
 
 impl Context<'_> {
@@ -509,16 +699,46 @@ impl Context<'_> {
             return;
         }
         if self.is_front() && class == Class::Threed {
+            self.front_check_back_escapes();
             if self.front_try_run_on_back(method, parameters) {
                 return;
             }
-            self.front_sync_all_back_owned();
+            let (code, start) = self.macro_entry(class, method);
+            if code == 0 {
+                self.front_sync_for_macro(start);
+            } else {
+                self.front_sync_all_back_owned();
+            }
         }
+        self.execute_macro_inner(class, method, parameters, data_ram, None);
+    }
+
+    /// Runs a 3D macro on the split back with runtime write-set escape verification.
+    pub(crate) fn execute_macro_with_guard(
+        &mut self,
+        class: Class,
+        method: usize,
+        parameters: &mut Vec<u32>,
+        data_ram: &mut [u32],
+        guard: &mut BackMacroGuard,
+    ) {
+        self.shared.counts.macros += 1;
+        self.execute_macro_inner(class, method, parameters, data_ram, Some(guard));
+    }
+
+    fn execute_macro_inner(
+        &mut self,
+        class: Class,
+        method: usize,
+        parameters: &mut Vec<u32>,
+        data_ram: &mut [u32],
+        guard: Option<&mut BackMacroGuard>,
+    ) {
         let (code, start) = self.macro_entry(class, method);
         let macros = &mut self.shared.macros[code];
         macros.prepare();
         let result = if let Some(program) = macros.program.take() {
-            let mut host = Host { context: self, class };
+            let mut host = Host { context: self, class, guard };
             let result = program.run(LONGEST, start, parameters, data_ram, &mut host);
             self.shared.macros[code].program = Some(program);
             result
@@ -527,7 +747,7 @@ impl Context<'_> {
             let mut words = std::mem::take(&mut macros.code);
             let mut memo = std::mem::take(&mut macros.memo);
             macros.later = Some(Vec::new());
-            let mut host = Host { context: self, class };
+            let mut host = Host { context: self, class, guard };
             let result =
                 memo.run(LONGEST, generation, &mut words, start, parameters, data_ram, &mut host);
             let macros = &mut self.shared.macros[code];
@@ -661,8 +881,12 @@ impl mme::Host for Host<'_, '_> {
     fn registers(&self) -> Registers<'_> {
         let engines = &self.context.channel.engines;
         let shadow = &engines.maxwell_3d.shadow_state;
+        // Disable unchanged-write fast-skip while any register is back-owned (or under a back
+        // write-set guard) so every emitted register write goes through `write()` / `front_threed`.
+        let skip_ok = self.guard.is_none()
+            && !(self.context.is_front() && self.context.channel.front.has_any_back_owned());
         let shadow = match shadow.shadow_ram_control {
-            _ if self.class != Class::Threed => None,
+            _ if self.class != Class::Threed || !skip_ok => None,
             ShadowRamControl::Replay => None,
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 Some(Some(shadow.reg_array()))
@@ -687,6 +911,11 @@ impl mme::Host for Host<'_, '_> {
         let method = method as usize;
         if method >= MACRO_REGISTERS_START {
             return false;
+        }
+        if let Some(guard) = &mut self.guard
+            && !guard.allowed.get(method).copied().unwrap_or(false)
+        {
+            guard.unexpected += 1;
         }
         self.context.shared.counts.macro_methods += 1;
         match self.class {
@@ -730,5 +959,82 @@ mod tests {
         assert_eq!([0, 4].map(|current| narrow(4, false, current, 5)), [5, 3]);
         assert_eq!([5, 6, 7].map(|way| narrow(way, false, 0xf0, 0x3c)), [0x30, 0xfc, 0xcc]);
         assert_eq!(reduce(0, false, 0x1_0000_0000, 7, true), 0x1_0000_0007);
+    }
+
+    fn encode_inst(
+        end: bool,
+        (op, to, a, b): ([u32; 2], [u32; 2], [u32; 2], [u32; 2]),
+        imm: [u32; 2],
+        (method, emit): ([u32; 2], [u32; 2]),
+    ) -> [u32; 3] {
+        let mut bits = u128::from(end);
+        bits |= u128::from(op[0] & 31) << 10;
+        bits |= u128::from(to[0] & 31) << 15;
+        bits |= u128::from(a[0] & 31) << 20;
+        bits |= u128::from(b[0] & 31) << 25;
+        bits |= u128::from(imm[0] & 0xffff) << 30;
+        bits |= u128::from(op[1] & 31) << 46;
+        bits |= u128::from(to[1] & 31) << 51;
+        bits |= u128::from(a[1] & 31) << 56;
+        bits |= u128::from(b[1] & 31) << 61;
+        bits |= u128::from(imm[1] & 0xffff) << 66;
+        bits |= u128::from(method[0] & 7) << 82;
+        bits |= u128::from(emit[0] & 15) << 85;
+        bits |= u128::from(method[1] & 7) << 89;
+        bits |= u128::from(emit[1] & 15) << 92;
+        [(bits >> 64) as u32, (bits >> 32) as u32, bits as u32]
+    }
+
+    #[test]
+    fn analyze_effects_masks_inc_to_4_bits_and_tracks_register_reads() {
+        // Instruction 0 (END): lane 0 computes `0 + (imm0 << 16 | imm1) = 0x0003_1154` (method
+        // 0x154, inc 1, upper bits 16..17 = 3), lane 1 reads register `imm1 = 0x1154` via `op 22`.
+        // Output 0 sets method from `alu[0]` (`method = 1`) and both outputs emit (0x154, 0x155).
+        // Instruction 1 (delay slot): sets method from `imm0` (`0x158` = DMA_READ_FIFOED) & emits.
+        let i0 = encode_inst(
+            true,
+            ([0, 22], [24, 24], [24, 24], [27, 25]),
+            [0x0003, 0x1154],
+            ([1, 0], [5, 5]),
+        );
+        let i1 = encode_inst(
+            false,
+            ([0, 0], [24, 24], [24, 24], [24, 24]),
+            [0x0158, 0],
+            ([5, 0], [5, 0]),
+        );
+        let mut code = Vec::new();
+        code.extend_from_slice(&i0);
+        code.extend_from_slice(&i1);
+        let effects = analyze_effects(&code, 0);
+        assert!(effects.methods_known);
+        assert!(!effects.data_ram);
+        assert_eq!(effects.methods, vec![0x154, 0x155, 0x158]);
+        assert!(effects.register_reads_known);
+        assert_eq!(effects.register_reads, vec![0x1154]);
+    }
+
+    #[test]
+    fn back_macro_guard_detects_escape_and_demotes() {
+        let mut macros = Macros::default();
+        let i0 = encode_inst(
+            true,
+            ([0, 0], [24, 24], [24, 24], [24, 24]),
+            [0x0158, 0],
+            ([5, 0], [5, 0]),
+        );
+        let i1 =
+            encode_inst(false, ([0, 0], [24, 24], [24, 24], [24, 24]), [0, 0], ([0, 0], [0, 0]));
+        for (idx, w) in i0.into_iter().chain(i1).enumerate() {
+            assert!(macros.set(idx, w));
+        }
+        let (methods, flag, counter) = macros.back_macro_writes(0).expect("back eligible");
+        assert_eq!(methods, vec![0x158]);
+        let guard = BackMacroGuard::new(&methods);
+        assert!(!guard.escaped());
+        flag.store(true, Ordering::Release);
+        counter.fetch_add(1, Ordering::Release);
+        assert!(macros.take_back_escapes());
+        assert!(macros.back_macro_writes(0).is_none());
     }
 }

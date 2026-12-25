@@ -228,7 +228,8 @@ impl Split {
         signalled: SignalResult,
     ) {
         self.note(memory, Wrote::Caches);
-        let (position, ran) = (self.ring.position(), self.ring.last_run());
+        let (position, ran, fenced_landed) =
+            (self.ring.position(), self.ring.last_run(), self.ring.fenced_landed());
         match signalled {
             SignalResult::Valued(Signalled { releases, places }) => {
                 let mut ctx = launches::ReleaseContext {
@@ -239,6 +240,7 @@ impl Split {
                     memory,
                     position,
                     ran,
+                    fenced_landed,
                 };
                 for release in releases {
                     launches::note_release(&mut ctx, release);
@@ -275,6 +277,7 @@ impl Split {
             }
             Wrote::Semaphore { at, size, payload, landing, at_least, mirror } => {
                 let ran = self.ring.last_run();
+                let fenced_landed = self.ring.fenced_landed();
                 if let Some(device) = memory.gpu_to_cpu_address(at) {
                     let write = SemaphoreWrite {
                         position,
@@ -284,9 +287,9 @@ impl Split {
                         fenced: landing == Landing::Fenced,
                     };
                     if mirror {
-                        self.writes.note_mirror_semaphore(device, write, ran);
+                        self.writes.note_mirror_semaphore(device, write, ran, fenced_landed);
                     } else {
-                        self.writes.note_semaphore(device, write, ran);
+                        self.writes.note_semaphore(device, write, ran, fenced_landed);
                     }
                     if size >= 16 {
                         // 16-byte report: +4 is upper 32-bit payload (0 when payload known),
@@ -299,9 +302,9 @@ impl Split {
                             fenced: landing == Landing::Fenced,
                         };
                         if mirror {
-                            self.writes.note_mirror_semaphore(device + 4, hi, ran);
+                            self.writes.note_mirror_semaphore(device + 4, hi, ran, fenced_landed);
                         } else {
-                            self.writes.note_semaphore(device + 4, hi, ran);
+                            self.writes.note_semaphore(device + 4, hi, ran, fenced_landed);
                         }
                         self.writes.note_unknown_writes(
                             device + 8,
@@ -309,7 +312,7 @@ impl Split {
                             position,
                             landing,
                             mirror,
-                            ran,
+                            (ran, fenced_landed),
                         );
                     }
                 } else {

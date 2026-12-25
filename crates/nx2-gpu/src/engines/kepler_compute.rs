@@ -26,7 +26,7 @@ use crate::list_slots::{
 use crate::log;
 use crate::memory_manager::GPUVAddr;
 use crate::native_qmd::{Descriptor, Host, reduce_semaphore};
-use crate::nx2::{GuestWord, Semaphores};
+use crate::nx2::GuestWord;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::renderer::Dispatch;
 
@@ -563,7 +563,7 @@ impl Context<'_> {
         let combine = move |current| reduce_semaphore(operation, is_signed, current, payload);
         self.shared.signal_fence(Box::new(move || match is_noted {
             true => semaphores.combine(&word, combine),
-            false => Semaphores::reduce(&word, combine),
+            false => semaphores.reduce(&word, combine),
         }));
     }
 
