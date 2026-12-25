@@ -99,7 +99,7 @@ macro_rules! buffers {
             memory_allocator: &$rasterizer.memory_allocator,
             scheduler: Some(&mut $rasterizer.scheduler),
             state_tracker: Some(&mut $rasterizer.state_tracker),
-            staging_pool: &mut $rasterizer.staging_pool,
+            staging_pool: Some(&mut $rasterizer.staging_pool),
             guest_descriptor_queue: &mut $rasterizer.guest_descriptor_queue,
             compute_pass_descriptor_queue: Some(&mut $rasterizer.compute_pass_descriptor_queue),
             descriptor_pool: Some(&mut $rasterizer.descriptor_pool),

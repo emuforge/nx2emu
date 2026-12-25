@@ -214,6 +214,16 @@ impl ArenaClock {
         self.mapped.store(stamp, Ordering::Release);
     }
 
+    /// Extends the most recently mapped stamp's tick when the same unlent draw ended up recording
+    /// into a later Vulkan submission (for example after `update_render_targets` flushed).
+    pub fn extend_latest_stamp(&self, stamp: u64, tick: u64) {
+        if self.mapped.load(Ordering::Relaxed) == stamp {
+            let tick = tick.max(self.max_tick.load(Ordering::Relaxed));
+            self.max_tick.store(tick, Ordering::Relaxed);
+            self.ticks[(stamp % Self::WINDOW) as usize].store(tick, Ordering::Relaxed);
+        }
+    }
+
     /// The commands stamped `now()` go in tick, mapped before the next stamp opens.
     pub fn map(&self, tick: u64) {
         let stamp = self.next.load(Ordering::Relaxed);

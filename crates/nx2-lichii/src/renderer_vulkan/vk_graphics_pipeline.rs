@@ -4426,6 +4426,7 @@ impl GraphicsPipeline {
             return false;
         }
         if context.scheduler.current_tick() != geometry_tick {
+            context.scheduler.extend_collected_stamp(half.stamp);
             context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
         }
         self.configure_draw(context, &rescaling, &render_area, mesh_reads_target)

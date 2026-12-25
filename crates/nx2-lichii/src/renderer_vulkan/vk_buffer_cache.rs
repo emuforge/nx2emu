@@ -1000,6 +1000,11 @@ impl BufferCacheRuntime {
         &mut self.arena
     }
 
+    #[must_use]
+    pub const fn has_upload_pool(&self) -> bool {
+        self.upload_pool.is_some()
+    }
+
     /// Read-only accessor for the null buffer's BDA (safe to read once initialized).
     #[must_use]
     pub const fn null_buffer_address_ro(&self) -> vk::DeviceAddress {
@@ -1170,7 +1175,7 @@ pub struct Runtime<'a> {
     pub memory_allocator: &'a MemoryAllocator,
     pub scheduler: Option<&'a mut Scheduler>,
     pub state_tracker: Option<&'a mut StateTracker>,
-    pub staging_pool: &'a mut StagingBufferPool,
+    pub staging_pool: Option<&'a mut StagingBufferPool>,
     pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
     pub compute_pass_descriptor_queue: Option<&'a mut ComputePassDescriptorQueue>,
     pub descriptor_pool: Option<&'a mut DescriptorPool>,
@@ -1279,23 +1284,40 @@ impl Runtime<'_> {
         usage: MemoryUsage,
         deferred: bool,
     ) -> StagingBufferRef {
-        self.staging_pool.request_direct(self.memory_allocator, size, usage, deferred)
+        self.staging_pool.as_deref_mut().expect("staging_pool").request_direct(
+            self.memory_allocator,
+            size,
+            usage,
+            deferred,
+        )
     }
 
     /// `UploadPool().Request(size, MemoryUsage::Upload)`
     fn request_upload(&mut self, size: usize) -> StagingBufferRef {
-        let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
+        let pool = self
+            .this
+            .upload_pool
+            .as_mut()
+            .or_else(|| self.staging_pool.as_deref_mut())
+            .expect("upload_pool or staging_pool");
         pool.request_direct(self.memory_allocator, size, MemoryUsage::Upload, false)
     }
 
     /// `UploadPool()`
     fn upload_pool(&self) -> &StagingBufferPool {
-        self.this.upload_pool.as_ref().unwrap_or(&*self.staging_pool)
+        self.this
+            .upload_pool
+            .as_ref()
+            .or_else(|| self.staging_pool.as_deref())
+            .expect("upload_pool or staging_pool")
     }
 
     fn release_staging_memory(&mut self) {
-        let scheduler = self.scheduler.as_deref().expect("scheduler");
-        self.staging_pool.release_memory(scheduler);
+        if let (Some(scheduler), Some(staging_pool)) =
+            (self.scheduler.as_deref(), self.staging_pool.as_deref_mut())
+        {
+            staging_pool.release_memory(scheduler);
+        }
     }
 
     fn scheduler_flush(&mut self) -> u64 {
@@ -1316,9 +1338,13 @@ impl Runtime<'_> {
     }
 
     pub fn wait(&mut self, tick: u64) {
-        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
-        let state_tracker = self.state_tracker.as_deref_mut().expect("state_tracker");
-        scheduler.wait(state_tracker, tick);
+        if let (Some(scheduler), Some(state_tracker)) =
+            (self.scheduler.as_deref_mut(), self.state_tracker.as_deref_mut())
+        {
+            scheduler.wait(state_tracker, tick);
+        } else if tick < self.this.master_semaphore.current_tick() {
+            self.this.master_semaphore.wait(tick);
+        }
     }
 
     /// Waits for a submitted tick (flushing first if its submission was deferred).
@@ -1440,7 +1466,7 @@ impl Runtime<'_> {
     }
 
     pub fn free_deferred_staging_buffer(&mut self, staging: &mut StagingBufferRef) {
-        self.staging_pool.free_deferred(staging);
+        self.staging_pool.as_deref_mut().expect("staging_pool").free_deferred(staging);
     }
 
     pub fn can_reorder_upload(&mut self, buffer: &mut Buffer, copies: &[BufferCopy]) -> bool {
@@ -1560,9 +1586,11 @@ impl Runtime<'_> {
         if self.this.multi_range_sources.is_empty() || self.this.multi_range_total == 0 {
             return false;
         }
+        let completed_tick = self.this.master_semaphore.known_gpu_tick();
         let reference = self.this.multi_range_buffers.get(
             &self.this.device,
-            self.scheduler.as_deref_mut().expect("scheduler"),
+            self.scheduler.as_deref_mut(),
+            completed_tick,
             self.memory_allocator,
             key,
             &self.this.multi_range_sources,
@@ -1628,7 +1656,7 @@ impl Runtime<'_> {
             (vk_buffer, vk_offset) = self.this.quad_index_pass.assemble(
                 self.scheduler.as_deref_mut().expect("scheduler"),
                 self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
-                self.staging_pool,
+                self.staging_pool.as_deref_mut().expect("staging_pool"),
                 self.compute_pass_descriptor_queue
                     .as_deref_mut()
                     .expect("compute_pass_descriptor_queue"),
@@ -1648,7 +1676,7 @@ impl Runtime<'_> {
                 (vk_buffer, vk_offset) = uint8_pass.assemble(
                     self.scheduler.as_deref_mut().expect("scheduler"),
                     self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
-                    self.staging_pool,
+                    self.staging_pool.as_deref_mut().expect("staging_pool"),
                     self.compute_pass_descriptor_queue
                         .as_deref_mut()
                         .expect("compute_pass_descriptor_queue"),
@@ -1717,7 +1745,7 @@ impl Runtime<'_> {
         self.this.vertex_repack_pass.as_mut()?.assemble(
             self.scheduler.as_deref_mut().expect("scheduler"),
             self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
-            self.staging_pool,
+            self.staging_pool.as_deref_mut().expect("staging_pool"),
             self.compute_pass_descriptor_queue
                 .as_deref_mut()
                 .expect("compute_pass_descriptor_queue"),
@@ -1944,7 +1972,12 @@ impl Runtime<'_> {
     /// not even started on it.
     pub fn rebind_stream_uniform(&mut self, reference: &StreamUniformRef, size: u32) {
         if reference.stream_epoch0 != 0 {
-            let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
+            let pool = self
+                .this
+                .upload_pool
+                .as_mut()
+                .or_else(|| self.staging_pool.as_deref_mut())
+                .expect("upload_pool or staging_pool");
             pool.touch_stream_range_direct(
                 u64::from(reference.offset),
                 reference.alloc_size as usize,
@@ -1973,7 +2006,8 @@ impl Runtime<'_> {
         if !self.this.nx2_list_slots.has_owed() {
             return false;
         }
-        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let arena = &mut self.this.arena;
+        let scheduler = &mut self.scheduler;
         self.this.nx2_list_slots.patch(
             device_addr,
             size,
@@ -1982,7 +2016,12 @@ impl Runtime<'_> {
             |word| device_memory.read_u32(word),
             reader,
             |src, dst, copies| {
-                nx2_list_slots::record_copies(scheduler, src, dst, copies);
+                if let Some(scheduler) = scheduler.as_deref_mut() {
+                    nx2_list_slots::record_copies(scheduler, src, dst, copies);
+                } else {
+                    arena.outside_render_pass(None, None);
+                    arena.copy(None, src, dst, copies, CopyMode::Plain, true);
+                }
             },
         )
     }

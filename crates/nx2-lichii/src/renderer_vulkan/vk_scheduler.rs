@@ -2768,6 +2768,15 @@ impl Scheduler {
         true
     }
 
+    /// Flushes any pending lent `BufferArena` commands before `GPUBack` begins collecting unlent
+    /// packets so `ArenaPlayer::queued` and `ArenaClock` never run out of order.
+    pub fn flush_pending_arena(&mut self) {
+        if self.arena_pending {
+            self.join_recorders();
+            ArenaPlayer::play_pending(self);
+        }
+    }
+
     /// Plays an unlent packet's collected `BufferArena` commands on `GPURender` (`PlayCollected`).
     pub fn play_collected_arena(
         &mut self,
@@ -2775,8 +2784,14 @@ impl Scheduler {
         stamp: u64,
         ensure_vertex_mask: u32,
     ) {
+        self.flush_pending_arena();
         self.join_recorders();
         ArenaPlayer::play_collected(self, commands, stamp, ensure_vertex_mask);
+    }
+
+    /// Extends a collected packet's mapped `ArenaClock` stamp after a mid-configure flush.
+    pub fn extend_collected_stamp(&mut self, stamp: u64) {
+        ArenaPlayer::extend_collected_stamp(self, stamp);
     }
 
     /// Rebinds vertex/index geometry if a command buffer flush occurred after `play_collected_arena`.

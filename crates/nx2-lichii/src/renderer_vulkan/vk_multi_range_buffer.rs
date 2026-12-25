@@ -217,7 +217,7 @@ impl MultiRangeBufferCache {
         handle
     }
 
-    fn retire_entry(&mut self, scheduler: &Scheduler, entry: Entry) {
+    fn retire_entry(&mut self, scheduler: Option<&Scheduler>, entry: Entry) {
         if !entry.sparse_handle.is_some() && !entry.gathered.is_some() {
             return;
         }
@@ -229,10 +229,11 @@ impl MultiRangeBufferCache {
         self.retired.push(Retired {
             handle: entry.sparse_handle,
             gathered: entry.gathered,
-            tick: if sparse || scheduler.render_recorders_enabled() {
-                None
-            } else {
-                Some(scheduler.current_tick())
+            tick: match scheduler {
+                Some(scheduler) if !sparse && !scheduler.render_recorders_enabled() => {
+                    Some(scheduler.current_tick())
+                }
+                _ => None,
             },
             sparse_sources: if sparse { entry.sources } else { Vec::new() },
         });
@@ -261,7 +262,7 @@ impl MultiRangeBufferCache {
             .collect();
         for key in unused {
             if let Some(entry) = self.entries.remove(&key) {
-                self.retire_entry(scheduler, entry);
+                self.retire_entry(Some(scheduler), entry);
             }
         }
         for entry in &mut self.retired {
@@ -279,7 +280,8 @@ impl MultiRangeBufferCache {
     pub fn get(
         &mut self,
         device: &Arc<Device>,
-        scheduler: &mut Scheduler,
+        mut scheduler: Option<&mut Scheduler>,
+        completed_tick: u64,
         memory_allocator: &MemoryAllocator,
         key: u64,
         sources: &[MultiRangeSource],
@@ -289,7 +291,7 @@ impl MultiRangeBufferCache {
             return MultiRangeRef::default();
         }
         if !self.retired.is_empty() {
-            self.drain_retired(scheduler.known_gpu_tick());
+            self.drain_retired(completed_tick);
         }
         let content = Self::hash_content(sources);
         let same_binding = |(a, b): (&MultiRangeSource, &MultiRangeSource)| {
@@ -319,7 +321,7 @@ impl MultiRangeBufferCache {
             };
         }
         if let Some(entry) = self.entries.remove(&key) {
-            self.retire_entry(scheduler, entry);
+            self.retire_entry(scheduler.as_deref(), entry);
         }
 
         let mut entry = Entry {
@@ -332,7 +334,9 @@ impl MultiRangeBufferCache {
             last_used: self.frame,
             dirty: true,
         };
-        if self.can_bind_sparse(sources) {
+        if let Some(scheduler) = scheduler.as_deref_mut()
+            && self.can_bind_sparse(sources)
+        {
             entry.sparse_handle = self.create_sparse(device, scheduler, sources, total);
         }
         let sparse = entry.sparse_handle.is_some();
@@ -391,7 +395,7 @@ impl MultiRangeBufferCache {
         for key in owned {
             if let Some(entry) = self.entries.remove(&key) {
                 has_sparse_alias |= entry.sparse_handle.is_some();
-                self.retire_entry(scheduler, entry);
+                self.retire_entry(Some(scheduler), entry);
             }
         }
         self.drain_retired(scheduler.known_gpu_tick());

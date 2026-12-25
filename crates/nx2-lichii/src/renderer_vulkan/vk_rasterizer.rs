@@ -155,7 +155,7 @@ impl CachesFlush<'_, '_> {
                 memory_allocator: runtime.memory_allocator,
                 scheduler: Some(&mut *runtime.scheduler),
                 state_tracker: Some(&mut *runtime.state_tracker),
-                staging_pool: &mut *runtime.staging_pool,
+                staging_pool: Some(&mut *runtime.staging_pool),
                 guest_descriptor_queue: &mut *self.guest_descriptor_queue,
                 compute_pass_descriptor_queue: Some(&mut *runtime.compute_pass_descriptor_queue),
                 descriptor_pool: Some(&mut *runtime.descriptor_pool),
@@ -200,7 +200,7 @@ impl CachesFlush<'_, '_> {
                     memory_allocator: runtime.memory_allocator,
                     scheduler: Some(&mut *runtime.scheduler),
                     state_tracker: Some(&mut *runtime.state_tracker),
-                    staging_pool: &mut *runtime.staging_pool,
+                    staging_pool: Some(&mut *runtime.staging_pool),
                     guest_descriptor_queue: &mut *self.guest_descriptor_queue,
                     compute_pass_descriptor_queue: Some(
                         &mut *runtime.compute_pass_descriptor_queue,
@@ -389,7 +389,7 @@ macro_rules! buffer_runtime {
             memory_allocator: &$self.memory_allocator,
             scheduler: Some(&mut $self.scheduler),
             state_tracker: Some(&mut $self.state_tracker),
-            staging_pool: &mut $self.staging_pool,
+            staging_pool: Some(&mut $self.staging_pool),
             guest_descriptor_queue: &mut $self.guest_descriptor_queue,
             compute_pass_descriptor_queue: Some(&mut $self.compute_pass_descriptor_queue),
             descriptor_pool: Some(&mut $self.descriptor_pool),
@@ -453,7 +453,7 @@ macro_rules! texture_runtime_render {
             scheduler: &mut $self.scheduler,
             state_tracker: &mut $self.state_tracker,
             memory_allocator: &$self.memory_allocator,
-            staging_pool: &mut $self.render_staging_pool,
+            staging_pool: &mut $self.staging_pool,
             blit_image: &mut $self.blit_image,
             render_pass_cache: &mut $self.render_pass_cache,
             descriptor_pool: &mut $self.descriptor_pool,
@@ -1445,7 +1445,6 @@ pub struct RasterizerVulkan {
     skipped_draws_seen: HashSet<(u64, u64, &'static str)>,
 
     /// 3rd GPU thread (`GPURender`) disjoint resources and SPSC follower host.
-    render_staging_pool: StagingBufferPool,
     unlend_capture: GuestDescriptorQueue,
     render_views: HashMap<i32, Box<Maxwell3D>>,
     render_kepler_dummy: Option<Box<KeplerCompute>>,
@@ -1616,7 +1615,7 @@ macro_rules! query_context_render {
             memory_allocator: &$self.memory_allocator,
             state_tracker: &mut $self.state_tracker,
             scheduler: &mut $self.scheduler,
-            staging_pool: &mut $self.render_staging_pool,
+            staging_pool: &mut $self.staging_pool,
             guest_descriptor_queue: &mut $self.guest_descriptor_queue,
             compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
             descriptor_pool: &mut $self.descriptor_pool,
@@ -1664,13 +1663,6 @@ impl RasterizerVulkan {
         sparse_regions: Arc<SparseRegions>,
     ) -> Self {
         let mut staging_pool = StagingBufferPool::new(
-            &device,
-            &memory_allocator,
-            &scheduler,
-            None,
-            if scheduler.buffer_arena_enabled() { 2 } else { 1 },
-        );
-        let render_staging_pool = StagingBufferPool::new(
             &device,
             &memory_allocator,
             &scheduler,
@@ -1739,7 +1731,7 @@ impl RasterizerVulkan {
                 memory_allocator: &memory_allocator,
                 scheduler: Some(&mut scheduler),
                 state_tracker: Some(&mut state_tracker),
-                staging_pool: &mut staging_pool,
+                staging_pool: Some(&mut staging_pool),
                 guest_descriptor_queue: &mut guest_descriptor_queue,
                 compute_pass_descriptor_queue: Some(&mut compute_pass_descriptor_queue),
                 descriptor_pool: Some(&mut descriptor_pool),
@@ -1918,7 +1910,6 @@ impl RasterizerVulkan {
             trace_draw_hashes: (0, 0),
             trace_failure_details: 0,
             skipped_draws_seen: HashSet::new(),
-            render_staging_pool,
             unlend_capture,
             render_views: HashMap::new(),
             render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
@@ -1940,6 +1931,7 @@ impl RasterizerVulkan {
         if self.render_follower.is_some()
             || !render_follower_enabled()
             || !self.scheduler.buffer_arena_enabled()
+            || !self.buffer_cache_runtime.has_upload_pool()
         {
             return;
         }
@@ -1959,9 +1951,18 @@ impl RasterizerVulkan {
                     || {},
                     |entry| {
                         if let Entry::Packet(slot) = entry {
-                            // SAFETY: `GPUBack` and `GPURender` touch strictly disjoint fields while
-                            // packets are in flight, and `stop_render_follower` joins before drop.
-                            unsafe { (*ptr.0).play_render_slot(slot) };
+                            // SAFETY: `GPUBack` and `GPURender` touch strictly disjoint fields
+                            // while packets are in flight, and `stop_render_follower` joins before
+                            // drop. Catch unwinds so `play_next` always advances `played` and
+                            // wakes `GPUBack` instead of hanging shutdown.
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                    (*ptr.0).play_render_slot(slot);
+                                }));
+                            if res.is_err() {
+                                log_error!("GPURender panicked while playing an unlent packet");
+                                slot.kind = RenderPacketKind::Empty;
+                            }
                         }
                     },
                 );
@@ -2062,6 +2063,7 @@ impl RasterizerVulkan {
         is_indexed: bool,
         draw_params: DrawParams,
     ) -> bool {
+        let topology = channel.maxwell3d.draw_manager.draw_state.topology;
         if self.render_follower.is_none()
             || self.bound_channel_id < 0
             || self.frame_dump.is_capturing
@@ -2071,6 +2073,13 @@ impl RasterizerVulkan {
             || crate::query_cache::frame_trace::enabled()
             || channel.maxwell3d.regs.transform_feedback_enabled != 0
             || channel.maxwell3d.regs.is_mesh_enabled()
+            || topology == maxwell::PrimitiveTopology::Quads
+            || topology == maxwell::PrimitiveTopology::QuadStrip
+            || (is_indexed
+                && channel.maxwell3d.regs.index_buffer.format == maxwell::IndexFormat::UnsignedByte
+                && !self.device.is_ext_index_type_uint8_supported())
+            || self.buffer_cache_runtime.has_vertex_repack_pass()
+            || self.buffer_cache_runtime.any_vertex_repacked()
             || self.has_pending_cpu_writes()
             || !self.try_empty_flush_caching(channel)
         {
@@ -2089,7 +2098,12 @@ impl RasterizerVulkan {
             return false;
         };
 
+        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            self.scheduler.flush_pending_arena();
+        }
         self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
+        self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, None);
+        self.uniform_writes_lost = true;
         let forwarded = nx2_render_view::forwarded();
         let mut start_flags = [false; 256];
         for i in 0..256 {
@@ -2105,7 +2119,6 @@ impl RasterizerVulkan {
             buffer_cache,
             buffer_cache_runtime,
             memory_allocator,
-            staging_pool,
             unlend_capture,
             ..
         } = self;
@@ -2127,7 +2140,7 @@ impl RasterizerVulkan {
                     memory_allocator,
                     scheduler: None,
                     state_tracker: None,
-                    staging_pool,
+                    staging_pool: None,
                     guest_descriptor_queue: unlend_capture,
                     compute_pass_descriptor_queue: None,
                     descriptor_pool: None,
@@ -2202,7 +2215,7 @@ impl RasterizerVulkan {
                 &mut self.texture_cache,
                 &mut self.texture_cache_runtime,
                 &self.memory_allocator,
-                &mut self.render_staging_pool,
+                &mut self.staging_pool,
                 &mut self.blit_image,
                 &mut self.descriptor_pool,
                 &mut self.guest_descriptor_queue,
@@ -2326,6 +2339,9 @@ impl RasterizerVulkan {
             return true;
         }
 
+        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            self.scheduler.flush_pending_arena();
+        }
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let channel_id = self.bound_channel_id;
@@ -2407,6 +2423,7 @@ impl RasterizerVulkan {
             || crate::query_cache::frame_trace::enabled()
             || channel.kepler_compute.get_indirect_list_slot().is_some()
             || self.buffer_cache.nx2_has_list_copy_requests()
+            || self.buffer_cache.has_early_downloads()
             || self.has_pending_cpu_writes()
             || !self.try_empty_flush_caching(channel)
         {
@@ -2427,6 +2444,9 @@ impl RasterizerVulkan {
             return false;
         };
 
+        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            self.scheduler.flush_pending_arena();
+        }
         self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
@@ -2440,7 +2460,6 @@ impl RasterizerVulkan {
             buffer_cache,
             buffer_cache_runtime,
             memory_allocator,
-            staging_pool,
             unlend_capture,
             ..
         } = self;
@@ -2467,7 +2486,7 @@ impl RasterizerVulkan {
                     memory_allocator,
                     scheduler: None,
                     state_tracker: None,
-                    staging_pool,
+                    staging_pool: None,
                     guest_descriptor_queue: unlend_capture,
                     compute_pass_descriptor_queue: None,
                     descriptor_pool: None,
@@ -2502,7 +2521,6 @@ impl RasterizerVulkan {
                     dispatch.indirect_buffer = buffer_cache.get_buffer(buffer).handle();
                     dispatch.indirect_offset = u64::from(offset);
                 }
-                buffer_cache.note_work_recorded(&mut back_runtime, true);
             }
             let (commands, stamp) = buffer_cache_runtime.arena().close_collect();
             dispatch.half.commands = commands;
@@ -2557,7 +2575,7 @@ impl RasterizerVulkan {
                 texture_cache: &mut self.texture_cache,
                 texture_cache_runtime: &mut self.texture_cache_runtime,
                 memory_allocator: &self.memory_allocator,
-                staging_pool: &mut self.render_staging_pool,
+                staging_pool: &mut self.staging_pool,
                 blit_image: &mut self.blit_image,
                 descriptor_pool: &mut self.descriptor_pool,
                 guest_descriptor_queue: &mut self.guest_descriptor_queue,
@@ -6459,7 +6477,6 @@ impl RasterizerVulkan {
         }
         self.fence_manager.tick_frame();
         self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
-        self.render_staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
         textures!(self, tick_frame());
         self.scheduler.join_recorders();
     }
@@ -7029,15 +7046,17 @@ impl RasterizerVulkan {
         if !playing_unlent {
             self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
         }
-        // A mesh emulation pipeline has static input assembly and vertex input. Binding it replaces
-        // that dynamic state, so leave it to the next regular draw to set again.
-        let emulated_mesh = pipeline.is_some_and(GraphicsPipeline::is_emulated_mesh);
-        if emulated_mesh {
+        // Native and emulated mesh pipelines omit input-assembly and vertex-input dynamic states
+        // (`VUID-vkCmdDrawMeshTasksEXT-None-08608`). Invalidate those tracked states so the next
+        // regular draw re-emits them, and skip emitting them while a mesh pipeline is bound.
+        let no_input_assembly =
+            pipeline.is_some_and(|p| p.is_emulated_mesh() || p.is_mesh_pipeline());
+        if no_input_assembly {
             self.state_tracker.invalidate_input_state();
         }
         let topology = channel.maxwell3d.draw_manager.draw_state.topology;
         let topology_changed =
-            !emulated_mesh && self.state_tracker.change_primitive_topology(topology);
+            !no_input_assembly && self.state_tracker.change_primitive_topology(topology);
         if topology_changed {
             let flags = &mut channel.maxwell3d.dirty.flags;
             flags[Dirty::DepthBiasEnable as usize] = true;
@@ -7067,7 +7086,7 @@ impl RasterizerVulkan {
         let driver_id = self.device.get_driver_id();
         let amd_logic_op = driver_id == vk::DriverId::AMD_OPEN_SOURCE
             || driver_id == vk::DriverId::AMD_PROPRIETARY;
-        if !emulated_mesh
+        if !no_input_assembly
             && !topology_changed
             && !far_plane
             && !self.state_tracker.stencil_reset()
@@ -7116,7 +7135,7 @@ impl RasterizerVulkan {
             }
 
             if self.device.is_ext_extended_dynamic_state2_supported() {
-                if !emulated_mesh {
+                if !no_input_assembly {
                     self.update_primitive_restart_enable(regs, topology);
                 }
                 self.update_rasterizer_discard_enable(regs);
@@ -7157,7 +7176,7 @@ impl RasterizerVulkan {
             self.update_color_write_enable(&channel.maxwell3d.regs);
         }
 
-        if self.device.is_ext_vertex_input_dynamic_state_supported() && !emulated_mesh {
+        if self.device.is_ext_vertex_input_dynamic_state_supported() && !no_input_assembly {
             // A draw passes the pipeline it looked up: a second lookup was ~2.5% of the back thread.
             let has_dynamic_vertex_input = match pipeline {
                 Some(pipeline) => pipeline.has_dynamic_vertex_input(),

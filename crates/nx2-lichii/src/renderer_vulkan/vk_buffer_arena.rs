@@ -467,6 +467,13 @@ impl ArenaPlayer {
         });
     }
 
+    /// Extends `stamp`'s mapped tick when a render-target flush moved the draw to a later tick.
+    pub(super) fn extend_collected_stamp(scheduler: &mut Scheduler, stamp: u64) {
+        Self::with(scheduler, |player, scheduler| {
+            player.clock.extend_latest_stamp(stamp, scheduler.current_tick());
+        });
+    }
+
     /// Rebinds vertex buffers and (if indexed) the last index buffer when a new command buffer
     /// recording epoch began between `play_collected` and `configure_draw`.
     pub(super) fn rebind_geometry_if_new_command_buffer(

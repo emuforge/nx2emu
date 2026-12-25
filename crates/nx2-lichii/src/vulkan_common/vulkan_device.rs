@@ -336,6 +336,7 @@ vk_lists! {
             vk::EXT_TEXEL_BUFFER_ALIGNMENT_NAME, vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT<'static>, texel_buffer_alignment;
             vk::EXT_TRANSFORM_FEEDBACK_NAME, vk::PhysicalDeviceTransformFeedbackFeaturesEXT<'static>, transform_feedback;
             vk::EXT_VERTEX_INPUT_DYNAMIC_STATE_NAME, vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vertex_input_dynamic_state;
+            vk::KHR_COOPERATIVE_MATRIX_NAME, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR<'static>, cooperative_matrix;
             vk::KHR_MAINTENANCE5_NAME, vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>, maintenance5;
             vk::KHR_MAINTENANCE6_NAME, vk::PhysicalDeviceMaintenance6FeaturesKHR<'static>, maintenance6;
             KHR_PIPELINE_BINARY_NAME, PhysicalDevicePipelineBinaryFeaturesKHR, pipeline_binary;
@@ -856,6 +857,7 @@ pub struct Properties {
     pub depth_stencil_resolve: vk::PhysicalDeviceDepthStencilResolveProperties<'static>,
     pub custom_border_color: vk::PhysicalDeviceCustomBorderColorPropertiesEXT<'static>,
     pub integer_dot_product: vk::PhysicalDeviceShaderIntegerDotProductProperties<'static>,
+    pub cooperative_matrix: vk::PhysicalDeviceCooperativeMatrixPropertiesKHR<'static>,
 
     pub properties: vk::PhysicalDeviceProperties,
 }
@@ -949,6 +951,7 @@ pub struct DeviceInfo {
     /// Sets per Description Pool
     sets_per_pool: u32,
     nvidia_arch: NvidiaArchitecture,
+    cooperative_hmma_16x8x16: bool,
 
     // Telemetry parameters
     /// Reported Vulkan extensions.
@@ -1423,6 +1426,7 @@ impl DeviceInfo {
             device_access_memory: 0,
             sets_per_pool: 0,
             nvidia_arch: NvidiaArchitecture::AmpereOrNewer,
+            cooperative_hmma_16x8x16: false,
             supported_extensions: BTreeSet::new(),
             loaded_extensions: BTreeSet::new(),
             valid_heap_memory: Vec::new(),
@@ -1769,6 +1773,14 @@ impl DeviceInfo {
         self.host_float16_supported |= self.float16_math;
         if self.host_float16_supported {
             self.features.shader_float16_int8.shader_float16 = vk::TRUE;
+        } else if self.cooperative_hmma_16x8x16 {
+            self.cooperative_hmma_16x8x16 = false;
+            remove_extension_feature(
+                &mut self.loaded_extensions,
+                &mut self.extensions.cooperative_matrix,
+                &mut self.features.cooperative_matrix,
+                vk::KHR_COOPERATIVE_MATRIX_NAME,
+            );
         }
         Ok(first_next)
     }
@@ -2138,6 +2150,9 @@ impl DeviceInfo {
         if self.supported_extensions.contains(vk::KHR_SHADER_INTEGER_DOT_PRODUCT_NAME) {
             properties2 = properties2.push_next(&mut properties.integer_dot_product);
         }
+        if extensions.cooperative_matrix {
+            properties2 = properties2.push_next(&mut properties.cooperative_matrix);
+        }
 
         // Perform the property fetch.
         self.physical.get_properties2(&mut properties2);
@@ -2353,6 +2368,79 @@ impl DeviceInfo {
             &mut features.subgroup_size_control,
             vk::EXT_SUBGROUP_SIZE_CONTROL_NAME,
         );
+
+        // VK_KHR_cooperative_matrix (16x8x16 FP16 subgroup matrices for guest HMMA.16816.F16)
+        {
+            let coop_enabled_env =
+                std::env::var("EDEN_NX2_COOPERATIVE_MATRIX").as_deref() != Ok("0");
+            let driver_id = properties.driver.driver_id;
+            let emulated_amd = (driver_id == vk::DriverId::AMD_PROPRIETARY
+                || driver_id == vk::DriverId::AMD_OPEN_SOURCE)
+                && !on(properties
+                    .integer_dot_product
+                    .integer_dot_product4x8_bit_packed_mixed_signedness_accelerated);
+            let turing_nvidia = extensions.cooperative_matrix
+                && driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+                && get_nvidia_architecture(self.physical, &self.supported_extensions)
+                    == NvidiaArchitecture::Turing;
+            let usable = coop_enabled_env
+                && extensions.cooperative_matrix
+                && !emulated_amd
+                && !turing_nvidia
+                && on(features.cooperative_matrix.cooperative_matrix)
+                && properties
+                    .cooperative_matrix
+                    .cooperative_matrix_supported_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
+                && on(features.shader_float16_int8.shader_float16)
+                && on(features.vulkan_memory_model.vulkan_memory_model)
+                && on(features.vulkan_memory_model.vulkan_memory_model_device_scope)
+                && extensions.subgroup_size_control
+                && on(features.subgroup_size_control.compute_full_subgroups)
+                && properties
+                    .subgroup_properties
+                    .supported_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE)
+                && properties.subgroup_properties.subgroup_size == GUEST_WARP_SIZE
+                && properties.subgroup_size_control.min_subgroup_size == GUEST_WARP_SIZE
+                && properties.subgroup_size_control.max_subgroup_size == GUEST_WARP_SIZE;
+            let has_16x8x16_fp16 = if usable {
+                let dld = self.physical.dispatch();
+                let coop = ash::khr::cooperative_matrix::Instance::new(&dld.entry, &dld.instance);
+                // SAFETY: `self.physical` belongs to `dld.instance` and advertises
+                // `VK_KHR_cooperative_matrix`.
+                unsafe { coop.get_physical_device_cooperative_matrix_properties(*self.physical) }
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|shape| {
+                        shape.m_size == 16
+                            && shape.n_size == 8
+                            && shape.k_size == 16
+                            && shape.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && shape.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && shape.c_type == vk::ComponentTypeKHR::FLOAT16
+                            && shape.result_type == vk::ComponentTypeKHR::FLOAT16
+                            && shape.saturating_accumulation == vk::FALSE
+                            && shape.scope == vk::ScopeKHR::SUBGROUP
+                    })
+            } else {
+                false
+            };
+            self.cooperative_hmma_16x8x16 = has_16x8x16_fp16;
+            extensions.cooperative_matrix = has_16x8x16_fp16;
+            features.cooperative_matrix.cooperative_matrix_robust_buffer_access = vk::FALSE;
+            remove_extension_feature_if_unsuitable(
+                loaded,
+                extensions.cooperative_matrix,
+                &mut features.cooperative_matrix,
+                vk::KHR_COOPERATIVE_MATRIX_NAME,
+            );
+            if has_16x8x16_fp16 {
+                log_info!(
+                    "VK_KHR_cooperative_matrix enabled for guest tensor operations (16x8x16 FP16)"
+                );
+            }
+        }
 
         // VK_EXT_transform_feedback
         extensions.transform_feedback = on(features.transform_feedback.transform_feedback)
@@ -3592,6 +3680,11 @@ impl DeviceInfo {
 
     pub fn get_nvidia_arch(&self) -> NvidiaArchitecture {
         self.nvidia_arch
+    }
+
+    #[must_use]
+    pub const fn is_cooperative_hmma_16x8x16_supported(&self) -> bool {
+        self.cooperative_hmma_16x8x16
     }
 }
 

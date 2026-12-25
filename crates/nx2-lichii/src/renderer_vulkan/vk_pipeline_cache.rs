@@ -1239,6 +1239,7 @@ fn make_profile(device: &Device, bindless_bda: bool) -> (Profile, bool) {
             && device.get_driver_version() < vk::make_api_version(0, 26, 2, 5),
         min_ssbo_alignment: device.get_storage_buffer_alignment(),
         max_user_clip_distances: device.get_max_user_clip_distances(),
+        support_cooperative_hmma: device.is_cooperative_hmma_16x8x16_supported(),
         ..Profile::default()
     };
     if profile.has_broken_mesh_user_sgprs {
@@ -5863,11 +5864,21 @@ impl Shared {
         let ir_bytes = if emit_on_worker { program.ir_bytes() } else { 0 };
         let ir_reservation = emit_on_worker.then(|| self.queued_ir.try_reserve(ir_bytes)).flatten();
         let pipeline = if let Some(reservation) = ir_reservation {
-            let info = program.info.clone();
+            let mut info = program.info.clone();
+            info.uses_cooperative_matrix =
+                crate::shader_environment::translate::uses_cooperative_matrix(
+                    &compute_profile,
+                    &program,
+                );
             let shared = Arc::clone(self);
-            let emit: EmitModule = Box::new(move |kept_spirv, _uses_cooperative_matrix| {
+            let emit: EmitModule = Box::new(move |kept_spirv, uses_cooperative_matrix| {
                 let _reservation = reservation;
                 let begin = Instant::now();
+                *uses_cooperative_matrix =
+                    crate::shader_environment::translate::uses_cooperative_matrix(
+                        &compute_profile,
+                        &program,
+                    );
                 let module = emit_compute_module(
                     &shared.device,
                     &compute_profile,
@@ -5888,6 +5899,10 @@ impl Shared {
             )?
         } else {
             let mut kept_spirv = Vec::new();
+            let uses_coop = crate::shader_environment::translate::uses_cooperative_matrix(
+                &compute_profile,
+                &program,
+            );
             let module = emit_compute_module(
                 device,
                 &compute_profile,
@@ -5896,7 +5911,8 @@ impl Shared {
                 &mut kept_spirv,
             )?;
             // The driver may compile on this thread, and the program goes before that.
-            let Program { info, body, .. } = program;
+            let Program { mut info, body, .. } = program;
+            info.uses_cooperative_matrix = uses_coop;
             drop(body);
             new_pipeline(&self.build_queue(build_in_parallel, 0), info, module, kept_spirv, None)?
         };

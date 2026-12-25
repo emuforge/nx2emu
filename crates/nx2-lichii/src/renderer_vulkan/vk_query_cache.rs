@@ -133,7 +133,7 @@ impl QueryContext<'_> {
                 memory_allocator: self.memory_allocator,
                 scheduler: Some(self.scheduler),
                 state_tracker: Some(self.state_tracker),
-                staging_pool: self.staging_pool,
+                staging_pool: Some(self.staging_pool),
                 guest_descriptor_queue: self.guest_descriptor_queue,
                 compute_pass_descriptor_queue: Some(self.compute_pass_descriptor_queue),
                 descriptor_pool: Some(self.descriptor_pool),
