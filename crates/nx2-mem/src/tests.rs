@@ -138,10 +138,44 @@ macro_rules! tests {
             fn a_fault_says_when_only_its_top_byte_is_wrong() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();
-                let told = |address| space.tagged(space.read::<u8>(address).unwrap_err());
+                let told = |address| space.tagged(Fault { address, kind: FaultKind::Read });
                 assert_eq!(told(BASE.add(0x12 | 0xb4 << 56)), Some(BASE.add(0x12)));
                 assert_eq!(told(BASE.add(0x1000 | 0xb4 << 56)), None);
                 assert_eq!(told(BASE.add(0x1000)), None);
+            }
+
+            #[test]
+            fn top_byte_ignore_strips_tags_for_all_guest_accesses() {
+                let space = space();
+                space.map(BASE, PAddr(0x2000), 0x2000, Permission::RW).unwrap();
+                space.map(BASE.add(0x4000), PAddr(0x4000), 0x1000, Permission::RX).unwrap();
+                let tagged = BASE.add(0x12 | 0xb4 << 56);
+                space.write(tagged, 0xdead_beef_u32).unwrap();
+                assert_eq!(space.read::<u32>(BASE.add(0x12)), Ok(0xdead_beef));
+                assert_eq!(space.read::<u32>(BASE.add(0x12 | 0xff << 56)), Ok(0xdead_beef));
+                assert_eq!(space.translate(tagged), Some(PAddr(0x2012)));
+                assert_eq!(space.region(tagged).unwrap().start, BASE);
+                // Page-straddling copy with a tag byte.
+                let straddle = BASE.add(0xffc | 0xa5 << 56);
+                space.copy_in(straddle, b"abcdefgh").unwrap();
+                let mut buf = [0u8; 8];
+                space.copy_out(straddle, &mut buf).unwrap();
+                assert_eq!(&buf, b"abcdefgh");
+                // Atomic operations with tagged pointers.
+                let aligned = BASE.add(0x20 | 0x3c << 56);
+                assert_eq!(space.compare_exchange(aligned, 0_u64, 99), Ok(0));
+                let (val, mark) = space.load_exclusive::<u64>(aligned).unwrap();
+                assert_eq!(val, 99);
+                assert_eq!(space.store_exclusive(aligned, mark, 99_u64, 123), Ok(true));
+                assert_eq!(space.read::<u64>(BASE.add(0x20)), Ok(123));
+                // Instruction fetch with a tag byte.
+                let mut insn = [0u8; 4];
+                space.fetch(BASE.add(0x4000 | 0x77 << 56), &mut insn).unwrap();
+                // Unmapped tagged address still faults.
+                assert_eq!(
+                    space.read::<u8>(BASE.add(0x3000 | 0xb4 << 56)),
+                    Err(Fault { address: BASE.add(0x3000 | 0xb4 << 56), kind: FaultKind::Read })
+                );
             }
 
             #[test]

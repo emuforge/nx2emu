@@ -15,9 +15,12 @@ mod romfs;
 mod tree;
 mod zbic;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 use bytes::Fault;
 use disk::Disk;
@@ -42,9 +45,17 @@ pub struct Title {
     pub exefs: FileTree,
     /// The game's data. Empty when it has none.
     pub romfs: FileTree,
+    /// Sibling program RomFS trees by program index (1..=255) for multi-program containers.
+    pub program_romfs: BTreeMap<u8, FileTree>,
     /// The control data (`control.nacp`), an icon for each language (`icon_AmericanEnglish.dat`) and one for all others
     /// (`icon.dat`). Empty when it has none.
     pub control: FileTree,
+}
+
+/// Computes the SHA-256 digest of `data`.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
 }
 
 /// Why a file cannot be used, in words for the player.

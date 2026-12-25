@@ -323,8 +323,8 @@ None: 0 GetLaunchReason, 11 OpenCallingLibraryApplet, 21 PushContext, 22 PopCont
 | 2 | AreAnyLibraryAppletsLeft | 0 | 1 | works |
 | 3 | CreateLibraryAppletEx | 16 | 0 | works |
 | 10 | CreateStorage | 8 | 0 | works |
-
-None: 11 CreateTransferMemoryStorage, 12 CreateHandleStorage.
+| 11 | CreateTransferMemoryStorage | 16 | 0 | works |
+| 12 | CreateHandleStorage | 8 | 0 | works |
 
 ## ILibraryAppletAccessor
 
@@ -340,11 +340,17 @@ None: 11 CreateTransferMemoryStorage, 12 CreateHandleStorage.
 | 90 | Unknown90 | 0 | 0 | guess |
 | 100 | PushInData | 0 | 0 | works |
 | 101 | PopOutData | 0 | 0 | works |
+| 102 | PushExtraStorage | 0 | 0 | works |
+| 103 | PushInteractiveInData | 0 | 0 | works |
+| 104 | PopInteractiveOutData | 0 | 0 | works |
 | 105 | GetPopOutDataEvent | 0 | 0 | works |
+| 106 | GetPopInteractiveOutDataEvent | 0 | 0 | works |
+| 110 | NeedsToExitProcess | 0 | 1 | fixed |
 | 120 | GetLibraryAppletInfo | 0 | 8 | works |
+| 160 | GetIndirectLayerConsumerHandle | 0 | 8 | fixed |
 | 170 | Unknown170 | 0 | 0 | guess |
 
-None: 50 SetOutOfFocusApplicationSuspendingEnabled, 80 RequestForLibraryAppletToGetForeground, 81 GetCurrentChildLibraryApplet, 102 PushExtraStorage, 103 PushInteractiveInData, 104 PopInteractiveOutData, 106 GetPopInteractiveOutDataEvent, 110 NeedsToExitProcess, 150 RequestForAppletToGetForeground, 160 GetIndirectLayerConsumerHandle.
+None: 50 SetOutOfFocusApplicationSuspendingEnabled, 80 RequestForLibraryAppletToGetForeground, 81 GetCurrentChildLibraryApplet, 150 RequestForAppletToGetForeground.
 
 ## IStorage
 
@@ -684,6 +690,7 @@ None: 1004 ConfirmSnsPostPermission, 1007 RevertRestrictionTemporaryUnlocked, 10
 | 200 | OpenDataStorageByCurrentProcess | 0 | 0 | works |
 | 202 | OpenDataStorageByDataId | 16 | 0 | works |
 | 203 | OpenPatchDataStorageByCurrentProcess | 16 | 0 | works |
+| 204 | OpenDataFileSystemByProgramIndex | 1 | 0 | works |
 | 205 | OpenDataStorageWithProgramIndex | 1 | 0 | works |
 | 210 | SetCurrentProcess | 8 | 0 | fixed |
 | 631 | IsSdCardAccessible | 0 | 1 | works |
@@ -695,7 +702,7 @@ None: 1004 ConfirmSnsPostPermission, 1007 RevertRestrictionTemporaryUnlocked, 10
 | 1016 | FlushAccessLogOnSdCard | 0 | 0 | fixed |
 | 1200 | OpenMultiCommitManager | 0 | 0 | works |
 
-None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 204 OpenDataFileSystemByProgramIndex, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo.
+None: 0 OpenFileSystem, 7 OpenFileSystemWithPatch, 8 OpenFileSystemWithId, 9 OpenDataFileSystemByApplicationId, 11 OpenBisFileSystem, 12 OpenBisStorage, 13 InvalidateBisCache, 17 OpenHostFileSystem, 19 FormatSdCardFileSystem, 21 DeleteSaveDataFileSystem, 23 CreateSaveDataFileSystemBySystemSaveDataId, 25 DeleteSaveDataFileSystemBySaveDataSpaceId, 28 DeleteSaveDataFileSystemBySaveDataAttribute, 30 OpenGameCardStorage, 31 OpenGameCardFileSystem, 32 ExtendSaveDataFileSystem, 33 DeleteCacheStorage, 35 CreateSaveDataFileSystemByHashSalt, 36 OpenHostFileSystemWithOption, 52 OpenSaveDataFileSystemBySystemSaveDataId, 57 ReadSaveDataFileSystemExtraDataBySaveDataSpaceId, 58 ReadSaveDataFileSystemExtraData, 59 WriteSaveDataFileSystemExtraData, 60 OpenSaveDataInfoReader, 64 OpenSaveDataInternalStorageFileSystem, 66 WriteSaveDataFileSystemExtraData2, 68 OpenSaveDataInfoReaderBySaveDataFilter, 69 ReadSaveDataFileSystemExtraDataBySaveDataAttribute, 70 WriteSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 71 ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute, 80 OpenSaveDataMetaFile, 81 OpenSaveDataTransferManager, 82 OpenSaveDataTransferManagerVersion2, 84 ListApplicationAccessibleSaveDataOwnerId, 100 OpenImageDirectoryFileSystem, 101 OpenBaseFileSystem, 110 OpenContentStorageFileSystem, 120 OpenCloudBackupWorkStorageFileSystem, 130 OpenCustomStorageFileSystem, 201 OpenDataStorageByProgramId, 206 OpenDataStorageByPath, 400 OpenDeviceOperator, 500 OpenSdCardDetectionEventNotifier, 501 OpenGameCardDetectionEventNotifier, 510 OpenSystemDataUpdateEventNotifier, 601 QuerySaveDataTotalSize, 602 VerifySaveDataFileSystem, 612 GetFreeSpaceSizeForSaveData, 616 GetSaveDataCommitId, 800 GetAndClearFileSystemProxyErrorInfo, 810 RegisterProgramIndexMapInfo.
 
 ## fsp:IStorage
 
@@ -925,6 +932,129 @@ None: 11 ExecuteAudioRendererRendering, 14 SetAsyncMemoryPoolControlEnabled.
 
 None: 21 IsActiveOutputDeviceEstimatedLowLatency.
 
+## auddmg:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenVirtualDeviceManager (guessed) | 0 | 0 | guess |
+
+## nx2:auddmg:u:manager
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ListVirtualOutputDevices | 4 | 4 | works |
+| 100 | GetDefaultVirtualOutputDevice | 4 | 0 | works |
+| 300 | IsVirtualOutputDeviceStreamFormatSupported | 16 | 0 | works |
+| 401 | GetVirtualOutputDeviceProperties | 4 | 0 | works |
+| 500 | AcquireVirtualOutputDeviceStateEvent (guessed) | 0 | 0 | guess |
+| 700 | AttachStream | 8 | 0 | fixed |
+| 800 | DetachStream | 4 | 0 | fixed |
+
+## audsmx:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenUserSession | 0 | 0 | works |
+
+## nx2:audsmx:u:session
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | CreateStream | 32 | 4 | works |
+| 2 | EngageStreams | 0 | 0 | works |
+| 3 | DisengageStreams | 0 | 0 | works |
+
+## nx2:audsmx:u:stream
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenStream | 24 | 0 | works |
+| 1 | CloseStream | 0 | 0 | works |
+| 2 | GetStreamState | 0 | 4 | works |
+| 3 | GetStreamGain | 0 | 4 | works |
+| 4 | SetStreamGain | 16 | 0 | works |
+| 5 | AcquireStreamStateChangeEvent | 0 | 0 | works |
+| 6 | ReleaseStreamStateChangeEvent | 0 | 0 | fixed |
+| 7 | AcquireStreamDataEvent | 8 | 0 | works |
+| 8 | ReleaseStreamDataEvent | 0 | 0 | works |
+| 9 | ClockStream | 8 | 0 | fixed |
+| 10 | PrimeStream | 4 | 0 | fixed |
+| 11 | PurgeStream | 4 | 4 | works |
+| 12 | RenameStream | 0 | 0 | fixed |
+
+## bsd:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | RegisterClient | 0 | 4 | fixed |
+| 1 | StartMonitoring | 0 | 0 | fixed |
+| 2 | Socket | 12 | 8 | fixed |
+| 3 | SocketExempt | 12 | 8 | fixed |
+| 6 | Poll | 8 | 8 | works |
+| 8 | Recv | 0 | 8 | fixed |
+| 9 | RecvFrom | 0 | 8 | fixed |
+| 10 | Send | 0 | 8 | fixed |
+| 11 | SendTo | 0 | 8 | fixed |
+| 12 | Accept | 0 | 8 | fixed |
+| 13 | Bind | 0 | 8 | fixed |
+| 14 | Connect | 0 | 8 | fixed |
+| 15 | GetPeerName | 0 | 8 | fixed |
+| 16 | GetSockName | 0 | 8 | fixed |
+| 17 | GetSockOpt | 0 | 8 | fixed |
+| 18 | Listen | 0 | 8 | fixed |
+| 20 | Fcntl | 12 | 8 | works |
+| 21 | SetSockOpt | 0 | 8 | fixed |
+| 22 | Shutdown | 0 | 8 | fixed |
+| 23 | ShutdownAllSockets | 0 | 0 | fixed |
+| 24 | Write | 4 | 8 | works |
+| 25 | Read | 4 | 8 | works |
+| 26 | Close | 4 | 8 | works |
+| 31 | EventFd | 16 | 8 | works |
+| 33 | RegisterClientShared | 0 | 4 | fixed |
+| 36 | RegisterClientSwitch2 | 16 | 4 | works |
+| 37 | SetSocketBufferAttribute | 0 | 0 | guess |
+| 39 | NoSfEventFd | 16 | 8 | works |
+| 40 | ShutdownAllSockets2 | 0 | 0 | fixed |
+| 41 | CreateNoSfEventFdPair | 4 | 8 | works |
+| 200 | SetThreadCoreMask | 0 | 4 | fixed |
+| 201 | GetThreadCoreMask | 0 | 4 | fixed |
+
+## pl:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | RequestLoad | 4 | 0 | fixed |
+| 1 | GetLoadState | 4 | 4 | fixed |
+| 2 | GetSize | 4 | 4 | works |
+| 3 | GetSharedMemoryAddressOffset | 4 | 4 | works |
+| 4 | GetSharedMemoryNativeHandle | 0 | 0 | works |
+| 5 | GetSharedFontInOrderOfPriority | 8 | 8 | works |
+| 6 | GetSharedFontInOrderOfPriorityForSystem | 8 | 8 | works |
+| 2000 | GetBuiltInFontSharedMemory (Switch 2) | 0 | 4 | works |
+| 2010 | GetBuiltInFontData (Switch 2) | 4 | 16 | works |
+| 2020 | GetBuiltInFontDataSet (Switch 2) | 0 | 8 | works |
+| 2100 | RequestLoadNxFont | 8 | 0 | works |
+
+None: 100 RequestApplicationFunctionAuthorization, 101 RequestApplicationFunctionAuthorizationByProcessId, 102 RequestApplicationFunctionAuthorizationByApplicationId, 103 RefreshApplicationFunctionBlackListDebugRecord, 104 RequestApplicationFunctionAuthorizationByProgramId, 105 GetFunctionBlackListSystemVersionToAuthorize, 106 GetFunctionBlackListVersion, 1000 LoadNgWordDataForPlatformRegionChina, 1001 GetNgWordDataSizeForPlatformRegionChina.
+
+## nx2:pl:font
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetFontData | 4 | 16 | works |
+| 1 | GetFontDataSet | 0 | 8 | works |
+
+## ldr:ro
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | MapManualLoadModuleMemory | 40 | 8 | works |
+| 1 | UnmapManualLoadModuleMemory | 16 | 0 | works |
+| 2 | RegisterModuleInfo | 24 | 0 | works |
+| 3 | UnregisterModuleInfo | 16 | 0 | works |
+| 4 | RegisterProcessHandle | 8 | 0 | works |
+| 10 | RegisterProcessModuleInfo | 24 | 0 | works |
+
 ## hwopus
 
 | Command | Name | In | Out | Answer |
@@ -969,20 +1099,43 @@ In the shorter form of messages (TIPC).
 | 101 | Unknown101 | 0 | 0 | guess |
 | 111 | CreateNativeMemory | 12 | 4 | works |
 | 112 | DestroyNativeMemory | 4 | 0 | works |
+| 113 | Unknown113 | 0 | 128 | guess |
 | 114 | BindNativeMemory | 20 | 0 | works |
 | 115 | QueryGrantedFeatures | 8 | 8 | fixed |
+| 120 | Unknown120 | 0 | 128 | guess |
+| 121 | Unknown121 | 0 | 128 | guess |
+| 122 | Unknown122 | 0 | 128 | guess |
+| 123 | Unknown123 | 0 | 128 | guess |
+| 124 | Unknown124 | 0 | 128 | guess |
+| 125 | Unknown125 | 0 | 128 | guess |
 | 126 | GetSessionFlag (guessed) | 0 | 4 | guess |
+| 131 | Unknown131 | 0 | 128 | guess |
+| 133 | Unknown133 | 0 | 128 | guess |
+| 187 | Unknown187 | 0 | 128 | guess |
 | 201 | CheckPermission201 | 0 | 0 | fixed |
 | 202 | OpenSyncptSession | 0 | 0 | guess |
 | 204 | AttachSyncptMemory | 8 | 0 | guess |
+| 211 | Unknown211 | 0 | 128 | guess |
+| 212 | Unknown212 | 0 | 128 | guess |
+| 213 | Unknown213 | 0 | 128 | guess |
+| 214 | Unknown214 | 0 | 128 | guess |
+| 215 | Unknown215 | 0 | 128 | guess |
 | 301 | CheckPermission301 | 0 | 0 | fixed |
+| 303 | Unknown303 | 0 | 128 | guess |
 | 305 | OpenViSession | 8 | 0 | guess |
+| 311 | CreateFeatureImagePool311 | 72 | 4 | works |
+| 312 | DestroyFeatureImagePool312 | 4 | 0 | works |
 | 314 | DestroyNativeWindowAliasImagePool | 4 | 0 | fixed |
 | 315 | CreateNativeWindowAliasImagePool | 4 | 0 | fixed |
+| 321 | CreateFeatureImagePool321 | 72 | 4 | works |
+| 361 | GetFeatureCpuImageDescriptor361 | 4 | 128 | works |
+| 391 | CalculateFeatureImagePoolSize391 | 68 | 16 | works |
 | 401 | CheckPermission401 | 0 | 0 | fixed |
 | 402 | CheckPermission402 | 0 | 0 | fixed |
 | 403 | CheckPermission403 | 0 | 0 | fixed |
 | 423 | BindNativeGpuMemory | 32 | 0 | works |
+| 424 | Unknown424 | 0 | 128 | guess |
+| 425 | Unknown425 | 0 | 128 | guess |
 | 426 | MapNativeImage | 12 | 148 | guess |
 | 427 | UnmapNativeImage | 4 | 0 | fixed |
 | 428 | QueryNativeImage | 4 | 148 | guess |
@@ -990,9 +1143,35 @@ In the shorter form of messages (TIPC).
 | 430 | DestroyNativeImage | 4 | 0 | works |
 | 434 | AttachGpuAddressSpace | 4 | 0 | fixed |
 | 435 | CalculateNativeImageSize | 68 | 8 | works |
+| 436 | Unknown436 | 0 | 128 | guess |
+| 461 | Unknown461 | 0 | 128 | guess |
+| 462 | Unknown462 | 0 | 128 | guess |
+| 463 | Unknown463 | 0 | 128 | guess |
+| 464 | Unknown464 | 0 | 128 | guess |
+| 465 | Unknown465 | 0 | 128 | guess |
+| 466 | Unknown466 | 0 | 128 | guess |
+| 467 | Unknown467 | 0 | 128 | guess |
+| 468 | Unknown468 | 0 | 128 | guess |
+| 493 | Unknown493 | 0 | 128 | guess |
 | 494 | CheckPermission494 | 0 | 0 | fixed |
 | 497 | OpenGpuSession | 8 | 0 | guess |
+| 601 | CameraInitialize (guessed) | 0 | 0 | guess |
+| 602 | OpenCameraContext (guessed) | 0 | 0 | guess |
+| 603 | Unknown603 | 0 | 128 | guess |
+| 612 | DestroyFeatureImagePool612 | 4 | 0 | works |
+| 613 | Unknown613 | 0 | 128 | guess |
+| 614 | Unknown614 | 0 | 128 | guess |
+| 615 | CreateFeatureImagePool615 | 72 | 4 | works |
+| 691 | CalculateFeatureImagePoolSize691 | 68 | 16 | works |
 | 801 | CheckPermission801 | 0 | 0 | fixed |
+| 802 | Unknown802 | 0 | 128 | guess |
+| 803 | Unknown803 | 0 | 128 | guess |
+| 811 | CreateFeatureImagePool811 | 72 | 4 | works |
+| 812 | DestroyFeatureImagePool812 | 4 | 0 | works |
+| 813 | Unknown813 | 0 | 128 | guess |
+| 814 | Unknown814 | 0 | 128 | guess |
+| 861 | GetFeatureCpuImageDescriptor861 | 4 | 128 | works |
+| 891 | CalculateFeatureImagePoolSize891 | 68 | 16 | works |
 | 901 | VideoInitialize (guessed) | 0 | 0 | guess |
 | 902 | OpenVideoDecoderSession (guessed) | 0 | 0 | guess |
 | 903 | VideoFinalize (guessed) | 0 | 0 | guess |
@@ -1004,17 +1183,33 @@ In the shorter form of messages (TIPC).
 | 991 | CalculateDecoderImagePoolBuffer | 68 | 16 | works |
 | 1001 | VideoInitialize2 (guessed) | 0 | 0 | guess |
 | 1002 | OpenVideoDecoderSession2 (guessed) | 0 | 0 | guess |
+| 1003 | Unknown1003 | 0 | 128 | guess |
+| 1011 | Unknown1011 | 0 | 128 | guess |
+| 1012 | Unknown1012 | 0 | 128 | guess |
+| 1091 | Unknown1091 | 0 | 128 | guess |
 | 1101 | CheckPermission1101 | 0 | 0 | fixed |
 | 1102 | CheckPermission1102 | 0 | 0 | fixed |
 | 1111 | SetFeatureVersion | 4 | 0 | fixed |
+| 1112 | Unknown1112 | 0 | 128 | guess |
+| 1113 | Unknown1113 | 0 | 128 | guess |
+| 1121 | OpenGpuTimeSession | 0 | 0 | works |
+| 1201 | ChatInitialize (guessed) | 0 | 0 | guess |
+| 1202 | OpenChatSession (guessed) | 0 | 0 | guess |
+| 1203 | Unknown1203 | 0 | 128 | guess |
+| 1211 | CreateChatImagePool (guessed) | 72 | 4 | works |
+| 1212 | DestroyFeatureImagePool1212 | 4 | 0 | works |
+| 1291 | CalculateChatImagePoolSize (guessed) | 68 | 16 | works |
 | 1402 | OpenNvsrvSession | 0 | 0 | guess |
 | 1501 | CheckPermission1501 | 0 | 0 | fixed |
 | 1502 | CheckPermission1502 | 0 | 0 | fixed |
 | 1503 | CheckPermission1503 | 0 | 0 | fixed |
 | 1510 | CalculateRequirements | 68 | 16 | works |
 | 1601 | CheckPermission1601 | 0 | 0 | fixed |
-
-None: 113 Unknown113, 120 Unknown120, 121 Unknown121, 122 Unknown122, 123 Unknown123, 124 Unknown124, 125 Unknown125, 131 Unknown131, 133 Unknown133, 187 Unknown187, 211 Unknown211, 212 Unknown212, 213 Unknown213, 214 Unknown214, 215 Unknown215, 303 Unknown303, 311 CreateFeatureImagePool311, 312 DestroyFeatureImagePool312, 321 CreateFeatureImagePool321, 361 GetFeatureCpuImageDescriptor361, 391 CalculateFeatureImagePoolSize391, 424 Unknown424, 425 Unknown425, 436 Unknown436, 461 Unknown461, 462 Unknown462, 463 Unknown463, 464 Unknown464, 465 Unknown465, 466 Unknown466, 467 Unknown467, 468 Unknown468, 493 Unknown493, 601 CameraInitialize (guessed), 602 OpenCameraContext (guessed), 603 Unknown603, 612 DestroyFeatureImagePool612, 613 Unknown613, 614 Unknown614, 615 CreateFeatureImagePool615, 691 CalculateFeatureImagePoolSize691, 802 Unknown802, 803 Unknown803, 811 CreateFeatureImagePool811, 812 DestroyFeatureImagePool812, 813 Unknown813, 814 Unknown814, 861 GetFeatureCpuImageDescriptor861, 891 CalculateFeatureImagePoolSize891, 1003 Unknown1003, 1011 Unknown1011, 1012 Unknown1012, 1091 Unknown1091, 1112 Unknown1112, 1113 Unknown1113, 1121 OpenGpuTimeSession, 1201 ChatInitialize (guessed), 1202 OpenChatSession (guessed), 1203 Unknown1203, 1211 CreateChatImagePool (guessed), 1212 DestroyFeatureImagePool1212, 1291 CalculateChatImagePoolSize (guessed), 1602 Unknown1602, 1603 Unknown1603, 1611 CreateFeatureImagePool1611, 1612 DestroyFeatureImagePool1612, 1691 CalculateFeatureImagePoolSize1691.
+| 1602 | Unknown1602 | 0 | 128 | guess |
+| 1603 | Unknown1603 | 0 | 128 | guess |
+| 1611 | CreateFeatureImagePool1611 | 72 | 4 | works |
+| 1612 | DestroyFeatureImagePool1612 | 4 | 0 | works |
+| 1691 | CalculateFeatureImagePoolSize1691 | 68 | 16 | works |
 
 ## graphics driver server
 
@@ -1042,9 +1237,14 @@ In the shorter form of messages (TIPC).
 | 12 | GetIdEvent | 4 | 0 | guess |
 | 21 | Start | 4 | 0 | guess |
 | 22 | OpenSubSession | 0 | 0 | guess |
+| 23 | Unknown23 | 0 | 128 | guess |
+| 24 | Unknown24 | 0 | 128 | guess |
+| 25 | Unknown25 | 0 | 128 | guess |
 | 33 | Unknown33 | 0 | 4 | guess |
+| 34 | Unknown34 | 0 | 128 | guess |
 | 41 | CreateGraphicsDevice | 24 | 4 | works |
 | 42 | DestroyGraphicsDevice | 4 | 0 | works |
+| 51 | Unknown51 | 0 | 128 | guess |
 | 101 | CreateGpuAccessibleMemory | 16 | 4 | guess |
 | 102 | DestroyGpuAccessibleMemory | 8 | 0 | guess |
 | 201 | GetUserPartition | 0 | 16 | guess |
@@ -1056,8 +1256,10 @@ In the shorter form of messages (TIPC).
 | 214 | CreateSparseRegion | 40 | 0 | guess |
 | 215 | DestroySparseRegion | 28 | 0 | guess |
 | 216 | ExecuteSparseMapRequests | 28 | 8 | guess |
-
-None: 23 Unknown23, 24 Unknown24, 25 Unknown25, 34 Unknown34, 51 Unknown51, 8001 Unknown8001, 8002 Unknown8002, 8003 Unknown8003, 8004 Unknown8004.
+| 8001 | Unknown8001 | 0 | 128 | guess |
+| 8002 | Unknown8002 | 0 | 128 | guess |
+| 8003 | Unknown8003 | 0 | 128 | guess |
+| 8004 | Unknown8004 | 0 | 128 | guess |
 
 ## display session
 
@@ -1070,22 +1272,32 @@ In the shorter form of messages (TIPC).
 | 3 | GetDisplayCount | 0 | 4 | guess |
 | 5 | GetTimestampRecorderCount | 0 | 4 | guess |
 | 11 | Unknown11 | 0 | 0 | guess |
+| 13 | Unknown13 | 0 | 128 | guess |
 | 31 | AcquireNativeEvent | 4 | 0 | works |
 | 32 | DuplicateNativeEvent | 4 | 0 | works |
 | 51 | Unknown51 | 0 | 128 | guess |
 | 53 | GetRecordedTimestamps | 32 | 12 | guess |
 | 101 | Unknown101 | 0 | 128 | guess |
+| 102 | Unknown102 | 0 | 128 | guess |
 | 103 | QueryDisplayRefreshRate | 8 | 8 | works |
 | 104 | QueryDisplayHdrStatus | 8 | 12 | fixed |
 | 105 | QueryDisplayHdrPaperWhite | 8 | 4 | fixed |
 | 106 | GetBufferMaxResolution | 8 | 8 | works |
 | 107 | Unknown107 | 0 | 128 | guess |
+| 108 | Unknown108 | 0 | 128 | guess |
 | 111 | Unknown111 | 0 | 128 | guess |
+| 112 | Unknown112 | 0 | 128 | guess |
+| 113 | Unknown113 | 0 | 128 | guess |
 | 201 | Unknown201 | 0 | 128 | guess |
+| 202 | Unknown202 | 0 | 128 | guess |
 | 212 | GetLayerBufferBits | 8 | 8 | guess |
 | 228 | CancelClientBuffer | 8 | 24 | works |
 | 229 | PresentClientBuffer | 92 | 24 | works |
+| 230 | Unknown230 | 0 | 128 | guess |
+| 231 | Unknown231 | 0 | 128 | guess |
+| 232 | Unknown232 | 0 | 128 | guess |
 | 251 | Unknown251 | 0 | 128 | guess |
+| 252 | Unknown252 | 0 | 128 | guess |
 | 261 | BindDisplayVsyncEvent | 12 | 0 | works |
 | 262 | UnbindDisplayVsyncEvent | 12 | 0 | works |
 | 263 | BindDisplayRefreshRateEvent | 12 | 0 | works |
@@ -1099,10 +1311,15 @@ In the shorter form of messages (TIPC).
 | 271 | BindDisplayModeCapabilityEvent | 12 | 0 | works |
 | 272 | UnbindDisplayModeCapabilityEvent | 12 | 0 | works |
 | 301 | SetDisplayModeCapability | 24 | 0 | works |
+| 302 | Unknown302 | 0 | 128 | guess |
 | 351 | Unknown351 | 0 | 128 | guess |
+| 352 | Unknown352 | 0 | 128 | guess |
+| 353 | Unknown353 | 0 | 128 | guess |
 | 354 | Unknown354 | 0 | 128 | guess |
-
-None: 13 Unknown13, 102 Unknown102, 108 Unknown108, 112 Unknown112, 113 Unknown113, 202 Unknown202, 230 Unknown230, 231 Unknown231, 232 Unknown232, 252 Unknown252, 302 Unknown302, 352 Unknown352, 353 Unknown353, 355 Unknown355, 356 Unknown356, 358 Unknown358, 359 Unknown359.
+| 355 | Unknown355 | 0 | 128 | guess |
+| 356 | Unknown356 | 0 | 128 | guess |
+| 358 | Unknown358 | 0 | 128 | guess |
+| 359 | Unknown359 | 0 | 128 | guess |
 
 ## syncpoint server
 
@@ -1117,6 +1334,33 @@ In the shorter form of messages (TIPC).
 | 103 | QueryCounter | 4 | 12 | works |
 | 201 | RequestSlotEvent | 20 | 0 | guess |
 | 202 | CancelSlotEvent | 4 | 0 | guess |
+
+## nx2:gpu_time
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Handshake | 8 | 8 | works |
+| 11 | QueryApplicationGpuTimeSpan | 0 | 0 | fixed |
+
+## nx2:camera
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 3 | OpenCamera | 16 | 8 | guess |
+| 21 | GetCameraEvent | 8 | 0 | guess |
+| 29 | CheckImagePreference | 0 | 0 | guess |
+
+## nx2:chat:gsv
+
+In the shorter form of messages (TIPC).
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetEventId (guessed) | 0 | 4 | guess |
+| 11 | GetEvent (guessed) | 4 | 0 | guess |
+| 103 | OpenVirtualDisplay | 0 | 0 | fixed |
 
 ## nx2:vdec
 
@@ -1152,6 +1396,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `pl:u`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

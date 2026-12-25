@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
-use nx2_kernel::ipc::{EventId, KernelCalls, Object};
+use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object};
 use nx2_types::ResultCode;
 
 use crate::applet::Applet;
@@ -20,6 +20,14 @@ const NO_DATA: ResultCode = ResultCode::new(128, 2);
 const BAD_OFFSET: ResultCode = ResultCode::new(128, 503);
 /// `nn::account`: the player chose nobody.
 const NOBODY: ResultCode = ResultCode::new(124, 1);
+
+/// Swkbd output buffer size (Lichii `STRING_BUFFER_SIZE = 0x7D4`, plus 4-byte `SwkbdResult`).
+const SWKBD_STRING_BYTES: usize = 0x7D4;
+const SWKBD_OUTPUT_SIZE: usize = 4 + SWKBD_STRING_BYTES;
+/// Switch 2 Swkbd applet revisions (Lichii `applet_software_keyboard_types.h`).
+const SWKBD_REV_140010: u32 = 0x140010;
+const SWKBD_REV_160012: u32 = 0x160012;
+const SWKBD_NATIVE_CONFIG_SIZE: usize = 0x530;
 
 type Data = Arc<Mutex<Vec<u8>>>;
 type Open = BTreeMap<u64, Weak<Mutex<Vec<u8>>>>;
@@ -60,18 +68,36 @@ impl Applets {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
+    Auth = 0x0a,
     Controllers = 0x0c,
+    PhotoViewer = 0x0d,
     Error = 0x0e,
+    MiiEdit = 0x0f,
     Users = 0x10,
+    SoftwareKeyboard = 0x11,
+    Cabinet = 0x12,
+    Web = 0x13,
+    NetConnect = 0x14,
+    OfflineWeb = 0x15,
+    MyPage = 0x18,
 }
 
 impl Kind {
     /// The bits above the first byte are not known, and Lichii leaves them out too.
     fn of(number: u32) -> Option<Self> {
         match number & 0xff {
+            0x0a => Some(Self::Auth),
             0x0c => Some(Self::Controllers),
+            0x0d => Some(Self::PhotoViewer),
             0x0e => Some(Self::Error),
+            0x0f => Some(Self::MiiEdit),
             0x10 => Some(Self::Users),
+            0x11 => Some(Self::SoftwareKeyboard),
+            0x12 => Some(Self::Cabinet),
+            0x13 => Some(Self::Web),
+            0x14 => Some(Self::NetConnect),
+            0x15 => Some(Self::OfflineWeb),
+            0x18 => Some(Self::MyPage),
             _ => None,
         }
     }
@@ -89,17 +115,20 @@ impl AppletCreator {
                 .say(format!("applet {number:#x} is not written, and the game cannot open it"));
             return Err(results::UNKNOWN.into());
         };
-        let [state, out, unknown] = std::array::from_fn(|_| call.kernel.create_event());
+        let [state, out, interactive_out, unknown] =
+            std::array::from_fn(|_| call.kernel.create_event());
         self.0.applet.launchable();
         call.session(AppletAccessor {
             all: self.0.clone(),
             kind,
             mode,
             given: VecDeque::new(),
+            extra: VecDeque::new(),
             answers: VecDeque::new(),
+            interactive_answers: VecDeque::new(),
             started: false,
             completed: false,
-            events: Events { state, out, unknown },
+            events: Events { state, out, interactive_out, unknown },
         })
     }
     /// Each has ended when its start is answered.
@@ -118,6 +147,46 @@ impl AppletCreator {
         }
         call.session(self.0.storage(vec![0; size as usize]))
     }
+    fn transfer_storage(&mut self, call: &mut Call<'_>) -> Answer {
+        const MOST: i64 = 64 << 20;
+        let mut params = call.params();
+        let _writable = params.u64()?;
+        let size = params.i64()?;
+        if !(1..=MOST).contains(&size) {
+            return Err(results::UNKNOWN.into());
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if let Some(Object::Memory(mem)) = call.request.copied.first().copied() {
+            copy_from_memory(call.kernel, mem, &mut bytes);
+        }
+        call.session(self.0.storage(bytes))
+    }
+    fn handle_storage(&mut self, call: &mut Call<'_>) -> Answer {
+        const MOST: i64 = 64 << 20;
+        let size = call.params().i64()?;
+        if !(1..=MOST).contains(&size) {
+            return Err(results::UNKNOWN.into());
+        }
+        let mut bytes = vec![0u8; size as usize];
+        if let Some(Object::Memory(mem)) = call.request.copied.first().copied() {
+            copy_from_memory(call.kernel, mem, &mut bytes);
+        }
+        call.session(self.0.storage(bytes))
+    }
+}
+
+fn copy_from_memory(kernel: &dyn KernelCalls, mem: MemoryId, out: &mut [u8]) {
+    let pieces = kernel.memory_pieces(mem);
+    let phys = kernel.memory().memory();
+    let mut done = 0usize;
+    for (addr, len) in pieces {
+        if done >= out.len() {
+            break;
+        }
+        let take = (out.len() - done).min(len as usize);
+        phys.copy_out(addr, &mut out[done..done + take]);
+        done += take;
+    }
 }
 
 impl Interface for AppletCreator {
@@ -128,14 +197,15 @@ impl Interface for AppletCreator {
         real(2, "AreAnyLibraryAppletsLeft", 0, 1, Self::left),
         real(3, "CreateLibraryAppletEx", 16, 0, Self::create),
         real(10, "CreateStorage", 8, 0, Self::storage),
-        named(11, "CreateTransferMemoryStorage"),
-        named(12, "CreateHandleStorage"),
+        real(11, "CreateTransferMemoryStorage", 16, 0, Self::transfer_storage),
+        real(12, "CreateHandleStorage", 8, 0, Self::handle_storage),
     ];
 }
 
 struct Events {
     state: EventId,
     out: EventId,
+    interactive_out: EventId,
     unknown: EventId,
 }
 
@@ -145,7 +215,9 @@ pub struct AppletAccessor {
     kind: Kind,
     mode: u32,
     given: VecDeque<Data>,
+    extra: VecDeque<Data>,
     answers: VecDeque<Vec<u8>>,
+    interactive_answers: VecDeque<Vec<u8>>,
     started: bool,
     completed: bool,
     events: Events,
@@ -226,6 +298,130 @@ fn error(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
     Some(vec![0; 0x1000])
 }
 
+/// Switch 1 and Switch 2 Software Keyboard applet (`0x11`, Lichii `applet_software_keyboard_types.h`).
+/// Supports Switch 1 configs (`0x3e0`/`0x400`/`0x4c8`) as well as Switch 2 `0x140010` (`0x4c8` or `0x530`
+/// UTF-8) and `0x160012` (`0x530` `SwkbdConfigNative`).
+fn software_keyboard(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
+    let [common_args, config, rest @ ..] = given else { return None };
+    let api_version = word(common_args, 4).unwrap_or(0);
+    let (use_utf8, max_len, min_len, init_off, init_len) =
+        if api_version == SWKBD_REV_160012 && config.len() == SWKBD_NATIVE_CONFIG_SIZE {
+            // SwkbdConfigNative (0x530 bytes): use_utf8 at 0x3aa, max_len at 0x3ac, min_len at 0x3b0,
+            // initial_string_offset at 0x3bc, initial_string_length at 0x3c0.
+            (
+                config[0x3aa] != 0,
+                word(config, 0x3ac).unwrap_or(32),
+                word(config, 0x3b0).unwrap_or(0),
+                word(config, 0x3bc).unwrap_or(0),
+                word(config, 0x3c0).unwrap_or(0),
+            )
+        } else if config.len() >= 0x3d4 {
+            // SwkbdConfigCommon (0x3d4 bytes): use_utf8 at 0x3bd, max_len at 0x3ac, min_len at 0x3b0,
+            // initial_string_offset at 0x3c0, initial_string_length at 0x3c4.
+            let raw_utf8 = config[0x3bd] != 0;
+            let utf8 = raw_utf8
+                || (api_version == SWKBD_REV_140010 && config.len() == SWKBD_NATIVE_CONFIG_SIZE);
+            (
+                utf8,
+                word(config, 0x3ac).unwrap_or(32),
+                word(config, 0x3b0).unwrap_or(0),
+                word(config, 0x3c0).unwrap_or(0),
+                word(config, 0x3c4).unwrap_or(0),
+            )
+        } else {
+            (false, 32, 0, 0, 0)
+        };
+
+    // Prefer the game's initial string from the work buffer when present, else default to "Player".
+    let mut chosen = String::new();
+    if init_len > 0
+        && let Some(work) = rest.first()
+    {
+        let start = init_off as usize;
+        if use_utf8 {
+            let end = start.saturating_add(init_len as usize).min(work.len());
+            if start < end {
+                let raw = &work[start..end];
+                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                chosen = String::from_utf8_lossy(&raw[..nul]).into_owned();
+            }
+        } else {
+            let end = start.saturating_add((init_len as usize) * 2).min(work.len());
+            if start < end {
+                let units: Vec<u16> = work[start..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                chosen = String::from_utf16_lossy(&units);
+            }
+        }
+    }
+    if chosen.is_empty() {
+        chosen = "Player".to_owned();
+    }
+    let limit = if max_len == 0 { 32 } else { max_len as usize };
+    if chosen.chars().count() > limit {
+        chosen = chosen.chars().take(limit).collect();
+    }
+    while chosen.chars().count() < (min_len as usize).min(limit) {
+        chosen.push('A');
+    }
+    journal.say(format!(
+        "software keyboard (rev {api_version:#x}, utf8={use_utf8}) answered {chosen:?}"
+    ));
+
+    let mut out = vec![0u8; SWKBD_OUTPUT_SIZE];
+    // SwkbdResult::Ok = 0 at offset 0.
+    if use_utf8 {
+        let bytes = chosen.as_bytes();
+        let copy = bytes.len().min(SWKBD_STRING_BYTES - 1);
+        out[4..4 + copy].copy_from_slice(&bytes[..copy]);
+    } else {
+        let mut pos = 4usize;
+        for unit in chosen.encode_utf16() {
+            if pos + 2 > SWKBD_OUTPUT_SIZE - 2 {
+                break;
+            }
+            out[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+/// Switch 1 and Switch 2 MiiEdit applet (`0x0f`, Lichii `applet_mii_edit.cpp`).
+/// Handles both Switch 1 (no `CommonArguments` storage) and Switch 2 (0x20-byte `CommonArguments` prefix).
+fn mii_edit(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
+    let first = given.first()?;
+    let input = if first.len() == 0x20
+        && word(first, 0).is_some_and(|v| v <= 3)
+        && word(first, 4) == Some(0x20)
+    {
+        given.get(1)?
+    } else {
+        first
+    };
+    let version = word(input, 0).unwrap_or(4);
+    let mode = word(input, 4).unwrap_or(0);
+    journal.say(format!("MiiEdit applet (v{version}, mode {mode}) answered with default success"));
+    match mode {
+        // CreateMii (4) / EditMii (5) return MiiEditAppletOutputForCharInfoEditing (0x80 bytes).
+        4 | 5 => {
+            let mut out = vec![0u8; 0x80];
+            if mode == 5 && input.len() >= 0x64 {
+                // Echo back the input MiiEditCharInfo (0x58 bytes at offset 0x0c in MiiEditAppletInputV4).
+                out[4..0x5c].copy_from_slice(&input[0x0c..0x64]);
+            }
+            Some(out)
+        }
+        // ShowMiiEdit / AppendMii / AppendMiiImage / UpdateMiiImage return MiiEditAppletOutput (0x20 bytes).
+        _ => Some(vec![0u8; 0x20]),
+    }
+}
+
 impl AppletAccessor {
     fn state_event(&mut self, _: &mut Call<'_>) -> Answer {
         event(self.events.state)
@@ -246,6 +442,13 @@ impl AppletAccessor {
             Kind::Controllers => controllers(&self.all.pads, &given, call.journal),
             Kind::Users => users(self.all.user, &given, call.journal),
             Kind::Error => error(&given, call.journal),
+            Kind::SoftwareKeyboard => software_keyboard(&given, call.journal),
+            Kind::MiiEdit => mii_edit(&given, call.journal),
+            other => {
+                call.journal
+                    .say(format!("library applet {other:?} is stubbed and completes immediately"));
+                Some(vec![0; 0x20])
+            }
         };
         let Some(answer) = answer else {
             call.journal.say(format!("the applet for {:?} was given too little", self.kind));
@@ -253,6 +456,7 @@ impl AppletAccessor {
         };
         self.started = true;
         self.given.clear();
+        self.extra.clear();
         self.answers.push_back(answer);
         call.kernel.signal(self.events.out);
         self.end(call.kernel);
@@ -277,6 +481,30 @@ impl AppletAccessor {
     fn push(&mut self, call: &mut Call<'_>) -> Answer {
         self.given.push_back(self.all.given(call).ok_or(results::UNKNOWN)?);
         done()
+    }
+    fn push_extra(&mut self, call: &mut Call<'_>) -> Answer {
+        self.extra.push_back(self.all.given(call).ok_or(results::UNKNOWN)?);
+        done()
+    }
+    fn push_interactive(&mut self, call: &mut Call<'_>) -> Answer {
+        let _storage = self.all.given(call).ok_or(results::UNKNOWN)?;
+        done()
+    }
+    fn pop_interactive(&mut self, call: &mut Call<'_>) -> Answer {
+        let answer = self.interactive_answers.pop_front().ok_or(NO_DATA)?;
+        if self.interactive_answers.is_empty() {
+            call.kernel.clear(self.events.interactive_out);
+        }
+        call.session(self.all.storage(answer))
+    }
+    fn interactive_out_event(&mut self, _: &mut Call<'_>) -> Answer {
+        event(self.events.interactive_out)
+    }
+    fn needs_exit(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().bool(false).reply()
+    }
+    fn indirect_layer(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u64(0).reply()
     }
     fn pop(&mut self, call: &mut Call<'_>) -> Answer {
         let answer = self.answers.pop_front().ok_or(NO_DATA)?;
@@ -315,20 +543,22 @@ impl Interface for AppletAccessor {
         guess(90, "Unknown90", 0, 0, Self::unknown),
         real(100, "PushInData", 0, 0, Self::push),
         real(101, "PopOutData", 0, 0, Self::pop),
-        named(102, "PushExtraStorage"),
-        named(103, "PushInteractiveInData"),
-        named(104, "PopInteractiveOutData"),
+        real(102, "PushExtraStorage", 0, 0, Self::push_extra),
+        real(103, "PushInteractiveInData", 0, 0, Self::push_interactive),
+        real(104, "PopInteractiveOutData", 0, 0, Self::pop_interactive),
         real(105, "GetPopOutDataEvent", 0, 0, Self::out_event),
-        named(106, "GetPopInteractiveOutDataEvent"),
-        named(110, "NeedsToExitProcess"),
+        real(106, "GetPopInteractiveOutDataEvent", 0, 0, Self::interactive_out_event),
+        fixed(110, "NeedsToExitProcess", 0, 1, Self::needs_exit),
         real(120, "GetLibraryAppletInfo", 0, 8, Self::info),
         named(150, "RequestForAppletToGetForeground"),
-        named(160, "GetIndirectLayerConsumerHandle"),
+        fixed(160, "GetIndirectLayerConsumerHandle", 0, 8, Self::indirect_layer),
         guess(170, "Unknown170", 0, 0, Self::unknown_event),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
-        let Events { state, out, unknown } = self.events;
-        [state, out, unknown].into_iter().for_each(|event| kernel.close_event(event));
+        let Events { state, out, interactive_out, unknown } = self.events;
+        [state, out, interactive_out, unknown]
+            .into_iter()
+            .for_each(|event| kernel.close_event(event));
     }
 }
 
@@ -530,15 +760,57 @@ mod tests {
     }
 
     #[test]
+    fn swkbd_and_mii_edit_switch2_applets_work() {
+        let mut s = Setup::new();
+        // Switch 2 Swkbd 0x160012 (0x530 native config, UTF-8).
+        let mut common = vec![0u8; 0x20];
+        common[4..8].copy_from_slice(&SWKBD_REV_160012.to_le_bytes());
+        let mut native = vec![0u8; SWKBD_NATIVE_CONFIG_SIZE];
+        native[0x3aa] = 1; // use_utf8
+        native[0x3ac..0x3b0].copy_from_slice(&16u32.to_le_bytes()); // max_text_length
+        let (out, _) = s.run(0x11, &[&common, &native]);
+        assert_eq!(out.len(), SWKBD_OUTPUT_SIZE);
+        assert_eq!(&out[..4], &[0; 4]);
+        assert!(out[4..].starts_with(b"Player\0"));
+
+        // Switch 2 Swkbd 0x140010 (0x530 config forces UTF-8 even when use_utf8 byte is 0).
+        common[4..8].copy_from_slice(&SWKBD_REV_140010.to_le_bytes());
+        let cfg_530 = vec![0u8; SWKBD_NATIVE_CONFIG_SIZE];
+        let (out, _) = s.run(0x11, &[&common, &cfg_530]);
+        assert!(out[4..].starts_with(b"Player\0"));
+
+        // Switch 2 MiiEdit with 0x20-byte CommonArguments prefix and EditMii mode (5).
+        let mut mii_common = vec![0u8; 0x20];
+        mii_common[0..4].copy_from_slice(&1u32.to_le_bytes());
+        mii_common[4..8].copy_from_slice(&0x20u32.to_le_bytes());
+        let mut mii_in = vec![0u8; 0x100];
+        mii_in[0..4].copy_from_slice(&4u32.to_le_bytes()); // Version4
+        mii_in[4..8].copy_from_slice(&5u32.to_le_bytes()); // EditMii
+        mii_in[0x0c..0x10].copy_from_slice(b"MII!");
+        let (out, _) = s.run(0x0f, &[&mii_common, &mii_in]);
+        assert_eq!(out.len(), 0x80);
+        assert_eq!(&out[..4], &[0; 4]);
+        assert_eq!(&out[4..8], b"MII!");
+    }
+
+    #[test]
     fn applets_answer_as_they_should() {
         let mut s = Setup::new();
-        let keyboard = Out::new().u32(0x11).u32(0).into_bytes();
-        s.creator.fails(&mut s.kernel, 0, &keyboard, results::UNKNOWN);
+        let unknown = Out::new().u32(0x7f).u32(0).into_bytes();
+        s.creator.fails(&mut s.kernel, 0, &unknown, results::UNKNOWN);
         let mut applet = s.open(0x10, &[&[0; 0x20]]);
         let kernel = &mut s.kernel;
         applet.fails(kernel, 10, &[], NO_DATA);
         applet.objects = vec![Object::Session(0)];
         applet.fails(kernel, 100, &[], results::UNKNOWN);
+        let extra = Probe::new(s.all.storage(vec![0; 8]));
+        applet.objects = vec![Object::Session(extra.session.token())];
+        applet.gives(kernel, 102, &[], &[]);
+        applet.gives(kernel, 103, &[], &[]);
+        applet.fails(kernel, 104, &[], NO_DATA);
+        applet.event(kernel, 106, &[]);
+        applet.gives(kernel, 110, &[], &[0, 0, 0, 0]);
+        applet.gives(kernel, 160, &[], &[0; 8]);
         applet.gives(kernel, 120, &[], &[0x10, 0, 0, 0, 0, 0, 0, 0]);
         applet.gives(kernel, 60, &[], &[]);
         applet.gives(kernel, 90, &[], &[]);
@@ -560,6 +832,8 @@ mod tests {
         s.creator.gives(kernel, 1, &[], &[]);
         s.creator.gives(kernel, 2, &[], &[0, 0, 0, 0]);
         let _: Probe<Storage> = s.creator.opens(kernel, 10, &8_i64.to_le_bytes());
+        let _: Probe<Storage> = s.creator.opens(kernel, 11, &Out::new().u64(0).i64(8).into_bytes());
+        let _: Probe<Storage> = s.creator.opens(kernel, 12, &8_i64.to_le_bytes());
         s.creator.all_tried(kernel);
     }
 

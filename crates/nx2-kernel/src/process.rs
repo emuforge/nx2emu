@@ -5,14 +5,14 @@ use nx2_types::{PAGE_SIZE, VAddr};
 
 use crate::capabilities::Capabilities;
 use crate::handles::{CURRENT_PROCESS, CURRENT_THREAD, Handles, Target};
-use crate::memory::Memory;
+use crate::memory::{Memory, REMOTE_MEMORY_SIZE};
 use crate::results::*;
 use crate::threads::{ThreadId, Threads};
 
 /// The process's number. Applications have one above those of the system (it is a guess, and any is as good).
 pub const PROCESS_NUMBER: u64 = 0x51;
 /// How many threads there can be (Lichii, `k_resource_limit.cpp`).
-const MOST_THREADS: usize = 800;
+pub const MOST_THREADS: usize = 800;
 /// Bytes of a thread's own storage. Several share a page.
 const STORAGE_SIZE: u64 = 0x200;
 /// Where a thread's handle is in its storage.
@@ -43,6 +43,8 @@ pub struct Process {
     random: u64,
     /// Its state changed, and `ResetSignal` was not called since.
     pub signalled: bool,
+    /// Peak values observed for `GetResourceLimitPeakValue` (memory, threads, events, transfer mem, sessions).
+    pub peaks: [u64; 5],
 }
 
 impl Process {
@@ -65,6 +67,7 @@ impl Process {
             entropy: [0; 4],
             random: seed,
             signalled: true,
+            peaks: [0; 5],
         };
         this.storage = this.take_storage()?;
         this.entropy = std::array::from_fn(|_| this.random());
@@ -177,8 +180,9 @@ impl Process {
             3 => size(&regions.alias),
             4 => regions.heap.start,
             5 => size(&regions.heap),
-            // All of the application's memory. Lichii caps it at the heap and alias regions, which are larger.
-            6 => usage.total() + self.memory.left(),
+            // All of the application's memory, leaving out the Switch 2 remote memory its pool also backs
+            // (Lichii `WithoutRemoteMemory` in `svc_info.cpp`).
+            6 => (usage.total() + self.memory.left()).saturating_sub(REMOTE_MEMORY_SIZE),
             7 => usage.total(),
             12 => regions.aslr.start,
             13 => size(&regions.aslr),
@@ -189,7 +193,7 @@ impl Process {
             17 => 0,
             18 => self.program_id,
             20 => self.storage.0,
-            21 => usage.non_system() + self.memory.left(),
+            21 => (usage.non_system() + self.memory.left()).saturating_sub(REMOTE_MEMORY_SIZE),
             22 => usage.non_system(),
             // Whether it is an application.
             23 => 1,
@@ -199,9 +203,9 @@ impl Process {
             // Switch 2: where the program places memory itself (Lichii's row N7).
             29 => regions.alias.start + size(&regions.alias) / 2,
             30 => size(&regions.alias) / 2,
-            // Switch 2: memory for a graphics server, and how much is used. The real size is not known. Lichii has 0
-            // for all but one game (row N16).
-            31 | 32 => 0,
+            // Switch 2: remote memory size and used bytes (Lichii `Nx2RemoteMemorySize`, game-agnostic).
+            31 => REMOTE_MEMORY_SIZE,
+            32 => 0,
             // Switch 2: the step for modules and mappings (row N8).
             33 => PAGE_SIZE,
             _ => return self.other_info(threads, (kind, handle, sub), (current, core, now)),
@@ -234,6 +238,12 @@ impl Process {
             11 => without_handle
                 .and_then(|()| check(sub < 4, INVALID_COMBINATION))
                 .map(|()| self.entropy[sub as usize]),
+            // Privileged process ID bounds (Lichii `svc_info.cpp`).
+            19 => without_handle.and(match sub {
+                0 => Ok(0),
+                1 => Ok(64),
+                _ => Err(INVALID_COMBINATION),
+            }),
             // The ticks of a thread: in all, or on one core, which is only known for the asking thread's turn.
             25 => self.thread(handle, current).and_then(|id| {
                 check(sub == u64::MAX || sub < crate::CORES as u64, INVALID_COMBINATION)?;
@@ -246,6 +256,16 @@ impl Process {
             }),
             // Asked by no program that was seen. What they are is not known, and 0 is Lichii's guess.
             37 | 38 => Ok(0),
+            // MesosphereMeta (65000): KernelVersion = 0, IsKTraceEnabled = 1, IsSingleStepEnabled = 2.
+            65000 => without_handle.and(match sub {
+                0 => Ok(19 << 4),
+                1 | 2 => Ok(0),
+                _ => Err(INVALID_COMBINATION),
+            }),
+            // MesosphereCurrentProcess (65001): returns a new handle to the current process.
+            65001 => without_handle
+                .and_then(|()| check(sub == 0, INVALID_COMBINATION))
+                .and_then(|()| self.handles.add(Target::Process).map(u64::from)),
             _ => return None,
         })
     }

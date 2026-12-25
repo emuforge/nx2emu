@@ -1,7 +1,7 @@
 //! The names under which services are registered.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nx2_kernel::ipc::{KernelCalls, Outcome, Protocol, Request, Session};
 use nx2_types::ResultCode;
@@ -33,7 +33,7 @@ impl Ports {
         Ok(())
     }
 
-    /// Opens a service. One that exists on the console and is not written yet opens too.
+    /// Opens a service. Unknown Switch 2 services are auto-stubbed in normal mode (Lichii `sm.cpp`).
     pub fn open(
         &self,
         name: &str,
@@ -48,13 +48,36 @@ impl Ports {
         if let Some(opener) = ports.get_mut(name) {
             return Ok(opener(kernel, journal));
         }
-        if let Some(name) = NOT_WRITTEN.iter().find(|n| **n == name) {
-            journal.say(format!("{name} opened, and nothing answers it yet"));
-            return Ok(Box::new(NotWritten { name, journal: journal.clone() }));
+        if let Some(known) = NOT_WRITTEN.iter().find(|n| **n == name) {
+            journal.once(format!("{known} opened, and nothing answers it yet"));
+            return Ok(Box::new(StubService { name: known, journal: journal.clone() }));
         }
-        journal.say(format!("there is no service {name}"));
-        Err(NOT_REGISTERED)
+        if journal.is_strict() {
+            journal.say(format!("there is no service {name}"));
+            return Err(NOT_REGISTERED);
+        }
+        let stub_name = intern_stub_name(name);
+        journal.once(format!("Switch 2 service {name} does not exist, returning stub {stub_name}"));
+        Ok(Box::new(StubService { name: stub_name, journal: journal.clone() }))
     }
+}
+
+/// Interns placeholder names for auto-stubbed Switch 2 services (Lichii `INx2StubInterface::InternName`).
+fn intern_stub_name(name: &str) -> &'static str {
+    const MAX_INTERNED: usize = 256;
+    static NAMES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let table = NAMES.get_or_init(Mutex::default);
+    let mut guard = table.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = format!("nx2:{name}");
+    if let Some(&existing) = guard.iter().find(|&&s| s == wanted) {
+        return existing;
+    }
+    if guard.len() >= MAX_INTERNED {
+        return "nx2:stub";
+    }
+    let leaked: &'static str = Box::leak(wanted.into_boxed_str());
+    guard.push(leaked);
+    leaked
 }
 
 /// Services that applications can ask for, and that are not written yet.
@@ -63,16 +86,16 @@ pub(crate) const NOT_WRITTEN: &[&str] = &[
     "audin:u", "audout:u", "audrec:u", "bcat:u", "btm:u", "caps:su", "caps:u", "chat:u",
     "csrng", "fatal:u", "hidbus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
     "mnpp:app", "nfc:mf:u", "nfc:user", "ngc:u", "ngct:u", "npns:u", "nsd:u", "ntc", "nvdrv",
-    "pdm:qry", "pl:u", "psm", "sfdnsres", "spl:", "ssl", "stpl:u", "vi:u",
+    "pdm:qry", "psm", "sfdnsres", "spl:", "ssl", "stpl:u", "vi:u",
 ];
 
-/// A service of which only the name is known.
-struct NotWritten {
+/// A placeholder service whose commands are logged once and auto-stubbed (Lichii `INx2StubInterface`).
+struct StubService {
     name: &'static str,
     journal: Journal,
 }
 
-impl Session for NotWritten {
+impl Session for StubService {
     fn name(&self) -> &'static str {
         self.name
     }

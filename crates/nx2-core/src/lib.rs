@@ -156,6 +156,7 @@ impl Machine {
         profile.docked = options.settings.docked;
         profile.display.fps_limit = options.settings.fps_limit;
         let services = Console::with_profile(config, profile);
+        services.set_sibling_romfs(title.program_romfs.clone());
         let display = services.display().clone();
         let pads = services.pads().clone();
         let applet = services.applet().clone();

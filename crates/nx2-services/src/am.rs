@@ -974,7 +974,7 @@ mod tests {
         let _: Probe<AppletCreator> = proxy.opens(kernel, 11, &[]);
         let _: Probe<ApplicationFunctions> = proxy.opens(kernel, 20, &[]);
         let mut unknown: Probe<UnknownInterface<40>> = proxy.opens(kernel, 40, &[]);
-        unknown.fails(kernel, 0, &[], results::UNKNOWN_COMMAND);
+        unknown.gives(kernel, 0, &[], &[0; crate::framework::STUB_ZEROED_BYTES]);
         let _: Probe<UnknownInterface<50>> = proxy.opens(kernel, 50, &[]);
         let _: Probe<UnknownInterface<70>> = proxy.opens(kernel, 70, &[]);
         let _: Probe<UnknownInterface<80>> = proxy.opens(kernel, 80, &[]);

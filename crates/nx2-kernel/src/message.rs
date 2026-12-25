@@ -44,6 +44,8 @@ pub struct Message {
     pub copied: Vec<u32>,
     pub moved: Vec<u32>,
     pub buffers: Vec<Buffer>,
+    /// Byte offset and size of the inline C-buffer receive list inside the IPC buffer (mode 1).
+    pub inline_receive: Option<(usize, usize)>,
     pub data: Vec<u8>,
 }
 
@@ -89,6 +91,7 @@ pub fn read(words: &[u32], domain: bool) -> Option<Message> {
         copied: Vec::new(),
         moved: Vec::new(),
         buffers: Vec::new(),
+        inline_receive: None,
         data: Vec::new(),
     };
     if kind == Kind::Close {
@@ -126,9 +129,19 @@ pub fn read(words: &[u32], domain: bool) -> Option<Message> {
     }
     let size = bits(second, 0, 10) as usize;
     let mut pointers = Words(words, at.1 + size);
-    // One kind of list says that the data goes into the message itself. Nothing that was seen uses it.
-    let count = match bits(second, 10, 4) {
-        0 | 1 => 0,
+    // C-descriptor receive list flags: 0 = none, 1 = inline receive buffer at the end of raw data,
+    // 2 = one C-descriptor, 3..=15 = (flags - 2) C-descriptors.
+    let c_flags = bits(second, 10, 4);
+    let count = match c_flags {
+        0 => 0,
+        1 => {
+            let offset_bytes = (at.1 + size) * 4;
+            let total_bytes = words.len() * 4;
+            if offset_bytes < total_bytes {
+                message.inline_receive = Some((offset_bytes, total_bytes - offset_bytes));
+            }
+            0
+        }
         2 => 1,
         count => count - 2,
     };
@@ -286,5 +299,15 @@ mod tests {
         assert_eq!(written, [0, 14, 0, 0, 1, 0, 0, 0, ANSWER, 0, 0, 0, 7, 4]);
         words[4] = 2;
         assert_eq!(read(&words, true).unwrap().object, Some(Object::Close(3)));
+    }
+
+    #[test]
+    fn c_buffer_mode_1_records_inline_receive_area() {
+        // Request with 0 X/A/B/W descriptors, 8 raw data words, and C-descriptor mode 1 (inline).
+        let mut words = vec![4, 8 | (1 << 10), 0, 0, REQUEST, 0, 5, 0, 0, 0];
+        words.resize(64, 0);
+        let message = read(&words, false).unwrap();
+        assert_eq!(message.command, 5);
+        assert_eq!(message.inline_receive, Some((10 * 4, (64 - 10) * 4)));
     }
 }

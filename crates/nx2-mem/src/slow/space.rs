@@ -89,6 +89,7 @@ impl AddressSpace {
     /// The mapping that `at` is in, as far as it goes on without a break, from `at`'s page.
     #[must_use]
     pub fn region(&self, at: VAddr) -> Option<Region> {
+        let at = untag(at);
         let pages = self.0.pages.read().expect("no panic under the lock");
         let first = at.page_index();
         let &(physical, permission) = pages.get(&first)?;
@@ -105,6 +106,7 @@ impl AddressSpace {
     /// Where `at` is in main memory, whatever is allowed there.
     #[must_use]
     pub fn translate(&self, at: VAddr) -> Option<PAddr> {
+        let at = untag(at);
         let pages = self.0.pages.read().expect("no panic under the lock");
         Some(pages.get(&at.page_index())?.0.add(at.page_offset()))
     }
@@ -259,12 +261,13 @@ impl AddressSpace {
         let mut done = 0;
         while done < size {
             let address = at.add(done as u64);
+            let untagged = untag(address);
             let entry = self
                 .0
                 .pages
                 .read()
                 .expect("no panic under the lock")
-                .get(&address.page_index())
+                .get(&untagged.page_index())
                 .copied();
             let allowed = |p: Permission| match kind {
                 FaultKind::Read => p.read,
@@ -274,10 +277,16 @@ impl AddressSpace {
             let Some((page, _)) = entry.filter(|&(_, permission)| allowed(permission)) else {
                 return Err(Fault { address, kind });
             };
-            let count = (PAGE_SIZE - address.page_offset()).min((size - done) as u64) as usize;
-            f(page.add(address.page_offset()), done..done + count);
+            let count = (PAGE_SIZE - untagged.page_offset()).min((size - done) as u64) as usize;
+            f(page.add(untagged.page_offset()), done..done + count);
             done += count;
         }
         Ok(())
     }
+}
+
+/// Strips the ARMv8 top byte (bits 63:56) for EL0 Top-Byte Ignore (TBI0).
+#[inline(always)]
+fn untag(at: VAddr) -> VAddr {
+    VAddr(at.0 & (u64::MAX >> 8))
 }

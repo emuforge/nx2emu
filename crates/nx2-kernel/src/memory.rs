@@ -18,8 +18,12 @@ const GIB: u64 = 1 << 30;
 
 /// The size of an application's address space, as a power of two.
 pub const BITS: u32 = 39;
-/// What applications get of main memory on a console with 12 GiB (Lichii, `k_system_control.cpp`).
-pub const APPLICATION_POOL: u64 = 9809 * MIB;
+/// Application pool reported via `GetInfo(6)`/`GetInfo(21)` (9809 MiB base + 1152 MiB headroom, game-agnostic).
+pub const APPLICATION_POOL: u64 = (9809 + 1152) * MIB;
+/// Switch 2 remote memory reported via `GetInfo(31)` (Lichii `Nx2RemoteMemorySize`, game-agnostic).
+pub const REMOTE_MEMORY_SIZE: u64 = 512 * MIB;
+/// Total physical pool backing both the application and its Switch 2 remote memory.
+pub const TOTAL_APPLICATION_POOL: u64 = APPLICATION_POOL + REMOTE_MEMORY_SIZE;
 /// Where the first module goes. The addresses from 128 MiB on are allowed, and Lichii leaves some free before it.
 pub const CODE_START: u64 = 2 * GIB;
 /// The heap grows and shrinks by this.
@@ -109,10 +113,10 @@ impl Memory {
             regions: Regions::new(CODE_START + code),
             usage: Usage { system_resource, ..Usage::default() },
             blocks: Blocks::new(1 << BITS),
-            pool: Pool::new(memory, 0, APPLICATION_POOL, holds.clone()),
+            pool: Pool::new(memory, 0, TOTAL_APPLICATION_POOL, holds.clone()),
             holds,
         };
-        check(system_resource <= APPLICATION_POOL, LIMIT_REACHED)?;
+        check(system_resource <= TOTAL_APPLICATION_POOL, LIMIT_REACHED)?;
         this.map_new(VAddr(CODE_START), code, Block::new(State::CODE, Permission::NONE))?;
         this.usage.code = code;
         Ok(this)
@@ -120,7 +124,7 @@ impl Memory {
 
     /// What the process may still take.
     pub const fn left(&self) -> u64 {
-        APPLICATION_POOL - self.usage.total()
+        TOTAL_APPLICATION_POOL - self.usage.total()
     }
 
     /// Whether a range is inside of the address space, and not empty.
@@ -405,6 +409,183 @@ impl Memory {
         self.space.unmap(at, size).expect("memory that is mapped");
         self.blocks.update(range(at, size), |b| *b = Block::FREE);
         Ok(())
+    }
+
+    /// `MapTransferMemory`: maps transfer memory pieces into the ASLR region.
+    pub fn map_transfer(
+        &mut self,
+        at: VAddr,
+        pieces: &[(PAddr, u64)],
+        permission: Permission,
+    ) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        self.expect(range(at, size), |b| b.state == State::FREE)?;
+        let mut to = at;
+        for &(page, part) in pieces {
+            self.space.map(to, page, part, permission).expect("a free place");
+            to = to.add(part);
+        }
+        self.blocks.update(range(at, size), |b| *b = Block::new(State::TRANSFERRED, permission));
+        Ok(())
+    }
+
+    /// `UnmapTransferMemory`: takes [`Memory::map_transfer`] back.
+    pub fn unmap_transfer(&mut self, at: VAddr, pieces: &[(PAddr, u64)]) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        self.expect(range(at, size), |b| b.state == State::TRANSFERRED)?;
+        let same = pieces.iter().try_fold(at, |at, &(page, part)| {
+            (self.space.translate(at) == Some(page)).then(|| at.add(part))
+        });
+        check(same.is_some(), INVALID_CURRENT_MEMORY)?;
+        self.space.unmap(at, size).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| *b = Block::FREE);
+        Ok(())
+    }
+
+    /// Locks normal RW pages for `CreateCodeMemory`.
+    pub fn lock_code_memory(&mut self, at: VAddr, size: u64) -> Result<Vec<(PAddr, u64)>> {
+        aligned(at, size)?;
+        check(Self::contains(at, size), INVALID_CURRENT_MEMORY)?;
+        self.expect(range(at, size), |b| {
+            b.state == State::NORMAL && b.permission == Permission::RW && b.attribute == 0
+        })?;
+        self.space.protect(at, size, Permission::NONE).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| {
+            b.permission = Permission::NONE;
+            b.attribute = attribute::LOCKED;
+        });
+        Ok(self.pieces(range(at, size)))
+    }
+
+    /// Unlocks pages locked by [`Memory::lock_code_memory`].
+    pub fn unlock_code_memory(&mut self, at: VAddr, size: u64) {
+        self.space.protect(at, size, Permission::RW).expect("locked memory stays mapped");
+        self.blocks.update(range(at, size), |b| {
+            b.permission = Permission::RW;
+            b.attribute = 0;
+        });
+    }
+
+    /// Maps code memory pieces at `at` with the given state and permission.
+    pub fn map_code_pages(
+        &mut self,
+        at: VAddr,
+        pieces: &[(PAddr, u64)],
+        state: State,
+        permission: Permission,
+    ) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        check(self.can_share(at, size), INVALID_MEMORY_REGION)?;
+        self.expect(range(at, size), |b| b.state == State::FREE)?;
+        let mut to = at;
+        for &(page, part) in pieces {
+            self.space.map(to, page, part, permission).expect("a free place");
+            to = to.add(part);
+        }
+        self.blocks.update(range(at, size), |b| *b = Block::new(state, permission));
+        Ok(())
+    }
+
+    /// Unmaps code memory pieces from `at`.
+    pub fn unmap_code_pages(
+        &mut self,
+        at: VAddr,
+        pieces: &[(PAddr, u64)],
+        state: State,
+    ) -> Result<()> {
+        let size = pieces.iter().map(|(_, part)| part).sum();
+        check(self.can_share(at, size), INVALID_MEMORY_REGION)?;
+        self.expect(range(at, size), |b| b.state == state)?;
+        let same = pieces.iter().try_fold(at, |at, &(page, part)| {
+            (self.space.translate(at) == Some(page)).then(|| at.add(part))
+        });
+        check(same.is_some(), INVALID_CURRENT_MEMORY)?;
+        self.space.unmap(at, size).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| *b = Block::FREE);
+        Ok(())
+    }
+
+    /// `SetProcessMemoryPermission`: sets NONE, R, RW, or RX on mapped code/normal memory.
+    pub fn set_process_permission(&mut self, at: VAddr, size: u64, permission: u32) -> Result<()> {
+        aligned(at, size)?;
+        check(Self::contains(at, size), INVALID_CURRENT_MEMORY)?;
+        let permission = match permission {
+            0 => Permission::NONE,
+            1 => Permission::R,
+            3 => Permission::RW,
+            5 => Permission::RX,
+            _ => return Err(INVALID_NEW_PERMISSION),
+        };
+        self.expect(range(at, size), |b| {
+            b.state != State::FREE && b.state != State::INACCESSIBLE && b.attribute == 0
+        })?;
+        self.space.protect(at, size, permission).expect("memory that is mapped");
+        self.blocks.update(range(at, size), |b| {
+            b.permission = permission;
+            if b.state == State::ALIAS_CODE || b.state == State::ALIAS_CODE_DATA {
+                b.state = if permission.write { State::ALIAS_CODE_DATA } else { State::ALIAS_CODE };
+            }
+        });
+        Ok(())
+    }
+
+    /// `MapProcessCodeMemory`: maps `src..src+size` (normal RW heap) into `dst` as alias code.
+    pub fn map_process_code(&mut self, dst: VAddr, src: VAddr, size: u64) -> Result<()> {
+        aligned(dst, size)?;
+        aligned(src, size)?;
+        check(Self::contains(src, size) && Self::contains(dst, size), INVALID_CURRENT_MEMORY)?;
+        check(self.can_share(dst, size), INVALID_MEMORY_REGION)?;
+        self.expect(range(src, size), |b| {
+            b.state == State::NORMAL && b.permission == Permission::RW && b.attribute == 0
+        })?;
+        self.expect(range(dst, size), |b| b.state == State::FREE)?;
+        let pieces = self.pieces(range(src, size));
+        let mut to = dst;
+        for &(page, part) in &pieces {
+            self.space.map(to, page, part, Permission::RW).expect("a free place");
+            to = to.add(part);
+        }
+        self.space.protect(src, size, Permission::NONE).expect("memory that is mapped");
+        self.blocks.update(range(src, size), |b| {
+            b.permission = Permission::NONE;
+            b.attribute = attribute::LOCKED;
+        });
+        self.blocks
+            .update(range(dst, size), |b| *b = Block::new(State::ALIAS_CODE_DATA, Permission::RW));
+        Ok(())
+    }
+
+    /// `UnmapProcessCodeMemory`: reverses [`Memory::map_process_code`].
+    pub fn unmap_process_code(&mut self, dst: VAddr, src: VAddr, size: u64) -> Result<()> {
+        aligned(dst, size)?;
+        aligned(src, size)?;
+        check(Self::contains(src, size) && Self::contains(dst, size), INVALID_CURRENT_MEMORY)?;
+        check(self.can_share(dst, size), INVALID_MEMORY_REGION)?;
+        self.expect(range(src, size), |b| {
+            b.state == State::NORMAL
+                && b.permission == Permission::NONE
+                && b.attribute == attribute::LOCKED
+        })?;
+        self.expect(range(dst, size), |b| {
+            matches!(b.state, State::ALIAS_CODE | State::ALIAS_CODE_DATA)
+        })?;
+        let same = self.pieces(range(src, size)) == self.pieces(range(dst, size));
+        check(same, INVALID_MEMORY_REGION)?;
+        self.space.unmap(dst, size).expect("memory that is mapped");
+        self.space.protect(src, size, Permission::RW).expect("memory that is mapped");
+        self.blocks.update(range(src, size), |b| {
+            b.permission = Permission::RW;
+            b.attribute = 0;
+        });
+        self.blocks.update(range(dst, size), |b| *b = Block::FREE);
+        Ok(())
+    }
+
+    /// Finds a free ASLR range outside heap, alias, stack, and kernel regions with guard pages.
+    pub fn place_aslr(&self, size: u64) -> Result<VAddr> {
+        let start = self.regions.kernel.end + GIB;
+        let region = start..self.regions.aslr.end;
+        self.place(&region, size)
     }
 
     fn check_alias(&self, to: VAddr, from: VAddr, size: u64) -> Result<()> {

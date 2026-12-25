@@ -169,6 +169,9 @@ pub fn run_core(
         let exit = cpu.run(&mut context, BUDGET);
         m = lock(machine);
         m.threads.get_mut(id).context = Some(context);
+        if m.threads.get(id).paused {
+            m.threads.wake_pause_waiters(id);
+        }
         m.read_mail();
         m.handle(core, id, exit);
     }

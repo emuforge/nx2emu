@@ -158,6 +158,7 @@ fn title(program: &Program) -> Title {
         display_version: String::new(),
         exefs: FileTree(exefs.into()),
         romfs: FileTree(BTreeMap::new()),
+        program_romfs: BTreeMap::new(),
         control: FileTree(BTreeMap::new()),
     }
 }
@@ -365,7 +366,7 @@ fn wrong_arguments_are_refused() {
 fn an_unknown_call_is_told_once_and_ends_a_strict_run() {
     for (number, arguments, what) in [
         (0x7e, vec![], "system call 0x7e (no name is known)"),
-        (0x33, vec![], "system call 0x33 (GetThreadContext3)"),
+        (0x7f, vec![], "system call 0x7f (CallSecureMonitor)"),
         (0x29, vec![0, 99, 0xffff_8001, 0], "GetInfo 99 (handle 0xffff8001, 0x0)"),
     ] {
         let mut program = Program::new();
@@ -643,4 +644,83 @@ fn no_thread_is_lost() {
         assert_eq!(why, Some(Stopped::Exited), "seed {seed}");
         assert_eq!(test.results(), [10; 30], "seed {seed}");
     }
+}
+
+#[test]
+fn resource_limits_remote_memory_and_extra_svcs_work() {
+    let heap = first_info(4);
+    let aslr = first_info(12);
+    let mut program = Program::new();
+    // GetInfo(31) remote memory size, GetInfo(19, 1) max pid, GetInfo(65000, 0) kernel version.
+    program.call(0x29, &[0, 31, 0xffff_8001, 0]).save(1);
+    program.call(0x29, &[0, 19, 0, 1]).save(1);
+    program.call(0x29, &[0, 65000, 0, 0]).save(1);
+    // Resource limit handle via GetInfo(9), then SVCs 0x30, 0x31, 0x37 for PhysicalMemory (0) and ThreadCount (1).
+    program.call(0x29, &[0, 9, 0, 0]).copy(19, 1);
+    program.set(2, 0).copy(1, 19).svc(0x30).save(0).save(1);
+    program.set(2, 1).copy(1, 19).svc(0x31).save(0).save(1);
+    program.set(2, 1).copy(1, 19).svc(0x37).save(0).save(1);
+    // Allocate 2 MiB heap, then test CreateCodeMemory (0x4b) + ControlCodeMemory (0x4c).
+    program.call(1, &[0, 2 * MIB]);
+    program.call(0x4b, &[0, heap, 0x1000]).save(0).copy(20, 1);
+    // Map (0) RW at aslr + 0x20000, then MapToOwner (1) RX at aslr + 0x30000, then Unmap (2), UnmapFromOwner (3).
+    let map_rw = aslr + 0x20000;
+    let map_rx = aslr + 0x30000;
+    program.copy(0, 20).set(1, 0).set(2, map_rw).set(3, 0x1000).set(4, 3).svc(0x4c).save(0);
+    program.copy(0, 20).set(1, 1).set(2, map_rx).set(3, 0x1000).set(4, 5).svc(0x4c).save(0);
+    program.copy(0, 20).set(1, 2).set(2, map_rw).set(3, 0x1000).set(4, 0).svc(0x4c).save(0);
+    program.copy(0, 20).set(1, 3).set(2, map_rx).set(3, 0x1000).set(4, 0).svc(0x4c).save(0);
+    program.copy(0, 20).svc(0x16).save(0);
+    // CreateSharedMemory (0x50) + MapSharedMemory (0x13) + UnmapSharedMemory (0x14) + CloseHandle.
+    program.call(0x50, &[0, 0x1000, 3, 3]).save(0).copy(21, 1);
+    program.copy(0, 21).set(1, map_rw).set(2, 0x1000).set(3, 3).svc(0x13).save(0);
+    program.copy(0, 21).set(1, map_rw).set(2, 0x1000).svc(0x14).save(0);
+    program.copy(0, 21).svc(0x16).save(0);
+    // CreateTransferMemory (0x15) + MapTransferMemory (0x51) + UnmapTransferMemory (0x52) + CloseHandle.
+    program.call(0x15, &[0, heap + 0x1000, 0x1000, 1]).save(0).copy(22, 1);
+    program.copy(0, 22).set(1, map_rw).set(2, 0x1000).set(3, 3).svc(0x51).save(0);
+    program.copy(0, 22).set(1, map_rw).set(2, 0x1000).svc(0x52).save(0);
+    program.copy(0, 22).svc(0x16).save(0);
+    // MapProcessCodeMemory (0x77) + SetProcessMemoryPermission (0x73) + QueryProcessMemory (0x76) + UnmapProcessCodeMemory (0x78).
+    program.call(0x77, &[0xffff_8001, map_rx, heap + 0x2000, 0x1000]).save(0);
+    program.call(0x73, &[0xffff_8001, map_rx, 0x1000, 5]).save(0);
+    program.call(0x76, &[BSS, 0, 0xffff_8001, map_rx]).save(0);
+    program.call(0x78, &[0xffff_8001, map_rx, heap + 0x2000, 0x1000]).save(0);
+    let all = results::<27>(&mut program);
+    assert_eq!(all[0], crate::memory::REMOTE_MEMORY_SIZE);
+    assert_eq!(all[1], 64);
+    assert_eq!(all[2], 19 << 4);
+    assert_eq!(all[3], 0);
+    assert_eq!(all[4], APPLICATION_POOL);
+    assert_eq!(all[5..9], [0, 1, 0, 1]);
+    assert_eq!(all[9..27], [0; 18]);
+}
+
+#[test]
+fn thread_activity_pauses_resumes_and_reads_context() {
+    let mut program = Program::new();
+    let skip = program.0.len();
+    program.word(0);
+    // Worker thread sets X19 = 0x11223344 and loops until BSS + 0x400 becomes non-zero.
+    let entry = program.here();
+    program.set(19, 0x1122_3344);
+    let spin = program.here();
+    program.call(0xb, &[100_000]).set(9, BSS + 0x400).load(10, 9);
+    program.back_while_zero(10, spin).svc(0xa);
+    program.0[skip] = 0x1400_0000 | (program.0.len() - skip) as u32;
+
+    // Start worker on core 1, sleep briefly so X19 is set, pause it (0x32), read context (0x33) into BSS + 0x500.
+    start(&mut program, entry, 0, 44, 1);
+    program.call(0xb, &[2_000_000]);
+    program.set(9, BSS).load(20, 9); // X20 = worker handle
+    program.copy(0, 20).set(1, 1).svc(0x32).save(0); // Pause
+    program.set(0, BSS + 0x500).copy(1, 20).svc(0x33).save(0); // GetThreadContext3
+    // Read saved X19 at offset 19 * 8 = 0x98 in ThreadContext.
+    program.set(9, BSS + 0x500 + 19 * 8).load(10, 9).save(10);
+    // Signal worker to exit, resume it (0x32 activity=0), and wait for it to finish.
+    program.set(9, BSS + 0x400).set(10, 1).store(10, 9);
+    program.copy(0, 20).set(1, 0).svc(0x32).save(0); // Resume
+    program.call(0x18, &[0, BSS, 1, u64::MAX]).save(0);
+    let [pause_rc, ctx_rc, saved_x19, resume_rc, wait_rc] = results::<5>(&mut program);
+    assert_eq!((pause_rc, ctx_rc, saved_x19, resume_rc, wait_rc), (0, 0, 0x1122_3344, 0, 0));
 }

@@ -207,6 +207,38 @@ pub trait KernelCalls {
     fn release_memory(&mut self, memory: MemoryId);
     /// Ends the process once the request is answered.
     fn exit_process(&mut self);
+    /// Maps normal RW heap memory into a free ASLR slot as dynamic code memory (for `ro:1`/`ldr:ro`).
+    fn map_code_memory(
+        &mut self,
+        src: VAddr,
+        size: u64,
+        bss: Option<(VAddr, u64)>,
+    ) -> Result<VAddr, ResultCode> {
+        let _ = (src, size, bss);
+        Err(ResultCode::new(1, 33))
+    }
+    /// Sets segment permissions (`rx_size`, `ro_size`, `rw_size`) on mapped dynamic code memory.
+    fn protect_code_memory(
+        &mut self,
+        base: VAddr,
+        rx_size: u64,
+        ro_size: u64,
+        rw_size: u64,
+    ) -> Result<(), ResultCode> {
+        let _ = (base, rx_size, ro_size, rw_size);
+        Err(ResultCode::new(1, 33))
+    }
+    /// Unmaps dynamic code memory and restores the source heap pages.
+    fn unmap_code_memory(
+        &mut self,
+        base: VAddr,
+        src: VAddr,
+        size: u64,
+        bss: Option<(VAddr, u64)>,
+    ) -> Result<(), ResultCode> {
+        let _ = (base, src, size, bss);
+        Err(ResultCode::new(1, 33))
+    }
 }
 
 /// The system's part of main memory, from any thread. It has a lock of its own, and never waits for the kernel's.

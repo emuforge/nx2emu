@@ -72,6 +72,11 @@ impl Events {
         self.mail.take()
     }
 
+    /// How many user-created events exist now.
+    pub fn user_count(&self) -> usize {
+        self.all.values().filter(|event| !event.kept).count()
+    }
+
     fn remove(&mut self, id: EventId) {
         self.names.remove(id);
         self.all.remove(&id);

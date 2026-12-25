@@ -18,6 +18,7 @@ pub mod results {
     /// The parameters are shorter than the command's, or a buffer is missing or too small.
     pub const TOO_SHORT: ResultCode = ResultCode::new(10, 202);
     /// The command is not known, or nothing answers it yet.
+    #[allow(dead_code)]
     pub const UNKNOWN_COMMAND: ResultCode = ResultCode::new(10, 221);
     /// A buffer is not in memory that the caller can use.
     pub const BAD_MEMORY: ResultCode = ResultCode::new(1, 106);
@@ -170,6 +171,9 @@ struct Pages {
     lines: VecDeque<String>,
 }
 
+/// Bytes of an auto-stubbed reply: 32 zeroed 32-bit words (Lichii `StubZeroedWords` in `service.cpp`).
+pub(crate) const STUB_ZEROED_BYTES: usize = 32 * 4;
+
 /// What the services have to say to the developer. A handle that is cheap to clone.
 #[derive(Clone)]
 pub struct Journal {
@@ -183,6 +187,12 @@ impl Journal {
 
     pub(crate) fn new(strict: bool) -> Self {
         Self { strict, pages: Arc::default() }
+    }
+
+    /// Whether unknown services or commands stop the machine instead of returning an auto-stub.
+    #[must_use]
+    pub(crate) fn is_strict(&self) -> bool {
+        self.strict
     }
 
     fn pages(&self) -> MutexGuard<'_, Pages> {
@@ -222,7 +232,8 @@ impl Journal {
         if self.strict { Err(Halt::Stop(what)) } else { Ok(()) }
     }
 
-    /// What becomes of a command that nothing answers: an error for the game, or the end with `strict`.
+    /// What becomes of a command that nothing answers: logged once, then Lichii's zeroed auto-stub
+    /// reply (`ResultSuccess` + 32 zeroed words) in normal mode, or the end with `strict`.
     pub(crate) fn unanswered(&self, what: Unanswered) -> Outcome {
         let new = self.pages().seen.insert(what);
         if new {
@@ -231,7 +242,7 @@ impl Journal {
         if self.strict {
             return Outcome::Stop(what.to_string());
         }
-        Outcome::Reply(Reply::error(results::UNKNOWN_COMMAND))
+        Outcome::Reply(Reply::with(vec![0; STUB_ZEROED_BYTES]))
     }
 }
 
@@ -298,10 +309,7 @@ impl<T: Interface> Session for Open<T> {
                 reply.pointer_sizes = call.written;
                 match call.later {
                     None => Outcome::Reply(reply),
-                    Some(work) => Outcome::Later(Box::new(move || match work() {
-                        Ok(()) => reply,
-                        Err(code) => Reply::error(code),
-                    })),
+                    Some(work) => Outcome::Later(Box::new(move || work(reply))),
                 }
             }
             Err(Halt::Error(code)) => Outcome::Reply(Reply::error(code)),
@@ -341,7 +349,7 @@ pub struct Call<'a> {
     /// The log.
     pub journal: &'a Journal,
     written: Vec<u64>,
-    later: Option<Box<dyn FnOnce() -> Result<(), ResultCode> + Send>>,
+    later: Option<Box<dyn FnOnce(Reply) -> Reply + Send>>,
 }
 
 impl<'a> Call<'a> {
@@ -472,8 +480,16 @@ impl<'a> Call<'a> {
             return fill(self.memory(), address, size, give);
         }
         let memory = self.memory().clone();
-        self.later = Some(Box::new(move || fill(&memory, address, size, give)));
+        self.later = Some(Box::new(move |reply| match fill(&memory, address, size, give) {
+            Ok(()) => reply,
+            Err(code) => Reply::error(code),
+        }));
         Ok(())
+    }
+
+    /// Runs `work` off the kernel lock on a worker thread to produce the final [`Reply`].
+    pub fn reply_later(&mut self, work: impl FnOnce() -> Reply + Send + 'static) {
+        self.later = Some(Box::new(move |_| work()));
     }
 
     /// Where a buffer is that gets `size` bytes. Notes that in the answer.

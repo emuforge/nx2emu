@@ -21,6 +21,8 @@ pub(crate) struct Files {
     pub control: Control,
     pub tree: FileTree,
     pub image: Option<File>,
+    /// Sibling program RomFS trees and images by program index (1..=255) for multi-program titles.
+    pub siblings: Arc<Mutex<BTreeMap<u8, (FileTree, File)>>>,
     pub systems: Systems,
 }
 
@@ -244,12 +246,28 @@ impl FileService {
         let image = self.files.image.clone().ok_or(codes::TARGET_NOT_FOUND)?;
         call.session(DataStorage(image))
     }
-    fn image_of(&mut self, call: &mut Call<'_>) -> Answer {
-        if call.params().bytes::<1>(1)?[0] == 0 {
-            self.image(call)
-        } else {
-            Err(codes::TARGET_NOT_FOUND.into())
+    fn files_of(&mut self, call: &mut Call<'_>) -> Answer {
+        let index = call.params().bytes::<1>(1)?[0];
+        if index == 0 {
+            return self.own_files(call);
         }
+        let tree = lock(&self.files.siblings)
+            .get(&index)
+            .map(|(tree, _)| tree.clone())
+            .ok_or(codes::TARGET_NOT_FOUND)?;
+        let volume = Volume::of_game(&tree);
+        call.session(FileSystem::new(&self.files.systems, Arc::new(Mutex::new(volume)), true))
+    }
+    fn image_of(&mut self, call: &mut Call<'_>) -> Answer {
+        let index = call.params().bytes::<1>(1)?[0];
+        if index == 0 {
+            return self.image(call);
+        }
+        let image = lock(&self.files.siblings)
+            .get(&index)
+            .map(|(_, image)| image.clone())
+            .ok_or(codes::TARGET_NOT_FOUND)?;
+        call.session(DataStorage(image))
     }
     fn system_data(&mut self, call: &mut Call<'_>) -> Answer {
         let mut params = call.params();
@@ -343,7 +361,7 @@ impl Interface for FileService {
         named(201, "OpenDataStorageByProgramId"),
         real(202, "OpenDataStorageByDataId", 16, 0, Self::system_data),
         real(203, "OpenPatchDataStorageByCurrentProcess", 16, 0, Self::no_patch),
-        named(204, "OpenDataFileSystemByProgramIndex"),
+        real(204, "OpenDataFileSystemByProgramIndex", 1, 0, Self::files_of),
         real(205, "OpenDataStorageWithProgramIndex", 1, 0, Self::image_of),
         named(206, "OpenDataStorageByPath"),
         fixed(210, "SetCurrentProcess", 8, 0, Self::nothing),
@@ -1141,7 +1159,18 @@ mod tests {
         for command in [202, 203] {
             fsp.fails(kernel, command, &[0; 16], codes::TARGET_NOT_FOUND);
         }
+        let _: Probe<FileSystem> = fsp.opens(kernel, 204, &[0]);
         let _: Probe<DataStorage> = fsp.opens(kernel, 205, &[0]);
+        fsp.fails(kernel, 204, &[1], codes::TARGET_NOT_FOUND);
+        fsp.fails(kernel, 205, &[1], codes::TARGET_NOT_FOUND);
+        // Sibling program index 1 resolves once registered.
+        let sib_console = crate::test_console_in(folder.0.clone());
+        let sib_file: File = Arc::new(b"sibling".to_vec());
+        let sib_tree = FileTree([("s.bin".to_owned(), sib_file)].into());
+        sib_console.set_sibling_romfs(BTreeMap::from([(1, sib_tree)]));
+        let mut sib_fsp = Probe::new(FileService::new(sib_console.shared.files, PROGRAM));
+        let _: Probe<FileSystem> = sib_fsp.opens(kernel, 204, &[1]);
+        let _: Probe<DataStorage> = sib_fsp.opens(kernel, 205, &[1]);
         fsp.gives(kernel, 1004, &[3, 0, 0, 0], &[]);
         fsp.gives(kernel, 1005, &[], &[3, 0, 0, 0]);
         for command in [1006, 1016] {

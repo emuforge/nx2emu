@@ -14,7 +14,7 @@ use nx2_types::{Fence, PAddr, ResultCode};
 use crate::applet::Applet;
 use crate::display::DisplaySession;
 use crate::framework::{
-    Answer, Call, Command, Halt, Interface, Out, done, event, fixed, guess, named, open, real,
+    Answer, Call, Command, Events, Halt, Interface, Out, done, event, fixed, guess, open, real,
     results,
 };
 use crate::gpu_session::GpuSession;
@@ -244,6 +244,12 @@ impl GraphicsServer {
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
     }
+    /// Firmware commands without a known meaning: logged once and answered with zeros (Lichii `StubReplyZeroed`).
+    fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
+        let command = call.request.command;
+        call.journal.once(format!("graphics server {command}: not known, answered with zeros"));
+        Out::new().bytes(8, &[0; ZEROS]).reply()
+    }
     /// It takes a handle once. What the handle is for is not known.
     fn register(&mut self, _: &mut Call<'_>) -> Answer {
         if std::mem::replace(&mut self.registered, true) {
@@ -274,6 +280,15 @@ impl GraphicsServer {
             slots: BTreeMap::new(),
         };
         handle(session, call)
+    }
+    fn gpu_time(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(GpuTimeSession, call)
+    }
+    fn camera(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(CameraSession::default(), call)
+    }
+    fn chat(&mut self, call: &mut Call<'_>) -> Answer {
+        handle(ChatGsvSession::default(), call)
     }
 
     fn create_memory(&mut self, call: &mut Call<'_>) -> Answer {
@@ -357,6 +372,17 @@ impl GraphicsServer {
         let mut words = [0; 32];
         (words[0], words[2], words[4]) = (10, image.offset as u32, pitch as u32);
         (words[6], words[8]) = (image.color() as u32, pitch as u32);
+        words.into_iter().fold(Out::new(), Out::u32).reply()
+    }
+    /// Feature CPU image descriptor (361, 861): decoder descriptor if video image, else 32 zeroed words (Lichii `GetCpuImageDescriptor`).
+    fn describe_feature_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let id = call.params().u32()?;
+        let mut words = [0u32; 32];
+        if let Ok(image) = self.images.video(id) {
+            let pitch = image.shape.pitch;
+            (words[0], words[2], words[4]) = (10, image.offset as u32, pitch as u32);
+            (words[6], words[8]) = (image.color() as u32, pitch as u32);
+        }
         words.into_iter().fold(Out::new(), Out::u32).reply()
     }
     /// It marks an image as one of a window, which changes nothing here.
@@ -448,43 +474,43 @@ impl Interface for GraphicsServer {
         guess(101, "Unknown101", 0, 0, Self::nothing),
         real(111, "CreateNativeMemory", 12, 4, Self::create_memory),
         real(112, "DestroyNativeMemory", 4, 0, Self::destroy_memory),
-        named(113, "Unknown113"),
+        guess(113, "Unknown113", 0, ZEROS, Self::unknown),
         real(114, "BindNativeMemory", 20, 0, Self::bind_memory),
         fixed(115, "QueryGrantedFeatures", 8, 8, Self::features),
-        named(120, "Unknown120"),
-        named(121, "Unknown121"),
-        named(122, "Unknown122"),
-        named(123, "Unknown123"),
-        named(124, "Unknown124"),
-        named(125, "Unknown125"),
+        guess(120, "Unknown120", 0, ZEROS, Self::unknown),
+        guess(121, "Unknown121", 0, ZEROS, Self::unknown),
+        guess(122, "Unknown122", 0, ZEROS, Self::unknown),
+        guess(123, "Unknown123", 0, ZEROS, Self::unknown),
+        guess(124, "Unknown124", 0, ZEROS, Self::unknown),
+        guess(125, "Unknown125", 0, ZEROS, Self::unknown),
         guess(126, "GetSessionFlag (guessed)", 0, 4, Self::session_flag),
-        named(131, "Unknown131"),
-        named(133, "Unknown133"),
-        named(187, "Unknown187"),
+        guess(131, "Unknown131", 0, ZEROS, Self::unknown),
+        guess(133, "Unknown133", 0, ZEROS, Self::unknown),
+        guess(187, "Unknown187", 0, ZEROS, Self::unknown),
         fixed(201, "CheckPermission201", 0, 0, Self::nothing),
         guess(202, "OpenSyncptSession", 0, 0, Self::syncpoints),
         guess(204, "AttachSyncptMemory", 8, 0, Self::attach),
-        named(211, "Unknown211"),
-        named(212, "Unknown212"),
-        named(213, "Unknown213"),
-        named(214, "Unknown214"),
-        named(215, "Unknown215"),
+        guess(211, "Unknown211", 0, ZEROS, Self::unknown),
+        guess(212, "Unknown212", 0, ZEROS, Self::unknown),
+        guess(213, "Unknown213", 0, ZEROS, Self::unknown),
+        guess(214, "Unknown214", 0, ZEROS, Self::unknown),
+        guess(215, "Unknown215", 0, ZEROS, Self::unknown),
         fixed(301, "CheckPermission301", 0, 0, Self::nothing),
-        named(303, "Unknown303"),
+        guess(303, "Unknown303", 0, ZEROS, Self::unknown),
         guess(305, "OpenViSession", 8, 0, Self::display),
-        named(311, "CreateFeatureImagePool311"),
-        named(312, "DestroyFeatureImagePool312"),
+        real(311, "CreateFeatureImagePool311", 72, 4, Self::create_image),
+        real(312, "DestroyFeatureImagePool312", 4, 0, Self::destroy_image),
         fixed(314, "DestroyNativeWindowAliasImagePool", 4, 0, Self::window_image),
         fixed(315, "CreateNativeWindowAliasImagePool", 4, 0, Self::window_image),
-        named(321, "CreateFeatureImagePool321"),
-        named(361, "GetFeatureCpuImageDescriptor361"),
-        named(391, "CalculateFeatureImagePoolSize391"),
+        real(321, "CreateFeatureImagePool321", 72, 4, Self::create_image),
+        real(361, "GetFeatureCpuImageDescriptor361", 4, 128, Self::describe_feature_image),
+        real(391, "CalculateFeatureImagePoolSize391", 68, 16, Self::requirements),
         fixed(401, "CheckPermission401", 0, 0, Self::nothing),
         fixed(402, "CheckPermission402", 0, 0, Self::nothing),
         fixed(403, "CheckPermission403", 0, 0, Self::nothing),
         real(423, "BindNativeGpuMemory", 32, 0, Self::bind_graphics_memory),
-        named(424, "Unknown424"),
-        named(425, "Unknown425"),
+        guess(424, "Unknown424", 0, ZEROS, Self::unknown),
+        guess(425, "Unknown425", 0, ZEROS, Self::unknown),
         guess(426, "MapNativeImage", 12, 148, Self::map_image),
         fixed(427, "UnmapNativeImage", 4, 0, Self::window_image),
         guess(428, "QueryNativeImage", 4, 148, Self::query_image),
@@ -492,35 +518,35 @@ impl Interface for GraphicsServer {
         real(430, "DestroyNativeImage", 4, 0, Self::destroy_image),
         fixed(434, "AttachGpuAddressSpace", 4, 0, Self::nothing),
         real(435, "CalculateNativeImageSize", 68, 8, Self::image_size),
-        named(436, "Unknown436"),
-        named(461, "Unknown461"),
-        named(462, "Unknown462"),
-        named(463, "Unknown463"),
-        named(464, "Unknown464"),
-        named(465, "Unknown465"),
-        named(466, "Unknown466"),
-        named(467, "Unknown467"),
-        named(468, "Unknown468"),
-        named(493, "Unknown493"),
+        guess(436, "Unknown436", 0, ZEROS, Self::unknown),
+        guess(461, "Unknown461", 0, ZEROS, Self::unknown),
+        guess(462, "Unknown462", 0, ZEROS, Self::unknown),
+        guess(463, "Unknown463", 0, ZEROS, Self::unknown),
+        guess(464, "Unknown464", 0, ZEROS, Self::unknown),
+        guess(465, "Unknown465", 0, ZEROS, Self::unknown),
+        guess(466, "Unknown466", 0, ZEROS, Self::unknown),
+        guess(467, "Unknown467", 0, ZEROS, Self::unknown),
+        guess(468, "Unknown468", 0, ZEROS, Self::unknown),
+        guess(493, "Unknown493", 0, ZEROS, Self::unknown),
         fixed(494, "CheckPermission494", 0, 0, Self::nothing),
         guess(497, "OpenGpuSession", 8, 0, Self::processor),
-        named(601, "CameraInitialize (guessed)"),
-        named(602, "OpenCameraContext (guessed)"),
-        named(603, "Unknown603"),
-        named(612, "DestroyFeatureImagePool612"),
-        named(613, "Unknown613"),
-        named(614, "Unknown614"),
-        named(615, "CreateFeatureImagePool615"),
-        named(691, "CalculateFeatureImagePoolSize691"),
+        guess(601, "CameraInitialize (guessed)", 0, 0, Self::nothing),
+        guess(602, "OpenCameraContext (guessed)", 0, 0, Self::camera),
+        guess(603, "Unknown603", 0, ZEROS, Self::unknown),
+        real(612, "DestroyFeatureImagePool612", 4, 0, Self::destroy_image),
+        guess(613, "Unknown613", 0, ZEROS, Self::unknown),
+        guess(614, "Unknown614", 0, ZEROS, Self::unknown),
+        real(615, "CreateFeatureImagePool615", 72, 4, Self::create_image),
+        real(691, "CalculateFeatureImagePoolSize691", 68, 16, Self::requirements),
         fixed(801, "CheckPermission801", 0, 0, Self::nothing),
-        named(802, "Unknown802"),
-        named(803, "Unknown803"),
-        named(811, "CreateFeatureImagePool811"),
-        named(812, "DestroyFeatureImagePool812"),
-        named(813, "Unknown813"),
-        named(814, "Unknown814"),
-        named(861, "GetFeatureCpuImageDescriptor861"),
-        named(891, "CalculateFeatureImagePoolSize891"),
+        guess(802, "Unknown802", 0, ZEROS, Self::unknown),
+        guess(803, "Unknown803", 0, ZEROS, Self::unknown),
+        real(811, "CreateFeatureImagePool811", 72, 4, Self::create_image),
+        real(812, "DestroyFeatureImagePool812", 4, 0, Self::destroy_image),
+        guess(813, "Unknown813", 0, ZEROS, Self::unknown),
+        guess(814, "Unknown814", 0, ZEROS, Self::unknown),
+        real(861, "GetFeatureCpuImageDescriptor861", 4, 128, Self::describe_feature_image),
+        real(891, "CalculateFeatureImagePoolSize891", 68, 16, Self::requirements),
         guess(901, "VideoInitialize (guessed)", 0, 0, Self::nothing),
         guess(902, "OpenVideoDecoderSession (guessed)", 0, 0, Self::video),
         guess(903, "VideoFinalize (guessed)", 0, 0, Self::nothing),
@@ -532,36 +558,123 @@ impl Interface for GraphicsServer {
         real(991, "CalculateDecoderImagePoolBuffer", 68, 16, Self::video_image_size),
         guess(1001, "VideoInitialize2 (guessed)", 0, 0, Self::nothing),
         guess(1002, "OpenVideoDecoderSession2 (guessed)", 0, 0, Self::video),
-        named(1003, "Unknown1003"),
-        named(1011, "Unknown1011"),
-        named(1012, "Unknown1012"),
-        named(1091, "Unknown1091"),
+        guess(1003, "Unknown1003", 0, ZEROS, Self::unknown),
+        guess(1011, "Unknown1011", 0, ZEROS, Self::unknown),
+        guess(1012, "Unknown1012", 0, ZEROS, Self::unknown),
+        guess(1091, "Unknown1091", 0, ZEROS, Self::unknown),
         fixed(1101, "CheckPermission1101", 0, 0, Self::nothing),
         fixed(1102, "CheckPermission1102", 0, 0, Self::nothing),
         fixed(1111, "SetFeatureVersion", 4, 0, Self::nothing),
-        named(1112, "Unknown1112"),
-        named(1113, "Unknown1113"),
-        named(1121, "OpenGpuTimeSession"),
-        named(1201, "ChatInitialize (guessed)"),
-        named(1202, "OpenChatSession (guessed)"),
-        named(1203, "Unknown1203"),
-        named(1211, "CreateChatImagePool (guessed)"),
-        named(1212, "DestroyFeatureImagePool1212"),
-        named(1291, "CalculateChatImagePoolSize (guessed)"),
+        guess(1112, "Unknown1112", 0, ZEROS, Self::unknown),
+        guess(1113, "Unknown1113", 0, ZEROS, Self::unknown),
+        real(1121, "OpenGpuTimeSession", 0, 0, Self::gpu_time),
+        guess(1201, "ChatInitialize (guessed)", 0, 0, Self::nothing),
+        guess(1202, "OpenChatSession (guessed)", 0, 0, Self::chat),
+        guess(1203, "Unknown1203", 0, ZEROS, Self::unknown),
+        real(1211, "CreateChatImagePool (guessed)", 72, 4, Self::create_image),
+        real(1212, "DestroyFeatureImagePool1212", 4, 0, Self::destroy_image),
+        real(1291, "CalculateChatImagePoolSize (guessed)", 68, 16, Self::requirements),
         guess(1402, "OpenNvsrvSession", 0, 0, Self::driver),
         fixed(1501, "CheckPermission1501", 0, 0, Self::nothing),
         fixed(1502, "CheckPermission1502", 0, 0, Self::nothing),
         fixed(1503, "CheckPermission1503", 0, 0, Self::nothing),
         real(1510, "CalculateRequirements", 68, 16, Self::requirements),
         fixed(1601, "CheckPermission1601", 0, 0, Self::nothing),
-        named(1602, "Unknown1602"),
-        named(1603, "Unknown1603"),
-        named(1611, "CreateFeatureImagePool1611"),
-        named(1612, "DestroyFeatureImagePool1612"),
-        named(1691, "CalculateFeatureImagePoolSize1691"),
+        guess(1602, "Unknown1602", 0, ZEROS, Self::unknown),
+        guess(1603, "Unknown1603", 0, ZEROS, Self::unknown),
+        real(1611, "CreateFeatureImagePool1611", 72, 4, Self::create_image),
+        real(1612, "DestroyFeatureImagePool1612", 4, 0, Self::destroy_image),
+        real(1691, "CalculateFeatureImagePoolSize1691", 68, 16, Self::requirements),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         self.detach(kernel);
+    }
+}
+
+/// `nx2:gpu_time`, handed out by `gsv` 1121 (Lichii `INx2GpuTimeSession`).
+pub struct GpuTimeSession;
+
+impl GpuTimeSession {
+    fn handshake(&mut self, call: &mut Call<'_>) -> Answer {
+        Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
+    }
+    fn query_span(&mut self, _: &mut Call<'_>) -> Answer {
+        // IPC::ResultNotSupported (HIPC module 11, description 1).
+        Err(ResultCode::new(11, 1).into())
+    }
+}
+
+impl Interface for GpuTimeSession {
+    const NAME: &'static str = "nx2:gpu_time";
+    const TIPC: &'static [Command<Self>] = &[
+        real(0, "Handshake", 8, 8, Self::handshake),
+        fixed(11, "QueryApplicationGpuTimeSpan", 0, 0, Self::query_span),
+    ];
+}
+
+/// `nx2:camera`, handed out by `gsv` 602 (Lichii `INx2CameraSession`, speaks CMIF).
+#[derive(Default)]
+pub struct CameraSession {
+    event: Option<EventId>,
+}
+
+impl CameraSession {
+    fn open_camera(&mut self, call: &mut Call<'_>) -> Answer {
+        let _name: [u8; 16] = call.params().bytes(1)?;
+        Out::new().u64(0).reply()
+    }
+    fn camera_event(&mut self, call: &mut Call<'_>) -> Answer {
+        let _id = call.params().u64()?;
+        let ev = *self.event.get_or_insert_with(|| call.kernel.create_event());
+        event(ev)
+    }
+    fn check_preference(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+}
+
+impl Interface for CameraSession {
+    const NAME: &'static str = "nx2:camera";
+    const CMIF: &'static [Command<Self>] = &[
+        guess(3, "OpenCamera", 16, 8, Self::open_camera),
+        guess(21, "GetCameraEvent", 8, 0, Self::camera_event),
+        guess(29, "CheckImagePreference", 0, 0, Self::check_preference),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        if let Some(ev) = self.event.take() {
+            kernel.close_event(ev);
+        }
+    }
+}
+
+/// `nx2:chat:gsv`, handed out by `gsv` 1202 (Lichii `INx2ChatGsvSession`).
+#[derive(Default)]
+pub struct ChatGsvSession {
+    events: Events<u32>,
+}
+
+impl ChatGsvSession {
+    fn event_id(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().u32(0).reply()
+    }
+    fn get_event(&mut self, call: &mut Call<'_>) -> Answer {
+        let id = call.params().u32()?;
+        event(self.events.get(id, call.kernel).0)
+    }
+    fn open_virtual_display(&mut self, _: &mut Call<'_>) -> Answer {
+        done()
+    }
+}
+
+impl Interface for ChatGsvSession {
+    const NAME: &'static str = "nx2:chat:gsv";
+    const TIPC: &'static [Command<Self>] = &[
+        guess(1, "GetEventId (guessed)", 0, 4, Self::event_id),
+        guess(11, "GetEvent (guessed)", 4, 0, Self::get_event),
+        fixed(103, "OpenVirtualDisplay", 0, 0, Self::open_virtual_display),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        self.events.close(kernel);
     }
 }
 
@@ -734,8 +847,21 @@ mod tests {
         let _: Probe<DriverSession> = server.hands(kernel, 1402, &[]);
         server.gives(kernel, 201, &[], &[]);
         // Of images that are not there. The other tests of these are with the images.
-        for command in [112, 314, 315, 423, 426, 427, 428, 429, 430, 912, 961] {
+        for command in [
+            112, 311, 312, 314, 315, 321, 423, 426, 427, 428, 429, 430, 612, 615, 811, 812, 912,
+            961, 1211, 1212, 1611, 1612,
+        ] {
             server.fails(kernel, command, &[0; 72], codes::NOT_THERE);
+        }
+        for command in [361, 861] {
+            server.gives(kernel, command, &[0; 4], &[0; 128]);
+        }
+        for command in [
+            113, 120, 121, 122, 123, 124, 125, 131, 133, 187, 211, 212, 213, 214, 215, 303, 424,
+            425, 436, 461, 462, 463, 464, 465, 466, 467, 468, 493, 603, 613, 614, 802, 803, 813,
+            814, 1003, 1011, 1012, 1091, 1112, 1113, 1203, 1602, 1603,
+        ] {
+            server.gives(kernel, command, &[], &[0; ZEROS]);
         }
         server.fails(kernel, 114, &[0; 20], codes::BAD_SIZE);
         server.fails(kernel, 911, &[0; 72], codes::BAD_SIZE);
@@ -744,7 +870,9 @@ mod tests {
         // One pixel, in blocks of 128 rows.
         server.gives(kernel, 435, &[0; 68], &0x2000_u64.to_le_bytes());
         let sizes = [0x2000_u64, 0x2000].map(u64::to_le_bytes).concat();
-        server.gives(kernel, 1510, &[0; 68], &sizes);
+        for command in [391, 691, 891, 1291, 1510, 1691] {
+            server.gives(kernel, command, &[0; 68], &sizes);
+        }
         server.gives(kernel, 115, b"features", b"features");
         for command in PERMISSIONS {
             server.gives(kernel, command, &[], &[]);
@@ -756,6 +884,24 @@ mod tests {
         server.gives(kernel, 126, &[], &[0; 4]);
         server.gives(kernel, 1111, &[1, 0, 0, 0], &[]);
         let _: Probe<SyncpointSession> = server.hands(kernel, 202, &[]);
+        let mut gpu_time: Probe<GpuTimeSession> = server.hands(kernel, 1121, &[]).tipc();
+        gpu_time.gives(kernel, 0, b"gputime!", b"gputime!");
+        gpu_time.fails(kernel, 11, &[], ResultCode::new(11, 1));
+        gpu_time.all_tried(kernel);
+        server.gives(kernel, 601, &[], &[]);
+        let mut cam: Probe<CameraSession> = server.hands(kernel, 602, &[]);
+        cam.gives(kernel, 3, &[0; 16], &[0; 8]);
+        cam.event(kernel, 21, &[0; 8]);
+        cam.gives(kernel, 29, &[], &[]);
+        cam.session.close(kernel);
+        cam.all_tried(kernel);
+        server.gives(kernel, 1201, &[], &[]);
+        let mut chat: Probe<ChatGsvSession> = server.hands(kernel, 1202, &[]).tipc();
+        chat.gives(kernel, 1, &[], &[0; 4]);
+        chat.event(kernel, 11, &[0; 4]);
+        chat.gives(kernel, 103, &[], &[]);
+        chat.session.close(kernel);
+        chat.all_tried(kernel);
         for (first, open) in [(901, 902), (1001, 1002), (903, 905), (903, 906)] {
             server.gives(kernel, first, &[], &[]);
             let _: Probe<VideoServer> = server.hands(kernel, open, &[]);

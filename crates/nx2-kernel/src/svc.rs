@@ -78,9 +78,12 @@ pub const fn name(number: u16) -> Option<&'static str> {
         0x50 => "CreateSharedMemory",
         0x51 => "MapTransferMemory",
         0x52 => "UnmapTransferMemory",
+        0x6f => "GetSystemInfo",
         0x73 => "SetProcessMemoryPermission",
+        0x76 => "QueryProcessMemory",
         0x77 => "MapProcessCodeMemory",
         0x78 => "UnmapProcessCodeMemory",
+        0x7f => "CallSecureMonitor",
         0x80 => "SetGpuMemoryAttribute",
         _ => return None,
     })
@@ -140,7 +143,8 @@ impl Machine {
                 context.x[0] = error.0.into();
                 // The outputs that a call would have had are cleared.
                 let outputs = match number {
-                    0x01 | 0x06 | 0x08 | 0x0c | 0x15 | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 => 1,
+                    0x01 | 0x06 | 0x08 | 0x0c | 0x15 | 0x18 | 0x1f | 0x24 | 0x25 | 0x29 | 0x30
+                    | 0x31 | 0x37 | 0x4b | 0x50 | 0x6f | 0x76 => 1,
                     0x0e | 0x45 => 2,
                     _ => 0,
                 };
@@ -245,6 +249,13 @@ impl Machine {
             0x25 => one(self.process.thread(word(1), id).map(|id| self.threads.get(id).number)),
             0x26 => done(self.break_(x)),
             0x27 => done(self.debug_string(VAddr(x[0]), x[1])),
+            0x28 => {
+                let code = word(0);
+                if code != 0 {
+                    self.stop(Stopped::Crashed(format!("ReturnFromException ({code:#x})")));
+                }
+                None
+            }
             0x29 => {
                 match self.process.info(&self.threads, (word(1), word(2), x[3]), (id, core, now)) {
                     Some(result) => one(result),
@@ -258,6 +269,10 @@ impl Machine {
             0x2a | 0x2b => done(Ok(())),
             0x2c => done(memory.set_physical(VAddr(x[0]), x[1], true)),
             0x2d => done(memory.set_physical(VAddr(x[0]), x[1], false)),
+            0x30 => one(self.resource_limit_limit(word(1), word(2))),
+            0x31 => one(self.resource_limit_current(word(1), word(2))),
+            0x32 => self.set_thread_activity(caller, word(0), word(1)),
+            0x33 => done(self.get_thread_context3(VAddr(x[0]), word(1), id)),
             0x34 => {
                 let what = (VAddr(x[0]), word(1), x[2]);
                 self.wait_for_address(caller, what, x[3] as i64).transpose()
@@ -270,10 +285,21 @@ impl Machine {
                 self.end_pin(core, id);
                 None
             }
+            0x37 => one(self.resource_limit_peak(word(1), word(2))),
             0x45 => {
                 let pair = self.create_event_pair();
                 Some(pair.map(|(signals, waits)| vec![0, signals.into(), waits.into()]))
             }
+            0x4b => one(self.create_code_memory(VAddr(x[1]), x[2]).map(u64::from)),
+            0x4c => done(self.control_code_memory(word(0), word(1), VAddr(x[2]), x[3], word(4))),
+            0x50 => one(self.create_shared(x[1], word(2), word(3)).map(u64::from)),
+            0x51 => done(self.map_transfer(word(0), VAddr(x[1]), x[2], Some(word(3)))),
+            0x52 => done(self.map_transfer(word(0), VAddr(x[1]), x[2], None)),
+            0x6f => one(self.system_info(word(1), word(2), x[3])),
+            0x73 => done(self.set_process_memory_permission(word(0), VAddr(x[1]), x[2], word(3))),
+            0x76 => one(self.query_process_memory(VAddr(x[0]), word(2), VAddr(x[3]))),
+            0x77 => done(self.map_process_code_memory(word(0), VAddr(x[1]), VAddr(x[2]), x[3])),
+            0x78 => done(self.unmap_process_code_memory(word(0), VAddr(x[1]), VAddr(x[2]), x[3])),
             0x80 => done(memory.set_attribute(VAddr(x[0]), x[1], word(2), word(3), attribute::GPU)),
             _ => {
                 let name = name(number).unwrap_or("no name is known");
@@ -402,6 +428,149 @@ impl Machine {
         self.process.memory.space.copy_out(at, &mut text).map_err(|_| INVALID_CURRENT_MEMORY)?;
         self.log(&format!("the game says: {}", String::from_utf8_lossy(&text).trim_end()));
         Ok(())
+    }
+
+    fn resource_limit_limit(&self, handle: u32, which: u32) -> Result<u64> {
+        check(self.process.handles.get(handle) == Some(Target::Limits), INVALID_HANDLE)?;
+        match which {
+            0 => Ok(crate::memory::APPLICATION_POOL),
+            1 => Ok(crate::process::MOST_THREADS as u64),
+            2 => Ok(700),
+            3 => Ok(200),
+            4 => Ok(900),
+            _ => Err(INVALID_ENUM_VALUE),
+        }
+    }
+
+    fn resource_limit_current(&mut self, handle: u32, which: u32) -> Result<u64> {
+        check(self.process.handles.get(handle) == Some(Target::Limits), INVALID_HANDLE)?;
+        let current = match which {
+            0 => self.process.memory.usage.total(),
+            1 => self.threads.alive() as u64,
+            2 => self.events.user_count() as u64,
+            3 => self.memories.transfer_count() as u64,
+            4 => self.sessions.client_count() as u64,
+            _ => return Err(INVALID_ENUM_VALUE),
+        };
+        let peak = &mut self.process.peaks[which as usize];
+        *peak = (*peak).max(current);
+        Ok(current)
+    }
+
+    fn resource_limit_peak(&mut self, handle: u32, which: u32) -> Result<u64> {
+        let current = self.resource_limit_current(handle, which)?;
+        Ok(self.process.peaks[which as usize].max(current))
+    }
+
+    fn set_thread_activity(
+        &mut self,
+        caller: Caller,
+        handle: u32,
+        activity: u32,
+    ) -> Option<Values> {
+        let pause = match activity {
+            0 => false,
+            1 => true,
+            _ => return Some(Err(INVALID_ENUM_VALUE)),
+        };
+        let id = match self.process.thread(handle, caller.id) {
+            Ok(id) => id,
+            Err(err) => return Some(Err(err)),
+        };
+        if id == caller.id {
+            return Some(Err(BUSY));
+        }
+        match self.threads.set_activity(id, pause) {
+            Ok(true) => {
+                // Target thread is still checked out on another core: park caller until it returns.
+                self.threads.wait(caller.core, caller.now, On::Pause(id), None);
+                None
+            }
+            Ok(false) => Some(Ok(vec![0])),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn get_thread_context3(&self, out: VAddr, handle: u32, current: ThreadId) -> Result<()> {
+        let id = self.process.thread(handle, current)?;
+        check(id != current, BUSY)?;
+        let thread = self.threads.get(id);
+        check(thread.paused, INVALID_STATE)?;
+        let ctx = thread.context.as_ref().ok_or(INVALID_STATE)?;
+        let mut raw = [0u8; 0x320];
+        for (i, &reg) in ctx.x.iter().enumerate() {
+            raw[i * 8..i * 8 + 8].copy_from_slice(&reg.to_le_bytes());
+        }
+        raw[0xf8..0x100].copy_from_slice(&ctx.sp.to_le_bytes());
+        raw[0x100..0x108].copy_from_slice(&ctx.pc.to_le_bytes());
+        raw[0x108..0x10c].copy_from_slice(&ctx.nzcv.to_le_bytes());
+        for (i, &vec) in ctx.v.iter().enumerate() {
+            raw[0x110 + i * 16..0x120 + i * 16].copy_from_slice(&vec.to_le_bytes());
+        }
+        raw[0x310..0x314].copy_from_slice(&ctx.fpcr.to_le_bytes());
+        raw[0x314..0x318].copy_from_slice(&ctx.fpsr.to_le_bytes());
+        raw[0x318..0x320].copy_from_slice(&ctx.tpidr_el0.to_le_bytes());
+        self.process.memory.space.copy_in(out, &raw).map_err(|_| INVALID_POINTER)
+    }
+
+    fn system_info(&self, kind: u32, handle: u32, sub: u64) -> Result<u64> {
+        check(kind <= 2, INVALID_ENUM_VALUE)?;
+        check(handle == 0, INVALID_HANDLE)?;
+        match kind {
+            0 => {
+                check(sub <= 3, INVALID_COMBINATION)?;
+                Ok(if sub == 0 { crate::memory::TOTAL_APPLICATION_POOL } else { 0 })
+            }
+            1 => {
+                check(sub <= 3, INVALID_COMBINATION)?;
+                Ok(if sub == 0 { self.process.memory.usage.total() } else { 0 })
+            }
+            2 => match sub {
+                0 => Ok(1),
+                1 => Ok(8),
+                _ => Err(INVALID_COMBINATION),
+            },
+            _ => Err(INVALID_ENUM_VALUE),
+        }
+    }
+
+    fn set_process_memory_permission(
+        &mut self,
+        handle: u32,
+        at: VAddr,
+        size: u64,
+        permission: u32,
+    ) -> Result<()> {
+        self.process.is_process(handle)?;
+        self.process.memory.set_process_permission(at, size, permission)
+    }
+
+    fn query_process_memory(&self, out: VAddr, handle: u32, at: VAddr) -> Result<u64> {
+        self.process.is_process(handle)?;
+        let info = self.process.memory.query(at);
+        self.process.memory.space.write(out, info).map(|()| 0).map_err(|_| INVALID_POINTER)
+    }
+
+    fn map_process_code_memory(
+        &mut self,
+        handle: u32,
+        dst: VAddr,
+        src: VAddr,
+        size: u64,
+    ) -> Result<()> {
+        self.process.is_process(handle)?;
+        self.process.memory.map_process_code(dst, src, size)
+    }
+
+    fn unmap_process_code_memory(
+        &mut self,
+        handle: u32,
+        dst: VAddr,
+        src: VAddr,
+        size: u64,
+    ) -> Result<()> {
+        self.process.is_process(handle)?;
+        self.process.memory.unmap_process_code(dst, src, size)
     }
 }
 

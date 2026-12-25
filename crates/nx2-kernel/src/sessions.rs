@@ -7,8 +7,8 @@ use nx2_types::{Id, ResultCode, Table, VAddr};
 
 use crate::handles::{CURRENT_PROCESS, Target};
 use crate::ipc::{
-    EventId, Give, KernelCalls, MemoryId, Object, Outcome, Protocol, Reply, Request, Services,
-    Session, Signal,
+    Buffer, Direction, EventId, Give, KernelCalls, MemoryId, Object, Outcome, Protocol, Reply,
+    Request, Services, Session, Signal,
 };
 use crate::machine::Machine;
 use crate::message::{self, Answer, Kind, Message};
@@ -43,6 +43,13 @@ pub struct Sessions {
     workers: Workers,
     /// What the threads wait for that asked for something long.
     late: HashMap<ThreadId, Waiting>,
+}
+
+impl Sessions {
+    /// How many client sessions are currently open.
+    pub fn client_count(&self) -> usize {
+        self.clients.iter().filter(|(_, client)| client.0.is_some()).count()
+    }
 }
 
 /// A request that is answered later.
@@ -196,10 +203,18 @@ impl Machine {
         space
             .copy_out(at, bytemuck::cast_slice_mut(&mut words))
             .map_err(|_| INVALID_CURRENT_MEMORY)?;
-        let Some(message) = message::read(&words, domain) else {
+        let Some(mut message) = message::read(&words, domain) else {
             self.unknown(format!("message with the words {:x?}", &words[..4]));
             return Err(INVALID_COMBINATION);
         };
+        if let Some((offset, len)) = message.inline_receive {
+            message.buffers.push(Buffer {
+                address: at.add(offset as u64),
+                size: len as u64,
+                direction: Direction::Out,
+                pointer: true,
+            });
+        }
         let answer = match message.kind {
             Kind::Close => {
                 self.close_client(client);
@@ -245,6 +260,28 @@ impl Machine {
                 }
                 // Its one object has the number 1.
                 data(&1u32.to_le_bytes())
+            }
+            1 => {
+                // ConvertDomainToSession / CopyFromCurrentDomain: take an object out of the domain into its own session.
+                let object_id = message
+                    .data
+                    .get(..4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .unwrap_or(1);
+                let place = (object_id as usize).wrapping_sub(1);
+                let extracted = self
+                    .sessions
+                    .connections
+                    .get_mut(id)
+                    .and_then(|c| c.objects.get_mut(place))
+                    .and_then(Option::take);
+                match extracted {
+                    Some(session) => match self.open(session) {
+                        Ok(handle) => Answer { moved: vec![handle], ..Answer::default() },
+                        Err(error) => Answer { result: error.0, ..Answer::default() },
+                    },
+                    None => Answer { result: NO_OBJECT.0, ..Answer::default() },
+                }
             }
             2 | 4 => match self.open_client(id) {
                 Ok(handle) => Answer { moved: vec![handle], ..Answer::default() },
@@ -465,5 +502,56 @@ impl KernelCalls for Machine {
     }
     fn exit_process(&mut self) {
         self.stop(Stopped::Exited);
+    }
+    fn map_code_memory(
+        &mut self,
+        src: VAddr,
+        size: u64,
+        bss: Option<(VAddr, u64)>,
+    ) -> std::result::Result<VAddr, ResultCode> {
+        let total = size.checked_add(bss.map_or(0, |(_, s)| s)).ok_or(INVALID_SIZE)?;
+        let base = self.process.memory.place_aslr(total)?;
+        self.process.memory.map_process_code(base, src, size)?;
+        if let Some((bss_src, bss_size)) = bss
+            && bss_size > 0
+            && let Err(err) =
+                self.process.memory.map_process_code(base.add(size), bss_src, bss_size)
+        {
+            let _ = self.process.memory.unmap_process_code(base, src, size);
+            return Err(err);
+        }
+        Ok(base)
+    }
+    fn protect_code_memory(
+        &mut self,
+        base: VAddr,
+        rx_size: u64,
+        ro_size: u64,
+        rw_size: u64,
+    ) -> std::result::Result<(), ResultCode> {
+        if rx_size > 0 {
+            self.process.memory.set_process_permission(base, rx_size, 5)?;
+        }
+        if ro_size > 0 {
+            self.process.memory.set_process_permission(base.add(rx_size), ro_size, 1)?;
+        }
+        if rw_size > 0 {
+            self.process.memory.set_process_permission(base.add(rx_size + ro_size), rw_size, 3)?;
+        }
+        Ok(())
+    }
+    fn unmap_code_memory(
+        &mut self,
+        base: VAddr,
+        src: VAddr,
+        size: u64,
+        bss: Option<(VAddr, u64)>,
+    ) -> std::result::Result<(), ResultCode> {
+        if let Some((bss_src, bss_size)) = bss
+            && bss_size > 0
+        {
+            self.process.memory.unmap_process_code(base.add(size), bss_src, bss_size)?;
+        }
+        self.process.memory.unmap_process_code(base, src, size)
     }
 }

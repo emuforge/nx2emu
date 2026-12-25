@@ -29,6 +29,7 @@ pub const INVALID_ENUM_VALUE: ResultCode = kernel(120);
 pub const NOT_FOUND: ResultCode = kernel(121);
 pub const SESSION_CLOSED: ResultCode = kernel(123);
 pub const INVALID_STATE: ResultCode = kernel(125);
+pub const BUSY: ResultCode = kernel(126);
 pub const LIMIT_REACHED: ResultCode = kernel(132);
 
 /// `Err(error)` unless `good`.

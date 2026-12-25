@@ -40,6 +40,7 @@ impl Machine {
             }
             On::Address(address) => format!("waits for the address {address:#x}"),
             On::Answer(_) => "waits for a service".into(),
+            On::Pause(target) => format!("waits for t{} to pause", number(*target)),
             On::Objects(all) => {
                 let name = |object: &Waitable| match object {
                     Waitable::Event(event) => self.events.describe(*event),

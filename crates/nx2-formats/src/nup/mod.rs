@@ -438,10 +438,57 @@ impl Archive {
         Ok(files)
     }
 
+    /// Sibling programs' RomFS trees indexed by program offset (1..=255), matching Lichii `loader/nup.cpp`.
+    fn sibling_romfs(&self, program: &Program) -> Result<BTreeMap<u8, FileTree>> {
+        let app_base = application(program.id);
+        let switch1_base = first_switch(app_base);
+        let own_base = self
+            .of_kind(BASE)
+            .find(|&i| i == program.package)
+            .or_else(|| self.of_kind(BASE).find(|&i| self.packages[i].id == program.id))
+            .or_else(|| self.of_kind(BASE).next());
+        let mut siblings = BTreeMap::new();
+        for i in self.of_kind(BASE) {
+            if i == program.package || Some(i) == own_base {
+                continue;
+            }
+            let pkg = &self.packages[i];
+            let pkg_base = application(pkg.id);
+            if pkg_base != app_base && pkg_base != switch1_base {
+                continue;
+            }
+            let offset = pkg.id.saturating_sub(pkg_base);
+            if offset == 0 || offset > 0xff {
+                continue;
+            }
+            let index = offset as u8;
+            if siblings.contains_key(&index) {
+                continue;
+            }
+            let mapped_id = app_base.wrapping_add(offset);
+            let mut files = self.tree(pkg.romfs)?;
+            let sibling_update = self
+                .of_kind(UPDATE)
+                .filter(|&u| {
+                    u != program.package
+                        && (self.packages[u].id == pkg.id || self.packages[u].id == mapped_id)
+                })
+                .max_by_key(|&u| self.packages[u].version);
+            if let Some(u) = sibling_update {
+                files.0.extend(self.tree(self.packages[u].romfs)?.0);
+            }
+            if !files.0.is_empty() {
+                siblings.insert(index, files);
+            }
+        }
+        Ok(siblings)
+    }
+
     /// The game with the newest update that the container holds.
     pub fn title(self) -> Result<Title> {
         let program = self.choose()?;
         let romfs = self.romfs(&program)?;
+        let program_romfs = self.sibling_romfs(&program)?;
         let package = &self.packages[program.package];
         let base = self.of_kind(BASE).next().map(|i| &self.packages[i]);
         // The started package's control data counts first, and the game's names and icons.
@@ -466,6 +513,7 @@ impl Archive {
             display_version: package.meta.display_version(package.version),
             exefs: program.exefs,
             romfs,
+            program_romfs,
             control: FileTree(control),
         })
     }

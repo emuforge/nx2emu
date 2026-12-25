@@ -183,6 +183,7 @@ impl AddressSpace {
     /// The mapping that `at` is in, as far as it goes on without a break, from `at`'s page.
     #[must_use]
     pub fn region(&self, at: VAddr) -> Option<Region> {
+        let at = untag(at);
         let extents = self.0.extents.read().expect("no panic under the lock");
         let page = at.page_index();
         let (&first, extent) = extents.range(..=page).next_back()?;
@@ -205,6 +206,7 @@ impl AddressSpace {
     /// Where `at` is in main memory, whatever is allowed there.
     #[must_use]
     pub fn translate(&self, at: VAddr) -> Option<PAddr> {
+        let at = untag(at);
         let entry = self.0.table.get(at.page_index() as usize)?.load(Ordering::Acquire);
         (entry != 0).then(|| PAddr(entry & !(PAGE_SIZE - 1) | at.page_offset()))
     }
@@ -402,11 +404,12 @@ impl AddressSpace {
             FaultKind::Execute => EXECUTE,
             FaultKind::Write | FaultKind::Unaligned => WRITE,
         };
-        match self.0.table.get(address.page_index() as usize) {
+        let untagged = untag(address);
+        match self.0.table.get(untagged.page_index() as usize) {
             Some(slot) => {
                 let entry = slot.load(Ordering::Acquire);
                 if entry & needed != 0 {
-                    return Ok(PAddr(entry & !(PAGE_SIZE - 1) | address.page_offset()));
+                    return Ok(PAddr(entry & !(PAGE_SIZE - 1) | untagged.page_offset()));
                 }
                 Err(Fault { address, kind })
             }
@@ -431,6 +434,12 @@ impl AddressSpace {
         }
         Ok(())
     }
+}
+
+/// Strips the ARMv8 top byte (bits 63:56) for EL0 Top-Byte Ignore (TBI0).
+#[inline(always)]
+fn untag(at: VAddr) -> VAddr {
+    VAddr(at.0 & (u64::MAX >> 8))
 }
 
 #[inline(always)]

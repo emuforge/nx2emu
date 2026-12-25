@@ -21,6 +21,16 @@ impl State {
     pub const THREAD_LOCAL: Self = Self(0x0400_000c);
     /// Shared memory of a service.
     pub const SHARED: Self = Self(0x0440_2006);
+    /// Dynamically mapped code (e.g. NRO via `MapProcessCodeMemory`).
+    pub const ALIAS_CODE: Self = Self(0x04dc_7e0e);
+    /// Writable dynamically mapped code data.
+    pub const ALIAS_CODE_DATA: Self = Self(0x0ffe_bd0f);
+    /// Transfer memory mapped by `MapTransferMemory`.
+    pub const TRANSFERRED: Self = Self(0x05c0_200f);
+    /// Code memory mapped by `ControlCodeMemory(Map)`.
+    pub const CODE_OUT: Self = Self(0x0040_0013);
+    /// Generated code memory mapped by `ControlCodeMemory(MapToOwner)`.
+    pub const GENERATED_CODE: Self = Self(0x04dc_7e14);
     /// What is behind the end of the address space.
     pub const INACCESSIBLE: Self = Self(0x10);
 

@@ -83,14 +83,23 @@ mod tests {
             assert_eq!(reply.sessions[0].name(), "set");
             assert!(reply.data.is_empty());
             sm.fails(kernel, 1, &[0; 8], INVALID_NAME);
-            sm.fails(kernel, 1, b"nothing!", ResultCode::new(21, 7));
+            // Unknown services are auto-stubbed in normal mode (Lichii `sm.cpp`).
+            let stub = sm.call(kernel, 1, b"nothing!");
+            assert_eq!(stub.result, ResultCode::SUCCESS);
+            assert_eq!(stub.sessions[0].name(), "nx2:nothing!");
             sm.fails(kernel, 1, b"bsd:s\0\0\0", ResultCode::new(21, 8));
             sm.all_tried(kernel);
         }
+        // Strict mode still refuses unknown services with NOT_REGISTERED.
+        let strict_journal = crate::Journal::new(true);
+        let mut strict_sm: Probe<ServiceManager> =
+            Probe::over(crate::framework::open(manager(), &strict_journal), strict_journal);
+        strict_sm.gives(kernel, 0, &[], &[]);
+        strict_sm.fails(kernel, 1, b"nothing!", ResultCode::new(21, 7));
     }
 
     #[test]
-    fn a_service_that_is_not_written_opens_and_answers_with_an_error() {
+    fn a_service_that_is_not_written_opens_and_auto_stubs() {
         let kernel = &mut FakeKernel::new();
         let mut sm = Probe::new(manager());
         sm.gives(kernel, 0, &[], &[]);
@@ -110,7 +119,9 @@ mod tests {
             let nx2_kernel::ipc::Outcome::Reply(reply) = session.request(&request, kernel) else {
                 panic!("it waits")
             };
-            assert_eq!(reply.result, crate::framework::results::UNKNOWN_COMMAND);
+            assert_eq!(reply.result, ResultCode::SUCCESS);
+            assert_eq!(reply.data.len(), crate::framework::STUB_ZEROED_BYTES);
+            assert!(reply.data.iter().all(|&b| b == 0));
         }
         let lines = sm.journal.take_lines();
         assert_eq!(

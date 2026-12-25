@@ -396,6 +396,7 @@ impl Archive {
             display_version: or_empty(&snapshot.display_version),
             exefs,
             romfs,
+            program_romfs: BTreeMap::new(),
             control,
         })
     }

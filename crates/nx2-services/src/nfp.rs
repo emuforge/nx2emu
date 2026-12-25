@@ -15,9 +15,7 @@ impl NfpUser {
 
 impl Interface for NfpUser {
     const NAME: &'static str = "nfp:user";
-    const CMIF: &'static [Command<Self>] = &[
-        real(0, "CreateUserInterface", 0, 0, Self::open),
-    ];
+    const CMIF: &'static [Command<Self>] = &[real(0, "CreateUserInterface", 0, 0, Self::open)];
 }
 
 /// `NFP:IUser`.

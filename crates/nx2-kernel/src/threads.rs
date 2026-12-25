@@ -36,6 +36,8 @@ pub enum State {
     Running,
     /// Until what its [`On`] says, or until its deadline.
     Waiting,
+    /// Paused by `SetThreadActivity`.
+    Paused,
     /// It has ended.
     Exited,
 }
@@ -55,6 +57,8 @@ pub enum On {
     Objects(Vec<Waitable>),
     /// An event that a service needs before it can answer. The thread makes its call again then.
     Answer(EventId),
+    /// Another thread to return from its core and park after `SetThreadActivity(Paused)`.
+    Pause(ThreadId),
 }
 
 /// What `WaitSynchronization` waits for.
@@ -94,6 +98,8 @@ pub struct Thread {
     waiters: Vec<ThreadId>,
     /// Its next wait for objects ends at once.
     pub cancelled: bool,
+    /// Paused by `SetThreadActivity`.
+    pub paused: bool,
     /// The core that it is on, or that it waits for.
     pub core: usize,
     /// The core that it was made for, or -1 for any.
@@ -195,6 +201,7 @@ impl Threads {
             deadline: None,
             waiters: Vec::new(),
             cancelled: false,
+            paused: false,
             core,
             ideal: core as i32,
             cores: 1 << core,
@@ -310,7 +317,7 @@ impl Threads {
         let priority = thread.priority;
         let list = Self::list(&on);
         let owner = if let On::Lock { owner, .. } = on { Some(owner) } else { None };
-        let any = matches!(on, On::Objects(_) | On::Answer(_));
+        let any = matches!(on, On::Objects(_) | On::Answer(_) | On::Pause(_));
         thread.on = Some(on);
         if let Some((list, at)) = list {
             self.lists.insert((list, at, priority, order), id);
@@ -337,7 +344,9 @@ impl Threads {
                 self.get_mut(owner).waiters.retain(|&waiter| waiter != id);
                 self.inherit(owner);
             }
-            On::Objects(_) | On::Answer(_) => self.waiting.retain(|&waiter| waiter != id),
+            On::Objects(_) | On::Answer(_) | On::Pause(_) => {
+                self.waiting.retain(|&waiter| waiter != id)
+            }
             _ => {}
         }
         Some(on)
@@ -354,7 +363,61 @@ impl Threads {
         if let Some(deadline) = deadline {
             self.deadlines.remove(&deadline);
         }
-        self.make_ready(id, false);
+        if self.get(id).paused {
+            self.get_mut(id).state = State::Paused;
+        } else {
+            self.make_ready(id, false);
+        }
+    }
+
+    /// Ends the waits of any threads waiting for `target` to park after `SetThreadActivity(Paused)`.
+    pub fn wake_pause_waiters(&mut self, target: ThreadId) {
+        let waiters: Vec<ThreadId> = self
+            .waiting
+            .iter()
+            .copied()
+            .filter(|&id| matches!(self.get(id).on, Some(On::Pause(t)) if t == target))
+            .collect();
+        for waiter in waiters {
+            self.finish(waiter, &[0]);
+        }
+    }
+
+    /// Pauses or resumes a thread (`SetThreadActivity`). Returns `true` when the target is still on
+    /// another core and the caller must wait until it parks.
+    pub fn set_activity(&mut self, id: ThreadId, pause: bool) -> crate::results::Result<bool> {
+        let state = self.get(id).state;
+        if matches!(state, State::Created | State::Exited) {
+            return Err(crate::results::INVALID_STATE);
+        }
+        if pause {
+            let still_running = self.get(id).context.is_none();
+            if self.get(id).paused {
+                return Ok(still_running);
+            }
+            self.get_mut(id).paused = true;
+            match state {
+                State::Ready => {
+                    self.leave_queue(id);
+                    self.get_mut(id).state = State::Paused;
+                }
+                State::Running => {
+                    let core = self.get(id).core;
+                    self.halts[core].request();
+                }
+                State::Waiting | State::Paused | State::Created | State::Exited => {}
+            }
+            return Ok(still_running);
+        } else {
+            if !self.get(id).paused {
+                return Ok(false);
+            }
+            self.get_mut(id).paused = false;
+            if state == State::Paused {
+                self.make_ready(id, false);
+            }
+        }
+        Ok(false)
     }
 
     /// Lets a waiting thread wait for a lock in place of what it waited for. Its deadline stays.
@@ -580,18 +643,24 @@ impl Threads {
     pub fn schedule(&mut self, core: usize, now: u64) -> Option<ThreadId> {
         self.end_waits(now);
         if let Some(id) = self.running[core] {
-            match self.replaced(core, id, now) {
-                Next::Stays => return Some(id),
-                Next::Waits { first } => {
-                    self.leave_core(core, now);
-                    self.make_ready(id, first);
-                }
-                Next::Moves => {
-                    self.leave_core(core, now);
-                    let thread = self.get_mut(id);
-                    let last = thread.cores.ilog2() as usize;
-                    thread.core = usize::try_from(thread.ideal).unwrap_or(last);
-                    self.make_ready(id, false);
+            if self.get(id).paused {
+                self.leave_core(core, now);
+                self.get_mut(id).state = State::Paused;
+                self.wake_pause_waiters(id);
+            } else {
+                match self.replaced(core, id, now) {
+                    Next::Stays => return Some(id),
+                    Next::Waits { first } => {
+                        self.leave_core(core, now);
+                        self.make_ready(id, first);
+                    }
+                    Next::Moves => {
+                        self.leave_core(core, now);
+                        let thread = self.get_mut(id);
+                        let last = thread.cores.ilog2() as usize;
+                        thread.core = usize::try_from(thread.ideal).unwrap_or(last);
+                        self.make_ready(id, false);
+                    }
                 }
             }
         }

@@ -3,7 +3,9 @@
 use nx2_kernel::ipc::{Give, KernelCalls, Reply};
 use nx2_types::ResultCode;
 
-use crate::framework::{Answer, Call, Command, Events, Interface, Out, done, fixed, guess, named, real};
+use crate::framework::{
+    Answer, Call, Command, Events, Interface, Out, done, fixed, guess, named, real,
+};
 
 const PENDING: ResultCode = ResultCode::new(110, 111);
 const DISABLED: ResultCode = ResultCode::new(110, 1111);

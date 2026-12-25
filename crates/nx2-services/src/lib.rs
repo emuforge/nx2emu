@@ -5,6 +5,7 @@
 //! error.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use nx2_formats::{File, FileTree};
@@ -41,8 +42,10 @@ mod opus;
 #[cfg(test)]
 mod page;
 mod pctl;
+mod pl;
 mod ports;
 mod prepo;
+mod ro;
 mod saves;
 mod set;
 mod sm;
@@ -153,6 +156,7 @@ pub struct Console {
     applet: Applet,
     pads: hid::Pads,
     display: Arc<Display>,
+    siblings: Arc<Mutex<BTreeMap<u8, (FileTree, File)>>>,
     #[cfg(test)]
     shared: am::Shared,
 }
@@ -170,11 +174,13 @@ impl Console {
         let control = control::Control::read(&config.control);
         let applet = Applet::new(profile.docked, am::launch_user(profile.user));
         let ports = ports::Ports::default();
+        let siblings = Arc::new(Mutex::new(BTreeMap::new()));
         let files = fsp::Files {
             saves: Arc::new(Mutex::new(saves::Saves::new(config.saves, config.program_id))),
             control: control.clone(),
             tree: config.romfs,
             image: config.romfs_image,
+            siblings: siblings.clone(),
             systems: fsp::Systems::default(),
         };
         let graphics = graphics::Graphics::new(config.gpu, applet.clone());
@@ -182,6 +188,7 @@ impl Console {
         display.set(profile.display);
         let pads = hid::Pads::new(true);
         let controllers = pads.clone();
+        let sysmix = auddmg::SysmixState::new(config.sound.clone());
         let sound = sound::Sound::new(true, config.sound);
         let applets = applets::Applets::new(applet.clone(), pads.clone(), profile.user);
         let shared =
@@ -197,13 +204,24 @@ impl Console {
         ports
             .register("audren:u", move |_| sound::RendererManager(sound.clone()))
             .expect("each name is registered once");
-        let sysmix = auddmg::SysmixState::new();
         let sysmix_dm = sysmix.clone();
         ports
             .register("auddmg:u", move |_| auddmg::AudioDeviceManager(sysmix_dm.clone()))
             .expect("each name is registered once");
         ports
             .register("audsmx:u", move |_| auddmg::SoundMixer(sysmix.clone()))
+            .expect("each name is registered once");
+        let fonts = pl::SharedFonts::new();
+        ports
+            .register("pl:u", move |_| pl::PlatformServiceManager(fonts.clone()))
+            .expect("each name is registered once");
+        let ro_state = ro::RoState::new();
+        let ro_state_1 = ro_state.clone();
+        ports
+            .register("ldr:ro", move |_| ro::RoService::new("ldr:ro", ro_state.clone()))
+            .expect("each name is registered once");
+        ports
+            .register("ro:1", move |_| ro::RoService::new("ro:1", ro_state_1.clone()))
             .expect("each name is registered once");
         ports.register("hwopus", |_| opus::OpusDecoders).expect("each name is registered once");
         Self {
@@ -212,8 +230,22 @@ impl Console {
             applet,
             pads,
             display,
+            siblings,
             #[cfg(test)]
             shared,
+        }
+    }
+
+    /// Registers sibling program RomFS trees (by program index `1..=255`) for `fsp-srv`
+    /// `OpenDataFileSystemByProgramIndex` / `OpenDataStorageWithProgramIndex`.
+    pub fn set_sibling_romfs(&self, programs: BTreeMap<u8, FileTree>) {
+        let mut map = saves::lock(&self.siblings);
+        map.clear();
+        for (index, tree) in programs {
+            if index != 0 {
+                let image = nx2_formats::romfs_image(&tree);
+                map.insert(index, (tree, image));
+            }
         }
     }
 
@@ -374,7 +406,8 @@ mod tests {
                 };
                 match session.request(&request, kernel) {
                     Outcome::Reply(reply) if !strict => {
-                        assert_eq!(reply.result, framework::results::UNKNOWN_COMMAND);
+                        assert_eq!(reply.result, ResultCode::SUCCESS);
+                        assert_eq!(reply.data.len(), framework::STUB_ZEROED_BYTES);
                     }
                     Outcome::Stop(why) if strict => assert!(why.ends_with("is not answered")),
                     _ => panic!("strict: {strict}"),

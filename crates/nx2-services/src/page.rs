@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
-    acc, am, aoc, apm, applets, display, ectx, friends, fsp, gpu_session, graphics, hid, lm, nifm,
-    nvdrv, opus, pctl, ports, prepo, set, sm, sound, time, video,
+    acc, am, aoc, apm, applets, auddmg, bsd, display, ectx, friends, fsp, gpu_session, graphics,
+    hid, lm, nifm, nvdrv, opus, pctl, pl, ports, prepo, ro, set, sm, sound, time, video,
 };
 
 const INTRO: &str = "\
@@ -134,6 +134,15 @@ fn write() -> String {
     section::<sound::RendererManager>(p);
     section::<sound::Renderer>(p);
     section::<sound::AudioDevice>(p);
+    section::<auddmg::AudioDeviceManager>(p);
+    section::<auddmg::VirtualDeviceManager>(p);
+    section::<auddmg::SoundMixer>(p);
+    section::<auddmg::SysmixSession>(p);
+    section::<auddmg::SysmixStream>(p);
+    section::<bsd::Sockets>(p);
+    section::<pl::PlatformServiceManager>(p);
+    section::<pl::Nx2FontService>(p);
+    section::<ro::RoService>(p);
     section::<opus::OpusDecoders>(p);
     section::<opus::OpusDecoder>(p);
     section::<graphics::GraphicsServer>(p);
@@ -141,6 +150,9 @@ fn write() -> String {
     section::<gpu_session::GpuSession>(p);
     section::<display::DisplaySession>(p);
     section::<graphics::SyncpointSession>(p);
+    section::<graphics::GpuTimeSession>(p);
+    section::<graphics::CameraSession>(p);
+    section::<graphics::ChatGsvSession>(p);
     section::<video::VideoServer>(p);
     section::<video::VideoDecoder>(p);
     page.push_str("\n## Services that are only opened\n\n");
@@ -218,6 +230,15 @@ fn every_table_is_in_order() {
     sorted::<hid::Controllers>();
     sorted::<sound::Renderer>();
     sorted::<sound::AudioDevice>();
+    sorted::<auddmg::AudioDeviceManager>();
+    sorted::<auddmg::VirtualDeviceManager>();
+    sorted::<auddmg::SoundMixer>();
+    sorted::<auddmg::SysmixSession>();
+    sorted::<auddmg::SysmixStream>();
+    sorted::<bsd::Sockets>();
+    sorted::<pl::PlatformServiceManager>();
+    sorted::<pl::Nx2FontService>();
+    sorted::<ro::RoService>();
     sorted::<opus::OpusDecoders>();
     sorted::<opus::OpusDecoder>();
     sorted::<graphics::GraphicsServer>();
@@ -226,5 +247,8 @@ fn every_table_is_in_order() {
     sorted::<display::DisplaySession>();
     sorted::<pctl::ParentalControl>();
     sorted::<graphics::SyncpointSession>();
+    sorted::<graphics::GpuTimeSession>();
+    sorted::<graphics::CameraSession>();
+    sorted::<graphics::ChatGsvSession>();
     sorted::<video::VideoDecoder>();
 }

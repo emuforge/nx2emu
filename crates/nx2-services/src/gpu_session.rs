@@ -9,9 +9,9 @@ use nx2_kernel::ipc::{KernelCalls, Signal};
 use nx2_types::{GpuVa, ResultCode};
 
 use crate::framework::{
-    Answer, Call, Command, Events, Interface, Out, done, event, guess, named, real, results,
+    Answer, Call, Command, Events, Interface, Out, done, event, guess, real, results,
 };
-use crate::graphics::handle;
+use crate::graphics::{ZEROS, handle};
 use crate::images::{long, words};
 use crate::saves::lock;
 use crate::spaces::codes::{BAD_SIZE, NO_ROOM, NOT_THERE};
@@ -244,6 +244,13 @@ impl GpuSession {
     fn addresses(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u64(1).u64(FIRST).u64(END - FIRST).reply()
     }
+    /// Firmware commands without a known meaning: logged once and answered with zeros (Lichii `StubReplyZeroed`).
+    fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
+        let command = call.request.command;
+        call.journal
+            .once(format!("graphics processor session {command}: not known, answered with zeros"));
+        Out::new().bytes(8, &[0; ZEROS]).reply()
+    }
 }
 
 impl Interface for GpuSession {
@@ -254,14 +261,14 @@ impl Interface for GpuSession {
         guess(12, "GetIdEvent", 4, 0, Self::job_event),
         guess(21, "Start", 4, 0, Self::start),
         guess(22, "OpenSubSession", 0, 0, Self::second),
-        named(23, "Unknown23"),
-        named(24, "Unknown24"),
-        named(25, "Unknown25"),
+        guess(23, "Unknown23", 0, ZEROS, Self::unknown),
+        guess(24, "Unknown24", 0, ZEROS, Self::unknown),
+        guess(25, "Unknown25", 0, ZEROS, Self::unknown),
         guess(33, "Unknown33", 0, 4, Self::space),
-        named(34, "Unknown34"),
+        guess(34, "Unknown34", 0, ZEROS, Self::unknown),
         real(41, "CreateGraphicsDevice", 24, 4, Self::create_device),
         real(42, "DestroyGraphicsDevice", 4, 0, Self::destroy_device),
-        named(51, "Unknown51"),
+        guess(51, "Unknown51", 0, ZEROS, Self::unknown),
         guess(101, "CreateGpuAccessibleMemory", 16, 4, Self::create_memory),
         guess(102, "DestroyGpuAccessibleMemory", 8, 0, Self::destroy_memory),
         guess(201, "GetUserPartition", 0, 16, Self::user_part),
@@ -273,10 +280,10 @@ impl Interface for GpuSession {
         guess(214, "CreateSparseRegion", 40, 0, Self::create_region),
         guess(215, "DestroySparseRegion", 28, 0, Self::destroy_region),
         guess(216, "ExecuteSparseMapRequests", 28, 8, Self::map_many),
-        named(8001, "Unknown8001"),
-        named(8002, "Unknown8002"),
-        named(8003, "Unknown8003"),
-        named(8004, "Unknown8004"),
+        guess(8001, "Unknown8001", 0, ZEROS, Self::unknown),
+        guess(8002, "Unknown8002", 0, ZEROS, Self::unknown),
+        guess(8003, "Unknown8003", 0, ZEROS, Self::unknown),
+        guess(8004, "Unknown8004", 0, ZEROS, Self::unknown),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         if Arc::strong_count(&self.shared) == 1 {
@@ -833,6 +840,9 @@ mod tests {
         gpu.gives(kernel, 201, &[], &user);
         gpu.gives(kernel, 202, &[], &u128::from(u64::MAX).to_le_bytes());
         gpu.gives(kernel, 203, &[], &[&[1, 0, 0, 0, 0, 0, 0, 0], &user[..]].concat());
+        for command in [23, 24, 25, 34, 51, 8001, 8002, 8003, 8004] {
+            gpu.gives(kernel, command, &[], &[0; ZEROS]);
+        }
 
         // The events stay until the last session closes.
         gpu.session.close(kernel);

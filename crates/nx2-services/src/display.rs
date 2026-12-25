@@ -14,7 +14,7 @@ use nx2_kernel::ipc::{EventId, KernelCalls};
 use nx2_types::ResultCode;
 
 use crate::framework::{
-    Answer, Call, Command, Interface, Out, done, event, fixed, guess, named, real, results,
+    Answer, Call, Command, Interface, Out, done, event, fixed, guess, real, results,
 };
 use crate::graphics::{Graphics, Refresh, ZEROS};
 use crate::images::{Images, Releases, fence, words};
@@ -134,7 +134,7 @@ impl DisplaySession {
     /// What it means is not known. A game goes on with zeros.
     fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
         let command = call.request.command;
-        call.journal.say(format!("display session {command}: not known, answered with zeros"));
+        call.journal.once(format!("display session {command}: not known, answered with zeros"));
         Out::new().bytes(8, &[0; ZEROS]).reply()
     }
     /// A bit for each buffer of the layer that the game may take. It may take all 15: a fence of the present says when a
@@ -307,32 +307,32 @@ impl Interface for DisplaySession {
         guess(3, "GetDisplayCount", 0, 4, Self::one),
         guess(5, "GetTimestampRecorderCount", 0, 4, Self::recorders),
         guess(11, "Unknown11", 0, 0, Self::other_event),
-        named(13, "Unknown13"),
+        guess(13, "Unknown13", 0, ZEROS, Self::unknown),
         real(31, "AcquireNativeEvent", 4, 0, Self::native_event),
         real(32, "DuplicateNativeEvent", 4, 0, Self::native_event),
         guess(51, "Unknown51", 0, ZEROS, Self::unknown),
         guess(53, "GetRecordedTimestamps", 32, 12, Self::times),
         guess(101, "Unknown101", 0, ZEROS, Self::unknown),
-        named(102, "Unknown102"),
+        guess(102, "Unknown102", 0, ZEROS, Self::unknown),
         real(103, "QueryDisplayRefreshRate", 8, 8, Self::refresh_rate),
         fixed(104, "QueryDisplayHdrStatus", 8, 12, Self::dynamic_range),
         fixed(105, "QueryDisplayHdrPaperWhite", 8, 4, Self::white),
         real(106, "GetBufferMaxResolution", 8, 8, Self::max_resolution),
         guess(107, "Unknown107", 0, ZEROS, Self::unknown),
-        named(108, "Unknown108"),
+        guess(108, "Unknown108", 0, ZEROS, Self::unknown),
         guess(111, "Unknown111", 0, ZEROS, Self::unknown),
-        named(112, "Unknown112"),
-        named(113, "Unknown113"),
+        guess(112, "Unknown112", 0, ZEROS, Self::unknown),
+        guess(113, "Unknown113", 0, ZEROS, Self::unknown),
         guess(201, "Unknown201", 0, ZEROS, Self::unknown),
-        named(202, "Unknown202"),
+        guess(202, "Unknown202", 0, ZEROS, Self::unknown),
         guess(212, "GetLayerBufferBits", 8, 8, Self::free_buffers),
         real(228, "CancelClientBuffer", 8, 24, Self::cancel),
         real(229, "PresentClientBuffer", 92, 24, Self::present),
-        named(230, "Unknown230"),
-        named(231, "Unknown231"),
-        named(232, "Unknown232"),
+        guess(230, "Unknown230", 0, ZEROS, Self::unknown),
+        guess(231, "Unknown231", 0, ZEROS, Self::unknown),
+        guess(232, "Unknown232", 0, ZEROS, Self::unknown),
         guess(251, "Unknown251", 0, ZEROS, Self::unknown),
-        named(252, "Unknown252"),
+        guess(252, "Unknown252", 0, ZEROS, Self::unknown),
         real(261, "BindDisplayVsyncEvent", 12, 0, Self::bind_refresh),
         real(262, "UnbindDisplayVsyncEvent", 12, 0, Self::unbind),
         real(263, "BindDisplayRefreshRateEvent", 12, 0, Self::bind_change),
@@ -346,15 +346,15 @@ impl Interface for DisplaySession {
         real(271, "BindDisplayModeCapabilityEvent", 12, 0, Self::bind_change),
         real(272, "UnbindDisplayModeCapabilityEvent", 12, 0, Self::unbind),
         real(301, "SetDisplayModeCapability", 24, 0, Self::set_capability),
-        named(302, "Unknown302"),
+        guess(302, "Unknown302", 0, ZEROS, Self::unknown),
         guess(351, "Unknown351", 0, ZEROS, Self::unknown),
-        named(352, "Unknown352"),
-        named(353, "Unknown353"),
+        guess(352, "Unknown352", 0, ZEROS, Self::unknown),
+        guess(353, "Unknown353", 0, ZEROS, Self::unknown),
         guess(354, "Unknown354", 0, ZEROS, Self::unknown),
-        named(355, "Unknown355"),
-        named(356, "Unknown356"),
-        named(358, "Unknown358"),
-        named(359, "Unknown359"),
+        guess(355, "Unknown355", 0, ZEROS, Self::unknown),
+        guess(356, "Unknown356", 0, ZEROS, Self::unknown),
+        guess(358, "Unknown358", 0, ZEROS, Self::unknown),
+        guess(359, "Unknown359", 0, ZEROS, Self::unknown),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
         self.changes = [None; EVENTS];
@@ -463,7 +463,10 @@ mod tests {
         display.gives(kernel, 1, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 3, &[], &[1, 0, 0, 0]);
         display.gives(kernel, 5, &[], &[7, 0, 0, 0]);
-        for command in [51, 101, 107, 111, 201, 251, 351, 354] {
+        for command in [
+            13, 51, 101, 102, 107, 108, 111, 112, 113, 201, 202, 230, 231, 232, 251, 252, 302, 351,
+            352, 353, 354, 355, 356, 358, 359,
+        ] {
             display.gives(kernel, command, b"default\0", &[0; ZEROS]);
         }
         display.gives(kernel, 212, &[0; 8], &[0xff, 0x7f, 0, 0, 0, 0, 0, 0]);

@@ -6,7 +6,7 @@ use nx2_types::{PAGE_SIZE, ResultCode, VAddr};
 
 use crate::CORES;
 use crate::capabilities::Capabilities;
-use crate::memory::{APPLICATION_POOL, CODE_START, Memory};
+use crate::memory::{CODE_START, Memory};
 use crate::process::{Module, Process};
 use crate::threads::Threads;
 
@@ -25,17 +25,20 @@ pub fn load(
             modules.push((name, Nso::read(&**file).map_err(|why| format!("{name}: {why}"))?));
         }
     }
-    if !npdm.is_64_bit || npdm.address_space != AddressSpaceSize::Bits39 {
-        return Err("it is a program of 32 bits or with a small address space".into());
+    if !npdm.is_64_bit
+        || !matches!(npdm.address_space, AddressSpaceSize::Bits39 | AddressSpaceSize::Bits36)
+    {
+        return Err("it is a program of 32 bits or with an unsupported address space".into());
     }
-    if memory.size() < APPLICATION_POOL {
+    if memory.size() < crate::memory::TOTAL_APPLICATION_POOL {
         return Err("there is not enough main memory for an application".into());
     }
     let capabilities = Capabilities::parse(&npdm.capabilities)?;
-    let core = usize::from(npdm.main_thread_core);
-    if core >= CORES {
-        return Err(format!("its first thread wants core {core}"));
-    }
+    let core = match usize::from(npdm.main_thread_core) {
+        c @ 0..CORES => c,
+        c @ (6 | 7) => c - CORES,
+        c => return Err(format!("its first thread wants core {c}")),
+    };
 
     let size = |module: &Nso| {
         let data = &module.data;
