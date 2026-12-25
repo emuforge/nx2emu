@@ -143,6 +143,7 @@ pub fn run_core(
     cpu: &mut dyn Cpu,
     stop: &AtomicBool,
 ) {
+    nx2_types::affinity::pin_cpu_core(core);
     let mut m = lock(machine);
     let mut waited = false;
     while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {

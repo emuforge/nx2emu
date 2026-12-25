@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod addr;
+pub mod affinity;
 mod id;
 mod quick;
 mod result;
