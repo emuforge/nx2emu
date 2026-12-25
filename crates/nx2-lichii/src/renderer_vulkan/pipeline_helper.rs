@@ -930,17 +930,13 @@ pub fn push_image_descriptors_bindless(
         *samplers = rest_samplers;
         let mut is_rescaled = false;
         for (view, sampler) in desc_views.iter().zip(desc_samplers) {
-            let mut image_view_id = view.id;
+            let mut image_view = &texture_cache.slot_image_views[view.id];
             if desc.is_depth
-                && image_view_id != NULL_IMAGE_VIEW_ID
-                && is_uncomparable(
-                    texture_cache.get_image_view(image_view_id),
-                    desc.handle_program != !0,
-                )
+                && view.id != NULL_IMAGE_VIEW_ID
+                && is_uncomparable(image_view, desc.handle_program != !0)
             {
-                image_view_id = NULL_IMAGE_VIEW_ID;
+                image_view = &texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID];
             }
-            let image_view = &texture_cache.slot_image_views[image_view_id];
             let (mut img_slot, mut vk_view) =
                 image_view.bindless_sampled_slot(desc.type_, scheduler);
             if vk_view == vk::ImageView::null() {

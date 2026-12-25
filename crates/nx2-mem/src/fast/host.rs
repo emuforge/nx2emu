@@ -277,7 +277,7 @@ unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
     unsafe {
         copy_part(at, to, head);
-        copy_words(at.add(head), to.add(head), words);
+        copy_words_from_guest(at.add(head), to.add(head), words);
         let done = head + 8 * words;
         copy_part(at.add(done), to.add(done), out.len() - done);
     }
@@ -293,7 +293,7 @@ unsafe fn copy_in(at: *mut u8, data: &[u8]) {
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
     unsafe {
         copy_part(from, at, head);
-        copy_words(from.add(head), at.add(head), words);
+        copy_words_to_guest(from.add(head), at.add(head), words);
         let done = head + 8 * words;
         copy_part(from.add(done), at.add(done), data.len() - done);
     }
@@ -312,19 +312,138 @@ unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
 }
 
 /// # Safety
-/// `count` words can be read at `from` and written at `to`.
+/// `from` is 8-byte aligned in guest memory and `count` 8-byte words can be read at `from` and
+/// written at `to`.
 #[inline(always)]
-unsafe fn copy_words(mut from: *const u8, mut to: *mut u8, mut count: usize) {
-    if count > 128 {
-        // SAFETY: the caller's. It copies word by word, and the direction flag is clear.
-        unsafe {
-            asm!("rep movsq", inout("rcx") count => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
+unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
+    if count >= 8 {
+        if (from as usize) & 8 != 0 {
+            // SAFETY: `count >= 8`, so at least 1 word is valid.
+            unsafe {
+                asm!(
+                    "mov {v}, [{from}]",
+                    "mov [{to}], {v}",
+                    v = out(reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(8);
+                to = to.add(8);
+            }
+            count -= 1;
         }
-        return;
+        while count >= 8 {
+            // SAFETY: `from` is 16-byte aligned in guest memory; aligned 16-byte SSE2 loads
+            // preserve 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+            unsafe {
+                asm!(
+                    "movdqa {a}, [{from}]",
+                    "movdqa {b}, [{from} + 16]",
+                    "movdqa {c}, [{from} + 32]",
+                    "movdqa {d}, [{from} + 48]",
+                    "movdqu [{to}], {a}",
+                    "movdqu [{to} + 16], {b}",
+                    "movdqu [{to} + 32], {c}",
+                    "movdqu [{to} + 48], {d}",
+                    a = out(xmm_reg) _,
+                    b = out(xmm_reg) _,
+                    c = out(xmm_reg) _,
+                    d = out(xmm_reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(64);
+                to = to.add(64);
+            }
+            count -= 8;
+        }
     }
     while count >= 4 {
-        // SAFETY: the caller's. Four independent aligned 64-bit loads/stores keep strict
-        // architectural 8-byte atomicity while avoiding rep movsq startup latency on small/medium copies.
+        // SAFETY: the caller's.
+        unsafe {
+            asm!(
+                "mov {a}, [{from}]",
+                "mov {b}, [{from} + 8]",
+                "mov {c}, [{from} + 16]",
+                "mov {d}, [{from} + 24]",
+                "mov [{to}], {a}",
+                "mov [{to} + 8], {b}",
+                "mov [{to} + 16], {c}",
+                "mov [{to} + 24], {d}",
+                a = out(reg) _,
+                b = out(reg) _,
+                c = out(reg) _,
+                d = out(reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        count -= 4;
+    }
+    for n in 0..count {
+        // SAFETY: the caller's.
+        unsafe {
+            asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// # Safety
+/// `to` is 8-byte aligned in guest memory and `count` 8-byte words can be read at `from` and
+/// written at `to`.
+#[inline(always)]
+unsafe fn copy_words_to_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
+    if count >= 8 {
+        if (to as usize) & 8 != 0 {
+            // SAFETY: `count >= 8`, so at least 1 word is valid.
+            unsafe {
+                asm!(
+                    "mov {v}, [{from}]",
+                    "mov [{to}], {v}",
+                    v = out(reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(8);
+                to = to.add(8);
+            }
+            count -= 1;
+        }
+        while count >= 8 {
+            // SAFETY: `to` is 16-byte aligned in guest memory; aligned 16-byte SSE2 stores
+            // preserve 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+            unsafe {
+                asm!(
+                    "movdqu {a}, [{from}]",
+                    "movdqu {b}, [{from} + 16]",
+                    "movdqu {c}, [{from} + 32]",
+                    "movdqu {d}, [{from} + 48]",
+                    "movdqa [{to}], {a}",
+                    "movdqa [{to} + 16], {b}",
+                    "movdqa [{to} + 32], {c}",
+                    "movdqa [{to} + 48], {d}",
+                    a = out(xmm_reg) _,
+                    b = out(xmm_reg) _,
+                    c = out(xmm_reg) _,
+                    d = out(xmm_reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(64);
+                to = to.add(64);
+            }
+            count -= 8;
+        }
+    }
+    while count >= 4 {
+        // SAFETY: the caller's.
         unsafe {
             asm!(
                 "mov {a}, [{from}]",
