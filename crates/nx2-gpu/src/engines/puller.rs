@@ -168,7 +168,6 @@ impl Context<'_> {
             return true;
         }
         if self.is_front() {
-            let mut valve = false;
             match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
             {
                 AcquireCheck::MetByQueued(release) => {
@@ -183,17 +182,49 @@ impl Context<'_> {
                     if self.shared.semaphores.latched(owner) {
                         return true;
                     }
-                    // Lichii `puller.cpp:367-385`: poll without draining for 1 ms; once 1 ms
-                    // elapses, fall through to drain the split (1 ms safety valve) so work that
-                    // only a drain/idle hook finishes lands without waiting 2 s.
                     if acquire.last_drain.elapsed() < Duration::from_millis(1) {
                         return false;
                     }
-                    valve = true;
+                    // The word is not GPU-cached and nothing queued meets it yet: kick deferred
+                    // work and pending fences asynchronously on GPURender/GPUBack without stalling
+                    // the front thread or forcing `release_fences(true)`.
+                    let now = Instant::now();
+                    if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                        pending.last_drain = now;
+                        pending.last_fences = now;
+                    }
+                    self.front_kick_async();
+                    if self.shared.semaphores.latched(owner) {
+                        return true;
+                    }
+                    if !acquire.reported && acquire.since.elapsed() > Duration::from_secs(2) {
+                        let (current, met) = self.front_drain_and_check_semaphore(
+                            acquire.address,
+                            acquire.operation,
+                            acquire.value,
+                            Some(true),
+                        );
+                        if self.shared.semaphores.latched(owner) || met {
+                            return true;
+                        }
+                        if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                            pending.reported = true;
+                        }
+                        let PendingAcquire { address, value, operation, .. } = acquire;
+                        log::error(format_args!(
+                            "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
+                        ));
+                    }
+                    return false;
                 }
                 AcquireCheck::Drain => {
                     if self.shared.semaphores.latched(owner) {
                         return true;
+                    }
+                    // Respect the 1 ms safety valve for GPU-written / unsettled acquires so a
+                    // suspended channel never drains 50x/ms during 20 us front polling.
+                    if acquire.last_drain.elapsed() < Duration::from_millis(1) {
+                        return false;
                     }
                 }
             }
@@ -202,12 +233,18 @@ impl Context<'_> {
             if kick && let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_fences = now;
             }
+            // Lichii `puller.cpp:414-422`: at Normal GPU accuracy, kick pending fences without
+            // forcing a full GPU fence wait (`kick_pending_fences`, not `release_fences(true)`).
             let (current, met) = self.front_drain_and_check_semaphore(
                 acquire.address,
                 acquire.operation,
                 acquire.value,
-                kick.then_some(valve),
+                kick.then_some(false),
             );
+            // Reset the 1 ms valve from the end of the drain (Lichii `puller.cpp:447`).
+            if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                pending.last_drain = Instant::now();
+            }
             if self.shared.semaphores.latched(owner) || met {
                 return true;
             }
@@ -219,10 +256,6 @@ impl Context<'_> {
                 log::error(format_args!(
                     "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
                 ));
-            }
-            if valve && let Some(pending) = &mut self.channel.puller.pending_acquire {
-                // Lichii `puller.cpp:447`: measure the next 1 ms valve from the end of the drain.
-                pending.last_drain = Instant::now();
             }
             return false;
         }

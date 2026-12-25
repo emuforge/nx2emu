@@ -554,7 +554,7 @@ impl Worker {
                             || (matches!(channel.hold, Some(Hold::Memory { .. }))
                                 && channel.front.is_coming)
                     });
-                    if needs_gpu_flush || !split.ring.is_back_quiet() {
+                    if needs_gpu_flush {
                         split.ring.publish();
                         if !split.view.request_render_flush() {
                             split.ring.request_flush();

@@ -556,6 +556,11 @@ fn word_at(ctx: &ReleaseContext<'_>, address: GPUVAddr, device: DAddr, fenced: b
     {
         return Base { value: 0, kind: BaseKind::Diverted };
     }
+    // Lichii `puller.cpp:593`: a queued non-diverted mirror release writes guest memory at
+    // `device`, so QMD reductions cannot take stale guest memory as their base until it lands.
+    if ctx.writes.mirror_semaphore(device, ctx.ran, ctx.fenced_landed).is_some() {
+        return Base { value: 0, kind: BaseKind::Unknown };
+    }
     let target = ctx.writes.other_target(device, 4);
     let queued = ctx.writes.semaphore(device, ctx.ran, ctx.fenced_landed);
     if let Some(q) = queued

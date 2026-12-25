@@ -194,8 +194,6 @@ struct Common<T> {
     fenced_landed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
     is_idle: CachePadded<AtomicBool>,
-    /// `back_quiet`: true when the back is idle and settled (flushes/fences/list reads ran).
-    back_quiet: CachePadded<AtomicBool>,
     /// The front sleeps until there is something to do (cache-line isolated from back flags).
     front_sleeps: CachePadded<AtomicBool>,
     /// The front end was dropped.
@@ -234,7 +232,6 @@ impl<T> Common<T> {
             consumed: CachePadded(AtomicU64::new(0)),
             fenced_landed: CachePadded(AtomicU64::new(0)),
             is_idle: CachePadded(AtomicBool::new(false)),
-            back_quiet: CachePadded(AtomicBool::new(true)),
             front_sleeps: CachePadded(AtomicBool::new(false)),
             front_gone: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
@@ -308,12 +305,6 @@ impl<T> Front<T> {
 
     pub fn set_sleeping(&self, is_asleep: bool) {
         self.common.front_sleeps.0.store(is_asleep, Ordering::Relaxed);
-    }
-
-    /// Whether the back is currently idle and settled (`back_quiet`).
-    #[inline]
-    pub fn is_back_quiet(&self) -> bool {
-        self.common.back_quiet.0.load(Ordering::Acquire)
     }
 
     /// How far the back is.
@@ -938,12 +929,6 @@ impl<T> Back<T> {
         self.common.wake_front();
     }
 
-    /// Updates `back_quiet` (`GpuSplit::back_quiet`).
-    #[inline]
-    pub fn set_quiet(&self, quiet: bool) {
-        self.common.back_quiet.0.store(quiet, Ordering::SeqCst);
-    }
-
     /// Marks all back fence operations up to the current `consumed` position as landed.
     #[inline]
     pub fn mark_fences_landed(&self) {
@@ -962,11 +947,7 @@ impl<T> Back<T> {
         self.free_write_seq += 1;
         self.common.free_head.0.store(self.free_write_seq, Ordering::Release);
         self.common.consumed.0.store(end, Ordering::SeqCst);
-        if self.common.target.0.load(Ordering::SeqCst) <= end
-            || self.common.front_wake.sleeping.load(Ordering::SeqCst)
-        {
-            self.common.wake_front();
-        }
+        self.common.wake_front();
     }
 }
 

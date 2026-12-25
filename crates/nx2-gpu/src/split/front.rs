@@ -1311,7 +1311,6 @@ impl Context<'_> {
     pub(crate) fn front_puller(&mut self, method: usize, argument: u32) -> bool {
         let regs = &self.channel.engines.puller;
         let mut wrote = [None, None];
-        let mut mirror_direct_unknown: Option<(GPUVAddr, u64, Landing)> = None;
         match method {
             method::SEMAPHORE_ADDRESS_HIGH
             | method::SEMAPHORE_ADDRESS_LOW
@@ -1345,9 +1344,6 @@ impl Context<'_> {
                     at_least: false,
                     mirror: true,
                 });
-                if let Some(mirror_addr) = mirror {
-                    mirror_direct_unknown = Some((mirror_addr, size, landing));
-                }
             }
             method::SEMAPHORE_RELEASE if argument & 7 == 1 => {
                 let address = u64::from(regs[method::SEMAPHORE_ADDR_HI] & 0x1ff_ffff) << 32
@@ -1364,7 +1360,6 @@ impl Context<'_> {
             }
             _ => return false,
         }
-        let semaphores = &self.shared.semaphores;
         let space = self.shared.spaces.get(&self.channel.space);
         let memory = MemoryManager { space, memory: &self.shared.memory };
         if let Some(split) = self.shared.split.as_deref_mut() {
@@ -1376,24 +1371,6 @@ impl Context<'_> {
                     should_publish = true;
                 }
                 split.note(memory, wrote);
-            }
-            // Lichii `puller.cpp:593`: when a mirrored release writes into guest memory (not
-            // diverted), also note unknown direct writes so QMD reductions don't assume stale
-            // guest memory for their base until it lands.
-            if let Some((mirror_addr, size, landing)) = mirror_direct_unknown
-                && let Some(device) = memory.gpu_to_cpu_address(mirror_addr)
-                && !semaphores.diverts(device)
-            {
-                let ran = split.ring.last_run();
-                let fenced_landed = split.ring.fenced_landed();
-                split.writes.note_unknown_writes(
-                    device,
-                    size,
-                    pos,
-                    landing,
-                    false,
-                    (ran, fenced_landed),
-                );
             }
             match method {
                 method::SYNCPOINT_OPERATION if argument & 1 == 0 => {
@@ -1502,9 +1479,22 @@ impl Context<'_> {
             !split.ring.ran(any_target) && queued.is_none_or(|q| q.position < any_target);
         let gpu_written = split.view.may_be_gpu_written(device, 4);
         if other_unsettled || any_unsettled || gpu_written {
-            if !other_unsettled && !gpu_written && any_unsettled && queued.is_none_or(|q| !q.fenced)
+            // Lichii `gpu_split.cpp:877-904`: expose both `cache_only` (so a non-matching word
+            // returns `NotMet` immediately) AND `unsettled_target` (covering both `other_target`
+            // and `any_target` so `WaitUntilOnEngine` waits on GPUBack without a full drain!).
+            let unsettled_target = if gpu_written {
+                0
+            } else {
+                let ot = if other_unsettled { other_target } else { 0 };
+                let at = if any_unsettled { any_target } else { 0 };
+                ot.max(at)
+            };
+            let cache_only = if !other_unsettled
+                && !gpu_written
+                && any_unsettled
+                && queued.is_none_or(|q| !q.fenced)
             {
-                let cache_only = match queued {
+                match queued {
                     Some(q) => Some(q.payload),
                     None => {
                         let mut word = [0; 4];
@@ -1516,11 +1506,11 @@ impl Context<'_> {
                             Some(self.shared.semaphores.read(device, guest).unwrap_or(guest))
                         }
                     }
-                };
-                return Err(SettledUnsettled::CacheOnly(cache_only));
-            }
-            let unsettled_target = if other_unsettled && !gpu_written { other_target } else { 0 };
-            return Err(SettledUnsettled::Writes(unsettled_target));
+                }
+            } else {
+                None
+            };
+            return Err(SettledUnsettled::Writes { cache_only, unsettled_target });
         }
         if let Some(q) = queued {
             if q.fenced {
@@ -1536,7 +1526,7 @@ impl Context<'_> {
         self.read_block_unsafe(address, &mut word);
         let guest = u32::from_le_bytes(word);
         if is_placeholder(guest) {
-            return Err(SettledUnsettled::Writes(0));
+            return Err(SettledUnsettled::Writes { cache_only: None, unsettled_target: 0 });
         }
         Ok((self.shared.semaphores.read(device, guest).unwrap_or(guest), None))
     }
@@ -1626,6 +1616,14 @@ impl Context<'_> {
                         } else {
                             AcquireCheck::MetByQueued(position)
                         }
+                    } else if resumed_poll {
+                        // Lichii `puller.cpp:181-188`: on a resumed poll for a pending fenced
+                        // release, publish and wait via the 1 ms valve / `Latched` without
+                        // draining newer work.
+                        if !ran && let Some(split) = self.shared.split() {
+                            split.ring.publish();
+                        }
+                        AcquireCheck::NotMet
                     } else if read_current(self).is_some_and(|cur| matches(operation, value, cur)) {
                         AcquireCheck::Drain
                     } else {
@@ -1635,38 +1633,45 @@ impl Context<'_> {
                         AcquireCheck::NotMet
                     }
                 }
-                Err(SettledUnsettled::CacheOnly(Some(word)))
-                    if !matches(operation, value, word) =>
-                {
-                    AcquireCheck::NotMet
-                }
-                Err(SettledUnsettled::Writes(unsettled_target)) if unsettled_target != 0 => {
+                Err(SettledUnsettled::Writes { cache_only, unsettled_target }) => {
+                    if cache_only.is_some_and(|w| !matches(operation, value, w)) {
+                        return AcquireCheck::NotMet;
+                    }
                     // Lichii `puller.cpp:200-220`: wait only for the unsettled write target on
-                    // GPUBack and re-check `settled_word_at` once without a full drain.
-                    if let Some(split) = self.shared.split() {
-                        let start = Instant::now();
-                        if split.ring.wait_until(unsettled_target) {
-                            split.waits.add("a semaphore write", start.elapsed());
+                    // GPUBack (no GPURender drain, no fence release) and re-check once.
+                    if unsettled_target != 0 {
+                        if let Some(split) = self.shared.split() {
+                            let start = Instant::now();
+                            if split.ring.wait_until(unsettled_target) {
+                                split.waits.add("a semaphore write", start.elapsed());
+                            }
+                        }
+                        let gpu_written = self
+                            .shared
+                            .split
+                            .as_deref()
+                            .is_none_or(|split| split.view.may_be_gpu_written(device, 4));
+                        if !gpu_written
+                            && let Ok((word, release)) = self.settled_word_at(address, device)
+                        {
+                            return if matches(operation, value, word) {
+                                match release {
+                                    Some(pos) => AcquireCheck::MetByQueued(pos),
+                                    None => AcquireCheck::Met,
+                                }
+                            } else {
+                                AcquireCheck::NotMet
+                            };
                         }
                     }
-                    let gpu_written = self
-                        .shared
-                        .split
-                        .as_deref()
-                        .is_none_or(|split| split.view.may_be_gpu_written(device, 4));
-                    if !gpu_written
-                        && let Ok((word, release)) = self.settled_word_at(address, device)
-                    {
-                        return if matches(operation, value, word) {
-                            match release {
-                                Some(pos) => AcquireCheck::MetByQueued(pos),
-                                None => AcquireCheck::Met,
-                            }
-                        } else {
-                            AcquireCheck::NotMet
-                        };
+                    if read_current(self).is_some_and(|cur| !matches(operation, value, cur)) {
+                        if let Some(split) = self.shared.split() {
+                            split.ring.publish();
+                        }
+                        AcquireCheck::NotMet
+                    } else {
+                        AcquireCheck::Drain
                     }
-                    AcquireCheck::Drain
                 }
                 Err(_) => {
                     // If the current word in memory does not match yet, waiting without draining
@@ -1731,6 +1736,22 @@ impl Context<'_> {
             Some(cur) if matches(operation, value, cur) => AcquireCheck::Met,
             Some(_) => AcquireCheck::NotMet,
             None => AcquireCheck::Drain,
+        }
+    }
+
+    /// Asynchronously publishes pending split work and kicks deferred flushes / pending fences
+    /// without stalling the front thread (used by the 1 ms `NotMet` safety valve). Uses direct
+    /// `View::request_render_flush` (`GpuSplit::RequestIdleHook`) when `GPURender` is active.
+    pub(crate) fn front_kick_async(&mut self) {
+        if let Some(split) = self.shared.split() {
+            split.ring.publish();
+            let flushed_render = split.view.request_render_flush();
+            if !flushed_render {
+                split.ring.urge(0, |back| {
+                    back.gpu.shared.renderer.flush_deferred();
+                    back.gpu.shared.renderer.kick_pending_fences();
+                });
+            }
         }
     }
 
@@ -2099,7 +2120,6 @@ enum SettledUnsettled {
     Unknown,
     Elsewhere,
     Unnoted,
-    Writes(u64),
-    CacheOnly(Option<u32>),
+    Writes { cache_only: Option<u32>, unsettled_target: u64 },
     Fenced { ran: bool, position: u64, payload: Option<u32> },
 }

@@ -106,6 +106,7 @@ enum Waited {
     Parked,
 }
 
+#[repr(align(64))]
 struct Slot<P, L> {
     kind: Kind,
     number: u64,
@@ -228,7 +229,7 @@ pub fn follower<P: Default + Send, L: Send>(config: Config) -> (Sender<P, L>, Re
         max_depth: 0,
         room_waits: 0,
     };
-    let receiver = Receiver { shared, read_at: 0, lent: 0, out_of_order: 0 };
+    let receiver = Receiver { shared, read_at: 0, sent_cache: 0, lent: 0, out_of_order: 0 };
     (sender, receiver)
 }
 
@@ -246,6 +247,7 @@ pub struct Sender<P, L> {
 pub struct Receiver<P, L> {
     shared: Arc<Shared<P, L>>,
     read_at: u64,
+    sent_cache: u64,
     lent: u64,
     out_of_order: u64,
 }
@@ -456,11 +458,15 @@ impl<P, L> Receiver<P, L> {
             if wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Kind::Wake;
             }
-            if self.shared.sent.0.load(Ordering::Acquire) == self.read_at {
-                if self.render_wait(wake_flag, &mut before_sleep) {
-                    return Kind::Wake;
+            if self.read_at == self.sent_cache {
+                let sent = self.shared.sent.0.load(Ordering::Acquire);
+                if sent == self.read_at {
+                    if self.render_wait(wake_flag, &mut before_sleep) {
+                        return Kind::Wake;
+                    }
+                    continue;
                 }
-                continue;
+                self.sent_cache = sent;
             }
             let idx = (self.read_at as usize) & self.shared.mask;
             let (kind, number) = {
@@ -468,7 +474,7 @@ impl<P, L> Receiver<P, L> {
                     self.shared.slots[idx].lock().unwrap_or_else(PoisonError::into_inner);
                 let kind = slot.kind;
                 let number = slot.number;
-                if number != self.shared.played.0.load(Ordering::Relaxed) + 1 {
+                if number != self.read_at + 1 {
                     self.out_of_order += 1;
                 }
                 match kind {

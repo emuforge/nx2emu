@@ -588,21 +588,31 @@ impl Context<'_> {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
         let mut mask = slot_mask;
-        while mask != 0 {
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let word_idx = usize::from(slot_last[slot]);
-            if let Some(&val) = words.get(word_idx) {
-                let method = CONST_BUFFER_DATA + slot;
-                maxwell_3d.regs.reg_array_fixed_mut()[method] = val;
-                if track_shadow {
+        if track_shadow {
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let word_idx = usize::from(slot_last[slot]);
+                if let Some(&val) = words.get(word_idx) {
+                    let method = CONST_BUFFER_DATA + slot;
+                    maxwell_3d.regs.reg_array_fixed_mut()[method] = val;
                     maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = val;
+                    let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+                    flags[usize::from(tables[0][method])] = true;
+                    flags[usize::from(tables[1][method])] = true;
                 }
-                let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-                flags[usize::from(tables[0][method])] = true;
-                flags[usize::from(tables[1][method])] = true;
-                if let Some(rv) = &mut maxwell_3d.render_view_writes {
-                    rv.note(method as u32);
+            }
+        } else {
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let word_idx = usize::from(slot_last[slot]);
+                if let Some(&val) = words.get(word_idx) {
+                    let method = CONST_BUFFER_DATA + slot;
+                    maxwell_3d.regs.reg_array_fixed_mut()[method] = val;
+                    let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+                    flags[usize::from(tables[0][method])] = true;
+                    flags[usize::from(tables[1][method])] = true;
                 }
             }
         }
