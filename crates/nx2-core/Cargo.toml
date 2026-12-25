@@ -18,7 +18,6 @@ nx2-formats = { path = "../nx2-formats" }
 nx2-kernel = { path = "../nx2-kernel" }
 nx2-services = { path = "../nx2-services" }
 nx2-gpu = { path = "../nx2-gpu" }
-nx2-shader = { path = "../nx2-shader" }
 nx2-lichii = { path = "../nx2-lichii" }
 
 [lints]

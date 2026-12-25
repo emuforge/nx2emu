@@ -21,6 +21,7 @@ pub struct Game {
     name: String,
     version: String,
     plugged: [bool; PLAYERS],
+    last_pads: [Option<hid::Pad>; PLAYERS],
     /// Width for height of the last picture.
     shape: f64,
     sharing: Sharing,
@@ -119,6 +120,8 @@ impl Game {
         live.run(true);
         let mut plugged = [false; PLAYERS];
         plugged[0] = true;
+        let mut last_pads = [None; PLAYERS];
+        last_pads[0] = Some(hid::Pad::default());
         let version = match title.display_version.as_str() {
             "" => title.version.to_string(),
             version => version.to_owned(),
@@ -130,6 +133,7 @@ impl Game {
             name: title.name,
             version,
             plugged,
+            last_pads,
             shape: 16.0 / 9.0,
             sharing: Sharing::Unknown,
             times,
@@ -176,7 +180,8 @@ impl Game {
     /// Shows the new picture, if there is one, from the renderer's own buffer.
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let live = self.live.as_ref().ok_or(OFF)?;
-        let wants = self.notice.wants(live.making().0);
+        let (made, making) = live.making();
+        let wants = (made > 0 || making.is_some()) && self.notice.wants(made);
         let shared = live.shared(wants)?;
         if !shared.buffers.is_empty() {
             let buffers = shared.buffers.into_iter().map(|buffer| SharedBuffer {
@@ -241,7 +246,11 @@ impl Console for Game {
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
         let live = self.live.as_ref().ok_or(OFF)?;
         for (player, (input, plugged)) in input.iter().zip(self.plugged).enumerate() {
-            live.pads().set(player, plugged.then(|| pad(input)));
+            let next = plugged.then(|| pad(input));
+            if self.last_pads[player] != next {
+                self.last_pads[player] = next;
+                live.pads().set(player, next);
+            }
         }
         live.ended().map_or(Ok(()), Err)
     }

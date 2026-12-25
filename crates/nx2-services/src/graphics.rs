@@ -369,29 +369,61 @@ impl GraphicsServer {
         let (wish, [count, memory]) = Self::wish(call)?;
         Out::new().u32(self.images.add_video(wish, count, memory)?).reply()
     }
-    /// How the game's processor reads an image: 10 for NV12, then the places and the rows of both parts.
+    /// How the game's processor reads a decoder image (961): kind 0xa NV12 (two planes), 0x9 BGRA8,
+    /// or 0x8 RGBA8 (single plane), matching Lichii `GetCpuUserImageDescriptor`.
+    fn video_descriptor_words(image: &crate::images::VideoImage) -> [u32; 32] {
+        let pitch = image.shape.pitch as u32;
+        let mut words = [0u32; 32];
+        words[0] = image.format.descriptor_kind();
+        words[2] = image.offset as u32;
+        words[4] = pitch;
+        if image.format == crate::images::VideoFormat::Nv12 {
+            words[6] = image.color() as u32;
+            words[8] = pitch;
+        }
+        words
+    }
     fn describe_video_image(&mut self, call: &mut Call<'_>) -> Answer {
         let image = self.images.video(call.params().u32()?)?;
-        let pitch = image.shape.pitch;
-        let mut words = [0; 32];
-        (words[0], words[2], words[4]) = (10, image.offset as u32, pitch as u32);
-        (words[6], words[8]) = (image.color() as u32, pitch as u32);
-        words.into_iter().fold(Out::new(), Out::u32).reply()
+        Self::video_descriptor_words(&image).into_iter().fold(Out::new(), Out::u32).reply()
     }
     /// Feature CPU image descriptor (361, 861): decoder descriptor if video image, else 32 zeroed words (Lichii `GetCpuImageDescriptor`).
     fn describe_feature_image(&mut self, call: &mut Call<'_>) -> Answer {
         let id = call.params().u32()?;
-        let mut words = [0u32; 32];
-        if let Ok(image) = self.images.video(id) {
-            let pitch = image.shape.pitch;
-            (words[0], words[2], words[4]) = (10, image.offset as u32, pitch as u32);
-            (words[6], words[8]) = (image.color() as u32, pitch as u32);
-        }
+        let words = self
+            .images
+            .video(id)
+            .map(|image| Self::video_descriptor_words(&image))
+            .unwrap_or([0u32; 32]);
         words.into_iter().fold(Out::new(), Out::u32).reply()
     }
     /// It marks an image as one of a window, which changes nothing here.
     fn window_image(&mut self, call: &mut Call<'_>) -> Answer {
-        self.images.image(call.params().u32()?)?;
+        let id = call.params().u32()?;
+        if self.images.image(id).is_err() {
+            self.images.video(id)?;
+        }
+        done()
+    }
+
+    /// `UnmapNativeImage` (427): validates the image (display or decoder) and releases any alias
+    /// GPU mapping created by `MapNativeImage` (426) for a decoder image.
+    fn unmap_image(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let id = params.u32()?;
+        let is_video = self.images.image(id).is_err();
+        if is_video {
+            self.images.video(id)?;
+        }
+        if call.request.data.len() >= 16 {
+            let space = params.u32()?;
+            let va_lo = params.u32()?;
+            let va_hi = params.u32()?;
+            let va = u64::from(va_lo) | (u64::from(va_hi) << 32);
+            if va != 0 {
+                let _ = self.graphics.spaces.unmap_alias(space, va);
+            }
+        }
         done()
     }
 
@@ -408,12 +440,59 @@ impl GraphicsServer {
         let out = Out::new().u64(address).u64(image.offset);
         words.into_iter().fold(out, Out::u32).u32(0).reply()
     }
+
+    /// Descriptor reply for a decoder image (911) in `MapNativeImage` (426) and `QueryNativeImage`
+    /// (428), matching Lichii `Nx2NativeObjects::QueryMappedImage`.
+    fn describe_video_mapped(
+        image: &crate::images::VideoImage,
+        address: u64,
+        mapped: bool,
+    ) -> Answer {
+        let size = u32::try_from(image.shape.size).map_err(|_| codes::BAD_SIZE)?;
+        let second = if mapped {
+            address.saturating_add(image.shape.size.saturating_sub(1))
+        } else {
+            image.offset
+        };
+        let mut words = [0u32; 32];
+        words[0] = 1;
+        words[1] = if image.format == crate::images::VideoFormat::Nv12 { 1 } else { 2 };
+        words[2] = image.wish[2];
+        words[4] = if image.format == crate::images::VideoFormat::Nv12 { 0 } else { 4 };
+        words[5] = (image.shape.pitch / 64) as u32;
+        words[8] = 0x0100_0001;
+        words[9] = 1;
+        words[10] = if mapped { 0 } else { image.offset as u32 };
+        words[11] = size;
+        let out = Out::new().u64(address).u64(second);
+        words.into_iter().fold(out, Out::u32).u32(0).reply()
+    }
+
     fn query_image(&mut self, call: &mut Call<'_>) -> Answer {
-        self.describe(call.params().u32()?, 0)
+        let id = call.params().u32()?;
+        if let Ok(video) = self.images.video(id) {
+            return Self::describe_video_mapped(&video, 0, false);
+        }
+        self.describe(id, 0)
     }
     /// The image, a word that is not known, and the number of an address space.
     fn map_image(&mut self, call: &mut Call<'_>) -> Answer {
         let [id, _, space] = words(call)?;
+        if let Ok((video, became_gpu_read)) = self.images.mark_video_gpu_read(id) {
+            if became_gpu_read {
+                video.relayout_to_block_linear();
+            }
+            let at = if let Some((_, va, _)) = video.address(&self.graphics.spaces, Some(space)) {
+                va.0
+            } else {
+                let kind = if video.format == crate::images::VideoFormat::Nv12 { 0 } else { 6 };
+                self.graphics
+                    .spaces
+                    .map_alias(space, &video.pieces, video.offset, video.shape.size, kind)?
+                    .0
+            };
+            return Self::describe_video_mapped(&video, at, true);
+        }
         let image = self.images.image(id)?;
         let at = image.address(&self.graphics.spaces, Some(space)).ok_or(codes::NOT_MAPPED)?.1;
         self.describe(id, at.0)
@@ -516,7 +595,7 @@ impl Interface for GraphicsServer {
         guess(424, "Unknown424", 0, ZEROS, Self::unknown),
         guess(425, "Unknown425", 0, ZEROS, Self::unknown),
         guess(426, "MapNativeImage", 12, 148, Self::map_image),
-        fixed(427, "UnmapNativeImage", 4, 0, Self::window_image),
+        real(427, "UnmapNativeImage", 4, 0, Self::unmap_image),
         guess(428, "QueryNativeImage", 4, 148, Self::query_image),
         real(429, "CreateNativeImage", 72, 4, Self::create_image),
         real(430, "DestroyNativeImage", 4, 0, Self::destroy_image),

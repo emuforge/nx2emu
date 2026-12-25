@@ -466,9 +466,20 @@ impl SelfController {
     fn unknown_230(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u16(0).reply()
     }
+    fn debug_storage_channel(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(DebugStorageChannel)
+    }
     fn zeroed(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().bytes(4, &[0; 128]).reply()
     }
+}
+
+/// Stub `IDebugStorageChannel` returned by `ISelfController::GetDebugStorageChannel` (1000).
+pub struct DebugStorageChannel;
+
+impl Interface for DebugStorageChannel {
+    const NAME: &'static str = "IDebugStorageChannel";
+    const CMIF: &'static [Command<Self>] = &[];
 }
 
 impl Interface for SelfController {
@@ -532,7 +543,7 @@ impl Interface for SelfController {
         named(221, "Unknown221"),
         guess(230, "Unknown230", 4, 2, Self::unknown_230),
         guess(240, "Unknown240", 4, 0, Self::nothing),
-        named(1000, "GetDebugStorageChannel"),
+        fixed(1000, "GetDebugStorageChannel", 0, 0, Self::debug_storage_channel),
         guess(2000, "GetGraphicsSystemSession (Switch 2)", 0, 0, Self::graphics),
         guess(2100, "Unknown2100 (guessed)", 0, 128, Self::zeroed),
         guess(2200, "Unknown2200 (guessed)", 0, 128, Self::zeroed),
@@ -1156,6 +1167,7 @@ mod tests {
         own.gives(kernel, 90, &[], &[0; 8]);
         own.event(kernel, 91, &[]);
         own.gives(kernel, 230, &[0; 4], &[0; 4]);
+        let _: Probe<DebugStorageChannel> = own.opens(kernel, 1000, &[]);
         let _: Probe<GraphicsServer> = own.hands(kernel, 2000, &[]);
         for command in [2100, 2200, 2300, 2400, 2401, 2402] {
             own.gives(kernel, command, &[], &[0; 128]);

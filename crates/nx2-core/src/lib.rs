@@ -225,11 +225,14 @@ impl Machine {
     /// The console's time stands still in between.
     pub fn run(&mut self, stop: &AtomicBool) -> Option<Stopped> {
         let (halt, done) = (AtomicBool::new(false), AtomicBool::new(false));
+        let wake = self.kernel.wake_handle();
         let ended = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    if stop.load(Ordering::Relaxed) || self.wanted.get().is_some() {
-                        halt.store(true, Ordering::Relaxed);
+                    if (stop.load(Ordering::Relaxed) || self.wanted.get().is_some())
+                        && !halt.swap(true, Ordering::Release)
+                    {
+                        wake.wake_all();
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }

@@ -266,6 +266,7 @@ None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCra
 | 130 | SetRecordVolumeMuted | 1 | 0 | fixed |
 | 230 | Unknown230 | 4 | 2 | guess |
 | 240 | Unknown240 | 4 | 0 | guess |
+| 1000 | GetDebugStorageChannel | 0 | 0 | fixed |
 | 2000 | GetGraphicsSystemSession (Switch 2) | 0 | 0 | guess |
 | 2100 | Unknown2100 (guessed) | 0 | 128 | guess |
 | 2200 | Unknown2200 (guessed) | 0 | 128 | guess |
@@ -274,7 +275,11 @@ None: 2 GetThisAppletKind, 3 AllowToEnterSleep, 4 DisallowToEnterSleep, 7 GetCra
 | 2401 | Unknown2401 (guessed) | 0 | 128 | guess |
 | 2402 | Unknown2402 (guessed) | 0 | 128 | guess |
 
-None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221, 1000 GetDebugStorageChannel.
+None: 17 SetControllerFirmwareUpdateSection, 18 SetRequiresCaptureButtonShortPressedMessage, 20 SetDesirableKeyboardLayout, 21 GetScreenShotProgramId, 22 Unknown22, 23 Unknown23, 24 Unknown24, 40 CreateManagedDisplayLayer, 41 IsSystemBufferSharingEnabled, 42 GetSystemSharedLayerHandle, 43 GetSystemSharedBufferHandle, 44 CreateManagedDisplaySeparableLayer, 45 SetManagedDisplayLayerSeparationMode, 46 SetRecordingLayerCompositionEnabled, 64 SetInputDetectionSourceSet, 66 GetCurrentIlluminance, 70 ReportMultimediaError, 71 GetCurrentIlluminanceEx, 73 Unknown73, 80 SetWirelessPriorityMode, 110 SetApplicationAlbumUserData, 200 Unknown200, 210 Unknown210, 211 Unknown211, 220 Unknown220, 221 Unknown221.
+
+## IDebugStorageChannel
+
+Nothing is answered yet.
 
 ## IWindowController
 
@@ -630,6 +635,43 @@ None: 10102 UpdateFriendInfo, 10110 GetFriendProfileImage, 10111 GetFriendProfil
 | 1 | Clear | 0 | 0 | works |
 | 2 | Pop | 0 | 16 | works |
 
+## chat:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenSession | 0 | 0 | works |
+| 1 | OpenSessionWithArg | 0 | 0 | works |
+| 2 | OpenUserLayoutCustomizationShimScopedObject | 0 | 0 | fixed |
+| 3 | OpenVirtualCameraShimScopedObject | 0 | 0 | fixed |
+| 4 | OpenUserSelectiveTalkShimScopedObject | 0 | 0 | fixed |
+| 11 | GetRoomInfo | 0 | 0 | fixed |
+
+## nx2:chat:u::0
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 1 | GetEvent (guessed) | 0 | 0 | works |
+| 2 | AttachToRoomInfoChangedEvent | 0 | 0 | works |
+| 3 | AttachToLocalCameraImageProcessingModeChangedEvent | 0 | 0 | works |
+| 4 | AttachToLocalCameraZoomMagnificationChangedEvent | 0 | 0 | works |
+
+## nx2:chat:scoped
+
+Nothing is answered yet.
+
+## stpl:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | OpenUserService | 0 | 0 | works |
+
+## nx2:stpl:user
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | Initialize | 0 | 0 | fixed |
+| 300 | GetGuestHidSharedMemory | 0 | 16 | works |
+
 ## pctl
 
 | Command | Name | In | Out | Answer |
@@ -834,7 +876,9 @@ Nothing is answered yet.
 | 210 | EndPermitVibrationSession | 0 | 0 | fixed |
 | 211 | IsVibrationDeviceMounted | 16 | 1 | works |
 | 212 | SendVibrationValueInBool | 16 | 0 | fixed |
+| 213 | SendVibrationValueInMode | 32 | 0 | fixed |
 | 214 | SendVibrationValuesInMode | 16 | 0 | fixed |
+| 220 | IsOunceVibrationDeviceMounted | 16 | 1 | works |
 | 320 | EnableNpadImu | 0 | 0 | guess |
 | 321 | DisableNpadImu | 0 | 0 | guess |
 | 1000 | SetNpadCommunicationMode | 16 | 0 | fixed |
@@ -852,7 +896,7 @@ Nothing is answered yet.
 | 3140 | SetNmousePointerPosition | 0 | 0 | fixed |
 | 3150 | SetMouseLibraryVersion | 0 | 0 | fixed |
 
-None: 26 ActivateDebugMouse, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 92 SetGestureOutputRanges, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 213 SendVibrationValueInMode, 220 IsOunceVibrationDeviceMounted, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1002 SetTouchScreenConfiguration, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
+None: 26 ActivateDebugMouse, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventHandle, 41 ReleaseXpadIdEventHandle, 51 ActivateXpad, 55 GetXpadIds, 56 ActivateJoyXpad, 58 GetJoyXpadLifoHandle, 59 GetJoyXpadIds, 62 GetSixAxisSensorLifoHandle, 63 ActivateJoySixAxisSensor, 64 DeactivateJoySixAxisSensor, 65 GetJoySixAxisSensorLifoHandle, 73 SetAccelerometerParameters, 74 GetAccelerometerParameters, 75 ResetAccelerometerParameters, 76 SetAccelerometerPlayMode, 77 GetAccelerometerPlayMode, 78 ResetAccelerometerPlayMode, 84 EnableSixAxisSensorUnalteredPassthrough, 85 IsSixAxisSensorUnalteredPassthroughEnabled, 86 StoreSixAxisSensorCalibrationParameter, 87 LoadSixAxisSensorCalibrationParameter, 88 GetSixAxisSensorIcInformation, 89 ResetIsSixAxisSensorDeviceNewlyAssigned, 92 SetGestureOutputRanges, 137 Unknown137, 138 Unknown138, 139 Unknown139, 140 Unknown140, 150 Unknown150, 151 Unknown151, 160 Unknown160, 300 ActivateConsoleSixAxisSensor, 301 StartConsoleSixAxisSensor, 302 StopConsoleSixAxisSensor, 303 ActivateSevenSixAxisSensor, 304 StartSevenSixAxisSensor, 305 StopSevenSixAxisSensor, 306 InitializeSevenSixAxisSensor, 307 FinalizeSevenSixAxisSensor, 308 SetSevenSixAxisSensorFusionStrength, 309 GetSevenSixAxisSensorFusionStrength, 310 ResetSevenSixAxisSensorTimestamp, 311 Unknown311, 312 Unknown312, 322 Unknown322, 323 Unknown323, 324 Unknown324, 400 IsUsbFullKeyControllerEnabled, 401 EnableUsbFullKeyController, 402 IsUsbFullKeyControllerConnected, 403 HasBattery, 404 HasLeftRightBattery, 405 GetNpadInterfaceType, 406 GetNpadLeftRightInterfaceType, 407 GetNpadOfHighestBatteryLevel, 408 GetNpadOfHighestBatteryLevelForJoyRight, 500 GetPalmaConnectionHandle, 501 InitializePalma, 502 AcquirePalmaOperationCompleteEvent, 503 GetPalmaOperationInfo, 504 PlayPalmaActivity, 505 SetPalmaFrModeType, 506 ReadPalmaStep, 507 EnablePalmaStep, 508 ResetPalmaStep, 509 ReadPalmaApplicationSection, 510 WritePalmaApplicationSection, 511 ReadPalmaUniqueCode, 512 SetPalmaUniqueCodeInvalid, 513 WritePalmaActivityEntry, 514 WritePalmaRgbLedPatternEntry, 515 WritePalmaWaveEntry, 516 SetPalmaDataBaseIdentificationVersion, 517 GetPalmaDataBaseIdentificationVersion, 518 SuspendPalmaFeature, 519 GetPalmaOperationResult, 520 ReadPalmaPlayLog, 521 ResetPalmaPlayLog, 522 SetIsPalmaAllConnectable, 523 SetIsPalmaPairedConnectable, 524 PairPalma, 525 SetPalmaBoostMode, 526 CancelWritePalmaWaveEntry, 527 EnablePalmaBoostMode, 528 GetPalmaBluetoothAddress, 529 SetDisallowedPalmaConnection, 550 Unknown550, 1002 SetTouchScreenConfiguration, 1005 Unknown1005, 1270 DeleteButtonConfigStorageRight, 1271 IsUsingCustomButtonConfig, 1272 IsAnyCustomButtonConfigEnabled, 1273 SetAllCustomButtonConfigEnabled, 1274 SetDefaultButtonConfig, 1275 SetAllDefaultButtonConfig, 1276 SetHidButtonConfigEmbedded, 1277 SetHidButtonConfigFull, 1278 SetHidButtonConfigLeft, 1279 SetHidButtonConfigRight, 1280 GetHidButtonConfigEmbedded, 1281 GetHidButtonConfigFull, 1282 GetHidButtonConfigLeft, 1283 GetHidButtonConfigRight, 1284 GetButtonConfigStorageEmbedded, 1285 GetButtonConfigStorageFull, 1286 GetButtonConfigStorageLeft, 1287 GetButtonConfigStorageRight.
 
 ## IAppletResource
 
@@ -870,9 +914,68 @@ None: 26 ActivateDebugMouse, 32 SendKeyboardLockKeyEvent, 40 AcquireXpadIdEventH
 
 | Command | Name | In | Out | Answer |
 |---:|---|---:|---:|---|
+| 0 | GetAudioInManager | 0 | 0 | works |
+| 1 | GetAudioOutManager (guessed) | 0 | 0 | guess |
 | 2 | GetAudioRendererManager (guessed) | 0 | 0 | guess |
 
-None: 0 GetAudioInManager, 1 GetAudioOutManager (guessed).
+## audin:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ListAudioIns | 0 | 4 | works |
+| 1 | OpenAudioIn | 16 | 16 | works |
+| 2 | ListAudioInsAuto | 0 | 4 | works |
+| 3 | OpenAudioInAuto | 16 | 16 | works |
+| 4 | ListAudioInsAutoFiltered | 0 | 4 | works |
+| 5 | OpenAudioInProtocolSpecified | 20 | 16 | works |
+
+## IAudioIn
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetAudioInState | 0 | 4 | works |
+| 1 | Start | 0 | 0 | works |
+| 2 | Stop | 0 | 0 | works |
+| 3 | AppendAudioInBuffer | 8 | 0 | works |
+| 4 | RegisterBufferEvent | 0 | 0 | works |
+| 5 | GetReleasedAudioInBuffers | 0 | 4 | works |
+| 6 | ContainsAudioInBuffer | 8 | 1 | works |
+| 7 | AppendUacInBuffer | 8 | 0 | works |
+| 8 | AppendAudioInBufferAuto | 8 | 0 | works |
+| 9 | GetReleasedAudioInBuffersAuto | 0 | 4 | works |
+| 10 | AppendUacInBufferAuto | 8 | 0 | works |
+| 11 | GetAudioInBufferCount | 0 | 4 | works |
+| 12 | SetDeviceGain | 4 | 0 | works |
+| 13 | GetDeviceGain | 0 | 4 | works |
+| 14 | FlushAudioInBuffers | 0 | 1 | works |
+
+## audout:u
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | ListAudioOuts | 0 | 4 | works |
+| 1 | OpenAudioOut | 16 | 16 | works |
+| 2 | ListAudioOutsAuto | 0 | 4 | works |
+| 3 | OpenAudioOutAuto | 16 | 16 | works |
+
+## IAudioOut
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetAudioOutState | 0 | 4 | works |
+| 1 | Start | 0 | 0 | works |
+| 2 | Stop | 0 | 0 | works |
+| 3 | AppendAudioOutBuffer | 8 | 0 | works |
+| 4 | RegisterBufferEvent | 0 | 0 | works |
+| 5 | GetReleasedAudioOutBuffers | 0 | 4 | works |
+| 6 | ContainsAudioOutBuffer | 8 | 1 | works |
+| 7 | AppendAudioOutBufferAuto | 8 | 0 | works |
+| 8 | GetReleasedAudioOutBuffersAuto | 0 | 4 | works |
+| 9 | GetAudioOutBufferCount | 0 | 4 | works |
+| 10 | GetAudioOutPlayedSampleCount | 0 | 8 | works |
+| 11 | FlushAudioOutBuffers | 0 | 1 | works |
+| 12 | SetAudioOutVolume | 4 | 0 | works |
+| 13 | GetAudioOutVolume | 0 | 4 | works |
 
 ## audren:u
 
@@ -1069,8 +1172,7 @@ None: 100 RequestApplicationFunctionAuthorization, 101 RequestApplicationFunctio
 | 7 | GetWorkBufferSizeForMultiStreamEx | 0 | 4 | works |
 | 8 | GetWorkBufferSizeExEx | 16 | 4 | works |
 | 9 | GetWorkBufferSizeForMultiStreamExEx | 0 | 4 | works |
-
-None: 100 GetClientSession.
+| 100 | GetClientSession | 0 | 0 | works |
 
 ## IHardwareOpusDecoder
 
@@ -1086,6 +1188,22 @@ None: 100 GetClientSession.
 | 7 | DecodeInterleavedForMultiStreamWithPerfAndResetOld | 1 | 16 | works |
 | 8 | DecodeInterleaved | 1 | 16 | works |
 | 9 | DecodeInterleavedForMultiStream | 1 | 16 | works |
+
+## IClientSession
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | GetInstanceSize | 0 | 4 | works |
+| 1 | GetManagerSize | 4 | 4 | works |
+| 10 | OpenManager | 128 | 4 | works |
+
+## IHardwareAudioCodecManagerSession
+
+| Command | Name | In | Out | Answer |
+|---:|---|---:|---:|---|
+| 0 | InitializeInstance | 4 | 0 | works |
+| 1 | FinalizeInstance | 4 | 0 | works |
+| 10 | Execute | 0 | 0 | works |
 
 ## graphics server
 
@@ -1137,7 +1255,7 @@ In the shorter form of messages (TIPC).
 | 424 | Unknown424 | 0 | 128 | guess |
 | 425 | Unknown425 | 0 | 128 | guess |
 | 426 | MapNativeImage | 12 | 148 | guess |
-| 427 | UnmapNativeImage | 4 | 0 | fixed |
+| 427 | UnmapNativeImage | 4 | 0 | works |
 | 428 | QueryNativeImage | 4 | 148 | guess |
 | 429 | CreateNativeImage | 72 | 4 | works |
 | 430 | DestroyNativeImage | 4 | 0 | works |
@@ -1396,6 +1514,6 @@ In the shorter form of messages (TIPC).
 ## Services that are only opened
 
 A game can connect to these, and each of their commands is an error:
-`audin:u`, `audout:u`, `audrec:u`, `bcat:u`, `btm:u`, `caps:su`, `caps:u`, `chat:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `psm`, `sfdnsres`, `spl:`, `ssl`, `stpl:u`, `vi:u`.
+`audrec:u`, `bcat:u`, `btm:u`, `caps:su`, `caps:u`, `csrng`, `fatal:u`, `hidbus`, `irs`, `jit:u`, `ldn:u`, `mii:u`, `mm:u`, `mnpp:app`, `nfc:mf:u`, `nfc:user`, `ngc:u`, `ngct:u`, `npns:u`, `nsd:u`, `ntc`, `nvdrv`, `pdm:qry`, `psm`, `sfdnsres`, `spl:`, `ssl`, `vi:u`.
 
 `bsd:s` and `bsd:a` are refused with error 2021-0008. A game then asks for `bsd:u`.

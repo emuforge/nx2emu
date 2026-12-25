@@ -83,10 +83,10 @@ fn intern_stub_name(name: &str) -> &'static str {
 /// Services that applications can ask for, and that are not written yet.
 #[rustfmt::skip]
 pub(crate) const NOT_WRITTEN: &[&str] = &[
-    "audin:u", "audout:u", "audrec:u", "bcat:u", "btm:u", "caps:su", "caps:u", "chat:u",
+    "audrec:u", "bcat:u", "btm:u", "caps:su", "caps:u",
     "csrng", "fatal:u", "hidbus", "irs", "jit:u", "ldn:u", "mii:u", "mm:u",
     "mnpp:app", "nfc:mf:u", "nfc:user", "ngc:u", "ngct:u", "npns:u", "nsd:u", "ntc", "nvdrv",
-    "pdm:qry", "psm", "sfdnsres", "spl:", "ssl", "stpl:u", "vi:u",
+    "pdm:qry", "psm", "sfdnsres", "spl:", "ssl", "vi:u",
 ];
 
 /// A placeholder service whose commands are logged once and auto-stubbed (Lichii `INx2StubInterface`).

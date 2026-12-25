@@ -362,9 +362,9 @@ impl Shared {
                 drop(state);
                 let mut pictures = if let Some(mut combined) = prefix {
                     combined.extend_from_slice(&packet.data);
-                    decoder.decode(&combined)
+                    decoder.decode_with_pts(&combined, packet.time)
                 } else {
-                    decoder.decode(&packet.data)
+                    decoder.decode_with_pts(&packet.data, packet.time)
                 };
                 if packet.end
                     && let Ok(ref mut list) = pictures
@@ -375,6 +375,8 @@ impl Shared {
                 state = lock(&self.state);
                 self.decoded(&mut state, packet, pictures);
             } else if state.has_room()
+                && !state.ended[0]
+                && !state.ended[1]
                 && let Some(event) = state.event.clone()
             {
                 // One wait takes the signal, and a game can wait again without having sent anything.
@@ -396,7 +398,7 @@ impl Shared {
             Vec::new()
         });
         for picture in pictures {
-            let pts = packet.time;
+            let pts = picture.pts.unwrap_or(packet.time);
             if let Some(last_pts) = state.last_decoded_pts
                 && pts > last_pts
                 && pts - last_pts <= 100_000
@@ -481,11 +483,6 @@ impl Shared {
     }
 }
 
-/// Checks whether a buffer begins with an H.264 Annex-B start code (`00 00 01` or `00 00 00 01`).
-fn is_annex_b(data: &[u8]) -> bool {
-    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
-}
-
 /// `nx2:vdec`: it only opens the other one.
 pub(crate) struct VideoServer {
     pub images: Arc<Images>,
@@ -509,7 +506,17 @@ impl VideoServer {
             journal: call.journal.clone(),
         });
         let decoders = self.decoders.clone();
-        handle(VideoDecoder { shared, decoders, codec: None, event: None, taken: 0 }, call)
+        handle(
+            VideoDecoder {
+                shared,
+                decoders,
+                codec: None,
+                configured_size: (0, 0),
+                event: None,
+                taken: 0,
+            },
+            call,
+        )
     }
 }
 
@@ -525,46 +532,21 @@ pub(crate) struct VideoDecoder {
     decoders: Decoders,
     /// The name of what its thread decodes.
     codec: Option<String>,
+    /// Configured dimensions for deferred codec detection on first input packet.
+    configured_size: (u32, u32),
     event: Option<EventId>,
     /// Packets that were taken.
     taken: u64,
 }
 
 impl VideoDecoder {
-    /// A handle of memory to work in, and its size. It is not needed here.
-    fn initialize(&mut self, call: &mut Call<'_>) -> Answer {
-        match call.request.copied {
-            [Object::Memory(_)] => done(),
-            _ => Err(results::BAD_MEMORY.into()),
-        }
-    }
-
-    /// The name of the format (or Annex-B SPS/PPS config for H.264) and configured width, height, rate.
-    fn configure(&mut self, call: &mut Call<'_>) -> Answer {
-        let params = words::<4>(call).unwrap_or([0; 4]);
-        let (width, height) = (params[0], params[1]);
-        let raw = call.read(0)?;
-        let mut config_data = Vec::new();
-        let mut name = String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap_or_default())
-            .chars()
-            .take(64)
-            .filter(|c| !c.is_control())
-            .collect::<String>();
-        if name.is_empty() && is_annex_b(&raw) {
-            name = "video/avc".into();
-            config_data = raw;
-        }
-        {
-            let state = &mut *lock(&self.shared.state);
-            state.config_data = config_data;
-            state.config_sent = false;
-            state.clock.reset();
-            state.last_decoded_pts = None;
-            state.dropped_in_a_row = 0;
-        }
-        if self.codec.as_deref() == Some(&*name) {
-            return done();
-        }
+    fn start_codec_thread(
+        &mut self,
+        name: String,
+        width: u32,
+        height: u32,
+        call: &Call<'_>,
+    ) -> Result<(), crate::framework::Halt> {
         let decoder =
             if self.codec.is_none() { (self.decoders)(&name, width, height) } else { None };
         let Some(decoder) = decoder else {
@@ -578,6 +560,53 @@ impl VideoDecoder {
             return Err(codes::NO_ROOM.into());
         }
         self.codec = Some(name);
+        Ok(())
+    }
+
+    /// A handle of memory to work in, and its size. It is not needed here.
+    fn initialize(&mut self, call: &mut Call<'_>) -> Answer {
+        match call.request.copied {
+            [Object::Memory(_)] => done(),
+            _ => Err(results::BAD_MEMORY.into()),
+        }
+    }
+
+    /// The name of the format (or Annex-B / AVCC SPS/PPS config for H.264) and configured width, height, rate.
+    fn configure(&mut self, call: &mut Call<'_>) -> Answer {
+        let params = words::<4>(call).unwrap_or([0; 4]);
+        let (width, height) = (params[0], params[1]);
+        self.configured_size = (width, height);
+        let raw = call.read(0)?;
+        let mut config_data = Vec::new();
+        let mut name = String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap_or_default())
+            .chars()
+            .take(64)
+            .filter(|c| !c.is_control())
+            .collect::<String>();
+        if let Some(detected) = nx2_video::detect_mime(&raw) {
+            if detected == "video/avc" && nx2_video::is_h264_stream(&raw) {
+                config_data = raw;
+            }
+            if name.is_empty() || (self.decoders)(&name, width, height).is_none() {
+                name = detected.into();
+            }
+        }
+        {
+            let state = &mut *lock(&self.shared.state);
+            state.config_data = config_data;
+            state.config_sent = false;
+            state.clock.reset();
+            state.last_decoded_pts = None;
+            state.dropped_in_a_row = 0;
+        }
+        if name.is_empty() {
+            // Defer codec detection until the first input packet (Lichii `INx2VideoSession::Configure`).
+            return done();
+        }
+        if self.codec.as_deref() == Some(&*name) {
+            return done();
+        }
+        self.start_codec_thread(name, width, height, call)?;
         done()
     }
 
@@ -622,8 +651,14 @@ impl VideoDecoder {
     }
 
     /// Lends an image. The syncpoint reaches the value in the answer when it has a picture.
-    fn lend(&mut self, image: u32, after: Option<Fence>) -> Answer {
-        self.shared.images.video(image)?;
+    fn lend(&mut self, image: u32, after: Option<Fence>, allow_missing: bool) -> Answer {
+        if allow_missing {
+            if self.shared.images.is_other_image(image) {
+                return Err(codes::NOT_THERE.into());
+            }
+        } else {
+            self.shared.images.video(image)?;
+        }
         let state = &mut *lock(&self.shared.state);
         state.goal = state.goal.wrapping_add(1);
         state.registered.insert(image);
@@ -638,7 +673,7 @@ impl VideoDecoder {
         Out::new().u32(!self.shared.syncpoint).u32(0).u64(state.goal.into()).reply()
     }
     fn register(&mut self, call: &mut Call<'_>) -> Answer {
-        self.lend(call.params().u32()?, None)
+        self.lend(call.params().u32()?, None, false)
     }
     /// The image, a word that is not known, and the fence of the game's own reads.
     fn give_back(&mut self, call: &mut Call<'_>) -> Answer {
@@ -662,7 +697,7 @@ impl VideoDecoder {
                 );
             }
         }
-        self.lend(image, fence(words[2], words[4]))
+        self.lend(image, fence(words[2], words[4]), true)
     }
     fn unregister(&mut self, call: &mut Call<'_>) -> Answer {
         let image = call.params().u32()?;
@@ -675,8 +710,12 @@ impl VideoDecoder {
     /// A packet, its time in microseconds, and whether it is the last. The answer is how many there were.
     fn submit(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<3>(call)?;
-        let packet =
-            Packet { data: call.read(0)?, time: long(&words, 0), end: words[2] & 0xff != 0 };
+        let data = call.read(0)?;
+        if self.codec.is_none() && nx2_video::is_h264_stream(&data) {
+            let (w, h) = self.configured_size;
+            let _ = self.start_codec_thread("video/avc".into(), w, h, call);
+        }
+        let packet = Packet { data, time: long(&words, 0), end: words[2] & 0xff != 0 };
         if !lock(&self.shared.state).submit(packet) {
             return Err(BUSY.into());
         }
@@ -763,6 +802,7 @@ mod tests {
                     height: 3,
                     luma: vec![n; 15],
                     color: vec![n + 1; 12],
+                    pts: None,
                 }]),
             }
         }
@@ -991,15 +1031,21 @@ mod tests {
         assert_eq!(reply.result, results::UNKNOWN);
         assert!(video.journal.take_lines().iter().any(|line| line.contains("no decoder")));
         // Colors that are not made, too many, too large, and memory that is too small.
-        s.server.fails(k, 991, &wish(2, &[1]), codes::BAD_SIZE);
+        s.server.fails(k, 991, &wish(0, &[1]), codes::BAD_SIZE);
+        // BGRA8 (2) and RGBA8 (3) decoder images are supported (4 bpp, 64B pitch, 128-row pad).
+        s.server.gives(k, 991, &wish(2, &[1]), &bytes(&[0x2000, 0, 0x2000, 0]));
+        s.server.gives(k, 991, &wish(3, &[1]), &bytes(&[0x2000, 0, 0x2000, 0]));
         s.server.fails(k, 991, &wish(1, &[65]), codes::BAD_SIZE);
         let mut large = wish(1, &[1]);
         large[8..12].fill(0xff);
         s.server.fails(k, 991, &large, codes::BAD_SIZE);
         s.server.fails(k, 911, &wish(1, &[3, 1]), codes::BAD_SIZE);
         s.server.fails(k, 911, &wish(1, &[1, 9]), codes::NOT_THERE);
-        // An image for the display is not one for movies, and the other way round.
-        s.server.fails(k, 428, &bytes(&[s.image]), codes::NOT_THERE);
+        // Decoder images can be queried (428) and unmapped (427) just like native images (Lichii `nx2_gsv.h`).
+        let queried = s.server.call(k, 428, &bytes(&[s.image]));
+        assert_eq!(queried.result, ResultCode::SUCCESS);
+        assert_eq!(queried.data.len(), 148);
+        s.server.gives(k, 427, &bytes(&[s.image]), &[]);
         s.server.gives(k, 912, &bytes(&[s.image]), &[]);
         s.server.fails(k, 961, &bytes(&[s.image]), codes::NOT_THERE);
     }

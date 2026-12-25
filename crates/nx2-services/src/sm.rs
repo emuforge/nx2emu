@@ -103,8 +103,8 @@ mod tests {
         let kernel = &mut FakeKernel::new();
         let mut sm = Probe::new(manager());
         sm.gives(kernel, 0, &[], &[]);
-        let mut session = sm.call(kernel, 1, b"chat:u\0\0").sessions.remove(0);
-        assert_eq!(session.name(), "chat:u");
+        let mut session = sm.call(kernel, 1, b"bcat:u\0\0").sessions.remove(0);
+        assert_eq!(session.name(), "bcat:u");
         let request = nx2_kernel::ipc::Request {
             protocol: nx2_kernel::ipc::Protocol::Cmif,
             command: 3,
@@ -126,7 +126,7 @@ mod tests {
         let lines = sm.journal.take_lines();
         assert_eq!(
             lines,
-            ["chat:u opened, and nothing answers it yet", "chat:u 3: unknown is not answered"]
+            ["bcat:u opened, and nothing answers it yet", "bcat:u 3: unknown is not answered"]
         );
     }
 }

@@ -7,7 +7,7 @@ use rav1d::{
     Settings,
 };
 
-use crate::{Decoder, Picture, interleave_uv_row};
+use crate::{Decoder, PendingPts, Picture, interleave_uv_row};
 
 /// The most samples allowed in one frame, matching VP9's highest level.
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
@@ -19,6 +19,7 @@ const MAX_FRAME_DELAY: u32 = 4;
 pub(crate) struct Av1 {
     /// None after a panic or open failure, until the next reset.
     inner: Option<Inner>,
+    pending_pts: PendingPts,
 }
 
 impl Av1 {
@@ -31,7 +32,7 @@ impl Av1 {
         settings.set_n_threads(threads);
         settings.set_max_frame_delay(threads.min(MAX_FRAME_DELAY));
         settings.set_frame_size_limit(MAX_LUMA_SAMPLES);
-        Self { inner: Inner::with_settings(&settings).ok() }
+        Self { inner: Inner::with_settings(&settings).ok(), pending_pts: PendingPts::default() }
     }
 
     /// Calls `f`, turning any panic into an error and dropping the decoder until reset.
@@ -85,8 +86,17 @@ impl Decoder for Av1 {
         })?
     }
 
+    fn decode_with_pts(&mut self, packet: &[u8], pts: u64) -> Result<Vec<Picture>, String> {
+        self.pending_pts.push(pts);
+        let mut pics = self.decode(packet)?;
+        for pic in &mut pics {
+            pic.pts = self.pending_pts.pop_min().or(Some(pts));
+        }
+        Ok(pics)
+    }
+
     fn drain(&mut self) -> Result<Vec<Picture>, String> {
-        self.guard(|inner| {
+        let mut pictures = self.guard(|inner| {
             let mut pictures = Vec::new();
             // If `send_data` cleared rav1d's internal drain flag, the first `get_picture` sets
             // it and may return `TryAgain`; a second call then enters drain mode for delayed frames.
@@ -106,10 +116,15 @@ impl Decoder for Av1 {
                     Err(err) => return Err(err.to_string()),
                 }
             }
-        })?
+        })??;
+        for pic in &mut pictures {
+            pic.pts = self.pending_pts.pop_min();
+        }
+        Ok(pictures)
     }
 
     fn reset(&mut self) {
+        self.pending_pts.clear();
         *self = Self::new();
     }
 }
@@ -242,7 +257,7 @@ fn convert_picture(pic: &RawPicture) -> Result<Picture, String> {
         }
     };
 
-    Ok(Picture { width, height, luma, color })
+    Ok(Picture { width, height, luma, color, pts: None })
 }
 
 #[cfg(test)]

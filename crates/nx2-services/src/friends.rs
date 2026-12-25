@@ -211,6 +211,71 @@ impl Interface for Notifications {
     }
 }
 
+/// `chat:u`: Switch 2 GameChat service (after Lichii `friend.cpp` `IChatService`).
+pub struct ChatService;
+
+impl ChatService {
+    fn open_session(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(ChatSession::default())
+    }
+    fn open_scoped_stub(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(ChatScopedStub)
+    }
+    /// Returns an empty `nn::chat::RoomInfo` (`0xF0` zeroed bytes).
+    fn room_info(&mut self, call: &mut Call<'_>) -> Answer {
+        const ROOM_INFO_SIZE: usize = 0xf0;
+        let out_size = call.output_size(0);
+        if out_size > 0 {
+            call.write(0, &vec![0u8; out_size.min(ROOM_INFO_SIZE)])?;
+        }
+        done()
+    }
+}
+
+impl Interface for ChatService {
+    const NAME: &'static str = "chat:u";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "OpenSession", 0, 0, Self::open_session),
+        real(1, "OpenSessionWithArg", 0, 0, Self::open_session),
+        fixed(2, "OpenUserLayoutCustomizationShimScopedObject", 0, 0, Self::open_scoped_stub),
+        fixed(3, "OpenVirtualCameraShimScopedObject", 0, 0, Self::open_scoped_stub),
+        fixed(4, "OpenUserSelectiveTalkShimScopedObject", 0, 0, Self::open_scoped_stub),
+        fixed(11, "GetRoomInfo", 0, 0, Self::room_info),
+    ];
+}
+
+/// `nx2:chat:u::0`: session returned by `chat:u` cmds 0 and 1 (Lichii `IChatSession`).
+#[derive(Default)]
+pub struct ChatSession(Events<u32>);
+
+impl ChatSession {
+    fn event(&mut self, call: &mut Call<'_>) -> Answer {
+        let (ev, _) = self.0.get(call.request.command, call.kernel);
+        event(ev)
+    }
+}
+
+impl Interface for ChatSession {
+    const NAME: &'static str = "nx2:chat:u::0";
+    const CMIF: &'static [Command<Self>] = &[
+        real(1, "GetEvent (guessed)", 0, 0, Self::event),
+        real(2, "AttachToRoomInfoChangedEvent", 0, 0, Self::event),
+        real(3, "AttachToLocalCameraImageProcessingModeChangedEvent", 0, 0, Self::event),
+        real(4, "AttachToLocalCameraZoomMagnificationChangedEvent", 0, 0, Self::event),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        self.0.close(kernel);
+    }
+}
+
+/// Stub scoped object returned by `chat:u` cmds 2, 3, and 4.
+pub struct ChatScopedStub;
+
+impl Interface for ChatScopedStub {
+    const NAME: &'static str = "nx2:chat:scoped";
+    const CMIF: &'static [Command<Self>] = &[];
+}
+
 #[cfg(test)]
 mod tests {
     use nx2_kernel::ipc::Direction::Out as Write;
@@ -253,5 +318,21 @@ mod tests {
         let small = friends.full(kernel, 10700, &[0; 24], &[buffer(0, 8, Write, true)], &[]);
         assert_eq!(small.result, results::TOO_SHORT);
         friends.all_tried(kernel);
+
+        let mut chat = Probe::new(ChatService);
+        let mut session: Probe<ChatSession> = chat.opens(kernel, 0, &[]);
+        let _: Probe<ChatSession> = chat.opens(kernel, 1, &[0; 4]);
+        let _: Probe<ChatScopedStub> = chat.opens(kernel, 2, &[]);
+        let _: Probe<ChatScopedStub> = chat.opens(kernel, 3, &[]);
+        let _: Probe<ChatScopedStub> = chat.opens(kernel, 4, &[]);
+        kernel.space.copy_in(nx2_types::VAddr(crate::testing::AT), &[0x55; 0xf0]).expect("mapped");
+        chat.gives_with(kernel, 11, &[], &[buffer(0, 0xf0, Write, false)], &[]);
+        assert_eq!(memory(kernel, 0, 0xf0), [0; 0xf0]);
+        for cmd in 1..=4 {
+            let ev = session.event(kernel, cmd, &[]);
+            assert!(!kernel.is_signalled(ev));
+        }
+        session.session.close(kernel);
+        chat.all_tried(kernel);
     }
 }

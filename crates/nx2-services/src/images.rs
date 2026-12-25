@@ -36,6 +36,36 @@ pub(crate) fn long(words: &[u32], at: usize) -> u64 {
 /// 64 bytes of a row, the format, and one of two kinds of blocks. The rest is 0.
 pub(crate) type Wish = [u32; 16];
 
+/// Pixel format of a Switch 2 video decoder image (Lichii `Nx2CalculateDecoderImageLayout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoFormat {
+    /// Two-plane NV12 (`wish[1]` = 1 or 4, CPU descriptor kind `0xa`).
+    Nv12,
+    /// Single-plane BGRA8 (`wish[1]` = 2 or 5, CPU descriptor kind `0x9`).
+    Bgra8,
+    /// Single-plane RGBA8 (`wish[1]` = 3, 6, or HDR 10..=13, CPU descriptor kind `0x8`).
+    Rgba8,
+}
+
+impl VideoFormat {
+    pub fn from_wish(code: u32) -> Option<Self> {
+        match code {
+            1 | 4 => Some(Self::Nv12),
+            2 | 5 => Some(Self::Bgra8),
+            3 | 6 | 10..=13 => Some(Self::Rgba8),
+            _ => None,
+        }
+    }
+
+    pub const fn descriptor_kind(self) -> u32 {
+        match self {
+            Self::Nv12 => 0xa,
+            Self::Bgra8 => 0x9,
+            Self::Rgba8 => 0x8,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub width: u32,
@@ -69,24 +99,42 @@ impl Shape {
         Self { width, height, pitch, block_height_log2, bytes_per_pixel, size, alignment }
     }
 
-    /// An image for a movie: linear, and its color, at half the height, begins behind 128 rows or a multiple. The wish has the kind
-    /// and the size less one. Kinds 1 and 4 are NV12. The others have no answer.
+    /// An image for a movie (Lichii `Nx2CalculateDecoderImageLayout`): NV12 (1, 4), BGRA8 (2, 5),
+    /// or RGBA8 (3, 6, 10..=13), rows padded to 128, pitch aligned to 64, pool capped at 2 GiB.
     pub fn video(wish: &Wish, count: u32) -> Option<Self> {
         const MOST: u32 = 8192;
+        const MAX_POOL_BYTES: u64 = 2 << 30;
+        let format = VideoFormat::from_wish(wish[1])?;
         let (width, height) = ((wish[2] & 0xffff) + 1, (wish[2] >> 16) + 1);
-        let pitch = u64::from(width).next_multiple_of(64);
-        let shape = Self {
+        if width > MOST || height > MOST || count > 64 {
+            return None;
+        }
+        let (bytes_per_pixel, pitch, size) = match format {
+            VideoFormat::Nv12 => {
+                let pitch = u64::from(width).next_multiple_of(64);
+                let size = Self::color(pitch, height)
+                    + pitch * u64::from(height.div_ceil(2)).next_multiple_of(128);
+                (1, pitch, size)
+            }
+            VideoFormat::Bgra8 | VideoFormat::Rgba8 => {
+                let pitch = (u64::from(width) * 4).next_multiple_of(64);
+                let size = pitch * u64::from(height).next_multiple_of(128);
+                (4, pitch, size)
+            }
+        };
+        let total = size.checked_mul(u64::from(count.max(1)))?;
+        if total > MAX_POOL_BYTES {
+            return None;
+        }
+        Some(Self {
             width,
             height,
             pitch,
             block_height_log2: 0,
-            bytes_per_pixel: 1,
-            size: Self::color(pitch, height)
-                + pitch * u64::from(height.div_ceil(2)).next_multiple_of(128),
+            bytes_per_pixel,
+            size,
             alignment: 0x2000,
-        };
-        let fits = width <= MOST && height <= MOST && count <= 64;
-        (fits && matches!(wish[1], 1 | 4)).then_some(shape)
+        })
     }
 
     /// Where the color of a movie's image begins.
@@ -116,6 +164,8 @@ struct Pool {
     memory: u32,
     /// For the pictures of a movie, and not for the display.
     video: bool,
+    /// Set when `MapNativeImage` (426) maps a decoder image for GPU sampling.
+    gpu_read: bool,
 }
 
 #[derive(Default)]
@@ -269,12 +319,16 @@ impl Images {
             return Err(codes::NO_ROOM);
         }
         let first = std::mem::replace(&mut state.last_image, last) + 1;
-        state.pools.insert(first, Pool { wish, shape, count, memory, video });
+        state.pools.insert(first, Pool { wish, shape, count, memory, video, gpu_read: false });
         Ok(first)
     }
 
     pub fn remove_pool(&self, first: u32) -> Result<(), ResultCode> {
         lock(&self.0).pools.remove(&first).map(|_| ()).ok_or(codes::NOT_THERE)
+    }
+
+    pub fn is_other_image(&self, id: u32) -> bool {
+        lock(&self.0).find(id, false).is_ok()
     }
 
     pub fn image(&self, id: u32) -> Result<Image, ResultCode> {
@@ -292,21 +346,101 @@ impl Images {
     pub fn video(&self, id: u32) -> Result<VideoImage, ResultCode> {
         let state = &*lock(&self.0);
         let (pool, offset) = state.find(id, true)?;
-        let place = state.memories.get(&pool.memory).and_then(|memory| memory.place.clone());
-        Ok(VideoImage { shape: pool.shape, offset, place })
+        let memory = state.memories.get(&pool.memory);
+        let format = VideoFormat::from_wish(pool.wish[1]).unwrap_or(VideoFormat::Nv12);
+        Ok(VideoImage {
+            wish: pool.wish,
+            shape: pool.shape,
+            format,
+            offset,
+            gpu_read: pool.gpu_read,
+            pieces: memory.map(|m| m.pieces.clone()).unwrap_or_default(),
+            place: memory.and_then(|m| m.place.clone()),
+        })
+    }
+
+    /// Marks a decoder image pool as GPU-sampled (`MapNativeImage` 426) and returns its image info
+    /// together with whether `gpu_read` transitioned from `false` to `true`.
+    pub fn mark_video_gpu_read(&self, id: u32) -> Result<(VideoImage, bool), ResultCode> {
+        let state = &mut *lock(&self.0);
+        let (&first, pool) = state.pools.range_mut(..=id).next_back().ok_or(codes::NOT_THERE)?;
+        let index = id - first;
+        if index >= pool.count || !pool.video {
+            return Err(codes::NOT_THERE);
+        }
+        let became_gpu_read = !pool.gpu_read;
+        pool.gpu_read = true;
+        let offset = u64::from(index) * pool.shape.size;
+        let wish = pool.wish;
+        let shape = pool.shape;
+        let format = VideoFormat::from_wish(wish[1]).unwrap_or(VideoFormat::Nv12);
+        let memory = state.memories.get(&pool.memory);
+        Ok((
+            VideoImage {
+                wish,
+                shape,
+                format,
+                offset,
+                gpu_read: true,
+                pieces: memory.map(|m| m.pieces.clone()).unwrap_or_default(),
+                place: memory.and_then(|m| m.place.clone()),
+            },
+            became_gpu_read,
+        ))
     }
 }
 
 /// An image for a movie, and where it is.
 pub(crate) struct VideoImage {
+    pub wish: Wish,
     pub shape: Shape,
+    pub format: VideoFormat,
     /// Where it lies in its memory.
     pub offset: u64,
+    pub gpu_read: bool,
+    pub pieces: Vec<(PAddr, u64)>,
     place: Option<(AddressSpace, VAddr)>,
 }
 
+/// Swizzles a pitch-linear 4-bpp image into Tegra 16-GOB block-linear (`block_height_log2 = 4`,
+/// 64-byte GOB width, 8 rows per GOB, matching Lichii `nx2_gsv.h` `SwizzleBlockLinear`).
+fn swizzle_block_linear_16gob(linear: &[u8], width: usize, height: usize, dst: &mut [u8]) {
+    const GOB_WIDTH: usize = 64;
+    const GOB_HEIGHT: usize = 8;
+    const GOB_SIZE: usize = GOB_WIDTH * GOB_HEIGHT;
+    const BLOCK_HEIGHT_GOBS: usize = 16;
+    const BLOCK_HEIGHT_ROWS: usize = GOB_HEIGHT * BLOCK_HEIGHT_GOBS;
+    let row_bytes = width * 4;
+    let gobs_x = row_bytes.div_ceil(GOB_WIDTH);
+    let block_row_bytes = gobs_x * BLOCK_HEIGHT_GOBS * GOB_SIZE;
+    for y in 0..height {
+        let block_y = y / BLOCK_HEIGHT_ROWS;
+        let in_block_y = y % BLOCK_HEIGHT_ROWS;
+        let gob_y = in_block_y / GOB_HEIGHT;
+        let in_gob_y = in_block_y % GOB_HEIGHT;
+        let src_row = y * row_bytes;
+        for x_byte in (0..row_bytes).step_by(16) {
+            let gob_x = x_byte / GOB_WIDTH;
+            let in_gob_x = x_byte % GOB_WIDTH;
+            let gob_offset = ((in_gob_x & 0x20) << 3)
+                | ((in_gob_y & 0x06) << 5)
+                | ((in_gob_x & 0x10) << 1)
+                | ((in_gob_y & 0x01) << 4)
+                | (in_gob_x & 0x0f);
+            let dst_off = block_y * block_row_bytes
+                + (gob_x * BLOCK_HEIGHT_GOBS + gob_y) * GOB_SIZE
+                + gob_offset;
+            let copy = 16.min(row_bytes - x_byte);
+            if dst_off + copy <= dst.len() && src_row + x_byte + copy <= linear.len() {
+                dst[dst_off..dst_off + copy]
+                    .copy_from_slice(&linear[src_row + x_byte..src_row + x_byte + copy]);
+            }
+        }
+    }
+}
+
 impl VideoImage {
-    /// Where its color lies in its memory.
+    /// Where its color lies in its memory (NV12).
     pub fn color(&self) -> u64 {
         self.offset + Shape::color(self.shape.pitch, self.shape.height)
     }
@@ -316,27 +450,73 @@ impl VideoImage {
         [self.shape.width.min(picture.width), self.shape.height.min(picture.height)]
     }
 
+    /// A graphics address of the decoder image if its backing memory is already GPU-mapped.
+    pub fn address(&self, spaces: &Spaces, space: Option<u32>) -> Option<(SpaceId, GpuVa, Hold)> {
+        spaces.find(space, &self.pieces, self.offset, self.shape.size)
+    }
+
+    /// Converts an already-written pitch-linear non-NV12 decoder image in guest memory to 16-GOB
+    /// block-linear layout when `MapNativeImage` marks the pool as GPU-sampled.
+    pub fn relayout_to_block_linear(&self) {
+        if self.format == VideoFormat::Nv12 {
+            return;
+        }
+        let Some((space, start)) = &self.place else { return };
+        let (w, h) = (self.shape.width as usize, self.shape.height as usize);
+        let pitch = self.shape.pitch as usize;
+        let row_bytes = w * 4;
+        let mut linear = vec![0u8; row_bytes * h];
+        for row in 0..h {
+            let at = VAddr(start.0 + self.offset + (row * pitch) as u64);
+            if space.copy_out(at, &mut linear[row * row_bytes..(row + 1) * row_bytes]).is_err() {
+                return;
+            }
+        }
+        let mut tiled = vec![0u8; self.shape.size as usize];
+        swizzle_block_linear_16gob(&linear, w, h, &mut tiled);
+        let _ = space.copy_in(VAddr(start.0 + self.offset), &tiled);
+    }
+
     /// Writes that part, as a store of the game would, so that a renderer sees it. Whether the memory was there.
     pub fn write(&self, picture: &Picture) -> bool {
         let Some((space, start)) = &self.place else { return false };
         let [columns, rows] = self.part(picture).map(|n| n as usize);
-        let width = picture.width as usize;
-        let planes = [
-            (self.offset, &picture.luma, width, columns, rows),
-            (
-                self.color(),
-                &picture.color,
-                width.next_multiple_of(2),
-                columns.next_multiple_of(2),
-                rows.div_ceil(2),
-            ),
-        ];
-        planes.into_iter().all(|(at, data, stride, columns, rows)| {
-            data.chunks_exact(stride.max(1)).take(rows).enumerate().all(|(n, row)| {
-                let at = VAddr(start.0 + at + n as u64 * self.shape.pitch);
-                space.copy_in(at, &row[..columns]).is_ok()
-            })
-        })
+        match self.format {
+            VideoFormat::Nv12 => {
+                let width = picture.width as usize;
+                let planes = [
+                    (self.offset, &picture.luma, width, columns, rows),
+                    (
+                        self.color(),
+                        &picture.color,
+                        width.next_multiple_of(2),
+                        columns.next_multiple_of(2),
+                        rows.div_ceil(2),
+                    ),
+                ];
+                planes.into_iter().all(|(at, data, stride, columns, rows)| {
+                    data.chunks_exact(stride.max(1)).take(rows).enumerate().all(|(n, row)| {
+                        let at = VAddr(start.0 + at + n as u64 * self.shape.pitch);
+                        space.copy_in(at, &row[..columns]).is_ok()
+                    })
+                })
+            }
+            VideoFormat::Bgra8 | VideoFormat::Rgba8 => {
+                let bgra = self.format == VideoFormat::Bgra8;
+                let linear = nx2_video::nv12_to_rgba(picture, columns as u32, rows as u32, bgra);
+                if self.gpu_read {
+                    let mut tiled = vec![0u8; self.shape.size as usize];
+                    swizzle_block_linear_16gob(&linear, columns, rows, &mut tiled);
+                    space.copy_in(VAddr(start.0 + self.offset), &tiled).is_ok()
+                } else {
+                    let row_bytes = columns * 4;
+                    linear.chunks_exact(row_bytes.max(1)).take(rows).enumerate().all(|(n, row)| {
+                        let at = VAddr(start.0 + self.offset + n as u64 * self.shape.pitch);
+                        space.copy_in(at, row).is_ok()
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -650,7 +830,8 @@ mod tests {
         let mut wish = Wish::default();
         (wish[1], wish[2]) = (1, 1 << 16 | 1);
         let id = images.add_video(wish, 1, memory).expect("it fits");
-        let picture = Picture { width: 2, height: 2, luma: vec![7; 4], color: vec![8; 2] };
+        let picture =
+            Picture { width: 2, height: 2, luma: vec![7; 4], color: vec![8; 2], pts: None };
         assert!(!images.video(id).expect("it is there").write(&picture));
         for (at, there) in [(AT + 0x1000, true), (AT, false), (0, false), (u64::MAX, false)] {
             let part = (handle, 0x1000, 0x4000);

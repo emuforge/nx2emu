@@ -399,6 +399,9 @@ impl State {
                     let buttons = |pad: &Option<Pad>| pad.map(|pad| pad.buttons);
                     let wakes = self.asleep[player] && buttons(place) != buttons(&pad);
                     let other = wakes || place.is_some() != pad.is_some();
+                    if !other && *place == pad {
+                        return Vec::new();
+                    }
                     self.asleep[player] &= !wakes;
                     *place = pad;
                     if other {
@@ -408,6 +411,9 @@ impl State {
             }
             Input::Touches(mut touches) => {
                 touches.truncate(FINGERS);
+                if self.touches == touches {
+                    return Vec::new();
+                }
                 self.touches = touches;
             }
         }
@@ -943,6 +949,31 @@ impl Controllers {
         let motor = motor(call.params().bytes::<4>(4)?)?;
         Out::new().bool(self.0.state().has(motor)).reply()
     }
+    /// Switch 2 `SendVibrationValueInMode` (213): accepts either `[mode, handle, value]` or
+    /// `[handle, mode, value]` and silently drops unrecognized handles (Lichii `hid_server.cpp`).
+    fn shake_in_mode(&mut self, call: &mut Call<'_>) -> Answer {
+        let raw = call.params().bytes::<24>(4)?;
+        let value: Shaking = raw[8..24].try_into().expect("16 bytes");
+        let floats_ok =
+            value.as_chunks::<4>().0.iter().all(|chunk| f32::from_le_bytes(*chunk).is_finite());
+        if floats_ok {
+            for offset in [4usize, 0usize] {
+                let handle: [u8; 4] = raw[offset..offset + 4].try_into().expect("4 bytes");
+                if let Ok(motor) = motor(handle) {
+                    self.0.state().shake(motor, value);
+                    break;
+                }
+            }
+        }
+        done()
+    }
+    /// Switch 2 `IsOunceVibrationDeviceMounted` (220): unrecognized handles report `false` instead
+    /// of returning an error (Lichii `hid_server.cpp`).
+    fn is_ounce_mounted(&mut self, call: &mut Call<'_>) -> Answer {
+        let handle = call.params().bytes::<4>(4)?;
+        let mounted = motor(handle).is_ok_and(|motor| self.0.state().has(motor));
+        Out::new().bool(mounted).reply()
+    }
     fn vibration_list(&mut self, call: &mut Call<'_>) -> Answer {
         call.session(VibrationList)
     }
@@ -1061,9 +1092,9 @@ impl Interface for Controllers {
         fixed(210, "EndPermitVibrationSession", 0, 0, Self::nothing),
         real(211, "IsVibrationDeviceMounted", 16, 1, Self::is_mounted),
         fixed(212, "SendVibrationValueInBool", 16, 0, Self::shake_simply),
-        named(213, "SendVibrationValueInMode"),
+        fixed(213, "SendVibrationValueInMode", 32, 0, Self::shake_in_mode),
         fixed(214, "SendVibrationValuesInMode", 16, 0, Self::shake_all_in_mode),
-        named(220, "IsOunceVibrationDeviceMounted"),
+        real(220, "IsOunceVibrationDeviceMounted", 16, 1, Self::is_ounce_mounted),
         named(300, "ActivateConsoleSixAxisSensor"),
         named(301, "StartConsoleSixAxisSensor"),
         named(302, "StopConsoleSixAxisSensor"),
@@ -1587,11 +1618,9 @@ mod tests {
         for command in (67..=72).chain(79..=83).chain([107, 108]).chain(122..=125) {
             let _ = s.hid.call(kernel, command, &[0; 24]);
         }
-        for command in (128..=133)
-            .chain(200..=202)
-            .chain(204..=208)
-            .chain([211, 212, 1001, 3110, 3111, 3112, 3113, 3130, 3131, 3132, 3139, 3140, 3150])
-        {
+        for command in (128..=133).chain(200..=202).chain(204..=208).chain([
+            211, 212, 213, 220, 1001, 3110, 3111, 3112, 3113, 3130, 3131, 3132, 3139, 3140, 3150,
+        ]) {
             let _ = s.hid.call(kernel, command, &[0; 32]);
         }
         s.hid.gives(kernel, 101, &[0; 8], &[7, 0, 0, 0]);

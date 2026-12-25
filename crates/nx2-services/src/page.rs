@@ -6,7 +6,8 @@ use crate::background::Finished;
 use crate::framework::{Basis, Command, Interface};
 use crate::{
     acc, am, aoc, apm, applets, auddmg, bsd, display, ectx, friends, fsp, gpu_session, graphics,
-    hid, lm, nifm, nvdrv, opus, pctl, pl, ports, prepo, ro, set, sm, sound, time, video,
+    hid, lm, nifm, nvdrv, opus, pctl, pl, ports, prepo, ro, set, sm, sound, streamplay, time,
+    video,
 };
 
 const INTRO: &str = "\
@@ -90,6 +91,7 @@ fn write() -> String {
     section::<am::CommonState>(p);
     section::<am::LockAccessor>(p);
     section::<am::SelfController>(p);
+    section::<am::DebugStorageChannel>(p);
     section::<am::WindowController>(p);
     section::<am::AudioController>(p);
     section::<am::DisplayController>(p);
@@ -117,6 +119,11 @@ fn write() -> String {
     section::<friends::Friends>(p);
     section::<friends::FriendService>(p);
     section::<friends::Notifications>(p);
+    section::<friends::ChatService>(p);
+    section::<friends::ChatSession>(p);
+    section::<friends::ChatScopedStub>(p);
+    section::<streamplay::StreamPlay>(p);
+    section::<streamplay::StreamPlayUser>(p);
     section::<pctl::ParentalControls>(p);
     section::<pctl::ParentalControl>(p);
     section::<fsp::FileService>(p);
@@ -131,6 +138,10 @@ fn write() -> String {
     section::<hid::AppletResource>(p);
     section::<hid::VibrationList>(p);
     section::<sound::AudioClient>(p);
+    section::<sound::AudioInManager>(p);
+    section::<sound::AudioIn>(p);
+    section::<sound::AudioOutManager>(p);
+    section::<sound::AudioOut>(p);
     section::<sound::RendererManager>(p);
     section::<sound::Renderer>(p);
     section::<sound::AudioDevice>(p);
@@ -145,6 +156,8 @@ fn write() -> String {
     section::<ro::RoService>(p);
     section::<opus::OpusDecoders>(p);
     section::<opus::OpusDecoder>(p);
+    section::<opus::HwacodClient>(p);
+    section::<opus::HwacodManager>(p);
     section::<graphics::GraphicsServer>(p);
     section::<nvdrv::DriverSession>(p);
     section::<gpu_session::GpuSession>(p);
@@ -221,6 +234,10 @@ fn every_table_is_in_order() {
     sorted::<friends::Friends>();
     sorted::<friends::FriendService>();
     sorted::<friends::Notifications>();
+    sorted::<friends::ChatService>();
+    sorted::<friends::ChatSession>();
+    sorted::<streamplay::StreamPlay>();
+    sorted::<streamplay::StreamPlayUser>();
     sorted::<fsp::FileService>();
     sorted::<fsp::DataStorage>();
     sorted::<fsp::FileSystem>();
@@ -228,6 +245,11 @@ fn every_table_is_in_order() {
     sorted::<fsp::OpenFile>();
     sorted::<fsp::Directory>();
     sorted::<hid::Controllers>();
+    sorted::<sound::AudioClient>();
+    sorted::<sound::AudioInManager>();
+    sorted::<sound::AudioIn>();
+    sorted::<sound::AudioOutManager>();
+    sorted::<sound::AudioOut>();
     sorted::<sound::Renderer>();
     sorted::<sound::AudioDevice>();
     sorted::<auddmg::AudioDeviceManager>();
@@ -241,6 +263,8 @@ fn every_table_is_in_order() {
     sorted::<ro::RoService>();
     sorted::<opus::OpusDecoders>();
     sorted::<opus::OpusDecoder>();
+    sorted::<opus::HwacodClient>();
+    sorted::<opus::HwacodManager>();
     sorted::<graphics::GraphicsServer>();
     sorted::<nvdrv::DriverSession>();
     sorted::<gpu_session::GpuSession>();

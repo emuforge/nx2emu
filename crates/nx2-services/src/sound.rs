@@ -2,13 +2,14 @@
 //!
 //! `nx2-audio` mixes it, and a [`SoundOut`] of the front end plays it.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use nx2_audio::Output;
-use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object, Signal};
+use nx2_kernel::ipc::{EventId, KernelCalls, MemoryId, Object, Reply, Signal};
 use nx2_mem::AddressSpace;
-use nx2_types::{COUNTER_HZ, Clock, ResultCode};
+use nx2_types::{COUNTER_HZ, Clock, ResultCode, VAddr};
 
 use crate::framework::{
     Answer, Call, Command, Events, Interface, Out, done, event, fixed, guess, named, real,
@@ -364,6 +365,12 @@ impl Sound {
 pub struct AudioClient(pub(crate) Sound);
 
 impl AudioClient {
+    fn inputs(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(AudioInManager)
+    }
+    fn outputs(&mut self, call: &mut Call<'_>) -> Answer {
+        call.session(AudioOutManager(self.0.clone()))
+    }
     fn renderers(&mut self, call: &mut Call<'_>) -> Answer {
         call.session(RendererManager(self.0.clone()))
     }
@@ -372,10 +379,567 @@ impl AudioClient {
 impl Interface for AudioClient {
     const NAME: &'static str = "aud:u";
     const CMIF: &'static [Command<Self>] = &[
-        named(0, "GetAudioInManager"),
-        named(1, "GetAudioOutManager (guessed)"),
+        real(0, "GetAudioInManager", 0, 0, Self::inputs),
+        guess(1, "GetAudioOutManager (guessed)", 0, 0, Self::outputs),
         guess(2, "GetAudioRendererManager (guessed)", 0, 0, Self::renderers),
     ];
+}
+
+const AUDIO_NOT_FOUND: ResultCode = ResultCode::new(153, 1);
+const AUDIO_OPERATION_FAILED: ResultCode = ResultCode::new(153, 2);
+const AUDIO_INVALID_RATE: ResultCode = ResultCode::new(153, 1001);
+const AUDIO_INVALID_CHANNELS: ResultCode = ResultCode::new(153, 1002);
+const MAX_AUDIO_BUFFERS: usize = 32;
+
+const DEVICE_OUT: [u8; 0x100] = name("DeviceOut");
+const DEVICE_IN: [u8; 0x100] = name("AudioBuiltInMicrophone");
+
+/// `audout:u`: Switch 1/2 PCM audio output manager (Lichii `audio_out_manager.cpp`).
+pub struct AudioOutManager(pub(crate) Sound);
+
+impl AudioOutManager {
+    fn list(&mut self, call: &mut Call<'_>) -> Answer {
+        let count = call.write_items(0, &[DEVICE_OUT])?;
+        Out::new().u32(count as u32).reply()
+    }
+
+    fn open(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut params = call.params();
+        let sample_rate = params.u32()? as i32;
+        let channel_count = (params.u32()? & 0xffff) as u16;
+        let _aruid = params.u64()?;
+        if !matches!(call.request.copied, [Object::Process]) {
+            return Err(BAD_HANDLE.into());
+        }
+        let raw_name = call.read(0)?;
+        let requested =
+            String::from_utf8_lossy(raw_name.split(|&b| b == 0).next().unwrap_or_default());
+        if !requested.is_empty() && requested != "DeviceOut" {
+            return Err(AUDIO_NOT_FOUND.into());
+        }
+        if sample_rate > 0 && sample_rate != 48_000 {
+            return Err(AUDIO_INVALID_RATE.into());
+        }
+        let channels = match channel_count {
+            0 | 2 => 2u32,
+            6 => 6u32,
+            _ => return Err(AUDIO_INVALID_CHANNELS.into()),
+        };
+        if call.write_items(0, &[DEVICE_OUT])? == 0 {
+            return Err(TOO_SMALL.into());
+        }
+        let release_event = call.kernel.create_event();
+        let clock = call.kernel.clock().clone();
+        let shared = Arc::new(AudioOutShared {
+            state: Mutex::new(AudioOutState {
+                started: false,
+                channels,
+                volume: 1.0,
+                played_samples: 0,
+                next_due: clock.ticks(),
+                queued: VecDeque::new(),
+                released: VecDeque::new(),
+            }),
+            memory: call.kernel.memory().clone(),
+            clock,
+            event: call.kernel.signaller(release_event),
+            speaker: self.0.speaker.clone(),
+            device_volume: self.0.volume.clone(),
+        });
+        if self.0.alone {
+            let weak = Arc::downgrade(&shared);
+            let _ = std::thread::Builder::new()
+                .name("audout".to_owned())
+                .spawn(move || AudioOutShared::run(&weak));
+        }
+        let data = Out::new().u32(48_000).u32(channels).u32(2).u32(1).into_bytes();
+        let session = crate::framework::open(AudioOut { shared, release_event }, call.journal);
+        let mut reply = Reply::with(data);
+        reply.sessions.push(session);
+        Ok(reply)
+    }
+}
+
+impl Interface for AudioOutManager {
+    const NAME: &'static str = "audout:u";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "ListAudioOuts", 0, 4, Self::list),
+        real(1, "OpenAudioOut", 16, 16, Self::open),
+        real(2, "ListAudioOutsAuto", 0, 4, Self::list),
+        real(3, "OpenAudioOutAuto", 16, 16, Self::open),
+    ];
+}
+
+struct QueuedAudioBuffer {
+    tag: u64,
+    samples: VAddr,
+    size: u64,
+    frames: u64,
+    due: u64,
+}
+
+struct AudioOutState {
+    started: bool,
+    channels: u32,
+    volume: f32,
+    played_samples: u64,
+    next_due: u64,
+    queued: VecDeque<QueuedAudioBuffer>,
+    released: VecDeque<u64>,
+}
+
+struct AudioOutShared {
+    state: Mutex<AudioOutState>,
+    memory: AddressSpace,
+    clock: Arc<dyn Clock>,
+    event: Arc<dyn Signal>,
+    speaker: Option<Arc<Speaker>>,
+    device_volume: Arc<Mutex<f32>>,
+}
+
+impl AudioOutShared {
+    fn run(shared: &Weak<Self>) {
+        while let Some(shared) = shared.upgrade() {
+            shared.advance();
+            drop(shared);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn advance(&self) {
+        let now = self.clock.ticks();
+        let mut ready = Vec::new();
+        let (channels, volume) = {
+            let mut st = lock(&self.state);
+            if !st.started {
+                return;
+            }
+            while let Some(front) = st.queued.front() {
+                if front.due > now {
+                    break;
+                }
+                let buf = st.queued.pop_front().expect("checked");
+                st.played_samples = st.played_samples.saturating_add(buf.frames);
+                st.released.push_back(buf.tag);
+                ready.push(buf);
+            }
+            (st.channels, st.volume * *lock(&self.device_volume))
+        };
+        if ready.is_empty() {
+            return;
+        }
+        if let Some(speaker) = &self.speaker {
+            for buf in &ready {
+                let bytes = (buf.size as usize).min(48_000 * 6 * 2);
+                if bytes >= 2 && buf.samples.0 != 0 {
+                    let mut raw = vec![0u8; bytes & !1];
+                    if self.memory.copy_out(buf.samples, &mut raw).is_ok() {
+                        let samples: Vec<i16> = raw
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| i16::from_le_bytes(*pair))
+                            .collect();
+                        let out =
+                            Output { name: String::new(), channels: channels as usize, samples };
+                        let mixed = stereo(&out, volume);
+                        if speaker.out.queued() < speaker.out.period() + 4800 {
+                            speaker.out.push(&mixed);
+                        }
+                    }
+                }
+            }
+        }
+        self.event.signal();
+    }
+}
+
+/// `IAudioOut` (Lichii `audio_out.cpp`).
+pub struct AudioOut {
+    shared: Arc<AudioOutShared>,
+    release_event: EventId,
+}
+
+impl AudioOut {
+    fn state(&mut self, _: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        let started = lock(&self.shared.state).started;
+        Out::new().u32(u32::from(!started)).reply()
+    }
+    fn start(&mut self, _: &mut Call<'_>) -> Answer {
+        let mut st = lock(&self.shared.state);
+        if st.started {
+            return Err(AUDIO_OPERATION_FAILED.into());
+        }
+        st.started = true;
+        let mut cursor = self.shared.clock.ticks();
+        for buf in &mut st.queued {
+            let ticks = buf.frames.saturating_mul(COUNTER_HZ) / 48_000;
+            cursor = cursor.saturating_add(ticks);
+            buf.due = cursor;
+        }
+        st.next_due = cursor;
+        done()
+    }
+    fn stop(&mut self, _: &mut Call<'_>) -> Answer {
+        let mut st = lock(&self.shared.state);
+        if st.started {
+            st.started = false;
+            let mut released_any = false;
+            while let Some(buf) = st.queued.pop_front() {
+                st.released.push_back(buf.tag);
+                released_any = true;
+            }
+            if released_any {
+                self.shared.event.signal();
+            }
+        }
+        done()
+    }
+    fn append(&mut self, call: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        let tag = call.params().u64()?;
+        let raw = call.read(0)?;
+        if raw.len() < 0x28 {
+            return Err(TOO_SMALL.into());
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+        let samples = VAddr(u64_at(8));
+        let size = u64_at(0x18);
+        let mut st = lock(&self.shared.state);
+        if st.queued.len() + st.released.len() >= MAX_AUDIO_BUFFERS {
+            return Err(ResultCode::new(153, 8).into());
+        }
+        let frame_bytes = u64::from(st.channels) * 2;
+        let frames = size / frame_bytes.max(2);
+        let now = self.shared.clock.ticks();
+        let base = st.next_due.max(now);
+        let ticks = frames.saturating_mul(COUNTER_HZ) / 48_000;
+        let due = base.saturating_add(ticks);
+        st.next_due = due;
+        st.queued.push_back(QueuedAudioBuffer { tag, samples, size, frames, due });
+        done()
+    }
+    fn register_event(&mut self, _: &mut Call<'_>) -> Answer {
+        event(self.release_event)
+    }
+    fn released(&mut self, call: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        let out_size = call.output_size(0);
+        let cap = out_size / 8;
+        let mut tags = Vec::new();
+        {
+            let mut st = lock(&self.shared.state);
+            while tags.len() < cap {
+                let Some(tag) = st.released.pop_front() else { break };
+                tags.push(tag);
+            }
+        }
+        let mut bytes = Vec::with_capacity(tags.len() * 8);
+        for tag in &tags {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+        }
+        if !bytes.is_empty() {
+            call.write(0, &bytes)?;
+        } else if out_size >= 8 {
+            call.write(0, &[0u8; 8])?;
+        }
+        Out::new().u32(tags.len() as u32).reply()
+    }
+    fn contains(&mut self, call: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        let tag = call.params().u64()?;
+        let st = lock(&self.shared.state);
+        let present = st.queued.iter().any(|b| b.tag == tag) || st.released.contains(&tag);
+        Out::new().bool(present).reply()
+    }
+    fn count(&mut self, _: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        let st = lock(&self.shared.state);
+        Out::new().u32((st.queued.len() + st.released.len()) as u32).reply()
+    }
+    fn played_samples(&mut self, _: &mut Call<'_>) -> Answer {
+        self.shared.advance();
+        Out::new().u64(lock(&self.shared.state).played_samples).reply()
+    }
+    fn flush(&mut self, _: &mut Call<'_>) -> Answer {
+        let mut st = lock(&self.shared.state);
+        let mut any = false;
+        while let Some(buf) = st.queued.pop_front() {
+            st.released.push_back(buf.tag);
+            any = true;
+        }
+        if any {
+            self.shared.event.signal();
+        }
+        Out::new().bool(any).reply()
+    }
+    fn set_volume(&mut self, call: &mut Call<'_>) -> Answer {
+        lock(&self.shared.state).volume = call.params().f32()?;
+        done()
+    }
+    fn volume(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().f32(lock(&self.shared.state).volume).reply()
+    }
+}
+
+impl Interface for AudioOut {
+    const NAME: &'static str = "IAudioOut";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "GetAudioOutState", 0, 4, Self::state),
+        real(1, "Start", 0, 0, Self::start),
+        real(2, "Stop", 0, 0, Self::stop),
+        real(3, "AppendAudioOutBuffer", 8, 0, Self::append),
+        real(4, "RegisterBufferEvent", 0, 0, Self::register_event),
+        real(5, "GetReleasedAudioOutBuffers", 0, 4, Self::released),
+        real(6, "ContainsAudioOutBuffer", 8, 1, Self::contains),
+        real(7, "AppendAudioOutBufferAuto", 8, 0, Self::append),
+        real(8, "GetReleasedAudioOutBuffersAuto", 0, 4, Self::released),
+        real(9, "GetAudioOutBufferCount", 0, 4, Self::count),
+        real(10, "GetAudioOutPlayedSampleCount", 0, 8, Self::played_samples),
+        real(11, "FlushAudioOutBuffers", 0, 1, Self::flush),
+        real(12, "SetAudioOutVolume", 4, 0, Self::set_volume),
+        real(13, "GetAudioOutVolume", 0, 4, Self::volume),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        lock(&self.shared.state).started = false;
+        kernel.close_event(self.release_event);
+    }
+}
+
+/// `audin:u`: silent microphone capture manager (Lichii `audio_in_manager.cpp`).
+pub struct AudioInManager;
+
+impl AudioInManager {
+    fn list(&mut self, call: &mut Call<'_>) -> Answer {
+        let count = call.write_items(0, &[DEVICE_IN])?;
+        Out::new().u32(count as u32).reply()
+    }
+
+    fn open_with_protocol(&mut self, call: &mut Call<'_>, has_protocol: bool) -> Answer {
+        let mut params = call.params();
+        if has_protocol {
+            let _protocol = params.u32()?;
+        }
+        let sample_rate = params.u32()? as i32;
+        let channel_count = (params.u32()? & 0xffff) as u16;
+        let _aruid = params.u64()?;
+        if !matches!(call.request.copied, [Object::Process]) {
+            return Err(BAD_HANDLE.into());
+        }
+        if sample_rate > 0 && sample_rate != 48_000 {
+            return Err(AUDIO_INVALID_RATE.into());
+        }
+        let channels = match channel_count {
+            0 | 2 => 2u32,
+            1 => 1u32,
+            _ => return Err(AUDIO_INVALID_CHANNELS.into()),
+        };
+        if call.write_items(0, &[DEVICE_IN])? == 0 {
+            return Err(TOO_SMALL.into());
+        }
+        let release_event = call.kernel.create_event();
+        let data = Out::new().u32(48_000).u32(channels).u32(2).u32(1).into_bytes();
+        let session = crate::framework::open(
+            AudioIn {
+                started: false,
+                channels,
+                gain: 1.0,
+                release_event,
+                queued: VecDeque::new(),
+                released: VecDeque::new(),
+                next_due: call.kernel.clock().ticks(),
+            },
+            call.journal,
+        );
+        let mut reply = Reply::with(data);
+        reply.sessions.push(session);
+        Ok(reply)
+    }
+
+    fn open(&mut self, call: &mut Call<'_>) -> Answer {
+        self.open_with_protocol(call, false)
+    }
+
+    fn open_protocol(&mut self, call: &mut Call<'_>) -> Answer {
+        self.open_with_protocol(call, true)
+    }
+}
+
+impl Interface for AudioInManager {
+    const NAME: &'static str = "audin:u";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "ListAudioIns", 0, 4, Self::list),
+        real(1, "OpenAudioIn", 16, 16, Self::open),
+        real(2, "ListAudioInsAuto", 0, 4, Self::list),
+        real(3, "OpenAudioInAuto", 16, 16, Self::open),
+        real(4, "ListAudioInsAutoFiltered", 0, 4, Self::list),
+        real(5, "OpenAudioInProtocolSpecified", 20, 16, Self::open_protocol),
+    ];
+}
+
+/// `IAudioIn`: captures silence on guest clock pace (Lichii `audio_in.cpp`).
+pub struct AudioIn {
+    started: bool,
+    channels: u32,
+    gain: f32,
+    release_event: EventId,
+    queued: VecDeque<QueuedAudioBuffer>,
+    released: VecDeque<u64>,
+    next_due: u64,
+}
+
+impl AudioIn {
+    fn advance(&mut self, call: &mut Call<'_>) {
+        if !self.started {
+            return;
+        }
+        let now = call.kernel.clock().ticks();
+        let mut released_any = false;
+        while let Some(front) = self.queued.front() {
+            if front.due > now {
+                break;
+            }
+            let buf = self.queued.pop_front().expect("checked");
+            if buf.samples.0 != 0 && buf.size > 0 {
+                let len = (buf.size as usize).min(48_000 * 2 * 2);
+                let _ = call.memory().copy_in(buf.samples, &vec![0u8; len]);
+            }
+            self.released.push_back(buf.tag);
+            released_any = true;
+        }
+        if released_any {
+            call.kernel.signal(self.release_event);
+        }
+    }
+
+    fn state(&mut self, call: &mut Call<'_>) -> Answer {
+        self.advance(call);
+        Out::new().u32(u32::from(!self.started)).reply()
+    }
+    fn start(&mut self, call: &mut Call<'_>) -> Answer {
+        if self.started {
+            return Err(AUDIO_OPERATION_FAILED.into());
+        }
+        self.started = true;
+        let mut cursor = call.kernel.clock().ticks();
+        for buf in &mut self.queued {
+            let ticks = buf.frames.saturating_mul(COUNTER_HZ) / 48_000;
+            cursor = cursor.saturating_add(ticks);
+            buf.due = cursor;
+        }
+        self.next_due = cursor;
+        done()
+    }
+    fn stop(&mut self, call: &mut Call<'_>) -> Answer {
+        if self.started {
+            self.started = false;
+            let mut any = false;
+            while let Some(buf) = self.queued.pop_front() {
+                self.released.push_back(buf.tag);
+                any = true;
+            }
+            if any {
+                call.kernel.signal(self.release_event);
+            }
+        }
+        done()
+    }
+    fn append(&mut self, call: &mut Call<'_>) -> Answer {
+        self.advance(call);
+        let tag = call.params().u64()?;
+        let raw = call.read(0)?;
+        if raw.len() < 0x28 {
+            return Err(TOO_SMALL.into());
+        }
+        let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap());
+        let samples = VAddr(u64_at(8));
+        let size = u64_at(0x18);
+        if self.queued.len() + self.released.len() >= MAX_AUDIO_BUFFERS {
+            return Err(ResultCode::new(153, 8).into());
+        }
+        let frames = size / (u64::from(self.channels) * 2).max(2);
+        let base = self.next_due.max(call.kernel.clock().ticks());
+        let due = base.saturating_add(frames.saturating_mul(COUNTER_HZ) / 48_000);
+        self.next_due = due;
+        self.queued.push_back(QueuedAudioBuffer { tag, samples, size, frames, due });
+        done()
+    }
+    fn register_event(&mut self, _: &mut Call<'_>) -> Answer {
+        event(self.release_event)
+    }
+    fn released(&mut self, call: &mut Call<'_>) -> Answer {
+        self.advance(call);
+        let out_size = call.output_size(0);
+        let cap = out_size / 8;
+        let mut tags = Vec::new();
+        while tags.len() < cap {
+            let Some(tag) = self.released.pop_front() else { break };
+            tags.push(tag);
+        }
+        let mut bytes = Vec::with_capacity(tags.len() * 8);
+        for tag in &tags {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+        }
+        if !bytes.is_empty() {
+            call.write(0, &bytes)?;
+        } else if out_size >= 8 {
+            call.write(0, &[0u8; 8])?;
+        }
+        Out::new().u32(tags.len() as u32).reply()
+    }
+    fn contains(&mut self, call: &mut Call<'_>) -> Answer {
+        self.advance(call);
+        let tag = call.params().u64()?;
+        let present = self.queued.iter().any(|b| b.tag == tag) || self.released.contains(&tag);
+        Out::new().bool(present).reply()
+    }
+    fn count(&mut self, call: &mut Call<'_>) -> Answer {
+        self.advance(call);
+        Out::new().u32((self.queued.len() + self.released.len()) as u32).reply()
+    }
+    fn set_gain(&mut self, call: &mut Call<'_>) -> Answer {
+        self.gain = call.params().f32()?;
+        done()
+    }
+    fn gain(&mut self, _: &mut Call<'_>) -> Answer {
+        Out::new().f32(self.gain).reply()
+    }
+    fn flush(&mut self, call: &mut Call<'_>) -> Answer {
+        let mut any = false;
+        while let Some(buf) = self.queued.pop_front() {
+            self.released.push_back(buf.tag);
+            any = true;
+        }
+        if any {
+            call.kernel.signal(self.release_event);
+        }
+        Out::new().bool(any).reply()
+    }
+}
+
+impl Interface for AudioIn {
+    const NAME: &'static str = "IAudioIn";
+    const CMIF: &'static [Command<Self>] = &[
+        real(0, "GetAudioInState", 0, 4, Self::state),
+        real(1, "Start", 0, 0, Self::start),
+        real(2, "Stop", 0, 0, Self::stop),
+        real(3, "AppendAudioInBuffer", 8, 0, Self::append),
+        real(4, "RegisterBufferEvent", 0, 0, Self::register_event),
+        real(5, "GetReleasedAudioInBuffers", 0, 4, Self::released),
+        real(6, "ContainsAudioInBuffer", 8, 1, Self::contains),
+        real(7, "AppendUacInBuffer", 8, 0, Self::append),
+        real(8, "AppendAudioInBufferAuto", 8, 0, Self::append),
+        real(9, "GetReleasedAudioInBuffersAuto", 0, 4, Self::released),
+        real(10, "AppendUacInBufferAuto", 8, 0, Self::append),
+        real(11, "GetAudioInBufferCount", 0, 4, Self::count),
+        real(12, "SetDeviceGain", 4, 0, Self::set_gain),
+        real(13, "GetDeviceGain", 0, 4, Self::gain),
+        real(14, "FlushAudioInBuffers", 0, 1, Self::flush),
+    ];
+    fn close(&mut self, kernel: &mut dyn KernelCalls) {
+        kernel.close_event(self.release_event);
+    }
 }
 
 /// `audren:u`.
@@ -1075,5 +1639,62 @@ mod tests {
         }
         device.gives(kernel, 20, &[], &[0; 4]);
         device.all_tried(kernel);
+    }
+
+    #[test]
+    fn audio_out_and_in_release_buffers_on_clock() {
+        let kernel = &mut FakeKernel::new();
+        let sound = Sound::new(false, None);
+        let mut client = Probe::new(AudioClient(sound));
+        let mut out_mgr: Probe<AudioOutManager> = client.opens(kernel, 1, &[]);
+        let mut in_mgr: Probe<AudioInManager> = client.opens(kernel, 0, &[]);
+
+        // ListAudioOuts / ListAudioIns
+        let list_buf = [buffer(0, 0x100, Write, false)];
+        out_mgr.gives_with(kernel, 0, &[], &list_buf, &[1, 0, 0, 0]);
+        assert_eq!(memory(kernel, 0, 10), *b"DeviceOut\0");
+        in_mgr.gives_with(kernel, 0, &[], &list_buf, &[1, 0, 0, 0]);
+
+        // OpenAudioOut (48 kHz stereo)
+        kernel.space.copy_in(VAddr(AT), &DEVICE_OUT).expect("mapped");
+        let open_bufs = [buffer(0, 0x100, In, false), buffer(0x200, 0x100, Write, false)];
+        let params = Out::new().u32(48_000).u32(2).u64(1).into_bytes();
+        let mut reply = out_mgr.full(kernel, 1, &params, &open_bufs, &[Object::Process]);
+        assert_eq!(reply.result, ResultCode::SUCCESS);
+        assert_eq!(reply.data, Out::new().u32(48_000).u32(2).u32(2).u32(1).into_bytes());
+        let mut out = Probe::<AudioOut>::over(reply.sessions.remove(0), out_mgr.journal.clone());
+        let ev = out.event(kernel, 4, &[]);
+        out.gives(kernel, 0, &[], &[1, 0, 0, 0]);
+        out.gives(kernel, 1, &[], &[]);
+        out.gives(kernel, 0, &[], &[0, 0, 0, 0]);
+
+        // Append a 240-frame (5 ms) stereo PCM16 buffer (960 bytes) and advance clock by 10 ms.
+        let mut desc = vec![0u8; 0x28];
+        desc[8..16].copy_from_slice(&(AT + 0x400).to_le_bytes());
+        desc[0x18..0x20].copy_from_slice(&960u64.to_le_bytes());
+        kernel.space.copy_in(VAddr(AT + 0x300), &desc).expect("mapped");
+        let tag = 0x1234_5678_u64;
+        out.gives_with(kernel, 3, &tag.to_le_bytes(), &[buffer(0x300, 0x28, In, false)], &[]);
+        out.gives(kernel, 6, &tag.to_le_bytes(), &[1, 0, 0, 0]);
+        out.gives(kernel, 9, &[], &[1, 0, 0, 0]);
+        kernel.ticks_pass(COUNTER_HZ / 100);
+        let rel = out.full(kernel, 5, &[], &[buffer(0x800, 16, Write, false)], &[]);
+        assert_eq!(rel.result, ResultCode::SUCCESS);
+        assert_eq!(rel.data, 1u32.to_le_bytes());
+        assert_eq!(long(&memory(kernel, 0x800, 8), 0), tag);
+        assert!(kernel.is_signalled(ev));
+        out.gives(kernel, 10, &[], &240u64.to_le_bytes());
+        out.gives(kernel, 2, &[], &[]);
+        out.session.close(kernel);
+
+        // OpenAudioIn and flush silent capture buffer.
+        let mut reply = in_mgr.full(kernel, 1, &params, &open_bufs, &[Object::Process]);
+        assert_eq!(reply.result, ResultCode::SUCCESS);
+        let mut audin = Probe::<AudioIn>::over(reply.sessions.remove(0), in_mgr.journal.clone());
+        let _in_ev = audin.event(kernel, 4, &[]);
+        audin.gives(kernel, 1, &[], &[]);
+        audin.gives_with(kernel, 3, &tag.to_le_bytes(), &[buffer(0x300, 0x28, In, false)], &[]);
+        audin.gives(kernel, 14, &[], &[1, 0, 0, 0]);
+        audin.session.close(kernel);
     }
 }

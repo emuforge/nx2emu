@@ -81,6 +81,10 @@ struct Space {
     tiles: Maps,
     /// By first address.
     regions: BTreeMap<u64, Region>,
+    /// Alias GPU VA mappings owned by `MapNativeImage` (426) for decoder images (`start -> end`).
+    aliases: BTreeMap<u64, u64>,
+    /// Next alias VA cursor (Lichii `nx2_gsv.h` starts at `0xB0_0000_0000`, aligned to 64 KiB).
+    next_alias: u64,
 }
 
 /// Takes a range out of what is mapped.
@@ -603,6 +607,72 @@ impl Spaces {
         let range = graphics_pages(first, last)?;
         let (id, _) = lock(&self.state).space(space)?;
         self.gpu.set_kind(id, GpuVa(range.start), range.end - range.start, kind);
+        Ok(())
+    }
+
+    /// Maps physical `pieces[offset..offset + size]` into a 64 KiB-aligned alias VA in `space`
+    /// starting at `0xB0_0000_0000` (matching Lichii `Nx2NativeObjects::QueryMappedImage` for
+    /// decoder images whose CPU backing is not already mapped into the GPU address space).
+    pub fn map_alias(
+        &self,
+        number: u32,
+        pieces: &[(PAddr, u64)],
+        offset: u64,
+        size: u64,
+        kind: u8,
+    ) -> Result<GpuVa, ResultCode> {
+        const ALIAS_BASE: u64 = 0xb0_0000_0000;
+        const ALIAS_ALIGN: u64 = 0x1_0000;
+        if size == 0 || !offset.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return Err(codes::BAD_SIZE);
+        }
+        let wanted = parts(pieces, offset, size);
+        if wanted.iter().map(|(_, len)| len).sum::<u64>() != size {
+            return Err(codes::NOT_MAPPED);
+        }
+        let mut state = lock(&self.state);
+        let (id, space) = state.space(number)?;
+        let span = size.next_multiple_of(ALIAS_ALIGN);
+        let mut candidate = space.next_alias.max(ALIAS_BASE);
+        if candidate.checked_add(span).is_none_or(|end| end > END) {
+            candidate = ALIAS_BASE;
+        }
+        let va = loop {
+            let Some(end) = candidate.checked_add(span).filter(|&end| end <= END) else {
+                return Err(codes::NO_ROOM);
+            };
+            let overlaps = space
+                .aliases
+                .range(..end)
+                .next_back()
+                .is_some_and(|(&s, &e)| s < end && e > candidate)
+                || space
+                    .maps
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(&s, m)| s < end && m.end > candidate);
+            if !overlaps {
+                break candidate;
+            }
+            candidate = end;
+        };
+        space.aliases.insert(va, va + size);
+        space.next_alias = va + span;
+        let mut at = GpuVa(va);
+        for (start, len) in wanted {
+            self.gpu.map(id, at, start, len, MapFlags { kind, sparse: false });
+            at = at.add(len);
+        }
+        Ok(GpuVa(va))
+    }
+
+    /// Unmaps an alias VA previously created by [`Spaces::map_alias`].
+    pub fn unmap_alias(&self, number: u32, va: u64) -> Result<(), ResultCode> {
+        let mut state = lock(&self.state);
+        let (id, space) = state.space(number)?;
+        if let Some(end) = space.aliases.remove(&va) {
+            self.gpu.unmap(id, GpuVa(va), end - va, false);
+        }
         Ok(())
     }
 }

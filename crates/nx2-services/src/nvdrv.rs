@@ -25,7 +25,6 @@ pub(crate) mod codes {
     pub const BAD_VALUE: u32 = 0xb;
     pub const THERE_ALREADY: u32 = 0xd;
     pub const NO_RESOURCE: u32 = 0xf;
-    pub const CANNOT_OPEN: u32 = 0x3_0003;
 }
 
 /// A device that is open.
@@ -38,8 +37,10 @@ enum Device {
     Group,
     /// `/dev/nvhost-gpu`.
     Channel(Box<Channel>),
-    /// `/dev/nvhost-ctrl`: syncpoints and their events. No call of a Switch 2 game to it is known.
+    /// `/dev/nvhost-ctrl`: syncpoints and their events.
     Control,
+    /// Unknown Switch 2 `/dev/*` device stubbed in non-strict mode (Lichii `nx2_stub_device`).
+    Stub(String),
 }
 
 /// An address space of the driver.
@@ -161,7 +162,7 @@ impl DriverSession {
             path => {
                 let path: String = path.chars().take(64).filter(|c| !c.is_control()).collect();
                 call.journal.missing(format!("the driver has no device {path:?}"))?;
-                return Out::new().u32(u32::MAX).u32(codes::CANNOT_OPEN).reply();
+                Device::Stub(path)
             }
         };
         let number = self.next;
@@ -198,10 +199,18 @@ impl DriverSession {
         let known = match self.devices.get(&number) {
             // Errors of the processor (1), and one that is not known. Neither comes yet.
             Some(Device::Processor) => matches!(which, 1 | 2),
-            // Two for debuggers, and an error of the channel.
+            // Two for debuggers, an error of the channel, or any Switch 2 channel event on demand
+            // (Lichii `nvhost_gpu.cpp:693-701`).
             Some(Device::Channel(_)) if matches!(which, 1..=3) => true,
-            Some(Device::Channel(_)) if which == 7 => {
-                call.journal.once("event 7 of a channel is not understood, and never comes".into());
+            Some(Device::Channel(_)) => {
+                call.journal
+                    .once(format!("event {which} of a channel is not understood, and never comes"));
+                true
+            }
+            Some(Device::Stub(path)) => {
+                call.journal.once(format!(
+                    "stub driver device {path:?} event {which} is not understood, and never comes"
+                ));
                 true
             }
             _ => false,
@@ -233,17 +242,24 @@ impl DriverSession {
             }
             Some(Device::Group) => self.group(ioctl as u16, &data, call),
             Some(Device::Channel(channel)) => channel.ioctl(ioctl as u16, &mut data, call.journal),
-            Some(Device::Control) => None,
+            Some(Device::Control | Device::Stub(_)) => None,
             None => Some(Err(codes::NOT_IMPLEMENTED)),
             Some(Device::Processor) => processor(&*self.spaces.gpu, ioctl as u16, &mut data),
             Some(Device::Space(space)) => {
                 address_space(&self.spaces, space, ioctl as u16, &mut data)
             }
         };
-        let Some(result) = result else {
-            let (group, number) = (char::from((ioctl >> 8) as u8), ioctl & 0xff);
-            call.journal.missing(format!("driver call {group:?} {number:#x} ({ioctl:#010x})"))?;
-            return Out::new().u32(codes::NOT_IMPLEMENTED).reply();
+        let result = match result {
+            Some(result) => result,
+            None => {
+                // Lichii `nx2_stub_device.h`, `nvhost_gpu.cpp`, `nvhost_ctrl_gpu.cpp`: log unknown
+                // Switch 2 ioctls once (stopping in strict mode) and reply OK with zeroed outputs.
+                let (group, cmd) = (char::from((ioctl >> 8) as u8), ioctl & 0xff);
+                call.journal.missing(format!("driver call {group:?} {cmd:#x} ({ioctl:#010x})"))?;
+                data.parameters.fill(0);
+                data.extra.fill(0);
+                Ok(())
+            }
         };
         if comes_back && result.is_ok() {
             if let Some(known) = known_size(ioctl as u16) {
@@ -560,9 +576,10 @@ mod tests {
         let short = send(d, kernel, (1, 0x8028_4702), &[0; 9], 0);
         assert_eq!(short, (codes::BAD_PARAMETER, vec![0xeeee_eeee; 9], vec![]));
         assert_eq!(send(d, kernel, (9, 0x8008_4714), &[0; 2], 0).0, codes::NOT_IMPLEMENTED);
+        // Unknown Switch 2 ioctls succeed with zeroed output and log once (Lichii parity).
         for _ in 0..2 {
             let unknown = send(d, kernel, (1, 0xc004_47aa), &[5], 0);
-            assert_eq!(unknown, (codes::NOT_IMPLEMENTED, vec![0xeeee_eeee], vec![]));
+            assert_eq!(unknown, (codes::OK, vec![0], vec![]));
         }
         assert_eq!(d.journal.take_lines(), ["driver call 'G' 0xaa (0xc00447aa)"]);
     }
@@ -772,20 +789,26 @@ mod tests {
     fn devices_and_events() {
         let kernel = &mut FakeKernel::new();
         let mut driver = session();
-        let refused = device(&mut driver, kernel, "/dev/none");
-        assert_eq!(refused, [0xff, 0xff, 0xff, 0xff, 3, 0, 3, 0]);
-        device(&mut driver, kernel, "/dev/nvhost-ctrl-gpu");
-        let reply = driver.full(kernel, 4, &[1, 0, 0, 0, 1, 0, 0, 0], &[], &[]);
+        // Unknown Switch 2 devices open as logged stubs in non-strict mode (Lichii `nx2_stub_device`).
+        let stub = device(&mut driver, kernel, "/dev/none");
+        assert_eq!(stub, [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            send(&mut driver, kernel, (1, 0xc004_47bb), &[7], 0),
+            (codes::OK, vec![0], vec![])
+        );
+        let proc_fd = device(&mut driver, kernel, "/dev/nvhost-ctrl-gpu");
+        assert_eq!(proc_fd, [2, 0, 0, 0, 0, 0, 0, 0]);
+        let reply = driver.full(kernel, 4, &[2, 0, 0, 0, 1, 0, 0, 0], &[], &[]);
         assert_eq!((reply.data, reply.copies.len()), (vec![0; 4], 1));
-        driver.gives(kernel, 4, &[1, 0, 0, 0, 3, 0, 0, 0], &[4, 0, 0, 0]);
+        driver.gives(kernel, 4, &[2, 0, 0, 0, 3, 0, 0, 0], &[4, 0, 0, 0]);
         driver.gives(kernel, 4, &[7, 0, 0, 0, 1, 0, 0, 0], &[4, 0, 0, 0]);
         driver.gives(kernel, 3, &[], &[0; 4]);
         driver.gives(kernel, 13, &[1], &[]);
-        driver.gives(kernel, 2, &[1, 0, 0, 0], &[0; 4]);
-        driver.gives(kernel, 1, &[1, 0, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0]);
+        driver.gives(kernel, 2, &[2, 0, 0, 0], &[0; 4]);
+        driver.gives(kernel, 1, &[2, 0, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0]);
         let empty = [buffer(0, 0, In, false), buffer(0, 0, In, false)];
-        driver.gives_with(kernel, 11, &[1, 0, 0, 0, 0, 0, 0, 0], &empty, &[1, 0, 0, 0]);
-        driver.gives(kernel, 12, &[1, 0, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0]);
+        driver.gives_with(kernel, 11, &[2, 0, 0, 0, 0, 0, 0, 0], &empty, &[1, 0, 0, 0]);
+        driver.gives(kernel, 12, &[2, 0, 0, 0, 0, 0, 0, 0], &[1, 0, 0, 0]);
         driver.session.close(kernel);
         assert_eq!(kernel.events(), 0);
         driver.all_tried(kernel);

@@ -56,7 +56,7 @@ fn picture(frame: Frame) -> Result<Picture, String> {
     let len = blue.len().min(red.len());
     let mut color = vec![0u8; len * 2];
     crate::interleave_uv_row(&blue[..len], &red[..len], &mut color);
-    Ok(Picture { width: frame.width, height: frame.height, luma, color })
+    Ok(Picture { width: frame.width, height: frame.height, luma, color, pts: None })
 }
 
 #[cfg(test)]

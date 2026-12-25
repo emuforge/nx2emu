@@ -145,10 +145,21 @@ impl Channel {
     }
 
     fn class(&mut self, data: &Data) -> Result<(), u32> {
-        let (class, _object) = (data.word(0)?, data.long(8)?);
-        if !CLASSES.contains(&class) {
-            return Err(codes::BAD_PARAMETER);
-        }
+        let (raw_class, _object) = (data.word(0)?, data.long(8)?);
+        // Map Ampere / Turing aliases and class 0 onto the canonical channel engine classes
+        // (Lichii `nvhost_gpu.cpp:310-335`).
+        let class = match raw_class {
+            0xc797 | 0xc697 | 0xc597 => 0xc797,
+            0xc7c0 | 0xc6c0 | 0xc5c0 => 0xc7c0,
+            0xc7b5 | 0xc6b5 | 0xc5b5 => 0xc7b5,
+            0xc56f | 0xc76f => 0xc56f,
+            0x902d | 0xa140 => raw_class,
+            0 => CLASSES
+                .into_iter()
+                .find(|c| !self.classes.contains(c))
+                .ok_or(codes::THERE_ALREADY)?,
+            _ => return Err(codes::BAD_PARAMETER),
+        };
         if self.classes.contains(&class) {
             return Err(codes::THERE_ALREADY);
         }

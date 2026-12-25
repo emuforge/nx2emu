@@ -53,6 +53,7 @@ mod sm;
 mod sound;
 mod spaces;
 mod sparse;
+mod streamplay;
 #[cfg(test)]
 mod testing;
 mod time;
@@ -203,6 +204,13 @@ impl Console {
             .register("aud:u", move |_| sound::AudioClient(client.clone()))
             .expect("each name is registered once");
         ports
+            .register("audin:u", move |_| sound::AudioInManager)
+            .expect("each name is registered once");
+        let audout = sound.clone();
+        ports
+            .register("audout:u", move |_| sound::AudioOutManager(audout.clone()))
+            .expect("each name is registered once");
+        ports
             .register("audren:u", move |_| sound::RendererManager(sound.clone()))
             .expect("each name is registered once");
         let sysmix_dm = sysmix.clone();
@@ -224,7 +232,9 @@ impl Console {
         ports
             .register("ro:1", move |_| ro::RoService::new("ro:1", ro_state_1.clone()))
             .expect("each name is registered once");
-        ports.register("hwopus", |_| opus::OpusDecoders).expect("each name is registered once");
+        ports
+            .register("hwopus", |_| opus::OpusDecoders::default())
+            .expect("each name is registered once");
         Self {
             journal: Journal::new(config.strict),
             ports,
@@ -304,6 +314,8 @@ fn register(ports: &ports::Ports, shared: &am::Shared, program: u64) -> Result<(
     ports.register("nfp:user", |_| nfp::NfpUser)?;
     ports.register("bsd:u", |_| bsd::Sockets::default())?;
     ports.register("prepo:u", |_| prepo::PlayReports)?;
+    ports.register("stpl:u", |_| streamplay::StreamPlay)?;
+    ports.register("chat:u", |_| friends::ChatService)?;
     ports.register("friend:u", |_| friends::Friends)
 }
 

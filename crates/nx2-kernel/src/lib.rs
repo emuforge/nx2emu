@@ -82,6 +82,25 @@ pub enum Stopped {
     Unknown(String),
 }
 
+/// Handle for waking all guest cores immediately when shutting down or pausing.
+#[derive(Clone)]
+pub struct WakeHandle {
+    wake: Bells,
+    halts: Vec<nx2_cpu::Halt>,
+}
+
+impl WakeHandle {
+    /// Signals every core's halt flag and rings every idle bell so `Kernel::run` returns promptly.
+    pub fn wake_all(&self) {
+        for halt in &self.halts {
+            halt.request();
+        }
+        for bell in self.wake.iter() {
+            bell.ring();
+        }
+    }
+}
+
 /// The kernel with its one process.
 pub struct Kernel {
     wake: Bells,
@@ -129,6 +148,15 @@ impl Kernel {
     pub fn threads(&self) -> String {
         let State::Loaded(machine) = &self.state else { return String::new() };
         machine.lock().expect("no panic under the kernel's lock").describe_threads()
+    }
+
+    /// Returns a handle that wakes all running and idle cores immediately when stopping.
+    #[must_use]
+    pub fn wake_handle(&self) -> WakeHandle {
+        WakeHandle {
+            wake: self.wake.clone(),
+            halts: self.cores.iter().map(|core| core.halt()).collect(),
+        }
     }
 
     /// Runs the cores, each on a thread of its own, until the process ends or `stop` is asked for. It returns when

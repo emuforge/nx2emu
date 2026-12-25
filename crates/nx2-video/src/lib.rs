@@ -18,6 +18,44 @@ pub struct Picture {
     pub luma: Vec<u8>,
     /// Rows of pairs, blue first. There is one for each two samples of a row, and an odd one has its own.
     pub color: Vec<u8>,
+    /// Presentation timestamp in microseconds when tracked across delayed/reordered frames.
+    pub pts: Option<u64>,
+}
+
+/// Ordered multiset of pending presentation timestamps for codecs with frame-pipeline delay or
+/// B-frame reordering (matching Lichii `nx2_video_decoder.cpp` `m_pending_pts`).
+#[derive(Default)]
+pub(crate) struct PendingPts {
+    counts: std::collections::BTreeMap<u64, usize>,
+    total: usize,
+}
+
+impl PendingPts {
+    const MAX: usize = 32;
+
+    pub fn push(&mut self, pts: u64) {
+        if self.total >= Self::MAX {
+            let _ = self.pop_min();
+        }
+        *self.counts.entry(pts).or_insert(0) += 1;
+        self.total += 1;
+    }
+
+    pub fn pop_min(&mut self) -> Option<u64> {
+        let (&pts, count) = self.counts.iter_mut().next()?;
+        if *count <= 1 {
+            self.counts.remove(&pts);
+        } else {
+            *count -= 1;
+        }
+        self.total = self.total.saturating_sub(1);
+        Some(pts)
+    }
+
+    pub fn clear(&mut self) {
+        self.counts.clear();
+        self.total = 0;
+    }
 }
 
 /// What turns the packets of a movie into pictures.
@@ -25,6 +63,17 @@ pub trait Decoder: Send {
     /// Decodes a packet, and gives the pictures that it shows: mostly one, and none for a hidden one. An error does not
     /// end the movie: the next packet can be a good one.
     fn decode(&mut self, packet: &[u8]) -> Result<Vec<Picture>, String>;
+    /// Decodes a packet with its presentation timestamp in microseconds, assigning display-order
+    /// timestamps on any emitted pictures when the codec buffers or reorders frames.
+    fn decode_with_pts(&mut self, packet: &[u8], pts: u64) -> Result<Vec<Picture>, String> {
+        let mut pics = self.decode(packet)?;
+        for pic in &mut pics {
+            if pic.pts.is_none() {
+                pic.pts = Some(pts);
+            }
+        }
+        Ok(pics)
+    }
     /// Drains any buffered pictures at end of stream.
     fn drain(&mut self) -> Result<Vec<Picture>, String> {
         Ok(Vec::new())
@@ -62,9 +111,79 @@ impl Decoder for Blank {
             height: self.height,
             luma: vec![16; w * h],
             color: vec![128; cw * 2 * ch],
+            pts: None,
         }])
     }
     fn reset(&mut self) {}
+}
+
+/// Converts an NV12 [`Picture`] into packed 8-bit RGBA (or BGRA when `bgra` is true) for the
+/// top-left `width x height` region, using limited-range BT.601 YUV conversion.
+#[must_use]
+pub fn nv12_to_rgba(picture: &Picture, width: u32, height: u32, bgra: bool) -> Vec<u8> {
+    let w = (width.min(picture.width)) as usize;
+    let h = (height.min(picture.height)) as usize;
+    let src_w = picture.width as usize;
+    let uv_stride = src_w.next_multiple_of(2);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let y_row = y * src_w;
+        let uv_row = (y / 2) * uv_stride;
+        let dst_row = y * w * 4;
+        for x in 0..w {
+            let luma = i32::from(picture.luma.get(y_row + x).copied().unwrap_or(16));
+            let uv_idx = uv_row + (x & !1);
+            let cb = i32::from(picture.color.get(uv_idx).copied().unwrap_or(128)) - 128;
+            let cr = i32::from(picture.color.get(uv_idx + 1).copied().unwrap_or(128)) - 128;
+            let c = (luma - 16).max(0) * 298;
+            let r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+            let d = dst_row + x * 4;
+            if bgra {
+                out[d] = b;
+                out[d + 1] = g;
+                out[d + 2] = r;
+            } else {
+                out[d] = r;
+                out[d + 1] = g;
+                out[d + 2] = b;
+            }
+            out[d + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Checks whether `data` starts with an H.264 Annex-B start code, an `avcC` configuration record,
+/// or a valid MP4 4-byte length-prefixed NALU stream (matching Lichii `IsH264Stream`).
+#[must_use]
+pub fn is_h264_stream(data: &[u8]) -> bool {
+    h264::is_h264_stream(data)
+}
+
+/// Scans a raw configuration buffer for an embedded video MIME string or H.264 bitstream header
+/// (matching Lichii `INx2VideoSession::Configure`).
+#[must_use]
+pub fn detect_mime(raw: &[u8]) -> Option<&'static str> {
+    const CANDIDATES: &[(&[u8], &str)] = &[
+        (b"video/vp9", "video/vp9"),
+        (b"video/av01", "video/av1"),
+        (b"video/av1", "video/av1"),
+        (b"video/avc", "video/avc"),
+        (b"video/h264", "video/avc"),
+        (b"video/hevc", "video/hevc"),
+        (b"video/vp8", "video/vp8"),
+    ];
+    for &(needle, canonical) in CANDIDATES {
+        if raw.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle)) {
+            return Some(canonical);
+        }
+    }
+    if h264::is_h264_stream(raw) {
+        return Some("video/avc");
+    }
+    None
 }
 
 /// Interleaves planar `u` and `v` 8-bit chroma rows into packed NV12 `dst` (`[u0, v0, u1, v1, ...]`).
@@ -89,16 +208,21 @@ pub(crate) fn interleave_uv_row(u: &[u8], v: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Makes a decoder for a format with a name such as `video/vp9` or `video/av1`, using `width` and `height` for any
-/// fallback frame size when non-zero.
+/// Makes a decoder for a format with a name such as `video/vp9`, `video/av1`, `video/av01`, or
+/// `video/avc`, using `width` and `height` for any fallback frame size when non-zero.
 #[must_use]
 pub fn decoder_for(format: &str, width: u32, height: u32) -> Option<Box<dyn Decoder>> {
-    match format {
-        "video/vp9" => Some(Box::new(vp9::Vp9::new())),
-        "video/av1" => Some(Box::new(av1::Av1::new())),
-        "video/avc" | "video/h264" => Some(Box::new(h264::H264::new())),
-        "video/hevc" | "video/vp8" => Some(Box::new(Blank::new(width, height))),
-        _ => None,
+    let lower = format.to_ascii_lowercase();
+    if lower.contains("vp9") {
+        Some(Box::new(vp9::Vp9::new()))
+    } else if lower.contains("av01") || lower.contains("av1") {
+        Some(Box::new(av1::Av1::new()))
+    } else if lower.contains("avc") || lower.contains("264") {
+        Some(Box::new(h264::H264::new()))
+    } else if lower.contains("hevc") || lower.contains("265") || lower.contains("vp8") {
+        Some(Box::new(Blank::new(width, height)))
+    } else {
+        None
     }
 }
 
