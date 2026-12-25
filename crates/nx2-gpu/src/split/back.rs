@@ -38,7 +38,7 @@ pub(crate) struct ListPage {
 /// A page of lists.
 pub(super) const LIST_PAGE: u64 = 0x1000;
 /// Pages are forgotten when there are more.
-const LIST_PAGES: usize = 512;
+const LIST_PAGES: usize = 2048;
 
 /// A command list that the front waits for.
 pub(crate) struct ListRead {
@@ -79,6 +79,7 @@ impl BackState {
     }
 
     pub fn run(mut self, mut ring: Back<Self>) {
+        nx2_types::affinity::pin_gpu_back();
         loop {
             let next = match ring.try_next() {
                 Some(next) => next,
@@ -157,6 +158,7 @@ impl BackState {
         let state_writes = &batch.state_writes[..];
         let cb_words = &batch.cb_words[..];
         let mut pos = batch.start;
+        let mut last_progress = pos;
         let mut entries = batch.entries.drain(..);
         while let Some(entry) = entries.next() {
             let step = entry.positions();
@@ -182,6 +184,7 @@ impl BackState {
                         pos += step;
                         if ring.waiting_target() <= pos {
                             ring.notify_mid_batch(pos);
+                            last_progress = pos;
                         }
                         continue;
                     };
@@ -190,25 +193,33 @@ impl BackState {
                     pos += step;
                     if ring.waiting_target() <= pos {
                         ring.notify_mid_batch(pos);
+                        last_progress = pos;
+                    } else if pos - last_progress >= 32 {
+                        ring.publish_progress(pos);
+                        last_progress = pos;
                     }
-                    while entries.as_slice().first().is_some_and(|e| {
-                        !matches!(
-                            e,
+                    while let Some(next) = entries.as_slice().first() {
+                        if matches!(
+                            next,
                             Entry::Call(_)
                                 | Entry::Channel(_)
                                 | Entry::FastDrawBreak
                                 | Entry::FastDrawSync
                                 | Entry::NoteOwedListWord { .. }
                                 | Entry::ReleaseListSlot(_)
-                        )
-                    }) {
-                        if let Some(next) = entries.next() {
-                            let next_step = next.positions();
-                            context.do_entry(&next, &mut words, state_writes, cb_words, is_ending);
-                            pos += next_step;
-                            if ring.waiting_target() <= pos {
-                                ring.notify_mid_batch(pos);
-                            }
+                        ) {
+                            break;
+                        }
+                        let Some(next) = entries.next() else { break };
+                        let next_step = next.positions();
+                        context.do_entry(&next, &mut words, state_writes, cb_words, is_ending);
+                        pos += next_step;
+                        if ring.waiting_target() <= pos {
+                            ring.notify_mid_batch(pos);
+                            last_progress = pos;
+                        } else if pos - last_progress >= 32 {
+                            ring.publish_progress(pos);
+                            last_progress = pos;
                         }
                     }
                     continue;
@@ -217,6 +228,10 @@ impl BackState {
             pos += step;
             if ring.waiting_target() <= pos {
                 ring.notify_mid_batch(pos);
+                last_progress = pos;
+            } else if pos - last_progress >= 32 {
+                ring.publish_progress(pos);
+                last_progress = pos;
             }
         }
         debug_assert_eq!(pos, batch.end);
@@ -254,16 +269,26 @@ impl BackState {
             Some(answer) => answer,
             None => Some(ListWords::Unmapped),
         };
-        if let Some(place) = self.place_of(read.channel, at) {
-            self.keep_page(place & !(LIST_PAGE - 1));
+        let pages: Vec<DAddr> = self
+            .context_of(read.channel, |context| {
+                let end = at + (size as u64) * 4;
+                let mut out = Vec::new();
+                let mut addr = at & !(LIST_PAGE - 1);
+                while addr < end {
+                    if let Some(place) = context.gpu_memory().gpu_to_cpu_address(addr) {
+                        out.push(place & !(LIST_PAGE - 1));
+                    }
+                    addr += LIST_PAGE;
+                }
+                out
+            })
+            .unwrap_or_default();
+        for page in pages {
+            self.keep_page(page);
         }
         *read.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
         self.gpu.shared.semaphores.wake();
         true
-    }
-
-    fn place_of(&mut self, channel: i32, at: GPUVAddr) -> Option<DAddr> {
-        self.context_of(channel, |context| context.gpu_memory().gpu_to_cpu_address(at))?
     }
 
     /// Lets the front read a page that the card wrote.
@@ -308,6 +333,7 @@ impl BackState {
 }
 
 impl Context<'_> {
+    #[inline]
     fn do_entry(
         &mut self,
         entry: &Entry<BackState>,

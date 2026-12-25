@@ -1013,6 +1013,18 @@ pub(crate) mod tests {
         };
         let code = [send(0x158, false), send(0x200, true), send(0x201, false)];
         assert_eq!(call(&code, &[2, 5]), (Ok(()), vec![(0x158, 2), (0x200, 5), (0x201, 0xabc)]));
+        // Verify zero-copy `Program::run_slice` splices remaining words into `fifo` when 0x158
+        // appends parameters mid-execution.
+        let loaded = load(code.iter().map(|it| it.words()));
+        if let Some(program) = Program::new(&loaded.instructions()) {
+            let mut log = Log::default();
+            let mut scratch = Vec::new();
+            let result = program.run_slice(9, 0, &[2, 5], &mut scratch, &mut [], &mut log);
+            assert_eq!(
+                (result, log.writes),
+                (Ok(()), vec![(0x158, 2), (0x200, 5), (0x201, 0xabc)])
+            );
+        }
         let refused = [send(0x200, false), send(0xe00, true), send(0x202, false)];
         assert_eq!(call(&refused, &[5, 6, 7]), (Err(Error::UnsupportedEmit), vec![(0x200, 5)]));
     }

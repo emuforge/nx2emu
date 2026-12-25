@@ -761,6 +761,50 @@ impl Context<'_> {
         (code, self.shared.macros[positions].positions[entry])
     }
 
+    /// Runs a macro directly from a borrowed parameter slice without copying parameters on the
+    /// hot JIT path (matching Lichii `FrontCallMacroDirect`).
+    pub(crate) fn execute_macro_slice(
+        &mut self,
+        class: Class,
+        method: usize,
+        parameters: &[u32],
+        scratch_fifo: &mut Vec<u32>,
+        data_ram: &mut [u32],
+    ) {
+        self.shared.counts.macros += 1;
+        if self.is_front() && self.channel.front.has_list_words_pending() {
+            scratch_fifo.clear();
+            scratch_fifo.extend_from_slice(parameters);
+            if self.run_with_list_words(class, method, scratch_fifo, data_ram) {
+                return;
+            }
+            self.execute_macro_inner(class, method, scratch_fifo, data_ram, None);
+            return;
+        }
+        if self.is_front() && class == Class::Threed {
+            self.front_check_back_escapes();
+            if self.front_try_run_on_back(method, parameters) {
+                return;
+            }
+        }
+        let (code, start) = self.macro_entry(class, method);
+        let macros = &mut self.shared.macros[code];
+        macros.prepare();
+        if let Some(program) = macros.program.take() {
+            let mut host = Host { context: self, class, guard: None };
+            let result =
+                program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host);
+            self.shared.macros[code].program = Some(program);
+            if let Err(why) = result {
+                self.shared.unknown(format!("a macro at {start:#x} stops: {why}"));
+            }
+            return;
+        }
+        scratch_fifo.clear();
+        scratch_fifo.extend_from_slice(parameters);
+        self.execute_macro_inner(class, method, scratch_fifo, data_ram, None);
+    }
+
     /// Runs the macro of a method. `parameters` are what it reads, and are used up.
     pub(crate) fn execute_macro(
         &mut self,

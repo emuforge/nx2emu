@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 /// Default engine-side spin before parking (`30 us`).
 pub const DEFAULT_SPIN: Duration = Duration::from_micros(30);
-/// Default render-side spin before parking (`40 us`).
-pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(40);
+/// Default render-side spin before parking (`20 us`: covers burst draw gaps while parking cleanly
+/// during longer back-thread stalls without burning a core on idle spin).
+pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(20);
 /// Default ring slot count (power of two).
-pub const DEFAULT_SLOTS: usize = 4096;
+pub const DEFAULT_SLOTS: usize = 1024;
 
 /// Entry passed to [`Receiver::play_next`]'s handler callback.
 pub enum Entry<'a, P, L> {
@@ -262,7 +263,7 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
         return ready();
     }
     // Initial fast spin without calling `Instant::now()` (avoids vDSO calls on sub-us waits).
-    for _ in 0..128 {
+    for _ in 0..64 {
         if ready() {
             return true;
         }
@@ -270,7 +271,7 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
     }
     let deadline = Instant::now() + duration;
     loop {
-        for _ in 0..256 {
+        for _ in 0..64 {
             if ready() {
                 return true;
             }
@@ -298,6 +299,7 @@ impl<P, L> Sender<P, L> {
 
     /// Populates the next preallocated slot in-place via `init` and commits it at `position`.
     /// Returns whether E had to wait for room or for an earlier packet.
+    #[inline]
     pub fn emplace(&mut self, position: u64, init: impl FnOnce(&mut P)) -> bool {
         let waited = self.reserve();
         let idx = (self.write as usize) & self.shared.mask;
@@ -393,6 +395,7 @@ impl<P, L> Sender<P, L> {
         &self.shared.r_wake
     }
 
+    #[inline]
     fn reserve(&mut self) -> bool {
         let mut waited = false;
         if !self.shared.ahead {
@@ -418,6 +421,7 @@ impl<P, L> Sender<P, L> {
         waited
     }
 
+    #[inline]
     fn commit(&mut self, number: u64, position: u64) {
         self.pushed = number;
         self.shared.positions[(number as usize) & self.shared.mask]
@@ -525,8 +529,8 @@ impl<P, L> Receiver<P, L> {
 
     fn render_wait(&self, wake_flag: Option<&AtomicBool>, before_sleep: &mut impl FnMut()) -> bool {
         let is_ready = || {
-            self.shared.sent.0.load(Ordering::Acquire) != self.read_at
-                || wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+            self.shared.sent.0.load(Ordering::Relaxed) != self.read_at
+                || wake_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
         };
         if poll_until(is_ready, self.shared.render_spin) {
             return wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))

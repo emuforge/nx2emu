@@ -81,7 +81,7 @@ impl ListWordsFront {
         self.upload.words += count as u32;
     }
 
-    const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.data.is_empty() && self.registers.is_empty() && self.pending.is_none()
     }
 

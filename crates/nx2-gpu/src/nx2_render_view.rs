@@ -221,6 +221,8 @@ pub struct Packet {
     pub draw: DrawValues,
     pub values: EngineValues,
     pub has_values: bool,
+    /// True when packed in `events` (unlend) mode where `consumed` and `cleared` are unused.
+    events_only: bool,
 }
 
 impl Default for Packet {
@@ -235,6 +237,7 @@ impl Default for Packet {
             draw: DrawValues::default(),
             values: EngineValues::default(),
             has_values: false,
+            events_only: false,
         }
     }
 }
@@ -251,6 +254,7 @@ impl Packet {
         self.draw = DrawValues::default();
         self.values = EngineValues::default();
         self.has_values = false;
+        self.events_only = false;
     }
 
     /// Lean reset used by [`Writes::pack_into`] where flag arrays and `draw` are overwritten.
@@ -260,6 +264,7 @@ impl Packet {
         self.words.clear();
         self.binds.clear();
         self.has_values = false;
+        self.events_only = false;
     }
 }
 
@@ -313,11 +318,28 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
             dst[pair.index as usize] = pair.value;
         }
         let flags = &mut view.dirty.flags;
-        let consumed = &packet.consumed;
         let raised = &packet.raised;
-        let cleared = &packet.cleared;
-        for i in 0..256 {
-            flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
+        if packet.events_only {
+            // Unlend fast path: `consumed` and `cleared` are always empty, so OR `raised`
+            // directly in 8-byte chunks (auto-vectorizes to AVX2 `vpor`).
+            for (d_chunk, r_chunk) in
+                flags.as_chunks_mut::<8>().0.iter_mut().zip(raised.as_chunks::<8>().0)
+            {
+                let d = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(d_chunk[k])));
+                let r = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(r_chunk[k])));
+                if r != 0 {
+                    let out = (d | r).to_ne_bytes();
+                    for k in 0..8 {
+                        d_chunk[k] = out[k] != 0;
+                    }
+                }
+            }
+        } else {
+            let consumed = &packet.consumed;
+            let cleared = &packet.cleared;
+            for i in 0..256 {
+                flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
+            }
         }
     }
     for bind in &packet.binds {
@@ -407,23 +429,47 @@ impl Writes {
         }
     }
 
+    /// Inline single-register accumulation for fused state-register write loops
+    /// (`Nx2RenderView::Writes::NoteUncheckedInto`).
+    #[inline]
+    pub fn note_unchecked_into(&mut self, index: usize, words_mask: &mut u64, key: &mut u64) {
+        if index < NUM_REGS {
+            let word = index >> 6;
+            let bit = 1_u64 << (index & 63);
+            let masked = WATCH_MASK[word] & bit;
+            if masked != 0 {
+                self.dirty[word] |= masked;
+                *words_mask |= 1_u64 << word;
+                *key |= self.key_mask[word] & bit;
+            }
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn dirty_words_mask(&self) -> u64 {
+        self.dirty_words_mask
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn key_dirty(&self) -> u64 {
+        self.key_dirty
+    }
+
+    #[inline]
+    pub const fn commit_noted(&mut self, words_mask: u64, key: u64) {
+        self.dirty_words_mask = words_mask;
+        self.key_dirty = key;
+    }
+
     /// Tight per-register note across a validated slice of packed `(index | (value << 32))` words.
     #[inline]
     pub fn note_batch(&mut self, writes: &[u64]) {
         let mut words_mask = self.dirty_words_mask;
         let mut key = self.key_dirty;
         for &entry in writes {
-            let idx = (entry as u32) as usize;
-            if idx < NUM_REGS {
-                let word = idx >> 6;
-                let bit = 1_u64 << (idx & 63);
-                let masked = WATCH_MASK[word] & bit;
-                if masked != 0 {
-                    self.dirty[word] |= masked;
-                    words_mask |= 1_u64 << word;
-                    key |= self.key_mask[word] & bit;
-                }
-            }
+            self.note_unchecked_into((entry as u32) as usize, &mut words_mask, &mut key);
         }
         self.dirty_words_mask = words_mask;
         self.key_dirty = key;
@@ -449,17 +495,18 @@ impl Writes {
     /// Packs into an existing `packet` (reusing its backing allocations).
     pub fn pack_into(&mut self, engine: &Maxwell3D, events: bool, packet: &mut Packet) {
         packet.reset_for_pack();
-        let mut now = [false; 256];
         let src_flags = &engine.dirty.flags;
-        for i in 0..256 {
-            now[i] = src_flags[i] & FORWARDED[i];
-        }
         let values = values_of(engine);
         packet.draw = draw_of(engine);
         let reg_array = engine.regs.reg_array();
         if !self.seeded {
             self.seeded = true;
+            let mut now = [false; 256];
+            for i in 0..256 {
+                now[i] = src_flags[i] & FORWARDED[i];
+            }
             packet.seed.extend_from_slice(reg_array);
+            packet.binds.reserve(MAX_SHADER_STAGE * MAX_CONST_BUFFERS);
             for stage in 0..MAX_SHADER_STAGE {
                 for slot in 0..MAX_CONST_BUFFERS {
                     packet.binds.push(bind_of(engine, stage, slot));
@@ -483,32 +530,58 @@ impl Writes {
             }
             return;
         }
-        for i in 0..HLE_WORDS.len() {
-            let index = HLE_WORDS[i];
-            let val = reg_array[index as usize];
+        let mut wm_all = self.dirty_words_mask;
+        let mut key_dirty = self.key_dirty;
+        for (i, &index) in HLE_WORDS.iter().enumerate() {
+            let idx = index as usize;
+            let val = reg_array[idx];
             if val != self.hle_sent[i] {
                 self.hle_sent[i] = val;
-                self.note(index);
+                self.note_unchecked_into(idx, &mut wm_all, &mut key_dirty);
             }
         }
-        self.key_words_written |= self.key_dirty != 0;
+        self.dirty_words_mask = 0;
+        self.key_words_written |= key_dirty != 0;
         self.key_dirty = 0;
-        let wm_all = std::mem::replace(&mut self.dirty_words_mask, 0);
         if wm_all != 0 {
-            let mut wm = wm_all;
-            while wm != 0 {
-                let word = wm.trailing_zeros() as usize;
-                wm &= wm - 1;
+            if (wm_all & (wm_all - 1)) == 0 {
+                // Single dirty word fast path (most common draw delta).
+                let word = wm_all.trailing_zeros() as usize;
                 let mut bits = std::mem::replace(&mut self.dirty[word], 0);
+                packet.words.reserve(bits.count_ones() as usize);
                 let reg_base = (word * 64) as u32;
                 while bits != 0 {
                     let index = reg_base + bits.trailing_zeros();
                     bits &= bits - 1;
                     packet.words.push(RegPair { index, value: reg_array[index as usize] });
                 }
+            } else {
+                let mut total = 0usize;
+                let mut wm = wm_all;
+                while wm != 0 {
+                    let word = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    total += self.dirty[word].count_ones() as usize;
+                }
+                packet.words.reserve(total);
+                let mut wm = wm_all;
+                while wm != 0 {
+                    let word = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    let mut bits = std::mem::replace(&mut self.dirty[word], 0);
+                    let reg_base = (word * 64) as u32;
+                    while bits != 0 {
+                        let index = reg_base + bits.trailing_zeros();
+                        bits &= bits - 1;
+                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
+                    }
+                }
             }
         }
-        if (self.binds[0] | self.binds[1]) != 0 {
+        let bind_or = self.binds[0] | self.binds[1];
+        if bind_or != 0 {
+            let total = (self.binds[0].count_ones() + self.binds[1].count_ones()) as usize;
+            packet.binds.reserve(total);
             for (word, bits_ref) in self.binds.iter_mut().enumerate() {
                 let mut bits = std::mem::replace(bits_ref, 0);
                 while bits != 0 {
@@ -529,23 +602,38 @@ impl Writes {
             self.key_words_written = true;
         }
         if events {
-            packet.consumed = [false; 256];
-            packet.raised = now;
-            packet.cleared = [false; 256];
+            // Unlend fast path: write `src_flags & FORWARDED` directly into `packet.raised`
+            // in 8-byte chunks without touching `consumed` or `cleared` (saves 768 B/draw).
+            packet.events_only = true;
+            for ((dst, src), fwd) in packet
+                .raised
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(src_flags.as_chunks::<8>().0)
+                .zip(FORWARDED.as_chunks::<8>().0)
+            {
+                let s = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(src[k])));
+                let f = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(fwd[k])));
+                let out = (s & f).to_ne_bytes();
+                for k in 0..8 {
+                    dst[k] = out[k] != 0;
+                }
+            }
             return;
         }
         packet.consumed = self.consumed;
         self.consumed = [false; 256];
-        let after = &self.after;
+        let after = &mut self.after;
         let raised = &mut packet.raised;
         let cleared = &mut packet.cleared;
         for i in 0..256 {
-            let n = now[i];
+            let n = src_flags[i] & FORWARDED[i];
             let a = after[i];
             raised[i] = n & !a;
             cleared[i] = a & !n;
+            after[i] = n;
         }
-        self.after = now;
     }
 
     /// After a draw: the forwarded flags it cleared go into the next packet.
@@ -712,5 +800,33 @@ mod tests {
         assert!(!compare(&view, &engine, false));
         assert_eq!(view.regs.reg_array()[reg], 0x1234_5678);
         assert!(view.state.shader_stages[0].const_buffers[2].enabled);
+    }
+
+    #[test]
+    fn events_mode_pack_into_and_apply_raises_forwarded_flags_without_clearing() {
+        let mut engine = Maxwell3D::default();
+        let mut view = Maxwell3D::default();
+        let mut writes = Writes::new();
+        let mut packet = Packet::default();
+
+        // Seed the view first.
+        writes.pack_into(&engine, true, &mut packet);
+        apply(&mut view, &packet);
+
+        // Clear all dirty flags on view and engine, then raise one forwarded flag and one
+        // non-forwarded flag (IndexBuffer).
+        view.dirty.flags.fill(false);
+        engine.dirty.flags.fill(false);
+        engine.dirty.flags[dirty_flags::RenderTargets as usize] = true;
+        engine.dirty.flags[dirty_flags::IndexBuffer as usize] = true;
+        view.dirty.flags[dirty_flags::Shaders as usize] = true;
+
+        writes.pack_into(&engine, true, &mut packet);
+        apply(&mut view, &packet);
+
+        // RenderTargets raised, Shaders preserved, non-forwarded IndexBuffer not raised.
+        assert!(view.dirty.flags[dirty_flags::RenderTargets as usize]);
+        assert!(view.dirty.flags[dirty_flags::Shaders as usize]);
+        assert!(!view.dirty.flags[dirty_flags::IndexBuffer as usize]);
     }
 }

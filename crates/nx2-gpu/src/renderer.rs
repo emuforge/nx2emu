@@ -411,6 +411,19 @@ pub trait View: Send + Sync {
         let _ = page;
         0
     }
+    /// Attempts to read a completed GPU-written command list slice directly on the front thread
+    /// without suspending the channel or round-tripping through the split back (`Nx2ReadListCopy`).
+    /// Returns `None` when the renderer does not support front-thread reads.
+    fn try_read_gpu_written_command_list(
+        &self,
+        addr: DAddr,
+        out: &mut [u8],
+        past_sync: bool,
+        pending_tick: Option<&mut u64>,
+    ) -> Option<GpuWrittenList> {
+        let _ = (addr, out, past_sync, pending_tick);
+        None
+    }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {
         None

@@ -653,7 +653,7 @@ impl Context<'_> {
     ) {
         self.write_block_unsafe(at, data, order, who);
         if self.shared.renderer.is_rasterizer() {
-            let caching = self.shared.caching.entry(self.channel.space).or_default();
+            let caching = self.shared.caching.get_or_default(self.channel.space);
             caching.accumulator.add(at, data.len());
         }
     }
@@ -673,7 +673,7 @@ impl Context<'_> {
     /// `FlushCaching`.
     pub(crate) fn flush_caching(&mut self) {
         let Self { shared, channel } = self;
-        let Some(caching) = shared.caching.get_mut(&channel.space) else { return };
+        let Some(caching) = shared.caching.get_mut(channel.space) else { return };
         let space = shared.spaces.get(&channel.space);
         let mut writes = CachedWrites::default();
         caching.flush(MemoryManager { space, memory: &shared.memory }, &mut writes);

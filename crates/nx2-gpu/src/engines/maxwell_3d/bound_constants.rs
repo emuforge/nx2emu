@@ -55,14 +55,24 @@ pub(super) struct BoundConstantBuffers {
 
 impl BoundConstantBuffers {
     /// The slot of a buffer, which is the first one then, or a new one with the device address that `translate` gives.
+    #[inline]
     fn get(&mut self, key: Key, translate: impl FnOnce() -> Option<DAddr>) -> &mut Slot {
-        let is_its = |slot: &Option<Slot>| slot.as_ref().is_some_and(|slot| slot.key == key);
-        let n = self.slots.iter().position(is_its).inspect(|n| self.slots.swap(0, *n)).map(|_| 0);
-        let n = n.unwrap_or_else(|| {
-            self.next = self.next.wrapping_add(1);
-            self.slots[self.next % SLOTS] = None;
-            self.next % SLOTS
-        });
+        // Fast path: slot 0 hit (~90%+ of consecutive constant buffer writes).
+        if self.slots[0].as_ref().is_some_and(|slot| slot.key == key) {
+            return self.slots[0].as_mut().expect("checked");
+        }
+        let n = (1..SLOTS)
+            .find(|&i| self.slots[i].as_ref().is_some_and(|slot| slot.key == key))
+            .map(|i| {
+                self.slots.swap(0, i);
+                0
+            })
+            .unwrap_or_else(|| {
+                self.next = self.next.wrapping_add(1);
+                let idx = self.next % SLOTS;
+                self.slots[idx] = None;
+                idx
+            });
         self.slots[n].get_or_insert_with(|| {
             let device = translate();
             Slot { key, device, cached_page: DAddr::MAX, cached_place: None }
@@ -183,7 +193,7 @@ impl Context<'_> {
             Some(place) => memory.physical.copy_in(place, data),
             None => memory.ranges.write_block_unsafe(&memory.physical, device, data),
         }
-        let caching = self.shared.caching.entry(number).or_default();
+        let caching = self.shared.caching.get_or_default(number);
         caching.record_constant_buffer_write(device, size);
         true
     }

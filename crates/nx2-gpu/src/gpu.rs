@@ -183,6 +183,35 @@ pub(crate) struct Work {
     pub list: CommandList,
 }
 
+/// Fast direct-indexed map from address-space ID to [`Caching`]: spaces `0..8` hit an O(1)
+/// inline array (eliminating `BTreeMap` lookups on every `write_bound_constant_buffer`), while
+/// higher IDs spill to a `BTreeMap`.
+#[derive(Default)]
+pub(crate) struct CachingMap {
+    inline: [Option<Caching>; 8],
+    overflow: BTreeMap<u32, Caching>,
+}
+
+impl CachingMap {
+    #[inline]
+    pub(crate) fn get_mut(&mut self, space: u32) -> Option<&mut Caching> {
+        if let Some(slot) = self.inline.get_mut(space as usize) {
+            slot.as_mut()
+        } else {
+            self.overflow.get_mut(&space)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_or_default(&mut self, space: u32) -> &mut Caching {
+        if let Some(slot) = self.inline.get_mut(space as usize) {
+            slot.get_or_insert_with(Caching::default)
+        } else {
+            self.overflow.entry(space).or_default()
+        }
+    }
+}
+
 /// What all channels share.
 pub struct Shared {
     /// Memory.
@@ -212,7 +241,7 @@ pub struct Shared {
     /// Which registers of the 3D class are in which group.
     pub(crate) groups: Vec<Dirty>,
     /// Writes that the renderer's caches were not told of yet, by address space.
-    pub(crate) caching: BTreeMap<u32, Caching>,
+    pub(crate) caching: CachingMap,
     /// The channel that the renderer was told of last.
     pub(crate) bound_channel: Option<i32>,
     /// The renderer has work that nobody waited for.
@@ -599,7 +628,7 @@ impl Gpu {
             native_qmd: NativeQmdScheduler::default(),
             macros: Default::default(),
             groups: groups(),
-            caching: BTreeMap::new(),
+            caching: CachingMap::default(),
             bound_channel: None,
             busy: false,
             sent: false,
@@ -841,7 +870,7 @@ impl Context<'_> {
             number: channel.space,
             space: shared.spaces.get(&channel.space),
             memory: &shared.memory,
-            caching: shared.caching.get_mut(&channel.space),
+            caching: shared.caching.get_mut(channel.space),
         };
         let mut state = State::new(Source::Engines(&mut channel.engines, class), gpu_memory);
         f(&mut shared.renderer, &mut state)

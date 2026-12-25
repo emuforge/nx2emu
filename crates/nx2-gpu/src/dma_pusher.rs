@@ -478,6 +478,11 @@ impl Context<'_> {
 
     /// The words of all queued lists are read from memory again: they can change while a channel waits.
     fn refresh_snapshots(&mut self, now: u64) {
+        // Publish what the front sent before copying snapshots so the back keeps working meanwhile
+        // (`dma_pusher.cpp:477`).
+        if let Some(split) = self.shared.split.as_deref_mut() {
+            split.ring.publish();
+        }
         let pusher = &mut self.channel.dma_pusher;
         let (subindex, resume_offset) =
             (pusher.dma_pushbuffer_subindex, pusher.command_resume_offset);
@@ -660,6 +665,34 @@ impl Context<'_> {
                 state.is_last_call = true;
                 index += max_write;
             } else if state.method_count != 0 {
+                // Batch contiguous Increasing words that carried over from an earlier entry
+                // (`dma_pusher.cpp:898-920`).
+                if !pusher.dma_increment_once
+                    && !self.shared.strict
+                    && state.method >= NON_PULLER_METHODS
+                {
+                    let count = state.method_count as usize;
+                    let start_method = state.method as usize;
+                    let available = count.min(commands.len() - index);
+                    if available > 1 && start_method + available <= MACRO_REGISTERS_START {
+                        let args = &commands[index..index + available];
+                        let remaining = count - available;
+                        if self.dispatch_increasing_fast(start_method, args, remaining) {
+                            let state = &mut self.channel.dma_pusher.dma_state;
+                            state.method += available as u32;
+                            state.method_count -= available as u32;
+                            state.is_last_call = state.method_count == 0;
+                            index += available;
+                            if self.channel.puller.has_pending_acquire()
+                                || self.shared.stopped.is_some()
+                            {
+                                return index;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let state = &mut self.channel.dma_pusher.dma_state;
                 // Data word of methods command
                 state.is_last_call = state.method_count <= 1;
                 self.call_method(command_header);
@@ -819,12 +852,7 @@ impl Context<'_> {
         let last = args.len() - 1;
         if self.is_front() {
             match class {
-                Class::Threed => {
-                    for (i, &arg) in args.iter().enumerate() {
-                        let is_last = remaining == 0 && i == last;
-                        self.front_threed(start_method + i, arg, is_last);
-                    }
-                }
+                Class::Threed => self.front_threed_increasing(start_method, args, remaining),
                 Class::Compute => {
                     for (i, &arg) in args.iter().enumerate() {
                         let is_last = remaining == 0 && i == last;
@@ -915,7 +943,8 @@ impl Context<'_> {
         let Some(class) = self.bound_class(1) else { return };
         let method = method as usize;
         if self.is_front() && !matches!(class, Class::Threed | Class::Compute) {
-            return self.front_other(class, method, &[argument], usize::from(is_last_call));
+            let pending = if is_last_call { 1 } else { 2 };
+            return self.front_other(class, method, &[argument], pending);
         }
         if method >= MACRO_REGISTERS_START {
             let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);

@@ -222,4 +222,16 @@ impl Program {
     ) -> Result<(), Error> {
         match self.0 {}
     }
+
+    pub fn run_slice<H: Host>(
+        &self,
+        _: u32,
+        _: u32,
+        _: &[u32],
+        _: &mut Vec<u32>,
+        _: &mut [u32],
+        _: &mut H,
+    ) -> Result<(), Error> {
+        match self.0 {}
+    }
 }

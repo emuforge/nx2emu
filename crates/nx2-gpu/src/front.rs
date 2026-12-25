@@ -500,6 +500,7 @@ impl Worker {
     }
 
     fn run(mut self, jobs: &Receiver<Job>) {
+        nx2_types::affinity::pin_gpu_front();
         // The waits below are short, and the default timer slack adds up to 50 us (gpu_thread.cpp:70-71).
         #[cfg(target_os = "linux")]
         if self.gpu.shared.renderer.is_rasterizer()

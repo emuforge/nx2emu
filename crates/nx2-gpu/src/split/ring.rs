@@ -17,15 +17,15 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: entries that go over together while the back has something to do.
-const TOGETHER: usize = 256;
+const TOGETHER: usize = 64;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 1024;
+const STATE_WRITES_PUBLISH: usize = 256;
 /// Max CB words per batch before publishing.
-const CB_WORDS_PUBLISH: usize = 1024;
+const CB_WORDS_PUBLISH: usize = 256;
 /// Power-of-two number of batch slots in the SPSC ring.
-const RING_SLOTS: usize = 64;
+const RING_SLOTS: usize = 128;
 const RING_MASK: usize = RING_SLOTS - 1;
 /// Max registers coalesced into one `StateBlock` entry (matches Lichii's 128-reg block).
 const MAX_STATE_BLOCK: u16 = 128;
@@ -236,6 +236,7 @@ pub(crate) struct Front<T> {
     channel: Option<i32>,
     write_seq: u64,
     free_read_seq: u64,
+    publish_held: bool,
     common: Arc<Common<T>>,
 }
 
@@ -255,6 +256,7 @@ pub(crate) fn ring<T>() -> (Front<T>, Back<T>) {
         channel: None,
         write_seq: 0,
         free_read_seq: 0,
+        publish_held: false,
         common: common.clone(),
     };
     let back = Back { read_seq: 0, free_write_seq: (RING_SLOTS - 1) as u64, common };
@@ -323,8 +325,20 @@ impl<T> Front<T> {
         self.push(Entry::ReleaseListSlot(slot));
     }
 
+    /// Holds automatic batch publishing while true (`GpuSplit::PublishHold`).
+    #[inline]
+    pub fn set_publish_hold(&mut self, hold: bool) {
+        self.publish_held = hold;
+        if !hold {
+            self.maybe_publish();
+        }
+    }
+
     #[inline]
     fn maybe_publish(&mut self) {
+        if self.publish_held {
+            return;
+        }
         let count = self.batch.entries.len();
         if count >= TOGETHER
             || self.batch.state_writes.len() >= STATE_WRITES_PUBLISH
@@ -368,7 +382,7 @@ impl<T> Front<T> {
                 *first_break_method = method as u32;
             }
             self.position += 1;
-            if self.batch.state_writes.len() >= STATE_WRITES_PUBLISH {
+            if !self.publish_held && self.batch.state_writes.len() >= STATE_WRITES_PUBLISH {
                 self.publish();
             }
             return;
@@ -400,7 +414,7 @@ impl<T> Front<T> {
             self.batch.cb_words.push(word);
             *count += 1;
             self.position += 1;
-            if self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
+            if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
                 self.publish();
             }
             return;
@@ -408,6 +422,47 @@ impl<T> Front<T> {
         let start = self.batch.cb_words.len() as u32;
         self.batch.cb_words.push(word);
         self.push(Entry::CbData { base_offset, start, count: 1, draw_pending });
+    }
+
+    /// Coalesced slice of constant buffer data writes (`CbData` block).
+    #[inline]
+    pub fn cb_data_words(&mut self, mut base_offset: u32, mut words: &[u32], draw_pending: bool) {
+        while !words.is_empty() {
+            if let Some(Entry::CbData {
+                base_offset: prev_offset,
+                count,
+                draw_pending: prev_pending,
+                ..
+            }) = self.batch.entries.last_mut()
+                && *count < MAX_CB_BLOCK
+                && *prev_pending == draw_pending
+                && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
+            {
+                let take = words.len().min((MAX_CB_BLOCK - *count) as usize);
+                self.batch.cb_words.extend_from_slice(&words[..take]);
+                *count += take as u16;
+                self.position += take as u64;
+                base_offset = base_offset.wrapping_add(take as u32 * 4);
+                words = &words[take..];
+                if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
+                    self.publish();
+                }
+                continue;
+            }
+            let take = words.len().min(MAX_CB_BLOCK as usize);
+            let start = self.batch.cb_words.len() as u32;
+            self.batch.cb_words.extend_from_slice(&words[..take]);
+            self.batch.entries.push(Entry::CbData {
+                base_offset,
+                start,
+                count: take as u16,
+                draw_pending,
+            });
+            self.position += take as u64;
+            base_offset = base_offset.wrapping_add(take as u32 * 4);
+            words = &words[take..];
+            self.maybe_publish();
+        }
     }
 
     /// Fast constant buffer bind (`GpuSplit::CbBind`).
@@ -764,6 +819,13 @@ impl<T> Back<T> {
         self.common.target.load(Ordering::Relaxed)
     }
 
+    /// Publishes periodic in-batch `consumed` progress with a cheap `Release` store so the front's
+    /// `last_run()` stays current without waiting for `done()`.
+    #[inline]
+    pub fn publish_progress(&self, pos: u64) {
+        self.common.consumed.0.store(pos, Ordering::Release);
+    }
+
     /// Publishes mid-batch progress `pos` and wakes the front when it is waiting for `<= pos`.
     #[cold]
     pub fn notify_mid_batch(&self, pos: u64) {
@@ -970,5 +1032,22 @@ mod tests {
         gate.wait();
         drop(front);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn cb_data_words_coalesces_contiguous_slices_and_respects_publish_hold() {
+        let (mut front, thread) = start();
+        front.set_publish_hold(true);
+        front.cb_data_words(0, &[10, 20, 30, 40], false);
+        front.cb_data_words(16, &[50, 60], false);
+        // More than MAX_CB_BLOCK words splits cleanly across blocks.
+        let big: Vec<u32> = (100..180).collect();
+        front.cb_data_words(24, &big, false);
+        front.set_publish_hold(false);
+        front.publish();
+        drop(front);
+        let mut expected = vec![10, 20, 30, 40, 50, 60];
+        expected.extend(100..180);
+        assert_eq!(thread.join().unwrap(), expected);
     }
 }

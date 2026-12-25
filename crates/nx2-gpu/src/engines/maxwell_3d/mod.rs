@@ -401,6 +401,7 @@ impl Context<'_> {
 
     /// Coalesced back-side state register block write (`Maxwell3D::StoreStateRegisters`).
     /// Each packed word holds `(method as u64) | ((value as u64) << 32)`.
+    #[inline]
     pub(crate) fn maxwell_3d_store_state_registers(
         &mut self,
         writes: &[u64],
@@ -425,18 +426,55 @@ impl Context<'_> {
         let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
         let t0 = &tables[0];
         let t1 = &tables[1];
-        for &entry in writes {
-            let method = (entry as u32) as usize;
-            let value = (entry >> 32) as u32;
-            regs[method] = value;
-            if track_shadow {
-                shadow[method] = value;
+        // Fuse register store, dirty flag raises, and `render_view_writes` tracking in a single
+        // pass with hoisted `track_shadow` (matching Lichii `maxwell_3d.cpp:912-999`).
+        match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
+            (true, Some(rv)) => {
+                let mut words_mask = rv.dirty_words_mask();
+                let mut key = rv.key_dirty();
+                for &entry in writes {
+                    let method = (entry as u32) as usize;
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    shadow[method] = value;
+                    flags[usize::from(t0[method])] = true;
+                    flags[usize::from(t1[method])] = true;
+                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
+                }
+                rv.commit_noted(words_mask, key);
             }
-            flags[usize::from(t0[method])] = true;
-            flags[usize::from(t1[method])] = true;
-        }
-        if let Some(rv) = &mut maxwell_3d.render_view_writes {
-            rv.note_batch(writes);
+            (true, None) => {
+                for &entry in writes {
+                    let method = (entry as u32) as usize;
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    shadow[method] = value;
+                    flags[usize::from(t0[method])] = true;
+                    flags[usize::from(t1[method])] = true;
+                }
+            }
+            (false, Some(rv)) => {
+                let mut words_mask = rv.dirty_words_mask();
+                let mut key = rv.key_dirty();
+                for &entry in writes {
+                    let method = (entry as u32) as usize;
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    flags[usize::from(t0[method])] = true;
+                    flags[usize::from(t1[method])] = true;
+                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
+                }
+                rv.commit_noted(words_mask, key);
+            }
+            (false, None) => {
+                for &entry in writes {
+                    let method = (entry as u32) as usize;
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    flags[usize::from(t0[method])] = true;
+                    flags[usize::from(t1[method])] = true;
+                }
+            }
         }
     }
 
@@ -572,18 +610,17 @@ impl Context<'_> {
         data_ram: &mut [u32],
     ) {
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-        // Fast path for complete single-packet macro invocations (99%+ of calls).
+        // Fast path for complete single-packet macro invocations (99%+ of calls): read directly
+        // from `words` without copying into `macro_params` (`FrontCallMacroDirect`).
         if maxwell_3d.executing_macro == 0 && is_last_call {
             if !method.is_multiple_of(2) {
                 self.shared.unknown("a 3D macro starts with its argument".into());
             }
-            let mut parameters = std::mem::take(&mut self.channel.engines.maxwell_3d.macro_params);
-            parameters.clear();
-            parameters.extend_from_slice(words);
-            self.execute_macro(Class::Threed, method, &mut parameters, data_ram);
+            let mut scratch = std::mem::take(&mut self.channel.engines.maxwell_3d.macro_params);
+            self.execute_macro_slice(Class::Threed, method, words, &mut scratch, data_ram);
             self.end_of_macro();
-            parameters.clear();
-            self.channel.engines.maxwell_3d.macro_params = parameters;
+            scratch.clear();
+            self.channel.engines.maxwell_3d.macro_params = scratch;
             return;
         }
         if maxwell_3d.executing_macro == 0 {

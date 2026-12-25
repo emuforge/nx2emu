@@ -173,12 +173,60 @@ impl Split {
     /// `count` words at `place` in a page that the card wrote, as the back read it. `None` when it did not, or when the page was
     /// written again.
     fn kept_list(&self, place: DAddr, count: usize) -> Option<Vec<u32>> {
+        let bytes = count * 4;
         let page = place & !(LIST_PAGE - 1);
+        let offset = (place - page) as usize;
         let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept =
-            pages.get(&page).filter(|kept| kept.writes == self.view.list_page_writes(page))?;
-        let from = (place - page).checked_sub(kept.begin.into())? as usize;
-        Some(crate::trace::words(kept.bytes.get(from..from + count * 4)?))
+        if offset + bytes <= LIST_PAGE as usize {
+            let kept =
+                pages.get(&page).filter(|kept| kept.writes == self.view.list_page_writes(page))?;
+            let from = offset.checked_sub(kept.begin as usize)?;
+            return Some(crate::trace::words(kept.bytes.get(from..from + bytes)?));
+        }
+        let mut out = vec![0u8; bytes];
+        let mut written = 0usize;
+        let mut cur = place;
+        while written < bytes {
+            let p = cur & !(LIST_PAGE - 1);
+            let off = (cur - p) as usize;
+            let step = (bytes - written).min(LIST_PAGE as usize - off);
+            let kept = pages.get(&p).filter(|kept| kept.writes == self.view.list_page_writes(p))?;
+            let from = off.checked_sub(kept.begin as usize)?;
+            out[written..written + step].copy_from_slice(kept.bytes.get(from..from + step)?);
+            written += step;
+            cur += step as u64;
+        }
+        Some(crate::trace::words(&out))
+    }
+
+    /// Multi-run version of [`Self::kept_list`] for lists crossing non-contiguous device pages.
+    fn kept_list_runs(&self, runs: &crate::memory_manager::Runs, count: usize) -> Option<Vec<u32>> {
+        let bytes = count * 4;
+        if let Some(place) = runs.whole(bytes) {
+            return self.kept_list(place, count);
+        }
+        let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = vec![0u8; bytes];
+        let mut covered = 0usize;
+        for (place, part) in runs.iter() {
+            let mut cur = place;
+            let mut dst_off = part.start;
+            let mut rem = part.len();
+            while rem > 0 {
+                let p = cur & !(LIST_PAGE - 1);
+                let off = (cur - p) as usize;
+                let step = rem.min(LIST_PAGE as usize - off);
+                let kept =
+                    pages.get(&p).filter(|kept| kept.writes == self.view.list_page_writes(p))?;
+                let from = off.checked_sub(kept.begin as usize)?;
+                out[dst_off..dst_off + step].copy_from_slice(kept.bytes.get(from..from + step)?);
+                cur += step as u64;
+                dst_off += step;
+                rem -= step;
+                covered += step;
+            }
+        }
+        (covered == bytes).then(|| crate::trace::words(&out))
     }
 
     fn eye<'a>(&'a self, memory: MemoryManager<'a>, space: u32) -> Eye<'a> {
@@ -203,7 +251,7 @@ impl Split {
         }
     }
 
-    /// What the back will do for a method that is about to be sent, and signals the QMD at `address`.
+    /// What the back will do for a method that was just sent, and signals the QMD at `address`.
     fn signal(
         &mut self,
         memory: MemoryManager<'_>,
@@ -212,8 +260,7 @@ impl Split {
         argument: u32,
         inline: Option<&Descriptor>,
     ) -> SignalResult {
-        self.maybe_take_over();
-        let position = self.ring.position() + 1;
+        let position = self.ring.position();
         let mut launches = std::mem::take(&mut self.launches);
         let result = launches.signal(&self.eye(memory, space), position, address, argument, inline);
         for (at, size, late_pos) in launches.take_late_writes() {

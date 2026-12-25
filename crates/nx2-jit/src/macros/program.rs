@@ -61,15 +61,23 @@ struct State {
 /// Where `State::user` points to.
 struct Call<'a, H> {
     host: &'a mut H,
+    /// Borrowed parameter slice when `using_fifo` is false (avoids copying macro parameters).
+    initial: &'a [u32],
     fifo: &'a mut Vec<u32>,
+    using_fifo: bool,
     data: &'a mut [u32],
 }
 
 impl<H: Host> Call<'_, H> {
     /// Gives code the pointers to what may have moved or changed.
     fn refresh(&mut self, state: &mut State) {
-        state.params = self.fifo.as_ptr();
-        state.params_size = self.fifo.len() as u32;
+        if self.using_fifo {
+            state.params = self.fifo.as_ptr();
+            state.params_size = self.fifo.len() as u32;
+        } else {
+            state.params = self.initial.as_ptr();
+            state.params_size = self.initial.len() as u32;
+        }
         state.data = self.data.as_mut_ptr();
         state.data_size = self.data.len() as u32;
         let registers = self.host.registers();
@@ -105,6 +113,11 @@ extern "C" fn emit<H: Host>(state: *mut State, method: u32, value: u32) -> bool 
     let prev_fifo_len = call.fifo.len();
     let is_done = call.host.write(method, value, call.fifo, call.data);
     if call.fifo.len() != prev_fifo_len {
+        if !call.using_fifo {
+            // Splice initial borrowed params before any DMA_READ_FIFOED words appended to `fifo`.
+            call.fifo.splice(0..0, call.initial.iter().copied());
+            call.using_fifo = true;
+        }
         state.params = call.fifo.as_ptr();
         state.params_size = call.fifo.len() as u32;
     }
@@ -185,7 +198,33 @@ impl Program {
         data: &mut [u32],
         host: &mut H,
     ) -> Result<(), Error> {
-        let mut call = Call { host, fifo, data };
+        self.run_inner(most, start, Call { host, initial: &[], fifo, using_fifo: true, data })
+    }
+
+    /// Runs the macro at instruction `start` reading directly from `params` without copying into
+    /// `fifo` unless the macro appends parameters via `DMA_READ_FIFOED`.
+    ///
+    /// # Errors
+    /// What it did that is not allowed or not known. It stops there, and what it wrote before stays.
+    pub fn run_slice<H: Host>(
+        &self,
+        most: u32,
+        start: u32,
+        params: &[u32],
+        fifo: &mut Vec<u32>,
+        data: &mut [u32],
+        host: &mut H,
+    ) -> Result<(), Error> {
+        fifo.clear();
+        self.run_inner(most, start, Call { host, initial: params, fifo, using_fifo: false, data })
+    }
+
+    fn run_inner<H: Host>(
+        &self,
+        most: u32,
+        start: u32,
+        mut call: Call<'_, H>,
+    ) -> Result<(), Error> {
         let mut state = State {
             regs: [0; 24],
             carry: 0,

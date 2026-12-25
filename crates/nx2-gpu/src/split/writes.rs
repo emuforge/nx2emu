@@ -14,7 +14,7 @@ const FINE: (u32, u32, u64) = (8, 14, 0x4000);
 /// `CoarseGranuleBits`, `CoarseSlotBits`, `MaxCoarseNotedBytes`.
 const COARSE: (u32, u32, u64) = (16, 12, 16 << 20);
 /// `MaxPlacedWriters`: circular ring capacity for in-flight placed compute/copy writers.
-const PLACED_WRITERS: usize = 1024;
+const PLACED_WRITERS: usize = 2048;
 const PLACED_WRITERS_MASK: usize = PLACED_WRITERS - 1;
 /// `WriteWays`.
 const WAYS: usize = 4;
@@ -266,9 +266,7 @@ impl Writes {
                 back.end = back.end.max(end);
                 return;
             }
-            if back.position > self.sync && at <= back.end && back.begin <= end {
-                back.begin = back.begin.min(at);
-                back.end = back.end.max(end);
+            if back.position > self.sync && at >= back.begin && end <= back.end {
                 back.position = back.position.max(position);
                 return;
             }
@@ -337,6 +335,12 @@ impl Writes {
         if self.writer > self.synced_writer {
             self.synced_writer = self.writer;
         }
+    }
+
+    /// Last host sync position (`last_sync_position` for `GpuSplit::WaitForSync`).
+    #[inline]
+    pub const fn sync_position(&self) -> u64 {
+        self.sync
     }
 
     /// `WritesTarget`: once the back ran this, all that was sent and can write the range has done so.
