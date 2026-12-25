@@ -1731,6 +1731,20 @@ impl BufferCache {
         if !same_deferred_frame || !same_ext_cpu {
             keep.deferred_clean = [0; STAGES];
         }
+        if (keep.clean[0]
+            | keep.clean[1]
+            | keep.clean[2]
+            | keep.clean[3]
+            | keep.clean[4]
+            | keep.deferred_clean[0]
+            | keep.deferred_clean[1]
+            | keep.deferred_clean[2]
+            | keep.deferred_clean[3]
+            | keep.deferred_clean[4])
+            == 0
+        {
+            return;
+        }
         let writes = delta.num_device_writes as usize;
         for stage in 0..STAGES {
             let bind_mask = !delta.binds[stage];
@@ -3901,6 +3915,7 @@ impl BufferCache {
             self.graphics_segments.clear();
         }
         self.buffer_operations(runtime, |cache, runtime| {
+            cache.apply_deleted_flags(maxwell3d);
             if is_indexed {
                 cache.update_index_buffer(runtime, maxwell3d, gpu_memory);
             }
@@ -3916,8 +3931,11 @@ impl BufferCache {
                 }
             }
             if !skip_storage_update {
+                let storage_masks = channel!(cache).enabled_storage_buffers;
                 for stage in 0..STAGES {
-                    cache.update_storage_buffers(runtime, gpu_memory, stage);
+                    if storage_masks[stage] != 0 {
+                        cache.update_storage_buffers(runtime, gpu_memory, stage);
+                    }
                 }
             }
             if cache.has_any_graphics_texture_buffers() {

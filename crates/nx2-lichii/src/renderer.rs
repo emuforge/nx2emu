@@ -982,9 +982,9 @@ impl Renderer for VulkanRenderer {
     }
 
     fn draw_indirect(&mut self, state: &mut dyn EngineState) {
-        self.with_channel(state, |inner, channel| {
-            inner.renderer.rasterizer.sync_bound_render_view(channel.maxwell3d);
-            inner.renderer.rasterizer.draw_indirect(channel);
+        self.with_channel_unlent(state, |inner, channel, memory| {
+            let unlend_memory = inner.telling.is_none().then_some(memory);
+            inner.renderer.rasterizer.draw_indirect(channel, unlend_memory);
             inner.report.draws += 1;
         });
     }

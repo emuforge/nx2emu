@@ -38,12 +38,13 @@ use crate::buffer_cache::compute_write_grid::ComputeLaunch;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::indirect_buffer::obtain_indirect_buffer;
 use crate::buffer_cache::nx2::{
-    G_NX2_HAS_COMMAND_LIST_PAGES, nx2_is_command_list_page, nx2_may_be_gpu_written,
+    G_NX2_HAS_COMMAND_LIST_PAGES, nx2_gpu_written_generation, nx2_is_command_list_page,
+    nx2_may_be_gpu_written,
 };
 use crate::buffer_cache::nx2_fast_draw::{self, DeviceSpans, Reason};
 use crate::buffer_cache::nx2_list_indirect::placeholder_word;
 use crate::buffer_cache::nx2_owed_words::{OwedReader, land_owed_word};
-use crate::cache_types::{CacheType, DAddr, DEVICE_PAGESIZE, GPUVAddr};
+use crate::cache_types::{CacheType, DAddr, DEVICE_PAGEBITS, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::alignment::u64::{align_down, align_up};
 use crate::common::settings;
 use crate::dirty_flags::{self as common_dirty, Flags};
@@ -1479,7 +1480,119 @@ pub struct RasterizerVulkan {
     unlent_cpu_pages: Vec<DAddr>,
     unlent_cb_applied: Vec<(DAddr, usize)>,
     unlent_tex_writes: Vec<(DAddr, u64)>,
+    clean_inval: CleanInvalCache,
     unlent_stats: UnlentStats,
+}
+
+const CLEAN_INVAL_TABLE_SIZE: usize = 1024;
+
+#[derive(Clone, Copy, Default)]
+struct CleanInvalEntry {
+    page: DAddr,
+    epoch: u32,
+}
+
+/// Lichii `CleanInvalTable` (`vk_rasterizer.cpp:5201-5240`): direct-mapped cache of single-page
+/// ranges verified clean of `PipelineCache`, `TextureCache`, `QueryCache`, and GPU-written pages
+/// at the current `(pipe_gen, tex_gen, qry_gen, gpu_gen)` epoch.
+struct CleanInvalCache {
+    gens: (u64, u64, u64, u64),
+    epoch: u32,
+    table: Box<[CleanInvalEntry; CLEAN_INVAL_TABLE_SIZE]>,
+}
+
+impl Default for CleanInvalCache {
+    fn default() -> Self {
+        Self {
+            gens: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            epoch: 0,
+            table: Box::new([CleanInvalEntry::default(); CLEAN_INVAL_TABLE_SIZE]),
+        }
+    }
+}
+
+impl CleanInvalCache {
+    #[inline]
+    fn slot(page_idx: DAddr) -> usize {
+        ((page_idx ^ (page_idx >> 7)) as usize) & (CLEAN_INVAL_TABLE_SIZE - 1)
+    }
+
+    #[inline]
+    fn refresh(&mut self, gens: (u64, u64, u64, u64)) -> u32 {
+        if self.gens != gens {
+            self.gens = gens;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.table.fill(CleanInvalEntry::default());
+                self.epoch = 1;
+            }
+        }
+        self.epoch
+    }
+
+    #[inline]
+    fn all_clean_usize(&self, epoch: u32, list: &[(DAddr, usize)]) -> bool {
+        for &(addr, size) in list {
+            if addr == 0 || size == 0 {
+                continue;
+            }
+            let page_idx = addr >> DEVICE_PAGEBITS;
+            if page_idx != ((addr + size as u64 - 1) >> DEVICE_PAGEBITS) {
+                return false;
+            }
+            let entry = self.table[Self::slot(page_idx)];
+            if entry.epoch != epoch || entry.page != page_idx {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_clean_usize(&mut self, epoch: u32, list: &[(DAddr, usize)]) {
+        for &(addr, size) in list {
+            if addr == 0 || size == 0 {
+                continue;
+            }
+            let page_idx = addr >> DEVICE_PAGEBITS;
+            if page_idx != ((addr + size as u64 - 1) >> DEVICE_PAGEBITS) {
+                continue;
+            }
+            self.table[Self::slot(page_idx)] = CleanInvalEntry { page: page_idx, epoch };
+        }
+    }
+
+    #[inline]
+    fn all_clean_u64(&self, epoch: u32, list: &[(DAddr, u64)]) -> bool {
+        for &(addr, size) in list {
+            if addr == 0 || size == 0 {
+                continue;
+            }
+            let page_idx = addr >> DEVICE_PAGEBITS;
+            if page_idx != ((addr + size - 1) >> DEVICE_PAGEBITS) {
+                return false;
+            }
+            let entry = self.table[Self::slot(page_idx)];
+            if entry.epoch != epoch || entry.page != page_idx {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_clean_u64(&mut self, epoch: u32, list: &[(DAddr, u64)]) {
+        for &(addr, size) in list {
+            if addr == 0 || size == 0 {
+                continue;
+            }
+            let page_idx = addr >> DEVICE_PAGEBITS;
+            if page_idx != ((addr + size - 1) >> DEVICE_PAGEBITS) {
+                continue;
+            }
+            self.table[Self::slot(page_idx)] = CleanInvalEntry { page: page_idx, epoch };
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1580,12 +1693,26 @@ impl Default for PostedQueryReport {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UnlentIndirectDraw {
+    buffer: vk::Buffer,
+    offset: u64,
+    count_buffer: vk::Buffer,
+    count_offset: u64,
+    max_draws: u32,
+    stride: u32,
+    is_indexed: bool,
+    include_count: bool,
+    is_byte_count: bool,
+}
+
 struct UnlentDraw {
     channel_id: i32,
     gpu_memory: Option<Arc<MemoryManager>>,
     pipeline: *mut GraphicsPipeline,
     params: DrawParams,
     is_indexed: bool,
+    indirect: Option<UnlentIndirectDraw>,
     half: GraphicsBackHalf,
 }
 
@@ -1597,6 +1724,7 @@ impl Default for UnlentDraw {
             pipeline: std::ptr::null_mut(),
             params: DrawParams::default(),
             is_indexed: false,
+            indirect: None,
             half: GraphicsBackHalf::default(),
         }
     }
@@ -2093,6 +2221,7 @@ impl RasterizerVulkan {
             unlent_cpu_pages: Vec::new(),
             unlent_cb_applied: Vec::new(),
             unlent_tex_writes: Vec::new(),
+            clean_inval: CleanInvalCache::default(),
             unlent_stats: UnlentStats::default(),
         }
     }
@@ -2453,6 +2582,21 @@ impl RasterizerVulkan {
             self.cached_writes = writes;
             return true;
         }
+        let clean_epoch = self.clean_inval.refresh((
+            self.pipeline_cache.page_filter.generation(),
+            self.texture_cache.page_filter.generation(),
+            self.query_cache.page_filter.generation(),
+            nx2_gpu_written_generation(),
+        ));
+        if SKIP_CPU_INNER_INVALIDATION
+            && writes.inline_data.is_empty()
+            && self.clean_inval.all_clean_usize(clean_epoch, &writes.inner)
+            && self.clean_inval.all_clean_usize(clean_epoch, &writes.constant_buffer_data)
+        {
+            writes.clear();
+            self.cached_writes = writes;
+            return true;
+        }
         let touches_blocking_caches = |list: &[(DAddr, usize)]| {
             list.iter().any(|&(addr, size)| {
                 let size = size as u64;
@@ -2525,7 +2669,12 @@ impl RasterizerVulkan {
                 }
             }
         }
-        if !tex_writes.is_empty() {
+        if tex_writes.is_empty() {
+            if SKIP_CPU_INNER_INVALIDATION {
+                self.clean_inval.mark_clean_usize(clean_epoch, &writes.inner);
+                self.clean_inval.mark_clean_usize(clean_epoch, &writes.constant_buffer_data);
+            }
+        } else {
             self.post_texture_writes(&mut tex_writes);
         }
         self.unlent_tex_writes = tex_writes;
@@ -2603,14 +2752,20 @@ impl RasterizerVulkan {
 
     fn service_render_wake(&mut self, before_sleep: bool) {
         let mut kick = false;
-        if before_sleep {
-            self.urgent_flush_requested.store(false, Ordering::Release);
-            self.flush_deferred_on_render();
-            kick = true;
-        } else if self.urgent_flush_requested.load(Ordering::Relaxed)
+        if self.urgent_flush_requested.load(Ordering::Relaxed)
             && self.urgent_flush_requested.swap(false, Ordering::AcqRel)
         {
             self.flush_deferred_on_render();
+            kick = true;
+        } else if before_sleep {
+            // Flush immediately when fences or command-list copy waiters are pending (preventing
+            // "both sleep, and the card has work somebody waits for"), otherwise respect the 500 us
+            // coalescing window to avoid mid-frame micro-submissions.
+            if self.fence_manager.has_pending_fences() || self.render_list_pages.has_waiters() {
+                self.flush_deferred_on_render();
+            } else {
+                self.flush_deferred_if_due_on_render();
+            }
             kick = true;
         }
         if kick
@@ -2999,30 +3154,52 @@ impl RasterizerVulkan {
         let check_tex = which.has(CacheType::TEXTURE_CACHE);
         let check_query = which.has(CacheType::QUERY_CACHE);
         let check_shader = which.has(CacheType::SHADER_CACHE);
+        let clean_epoch = self.clean_inval.refresh((
+            self.pipeline_cache.page_filter.generation(),
+            self.texture_cache.page_filter.generation(),
+            self.query_cache.page_filter.generation(),
+            nx2_gpu_written_generation(),
+        ));
         let mut need_tex = false;
         let mut need_query = false;
-        for &(addr, size) in ranges {
-            if addr == 0 || size == 0 {
-                continue;
-            }
-            if check_buf {
-                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
-                let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
-                let page_len = page_end - page_begin;
-                if nx2_may_be_gpu_written(page_begin, page_len)
-                    && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
-                {
+        let mut any_may_be_gpu_written = false;
+        let cached_clean =
+            !ranges.is_empty() && self.clean_inval.all_clean_u64(clean_epoch, ranges);
+        if !cached_clean {
+            for &(addr, size) in ranges {
+                if addr == 0 || size == 0 {
+                    continue;
+                }
+                if check_buf {
+                    let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+                    let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
+                    let page_len = page_end - page_begin;
+                    if nx2_may_be_gpu_written(page_begin, page_len) {
+                        any_may_be_gpu_written = true;
+                        if self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize) {
+                            return false;
+                        }
+                    }
+                }
+                if check_shader && self.pipeline_cache.page_filter.any(addr, size) {
                     return false;
                 }
+                if check_tex && !need_tex && self.texture_cache.page_filter.any(addr, size) {
+                    need_tex = true;
+                }
+                if check_query && !need_query && self.query_cache.page_filter.any(addr, size) {
+                    need_query = true;
+                }
             }
-            if check_shader && self.pipeline_cache.page_filter.any(addr, size) {
-                return false;
-            }
-            if check_tex && !need_tex && self.texture_cache.page_filter.any(addr, size) {
-                need_tex = true;
-            }
-            if check_query && !need_query && self.query_cache.page_filter.any(addr, size) {
-                need_query = true;
+            if !need_tex
+                && !need_query
+                && !any_may_be_gpu_written
+                && check_buf
+                && check_tex
+                && check_query
+                && check_shader
+            {
+                self.clean_inval.mark_clean_u64(clean_epoch, ranges);
             }
         }
         if check_buf {
@@ -3344,6 +3521,17 @@ impl RasterizerVulkan {
         is_indexed: bool,
         draw_params: DrawParams,
     ) -> bool {
+        self.try_unlend_draw_impl(channel, gpu_memory_arc, is_indexed, draw_params, None)
+    }
+
+    fn try_unlend_draw_impl(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: &Arc<MemoryManager>,
+        is_indexed: bool,
+        draw_params: DrawParams,
+        indirect_params: Option<crate::buffer_cache::buffer_cache_base::IndirectParams>,
+    ) -> bool {
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
             return self.note_draw_lend(LendReason::Disabled);
         }
@@ -3363,7 +3551,8 @@ impl RasterizerVulkan {
         {
             let first = u64::from(draw_state.vertex_buffer.first);
             let count = u64::from(draw_state.vertex_buffer.count);
-            if is_indexed
+            if indirect_params.is_some()
+                || is_indexed
                 || (topology == maxwell::PrimitiveTopology::QuadStrip && count < 4)
                 || (count >= 4
                     && !self
@@ -3406,6 +3595,9 @@ impl RasterizerVulkan {
         ) else {
             return self.note_draw_lend(LendReason::NotBuilt);
         };
+        if indirect_params.is_some() && back_spec.is_mesh_pipeline {
+            return self.note_draw_lend(LendReason::Mode);
+        }
         if self.buffer_cache_runtime.nx2_slots().has_owed() {
             let map_serial = channel.gpu_memory.map_serial();
             let mut owes = false;
@@ -3589,6 +3781,7 @@ impl RasterizerVulkan {
             draw.pipeline = pipeline_ptr;
             draw.params = draw_params;
             draw.is_indexed = is_indexed;
+            draw.indirect = None;
 
             let arena_storage = std::mem::take(&mut draw.half.commands);
             buffer_cache_runtime.arena().begin_collect(arena_storage);
@@ -3613,6 +3806,26 @@ impl RasterizerVulkan {
                     is_indexed,
                     &mut draw.half,
                 );
+            }
+            if let Some(ind) = indirect_params {
+                let (buffer, offset) = buffer_cache.get_draw_indirect_buffer();
+                let (count_buffer, count_offset) = if ind.include_count {
+                    let (cbuf, coff) = buffer_cache.get_draw_indirect_count();
+                    (cbuf.handle(), u64::from(coff))
+                } else {
+                    (vk::Buffer::null(), 0)
+                };
+                draw.indirect = Some(UnlentIndirectDraw {
+                    buffer: buffer.handle(),
+                    offset: u64::from(offset),
+                    count_buffer,
+                    count_offset,
+                    max_draws: ind.max_draw_counts as u32,
+                    stride: ind.stride as u32,
+                    is_indexed: ind.is_indexed,
+                    include_count: ind.include_count,
+                    is_byte_count: ind.is_byte_count,
+                });
             }
             if !back_spec.is_mesh_pipeline {
                 *unlent_vb_engine = maxwell3d_ptr;
@@ -3721,7 +3934,58 @@ impl RasterizerVulkan {
             let hashes = pipeline.shader_hashes();
             self.scheduler.trace_graphics_pipeline(hashes);
             self.trace_draw_hashes = (hashes[1], hashes[5]);
-            if pipeline.is_mesh_pipeline() {
+            if let Some(ind) = draw.indirect {
+                let worker = self.scheduler.worker_state();
+                let (v_hash, f_hash) = self.trace_draw_hashes;
+                self.scheduler.record(move |cmdbuf| {
+                    if worker.graphics_pipeline_missing() {
+                        return;
+                    }
+                    if ind.is_byte_count {
+                        cmdbuf.draw_indirect_byte_count_ext(
+                            1, 0, ind.buffer, ind.offset, 0, ind.stride,
+                        );
+                    } else if ind.include_count {
+                        if ind.is_indexed {
+                            cmdbuf.draw_indexed_indirect_count(
+                                ind.buffer,
+                                ind.offset,
+                                ind.count_buffer,
+                                ind.count_offset,
+                                ind.max_draws,
+                                ind.stride,
+                            );
+                        } else {
+                            cmdbuf.draw_indirect_count(
+                                ind.buffer,
+                                ind.offset,
+                                ind.count_buffer,
+                                ind.count_offset,
+                                ind.max_draws,
+                                ind.stride,
+                            );
+                        }
+                    } else {
+                        worker.trace_gpu_work(cmdbuf, v_hash, f_hash, [0; 3], || {
+                            if ind.is_indexed {
+                                cmdbuf.draw_indexed_indirect(
+                                    ind.buffer,
+                                    ind.offset,
+                                    ind.max_draws,
+                                    ind.stride,
+                                );
+                            } else {
+                                cmdbuf.draw_indirect(
+                                    ind.buffer,
+                                    ind.offset,
+                                    ind.max_draws,
+                                    ind.stride,
+                                );
+                            }
+                        });
+                    }
+                });
+            } else if pipeline.is_mesh_pipeline() {
                 let groups = draw.params.num_vertices;
                 let worker = self.scheduler.worker_state();
                 self.scheduler.record(move |cmdbuf| {
@@ -5781,7 +6045,11 @@ impl RasterizerVulkan {
     }
 
     /// `RasterizerVulkan::DrawIndirect` (`vk_rasterizer.cpp:2796-2890`).
-    pub fn draw_indirect(&mut self, channel: &mut ChannelInfo<'_>) {
+    pub fn draw_indirect(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: Option<&Arc<MemoryManager>>,
+    ) {
         let src = channel.maxwell3d.draw_manager.indirect_state;
         let params = crate::buffer_cache::buffer_cache_base::IndirectParams {
             is_byte_count: src.is_byte_count,
@@ -5794,6 +6062,22 @@ impl RasterizerVulkan {
             stride: src.stride,
         };
         self.buffer_cache.set_draw_indirect(Some(params));
+        if let Some(gpu_memory_arc) = gpu_memory_arc {
+            let draw_params = DrawParams { is_indexed: params.is_indexed, ..DrawParams::default() };
+            if self.try_unlend_draw_impl(
+                channel,
+                gpu_memory_arc,
+                params.is_indexed,
+                draw_params,
+                Some(params),
+            ) {
+                self.buffer_cache.set_draw_indirect(None);
+                return;
+            }
+        }
+        self.drain_render_follower();
+        self.sync_bound_render_view(channel.maxwell3d);
+        self.note_cpu_writes();
         let _ = self.prepare_draw(
             channel,
             params.is_indexed,
