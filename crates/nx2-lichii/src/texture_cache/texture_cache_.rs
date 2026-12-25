@@ -2851,12 +2851,17 @@ impl TextureCache {
         index: u32,
         compute: bool,
     ) -> SamplerId {
-        let gpu_memory = self.gpu_memory();
-        let table = self.sampler_table_mut(compute);
+        let gpu_memory = self.gpu_memory.as_deref().expect("a channel is bound");
+        let channel = &mut self.channel_storage[self.current_channel_id];
+        let table = if compute {
+            &mut channel.compute_sampler_table
+        } else {
+            &mut channel.graphics_sampler_table
+        };
         if !table.contains_index(index) {
             return NULL_SAMPLER_ID;
         }
-        if let Some(descriptor) = table.read_if_changed(&gpu_memory, index) {
+        if let Some(descriptor) = table.read_if_changed(gpu_memory, index) {
             let id = self.find_sampler(runtime, &descriptor, compute);
             self.sampler_table_mut(compute).bound_ids[index as usize] = id;
             return id;

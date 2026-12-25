@@ -16,6 +16,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
+use nx2_types::PAddr;
+
 use super::compute_write_grid::ComputeLaunch;
 use super::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
 use super::memory_tracker_base::MemoryTrackerBase;
@@ -167,6 +169,8 @@ pub struct GpuBindMemo {
     pub map_serial: u64,
     pub gpu_page: GPUVAddr,
     pub device_page: DAddr,
+    pub phys_page: PAddr,
+    pub translation_gen: u64,
 }
 
 pub struct BufferCacheChannelInfo {
@@ -901,9 +905,110 @@ impl BufferCache {
         }
         let dev = gpu_memory.gpu_to_cpu_address(gpu_page);
         if let Some(dev) = dev {
-            *memo = GpuBindMemo { memory: id, map_serial, gpu_page, device_page: dev & !0xfff };
+            let dev_page = dev & !0xfff;
+            let translation_gen = self.device_memory.translation_generation();
+            let phys_page = self
+                .device_memory
+                .get_pointer(dev_page)
+                .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
+                .unwrap_or(PAddr(0));
+            *memo = GpuBindMemo {
+                memory: id,
+                map_serial,
+                gpu_page,
+                device_page: dev_page,
+                phys_page,
+                translation_gen,
+            };
         }
         dev
+    }
+
+    /// Cached GPU page -> guest physical page lookup via the active channel's GPU page TLB,
+    /// bypassing both GMMU and `DeviceRanges::find` on hits.
+    #[must_use]
+    pub fn lookup_gpu_page_phys_fast(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        gpu_page: GPUVAddr,
+        map_serial: u64,
+    ) -> Option<PAddr> {
+        if !self.has_channel() {
+            let dev = gpu_memory.gpu_to_cpu_address(gpu_page)?;
+            let paddr = self.device_memory.get_pointer(dev & !0xfff)?;
+            return self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE).then_some(paddr);
+        }
+        let id = Some(gpu_memory.get_id());
+        let translation_gen = self.device_memory.translation_generation();
+        let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
+        let memo = &mut channel!(self).gpu_page_tlb[slot];
+        if memo.memory == id && memo.map_serial == map_serial && memo.gpu_page == gpu_page {
+            if memo.translation_gen == translation_gen {
+                return (memo.phys_page.0 != 0).then_some(memo.phys_page);
+            }
+            if memo.device_page != 0 {
+                let phys_page = self
+                    .device_memory
+                    .get_pointer(memo.device_page)
+                    .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
+                    .unwrap_or(PAddr(0));
+                memo.phys_page = phys_page;
+                memo.translation_gen = translation_gen;
+                return (phys_page.0 != 0).then_some(phys_page);
+            }
+        }
+        let dev = gpu_memory.gpu_to_cpu_address(gpu_page)?;
+        let dev_page = dev & !0xfff;
+        let phys_page = self
+            .device_memory
+            .get_pointer(dev_page)
+            .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
+            .unwrap_or(PAddr(0));
+        *memo = GpuBindMemo {
+            memory: id,
+            map_serial,
+            gpu_page,
+            device_page: dev_page,
+            phys_page,
+            translation_gen,
+        };
+        (phys_page.0 != 0).then_some(phys_page)
+    }
+
+    /// Reads an aligned or single-page `u32` from GPU virtual memory via the cached physical TLB.
+    #[must_use]
+    pub fn read_u32_fast(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        gpu_addr: GPUVAddr,
+        map_serial: u64,
+    ) -> u32 {
+        let off = gpu_addr & 0xfff;
+        if off <= 0xffc
+            && let Some(phys_page) =
+                self.lookup_gpu_page_phys_fast(gpu_memory, gpu_addr & !0xfff, map_serial)
+        {
+            return self.device_memory.physical().read::<u32>(PAddr(phys_page.0 + off));
+        }
+        gpu_memory.read_u32(gpu_addr)
+    }
+
+    /// Reads a single-page `u64` from GPU virtual memory via the cached physical TLB.
+    #[must_use]
+    pub fn read_u64_fast(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        gpu_addr: GPUVAddr,
+        map_serial: u64,
+    ) -> u64 {
+        let off = gpu_addr & 0xfff;
+        if off <= 0xff8
+            && let Some(phys_page) =
+                self.lookup_gpu_page_phys_fast(gpu_memory, gpu_addr & !0xfff, map_serial)
+        {
+            return self.device_memory.physical().read::<u64>(PAddr(phys_page.0 + off));
+        }
+        gpu_memory.read_u64(gpu_addr)
     }
 
     #[must_use]

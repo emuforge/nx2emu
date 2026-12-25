@@ -923,7 +923,7 @@ impl ComputePipeline {
         let mut handle_it = half.handles.iter().copied();
         for desc in &info.texture_descriptors {
             let table = desc.count > 1 && desc.handle_program != !0;
-            let mut last_sampler_index = !0u32;
+            let mut last_sampler_index: Option<u32> = None;
             let mut sampler = SamplerId::default();
             for index in 0..desc.count {
                 let raw = handle_it.next().unwrap_or(0);
@@ -937,9 +937,9 @@ impl ComputePipeline {
                     blacklist: false,
                     id: ImageViewId::default(),
                 });
-                if !table || pair.1 != last_sampler_index {
+                if !table || last_sampler_index != Some(pair.1) {
                     sampler = textures!(context, get_sampler_id(pair.1, true));
-                    last_sampler_index = pair.1;
+                    last_sampler_index = Some(pair.1);
                 }
                 samplers.push(sampler);
             }
@@ -1083,13 +1083,13 @@ impl ComputePipeline {
                 // A table of handles the shader indexes, read in one go; elements repeating a
                 // sampler share its lookup.
                 let handles = reader!().read_handles(desc);
-                let mut last_sampler_index = !0;
+                let mut last_sampler_index: Option<u32> = None;
                 let mut sampler = SamplerId::default();
                 for (tic, tsc) in handles {
                     views.push(image(tic, false));
-                    if tsc != last_sampler_index {
+                    if last_sampler_index != Some(tsc) {
                         sampler = get_sampler_id!(tsc);
-                        last_sampler_index = tsc;
+                        last_sampler_index = Some(tsc);
                     }
                     samplers.push(sampler);
                 }

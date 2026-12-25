@@ -1309,8 +1309,10 @@ impl TextureCache {
     }
 
     pub fn graphics_images_match(&mut self, snapshot: &ImageSnapshot) -> bool {
-        let gpu_memory = self.gpu_memory();
-        self.channel_state_mut().graphics_image_table.matches_snapshot(&gpu_memory, snapshot)
+        let gpu_memory = self.gpu_memory.as_deref().expect("a channel is bound");
+        self.channel_storage[self.current_channel_id]
+            .graphics_image_table
+            .matches_snapshot(gpu_memory, snapshot)
     }
 
     /// The graphics sampler table GetSamplerId(index, false) reads, and its binding generation.
@@ -1339,8 +1341,10 @@ impl TextureCache {
     }
 
     pub fn graphics_samplers_match(&mut self, snapshot: &SamplerSnapshot) -> bool {
-        let gpu_memory = self.gpu_memory();
-        self.channel_state_mut().graphics_sampler_table.matches_snapshot(&gpu_memory, snapshot)
+        let gpu_memory = self.gpu_memory.as_deref().expect("a channel is bound");
+        self.channel_storage[self.current_channel_id]
+            .graphics_sampler_table
+            .matches_snapshot(gpu_memory, snapshot)
     }
 
     /// Keep the draw framebuffer and its fast lookup intact across a color-only clear.

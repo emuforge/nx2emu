@@ -8,7 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::cell::Cell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use nx2_gpu::GpuWrittenList;
@@ -81,7 +81,7 @@ impl CpuWrites {
 #[derive(Clone)]
 pub struct Gpu {
     clock: Arc<dyn Clock>,
-    writes: Arc<Mutex<CpuWrites>>,
+    writes: Arc<(AtomicBool, Mutex<CpuWrites>)>,
     /// `Nx2MirrorShadow` and `Nx2SemaphoreWaiters`: the front's, which gives them with `set_semaphores`.
     semaphores: Arc<Mutex<Arc<Semaphores>>>,
 }
@@ -89,7 +89,11 @@ pub struct Gpu {
 impl Gpu {
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { clock, writes: Arc::default(), semaphores: Arc::default() }
+        Self {
+            clock,
+            writes: Arc::new((AtomicBool::new(false), Mutex::default())),
+            semaphores: Arc::default(),
+        }
     }
 
     /// `GetTicks`: nanoseconds, as an Ampere GPU counts them.
@@ -108,16 +112,33 @@ impl Gpu {
     }
 
     fn writes(&self) -> MutexGuard<'_, CpuWrites> {
-        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+        self.writes.1.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The next page the guest wrote that `on_cpu_write` has not seen. It stays visible to `for_each_pending_cpu_write`
     /// until `noted_written`.
     #[must_use]
     pub fn next_written(&self, device_memory: &MaxwellDeviceMemoryManager) -> Option<(DAddr, u64)> {
+        if !self.writes.0.load(Ordering::Acquire) {
+            let mut any = false;
+            device_memory.take_all_written(|page| {
+                if !any {
+                    any = true;
+                }
+                self.writes().written.push((page, DEVICE_PAGESIZE));
+            });
+            if !any {
+                return None;
+            }
+            self.writes.0.store(true, Ordering::Release);
+        }
         let mut writes = self.writes();
         if writes.written.is_empty() {
             writes.take(device_memory);
+            if writes.written.is_empty() {
+                self.writes.0.store(false, Ordering::Release);
+                return None;
+            }
         }
         writes.written.last().copied()
     }
@@ -129,6 +150,9 @@ impl Gpu {
             writes.written.pop();
         } else {
             writes.written.retain(|written| *written != range);
+        }
+        if writes.written.is_empty() {
+            self.writes.0.store(false, Ordering::Release);
         }
         if collect {
             writes.pending.push(range);
@@ -156,6 +180,9 @@ impl Gpu {
     ) {
         let mut writes = self.writes();
         writes.take(device_memory);
+        if !writes.written.is_empty() {
+            self.writes.0.store(true, Ordering::Release);
+        }
         for &(address, size) in writes.written.iter().chain(&writes.pending).chain(&writes.applying)
         {
             callback(address, size as usize);

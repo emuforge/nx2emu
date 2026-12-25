@@ -6,7 +6,9 @@
 //!
 //! The pages it keeps are device addresses instead of host pointers (see `memory_manager`).
 
-use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
+use nx2_types::PAddr;
+
+use crate::cache_types::{DEVICE_PAGEBITS, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::slot_vector::SlotId;
 use crate::memory_manager::MemoryManager;
 use crate::textures::texture::{TICEntry, TSCEntry};
@@ -57,7 +59,7 @@ fn from_bytes<T: Descriptor>(bytes: &[u8; DESCRIPTOR_SIZE]) -> T {
 enum HostPage {
     Unresolved,
     Null,
-    At(DAddr),
+    At(PAddr),
 }
 
 #[derive(Clone, Default)]
@@ -84,6 +86,7 @@ pub struct DescriptorTable<T, Id = u32> {
     base_page: u64,
     cached_memory: Option<usize>,
     cached_host_serial: u64,
+    cached_translation_gen: u64,
 }
 
 /// `Id{0}`: the null descriptor.
@@ -126,35 +129,48 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
     }
 
+    fn prepare_host_pages(&mut self, gpu_memory: &MemoryManager) {
+        let host_serial = gpu_memory.host_pointer_serial();
+        let mem_id = gpu_memory.get_id();
+        let translation_gen = gpu_memory.memory().translation_generation();
+        if host_serial != self.cached_host_serial
+            || Some(mem_id) != self.cached_memory
+            || translation_gen != self.cached_translation_gen
+        {
+            self.reset_host_page_cache(mem_id, host_serial, translation_gen);
+        }
+    }
+
     pub fn get_page_pointer(
         &mut self,
         gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
-    ) -> Option<DAddr> {
-        let host_serial = gpu_memory.host_pointer_serial();
-        let mem_id = gpu_memory.get_id();
-        if host_serial != self.cached_host_serial || Some(mem_id) != self.cached_memory {
-            self.reset_host_page_cache(mem_id, host_serial);
-        }
+    ) -> Option<PAddr> {
+        self.prepare_host_pages(gpu_memory);
         self.resolve_page(gpu_memory, gpu_addr)
     }
 
-    /// The part of `GetPagePointer` and `ReadIfChangedPrepared` that looks a page up in the cache.
-    fn resolve_page(&mut self, gpu_memory: &MemoryManager, gpu_addr: GPUVAddr) -> Option<DAddr> {
+    /// Resolves a single-page GPU address to a guest `PAddr` using the per-table page cache
+    /// (bypassing both GMMU and `DeviceRanges` lookups on hits).
+    fn resolve_page(&mut self, gpu_memory: &MemoryManager, gpu_addr: GPUVAddr) -> Option<PAddr> {
         let page_offset = gpu_addr & DEVICE_PAGEMASK;
         let page_idx = (gpu_addr >> DEVICE_PAGEBITS).wrapping_sub(self.base_page);
+        let mem = gpu_memory.memory();
+        let resolve_phys = |page_gpu: GPUVAddr| -> Option<PAddr> {
+            let dev_page = gpu_memory.get_pointer(page_gpu)?;
+            let paddr = mem.get_pointer(dev_page)?;
+            mem.physical().contains(paddr, DEVICE_PAGESIZE).then_some(paddr)
+        };
         let Some(entry) =
             usize::try_from(page_idx).ok().and_then(|index| self.host_pages.get_mut(index))
         else {
-            return gpu_memory.get_pointer(gpu_addr);
+            return resolve_phys(gpu_addr & !DEVICE_PAGEMASK).map(|p| PAddr(p.0 + page_offset));
         };
         if *entry == HostPage::Unresolved {
-            *entry = gpu_memory
-                .get_pointer(gpu_addr & !DEVICE_PAGEMASK)
-                .map_or(HostPage::Null, HostPage::At);
+            *entry = resolve_phys(gpu_addr & !DEVICE_PAGEMASK).map_or(HostPage::Null, HostPage::At);
         }
         match *entry {
-            HostPage::At(page) => Some(page + page_offset),
+            HostPage::At(page) => Some(PAddr(page.0 + page_offset)),
             _ => None,
         }
     }
@@ -163,25 +179,30 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         if !snapshot.valid {
             return false;
         }
-        let mut entries = snapshot.entries.iter();
-        let mut host_bytes = vec![0; DEVICE_PAGESIZE as usize];
+        self.prepare_host_pages(gpu_memory);
+        let physical = gpu_memory.memory().physical();
+        let mut entry_cursor = 0usize;
         for &(first, count) in &snapshot.runs {
-            let expected: Vec<u8> =
-                entries.by_ref().take(count as usize).flat_map(to_bytes).collect();
-            let mut expected = &expected[..];
-            let mut addr = self.current_gpu_addr + first as u64 * DESCRIPTOR_SIZE as u64;
-            while !expected.is_empty() {
-                let bytes =
-                    expected.len().min((DEVICE_PAGESIZE - (addr & DEVICE_PAGEMASK)) as usize);
-                let Some(host) = self.get_page_pointer(gpu_memory, addr) else {
-                    return false;
-                };
-                gpu_memory.memory().read_block_unsafe(host, &mut host_bytes[..bytes]);
-                if host_bytes[..bytes] != expected[..bytes] {
-                    return false;
+            let run_entries = &snapshot.entries[entry_cursor..entry_cursor + count as usize];
+            entry_cursor += count as usize;
+            let mut addr = self.current_gpu_addr + u64::from(first) * DESCRIPTOR_SIZE as u64;
+            for entry in run_entries {
+                let page_off = addr & DEVICE_PAGEMASK;
+                if page_off + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE {
+                    let Some(paddr) = self.resolve_page(gpu_memory, addr) else {
+                        return false;
+                    };
+                    if physical.read::<[u64; 4]>(paddr) != entry.raw() {
+                        return false;
+                    }
+                } else {
+                    let mut actual = [0u8; DESCRIPTOR_SIZE];
+                    gpu_memory.read_block_unsafe(addr, &mut actual);
+                    if actual != to_bytes(entry) {
+                        return false;
+                    }
                 }
-                addr += bytes as u64;
-                expected = &expected[bytes..];
+                addr += DESCRIPTOR_SIZE as u64;
             }
         }
         true
@@ -232,11 +253,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             self.clear_read_descriptors();
             self.invalidated = false;
         }
-        let serial = gpu_memory.host_pointer_serial();
-        let mem_id = gpu_memory.get_id();
-        if serial != self.cached_host_serial || Some(mem_id) != self.cached_memory {
-            self.reset_host_page_cache(mem_id, serial);
-        }
+        self.prepare_host_pages(gpu_memory);
     }
 
     /// The new descriptor, or `None` when it is as it was read before.
@@ -249,9 +266,9 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         let gpu_addr = self.current_gpu_addr + u64::from(index) * DESCRIPTOR_SIZE as u64;
         let page_offset = gpu_addr & DEVICE_PAGEMASK;
         let one_page = page_offset + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE;
-        let host = if one_page { self.resolve_page(gpu_memory, gpu_addr) } else { None };
-        let value = match host {
-            Some(host) => T::from_raw(gpu_memory.memory().read_in_page(host)),
+        let paddr = if one_page { self.resolve_page(gpu_memory, gpu_addr) } else { None };
+        let value = match paddr {
+            Some(paddr) => T::from_raw(gpu_memory.memory().physical().read(paddr)),
             None => from_bytes(&gpu_memory.read(gpu_addr)),
         };
         let bit = 1u64 << (index & 63);
@@ -304,16 +321,18 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
         self.cached_memory = None;
         self.cached_host_serial = 0;
+        self.cached_translation_gen = 0;
     }
 
     pub fn has_read(&self, index: u32) -> bool {
         self.read_descriptors[index as usize / 64] & (1u64 << (index % 64)) != 0
     }
 
-    fn reset_host_page_cache(&mut self, mem_id: usize, serial: u64) {
+    fn reset_host_page_cache(&mut self, mem_id: usize, serial: u64, translation_gen: u64) {
         self.host_pages.fill(HostPage::Unresolved);
         self.cached_memory = Some(mem_id);
         self.cached_host_serial = serial;
+        self.cached_translation_gen = translation_gen;
     }
 
     fn clear_read_descriptors(&mut self) {

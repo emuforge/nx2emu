@@ -1794,11 +1794,12 @@ impl BufferCache {
             let at = offset as usize / 4;
             u64::from(root_words[at]) | u64::from(root_words[at + 1]) << 32
         };
+        let map_serial = gpu_memory.map_serial();
         if is_bindless_cbuf {
             let raw_desc = if root_table {
                 root_word(cbuf_offset)
             } else if cbuf.enabled {
-                gpu_memory.read_u64(cbuf.address + u64::from(cbuf_offset))
+                self.read_u64_fast(gpu_memory, cbuf.address + u64::from(cbuf_offset), map_serial)
             } else {
                 0
             };
@@ -1832,7 +1833,7 @@ impl BufferCache {
                 // The table pointer itself is the root-table word.
                 root_addr
             } else {
-                gpu_memory.read_u64(ssbo_addr)
+                self.read_u64_fast(gpu_memory, ssbo_addr, map_serial)
             };
             if holder == 0 {
                 channel!(self).storage_buffers[stage][ssbo_index] = NULL_BINDING;
@@ -1964,9 +1965,11 @@ impl BufferCache {
 
         let mut ssbo_addr =
             launch_desc.const_buffer_config[cbuf_index as usize].address() + u64::from(cbuf_offset);
+        let map_serial = gpu_memory.map_serial();
         if is_bindless_cbuf {
-            let raw_desc = gpu_memory.read_u64(ssbo_addr);
+            let raw_desc = self.read_u64_fast(gpu_memory, ssbo_addr, map_serial);
             let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
+            let channel_state = &mut channel!(self);
             channel_state.native_compute_storage_buffers &= !bit;
             if is_written {
                 channel_state.exact_compute_storage_write_marks |= bit;
@@ -1993,10 +1996,11 @@ impl BufferCache {
         let table_pointer = indirect_offset != !0;
         let mut holder = 0;
         if table_pointer {
-            holder = gpu_memory.read_u64(ssbo_addr);
+            holder = self.read_u64_fast(gpu_memory, ssbo_addr, map_serial);
             ssbo_addr = holder.wrapping_add(u64::from(indirect_offset));
         }
         let native_pointer = NATIVE;
+        let channel_state = &mut channel!(self);
         channel_state.native_compute_storage_buffers =
             (channel_state.native_compute_storage_buffers & !bit)
                 | u64::from(native_pointer) << ssbo_index;
@@ -2036,7 +2040,7 @@ impl BufferCache {
             let extent = resolve_storage_write_extent(write_extent, &block_dim, grid.as_ref());
             if let Some(extent) = extent {
                 // The extent counts from the pointer, the binding from the pointer aligned down.
-                let pointer = gpu_memory.read_u64(ssbo_addr);
+                let pointer = self.read_u64_fast(gpu_memory, ssbo_addr, map_serial);
                 let pad = pointer.saturating_sub(binding.gpu_addr);
                 mark = u64::from(binding.size).min(pad.saturating_add(extent));
                 exact_mark = true;
@@ -3921,14 +3925,18 @@ impl BufferCache {
         let launch = self.compute_launch;
         let launch_desc = &launch.launch_description;
         let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
+        let map_serial = gpu_memory.map_serial();
         for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
             let slot = index as usize;
             let mut device_addr = 0;
             let mut size = 0;
             if (launch_desc.const_buffer_enable_mask() >> index) & 1 != 0 {
                 let cbuf = &launch_desc.const_buffer_config[slot];
-                if let Some(addr) = gpu_memory.gpu_to_cpu_address(cbuf.address()) {
-                    device_addr = addr;
+                let gpu_addr = cbuf.address();
+                if let Some(page) =
+                    self.lookup_gpu_page_device_fast(gpu_memory, gpu_addr & !0xfff, map_serial)
+                {
+                    device_addr = page | (gpu_addr & 0xfff);
                     size = cbuf.size();
                 }
             }
@@ -5063,7 +5071,7 @@ impl BufferCache {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     fn storage_buffer_binding(
-        &self,
+        &mut self,
         runtime: &Runtime<'_>,
         gpu_memory: &MemoryManager,
         ssbo_addr: GPUVAddr,
@@ -5078,8 +5086,10 @@ impl BufferCache {
     ) -> Binding {
         let reads_size_word =
             !(table_pointer && !is_written) && (!native_pointer || sized || compute);
+        let map_serial = gpu_memory.map_serial();
         // The caller may already have read the pointer (and size) word from a root table.
-        let gpu_addr = resolved_addr.unwrap_or_else(|| gpu_memory.read_u64(ssbo_addr));
+        let gpu_addr =
+            resolved_addr.unwrap_or_else(|| self.read_u64_fast(gpu_memory, ssbo_addr, map_serial));
         if gpu_addr == 0 {
             return NULL_BINDING;
         }
@@ -5088,7 +5098,7 @@ impl BufferCache {
         } else if resolved_addr.is_some() {
             resolved_size.unwrap_or(0)
         } else {
-            gpu_memory.read_u64(ssbo_addr + 8)
+            self.read_u64_fast(gpu_memory, ssbo_addr + 8, map_serial)
         };
         let alignment = runtime.get_storage_buffer_alignment();
         let flags = u32::from(is_written)
@@ -5100,7 +5110,7 @@ impl BufferCache {
             owner: gpu_memory.get_id() + 1,
             gpu_addr,
             next_qword,
-            serial: gpu_memory.map_serial(),
+            serial: map_serial,
             alignment,
             flags,
             binding: NULL_BINDING,

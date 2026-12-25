@@ -2159,14 +2159,7 @@ impl GraphicsBackSpec {
             half.handles.reserve(num_image_elements);
             let storage_alignment = self.shared.device.get_storage_buffer_alignment();
             let read_u32_fast = |bc: &mut BufferCache, addr: GPUVAddr| -> u32 {
-                let off = addr & 0xfff;
-                if off <= 0xffc
-                    && let Some(dev_page) =
-                        bc.lookup_gpu_page_device_fast(gpu_memory, addr & !0xfff, map_serial)
-                {
-                    return bc.device_memory().read_u32(dev_page + off);
-                }
-                gpu_memory.read_u32(addr)
+                bc.read_u32_fast(gpu_memory, addr, map_serial)
             };
 
             for stage in self.spec.stages() {
@@ -2463,6 +2456,11 @@ pub struct GraphicsPipeline {
     built_cached: AtomicBool,
     /// Per-pipeline 8x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
     render_image_cache: Option<Box<RenderImageCache>>,
+    /// Reusable scratch storage for `configure_render_impl` cache misses (zero heap allocs).
+    render_scratch_views: Vec<ImageViewInOut>,
+    render_scratch_samplers: Vec<SamplerId>,
+    render_scratch_sampler_indices: Vec<u32>,
+    render_scratch_entries: Vec<DescriptorUpdateEntry>,
 
     build: Arc<PipelineBuild>,
 }
@@ -3086,6 +3084,10 @@ impl GraphicsPipeline {
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
+            render_scratch_views: Vec::new(),
+            render_scratch_samplers: Vec::new(),
+            render_scratch_sampler_indices: Vec::new(),
+            render_scratch_entries: Vec::new(),
             build,
         })
     }
@@ -4235,15 +4237,15 @@ impl GraphicsPipeline {
         let gpu_memory = context.gpu_memory();
         let alignment = self.shared.device.get_storage_buffer_alignment();
         let mut ptr_elem = self.stage_texture_ptr_base[stage];
-        let mut last_sampler_index = !0;
+        let mut last_sampler_index: Option<u32> = None;
         let mut last_sampler = SamplerId::default();
         macro_rules! add {
             ($handle:expr) => {{
                 let handle: (u32, u32) = $handle;
                 images.views.push(image_in_out(handle.0, false, ImageViewId::default()));
-                if handle.1 != last_sampler_index {
+                if last_sampler_index != Some(handle.1) {
                     last_sampler = textures!(context, get_sampler_id(handle.1, false));
-                    last_sampler_index = handle.1;
+                    last_sampler_index = Some(handle.1);
                 }
                 images.samplers.push(last_sampler);
             }};
@@ -4934,7 +4936,10 @@ impl GraphicsPipeline {
         is_indexed: bool,
     ) -> bool {
         let spec = self.spec;
-        let shared = Arc::clone(&self.shared);
+        let num_image_elements = self.shared.num_image_elements;
+        let num_descriptor_entries = self.shared.num_descriptor_entries;
+        let is_bindless = self.shared.bindless.is_some();
+        let uses_descriptor_buffer = self.shared.uses_descriptor_buffer;
         context.texture_cache.synchronize_descriptors(
             context.channel.maxwell3d,
             context.channel.kepler_compute,
@@ -4945,9 +4950,9 @@ impl GraphicsPipeline {
             context.channel.maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
         let can_cache_images = !spec.has_images
             && self.separate_set_layout == vk::DescriptorSetLayout::null()
-            && shared.num_image_elements > 0
-            && shared.num_image_elements == self.num_textures
-            && shared.num_image_elements <= 32
+            && num_image_elements > 0
+            && num_image_elements == self.num_textures
+            && num_image_elements <= 32
             && half.handles.len() <= 32
             && !draw_reuse_probe_enabled()
             && !recording_sampled_textures();
@@ -5027,19 +5032,19 @@ impl GraphicsPipeline {
                 bound_view_serial = hit.removal_serial;
                 hit_view_count = hit.views.len();
                 hit_views[..hit_view_count].copy_from_slice(&hit.views);
-                if shared.bindless.is_some() {
+                if is_bindless {
                     context
                         .guest_descriptor_queue
-                        .acquire_bindless_bda(context.scheduler, shared.num_descriptor_entries);
+                        .acquire_bindless_bda(context.scheduler, num_descriptor_entries);
                 } else {
                     context.guest_descriptor_queue.acquire_descriptor_buffer(
                         context.scheduler,
-                        shared.num_descriptor_entries,
-                        shared.uses_descriptor_buffer,
+                        num_descriptor_entries,
+                        uses_descriptor_buffer,
                     );
                 }
                 for stage in spec.stages() {
-                    let info = &shared.stage_infos[stage];
+                    let info = &self.shared.stage_infos[stage];
                     let (first, count) = half.stage_entries[stage];
                     if count != 0 {
                         let first = first as usize;
@@ -5101,18 +5106,23 @@ impl GraphicsPipeline {
             cache.misses = cache.misses.wrapping_add(1);
         }
 
-        let mut images = ResolvedImages {
-            views: Vec::with_capacity(shared.num_image_elements),
-            samplers: Vec::with_capacity(self.num_textures),
-            ..Default::default()
-        };
-        let mut sampler_indices =
-            if should_capture { Vec::with_capacity(self.num_textures) } else { Vec::new() };
+        let mut views = std::mem::take(&mut self.render_scratch_views);
+        views.clear();
+        views.reserve(num_image_elements);
+        let mut samplers = std::mem::take(&mut self.render_scratch_samplers);
+        samplers.clear();
+        samplers.reserve(self.num_textures);
+        let mut images = ResolvedImages { views, samplers, ..Default::default() };
+        let mut sampler_indices = std::mem::take(&mut self.render_scratch_sampler_indices);
+        sampler_indices.clear();
+        if should_capture {
+            sampler_indices.reserve(self.num_textures);
+        }
         let mut handle_it = half.handles.iter().copied();
         for stage in spec.stages() {
-            let info = &shared.stage_infos[stage];
+            let info = &self.shared.stage_infos[stage];
             let mut ptr_elem = self.stage_texture_ptr_base[stage];
-            let mut last_sampler_index = !0u32;
+            let mut last_sampler_index: Option<u32> = None;
             let mut last_sampler = SamplerId::default();
             for desc in &info.texture_descriptors {
                 let is_table = desc.count > 1 && desc.handle_program != !0;
@@ -5131,9 +5141,9 @@ impl GraphicsPipeline {
                     if should_capture {
                         sampler_indices.push(handle.1);
                     }
-                    if handle.1 != last_sampler_index {
+                    if last_sampler_index != Some(handle.1) {
                         last_sampler = textures!(context, get_sampler_id(handle.1, false));
-                        last_sampler_index = handle.1;
+                        last_sampler_index = Some(handle.1);
                     }
                     images.samplers.push(last_sampler);
                 }
@@ -5151,7 +5161,7 @@ impl GraphicsPipeline {
                 }
             }
         }
-        debug_assert!(images.views.len() == shared.num_image_elements);
+        debug_assert!(images.views.len() == num_image_elements);
         debug_assert!(images.samplers.len() == self.num_textures);
         self.find_array_ranges(&mut images);
         if images.array_ranges.is_empty() {
@@ -5164,15 +5174,15 @@ impl GraphicsPipeline {
             self.note_sampled_images(&images);
         }
 
-        if shared.bindless.is_some() {
+        if is_bindless {
             context
                 .guest_descriptor_queue
-                .acquire_bindless_bda(context.scheduler, shared.num_descriptor_entries);
+                .acquire_bindless_bda(context.scheduler, num_descriptor_entries);
         } else {
             context.guest_descriptor_queue.acquire_descriptor_buffer(
                 context.scheduler,
-                shared.num_descriptor_entries,
-                shared.uses_descriptor_buffer,
+                num_descriptor_entries,
+                uses_descriptor_buffer,
             );
         }
 
@@ -5188,10 +5198,11 @@ impl GraphicsPipeline {
                 }
             }
         }
-        let mut captured_entries: Vec<DescriptorUpdateEntry> = Vec::new();
+        let mut captured_entries = std::mem::take(&mut self.render_scratch_entries);
+        captured_entries.clear();
         let mut captured_ranges = [(0u16, 0u16); NUM_STAGES];
         for stage in spec.stages() {
-            let info = &shared.stage_infos[stage];
+            let info = &self.shared.stage_infos[stage];
             let (first, count) = half.stage_entries[stage];
             if count != 0 {
                 let first = first as usize;
@@ -5202,13 +5213,12 @@ impl GraphicsPipeline {
             if stage == 4 {
                 fragment_entry = first_entry;
             }
-            if shared.bindless.is_some() {
-                let registry =
-                    Arc::clone(context.bindless_heap.as_ref().expect("bindless heap").registry());
+            if is_bindless {
+                let registry = context.bindless_heap.as_ref().expect("bindless heap").registry();
                 push_image_descriptors_bindless(
                     context.texture_cache,
                     context.scheduler,
-                    &registry,
+                    registry,
                     context.guest_descriptor_queue,
                     info,
                     &mut rescaling,
@@ -5298,11 +5308,15 @@ impl GraphicsPipeline {
                 }
             }
         }
+        self.render_scratch_samplers = std::mem::take(&mut images.samplers);
+        self.render_scratch_sampler_indices = sampler_indices;
+        self.render_scratch_entries = captured_entries;
 
         context.scheduler.play_collected_arena(&half.commands, half.stamp, half.ensure_vertex_mask);
         let geometry_tick = context.scheduler.current_tick();
 
         if !self.bind_separate_set(context, &separate_refs) {
+            self.render_scratch_views = images.views;
             return false;
         }
         let sampled_views = images.sampled_views();
@@ -5316,8 +5330,10 @@ impl GraphicsPipeline {
             bound_view_serial,
             &images.range_distinct[first_array..],
         ) else {
+            self.render_scratch_views = images.views;
             return false;
         };
+        self.render_scratch_views = images.views;
         if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed()) {
             return false;
         }
@@ -5780,19 +5796,22 @@ impl GraphicsPipeline {
         {
             return true;
         }
-        let attachments: Vec<&ImageView> = texture_cache
-            .get_render_targets()
-            .color_buffer_ids
-            .iter()
-            .filter(|id| id.is_valid())
-            .map(|&id| texture_cache.get_image_view(id))
-            .filter(|attachment| {
-                attachment.format == FORMAT && attachment.samples() == vk::SampleCountFlags::TYPE_1
-            })
-            .collect();
-        if attachments.is_empty() {
+        let mut attachments: [Option<&ImageView>; NUM_RENDER_TARGETS] = [None; NUM_RENDER_TARGETS];
+        let mut attachment_count = 0usize;
+        for &id in &texture_cache.get_render_targets().color_buffer_ids {
+            if !id.is_valid() {
+                continue;
+            }
+            let attachment = texture_cache.get_image_view(id);
+            if attachment.format == FORMAT && attachment.samples() == vk::SampleCountFlags::TYPE_1 {
+                attachments[attachment_count] = Some(attachment);
+                attachment_count += 1;
+            }
+        }
+        if attachment_count == 0 {
             return true;
         }
+        let attachments = &attachments[..attachment_count];
         let matches = |sampled: &ImageView, attachment: &ImageView| {
             sampled.format == FORMAT
                 && sampled.image_handle() == attachment.image_handle()
@@ -5802,6 +5821,7 @@ impl GraphicsPipeline {
             view.id.is_valid()
                 && attachments
                     .iter()
+                    .flatten()
                     .any(|attachment| matches(texture_cache.get_image_view(view.id), attachment))
         };
         let (mut view_index, mut separate_entry) = self.fragment_texture_start(stages);
@@ -5848,7 +5868,7 @@ impl GraphicsPipeline {
                 if let Some(found) = snapshots.iter().find(|(snapshot_id, _)| *snapshot_id == id) {
                     snapshot = found.1;
                 } else {
-                    for attachment in &attachments {
+                    for attachment in attachments.iter().flatten() {
                         if !matches(sampled, attachment) {
                             continue;
                         }
@@ -5956,8 +5976,12 @@ impl GraphicsPipeline {
         if context.texture_cache.framebuffer(framebuffer_id).misses_attachment() {
             return false;
         }
-        let shared = Arc::clone(&self.shared);
-        let num_entries = shared.num_descriptor_entries;
+        let num_entries = self.shared.num_descriptor_entries;
+        let is_bindless = self.shared.bindless.is_some();
+        let has_descriptor_buffer = self.shared.descriptor_set_layout
+            != vk::DescriptorSetLayout::null()
+            && self.shared.uses_descriptor_buffer;
+        let has_mesh_emulation = self.shared.mesh_emulation.is_some();
         let update_count = context.guest_descriptor_queue.update_count();
         if update_count != num_entries {
             log_critical!(
@@ -5971,7 +5995,7 @@ impl GraphicsPipeline {
         let mut descriptor_buffer_offset = 0;
         let mut descriptor_buffer_chunk = 0;
         let mut bindless_bda = 0;
-        if shared.bindless.is_some() && num_entries != 0 {
+        if is_bindless && num_entries != 0 {
             // SAFETY: `update_count == num_entries` was checked above and every entry was written
             // via `add_bindless_row`.
             let entries = unsafe { std::slice::from_raw_parts(descriptor_data.get(), num_entries) };
@@ -6016,9 +6040,7 @@ impl GraphicsPipeline {
                     self.last_bindless_rows.push(unsafe { entry.bindless.row });
                 }
             }
-        } else if shared.descriptor_set_layout != vk::DescriptorSetLayout::null()
-            && shared.uses_descriptor_buffer
-        {
+        } else if has_descriptor_buffer {
             let reuse_allocation = self.last_descriptor_buffer_generation
                 == context.descriptor_buffer_ring.current_generation()
                 // SAFETY: the queue has num_entries entries, compared above.
@@ -6043,7 +6065,7 @@ impl GraphicsPipeline {
                 // SAFETY: the queue has as many entries as the pipeline has descriptors, and the ring gave the layout's size.
                 unsafe {
                     write_descriptor_buffer(
-                        &shared.device,
+                        &self.shared.device,
                         &self.descriptor_buffer_layout,
                         descriptor_data.get(),
                         alloc.host,
@@ -6059,7 +6081,7 @@ impl GraphicsPipeline {
         }
 
         let is_rescaling = context.texture_cache.is_rescaling();
-        if shared.mesh_emulation.is_some() {
+        if has_mesh_emulation {
             self.record_mesh_emulation_dispatch(
                 context,
                 framebuffer_id,
