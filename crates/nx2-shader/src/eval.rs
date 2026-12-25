@@ -61,7 +61,7 @@ pub fn run(
                 continue;
             }
             for &lane in &active {
-                let mut arguments = [0; 5];
+                let mut arguments = [0; 10];
                 for (to, from) in arguments.iter_mut().zip(&instruction.arguments) {
                     *to = values[from.index()][lane];
                 }
@@ -210,12 +210,120 @@ fn together(
                 .map(|&lane| (lane, if of(2, lane) != 0 { of(0, from(lane)) } else { 0 }))
                 .collect()
         }
+        Op::Hmma { depth, f32_acc, word } => {
+            if active.len() != LANES {
+                return Err("HMMA requires all 32 lanes active".into());
+            }
+            let unpack = |bits: u32| -> [f32; 2] {
+                [half_to_f32((bits & 0xffff) as u16), half_to_f32((bits >> 16) as u16)]
+            };
+            let mut out = Vec::with_capacity(LANES);
+            for &lane in active {
+                let mut acc = if f32_acc {
+                    [
+                        f32::from_bits(of(6, lane)),
+                        f32::from_bits(of(7, lane)),
+                        f32::from_bits(of(8, lane)),
+                        f32::from_bits(of(9, lane)),
+                    ]
+                } else {
+                    let c0 = unpack(of(6, lane));
+                    let c1 = unpack(of(7, lane));
+                    [c0[0], c0[1], c1[0], c1[1]]
+                };
+                let row_base = lane & 28;
+                let col_base = (lane & 3) << 3;
+                let groups = if depth == 8 { 1 } else { 2 };
+                for group in 0..groups {
+                    for comp in 0..4 {
+                        let b_words = [
+                            unpack(of(4 + group, col_base + comp)),
+                            unpack(of(4 + group, col_base + comp + 4)),
+                        ];
+                        for row in 0..2 {
+                            let a_pair = unpack(of(row + group * 2, row_base + comp));
+                            for col in 0..2 {
+                                for half in 0..2 {
+                                    acc[row * 2 + col] = a_pair[half]
+                                        .mul_add(b_words[col][half], acc[row * 2 + col]);
+                                }
+                            }
+                        }
+                    }
+                    if !f32_acc {
+                        for v in &mut acc {
+                            *v = half_to_f32(f32_to_half(*v));
+                        }
+                    }
+                }
+                let result_word = if f32_acc {
+                    acc[usize::from(word)].to_bits()
+                } else {
+                    let row = usize::from(word);
+                    let lo = u32::from(f32_to_half(acc[row * 2]));
+                    let hi = u32::from(f32_to_half(acc[row * 2 + 1]));
+                    lo | (hi << 16)
+                };
+                out.push((lane, result_word));
+            }
+            out
+        }
         _ => return Ok(false),
     };
     for (lane, result) in result {
         values[value.index()][lane] = result;
     }
     Ok(true)
+}
+
+/// Converts an IEEE 754 binary16 bit pattern to f32.
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let f32_bits = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                let mut e = 127 - 14;
+                let mut m = mant;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3ff) << 13)
+            }
+        }
+        31 => sign | 0x7f80_0000 | (mant << 13),
+        _ => sign | ((exp + 112) << 23) | (mant << 13),
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Rounds an f32 to IEEE 754 binary16 (ties-to-even).
+fn f32_to_half(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mag = bits & 0x7fff_ffff;
+    if mag >= 0x7f80_0000 {
+        return sign | if mag > 0x7f80_0000 { 0x7e00 } else { 0x7c00 };
+    }
+    if mag >= 0x4780_0000 {
+        return sign | 0x7c00;
+    }
+    if mag < 0x3880_0000 {
+        let scaled = (f32::from_bits(mag) * 16_777_216.0).round_ties_even() as u32;
+        return sign | (scaled.min(0x400) as u16);
+    }
+    let tie = (mag >> 13) & 1;
+    let rounded = (mag + 0xfff + tie) & !0x1fff;
+    if rounded >= 0x4780_0000 {
+        return sign | 0x7c00;
+    }
+    let exp = ((rounded >> 23) - 112) as u16;
+    let mant = ((rounded >> 13) & 0x3ff) as u16;
+    sign | (exp << 10) | mant
 }
 
 /// The phis of `to` with the value that each gets from `from`. All of them happen at once.

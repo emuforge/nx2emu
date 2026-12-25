@@ -173,22 +173,224 @@ fn table(
         _ => false,
     };
     let limit = writer(value(&shift, Field::A)?)?;
-    let isa::Value::Immediate(last) = value(&limit, Field::B)? else { return None };
-    let least = limit.predicate(Field::PredicateIn).is_some_and(isa::Predicate::is_true);
-    let unsigned = limit.named(Field::Signed) == Some("U32");
-    if !by_four || limit.op() != Code::Imnmx || !least || !unsigned || last > 1024 {
+    let last = if limit.op() == Code::Imnmx {
+        let isa::Value::Immediate(last) = value(&limit, Field::B)? else { return None };
+        let least = limit.predicate(Field::PredicateIn).is_some_and(isa::Predicate::is_true);
+        let unsigned = limit.named(Field::Signed) == Some("U32");
+        if !least || !unsigned {
+            return None;
+        }
+        last
+    } else if matches!(limit.op(), Code::Usel | Code::Sel) {
+        // Uniform UISETP.U32 + USEL clamp pattern (e.g. `USEL URd, URa, imm, UP0`).
+        match (value(&limit, Field::A)?, value(&limit, Field::B)?) {
+            (_, isa::Value::Immediate(last)) | (isa::Value::Immediate(last), _) => last,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if !by_four || last > 1024 {
         return None;
     }
     let base = i64::from(offset) + 16 + instruction.value(Field::Target).unwrap_or_default();
+    let start = i32::from(start as i16);
     let mut found: Vec<(u32, u32)> = Vec::new();
     for entry in 0..=last {
-        let value = environment.constant(bank.into(), u32::from(start) + 4 * entry)?;
+        let cbuf_offset = u32::try_from(start + 4 * entry as i32).ok()?;
+        let value = environment.constant(bank.into(), cbuf_offset)?;
         let to = u32::try_from(base + i64::from(value as i32)).ok().filter(|to| to % 16 == 0)?;
         if !found.contains(&(value, to)) {
             found.push((value, to));
         }
     }
     Some(found)
+}
+
+/// Symbolically verifies a bounded uniform prologue before a `BPT` trap (port of Lichii
+/// `frontend/ampere/trap_guards.h::VerifyTrapGuards`). Returns `true` only if the trap at
+/// `trap_offset` is proven unreachable for the current constant buffer values.
+fn verify_trap_guards(environment: &mut dyn Environment, trap_offset: u32) -> bool {
+    let prefix_len = (trap_offset / 16) as usize + 1;
+    if prefix_len > 256 {
+        return false;
+    }
+    let mut prefix = Vec::with_capacity(prefix_len);
+    for idx in 0..prefix_len {
+        let Some(bits) = environment.instruction((idx * 16) as u32) else {
+            return false;
+        };
+        prefix.push([bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32]);
+    }
+    let bits_at = |w: &[u32; 4], start: u32, len: u32| -> u32 {
+        let lo = u128::from(w[0])
+            | (u128::from(w[1]) << 32)
+            | (u128::from(w[2]) << 64)
+            | (u128::from(w[3]) << 96);
+        ((lo >> start) & ((1_u128 << len) - 1)) as u32
+    };
+    let mut regs: [Option<u32>; 256] = [None; 256];
+    let mut preds: [Option<bool>; 8] = [None; 8];
+    regs[255] = Some(0);
+    preds[7] = Some(true);
+    let pred = |preds: &[Option<bool>; 8], code: u32| -> Option<bool> {
+        let val = preds[(code & 7) as usize]?;
+        Some(val != ((code & 8) != 0))
+    };
+    let mut pc = 0_usize;
+    for _ in 0..256 {
+        if pc >= prefix.len() {
+            return true;
+        }
+        let insn = &prefix[pc];
+        let op = bits_at(insn, 0, 12);
+        let dest = bits_at(insn, 16, 8) as usize;
+        let Some(execute) = pred(&preds, bits_at(insn, 12, 4)) else {
+            return false;
+        };
+        if !execute {
+            pc += 1;
+            continue;
+        }
+        let negated_cbuf = op == 0x624 && bits_at(insn, 63, 1) != 0;
+        let mut read_cbuf = || -> Option<u32> {
+            let off = bits_at(insn, 38, 16);
+            if bits_at(insn, 59, 4) != 0
+                || (bits_at(insn, 63, 1) != 0 && !negated_cbuf)
+                || !off.is_multiple_of(4)
+            {
+                return None;
+            }
+            environment.constant(bits_at(insn, 54, 5), off)
+        };
+        let mut operand = |which: u32| -> Option<u32> {
+            if which == 0 {
+                return regs[bits_at(insn, 24, 8) as usize];
+            }
+            match bits_at(insn, 9, 3) {
+                1 => regs[bits_at(insn, 32, 8) as usize],
+                4 => Some(insn[1]),
+                5 => read_cbuf(),
+                _ => None,
+            }
+        };
+        if op == 0x95c {
+            return false;
+        }
+        if op == 0x947 {
+            if (insn[0] & 0xffff_0000) != 0 || insn[2] != 0x0380_0000 || (insn[1] as i32) % 16 != 0
+            {
+                return false;
+            }
+            let target = pc as i64 + 1 + i64::from(insn[1] as i32) / 16;
+            if target <= pc as i64 {
+                return false;
+            }
+            if target >= prefix.len() as i64 {
+                return true;
+            }
+            pc = target as usize;
+            continue;
+        }
+        if op == 0x388 {
+            if insn[2] != 0 {
+                return false;
+            }
+            pc += 1;
+            continue;
+        }
+        let value = if matches!(op, 0x624 | 0x424 | 0x224) {
+            if bits_at(insn, 24, 8) != 255 || bits_at(insn, 64, 8) != 255 || insn[2] != 0x078e_00ff
+            {
+                return false;
+            }
+            if op == 0x624 {
+                read_cbuf().map(|v| if negated_cbuf { 0_u32.wrapping_sub(v) } else { v })
+            } else if op == 0x424 {
+                Some(insn[1])
+            } else {
+                regs[bits_at(insn, 32, 8) as usize]
+            }
+        } else if matches!(op, 0x207 | 0x807) {
+            if (insn[2] & !0x0780_0000) != 0 {
+                return false;
+            }
+            let Some(sel) = pred(&preds, bits_at(insn, 87, 4)) else { return false };
+            if sel { operand(0) } else { operand(1) }
+        } else if matches!(op, 0x212 | 0x812 | 0xa12) {
+            if (insn[2] & !0xffff) != 0x078e_0000
+                || (op != 0x812 && bits_at(insn, 62, 2) != 0)
+                || (op == 0x212 && (insn[1] & !0xff) != 0)
+            {
+                return false;
+            }
+            let (Some(a), Some(b), Some(c)) =
+                (operand(0), operand(1), regs[bits_at(insn, 64, 8) as usize])
+            else {
+                return false;
+            };
+            let lut = bits_at(insn, 72, 8);
+            let mut res = 0_u32;
+            for bit in 0..32 {
+                let idx = (((a >> bit) & 1) << 2) | (((b >> bit) & 1) << 1) | ((c >> bit) & 1);
+                res |= ((lut >> idx) & 1) << bit;
+            }
+            Some(res)
+        } else if matches!(op, 0x210 | 0x810 | 0xa10) {
+            if insn[2] != 0x07ff_e0ff || (op != 0x810 && bits_at(insn, 62, 2) != 0) {
+                return false;
+            }
+            let (Some(a), Some(b)) = (operand(0), operand(1)) else { return false };
+            Some(a.wrapping_add(b))
+        } else if matches!(op, 0x20c | 0x80c | 0xa0c) {
+            if (insn[2] & !0x078e_7e00) != 0x0070_0070
+                || bits_at(insn, 74, 2) > 2
+                || (op != 0x80c && bits_at(insn, 62, 2) != 0)
+                || (op == 0x20c && (insn[1] & !0xff) != 0)
+            {
+                return false;
+            }
+            let (Some(a), Some(b), Some(cond)) =
+                (operand(0), operand(1), pred(&preds, bits_at(insn, 87, 4)))
+            else {
+                return false;
+            };
+            let signed_cmp = bits_at(insn, 73, 1) != 0;
+            let less = if signed_cmp { (a as i32) < (b as i32) } else { a < b };
+            let equal = a == b;
+            let cmp = match bits_at(insn, 76, 3) {
+                0 => false,
+                1 => less,
+                2 => equal,
+                3 => less || equal,
+                4 => !less && !equal,
+                5 => !equal,
+                6 => !less,
+                _ => true,
+            };
+            let combine = bits_at(insn, 74, 2);
+            let target = bits_at(insn, 81, 3) as usize;
+            if target != 7 {
+                preds[target] = Some(match combine {
+                    0 => cmp && cond,
+                    1 => cmp || cond,
+                    _ => cmp != cond,
+                });
+            }
+            pc += 1;
+            continue;
+        } else {
+            return false;
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        if dest != 255 {
+            regs[dest] = Some(value);
+        }
+        pc += 1;
+    }
+    false
 }
 
 /// Everything that can be reached from the entry, and where blocks start.
@@ -232,9 +434,20 @@ fn walk(
             reached.code.insert(site, instruction);
             let mut targets = Vec::new();
             match instruction.op() {
-                // BRA.DIV and BRA.CONV ask whether lanes run together.
-                Code::Bra if !instruction.has(Field::A) => {
+                // BRA.DIV never branches in converged execution (no-op); BRA.CONV always converges.
+                Code::Bra if instruction.name() == "BRA.DIV" => {
+                    offset += 16;
+                    continue;
+                }
+                Code::Bra => {
                     targets.push((calls, target(offset, &instruction)?));
+                }
+                Code::Bpt => {
+                    if !verify_trap_guards(environment, offset) {
+                        return Err(unsupported(offset, &instruction));
+                    }
+                    offset += 16;
+                    continue;
                 }
                 Code::Call => targets.push((calls, target(offset, &instruction)?)),
                 Code::Ret => {
@@ -265,7 +478,6 @@ fn walk(
                     reached.tables.insert(site, table);
                 }
                 Code::Exit => {}
-                Code::Bra => return Err(unsupported(offset, &instruction)),
                 _ => {
                     offset += 16;
                     let after = reached.after(calls, &instruction);
@@ -324,6 +536,7 @@ pub fn lift(
         };
         let next = by_start.get(&(after, range.end)).copied();
         let taken = match instruction.op() {
+            Code::Bra if instruction.name() == "BRA.DIV" => next,
             Code::Bra | Code::Call => Some(by_start[&(calls, target(site.1, instruction)?)]),
             Code::Ret => reached.back(calls, instruction).map(|to| by_start[&to]),
             Code::Brx => {
@@ -387,6 +600,10 @@ pub fn lift(
         exact,
         unsaid: Vec::new(),
         directed: Vec::new(),
+        pending_textures: Vec::new(),
+        pending_images: Vec::new(),
+        pending_offsets: Vec::new(),
+        uses_ldgsts: false,
     };
     let empty = || Block { from: Vec::new(), instructions: Vec::new(), end: End::Exit };
     lift.program.blocks = (0..=order.len()).map(|_| empty()).collect();
@@ -444,6 +661,9 @@ pub fn lift(
         });
         for (&(_, offset), instruction) in reached.code.range(start..(start.0, end)) {
             lift.offset = offset;
+            if instruction.op() == Code::Bra && instruction.name() == "BRA.DIV" {
+                continue;
+            }
             if matches!(
                 instruction.op(),
                 Code::Bra | Code::Exit | Code::Brx | Code::Call | Code::Ret
@@ -496,10 +716,11 @@ pub fn lift(
             return Err(Error::Other(text));
         }
     }
-    lift.program.clean();
+    lift.resolve_pending(environment)?;
+    lift.program.eliminate_dead_code();
     lift.round_simply();
     lift.settle_denormals();
-    if stage == Stage::Compute {
+    if matches!(stage, Stage::Compute | Stage::Task | Stage::Mesh) {
         meet(&mut lift.program);
     }
     Ok(lift.program)
@@ -540,6 +761,14 @@ struct Lift {
     unsaid: Vec<Value>,
     /// Results with a directed rounding, and instructions outside of the program that round them to the nearest.
     directed: Vec<(Value, Value)>,
+    /// Deferred texture handle resolutions (for loop-invariant phis).
+    pending_textures: Vec<textures::PendingTexture>,
+    /// Deferred image handle resolutions (for loop-invariant phis).
+    pending_images: Vec<textures::PendingImage>,
+    /// Deferred packed texel offset resolutions (for loop-invariant phis).
+    pending_offsets: Vec<textures::PendingOffset>,
+    /// Whether the program has emitted `LDGSTS` copies (so `DEPBAR SB0` emits a workgroup fence).
+    uses_ldgsts: bool,
 }
 
 impl Lift {
@@ -627,6 +856,40 @@ impl Lift {
         Some(self.state[place])
     }
 
+    /// Loads `bytes` (1, 2, or 4) from an Ampere bindless constant buffer descriptor `cx[URn][off]`.
+    /// `URn..URn+1` packs `(gpu_va >> 4)` in bits 0..44 (49-bit GPU VA).
+    fn load_bindless_cbuf(
+        &mut self,
+        instruction: &Instruction,
+        handle: u8,
+        byte_offset: Value,
+        bytes: u8,
+        signed: bool,
+    ) -> Result<Value, Error> {
+        if handle >= 63 || !handle.is_multiple_of(2) {
+            return Err(unsupported(self.offset, instruction));
+        }
+        let ur_lo = self
+            .register(isa::Value::Uniform(handle), 0)
+            .ok_or_else(|| unsupported(self.offset, instruction))?;
+        let ur_hi = self
+            .register(isa::Value::Uniform(handle + 1), 0)
+            .ok_or_else(|| unsupported(self.offset, instruction))?;
+        let hi_masked = self.with(Op::And, ur_hi, 0x1fff);
+        let hi_shifted = self.with(Op::ShiftLeft, hi_masked, 4);
+        let lo_top = self.with(Op::ShiftRight { signed: false }, ur_lo, 28);
+        let base_hi = self.emit(Op::Or, &[hi_shifted, lo_top]);
+        let base_lo = self.with(Op::ShiftLeft, ur_lo, 4);
+        let addr_lo = self.emit(Op::Add, &[base_lo, byte_offset]);
+        let carry = self.emit(Op::Less { signed: false }, &[addr_lo, byte_offset]);
+        let carry = self.one_if(carry);
+        let addr_hi = self.emit(Op::Add, &[base_hi, carry]);
+        Ok(self.emit(
+            Op::Load { space: Space::Global, bytes, signed },
+            &[addr_lo, addr_hi, self.guard],
+        ))
+    }
+
     /// A source without what is done to it first. `more` is the word, for sources of several.
     fn plain(&mut self, instruction: &Instruction, field: Field, more: u8) -> Result<Value, Error> {
         let unsupported = || unsupported(self.offset, instruction);
@@ -636,6 +899,10 @@ impl Lift {
             isa::Value::Constant { bank, offset } if offset % 4 == 0 => {
                 let offset = self.number(u32::from(offset) + 4 * u32::from(more));
                 Ok(self.emit(Op::LoadConstant { bank }, &[offset]))
+            }
+            isa::Value::Bindless { handle, offset } if offset % 4 == 0 => {
+                let off = self.number(u32::from(offset) + 4 * u32::from(more));
+                self.load_bindless_cbuf(instruction, handle, off, 4, false)
             }
             value => {
                 let error = unsupported();
@@ -989,16 +1256,19 @@ impl Lift {
         if instruction.value(Field::Mode).unwrap_or_default() != 0 {
             return Err(unsupported(self.offset, instruction));
         }
-        let mut place = self.number(offset.into());
-        if instruction.has(Field::A) {
+        let place = if instruction.has(Field::A) {
             let index = self.plain(instruction, Field::A, 0)?;
-            place = self.emit(Op::Add, &[index, place]);
-        }
+            let disp = self.number(i32::from(offset as i16) as u32);
+            self.emit(Op::Add, &[index, disp])
+        } else {
+            self.number(offset.into())
+        };
         let load = Op::LoadConstant { bank };
         let words = match instruction.named(Field::Type) {
             Some("B32") => 1,
             Some("B64") => 2,
-            Some(small) => {
+            Some("B128") => 4,
+            Some(small @ ("U8" | "S8" | "U16" | "S16")) => {
                 let bits = if small.ends_with("16") { 16 } else { 8 };
                 let word = self.emit(load, &[place]);
                 let (eight, last) =
@@ -1008,7 +1278,7 @@ impl Lift {
                 let value = self.emit(Op::ShiftRight { signed: false }, &[word, by]);
                 return Ok(vec![self.extend(value, bits, small.starts_with('S'))]);
             }
-            None => return Err(unsupported(self.offset, instruction)),
+            _ => return Err(unsupported(self.offset, instruction)),
         };
         let mut values = Vec::new();
         for word in 0..words {
@@ -1034,6 +1304,9 @@ impl Lift {
         let offset = self.offset;
         let unsupported = || unsupported(offset, instruction);
         let refuse = |bad: bool| if bad { Err(unsupported()) } else { Ok(()) };
+        if matches!(instruction.op(), Code::BmovState | Code::Bpt) {
+            return Ok(());
+        }
         refuse(instruction.unexplained() != 0)?;
         self.guard = self.read(instruction.guard());
         let flush = instruction.flag(Field::FlushDenormals);
@@ -1213,11 +1486,15 @@ impl Lift {
                 self.write(instruction, &[value])?;
             }
             Code::F2fp => {
-                // A becomes the upper half and B the lower. How `MERGE_C` places C is not sure.
-                refuse(instruction.flag(Field::Merge) || instruction.flag(Field::High))?;
+                refuse(instruction.flag(Field::High))?;
                 let to = Self::rounding(instruction);
-                let high = self.float(instruction, Field::A)?;
-                let high = self.pack(high, to);
+                let high = if instruction.flag(Field::Merge) {
+                    let c = self.plain(instruction, Field::C, 0)?;
+                    self.with(Op::And, c, 0xffff)
+                } else {
+                    let a = self.float(instruction, Field::A)?;
+                    self.pack(a, to)
+                };
                 let high = self.with(Op::ShiftLeft, high, 16);
                 let low = self.float(instruction, Field::B)?;
                 let low = self.pack(low, to);
@@ -1225,6 +1502,7 @@ impl Lift {
                 self.write(instruction, &[value])?;
             }
             Code::Hadd2 | Code::Hmul2 | Code::Hfma2 | Code::Hmnmx2 => self.halves(instruction)?,
+            Code::Hset2 => self.set_halves(instruction)?,
             Code::Hsetp2 => self.compare_halves(instruction)?,
 
             Code::Iadd3 | Code::Uiadd3 => {
@@ -1507,14 +1785,53 @@ impl Lift {
             }
             Code::Mov | Code::Umov => {
                 let lanes = instruction.value(Field::Lanes);
-                refuse(lanes.is_some_and(|lanes| lanes != 15))?;
                 let value = self.plain(instruction, Field::B, 0)?;
-                self.write(instruction, &[value])?;
+                if let Some(lanes) = lanes.filter(|&lanes| lanes != 15) {
+                    let quad_lane = if self.stage == Stage::Fragment {
+                        self.emit(Op::Input(Input::Quad), &[])
+                    } else {
+                        let lane = self.emit(Op::Input(Input::Lane), &[]);
+                        self.with(Op::And, lane, 3)
+                    };
+                    let mask = self.number(lanes as u32);
+                    let bit = self.emit(Op::ShiftRight { signed: false }, &[mask, quad_lane]);
+                    let bit = self.with(Op::And, bit, 1);
+                    let zero = self.number(0);
+                    let is_zero = self.emit(Op::Equal, &[bit, zero]);
+                    let in_lane = self.emit(Op::Invert, &[is_zero]);
+                    let saved = self.guard;
+                    self.guard = self.emit(Op::Both, &[saved, in_lane]);
+                    let res = self.write(instruction, &[value]);
+                    self.guard = saved;
+                    res?;
+                } else {
+                    self.write(instruction, &[value])?;
+                }
             }
             Code::R2ur => {
                 refuse(Self::writes(instruction, Field::PredicateOut))?;
                 let value = self.plain(instruction, Field::A, 0)?;
-                self.write(instruction, &[value])?;
+                let yes = self.truth(true);
+                let zero = self.number(0);
+                // Broadcast Ra from the lowest active lane satisfying the execution guard into
+                // every lane's uniform register (matching hardware and Lichii lower_to_maxwell).
+                let ballot = self.emit(Op::Ballot, &[self.guard, yes]);
+                let neg = self.emit(Op::Sub, &[zero, ballot]);
+                let isolated = self.emit(Op::And, &[ballot, neg]);
+                let first_lane = self.emit(Op::HighestBit { signed: false }, &[isolated]);
+                if instruction.guard().is_true() {
+                    let broadcast = self.emit(Op::Shuffle, &[value, first_lane, yes]);
+                    self.write(instruction, &[broadcast])?;
+                } else {
+                    let none = self.emit(Op::Equal, &[ballot, zero]);
+                    let any = self.emit(Op::Invert, &[none]);
+                    let safe_lane = self.emit(Op::Select, &[any, first_lane, zero]);
+                    let broadcast = self.emit(Op::Shuffle, &[value, safe_lane, any]);
+                    let saved_guard = self.guard;
+                    self.guard = any;
+                    self.write(instruction, &[broadcast])?;
+                    self.guard = saved_guard;
+                }
             }
             Code::Flo | Code::Uflo => {
                 refuse(Self::writes(instruction, Field::PredicateOut))?;
@@ -1574,6 +1891,44 @@ impl Lift {
                 let values = self.load_constant(instruction)?;
                 self.write(instruction, &values)?;
             }
+            Code::Ldc | Code::Uldc if instruction.has(Field::Handle) => {
+                let Some(isa::Source { value: isa::Value::Uniform(handle), .. }) =
+                    instruction.source(Field::Handle)
+                else {
+                    return Err(unsupported());
+                };
+                let offset = instruction.value(Field::Offset).unwrap_or_default() as u16;
+                let base_off = if instruction.has(Field::C) {
+                    let index = self.plain(instruction, Field::C, 0)?;
+                    let disp = self.number(i32::from(offset as i16) as u32);
+                    self.emit(Op::Add, &[index, disp])
+                } else {
+                    self.number(offset.into())
+                };
+                let (bytes, words, signed) = match instruction.named(Field::Type) {
+                    Some("U8") => (1_u8, 1_u32, false),
+                    Some("S8") => (1, 1, true),
+                    Some("U16") => (2, 1, false),
+                    Some("S16") => (2, 1, true),
+                    Some("B32") => (4, 1, false),
+                    Some("B64") => (4, 2, false),
+                    Some("B128") => (4, 4, false),
+                    _ => return Err(unsupported()),
+                };
+                let mut values = Vec::with_capacity(words as usize);
+                for word in 0..words {
+                    let off =
+                        if word == 0 { base_off } else { self.with(Op::Add, base_off, word * 4) };
+                    values.push(self.load_bindless_cbuf(
+                        instruction,
+                        handle,
+                        off,
+                        bytes,
+                        signed,
+                    )?);
+                }
+                self.write(instruction, &values)?;
+            }
             Code::Ldg | Code::Stg | Code::Lds | Code::Sts | Code::Ldl | Code::Stl => {
                 refuse(
                     Self::writes(instruction, Field::PredicateOut)
@@ -1584,6 +1939,14 @@ impl Lift {
                     Code::Lds | Code::Sts => Space::Shared,
                     _ => Space::Local,
                 };
+                if space == Space::Global
+                    && matches!(
+                        instruction.named(Field::Order),
+                        Some("STRONG_CTA" | "STRONG_GPU" | "STRONG_SYS")
+                    )
+                {
+                    self.program.coherent_global = true;
+                }
                 let address = self.address(instruction)?;
                 let guard = self.guard;
                 let (bytes, words) = match instruction.named(Field::Type) {
@@ -1628,6 +1991,14 @@ impl Lift {
                 };
                 let shared = matches!(instruction.op(), Code::Atoms | Code::AtomsCas);
                 let space = if shared { Space::Shared } else { Space::Global };
+                if space == Space::Global
+                    && matches!(
+                        instruction.named(Field::Order),
+                        Some("STRONG_CTA" | "STRONG_GPU" | "STRONG_SYS")
+                    )
+                {
+                    self.program.coherent_global = true;
+                }
                 let [low, high] = self.address(instruction)?;
                 let mut arguments = vec![low, high, self.guard];
                 if compares {
@@ -1649,8 +2020,185 @@ impl Lift {
                 let workgroup = instruction.named(Field::Order) == Some("CTA");
                 self.emit(Op::Fence { workgroup }, &[]);
             }
+            Code::Errbar => {
+                self.emit(Op::Fence { workgroup: false }, &[]);
+            }
+            Code::Ldgdepbar => {
+                self.emit(Op::Fence { workgroup: true }, &[]);
+            }
+            Code::Depbar => {
+                // DEPBAR.LE SB0 waits on LDGSTS copy groups; emit a CTA fence when LDGSTS is used.
+                if self.uses_ldgsts && instruction.value(Field::Index) == Some(0) {
+                    self.emit(Op::Fence { workgroup: true }, &[]);
+                }
+            }
+            Code::Ldgsts => {
+                let words = match instruction.named(Field::Type) {
+                    Some("B32") => 1_u32,
+                    Some("B64") => 2,
+                    Some("B128") => 4,
+                    _ => return Err(unsupported()),
+                };
+                let shared_base = self.plain(instruction, Field::Shared, 0)?;
+                let shared_off =
+                    (instruction.value(Field::SharedOffset).unwrap_or_default() * 16) as u32;
+                let shared_addr = self.with(Op::Add, shared_base, shared_off);
+                let mut glob_lo = self.plain(instruction, Field::A, 0)?;
+                let mut glob_hi = self.plain(instruction, Field::A, 1)?;
+                let glob_off = instruction.value(Field::Offset).unwrap_or_default();
+                if glob_off != 0 {
+                    let off_lo = self.number(glob_off as u32);
+                    let off_hi = self.number((glob_off >> 32) as u32);
+                    let next_lo = self.emit(Op::Add, &[glob_lo, off_lo]);
+                    let carry = self.emit(Op::Less { signed: false }, &[next_lo, off_lo]);
+                    let carry = self.one_if(carry);
+                    glob_lo = next_lo;
+                    glob_hi = self.emit(Op::Add, &[glob_hi, off_hi]);
+                    glob_hi = self.emit(Op::Add, &[glob_hi, carry]);
+                }
+                let enable = self.predicate(instruction, Field::PredicateIn);
+                let load_when = self.emit(Op::Both, &[self.guard, enable]);
+                let zero = self.number(0);
+                let guard = self.guard;
+                for word in 0..words {
+                    let [lo, hi] = self.word_of([glob_lo, glob_hi], word);
+                    let val = self.emit(
+                        Op::Load { space: Space::Global, bytes: 4, signed: false },
+                        &[lo, hi, load_when],
+                    );
+                    let dst = self.with(Op::Add, shared_addr, word * 4);
+                    self.emit(
+                        Op::Store { space: Space::Shared, bytes: 4 },
+                        &[dst, zero, guard, val],
+                    );
+                }
+                self.uses_ldgsts = true;
+            }
+            Code::Movm => {
+                refuse(!self.counts_lanes() || instruction.named(Field::Mode) != Some("MT88"))?;
+                let src = self.plain(instruction, Field::A, 0)?;
+                let lane = self.emit(Op::Input(Input::Lane), &[]);
+                let yes = self.truth(true);
+                let low2 = self.with(Op::And, lane, 3);
+                let row8 = self.with(Op::ShiftLeft, low2, 3);
+                let grp = self.with(Op::ShiftRight { signed: false }, lane, 3);
+                let lane0 = self.emit(Op::Add, &[row8, grp]);
+                let lane1 = self.with(Op::Add, lane0, 4);
+                let w0 = self.emit(Op::Shuffle, &[src, lane0, yes]);
+                let w1 = self.emit(Op::Shuffle, &[src, lane1, yes]);
+                let row = self.with(Op::ShiftRight { signed: false }, lane, 2);
+                let odd = self.with(Op::And, row, 1);
+                let shift = self.with(Op::ShiftLeft, odd, 4);
+                let lo = self.emit(Op::ShiftRight { signed: false }, &[w0, shift]);
+                let lo = self.with(Op::And, lo, 0xffff);
+                let hi = self.emit(Op::ShiftRight { signed: false }, &[w1, shift]);
+                let hi = self.with(Op::ShiftLeft, hi, 16);
+                let result = self.emit(Op::Or, &[lo, hi]);
+                self.write(instruction, &[result])?;
+            }
+            Code::Ldsm => {
+                refuse(!self.counts_lanes() || !instruction.guard().is_true())?;
+                let count: u32 = match instruction.named(Field::Count) {
+                    Some("1") => 1,
+                    Some("2") => 2,
+                    Some("4") => 4,
+                    _ => return Err(unsupported()),
+                };
+                let transpose = match instruction.named(Field::Size) {
+                    Some("M88") => false,
+                    Some("MT88") => true,
+                    _ => return Err(unsupported()),
+                };
+                let mut address = self.plain(instruction, Field::A, 0)?;
+                if instruction.has(Field::Base) {
+                    let base = self.plain(instruction, Field::Base, 0)?;
+                    address = self.emit(Op::Add, &[address, base]);
+                }
+                let imm_off = instruction.value(Field::Offset).unwrap_or_default() as u32;
+                let lane = self.emit(Op::Input(Input::Lane), &[]);
+                let yes = self.truth(true);
+                let zero = self.number(0);
+                let guard = self.guard;
+                let mut results = Vec::with_capacity(count as usize);
+                if transpose {
+                    // MT88: lane t receives stored rows 2*(t%4) and 2*(t%4)+1 at column t/4 (16 bits each).
+                    let low2 = self.with(Op::And, lane, 3);
+                    let row_base = self.with(Op::ShiftLeft, low2, 1);
+                    let col = self.with(Op::ShiftRight { signed: false }, lane, 2);
+                    let col_bytes = self.with(Op::ShiftLeft, col, 1);
+                    for matrix in 0..count {
+                        let mut halves = [zero; 2];
+                        for half in 0..2_u32 {
+                            let src_lane = self.with(Op::Add, row_base, matrix * 8 + half);
+                            let row_addr = self.emit(Op::Shuffle, &[address, src_lane, yes]);
+                            let addr = self.emit(Op::Add, &[row_addr, col_bytes]);
+                            let addr = self.with(Op::Add, addr, imm_off);
+                            halves[half as usize] = self.emit(
+                                Op::Load { space: Space::Shared, bytes: 2, signed: false },
+                                &[addr, zero, guard],
+                            );
+                        }
+                        let hi = self.with(Op::ShiftLeft, halves[1], 16);
+                        results.push(self.emit(Op::Or, &[halves[0], hi]));
+                    }
+                } else {
+                    // M88: lane t receives 32 bits at row t/4, byte (t%4)*4 of matrix m.
+                    let row = self.with(Op::ShiftRight { signed: false }, lane, 2);
+                    let low2 = self.with(Op::And, lane, 3);
+                    let col_bytes = self.with(Op::ShiftLeft, low2, 2);
+                    for matrix in 0..count {
+                        let src_lane =
+                            if matrix == 0 { row } else { self.with(Op::Add, row, matrix * 8) };
+                        let row_addr = self.emit(Op::Shuffle, &[address, src_lane, yes]);
+                        let addr = self.emit(Op::Add, &[row_addr, col_bytes]);
+                        let addr = self.with(Op::Add, addr, imm_off);
+                        let word = self.emit(
+                            Op::Load { space: Space::Shared, bytes: 4, signed: false },
+                            &[addr, zero, guard],
+                        );
+                        results.push(word);
+                    }
+                }
+                self.write(instruction, &results)?;
+            }
+            Code::Hmma => {
+                refuse(
+                    !self.counts_lanes()
+                        || !instruction.guard().is_true()
+                        || instruction.named(Field::SourceFormat) != Some("F16"),
+                )?;
+                let depth: u8 = match instruction.named(Field::Size) {
+                    Some("M16N8K8") => 8,
+                    Some("M16N8K16") => 16,
+                    _ => return Err(unsupported()),
+                };
+                let f32_acc = match instruction.named(Field::Format) {
+                    Some("TO_F16") => false,
+                    Some("TO_F32") => true,
+                    _ => return Err(unsupported()),
+                };
+                let zero = self.number(0);
+                let a0 = self.plain(instruction, Field::A, 0)?;
+                let a1 = self.plain(instruction, Field::A, 1)?;
+                let (a2, a3) = if depth == 16 {
+                    (self.plain(instruction, Field::A, 2)?, self.plain(instruction, Field::A, 3)?)
+                } else {
+                    (zero, zero)
+                };
+                let b0 = self.plain(instruction, Field::B, 0)?;
+                let b1 = if depth == 16 { self.plain(instruction, Field::B, 1)? } else { zero };
+                let c_words = if f32_acc { 4_u8 } else { 2 };
+                let mut args = vec![a0, a1, a2, a3, b0, b1];
+                for w in 0..c_words {
+                    args.push(self.plain(instruction, Field::C, w)?);
+                }
+                let results: Vec<Value> = (0..c_words)
+                    .map(|word| self.emit(Op::Hmma { depth, f32_acc, word }, &args))
+                    .collect();
+                self.write(instruction, &results)?;
+            }
             // Which cache a line is in changes nothing: a fence is what makes others see it.
-            Code::Cctl | Code::Errbar | Code::Depbar | Code::Ldgdepbar | Code::Nanosleep => {}
+            Code::Cctl | Code::Nanosleep => {}
             Code::BmovTo => {}
             Code::BmovFrom => {
                 let value = self.emit(Op::Input(Input::Convergence), &[]);
@@ -1707,9 +2255,23 @@ impl Lift {
             Code::Ald | Code::Ast | Code::Ipa => self.attribute(instruction)?,
             Code::Isberd | Code::Isbewr => self.stage_buffer(instruction)?,
             Code::Tex | Code::Tld | Code::Tld4 => self.texture(instruction, environment)?,
+            Code::Txd => self.texture_gradient(instruction, environment)?,
             Code::Txq => self.texture_size(instruction, environment)?,
             Code::Tmml => self.texture_level(instruction, environment)?,
-            Code::SuldFormatted | Code::SustFormatted | Code::Suatom | Code::Sured => {
+            Code::Pixld => {
+                refuse(
+                    self.stage != Stage::Fragment
+                        || instruction.named(Field::Operation) != Some("MY_INDEX")
+                        || Self::writes(instruction, Field::PredicateOut),
+                )?;
+                let sample_id = self.emit(Op::Input(Input::SampleId), &[]);
+                self.write(instruction, &[sample_id])?;
+            }
+            Code::SuldFormatted
+            | Code::SustFormatted
+            | Code::Suatom
+            | Code::SuatomCas
+            | Code::Sured => {
                 self.image(instruction, environment)?;
             }
             Code::Kill if self.stage == Stage::Fragment => {

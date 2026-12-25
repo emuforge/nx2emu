@@ -545,7 +545,7 @@ pub(super) static SPECS: &[Spec] = &[
     one(Op::Sured, "SURED", 0x3a0, &[A24, gpr(F::Data, 32), IMAGE_HANDLE, IMAGE_DIM, BYTES, ATOMIC_TYPE, ORDER, PRIORITY, REDUCTION_OP, SPARE16, SPARE81]),
     // Memory.
     one(Op::Ldg, "LDG", 0x381, &[DST, P81, A24, OFFSET, LOAD_IF, WIDE72, TYPE, DESCRIPTOR, ORDER, PRIORITY]),
-    when(one(Op::Ldg, "LDG", 0x981, &[DST, P81, A24, BASE32, OFFSET, LOAD_IF, WIDE90, UNIFORM_WIDE, TYPE, DESCRIPTOR, ORDER, PRIORITY]), U),
+    when(one(Op::Ldg, "LDG", 0x981, &[DST, P81, A24, BASE32, OFFSET, LOAD_IF, at(F::Unused, Kind::Spare("unused68"), 68, 2), WIDE90, UNIFORM_WIDE, TYPE, DESCRIPTOR, ORDER, PRIORITY]), U),
     one(Op::Stg, "STG", 0x386, &[A24, OFFSET, gpr(F::Data, 32), WIDE72, TYPE, DESCRIPTOR, ORDER, PRIORITY]),
     when(one(Op::Stg, "STG", 0x986, &[A24, BASE64, OFFSET, gpr(F::Data, 32), WIDE90, UNIFORM_WIDE, TYPE, DESCRIPTOR, ORDER, PRIORITY]), U),
     when(one(Op::Ldl, "LDL", 0x983, &[DST, A24, OFFSET, TYPE, PRIORITY]), NO_U),
@@ -595,6 +595,7 @@ pub(super) static SPECS: &[Spec] = &[
     alu(Op::Out, "OUT", 0x124, 0b0001_0010, &[DST, a(NONE), b(NONE), names(F::Operation, 78, 2, &["FINAL", "EMIT", "CUT", "EMIT_THEN_CUT"])]),
     // Control flow.
     when(one(Op::Bra, "BRA", 0x947, &[TARGET, PIN]), &[(32, 2, 0), (91, 1, 0)]),
+    when(one(Op::Bra, "BRA.U", 0x947, &[TARGET, PIN]), &[(32, 2, 1), (91, 1, 0)]),
     when(one(Op::Bra, "BRA.DIV", 0x947, &[ugpr(F::A, 24), TARGET, PIN, at(F::Unused, Kind::Spare("unused91"), 91, 1)]), &[(32, 2, 2)]),
     when(one(Op::Bra, "BRA.CONV", 0x947, &[ugpr(F::A, 24), TARGET, PIN, at(F::Unused, Kind::Spare("unused91"), 91, 1)]), &[(32, 2, 3)]),
     when(one(Op::Bra, "BRA.U", 0x547, &[upred_in(F::PredicateIn2, 24), TARGET, PIN]), &[(32, 2, 1), (91, 1, 1)]),

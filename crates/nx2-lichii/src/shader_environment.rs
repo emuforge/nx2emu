@@ -1327,7 +1327,7 @@ impl GraphicsEnvironment {
         for (dst, src) in self.detached_cbufs.iter_mut().zip(stage_cbufs) {
             *dst = DetachedConstBuffer {
                 address: src.address,
-                size: src.size,
+                size: if src.enabled { src.size } else { 0 },
                 offset: 0,
                 enabled: src.enabled,
             };
@@ -1431,7 +1431,7 @@ impl GraphicsEnvironment {
             }
             root_table_is_loaded(cbuf_offset)?;
         }
-        if cbuf_offset >= cbuf.size {
+        if !cbuf.enabled || cbuf_offset >= cbuf.size {
             return Ok(0);
         }
         let begin = cbuf.offset as usize + cbuf_offset as usize;
@@ -1461,7 +1461,7 @@ impl GraphicsEnvironment {
             // Nothing streams bank 17 before the first table load, so a table read cannot resolve.
             root_table_is_loaded(cbuf_offset)?;
         }
-        if cbuf_offset < cbuf.size {
+        if cbuf.enabled && cbuf_offset < cbuf.size {
             Ok(self.generic.memory().read_u32(cbuf.address + u64::from(cbuf_offset)))
         } else {
             Ok(0)
@@ -1633,8 +1633,9 @@ impl Environment for ComputeEnvironment {
         let Some(cbuf) = qmd.const_buffer_config.get(cbuf_index as usize) else {
             return Err(runtime_error!("Compute program reads constant buffer {cbuf_index}"));
         };
+        let enabled = (qmd.const_buffer_enable_mask() >> cbuf_index) & 1 != 0;
         let mut value = 0;
-        if cbuf_offset < cbuf.size() {
+        if enabled && cbuf_offset < cbuf.size() {
             let address = cbuf.address() + u64::from(cbuf_offset);
             let saved = kepler_compute.replay_constant_u32(address);
             value = saved.unwrap_or_else(|| self.generic.memory().read_u32(address));

@@ -32,7 +32,7 @@ pub struct Layout {
 /// A header's output map: PrimitiveId, layer, viewport, point size and position, and then the generic attributes.
 fn lines(header: &[u32; 32]) -> Result<Vec<u8>, Error> {
     let bytes: Vec<u8> = header.iter().flat_map(|word| word.to_le_bytes()).collect();
-    if bytes[72..74] != [0, 0] {
+    if u16::from_le_bytes([bytes[72], bytes[73]]) & 0xf7ff != 0 {
         return Err(Error::Other("a mesh program has outputs behind the generic ones".into()));
     }
     let mut lines: Vec<u8> =
@@ -57,8 +57,8 @@ impl Layout {
             payload_words: 32 * (task >> 12 & 0x1ff).max(task >> 22 & 0x1ff).max(1),
             ..Self::default()
         };
-        if layout.threads > 32 {
-            return Err(Error::Other("a mesh workgroup of more than 32 threads".into()));
+        if layout.threads > 128 {
+            return Err(Error::Other("a mesh workgroup of more than 128 threads".into()));
         }
         if stage == Stage::Mesh {
             layout.corners = match a & 15 {
@@ -108,17 +108,60 @@ impl Layout {
             _ => 4 + self.corners * self.primitives,
         }
     }
+
+    /// Generic output component masks `(outputs, primitive_outputs)` matching `epilogue()`.
+    pub(super) fn generic_outputs(&self) -> (u128, u128) {
+        let mut outputs = 0_u128;
+        let mut primitive_outputs = 0_u128;
+        for &line in &self.vertex_lines {
+            if GENERIC.contains(&line) {
+                let for_prim = self.primitive_lines.iter().any(|&other| {
+                    GENERIC.contains(&other)
+                        && (other - GENERIC.start) / 4 == (line - GENERIC.start) / 4
+                });
+                if !for_prim {
+                    outputs |= 1 << (line - GENERIC.start);
+                }
+            }
+        }
+        for &line in &self.primitive_lines {
+            if GENERIC.contains(&line) {
+                let bit = 1 << (line - GENERIC.start);
+                outputs |= bit;
+                primitive_outputs |= bit;
+            }
+        }
+        (outputs, primitive_outputs)
+    }
 }
 
 /// The output that a line goes to, and its type. The position's lines go to one output together.
 type Target = Option<(Id, Id)>;
 
 impl Writer<'_> {
+    /// `EmitMeshPrologue`: zeroes the task mesh-group count (payload word 1) or mesh primitive
+    /// count (map word 3) before a barrier so culled workgroups never read undefined memory.
+    pub(super) fn prologue(&mut self) {
+        let zero = self.number(0);
+        let (space, word_idx) = if self.stage == Stage::Task {
+            (Space::Payload, self.number(1))
+        } else {
+            (Space::Map, self.number(3))
+        };
+        let variable = self.region(space);
+        let int = self.int();
+        let kind = self.pointer(super::class(space).expect("it is not global"), int);
+        let at = self.emit(op::AccessChain, kind, &[variable, word_idx]);
+        self.plain(op::Store, &[at, zero]);
+        if self.layout.threads > 1 {
+            self.wait();
+        }
+    }
+
     /// What each lane does behind the program, so that a lane that ended early takes part.
     pub(super) fn epilogue(&mut self) {
         if self.layout.threads > 1 {
-            let (workgroup, how) = (self.number(2), self.number(0x108));
-            self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
+            self.wait();
         }
         if self.stage == Stage::Task {
             let int = self.int();
@@ -154,12 +197,16 @@ impl Writer<'_> {
             .then(|| self.target(POINT_SIZE, false))
             .flatten();
         let size = self.kinds.point_size.unwrap_or(1.0_f32.to_bits());
+        let rescaled_size = point_size.map(|(_, float)| {
+            let bits = self.number(size);
+            let bits = self.rescaled_point_size(bits);
+            self.emit(op::Bitcast, float, &[bits])
+        });
         self.each(layout.vertices, vertices, |writer, vertex| {
-            if let Some((variable, float)) = point_size {
-                let size = writer.global(op::Constant, &[float, size]);
+            if let (Some((variable, float)), Some(size_val)) = (point_size, rescaled_size) {
                 let pointer = writer.pointer(OUTPUT, float);
                 let at = writer.emit(op::AccessChain, pointer, &[variable, vertex]);
-                writer.plain(op::Store, &[at, size]);
+                writer.plain(op::Store, &[at, size_val]);
             }
             writer.lines(vertex, 0, &targets);
         });
@@ -269,7 +316,14 @@ impl Writer<'_> {
             let (mut kind, mut value) = (kind, values[done]);
             if Some(variable) == self.position_out {
                 kind = self.global(op::TypeVector, &[kind, 4]);
-                value = self.emit(op::CompositeConstruct, kind, &values[done..done + count]);
+                let mut pos = values[done..done + count].to_vec();
+                if self.kinds.converts_depth && !self.host.native_ndc && pos.len() == 4 {
+                    let float = self.float();
+                    let half = self.float_constant(0.5);
+                    let sum = self.emit(op::FAdd, float, &[pos[2], pos[3]]);
+                    pos[2] = self.emit(op::FMul, float, &[sum, half]);
+                }
+                value = self.emit(op::CompositeConstruct, kind, &pos);
             }
             let pointer = self.pointer(OUTPUT, kind);
             let at = self.emit(op::AccessChain, pointer, &[variable, element]);

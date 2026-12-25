@@ -138,22 +138,33 @@ fn an_address_needs_one_pointer() {
     assert!(one.resources.contains(&constants) && one.resources.contains(&buffer));
     assert_eq!((one.resources.len(), one.unstructured_blocks), (2, 0));
 
+    // A select between two valid storage buffer pointers now routes dynamically between both.
     let two = "ULDC.B64 UR4, c[0x0][0x10]\nULDC.B64 UR6, c[0x0][0x18]\nISETP.U32.AND.EQ P0, PT, R0, c[0x0][0x20], PT, PT
         MOV R2, UR4, lanes=0xf\nMOV R3, UR5, lanes=0xf\n@P0 MOV R2, UR6, lanes=0xf\n@P0 MOV R3, UR7, lanes=0xf
         STG.A64.UR64.B32 R2, URZ, 0x0, R0\nEXIT PT";
-    let error = translated(two).unwrap_err().to_string();
-    assert!(error.contains("2 pointers"), "{error}");
+    let routed = translated(two).unwrap();
+    assert!(routed.resources.contains(&Resource::StorageBuffer {
+        bank: 0,
+        offset: 0x10,
+        written: true,
+    }));
+    assert!(routed.resources.contains(&Resource::StorageBuffer {
+        bank: 0,
+        offset: 0x18,
+        written: true,
+    }));
+    validate_spirv("multi_pointer_ssbo", &routed.spirv);
+
+    // An address with zero pointers is still refused.
+    let zero = "MOV R2, 0x100, lanes=0xf\nMOV R3, RZ, lanes=0xf\nSTG.A64.UR64.B32 R2, URZ, 0x0, R0\nEXIT PT";
+    let error = translated(zero).unwrap_err().to_string();
+    assert!(error.contains("0 pointers"), "{error}");
 }
 
 #[test]
 fn what_is_not_translated_is_named() {
     let refused = |text: &str| lift(Stage::Compute, &mut World::new(text), true).unwrap_err();
-    for text in [
-        "FMUL.RM.D2 R0, R0, R0",
-        "S2R R0, 0x50",
-        "BRX R2, 0x0, PT",
-        "TXD.2D R0, RZ, PT, R2, RZ, mask=0x1",
-    ] {
+    for text in ["FMUL.RM.D2 R0, R0, R0", "S2R R0, 0x50", "BRX R2, 0x0, PT", "DADD R0, R0, R0"] {
         let Error::Instruction { offset, name, unknown, .. } =
             refused(&format!("NOP\n{text}\nEXIT PT"))
         else {
@@ -403,11 +414,33 @@ fn a_barrier_that_all_lanes_pass_stays_where_it_is() {
     assert!(meets("R2", skip));
 }
 
-#[test]
-fn bindless_bda_spirv_validates_for_buffers_textures_images_and_push_constants() {
+fn validate_spirv(name: &str, spirv: &[u32]) {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    let mut child = match Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.2", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to spawn spirv-val: {err}"),
+    };
+    let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+    child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "spirv-val failed for {name}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn bindless_bda_spirv_validates_for_buffers_textures_images_and_push_constants() {
     struct BindlessWorld {
         code: Vec<u128>,
         in_pixels: bool,
@@ -462,28 +495,6 @@ fn bindless_bda_spirv_validates_for_buffers_textures_images_and_push_constants()
         fn is_in_pixels(&mut self) -> bool {
             self.in_pixels
         }
-    }
-
-    fn validate_spirv(name: &str, spirv: &[u32]) {
-        let mut child = match Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.2", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => panic!("failed to spawn spirv-val: {err}"),
-        };
-        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
-        child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "spirv-val failed for {name}:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     let host = HostProfile {
@@ -553,4 +564,407 @@ fn bindless_bda_spirv_validates_for_buffers_textures_images_and_push_constants()
     let mut fworld = BindlessWorld::new(frag_asm, false);
     let ftr = translate(Stage::Fragment, 0, &mut fworld, &host).expect("fragment bindless_bda");
     validate_spirv("fragment_bindless_bda", &ftr.spirv);
+}
+
+#[test]
+fn priority_1a_and_1b_parity_fixes_validate() {
+    struct RichWorld {
+        code: Vec<u128>,
+        header: [u32; 32],
+        mesh_regs: [u32; 3],
+        in_pixels: bool,
+        converts_depth: bool,
+        quantize_d24: bool,
+        consts: BTreeMap<(u32, u32), u32>,
+        textures: BTreeMap<u32, (TextureKind, TexelKind)>,
+        memory: BTreeMap<u64, u32>,
+    }
+    impl RichWorld {
+        fn new(text: &str) -> Self {
+            let code = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| assemble(line).unwrap_or_else(|e| panic!("{line}: {e}")).bits())
+                .collect();
+            let mut consts = BTreeMap::new();
+            consts.insert((0, 0x10), 0x0);
+            consts.insert((0, 0x14), 0x1);
+            consts.insert((0, 0x18), 0x1000);
+            consts.insert((0, 0x1c), 0x1);
+            consts.insert((0, 0x20), 0x100);
+            consts.insert((0, 0x24), 0x200);
+            consts.insert((0, 0x28), 0x300);
+            consts.insert((0, 0x2c), 0x400);
+            consts.insert((0, 0x40), 0x1111_2222);
+            consts.insert((0, 0x44), 0x3333_4444);
+            consts.insert((0, 0x48), 0x5555_6666);
+            consts.insert((0, 0x4c), 0x7777_8888);
+            let mut textures = BTreeMap::new();
+            textures.insert(0x100, (TextureKind::D2, TexelKind::Float));
+            textures.insert(0x200, (TextureKind::D2Rect, TexelKind::Float));
+            textures.insert(0x300, (TextureKind::Buffer, TexelKind::Uint));
+            textures.insert(0x400, (TextureKind::D2, TexelKind::Uint));
+            Self {
+                code,
+                header: [0; 32],
+                mesh_regs: [0; 3],
+                in_pixels: false,
+                converts_depth: false,
+                quantize_d24: false,
+                consts,
+                textures,
+                memory: BTreeMap::new(),
+            }
+        }
+    }
+    impl Environment for RichWorld {
+        fn header(&self) -> &[u32; 32] {
+            &self.header
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, bank: u32, offset: u32) -> Option<u32> {
+            Some(self.consts.get(&(bank, offset)).copied().unwrap_or(0))
+        }
+        fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
+            self.textures.get(&handle).copied()
+        }
+        fn is_pointer(&mut self, bank: u32, offset: u32) -> bool {
+            bank == 0 && matches!(offset, 0x10 | 0x18)
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [32, 1, 1], shared: 4096, local: 256 }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            self.mesh_regs
+        }
+        fn is_in_pixels(&mut self) -> bool {
+            self.in_pixels
+        }
+        fn converts_depth(&self) -> bool {
+            self.converts_depth
+        }
+        fn quantizes_frag_depth_d24(&self) -> bool {
+            self.quantize_d24
+        }
+    }
+    impl Memory for RichWorld {
+        fn constant(&mut self, bank: u8, offset: u32) -> u32 {
+            Environment::constant(self, bank.into(), offset).unwrap()
+        }
+        fn load(&mut self, address: u64, _: u8) -> Option<u32> {
+            self.memory.get(&address).copied()
+        }
+        fn store(&mut self, address: u64, _: u8, value: u32) -> bool {
+            self.memory.insert(address, value);
+            true
+        }
+    }
+
+    // 1. LDC.B128 and negative indexed LDC displacement CPU eval.
+    let mut w128 = RichWorld::new(
+        "ULDC.B64 UR4, c[0x0][0x10]
+         LDC.B128 R4, RZ, c[0x0][0x40]
+         MOV R8, 0x4c, lanes=0xf
+         LDC.B32 R9, R8, c[0x0][0xfffc]
+         IADD3 R0, PT, PT, R4, R5, R6, !PT, !PT
+         IADD3 R0, PT, PT, R0, R7, R9, !PT, !PT
+         STG.UR64.B32 RZ, UR4, 0x0, R0
+         EXIT PT",
+    );
+    let prog = lift(Stage::Compute, &mut w128, true).unwrap();
+    run(&prog, &[Place::default()], &mut w128, &mut Words::new(), 1000).unwrap();
+    let expected = 0x1111_2222_u32
+        .wrapping_add(0x3333_4444)
+        .wrapping_add(0x5555_6666)
+        .wrapping_add(0x7777_8888)
+        .wrapping_add(0x5555_6666);
+    assert_eq!(w128.memory[&0x1_0000_0000], expected);
+
+    // 2. Compute: SUATOM.CAS, loop-invariant bindless texture handle (Op::Phi), sub-word STG.B8/B16,
+    //    R2UR broadcast, TXD.2D, TLD.MS, TLD4.PTP, non-fragment implicit-LOD TEX, TextureKind::Buffer,
+    //    BRA.DIV/BRA.CONV/BMOV, Wave64 partitioning.
+    let compute_rich = "
+        ULDC.B64 UR4, c[0x0][0x10]
+        S2R R0, 0x0
+        R2UR UR6, PT, R0
+        MOV R2, RZ, lanes=0xf
+        MOV R3, RZ, lanes=0xf
+        MOV R4, RZ, lanes=0xf
+        MOV R5, RZ, lanes=0xf
+        MOV R6, RZ, lanes=0xf
+        MOV R7, RZ, lanes=0xf
+        MOV R10, c[0x0][0x20], lanes=0xf
+        MOV R11, RZ, lanes=0xf
+        MOV R12, RZ, lanes=0xf
+        TEX.2D R14, RZ, PT, R2, R10, mask=0x1
+        IADD3 R12, PT, PT, R12, R14, RZ, !PT, !PT
+        IADD3 R11, PT, PT, R11, 0x1, RZ, !PT, !PT
+        ISETP.U32.AND.LT P0, PT, R11, 0x2, PT, PT
+        @P0 BRA -0x40, PT
+        TEX.2D.NDV.LZ R15, RZ, PT, R2, RZ, c[0x0][0x24], mask=0x1
+        TXD.2D R16, RZ, PT, R2, R4, c[0x0][0x20], mask=0x1
+        TLD.2D.MS R17, RZ, PT, R2, R4, c[0x0][0x20], mask=0x1
+        TLD.1D.LZ R18, RZ, PT, R2, RZ, c[0x0][0x28], mask=0x1
+        MOV R19, c[0x0][0x2c], lanes=0xf
+        SUATOM.CAS.2D.U32.STRONG_SYS.LU R20, PT, R2, R12, R19
+        STG.UR64.U8 RZ, UR4, 0x0, R20
+        STG.UR64.U16 RZ, UR4, 0x4, R15
+        STS.U8 R2, 0x0, R16
+        IADD3 R21, PT, PT, R17, R18, UR6, !PT, !PT
+        STG.UR64.B32 RZ, UR4, 0x8, R21
+        EXIT PT
+    ";
+    let wave64_host = HostProfile {
+        formatless_reads: true,
+        warp_size_potentially_larger_than_guest: true,
+        ..HostProfile::default()
+    };
+    let mut cw = RichWorld::new(compute_rich);
+    let prepared = crate::prepare(Stage::Compute, &mut cw, &wave64_host).unwrap();
+    let summary = prepared.summary(&mut cw, &wave64_host).unwrap();
+    let emitted = prepared.emit(0, &mut cw, &wave64_host).unwrap();
+    assert_eq!(summary.resources.len(), emitted.resources.len());
+    assert!(emitted.spirv.len() > 20);
+    validate_spirv("compute_priority_1a_1b_wave64", &emitted.spirv);
+
+    // 3. Vertex: non-BDA merged Rescaling + RenderArea PushConstant, ClipDistance, Layer,
+    //    ViewportIndex, BaseInstance (vertex_instance_id=false), convert_depth_mode.
+    let vertex_rich = "
+        ALD R2, RZ, 0x2fc, RZ, more=0x0
+        LDC.B32 R3, RZ, c[0x0][0x0]
+        TLD.2D.LZ R4, RZ, PT, R2, RZ, c[0x0][0x20], mask=0x1
+        AST RZ, 0x64, RZ, R2, more=0x0
+        AST RZ, 0x68, RZ, R2, more=0x0
+        AST RZ, 0x70, RZ, R4, more=0x0
+        AST RZ, 0x74, RZ, R4, more=0x0
+        AST RZ, 0x78, RZ, R4, more=0x0
+        AST RZ, 0x7c, RZ, R4, more=0x0
+        AST RZ, 0x2c0, RZ, R4, more=0x0
+        EXIT PT
+    ";
+    let mut vw = RichWorld::new(vertex_rich);
+    vw.in_pixels = true;
+    vw.converts_depth = true;
+    let non_bda_rescaling = HostProfile {
+        vertex_instance_id: false,
+        native_ndc: false,
+        rescaling: Some(crate::Rescaling {
+            up_scale: 2,
+            down_shift: 0,
+            first_texture: 0,
+            first_image: 0,
+        }),
+        ..HostProfile::default()
+    };
+    let vtr = translate(Stage::Vertex, 0, &mut vw, &non_bda_rescaling).unwrap();
+    assert!(vtr.reads_rescaling && vtr.reads_render_area);
+    validate_spirv("vertex_merged_push_and_outputs", &vtr.spirv);
+
+    // 4. Fragment: Flat SubgroupLocalInvocationId, SampleId, HelperInvocation, PrimitiveId,
+    //    Layer, ViewportIndex, quantize_frag_depth_d24, OpKill fallback (demote_to_helper=false).
+    let frag_rich = "
+        S2R R2, 0x0
+        S2R R3, 0x13
+        PIXLD.MY_INDEX R4, PT
+        IPA.PASS R5, PT, 0x18, RZ
+        IPA.PASS R6, PT, 0x19, RZ
+        IPA.PASS R7, PT, 0x1a, RZ
+        IADD3 R0, PT, PT, R2, R3, R4, !PT, !PT
+        IADD3 R0, PT, PT, R0, R5, R6, !PT, !PT
+        IADD3 R0, PT, PT, R0, R7, RZ, !PT, !PT
+        ISETP.U32.AND.EQ P0, PT, R0, RZ, PT, PT
+        @P0 KILL PT
+        MOV R5, 0x3f000000, lanes=0xf
+        EXIT PT
+    ";
+    let mut fw = RichWorld::new(frag_rich);
+    fw.header[18] = 0xf; // RT0 RGBA
+    fw.header[19] = 2; // omap_depth (R5)
+    fw.quantize_d24 = true;
+    let frag_host = HostProfile { demote_to_helper: false, ..HostProfile::default() };
+    let ftr = translate(Stage::Fragment, 0, &mut fw, &frag_host).unwrap();
+    validate_spirv("fragment_builtins_d24_opkill", &ftr.spirv);
+
+    // 5. Task & Mesh prologue (`EmitMeshPrologue`) validation.
+    let task_asm = "
+        MOV R2, 0x1, lanes=0xf
+        STS.B32 R2, 0x0, R2
+        BAR.SYNC
+        EXIT PT
+    ";
+    let mut tw = RichWorld::new(task_asm);
+    tw.mesh_regs = [0, 0, 32 | (1 << 12) | (1 << 22)];
+    let ttr = translate(Stage::Task, 0, &mut tw, &HostProfile::default()).unwrap();
+    validate_spirv("task_prologue", &ttr.spirv);
+
+    let mesh_asm = "
+        BAR.SYNC
+        EXIT PT
+    ";
+    let mut mw = RichWorld::new(mesh_asm);
+    mw.mesh_regs = [4 | (3 << 4) | (1 << 13), 32 << 20, 32 | (1 << 12) | (1 << 22)];
+    mw.header[13] = 0xf0 << 8; // bytes[53] = 0xf0 (Position XYZW)
+    let mtr = translate(Stage::Mesh, 0, &mut mw, &HostProfile::default()).unwrap();
+    validate_spirv("mesh_prologue", &mtr.spirv);
+}
+
+#[test]
+fn tensor_ldsm_movm_hmma_eval_and_spirv_validate() {
+    fn f32_to_f16(x: f32) -> u16 {
+        if x == 0.0 {
+            return if x.is_sign_negative() { 0x8000 } else { 0 };
+        }
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = bits & 0x7f_ffff;
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x3ff);
+        if exp == 0 && mant == 0 {
+            return f32::from_bits(sign);
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    struct TensorWorld {
+        code: Vec<u128>,
+        memory: BTreeMap<u64, u32>,
+    }
+    impl TensorWorld {
+        fn new(text: &str) -> Self {
+            let code = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| assemble(line).unwrap_or_else(|e| panic!("{line}: {e}")).bits())
+                .collect();
+            Self { code, memory: BTreeMap::new() }
+        }
+    }
+    impl Environment for TensorWorld {
+        fn header(&self) -> &[u32; 32] {
+            &[0; 32]
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, _: u32, offset: u32) -> Option<u32> {
+            Some(match offset {
+                0x14 => 1,
+                _ => 0,
+            })
+        }
+        fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
+            None
+        }
+        fn is_pointer(&mut self, _: u32, offset: u32) -> bool {
+            offset == 0x10
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [32, 1, 1], shared: 4096, local: 0 }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            [0; 3]
+        }
+    }
+    impl Memory for TensorWorld {
+        fn constant(&mut self, bank: u8, offset: u32) -> u32 {
+            Environment::constant(self, bank.into(), offset).unwrap()
+        }
+        fn load(&mut self, address: u64, _: u8) -> Option<u32> {
+            self.memory.get(&address).copied()
+        }
+        fn store(&mut self, address: u64, _: u8, value: u32) -> bool {
+            self.memory.insert(address, value);
+            true
+        }
+    }
+
+    // Build a 16x16 A matrix (all 1.0 in f16) and a 16x8 B matrix (all 2.0 in f16) in global memory,
+    // copy via LDGSTS + DEPBAR to shared memory, load with LDSM.M88.X4 and LDSM.MT88.X2,
+    // multiply with HMMA.M16N8K16.TO_F16 (C = 0.5 -> D = 16 * 1.0 * 2.0 + 0.5 = 32.5!),
+    // also test MOVM.MT88, and store each lane's D0/D1 to global output.
+    let one_pair = u32::from(f32_to_f16(1.0)) | (u32::from(f32_to_f16(1.0)) << 16);
+    let two_pair = u32::from(f32_to_f16(2.0)) | (u32::from(f32_to_f16(2.0)) << 16);
+    let half_pair = u32::from(f32_to_f16(0.5)) | (u32::from(f32_to_f16(0.5)) << 16);
+
+    let asm = format!(
+        "ULDC.B64 UR4, c[0x0][0x10]
+         S2R R0, 0x0
+         SHF.L.U32 R1, R0, 0x4, RZ
+         IADD3 R2, PT, PT, R1, UR4, RZ, !PT, !PT
+         MOV R3, UR5, lanes=0xf
+         LDGSTS.A64.BYPASS.B128 R2, URZ, 0x0, 0x0, R1, PT
+         LDGSTS.A64.BYPASS.B128 R2, URZ, 0x20, 0x200, R1, PT
+         DEPBAR.LE 0x0, 0x0, 0x0
+         BAR.SYNC
+         LDSM.4.M88 R4, R1, 0x0
+         LDSM.2.MT88 R8, R1, 0x200
+         MOV R10, {half_pair:#x}, lanes=0xf
+         MOV R11, {half_pair:#x}, lanes=0xf
+         HMMA.M16N8K16.TO_F16.F16 R12, R4, R8, R10
+         MOVM.MT88 R14, R12
+         SHF.L.U32 R15, R0, 0x3, RZ
+         STG.UR64.B32 R15, UR4, 0x400, R12
+         STG.UR64.B32 R15, UR4, 0x404, R13
+         EXIT PT"
+    );
+    let mut world = TensorWorld::new(&asm);
+    // Global 0x000..0x200 (512 bytes = 128 u32 words): A = 1.0
+    for w in 0..128_u64 {
+        world.memory.insert(0x1_0000_0000 + w * 4, one_pair);
+    }
+    // Global 0x200..0x400 (512 bytes = 128 u32 words): B = 2.0 (32 lanes * 16 bytes)
+    for w in 0..128_u64 {
+        world.memory.insert(0x1_0000_0200 + w * 4, two_pair);
+    }
+
+    let program = lift(Stage::Compute, &mut world, true).unwrap();
+    let places: Vec<Place> = (0..32).map(|x| Place { local: [x, 0, 0], group: [0; 3] }).collect();
+    run(&program, &places, &mut world, &mut Words::new(), 1000).unwrap();
+    for lane in 0..32_u64 {
+        let d0 = world.memory[&(0x1_0000_0400 + lane * 8)];
+        let d1 = world.memory[&(0x1_0000_0404 + lane * 8)];
+        for word in [d0, d1] {
+            let lo = f16_to_f32((word & 0xffff) as u16);
+            let hi = f16_to_f32((word >> 16) as u16);
+            assert_eq!((lo, hi), (32.5, 32.5), "lane {lane}: {word:#010x}");
+        }
+    }
+
+    // Validate software HMMA SPIR-V (used on all Vulkan devices without coop matrix).
+    let sw_tr = translate(Stage::Compute, 0, &mut world, &HostProfile::default()).unwrap();
+    assert!(!sw_tr.uses_cooperative_matrix);
+    validate_spirv("hmma_software_compute", &sw_tr.spirv);
+
+    // Validate native SPV_KHR_cooperative_matrix SPIR-V (no barriers so coherent=false).
+    let coop_asm = format!(
+        "ULDC.B64 UR4, c[0x0][0x10]
+         MOV R4, {one_pair:#x}, lanes=0xf
+         MOV R5, {one_pair:#x}, lanes=0xf
+         MOV R6, {one_pair:#x}, lanes=0xf
+         MOV R7, {one_pair:#x}, lanes=0xf
+         MOV R8, {two_pair:#x}, lanes=0xf
+         MOV R9, {two_pair:#x}, lanes=0xf
+         MOV R10, {half_pair:#x}, lanes=0xf
+         MOV R11, {half_pair:#x}, lanes=0xf
+         HMMA.M16N8K16.TO_F16.F16 R12, R4, R8, R10
+         S2R R0, 0x0
+         SHF.L.U32 R15, R0, 0x3, RZ
+         STG.UR64.B32 R15, UR4, 0x400, R12
+         STG.UR64.B32 R15, UR4, 0x404, R13
+         EXIT PT"
+    );
+    let mut coop_world = TensorWorld::new(&coop_asm);
+    let coop_host = HostProfile { cooperative_matrix: Some([16, 8, 16]), ..HostProfile::default() };
+    let coop_tr = translate(Stage::Compute, 0, &mut coop_world, &coop_host).unwrap();
+    assert!(coop_tr.uses_cooperative_matrix);
+    validate_spirv("hmma_cooperative_matrix_compute", &coop_tr.spirv);
 }

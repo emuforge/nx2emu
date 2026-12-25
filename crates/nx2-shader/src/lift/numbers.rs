@@ -24,13 +24,21 @@ impl Lift {
 
     /// A special register's value, or `None` for one that is not known here.
     pub(super) fn special(&mut self, index: i64) -> Option<Value> {
-        if matches!(index, 0 | 56..=60) && !self.counts_lanes()
-            || matches!(index, 32..=39) && self.stage != Stage::Compute
-        {
+        if matches!(index, 32..=39) && !self.counts_lanes() {
             return None;
         }
-        if index == 18 {
-            return Some(self.emit(Op::Input(Input::YDirection), &[]));
+        match index {
+            18 => return Some(self.emit(Op::Input(Input::YDirection), &[])),
+            19 => {
+                return Some(if self.stage == Stage::Fragment {
+                    self.emit(Op::Input(Input::HelperInvocation), &[])
+                } else {
+                    self.number(0)
+                });
+            }
+            132 => return Some(self.number(0x0001_0100)),
+            255 => return Some(self.number(0)),
+            _ => {}
         }
         let lane = self.emit(Op::Input(Input::Lane), &[]);
         Some(match index {
@@ -59,7 +67,6 @@ impl Lift {
                     _ => self.emit(Op::Not, &[less]),
                 }
             }
-            255 => self.number(0),
             _ => return None,
         })
     }
@@ -533,15 +540,20 @@ impl Lift {
         // For pairs: 0 is each its own, 1 a float of 32 bits, 2 and 3 the low or the high one for both. A conversion
         // has only the low and the high one.
         let single = matches!(instruction.op(), Code::F2f | Code::F2i);
-        let high = match (single, source.part) {
-            (false, 0) => lane == 1,
-            (true, part @ (0 | 1)) => part == 1,
-            (false, part @ (2 | 3)) => part == 3,
-            _ => return Err(unsupported(self.offset, instruction)),
+        let mut value = if !single && source.part == 1 {
+            let raw = self.plain(instruction, field, 0)?;
+            self.flushed(raw, flush)
+        } else {
+            let high = match (single, source.part) {
+                (false, 0) => lane == 1,
+                (true, part @ (0 | 1)) => part == 1,
+                (false, part @ (2 | 3)) => part == 3,
+                _ => return Err(unsupported(self.offset, instruction)),
+            };
+            let word = self.plain(instruction, field, 0)?;
+            let word = if high { self.right(word, 16) } else { word };
+            self.unpack(word, flush)
         };
-        let word = self.plain(instruction, field, 0)?;
-        let word = if high { self.right(word, 16) } else { word };
-        let mut value = self.unpack(word, flush);
         if source.absolute {
             value = self.with(Op::And, value, !SIGN);
         }
@@ -553,10 +565,22 @@ impl Lift {
 
     /// Two halves at once. With `F32_OUT` the low one's result is a float of 32 bits.
     pub(super) fn halves(&mut self, instruction: &Instruction) -> Result<(), Error> {
-        let other = [Field::Bfloat, Field::Relu, Field::SwapNegate, Field::Nan, Field::XorSign];
+        let other = [Field::Bfloat, Field::Nan, Field::XorSign];
         if other.iter().any(|&field| instruction.flag(field)) {
             return Err(unsupported(self.offset, instruction));
         }
+        let relu = instruction.flag(Field::Relu);
+        let swap_negate = instruction.flag(Field::SwapNegate);
+        let relu_pred = if relu {
+            let raw = instruction.value(Field::PredicateIn).unwrap_or(7) as u8;
+            Some(self.read(crate::isa::Predicate {
+                index: raw & 7,
+                negate: raw & 8 != 0,
+                uniform: false,
+            }))
+        } else {
+            None
+        };
         let zero_wins = instruction.flag(Field::ZeroWins);
         let flush = instruction.flag(Field::FlushDenormals) || zero_wins;
         let wide = instruction.flag(Field::Wide);
@@ -564,7 +588,11 @@ impl Lift {
         let mut results = Vec::new();
         for lane in 0..if wide { 1 } else { 2 } {
             let a = self.half(instruction, Field::A, lane, flush)?;
-            let b = self.half(instruction, Field::B, lane, flush)?;
+            let b_lane = if swap_negate { 1 - lane } else { lane };
+            let mut b = self.half(instruction, Field::B, b_lane, flush)?;
+            if swap_negate && lane == 0 {
+                b = self.with(Op::Xor, b, SIGN);
+            }
             let zero = self.number(0);
             let either_zero = |lift: &mut Self| {
                 let zeros = [a, b].map(|x| lift.emit(Op::FloatEqual { flush: false }, &[x, zero]));
@@ -611,6 +639,18 @@ impl Lift {
                     let sign = self.with(Op::And, value, 0x8000);
                     value = self.emit(Op::Select, &[small, sign, value]);
                 }
+                if let Some(apply_relu) = relu_pred {
+                    // Clamp negative binary16 to +0.0, preserve +inf, canonicalize NaN to 0x7fff.
+                    let mag = self.with(Op::And, value, 0x7fff);
+                    let exp_inf = self.number(0x7c00);
+                    let is_nan = self.emit(Op::Less { signed: false }, &[exp_inf, mag]);
+                    let is_neg = self.with(Op::And, value, 0x8000);
+                    let neg_zero = self.with(Op::Equal, is_neg, 0);
+                    let clamped = self.emit(Op::Select, &[neg_zero, value, zero]);
+                    let canon_nan = self.number(0x7fff);
+                    let relued = self.emit(Op::Select, &[is_nan, canon_nan, clamped]);
+                    value = self.emit(Op::Select, &[apply_relu, relued, value]);
+                }
             }
             results.push(value);
         }
@@ -621,6 +661,28 @@ impl Lift {
             results[0]
         };
         self.write(instruction, &[value])
+    }
+
+    /// `HSET2`: packed half comparisons written into the destination register as 16-bit masks
+    /// (`0xffff`/`0x0000`) or FP16 `1.0`/`0.0` (`0x3c00`/`0x0000` with `BF`).
+    pub(super) fn set_halves(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        if instruction.flag(Field::Bfloat) {
+            return Err(unsupported(self.offset, instruction));
+        }
+        let flush = instruction.flag(Field::FlushDenormals);
+        let one = self.number(if instruction.flag(Field::FloatResult) { 0x3c00 } else { 0xffff });
+        let zero = self.number(0);
+        let mut results = [zero; 2];
+        for (lane, out) in results.iter_mut().enumerate() {
+            let a = self.half(instruction, Field::A, lane as u32, flush)?;
+            let b = self.half(instruction, Field::B, lane as u32, flush)?;
+            let cmp = self.compare(instruction, a, b, false);
+            let combined = self.combine(instruction, cmp);
+            *out = self.emit(Op::Select, &[combined, one, zero]);
+        }
+        let high = self.with(Op::ShiftLeft, results[1], 16);
+        let packed = self.emit(Op::Or, &[results[0], high]);
+        self.write(instruction, &[packed])
     }
 
     /// Rounds to odd: a sum that lacks something gets an odd last bit, on the side where the exact sum is.

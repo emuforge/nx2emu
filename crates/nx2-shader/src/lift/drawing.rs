@@ -9,8 +9,12 @@ use crate::isa::Instruction;
 const GENERIC: std::ops::Range<u8> = 32..160;
 /// The row of a table of shading rates. NAK calls it `VPRS_TABLE_INDEX`.
 const SHADING_RATE: u8 = 23;
+const PRIMITIVE_ID: u8 = 24;
+const LAYER: u8 = 25;
+const VIEWPORT_INDEX: u8 = 26;
 const POINT_SIZE: u8 = 27;
 pub(super) const POSITION: std::ops::RangeInclusive<u8> = 28..=31;
+const CLIP_DISTANCE: std::ops::RangeInclusive<u8> = 176..=183;
 const INSTANCE: u8 = 190;
 const VERTEX: u8 = 191;
 const FRONT: u8 = 255;
@@ -159,7 +163,10 @@ impl Lift {
             let constant = instruction.named(Field::Mode) == Some("CONSTANT");
             let between = if GENERIC.contains(&place) {
                 self.between(place - GENERIC.start, constant)?
-            } else if POSITION.contains(&place) || POINT.contains(&place) || place == FRONT {
+            } else if POSITION.contains(&place)
+                || POINT.contains(&place)
+                || matches!(place, PRIMITIVE_ID | LAYER | VIEWPORT_INDEX | FRONT)
+            {
                 Between::Flat
             } else {
                 return Err(error);
@@ -204,7 +211,11 @@ impl Lift {
                 let load = Op::Attribute { place, between: Between::Flat, centroid: false };
                 values.push(self.emit(load, &[]));
             } else {
-                if !generic && place != POINT_SIZE && !POSITION.contains(&place) {
+                if !generic
+                    && !matches!(place, LAYER | VIEWPORT_INDEX | POINT_SIZE)
+                    && !POSITION.contains(&place)
+                    && !CLIP_DISTANCE.contains(&place)
+                {
                     return Err(error);
                 }
                 let value = self.plain(instruction, Field::Data, word)?;

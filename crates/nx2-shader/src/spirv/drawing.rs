@@ -13,8 +13,16 @@ impl Writer<'_> {
     /// Outputs that are there whether the program writes them or not. What is in them at first is their value then.
     pub(super) fn declare_outputs(&mut self) {
         let used = self.used;
-        if self.stage == Stage::Vertex && self.kinds.point_size.is_some() {
-            self.output(Output::Attribute(27));
+        if self.stage == Stage::Vertex
+            && let Some(size) = self.kinds.point_size
+        {
+            let (variable, float) = self.output(Output::Attribute(27));
+            if self.host.rescaling.is_some() {
+                let bits = self.number(size);
+                let bits = self.rescaled_point_size(bits);
+                let val = self.emit(op::Bitcast, float, &[bits]);
+                self.plain(op::Store, &[variable, val]);
+            }
         }
         if self.kinds.has_two_sources {
             for place in 0..8 {
@@ -25,12 +33,32 @@ impl Writer<'_> {
     }
 
     pub(super) fn has_drawing_epilogue(&self) -> bool {
-        self.kinds.times_w != 0 || self.kinds.alpha_test.is_some()
+        self.kinds.times_w != 0
+            || self.kinds.alpha_test.is_some()
+            || (self.stage == Stage::Vertex && self.kinds.converts_depth && !self.host.native_ndc)
     }
 
     pub(super) fn drawing_epilogue(&mut self) {
+        self.convert_vertex_depth();
         self.scale_outputs();
         self.test_alpha();
+    }
+
+    /// `ConvertDepthMode`: converts OpenGL `[-1, 1]` NDC `Position.z` to Vulkan `[0, 1]` via
+    /// `(z + w) * 0.5` when `VK_EXT_depth_clip_control` is unavailable.
+    fn convert_vertex_depth(&mut self) {
+        if self.stage != Stage::Vertex || !self.kinds.converts_depth || self.host.native_ndc {
+            return;
+        }
+        let float = self.float();
+        let (z_ptr, _) = self.output(Output::Attribute(30));
+        let (w_ptr, _) = self.output(Output::Attribute(31));
+        let z = self.emit(op::Load, float, &[z_ptr]);
+        let w = self.emit(op::Load, float, &[w_ptr]);
+        let half = self.float_constant(0.5);
+        let sum = self.emit(op::FAdd, float, &[z, w]);
+        let depth = self.emit(op::FMul, float, &[sum, half]);
+        self.plain(op::Store, &[z_ptr, depth]);
     }
 
     /// `ScaleNoPerspectiveOutputs`
@@ -80,7 +108,7 @@ impl Writer<'_> {
             Comparison::Equal => Some(op::FOrdEqual),
             Comparison::LessEqual => Some(op::FOrdLessThanEqual),
             Comparison::Greater => Some(op::FOrdGreaterThan),
-            Comparison::NotEqual => Some(op::FOrdNotEqual),
+            Comparison::NotEqual => Some(op::FUnordNotEqual),
             Comparison::GreaterEqual => Some(op::FOrdGreaterThanEqual),
         };
         let passes = match code {

@@ -80,24 +80,41 @@ fn is_float(program: &Program, value: Value, depth: u32) -> bool {
 impl Writer<'_> {
     /// `RenderArea`: its width, or its height.
     fn render_area(&mut self, axis: u32) -> Id {
+        self.reads_render_area = true;
         let float = self.float();
-        let four = self.global(op::TypeVector, &[float, 4]);
-        let (variable, member) = if self.host.bindless_bda {
+        if self.host.bindless_bda {
+            let four = self.global(op::TypeVector, &[float, 4]);
             let variable = self.unified_pushed_var();
             self.render_area = Some(variable);
-            (variable, self.number(3))
-        } else {
-            let variable = self.render_area.unwrap_or_else(|| {
-                let block = self.id();
-                put(&mut self.globals, op::TypeStruct, &[block, four]);
-                put(&mut self.decorations, op::Decorate, &[block, 2]);
-                let start = self.host.push_constants_at;
-                put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, start]);
-                self.pushed(block)
-            });
+            let member = self.number(3);
+            let kind = self.pointer(PUSHED, four);
+            let at = self.emit(op::AccessChain, kind, &[variable, member]);
+            let area = self.emit(op::Load, four, &[at]);
+            return self.emit(op::CompositeExtract, float, &[area, axis]);
+        }
+        if self.host.rescaling.is_some() {
+            // Share the single PushConstant variable with Rescaling (both start at push_constants_at)
+            // to satisfy Vulkan's single-PushConstant-variable rule.
+            let int = self.int();
+            let variable = self.rescaling_words();
             self.render_area = Some(variable);
-            (variable, self.number(0))
-        };
+            let (member, idx) = (self.number(0), self.number(axis));
+            let kind = self.pointer(PUSHED, int);
+            let at = self.emit(op::AccessChain, kind, &[variable, member, idx]);
+            let bits = self.emit(op::Load, int, &[at]);
+            return self.emit(op::Bitcast, float, &[bits]);
+        }
+        let four = self.global(op::TypeVector, &[float, 4]);
+        let variable = self.render_area.unwrap_or_else(|| {
+            let block = self.id();
+            put(&mut self.globals, op::TypeStruct, &[block, four]);
+            put(&mut self.decorations, op::Decorate, &[block, 2]);
+            let start = self.host.push_constants_at;
+            put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, start]);
+            self.pushed(block)
+        });
+        self.render_area = Some(variable);
+        let member = self.number(0);
         let kind = self.pointer(PUSHED, four);
         let at = self.emit(op::AccessChain, kind, &[variable, member]);
         let area = self.emit(op::Load, four, &[at]);

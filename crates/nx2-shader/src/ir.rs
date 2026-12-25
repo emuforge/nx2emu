@@ -57,6 +57,10 @@ pub enum Input {
     Quad,
     /// 1.0, or -1.0 where the state has y the other way round.
     YDirection,
+    /// Whether this fragment invocation is a helper invocation (`SR_THREAD_KILL`).
+    HelperInvocation,
+    /// Multisample sample index (`PIXLD.MY_INDEX`).
+    SampleId,
     /// A convergence barrier's contents. No value here has them, so a program may only pass them on.
     Convergence,
 }
@@ -103,10 +107,21 @@ pub enum Sampling {
     Bias,
     /// An argument is the level.
     Level,
+    /// Explicit coordinate derivatives (`dPdx`, `dPdy`) follow the coordinates.
+    Gradient,
     /// The coordinates are a texel's whole numbers, and an argument is the level.
     Texel,
+    /// Multisample texel fetch: coordinates followed by sample index.
+    TexelSample,
     /// One component, with this number, of the four texels that a linear filter would mix.
     Gather(u8),
+    /// Per-tap offset gather (`TLD4.PTP`) with four `(dx, dy)` constant offsets.
+    GatherPtp {
+        /// Color component to gather (`0..4`).
+        component: u8,
+        /// Signed `(dx, dy)` texel offsets for each of the four gather taps.
+        offsets: [[i8; 2]; 4],
+    },
 }
 
 /// A texture that a program uses, by the place of its handle.
@@ -122,6 +137,8 @@ pub struct Texture {
     pub texel: TexelKind,
     /// Whether it is compared with a depth.
     pub depth: bool,
+    /// Whether it is multisampled (`TLD.MS`).
+    pub ms: bool,
 }
 
 /// Where memory is.
@@ -412,6 +429,13 @@ pub enum Op {
     Export(Output),
     /// Where the argument holds, the pixel is not drawn. It still runs on, as others may need its values.
     Discard,
+    /// Warp-wide 16x8x{8,16} FP16 matrix multiply-accumulate (`HMMA`). Arguments: `a0..a3`,
+    /// `b0..b1`, `c0..c1` (or `c0..c3` when `f32_acc` is true). Produces word `word` of D.
+    Hmma {
+        depth: u8,
+        f32_acc: bool,
+        word: u8,
+    },
 }
 
 impl Op {
@@ -456,6 +480,7 @@ impl Op {
                 | Self::Reduce(_)
                 | Self::Ballot
                 | Self::Shuffle
+                | Self::Hmma { .. }
         ) && !self.is_drawing()
     }
 
@@ -473,7 +498,9 @@ impl Op {
                 | Self::ImageAtomic { .. }
                 | Self::Export(_)
                 | Self::Discard
-                | Self::Input(Input::Quad | Input::YDirection)
+                | Self::Input(
+                    Input::Quad | Input::YDirection | Input::HelperInvocation | Input::SampleId
+                )
         )
     }
 
@@ -502,6 +529,7 @@ impl Op {
                 | Self::Reduce(_)
                 | Self::Ballot
                 | Self::Shuffle
+                | Self::Hmma { .. }
                 | Self::Input(Input::Lane)
         )
     }
@@ -586,6 +614,10 @@ pub struct Program {
     pub textures: Vec<Texture>,
     /// The images that its loads and stores name by number.
     pub images: Vec<Texture>,
+    /// Whether any global memory instruction had a strong memory order qualifier.
+    pub coherent_global: bool,
+    /// Whether any image instruction had a strong memory order qualifier.
+    pub coherent_image: bool,
 }
 
 fn flushed(bits: u32) -> u32 {
@@ -696,7 +728,8 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         | Op::ImageStore { .. }
         | Op::ImageAtomic { .. }
         | Op::Export(_)
-        | Op::Discard => unreachable!("{op:?} is not pure"),
+        | Op::Discard
+        | Op::Hmma { .. } => unreachable!("{op:?} is not pure"),
     }
 }
 
@@ -765,8 +798,9 @@ impl Program {
         }
     }
 
-    /// Takes out phis that only ever have one value, and everything whose result nothing uses.
-    pub(crate) fn clean(&mut self) {
+    /// Collapses trivial phis and folds newly exposed constants/identities, updating any tracked
+    /// values (such as deferred texture handles) to their canonical representatives.
+    pub(crate) fn collapse_and_fold(&mut self, tracked: &mut [Value]) {
         let mut same: Vec<Value> = (0..self.instructions.len() as u32).map(Value).collect();
         fn find(same: &mut [Value], mut value: Value) -> Value {
             while same[value.index()] != value {
@@ -800,6 +834,73 @@ impl Program {
                     }
                 }
             }
+            // Rewrite arguments to canonical values and fold pure ops exposed by phi collapse.
+            for idx in 0..self.instructions.len() {
+                let value = Value(idx as u32);
+                if same[idx] != value {
+                    continue;
+                }
+                for arg_idx in 0..self.instructions[idx].arguments.len() {
+                    let arg = self.instructions[idx].arguments[arg_idx];
+                    self.instructions[idx].arguments[arg_idx] = find(&mut same, arg);
+                }
+                let op = self.instructions[idx].op;
+                if !op.is_pure() || matches!(op, Op::Const(_) | Op::Bool(_)) {
+                    continue;
+                }
+                let args = &self.instructions[idx].arguments;
+                let known: Vec<Option<u32>> = args.iter().map(|&v| self.constant(v)).collect();
+                if !args.is_empty() && known.iter().all(Option::is_some) {
+                    let vals: Vec<u32> = known.into_iter().flatten().collect();
+                    let result = compute(op, &vals);
+                    self.instructions[idx].op =
+                        if op.is_truth() { Op::Bool(result != 0) } else { Op::Const(result) };
+                    self.instructions[idx].arguments.clear();
+                    changed = true;
+                    continue;
+                }
+                let same_args = args.len() == 2 && args[0] == args[1];
+                let is = |at: usize, val: u32| known.get(at).copied().flatten() == Some(val);
+                let replacement = match op {
+                    Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(1, 0) => {
+                        Some(args[0])
+                    }
+                    Op::Add | Op::Or | Op::Xor | Op::Either | Op::Differ if is(0, 0) => {
+                        Some(args[1])
+                    }
+                    Op::Sub | Op::ShiftLeft | Op::ShiftRight { .. } if is(1, 0) => Some(args[0]),
+                    Op::Mul if is(1, 1) => Some(args[0]),
+                    Op::Mul if is(0, 1) => Some(args[1]),
+                    Op::And if is(1, !0) => Some(args[0]),
+                    Op::And if is(0, !0) => Some(args[1]),
+                    Op::Both if is(1, 1) => Some(args[0]),
+                    Op::Both if is(0, 1) => Some(args[1]),
+                    Op::Select | Op::SelectBool if is(0, 1) || args[1] == args[2] => Some(args[1]),
+                    Op::Select | Op::SelectBool if is(0, 0) => Some(args[2]),
+                    _ => None,
+                };
+                if let Some(rep) = replacement {
+                    let rep = find(&mut same, rep);
+                    if rep != value {
+                        same[idx] = rep;
+                        changed = true;
+                    }
+                } else {
+                    let const_op = match op {
+                        Op::And | Op::Mul if is(0, 0) || is(1, 0) => Some(Op::Const(0)),
+                        Op::Both if is(0, 0) || is(1, 0) => Some(Op::Bool(false)),
+                        Op::Either if is(0, 1) || is(1, 1) => Some(Op::Bool(true)),
+                        Op::Less { .. } if same_args => Some(Op::Bool(false)),
+                        Op::Less { signed: false } if is(1, 0) => Some(Op::Bool(false)),
+                        _ => None,
+                    };
+                    if let Some(const_op) = const_op {
+                        self.instructions[idx].op = const_op;
+                        self.instructions[idx].arguments.clear();
+                        changed = true;
+                    }
+                }
+            }
             if !changed {
                 break;
             }
@@ -809,12 +910,23 @@ impl Program {
                 *argument = find(&mut same, *argument);
             }
         }
-        let mut used = vec![false; self.instructions.len()];
-        let mut work = Vec::new();
         for block in &mut self.blocks {
             if let End::Branch(condition, ..) = &mut block.end {
                 *condition = find(&mut same, *condition);
-                work.push(*condition);
+            }
+        }
+        for value in tracked {
+            *value = find(&mut same, *value);
+        }
+    }
+
+    /// Removes every instruction whose result nothing uses.
+    pub(crate) fn eliminate_dead_code(&mut self) {
+        let mut used = vec![false; self.instructions.len()];
+        let mut work = Vec::new();
+        for block in &self.blocks {
+            if let End::Branch(condition, ..) = block.end {
+                work.push(condition);
             }
             let instructions = &self.instructions;
             let stores = block
@@ -831,6 +943,12 @@ impl Program {
         for block in &mut self.blocks {
             block.instructions.retain(|value| used[value.index()]);
         }
+    }
+
+    /// Takes out phis that only ever have one value, folds constants, and removes unused instructions.
+    pub(crate) fn clean(&mut self) {
+        self.collapse_and_fold(&mut []);
+        self.eliminate_dead_code();
     }
 
     /// For each block the one that every way to it goes through last. The entry has itself.

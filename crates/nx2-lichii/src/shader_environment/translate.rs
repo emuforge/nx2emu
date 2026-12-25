@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use nx2_shader::isa::{self, Field, Value};
 use nx2_shader::{
-    AlphaTest, Comparison, ComputeSizes, HostProfile, Rescaling, Resource, TexelKind, TextureKind,
-    Translation,
+    AlphaTest, Comparison, ComputeSizes, HostProfile, Prepared, Rescaling, Resource, TexelKind,
+    TextureKind, Translation,
 };
 
 use super::log::log_warning;
@@ -70,12 +70,15 @@ pub struct Body {
     constants: BTreeMap<(u32, u32), Option<u32>>,
     textures: BTreeMap<u32, Option<(TextureKind, TexelKind)>>,
     pointers: BTreeMap<(u32, u32), bool>,
+    null_pointers: BTreeMap<(u32, u32), bool>,
     compute: ComputeSizes,
     mesh: [u32; 3],
     primitive_header: Option<[u32; 32]>,
     support_float16: bool,
     /// `ReadViewportTransformState` is 0 for a vertex program
     is_in_pixels: bool,
+    /// Cached lifted IR and resolved pointers so `emit_spirv` skips re-decoding and re-lifting.
+    prepared: Option<Prepared>,
 }
 
 impl Program {
@@ -89,7 +92,8 @@ impl Program {
         let bytes = body.instructions.len() * size_of::<(u32, Option<u128>)>()
             + body.constants.len() * size_of::<((u32, u32), Option<u32>)>()
             + body.textures.len() * size_of::<(u32, Option<(TextureKind, TexelKind)>)>()
-            + body.pointers.len() * size_of::<((u32, u32), bool)>();
+            + body.pointers.len() * size_of::<((u32, u32), bool)>()
+            + body.null_pointers.len() * size_of::<((u32, u32), bool)>();
         (size_of::<Body>() + bytes * 2) as u64
     }
 }
@@ -111,7 +115,8 @@ fn texture_kind(kind: TextureType) -> TextureKind {
     match kind {
         TextureType::Color1D => TextureKind::D1,
         TextureType::ColorArray1D => TextureKind::D1Array,
-        TextureType::Color2D | TextureType::Color2DRect => TextureKind::D2,
+        TextureType::Color2D => TextureKind::D2,
+        TextureType::Color2DRect => TextureKind::D2Rect,
         TextureType::ColorArray2D => TextureKind::D2Array,
         TextureType::Color3D => TextureKind::D3,
         TextureType::ColorCube => TextureKind::Cube,
@@ -125,6 +130,7 @@ fn texture_type(kind: TextureKind) -> TextureType {
         TextureKind::D1 => TextureType::Color1D,
         TextureKind::D1Array => TextureType::ColorArray1D,
         TextureKind::D2 => TextureType::Color2D,
+        TextureKind::D2Rect => TextureType::Color2DRect,
         TextureKind::D2Array => TextureType::ColorArray2D,
         TextureKind::D3 => TextureType::Color3D,
         TextureKind::Cube => TextureType::ColorCube,
@@ -180,8 +186,6 @@ struct Recording<'a> {
     env: &'a mut dyn Environment,
     body: Body,
     error: Option<ShaderError>,
-    /// Null pointers count as pointers, see translate_program
-    bind_null_pointers: bool,
 }
 
 impl Recording<'_> {
@@ -284,11 +288,17 @@ impl nx2_shader::Environment for Recording<'_> {
             return *answer;
         }
         let read = self.env.is_cbuf_storage_buffer_pointer(bank, offset);
-        let mut answer = self.keep(read).unwrap_or(false);
-        if !answer && self.bind_null_pointers {
-            answer = self.env.null_storage_pointer_slots().contains(&(bank, offset));
-        }
+        let answer = self.keep(read).unwrap_or(false);
         self.body.pointers.insert((bank, offset), answer);
+        answer
+    }
+
+    fn is_null_pointer(&mut self, bank: u32, offset: u32) -> bool {
+        if let Some(answer) = self.body.null_pointers.get(&(bank, offset)) {
+            return *answer;
+        }
+        let answer = self.env.null_storage_pointer_slots().contains(&(bank, offset));
+        self.body.null_pointers.insert((bank, offset), answer);
         answer
     }
 
@@ -365,6 +375,11 @@ impl nx2_shader::Environment for Replaying<'_> {
         let what = || format!("pointer c[{bank}][{offset:#x}]");
         self.recorded(body.pointers.get(&(bank, offset)), what).unwrap_or(false)
     }
+    fn is_null_pointer(&mut self, bank: u32, offset: u32) -> bool {
+        let body = self.body;
+        let what = || format!("null pointer c[{bank}][{offset:#x}]");
+        self.recorded(body.null_pointers.get(&(bank, offset)), what).unwrap_or(false)
+    }
     fn compute(&self) -> ComputeSizes {
         self.body.compute
     }
@@ -433,6 +448,12 @@ impl nx2_shader::Environment for Replaying<'_> {
         let types = &self.runtime_info.color_output_types;
         types.get(index as usize).map_or(TexelKind::Float, |kind| texel_kind(*kind))
     }
+    fn converts_depth(&self) -> bool {
+        self.runtime_info.convert_depth_mode
+    }
+    fn quantizes_frag_depth_d24(&self) -> bool {
+        self.runtime_info.quantize_frag_depth_d24
+    }
 }
 
 /// `Settings::values.resolution_info`, and the first bits of a stage's textures and images
@@ -463,6 +484,10 @@ fn host_profile(profile: &Profile, support_float16: bool, bindings: &Bindings) -
         cooperative_matrix: None,
         rescaling: rescaling(bindings.texture_scaling_index, bindings.image_scaling_index),
         push_constants_at: 0,
+        demote_to_helper: profile.support_demote_to_helper_invocation,
+        vertex_instance_id: profile.support_vertex_instance_id,
+        native_ndc: profile.support_native_ndc,
+        warp_size_potentially_larger_than_guest: profile.warp_size_potentially_larger_than_guest,
     }
 }
 
@@ -608,6 +633,12 @@ fn collect_descriptors(
                 (DescriptorKind::ConstantBuffer, index.expect("a bank of the list"))
             }
             Resource::StorageBuffer { bank, offset, written } => {
+                if info.storage_buffers_descriptors.len() >= Info::MAX_SSBOS {
+                    return Err(ShaderError::NotImplemented(format!(
+                        "Storage buffer count exceeds MAX_SSBOS ({})",
+                        Info::MAX_SSBOS
+                    )));
+                }
                 info.storage_buffers_descriptors.push(StorageBufferDescriptor {
                     cbuf_index: bank,
                     cbuf_offset: offset,
@@ -627,11 +658,12 @@ fn collect_descriptors(
                 });
                 (DescriptorKind::TextureBuffer, info.texture_buffer_descriptors.len() - 1)
             }
-            Resource::Texture { bank, offset, count, kind, depth } => {
+            Resource::Texture { bank, offset, count, kind, depth, ms } => {
                 info.texture_descriptors.push(TextureDescriptor {
                     type_: texture_type(kind),
                     is_depth: depth,
-                    is_integer: texels(bank, offset),
+                    is_multisample: ms,
+                    is_integer: !depth && texels(bank, offset),
                     cbuf_index: bank,
                     cbuf_offset: offset,
                     count,
@@ -758,12 +790,7 @@ pub fn translate_program(
         }
     }
 
-    let (translation, body) = match run(env, host_info, false) {
-        Err(ShaderError::NotImplemented(_)) if !env.null_storage_pointer_slots().is_empty() => {
-            run(env, host_info, true)?
-        }
-        result => result?,
-    };
+    let (translation, body) = run(env, host_info)?;
     let is_in_pixels = body.is_in_pixels;
     let info = &mut program.info;
     info.nvn_buffer_base = match stage {
@@ -783,6 +810,9 @@ pub fn translate_program(
     info.uses_subgroup_vote = translation.needs_subgroup32;
     info.uses_rescaling_uniform = translation.reads_rescaling;
     info.uses_render_area = translation.reads_render_area || is_in_pixels;
+    info.requires_coherent_global_memory = translation.coherent_global;
+    info.requires_coherent_image_memory = translation.coherent_image;
+    info.uses_cooperative_matrix = translation.uses_cooperative_matrix;
     if stage != Stage::Compute {
         gather_info_from_header(&sph, stage, info);
     }
@@ -819,7 +849,6 @@ pub fn translate_program(
 fn run(
     env: &mut dyn Environment,
     host_info: &HostTranslateInfo,
-    bind_null_pointers: bool,
 ) -> ShaderResult<(Translation, Body)> {
     let stage = env.shader_stage();
     let primitive_header = env.mesh_primitive_header().raw;
@@ -847,12 +876,19 @@ fn run(
         rescaling: rescaling(0, 0),
         ..HostProfile::default()
     };
-    let mut recording = Recording { env, body, error: None, bind_null_pointers };
-    let result = nx2_shader::translate(nx2_stage(stage), 0, &mut recording, &host);
+    let mut recording = Recording { env, body, error: None };
+    let prepared = nx2_shader::prepare(nx2_stage(stage), &mut recording, &host);
     if let Some(error) = recording.error {
         return Err(error);
     }
-    Ok((result.map_err(convert_error)?, recording.body))
+    let prepared = prepared.map_err(convert_error)?;
+    let summary = prepared.summary(&mut recording, &host);
+    if let Some(error) = recording.error {
+        return Err(error);
+    }
+    let summary = summary.map_err(convert_error)?;
+    recording.body.prepared = Some(prepared);
+    Ok((summary, recording.body))
 }
 
 /// `Optimization::LimitSampledTextureArrays`. nx2-shader's arrays have one size, so where Lichii
@@ -1039,20 +1075,14 @@ pub fn convert_legacy_to_generic(program: &Program, _runtime_info: &RuntimeInfo)
 /// What a pipeline's runtime info asks of a program and nx2-shader can't do
 #[must_use]
 pub fn unsupported_runtime_info(
-    profile: &Profile,
+    _profile: &Profile,
     runtime_info: &RuntimeInfo,
-    program: &Program,
+    _program: &Program,
 ) -> Vec<&'static str> {
-    let is_fragment = program.stage == Stage::Fragment;
     let scaled = |kind: &AttributeType| {
         matches!(kind, AttributeType::SignedScaled | AttributeType::UnsignedScaled)
     };
     [
-        (
-            runtime_info.convert_depth_mode && !profile.support_native_ndc,
-            "depth from -1 to 1 on a device without VK_EXT_depth_clip_control",
-        ),
-        (is_fragment && runtime_info.quantize_frag_depth_d24, "depth rounded to 24 bits"),
         (runtime_info.xfb_count != 0, "transform feedback"),
         (runtime_info.mesh_as_compute, "mesh programs as compute"),
         (runtime_info.generic_input_types.iter().any(scaled), "scaled integer attributes"),
@@ -1085,7 +1115,11 @@ pub fn emit_spirv(
     warn_unsupported_runtime_info(profile, runtime_info, program);
     let mut replaying = Replaying { body, runtime_info, stage: program.stage, missing: None };
     let host = host_profile(profile, body.support_float16, bindings);
-    let result = nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host);
+    let result = if let Some(prepared) = &body.prepared {
+        prepared.emit(0, &mut replaying, &host)
+    } else {
+        nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host)
+    };
     if let Some(what) = replaying.missing {
         return Err(ShaderError::Logic(format!("Emitting reads what translating did not: {what}")));
     }
@@ -1129,13 +1163,13 @@ fn number_bindings(
         let (set, counter) =
             if separate { (1, &mut bindings.separate_texture) } else { (0, &mut bindings.unified) };
         textures.push((set, *counter));
-        *counter += 1;
+        *counter += if profile.bindless_bda { desc.count } else { 1 };
         bindings.texture_scaling_index += 1;
     }
     let mut images = Vec::new();
-    for _ in &info.image_descriptors {
+    for desc in &info.image_descriptors {
         images.push((0, bindings.unified));
-        bindings.unified += 1;
+        bindings.unified += if profile.bindless_bda { desc.count } else { 1 };
         bindings.image_scaling_index += 1;
     }
     let number = |(kind, index): &(DescriptorKind, usize)| match kind {

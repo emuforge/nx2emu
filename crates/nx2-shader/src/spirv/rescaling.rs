@@ -41,7 +41,7 @@ impl Rescaling {
 
 /// `IsTextureTypeRescalable`
 fn is_rescalable(kind: TextureKind) -> bool {
-    matches!(kind, TextureKind::D2 | TextureKind::D2Array)
+    matches!(kind, TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect)
 }
 
 impl Writer<'_> {
@@ -51,7 +51,7 @@ impl Writer<'_> {
     }
 
     /// `DefineRescalingInputPushConstant`
-    fn rescaling_words(&mut self) -> Id {
+    pub(super) fn rescaling_words(&mut self) -> Id {
         if let Some(variable) = self.rescaling_words {
             return variable;
         }
@@ -97,6 +97,7 @@ impl Writer<'_> {
 
     /// `ResolutionDownFactor`
     fn down_factor(&mut self) -> Id {
+        self.reads_rescaling = true;
         let float = self.float();
         let (words, member) = (self.rescaling_words(), self.number(2));
         let kind = self.pointer(PUSHED, float);
@@ -112,6 +113,7 @@ impl Writer<'_> {
             let truth = self.truth();
             return self.global(op::ConstantFalse, &[truth]);
         }
+        self.reads_rescaling = true;
         let words = self.rescaling_words();
         let [member, word, bit] = [member, bit / 32, 1 << (bit % 32)].map(|x| self.number(x));
         let kind = self.pointer(PUSHED, int);

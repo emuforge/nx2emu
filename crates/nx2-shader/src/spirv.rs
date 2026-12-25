@@ -22,6 +22,7 @@ mod drawing;
 mod mesh;
 mod render_area;
 mod rescaling;
+mod tensor;
 pub use mesh::Layout;
 use render_area::BlitConstants;
 pub use rescaling::Rescaling;
@@ -41,7 +42,6 @@ mod op {
     pub const TypeInt: u16 = 21;
     pub const TypeFloat: u16 = 22;
     pub const TypeVector: u16 = 23;
-    pub const CompositeConstruct: u16 = 80;
     pub const ConstantComposite: u16 = 44;
     pub const TypeImage: u16 = 25;
     pub const TypeSampler: u16 = 26;
@@ -68,7 +68,9 @@ mod op {
     pub const ConstantTrue: u16 = 41;
     pub const ConstantFalse: u16 = 42;
     pub const Constant: u16 = 43;
+    pub const Undef: u16 = 46;
     pub const Function: u16 = 54;
+    pub const FunctionParameter: u16 = 55;
     pub const FunctionEnd: u16 = 56;
     pub const FunctionCall: u16 = 57;
     pub const Variable: u16 = 59;
@@ -77,8 +79,14 @@ mod op {
     pub const AccessChain: u16 = 65;
     pub const Decorate: u16 = 71;
     pub const MemberDecorate: u16 = 72;
+    pub const VectorExtractDynamic: u16 = 77;
     pub const VectorShuffle: u16 = 79;
+    pub const CompositeConstruct: u16 = 80;
     pub const CompositeExtract: u16 = 81;
+    pub const CompositeInsert: u16 = 82;
+    pub const ImageQuerySize: u16 = 104;
+    pub const FNegate: u16 = 127;
+    pub const ArrayLength: u16 = 68;
     pub const ConvertFToU: u16 = 109;
     pub const ConvertFToS: u16 = 110;
     pub const ConvertSToF: u16 = 111;
@@ -102,10 +110,11 @@ mod op {
     pub const Select: u16 = 169;
     pub const IEqual: u16 = 170;
     pub const INotEqual: u16 = 171;
+    pub const UGreaterThanEqual: u16 = 174;
     pub const ULessThan: u16 = 176;
     pub const SLessThan: u16 = 177;
     pub const FOrdEqual: u16 = 180;
-    pub const FOrdNotEqual: u16 = 182;
+    pub const FUnordNotEqual: u16 = 183;
     pub const FOrdLessThan: u16 = 184;
     pub const FOrdGreaterThan: u16 = 186;
     pub const FOrdLessThanEqual: u16 = 188;
@@ -143,6 +152,7 @@ mod op {
     pub const Switch: u16 = 251;
     pub const Kill: u16 = 252;
     pub const Return: u16 = 253;
+    pub const ReturnValue: u16 = 254;
     pub const Unreachable: u16 = 255;
     pub const GroupNonUniformAll: u16 = 334;
     pub const GroupNonUniformAny: u16 = 335;
@@ -162,6 +172,8 @@ mod op {
     pub const EmitMeshTasks: u16 = 5294;
     pub const SetMeshOutputs: u16 = 5295;
     pub const DemoteToHelperInvocation: u16 = 5380;
+    pub const TypeCooperativeMatrixKHR: u16 = 4456;
+    pub const CooperativeMatrixMulAddKHR: u16 = 4459;
 }
 
 /// Storage classes.
@@ -183,6 +195,7 @@ const BY_ADDRESS: u32 = 5349;
 const TASK_ROW: u32 = 64;
 
 type Id = u32;
+type HmmaCacheEntry = ((u8, bool, Vec<Value>), Id);
 
 fn put(section: &mut Vec<u32>, code: u16, words: &[u32]) {
     section.push(((words.len() as u32 + 1) << 16) | u32::from(code));
@@ -208,7 +221,7 @@ struct Construct {
 
 struct Writer<'a> {
     program: &'a Program,
-    pointers: &'a BTreeMap<Value, Pointer>,
+    pointers: &'a BTreeMap<Value, Vec<Pointer>>,
     host: &'a HostProfile,
     stage: Stage,
     /// The descriptor set of all resources.
@@ -221,6 +234,7 @@ struct Writer<'a> {
     modes: Vec<u32>,
     decorations: Vec<u32>,
     globals: Vec<u32>,
+    helpers: Vec<u32>,
     code: Vec<u32>,
     /// Types and constants by their words.
     shared: HashMap<(u16, Vec<u32>), Id>,
@@ -272,6 +286,8 @@ struct Writer<'a> {
     /// The push constants of [`Rescaling`], and those with the render area's size.
     rescaling_words: Option<Id>,
     render_area: Option<Id>,
+    reads_rescaling: bool,
+    reads_render_area: bool,
     /// Unified 64-byte push constant block used when `host.bindless_bda` is true.
     unified_pushed: Option<Id>,
     /// Indices into `self.globals` of each resource's row-index `OpConstant` value word (1:1 with `self.resources`).
@@ -288,8 +304,12 @@ struct Writer<'a> {
     bindless_image_slots: BTreeMap<u16, Id>,
     /// Read-only (`NonWritable`) buffer block struct types, keyed by `(array_op, words)`.
     read_only_blocks: HashMap<(u16, Vec<u32>), Id>,
-    /// Bitmask of constant-buffer banks that have at least one dynamically indexed load.
-    dynamic_cb_banks: u32,
+    /// Reusable software HMMA helper functions keyed by `(depth, f32_acc)`.
+    hmma_helpers: BTreeMap<(u8, bool), Id>,
+    /// Last emitted HMMA vector result, shared across its output words.
+    hmma_cache: Option<HmmaCacheEntry>,
+    /// Whether this shader emits native `SPV_KHR_cooperative_matrix`.
+    native_coop_matrix: bool,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -317,6 +337,10 @@ pub struct Kinds {
     /// The bits of the size of a point that has no other.
     point_size: Option<u32>,
     is_y_negated: bool,
+    /// Convert OpenGL `[-1, 1]` NDC depth to Vulkan `[0, 1]` when host lacks native NDC.
+    converts_depth: bool,
+    /// Quantize written fragment depth to 24-bit UNORM.
+    quantizes_frag_depth_d24: bool,
 }
 
 impl Kinds {
@@ -333,6 +357,8 @@ impl Kinds {
             is_y_negated: environment.is_y_negated(),
             position_is_in_pixels: stage == Stage::Vertex && environment.is_in_pixels(),
             blit_constants: BlitConstants::of(stage, program, environment),
+            converts_depth: environment.converts_depth(),
+            quantizes_frag_depth_d24: is_pixel && environment.quantizes_frag_depth_d24(),
             ..Self::default()
         };
         if kinds.has_two_sources {
@@ -373,7 +399,7 @@ impl Kinds {
         if stage == Stage::Vertex && has_position {
             kinds.times_w = written & environment.times_w();
         }
-        if is_pixel && kinds.targets.get(&0) == Some(&TexelKind::Float) {
+        if is_pixel && kinds.targets.get(&0).is_none_or(|&kind| kind == TexelKind::Float) {
             kinds.alpha_test = environment.alpha_test();
         }
         kinds
@@ -401,27 +427,250 @@ fn simple_atomic(atomic: Atomic) -> u16 {
     }
 }
 
+/// Summarizes a program's resources and metadata without emitting SPIR-V instructions.
+pub fn summarize(
+    program: &Program,
+    pointers: &BTreeMap<Value, Vec<Pointer>>,
+    stage: Stage,
+    kinds: &Kinds,
+    (sizes, layout): (ComputeSizes, Layout),
+    host: &HostProfile,
+) -> Result<Translation, Error> {
+    let is_mesh = matches!(stage, Stage::Task | Stage::Mesh);
+    let samples = !program.textures.is_empty() || !program.images.is_empty();
+    if !host.bindless_bda && (host.meshes_by_address && is_mesh) && samples {
+        return Err(Error::Other("the host's task and mesh programs have no textures".into()));
+    }
+    if host.bindless_bda
+        && (program.textures.iter().any(|t| t.kind == TextureKind::Buffer)
+            || program.images.iter().any(|i| i.kind == TextureKind::Buffer))
+    {
+        return Err(Error::Other("bindless_bda does not support texel buffers".into()));
+    }
+    let ops = |mut is: Box<dyn FnMut(Op) -> bool>| {
+        program
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|&value| is(program.op(value)))
+    };
+    let counts_lanes =
+        ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
+    let needs_subgroup32 = counts_lanes && !stays_in_fours(program);
+    let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
+    if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
+        return Err(Error::Other("the program looks into a convergence barrier".into()));
+    }
+    if ops(Box::new(|op| matches!(op, Op::ImageLoad { .. }))) && !host.formatless_reads {
+        return Err(Error::Other("the host reads no image without its format".into()));
+    }
+    let mut ways = BTreeMap::new();
+    for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
+        if let Op::Attribute { place: place @ 32..160, between, centroid } = program.op(value) {
+            let input = (place - 32) / 4;
+            if *ways.entry(input).or_insert((between, centroid)) != (between, centroid) {
+                return Err(Error::Other(format!("input {input} is interpolated in two ways")));
+            }
+        }
+    }
+    let mut cbuf_sizes: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut ssbos: BTreeMap<Pointer, bool> = BTreeMap::new();
+    let mut used_textures: BTreeSet<u16> = BTreeSet::new();
+    let mut used_images: BTreeMap<u16, bool> = BTreeMap::new();
+    let mut inputs = 0_u128;
+    let mut outputs = 0_u128;
+    let mut reads_point = false;
+    let mut reads_rescaling = false;
+    let mut reads_render_area = kinds.position_is_in_pixels;
+    let rescalable = |kind: TextureKind| {
+        matches!(kind, TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect)
+    };
+
+    let mut note_cbuf = |bank: u8, known: Option<u32>| {
+        let end = known.map_or(0x1_0000_u32, |off| (off & !3).saturating_add(4)).min(0x1_0000);
+        let entry = cbuf_sizes.entry(bank).or_insert(0);
+        *entry = (*entry).max(end);
+    };
+
+    for &value in program.blocks.iter().flat_map(|block| &block.instructions) {
+        match program.op(value) {
+            Op::LoadConstant { bank } => {
+                if let Some(off) =
+                    kinds.blit_constants.as_ref().and_then(|c| c.word(program, value))
+                {
+                    if matches!(off, 0 | 4 | 8 | 0xc | 0x10 | 0x14 | 0x58 | 0x5c) {
+                        reads_render_area = true;
+                    }
+                } else {
+                    let known = match program.op(program.arguments(value)[0]) {
+                        Op::Const(off) => Some(off),
+                        _ => None,
+                    };
+                    note_cbuf(bank, known);
+                }
+            }
+            Op::Load { space: Space::Global, .. }
+            | Op::Store { space: Space::Global, .. }
+            | Op::Atomic { space: Space::Global, .. } => {
+                let written = !matches!(program.op(value), Op::Load { .. });
+                let addr = program.arguments(value)[0];
+                if let Some(ptrs) = pointers.get(&addr) {
+                    for &ptr @ (bank, off) in ptrs {
+                        *ssbos.entry(ptr).or_insert(false) |= written;
+                        note_cbuf(bank, Some(off));
+                        note_cbuf(bank, Some(off + 4));
+                    }
+                }
+            }
+            Op::Sample { texture, how, .. } => {
+                used_textures.insert(texture);
+                let kind = program.textures[usize::from(texture)].kind;
+                if host.rescaling.is_some()
+                    && (kind == TextureKind::D2Rect
+                        || (matches!(how, Sampling::Texel | Sampling::TexelSample)
+                            && rescalable(kind)))
+                {
+                    reads_rescaling = true;
+                }
+            }
+            Op::TextureSize { texture, place } => {
+                used_textures.insert(texture);
+                if host.rescaling.is_some()
+                    && place <= 1
+                    && rescalable(program.textures[usize::from(texture)].kind)
+                {
+                    reads_rescaling = true;
+                }
+            }
+            Op::TextureLevel { texture, .. } => {
+                used_textures.insert(texture);
+            }
+            Op::ImageLoad { image, .. } => {
+                used_images.entry(image).or_insert(false);
+                if host.rescaling.is_some() && rescalable(program.images[usize::from(image)].kind) {
+                    reads_rescaling = true;
+                }
+            }
+            Op::ImageStore { image } | Op::ImageAtomic { image, .. } => {
+                *used_images.entry(image).or_insert(false) = true;
+            }
+            Op::Attribute { place, .. } => {
+                if (32..160).contains(&place) && !kinds.unwritten.contains(&place) {
+                    inputs |= 1 << (place - 32);
+                } else if matches!(place, 184 | 185) {
+                    reads_point = true;
+                } else if host.rescaling.is_some()
+                    && stage == Stage::Fragment
+                    && matches!(place, 28 | 29)
+                {
+                    reads_rescaling = true;
+                }
+            }
+            Op::Export(Output::Attribute(place)) => {
+                if (32..160).contains(&place) {
+                    outputs |= 1 << (place - 32);
+                } else if place == 27 && host.rescaling.is_some() {
+                    reads_rescaling = true;
+                }
+            }
+            Op::Export(Output::Color(place)) => {
+                outputs |= 1 << place;
+            }
+            _ => {}
+        }
+    }
+    if host.rescaling.is_some()
+        && kinds.point_size.is_some()
+        && matches!(stage, Stage::Vertex | Stage::Mesh)
+    {
+        reads_rescaling = true;
+    }
+
+    let mut resources = Vec::new();
+    for (bank, size) in cbuf_sizes {
+        resources.push(Resource::ConstantBuffer { bank: bank.into(), size });
+    }
+    for ((bank, offset), written) in ssbos {
+        resources.push(Resource::StorageBuffer { bank: bank.into(), offset, written });
+    }
+    for number in used_textures {
+        let t = program.textures[usize::from(number)];
+        resources.push(Resource::Texture {
+            bank: t.bank.into(),
+            offset: t.offset.into(),
+            count: 1,
+            kind: t.kind,
+            depth: t.depth,
+            ms: t.ms,
+        });
+    }
+    for (number, written) in used_images {
+        let img = program.images[usize::from(number)];
+        resources.push(Resource::Image {
+            bank: img.bank.into(),
+            offset: img.offset.into(),
+            count: 1,
+            kind: img.kind,
+            written,
+        });
+    }
+    let coherent_global = fences || program.coherent_global;
+    let coherent_image = fences || program.coherent_image;
+    let has_f16_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: false, .. })));
+    let has_f32_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: true, .. })));
+    let uses_cooperative_matrix = host.cooperative_matrix == Some([16, 8, 16])
+        && stage == Stage::Compute
+        && sizes.workgroup[0] != 0
+        && sizes.workgroup[0].is_multiple_of(32)
+        && !coherent_global
+        && !coherent_image
+        && has_f16_hmma
+        && !has_f32_hmma;
+
+    let primitive_outputs = if stage == Stage::Mesh {
+        let (mesh_out, prim_out) = layout.generic_outputs();
+        outputs |= mesh_out;
+        prim_out
+    } else {
+        0
+    };
+
+    Ok(Translation {
+        spirv: Vec::new(),
+        resources,
+        outputs,
+        first_row: (host.bindless_bda || (host.meshes_by_address && is_mesh)).then_some(
+            if host.bindless_bda {
+                host.bindless_first_row
+            } else if stage == Stage::Task {
+                TASK_ROW
+            } else {
+                0
+            },
+        ),
+        reads_point,
+        primitive_outputs,
+        inputs,
+        needs_subgroup32,
+        reads_rescaling,
+        reads_render_area,
+        unstructured_blocks: 0,
+        coherent_global,
+        coherent_image,
+        uses_cooperative_matrix,
+    })
+}
+
 /// Writes a program.
 pub fn write(
     program: &Program,
-    pointers: &BTreeMap<Value, Pointer>,
+    pointers: &BTreeMap<Value, Vec<Pointer>>,
     stage: Stage,
     set: u32,
     kinds: &Kinds,
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
 ) -> Result<Translation, Error> {
-    let mut dynamic_cb_banks = 0u32;
-    for block in &program.blocks {
-        for &value in &block.instructions {
-            if let Op::LoadConstant { bank } = program.op(value)
-                && !matches!(program.op(program.arguments(value)[0]), Op::Const(_))
-                && u32::from(bank) < 32
-            {
-                dynamic_cb_banks |= 1u32 << bank;
-            }
-        }
-    }
     let writer = Writer {
         program,
         pointers,
@@ -436,6 +685,7 @@ pub fn write(
         modes: Vec::new(),
         decorations: Vec::new(),
         globals: Vec::new(),
+        helpers: Vec::new(),
         code: Vec::new(),
         shared: HashMap::new(),
         extended: 0,
@@ -469,6 +719,8 @@ pub fn write(
         meetings: None,
         rescaling_words: None,
         render_area: None,
+        reads_rescaling: false,
+        reads_render_area: false,
         unified_pushed: None,
         bindless_row_consts: Vec::new(),
         bindless_samplers: None,
@@ -477,7 +729,9 @@ pub fn write(
         bindless_texture_slots: BTreeMap::new(),
         bindless_image_slots: BTreeMap::new(),
         read_only_blocks: HashMap::new(),
-        dynamic_cb_banks,
+        hmma_helpers: BTreeMap::new(),
+        hmma_cache: None,
+        native_coop_matrix: false,
     };
     writer.module()
 }
@@ -518,8 +772,8 @@ impl Writer<'_> {
         let id = self.id();
         let mut all = vec![id];
         all.extend_from_slice(words);
-        if (op::ConstantTrue..=op::ConstantComposite).contains(&code) {
-            // A constant's type stands before its number.
+        if (op::ConstantTrue..=op::ConstantComposite).contains(&code) || code == op::Undef {
+            // A constant's or undef's type stands before its number.
             all.swap(0, 1);
         }
         put(&mut self.globals, code, &all);
@@ -629,6 +883,12 @@ impl Writer<'_> {
             let text = "the host's task and mesh programs have no textures";
             return Err(Error::Other(text.into()));
         }
+        if self.host.bindless_bda
+            && (self.program.textures.iter().any(|t| t.kind == TextureKind::Buffer)
+                || self.program.images.iter().any(|i| i.kind == TextureKind::Buffer))
+        {
+            return Err(Error::Other("bindless_bda does not support texel buffers".into()));
+        }
         self.extended = self.id();
         self.main = self.id();
         let flushes: BTreeSet<bool> = self
@@ -658,7 +918,8 @@ impl Writer<'_> {
         let queries =
             ops(Box::new(|op| matches!(op, Op::TextureSize { .. } | Op::TextureLevel { .. })));
         let gathers = |op| matches!(op, Op::Sample { how: Sampling::Gather(_), .. });
-        let queries = queries || self.host.blurred_edges && ops(Box::new(gathers));
+        let has_rect = self.program.textures.iter().any(|t| t.kind == TextureKind::D2Rect);
+        let queries = queries || has_rect || self.host.blurred_edges && ops(Box::new(gathers));
         let loads = ops(Box::new(|op| matches!(op, Op::ImageLoad { .. })));
         if loads && !self.host.formatless_reads {
             let text = "the host reads no image without its format";
@@ -677,6 +938,9 @@ impl Writer<'_> {
                 }
             }
         }
+        let coherent_global = fences || self.program.coherent_global;
+        let coherent_image = fences || self.program.coherent_image;
+        self.native_coop_matrix = self.uses_native_coop_matrix(coherent_global, coherent_image);
         let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
         self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances, queries]);
 
@@ -711,7 +975,9 @@ impl Writer<'_> {
         self.plain(op::FunctionEnd, &[]);
         let early = std::mem::take(&mut self.early);
         self.code.splice(self.early_at..self.early_at, early);
-        if !self.host.bindless_bda && self.is_by_address() && self.resources.len() > TASK_ROW as usize
+        if !self.host.bindless_bda
+            && self.is_by_address()
+            && self.resources.len() > TASK_ROW as usize
         {
             return Err(Error::Other("a task or mesh program has too many buffers".into()));
         }
@@ -723,6 +989,9 @@ impl Writer<'_> {
             self.plain(op::Function, &[void, main, 0, kind]);
             let entry = self.id();
             self.start(entry);
+            if is_mesh {
+                self.prologue();
+            }
             self.emit(op::FunctionCall, void, &[body]);
             if is_mesh {
                 self.epilogue();
@@ -735,13 +1004,24 @@ impl Writer<'_> {
             self.plain(op::FunctionEnd, &[]);
         }
 
-        if fences && self.is_by_address() {
+        if coherent_global && self.is_by_address() {
             let int = self.int();
             let block = self.buffer_type(int, op::TypeRuntimeArray, 4, &[]);
             put(&mut self.decorations, op::MemberDecorate, &[block, 0, 23]);
-        } else if fences {
+        } else if coherent_global {
             for &variable in self.buffers.values() {
                 put(&mut self.decorations, op::Decorate, &[variable, 23]);
+            }
+        }
+        if coherent_image {
+            if self.host.bindless_bda {
+                for &variable in self.bindless_storage_images.values() {
+                    put(&mut self.decorations, op::Decorate, &[variable, 23]);
+                }
+            } else {
+                for &variable in self.images.values() {
+                    put(&mut self.decorations, op::Decorate, &[variable, 23]);
+                }
             }
         }
         let model = match self.stage {
@@ -758,17 +1038,20 @@ impl Writer<'_> {
         entry.extend(self.outputs.values().map(|(variable, _)| variable));
         // From version 1.4 on, an entry point lists all variables. The extension for mesh programs needs that version.
         let needs_mesh = is_mesh || self.reads_primitives;
-        let needs_1_4 = needs_mesh || self.host.bindless_bda;
+        let needs_1_4 = needs_mesh || self.host.bindless_bda || self.native_coop_matrix;
         if needs_1_4 {
             entry.extend(&self.others);
         }
         let version = if needs_1_4 { 0x0001_0400 } else { 0x0001_0300 };
         put(&mut self.head, op::EntryPoint, &entry);
         let mut spirv = vec![0x0723_0203, version, 0, self.next, 0];
-        for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
+        for section in
+            [&self.head, &self.modes, &self.decorations, &self.globals, &self.helpers, &self.code]
+        {
             spirv.extend_from_slice(section);
         }
         let first_row = self.is_by_address().then(|| self.first_row());
+        let uses_cooperative_matrix = self.native_coop_matrix;
         Ok(Translation {
             spirv,
             first_row,
@@ -779,14 +1062,17 @@ impl Writer<'_> {
             outputs: self.used[1],
             primitive_outputs: self.for_primitives,
             reads_point: self.attributes.contains_key(&184),
-            reads_rescaling: self.rescaling_words.is_some(),
-            reads_render_area: self.render_area.is_some(),
+            reads_rescaling: self.reads_rescaling,
+            reads_render_area: self.reads_render_area,
+            coherent_global,
+            coherent_image,
+            uses_cooperative_matrix,
         })
     }
 
-    /// Waits for the whole workgroup. Acquires and releases, for buffers and shared memory.
+    /// Waits for the whole workgroup. Acquires and releases, for buffers, shared memory, and images.
     fn wait(&mut self) {
-        let (workgroup, how) = (self.number(2), self.number(0x148));
+        let (workgroup, how) = (self.number(2), self.number(0x948));
         self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
     }
 
@@ -836,6 +1122,10 @@ impl Writer<'_> {
         if kinds.contains(&TextureKind::CubeArray) {
             capabilities.push(45);
         }
+        if kinds.contains(&TextureKind::Buffer) {
+            // SampledBuffer
+            capabilities.push(46);
+        }
         if queries {
             capabilities.push(50);
         }
@@ -843,10 +1133,45 @@ impl Writer<'_> {
         if images.iter().any(|image| matches!(image.kind, TextureKind::D1 | TextureKind::D1Array)) {
             capabilities.push(44);
         }
+        if images.iter().any(|image| image.kind == TextureKind::Buffer) {
+            // ImageBuffer
+            capabilities.push(47);
+        }
         let instructions = self.program.blocks.iter().flat_map(|block| &block.instructions);
         let uses = |wanted: fn(Op) -> bool| {
             instructions.clone().any(|&value| wanted(self.program.op(value)))
         };
+        if uses(|op| matches!(op, Op::Sample { how: Sampling::GatherPtp { .. }, .. })) {
+            // ImageGatherExtended (ConstOffsets)
+            capabilities.push(25);
+        }
+        if uses(|op| matches!(op, Op::Export(Output::Attribute(176..=183)))) {
+            // ClipDistance
+            capabilities.push(32);
+        }
+        if uses(|op| op == Op::Input(Input::SampleId)) {
+            // SampleRateShading
+            capabilities.push(35);
+        }
+        let uses_frag_prim_or_layer = self.stage == Stage::Fragment
+            && uses(|op| matches!(op, Op::Attribute { place: 24 | 25, .. }));
+        if uses_frag_prim_or_layer {
+            // Geometry capability for Fragment PrimitiveId / Layer BuiltIns
+            capabilities.push(2);
+        }
+        let uses_viewport = uses(|op| {
+            matches!(op, Op::Attribute { place: 26, .. } | Op::Export(Output::Attribute(26)))
+        });
+        if uses_viewport {
+            // MultiViewport
+            capabilities.push(57);
+        }
+        let uses_vs_layer_or_viewport = self.stage == Stage::Vertex
+            && uses(|op| matches!(op, Op::Export(Output::Attribute(25 | 26))));
+        if uses_vs_layer_or_viewport {
+            // ShaderViewportIndexLayerEXT
+            capabilities.push(5254);
+        }
         // Without a format, for reads and for writes.
         if uses(|op| matches!(op, Op::ImageLoad { .. })) {
             capabilities.push(55);
@@ -854,10 +1179,12 @@ impl Writer<'_> {
         if uses(|op| matches!(op, Op::ImageStore { .. })) {
             capabilities.push(56);
         }
-        if demotes {
+        let demotes_ext = demotes && self.host.demote_to_helper;
+        if demotes_ext {
             capabilities.push(5379);
         }
-        if instances {
+        let draw_parameters = instances && !self.host.vertex_instance_id;
+        if draw_parameters {
             capabilities.push(4427);
         }
         if quads {
@@ -870,15 +1197,31 @@ impl Writer<'_> {
         if self.is_by_address() {
             capabilities.push(5347);
         }
-        let uses_bindless_images = self.host.bindless_bda
-            && (!self.program.textures.is_empty() || !self.program.images.is_empty());
+        let uses_bindless_textures = self.host.bindless_bda && !self.program.textures.is_empty();
+        let uses_bindless_images = self.host.bindless_bda && !self.program.images.is_empty();
+        if uses_bindless_textures {
+            // ShaderSampledImageArrayDynamicIndexing
+            capabilities.push(22);
+        }
         if uses_bindless_images {
+            // ShaderStorageImageArrayDynamicIndexing
+            capabilities.push(24);
+        }
+        if uses_bindless_textures || uses_bindless_images {
             // RuntimeDescriptorArray (SPV_EXT_descriptor_indexing)
             capabilities.push(5302);
         }
         if counts_lanes {
             // Groups: their numbers, votes, arithmetic, ballots and shuffles.
             capabilities.extend([61, 62, 63, 64, 65]);
+            if self.host.warp_size_potentially_larger_than_guest {
+                // GroupNonUniformClustered (67) for 32-lane clustered reductions on Wave64.
+                capabilities.push(67);
+            }
+        }
+        if self.native_coop_matrix {
+            // Float16 (9), VulkanMemoryModel (5345), VulkanMemoryModelDeviceScope (5346), CooperativeMatrixKHR (6022).
+            capabilities.extend([9, 5345, 5346, 6022]);
         }
         let mut modes: Vec<Vec<u32>> = Vec::new();
         let program = self.program;
@@ -901,13 +1244,22 @@ impl Writer<'_> {
             capabilities.push(4466);
             modes.push(vec![4461, 32]);
         }
+        let mut emitted_caps = BTreeSet::new();
         for &capability in &capabilities {
-            put(&mut self.head, op::Capability, &[capability]);
+            if emitted_caps.insert(capability) {
+                put(&mut self.head, op::Capability, &[capability]);
+            }
         }
         if !modes.is_empty() {
             put(&mut self.head, op::Extension, &text("SPV_KHR_float_controls"));
         }
-        if demotes {
+        if draw_parameters {
+            put(&mut self.head, op::Extension, &text("SPV_KHR_shader_draw_parameters"));
+        }
+        if uses_vs_layer_or_viewport {
+            put(&mut self.head, op::Extension, &text("SPV_EXT_shader_viewport_index_layer"));
+        }
+        if demotes_ext {
             put(&mut self.head, op::Extension, &text("SPV_EXT_demote_to_helper_invocation"));
         }
         if is_mesh || self.reads_primitives {
@@ -916,14 +1268,19 @@ impl Writer<'_> {
         if self.is_by_address() {
             put(&mut self.head, op::Extension, &text("SPV_KHR_physical_storage_buffer"));
         }
-        if uses_bindless_images {
+        if uses_bindless_textures || uses_bindless_images {
             put(&mut self.head, op::Extension, &text("SPV_EXT_descriptor_indexing"));
+        }
+        if self.native_coop_matrix {
+            put(&mut self.head, op::Extension, &text("SPV_KHR_cooperative_matrix"));
+            put(&mut self.head, op::Extension, &text("SPV_KHR_vulkan_memory_model"));
         }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
         put(&mut self.head, op::ExtInstImport, &import);
         let addresses = if self.is_by_address() { 5348 } else { 0 };
-        put(&mut self.head, op::MemoryModel, &[addresses, 1]);
+        let memory_model = if self.native_coop_matrix { 3 } else { 1 };
+        put(&mut self.head, op::MemoryModel, &[addresses, memory_model]);
         let [x, y, z] = self.sizes.workgroup.map(|size| size.max(1));
         match self.stage {
             Stage::Compute => modes.push(vec![17, x, y, z]),
@@ -1271,6 +1628,7 @@ impl Writer<'_> {
     fn block(&mut self, at: usize) -> Result<(), Error> {
         self.here.clear();
         self.texel = None;
+        self.hmma_cache = None;
         let program = self.program;
         for &value in &program.blocks[at].instructions {
             if matches!(program.op(value), Op::Phi { .. } | Op::Const(_) | Op::Bool(_)) {
@@ -1278,6 +1636,9 @@ impl Writer<'_> {
             }
             if !matches!(program.op(value), Op::ImageLoad { .. }) {
                 self.texel = None;
+            }
+            if !matches!(program.op(value), Op::Hmma { .. }) {
+                self.hmma_cache = None;
             }
             let id = self.instruction(value);
             let without_result = [Op::Barrier, Op::Discard].contains(&program.op(value))
@@ -1454,7 +1815,21 @@ impl Writer<'_> {
                 Input::Lane if matches!(self.stage, Stage::Task | Stage::Mesh) => {
                     self.input(29, None)
                 }
-                Input::Lane => self.input(41, None),
+                Input::Lane => {
+                    let raw = self.input(41, None);
+                    if self.host.warp_size_potentially_larger_than_guest {
+                        let mask = self.number(31);
+                        self.on_ints(op::BitwiseAnd, &[raw, mask])
+                    } else {
+                        raw
+                    }
+                }
+                Input::HelperInvocation => {
+                    let is_helper = self.input_bool(23);
+                    let (all, none) = (self.number(!0), self.number(0));
+                    self.on_ints(op::Select, &[is_helper, all, none])
+                }
+                Input::SampleId => self.input(18, None),
                 Input::Quad => {
                     // Quads start at pixels with even numbers.
                     let [x, y] = [0, 1].map(|axis| {
@@ -1509,21 +1884,47 @@ impl Writer<'_> {
             }
             Op::Meet => self.meet(x[0]),
             Op::Fence { workgroup } => {
-                let (scope, how) = (self.number(if workgroup { 2 } else { 1 }), self.number(0x948));
+                let has_workgroup =
+                    matches!(self.stage, Stage::Compute | Stage::Task | Stage::Mesh);
+                let scope = self.number(if workgroup && has_workgroup { 2 } else { 1 });
+                let how = self.number(if has_workgroup { 0x948 } else { 0x848 });
                 self.plain(op::MemoryBarrier, &[scope, how]);
                 0
             }
             Op::Vote(vote) => {
-                let code = match vote {
-                    Vote::All => op::GroupNonUniformAll,
-                    Vote::Any => op::GroupNonUniformAny,
-                    Vote::Same => op::GroupNonUniformAllEqual,
-                };
                 let truth = self.truth();
                 let no = self.global(op::ConstantFalse, &[truth]);
                 self.when(value, x[1], truth, no, |writer| {
                     let group = writer.number(3);
-                    writer.emit(code, truth, &[group, x[0]])
+                    if writer.host.warp_size_potentially_larger_than_guest {
+                        let yes = writer.global(op::ConstantTrue, &[truth]);
+                        let active = writer.warp_ballot(yes);
+                        let ballot = writer.warp_ballot(x[0]);
+                        let zero = writer.number(0);
+                        match vote {
+                            Vote::All => {
+                                let masked = writer.on_ints(op::BitwiseAnd, &[ballot, active]);
+                                writer.on_truths(op::IEqual, &[masked, active])
+                            }
+                            Vote::Any => {
+                                let masked = writer.on_ints(op::BitwiseAnd, &[ballot, active]);
+                                writer.on_truths(op::INotEqual, &[masked, zero])
+                            }
+                            Vote::Same => {
+                                let diff = writer.on_ints(op::BitwiseXor, &[ballot, active]);
+                                let all_true = writer.on_truths(op::IEqual, &[diff, zero]);
+                                let all_false = writer.on_truths(op::IEqual, &[diff, active]);
+                                writer.on_truths(op::LogicalOr, &[all_true, all_false])
+                            }
+                        }
+                    } else {
+                        let code = match vote {
+                            Vote::All => op::GroupNonUniformAll,
+                            Vote::Any => op::GroupNonUniformAny,
+                            Vote::Same => op::GroupNonUniformAllEqual,
+                        };
+                        writer.emit(code, truth, &[group, x[0]])
+                    }
                 })
             }
             Op::SameWord => {
@@ -1548,17 +1949,18 @@ impl Writer<'_> {
                 let (int, zero) = (self.int(), self.number(0));
                 self.when(value, x[1], int, zero, |writer| {
                     let group = writer.number(3);
-                    writer.on_ints(code, &[group, 0, x[0]])
+                    if writer.host.warp_size_potentially_larger_than_guest {
+                        let cluster = writer.number(32);
+                        // GroupOperation::ClusteredReduce = 3
+                        writer.on_ints(code, &[group, 3, x[0], cluster])
+                    } else {
+                        writer.on_ints(code, &[group, 0, x[0]])
+                    }
                 })
             }
             Op::Ballot => {
                 let (int, zero) = (self.int(), self.number(0));
-                self.when(value, x[1], int, zero, |writer| {
-                    let group = writer.number(3);
-                    let vector = writer.global(op::TypeVector, &[int, 4]);
-                    let bits = writer.emit(op::GroupNonUniformBallot, vector, &[group, x[0]]);
-                    writer.on_ints(op::CompositeExtract, &[bits, 0])
-                })
+                self.when(value, x[1], int, zero, |writer| writer.warp_ballot(x[0]))
             }
             Op::Quad(quad) => {
                 let (int, zero) = (self.int(), self.number(0));
@@ -1621,6 +2023,7 @@ impl Writer<'_> {
                     let int = writer.int();
                     let bits = match output {
                         Output::Attribute(27) => writer.rescaled_point_size(bits),
+                        Output::Depth => writer.patch_frag_depth(bits),
                         _ => writer.position_from_pixels(output, bits),
                     };
                     let id =
@@ -1630,17 +2033,44 @@ impl Writer<'_> {
                 0
             }
             Op::Discard => {
-                self.only_where(value, x[0], |writer| {
-                    writer.plain(op::DemoteToHelperInvocation, &[]);
-                });
+                if self.host.demote_to_helper {
+                    self.only_where(value, x[0], |writer| {
+                        writer.plain(op::DemoteToHelperInvocation, &[]);
+                    });
+                } else {
+                    // OpKill terminates the block, so always wrap it in a selection merge.
+                    let (kill, merge) = (self.id(), self.id());
+                    self.plain(op::SelectionMerge, &[merge, 0]);
+                    self.plain(op::BranchConditional, &[x[0], kill, merge]);
+                    self.start(kill);
+                    self.plain(op::Kill, &[]);
+                    self.start(merge);
+                }
                 0
             }
             Op::Shuffle => {
                 let (int, zero) = (self.int(), self.number(0));
                 self.when(value, x[2], int, zero, |writer| {
                     let group = writer.number(3);
-                    writer.on_ints(op::GroupNonUniformShuffle, &[group, x[0], x[1]])
+                    let lane = if writer.host.warp_size_potentially_larger_than_guest {
+                        let raw = writer.input(41, None);
+                        let mask = writer.number(!31_u32);
+                        let base = writer.on_ints(op::BitwiseAnd, &[raw, mask]);
+                        writer.on_ints(op::IAdd, &[x[1], base])
+                    } else {
+                        x[1]
+                    };
+                    writer.on_ints(op::GroupNonUniformShuffle, &[group, x[0], lane])
                 })
+            }
+            Op::Hmma { depth, f32_acc, word } => {
+                let key = (depth, f32_acc, program.arguments(value).to_vec());
+                let vec = match self.hmma_cache.take() {
+                    Some((last, vec)) if last == key => vec,
+                    _ => self.hmma(depth, f32_acc, &x),
+                };
+                self.hmma_cache = Some((key, vec));
+                self.on_ints(op::CompositeExtract, &[vec, word.into()])
             }
             _ => unreachable!("{what:?} was handled before"),
         }
@@ -1742,26 +2172,100 @@ impl Writer<'_> {
         self.start(merge);
     }
 
+    /// 32-lane warp ballot, partitioning Wave64 subgroups when needed.
+    fn warp_ballot(&mut self, pred: Id) -> Id {
+        let int = self.int();
+        let group = self.number(3);
+        let vector = self.global(op::TypeVector, &[int, 4]);
+        let bits = self.emit(op::GroupNonUniformBallot, vector, &[group, pred]);
+        if self.host.warp_size_potentially_larger_than_guest {
+            let raw = self.input(41, None);
+            let five = self.number(5);
+            let partition = self.on_ints(op::ShiftRightLogical, &[raw, five]);
+            self.on_ints(op::VectorExtractDynamic, &[bits, partition])
+        } else {
+            self.on_ints(op::CompositeExtract, &[bits, 0])
+        }
+    }
+
+    /// Applies `convert_depth_mode` and `quantize_frag_depth_d24` to a fragment depth value (as bits).
+    fn patch_frag_depth(&mut self, bits: Id) -> Id {
+        let convert = self.kinds.converts_depth && !self.host.native_ndc;
+        let quantize = self.kinds.quantizes_frag_depth_d24;
+        if !convert && !quantize {
+            return bits;
+        }
+        let float = self.float();
+        let mut depth = self.emit(op::Bitcast, float, &[bits]);
+        if convert {
+            let half = self.float_constant(0.5);
+            depth = self.library(float, 50, &[depth, half, half]);
+        }
+        if quantize {
+            // Exact port of Lichii emit_spirv_context_get_set.cpp::EmitSetFragDepth D24 quantization.
+            let zero_f = self.float_constant(0.0);
+            let one_f = self.float_constant(1.0);
+            let half_f = self.float_constant(0.5);
+            let max_unorm = self.float_constant(16_777_215.0);
+            let scale_24 = self.float_constant(16_777_216.0);
+            let max_v = self.library(float, 80, &[depth, zero_f]);
+            let clamped = self.library(float, 79, &[max_v, one_f]);
+            let prod = self.emit(op::FMul, float, &[clamped, max_unorm]);
+            let guess = self.library(float, 2, &[prod]);
+            let scaled = self.emit(op::FMul, float, &[clamped, scale_24]);
+            let residual = self.emit(op::FSub, float, &[scaled, guess]);
+            self.exact(residual);
+            let residual_up = self.emit(op::FSub, float, &[residual, half_f]);
+            self.exact(residual_up);
+            let residual_down = self.emit(op::FAdd, float, &[residual, half_f]);
+            self.exact(residual_down);
+            let up = self.on_truths(op::FOrdGreaterThan, &[residual_up, clamped]);
+            let down = self.on_truths(op::FOrdLessThan, &[residual_down, clamped]);
+            let neg_one = self.emit(op::FNegate, float, &[one_f]);
+            let down_step = self.emit(op::Select, float, &[down, neg_one, zero_f]);
+            let step = self.emit(op::Select, float, &[up, one_f, down_step]);
+            let rounded_num = self.emit(op::FAdd, float, &[guess, step]);
+            let rounded = self.emit(op::FDiv, float, &[rounded_num, max_unorm]);
+            let frag_z_bits = self.attribute(30, Op::Input(Input::Quad));
+            let frag_z = self.emit(op::Bitcast, float, &[frag_z_bits]);
+            let unchanged = self.on_truths(op::FOrdEqual, &[depth, frag_z]);
+            depth = self.emit(op::Select, float, &[unchanged, depth, rounded]);
+        }
+        self.on_ints(op::Bitcast, &[depth])
+    }
+
     /// A texture with its sampler, and the types of both and of the image alone.
     fn load_texture(&mut self, number: u16) -> (Id, Id) {
-        let Texture { bank, offset, kind, texel, depth } =
+        let Texture { bank, offset, kind, texel, depth, ms } =
             self.program.textures[usize::from(number)];
         let of = self.kind(texel);
         let dimension = match kind {
             TextureKind::D1 | TextureKind::D1Array => 0,
-            TextureKind::D2 | TextureKind::D2Array => 1,
+            TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect => 1,
             TextureKind::D3 => 2,
             TextureKind::Cube | TextureKind::CubeArray => 3,
-            TextureKind::Buffer => unreachable!("such a program is refused"),
+            TextureKind::Buffer => 5,
         };
-        let words = [of, dimension, depth.into(), kind.axes().1.into(), 0, 1, 0];
+        let words = [of, dimension, depth.into(), kind.axes().1.into(), ms.into(), 1, 0];
         let image = self.global(op::TypeImage, &words);
+        if kind == TextureKind::Buffer {
+            // Texel buffers are OpTypeImage (Dim=Buffer, Sampled=1), not OpTypeSampledImage.
+            let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
+                let (bank, offset) = (bank.into(), offset.into());
+                let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
+                let variable = self.bind(0, image, resource);
+                self.textures.insert(number, variable);
+                variable
+            });
+            let loaded = self.emit(op::Load, image, &[variable]);
+            return (loaded, image);
+        }
         let sampled = self.global(op::TypeSampledImage, &[image]);
         if self.host.bindless_bda {
             let (img_slot, samp_slot) =
                 self.bindless_texture_slots.get(&number).copied().unwrap_or_else(|| {
                     let (bank, offset) = (bank.into(), offset.into());
-                    let resource = Resource::Texture { bank, offset, count: 1, kind, depth };
+                    let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
                     let row = self.load_draw_row(resource);
                     std::mem::swap(&mut self.code, &mut self.early);
                     let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
@@ -1784,7 +2288,7 @@ impl Writer<'_> {
         }
         let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
             let (bank, offset) = (bank.into(), offset.into());
-            let resource = Resource::Texture { bank, offset, count: 1, kind, depth };
+            let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
             let variable = self.bind(0, sampled, resource);
             self.textures.insert(number, variable);
             variable
@@ -1796,7 +2300,10 @@ impl Writer<'_> {
     fn sample(&mut self, sample: Op, x: &[Id]) -> Id {
         const BIAS: u32 = 1;
         const LEVEL: u32 = 2;
+        const GRAD: u32 = 4;
         const OFFSETS: u32 = 8;
+        const CONST_OFFSETS: u32 = 16;
+        const SAMPLE_OP: u32 = 64;
         let Op::Sample { texture: number, how, component, offsets } = sample else {
             unreachable!("only samples come here");
         };
@@ -1807,18 +2314,33 @@ impl Writer<'_> {
         let (axes, is_array) = kind.axes();
         let (place, rest) = x.split_at(axes + usize::from(is_array));
         let mut rest = rest.iter().copied();
-        let is_texel = how == Sampling::Texel;
+        let is_texel = matches!(how, Sampling::Texel | Sampling::TexelSample);
         let mut parts = place.to_vec();
         let has_offsets = !is_texel || !self.rescale_texel(number, offsets, &mut parts);
+        let mut rect_sizes = [0_u32; 2];
         if !is_texel {
             for (at, part) in parts.iter_mut().enumerate() {
                 let code = if at < axes { op::Bitcast } else { op::ConvertUToF };
                 *part = self.emit(code, float, &[*part]);
             }
+            if kind == TextureKind::D2Rect {
+                // Unnormalized rectangle coordinates: divide by guest texture dimensions.
+                let first = self.number(0);
+                for (at, part) in (0..2_u8).zip(&mut parts[..2]) {
+                    let size = self.texture_size(number, at, first);
+                    let size = self.rescaled_size(number, at, size);
+                    let size = self.emit(op::ConvertUToF, float, &[size]);
+                    rect_sizes[usize::from(at)] = size;
+                    *part = self.emit(op::FDiv, float, &[*part, size]);
+                }
+            }
         }
         // Four texels at the middle of one begin with it. After Lichii, a 512th of a texel makes sure of that.
-        let is_flat = matches!(kind, TextureKind::D2 | TextureKind::D2Array);
-        if self.host.blurred_edges && is_flat && matches!(how, Sampling::Gather(_)) {
+        let is_flat = matches!(kind, TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect);
+        if self.host.blurred_edges
+            && is_flat
+            && matches!(how, Sampling::Gather(_) | Sampling::GatherPtp { .. })
+        {
             let first = self.number(0);
             for (at, part) in (0..).zip(&mut parts[..2]) {
                 let size = self.texture_size(number, at, first);
@@ -1837,12 +2359,60 @@ impl Writer<'_> {
         };
         let mut options = Vec::new();
         let mut mask = 0;
-        if matches!(how, Sampling::Bias | Sampling::Level | Sampling::Texel) {
+        if how == Sampling::Gradient {
+            mask |= GRAD;
+            let build_grad = |writer: &mut Self, raw: Vec<Id>| -> Id {
+                let mut grads: Vec<Id> =
+                    raw.into_iter().map(|g| writer.emit(op::Bitcast, float, &[g])).collect();
+                if kind == TextureKind::D2Rect {
+                    for (at, g) in grads.iter_mut().enumerate().take(2) {
+                        *g = writer.emit(op::FDiv, float, &[*g, rect_sizes[at]]);
+                    }
+                }
+                if let [one] = grads[..] {
+                    one
+                } else {
+                    let vec_ty = writer.global(op::TypeVector, &[float, grads.len() as u32]);
+                    writer.emit(op::CompositeConstruct, vec_ty, &grads)
+                }
+            };
+            let dpdx_raw: Vec<Id> = (0..axes).map(|_| rest.next().expect("dPdx")).collect();
+            let dpdy_raw: Vec<Id> = (0..axes).map(|_| rest.next().expect("dPdy")).collect();
+            options.push(build_grad(self, dpdx_raw));
+            options.push(build_grad(self, dpdy_raw));
+        } else if how == Sampling::TexelSample {
+            let sample_idx = rest.next().expect("sample index");
+            mask |= SAMPLE_OP;
+            options.push(sample_idx);
+        } else if matches!(how, Sampling::Bias | Sampling::Level | Sampling::Texel) {
             let level = rest.next().expect("a level");
-            mask |= if how == Sampling::Bias { BIAS } else { LEVEL };
-            options.push(if is_texel { level } else { self.emit(op::Bitcast, float, &[level]) });
+            if !(how == Sampling::Texel && kind == TextureKind::Buffer) {
+                mask |= if how == Sampling::Bias { BIAS } else { LEVEL };
+                options.push(if is_texel {
+                    level
+                } else {
+                    self.emit(op::Bitcast, float, &[level])
+                });
+            }
         }
-        if has_offsets && offsets != [0; 3] {
+        if let Sampling::GatherPtp { offsets: ptp, .. } = how {
+            mask |= CONST_OFFSETS;
+            let signed = self.kind(TexelKind::Sint);
+            let ivec2 = self.global(op::TypeVector, &[signed, 2]);
+            let four_u = self.number(4);
+            let arr_ty = self.global(op::TypeArray, &[ivec2, four_u]);
+            let taps: Vec<Id> = ptp
+                .iter()
+                .map(|&[dx, dy]| {
+                    let x_c = self.global(op::Constant, &[signed, i32::from(dx) as u32]);
+                    let y_c = self.global(op::Constant, &[signed, i32::from(dy) as u32]);
+                    self.global(op::ConstantComposite, &[ivec2, x_c, y_c])
+                })
+                .collect();
+            let ptp_const =
+                self.global(op::ConstantComposite, &[arr_ty, taps[0], taps[1], taps[2], taps[3]]);
+            options.push(ptp_const);
+        } else if has_offsets && offsets != [0; 3] {
             mask |= OFFSETS;
             let signed = self.kind(TexelKind::Sint);
             let numbers: Vec<Id> = offsets[..axes]
@@ -1867,13 +2437,26 @@ impl Writer<'_> {
             (Sampling::Automatic | Sampling::Bias, _) => {
                 (op::ImageSampleDrefImplicitLod, texture, reference)
             }
-            (Sampling::Level, None) => (op::ImageSampleExplicitLod, texture, None),
-            (Sampling::Level, _) => (op::ImageSampleDrefExplicitLod, texture, reference),
-            (Sampling::Texel, _) => (op::ImageFetch, self.emit(op::Image, image, &[texture]), None),
-            (Sampling::Gather(of), None) => {
+            (Sampling::Level | Sampling::Gradient, None) => {
+                (op::ImageSampleExplicitLod, texture, None)
+            }
+            (Sampling::Level | Sampling::Gradient, _) => {
+                (op::ImageSampleDrefExplicitLod, texture, reference)
+            }
+            (Sampling::Texel | Sampling::TexelSample, _) => {
+                let img = if kind == TextureKind::Buffer {
+                    texture
+                } else {
+                    self.emit(op::Image, image, &[texture])
+                };
+                (op::ImageFetch, img, None)
+            }
+            (Sampling::Gather(of) | Sampling::GatherPtp { component: of, .. }, None) => {
                 (op::ImageGather, texture, Some(self.number(of.into())))
             }
-            (Sampling::Gather(_), _) => (op::ImageDrefGather, texture, reference),
+            (Sampling::Gather(_) | Sampling::GatherPtp { .. }, _) => {
+                (op::ImageDrefGather, texture, reference)
+            }
         };
         let mut words = vec![texture, place];
         words.extend(more);
@@ -1882,7 +2465,7 @@ impl Writer<'_> {
             words.extend(options);
         }
         // A comparison gives one value, and all others four.
-        let is_one = depth && !matches!(how, Sampling::Gather(_));
+        let is_one = depth && !matches!(how, Sampling::Gather(_) | Sampling::GatherPtp { .. });
         let value = if is_one {
             self.emit(code, float, &words)
         } else {
@@ -1900,8 +2483,10 @@ impl Writer<'_> {
         let (axes, is_array) = kind.axes();
         let dimension = match kind {
             TextureKind::D1 | TextureKind::D1Array => 0,
-            TextureKind::D2 | TextureKind::D2Array => 1,
-            _ => 2,
+            TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect => 1,
+            TextureKind::D3 => 2,
+            TextureKind::Cube | TextureKind::CubeArray => 3,
+            TextureKind::Buffer => 5,
         };
         let blocks = &self.program.blocks;
         let uses = |wanted: fn(Op) -> Option<u16>| {
@@ -1980,8 +2565,32 @@ impl Writer<'_> {
         let scope = self.number(1);
         let pointer = self.pointer(11, of);
         let at = self.emit(op::ImageTexelPointer, pointer, &[variable, place, zero]);
-        let by = self.emit(op::Bitcast, of, &[x[x.len() - 2]]);
-        let old = self.emit(simple_atomic(atomic), of, &[at, scope, zero, by]);
+        let old = if atomic == Atomic::CompareExchange {
+            let value = self.emit(op::Bitcast, of, &[x[x.len() - 3]]);
+            let compare = self.emit(op::Bitcast, of, &[x[x.len() - 2]]);
+            self.emit(op::AtomicCompareExchange, of, &[at, scope, zero, zero, value, compare])
+        } else {
+            let code = simple_atomic(atomic);
+            let by = self.emit(op::Bitcast, of, &[x[x.len() - 2]]);
+            if code != 0 {
+                self.emit(code, of, &[at, scope, zero, by])
+            } else {
+                let by_u32 = x[x.len() - 2];
+                self.until_kept_typed(at, of, scope, |writer, old_val| {
+                    let old_u32 = if of == writer.int() {
+                        old_val
+                    } else {
+                        writer.on_ints(op::Bitcast, &[old_val])
+                    };
+                    let next_u32 = writer.changed(atomic, old_u32, by_u32);
+                    if of == writer.int() {
+                        next_u32
+                    } else {
+                        writer.emit(op::Bitcast, of, &[next_u32])
+                    }
+                })
+            }
+        };
         if of == self.int() { old } else { self.on_ints(op::Bitcast, &[old]) }
     }
 
@@ -2014,21 +2623,38 @@ impl Writer<'_> {
     }
 
     fn texture_size(&mut self, number: u16, place: u8, level: Id) -> Id {
-        let kind = self.program.textures[usize::from(number)].kind;
+        let Texture { kind, ms, .. } = self.program.textures[usize::from(number)];
         let int = self.int();
         let (texture, image) = self.load_texture(number);
-        let texture = self.emit(op::Image, image, &[texture]);
+        let texture = if kind == TextureKind::Buffer {
+            texture
+        } else {
+            self.emit(op::Image, image, &[texture])
+        };
         if place == 3 {
-            return self.emit(op::ImageQueryLevels, int, &[texture]);
+            return if ms || kind == TextureKind::Buffer {
+                self.number(1)
+            } else {
+                self.emit(op::ImageQueryLevels, int, &[texture])
+            };
         }
         let (axes, is_array) = kind.axes();
         let is_cube = matches!(kind, TextureKind::Cube | TextureKind::CubeArray);
         let count = axes - usize::from(is_cube) + usize::from(is_array);
+        let no_lod = ms || kind == TextureKind::Buffer;
         if count == 1 {
-            return self.emit(op::ImageQuerySizeLod, int, &[texture, level]);
+            return if no_lod {
+                self.emit(op::ImageQuerySize, int, &[texture])
+            } else {
+                self.emit(op::ImageQuerySizeLod, int, &[texture, level])
+            };
         }
         let several = self.global(op::TypeVector, &[int, count as u32]);
-        let size = self.emit(op::ImageQuerySizeLod, several, &[texture, level]);
+        let size = if no_lod {
+            self.emit(op::ImageQuerySize, several, &[texture])
+        } else {
+            self.emit(op::ImageQuerySizeLod, several, &[texture, level])
+        };
         self.emit(op::CompositeExtract, int, &[size, place.into()])
     }
 
@@ -2089,6 +2715,18 @@ impl Writer<'_> {
                     let of = self.kinds.attributes.get(&location).copied();
                     self.kind(of.unwrap_or(TexelKind::Float))
                 }
+                24 => {
+                    decorations.push((BUILT_IN, 7));
+                    int
+                }
+                25 => {
+                    decorations.push((BUILT_IN, 9));
+                    int
+                }
+                26 => {
+                    decorations.push((BUILT_IN, 10));
+                    int
+                }
                 28..=31 => {
                     decorations.push((BUILT_IN, 15));
                     self.global(op::TypeVector, &[float, 4])
@@ -2100,6 +2738,7 @@ impl Writer<'_> {
                 FIRST_INSTANCE | INSTANCE | 191 => {
                     let which = match place {
                         FIRST_INSTANCE => 4425,
+                        INSTANCE if self.host.vertex_instance_id => 6,
                         INSTANCE => 43,
                         _ => 42,
                     };
@@ -2112,6 +2751,9 @@ impl Writer<'_> {
                 }
             };
             let variable = self.interface(INPUT, kind, &decorations);
+            if self.stage == Stage::Fragment && matches!(place, 24..=26) {
+                put(&mut self.decorations, op::Decorate, &[variable, 14]);
+            }
             if let Op::Attribute { place: 32..160, between, centroid } = what
                 && self.stage == Stage::Fragment
             {
@@ -2142,7 +2784,7 @@ impl Writer<'_> {
             let (all, none) = (self.number(!0), self.number(0));
             return self.on_ints(op::Select, &[loaded, all, none]);
         }
-        if place == INSTANCE {
+        if place == INSTANCE && !self.host.vertex_instance_id {
             let first = self.attribute(FIRST_INSTANCE, what);
             return self.on_ints(op::ISub, &[loaded, first]);
         }
@@ -2162,7 +2804,11 @@ impl Writer<'_> {
         let key = match output {
             Output::Attribute(place @ 28..=31) => (0, u32::from(place - 28)),
             Output::Attribute(27) => (1, 0),
-            Output::Attribute(place) => (2, u32::from(place) - 32),
+            Output::Attribute(place @ 32..160) => (2, u32::from(place) - 32),
+            Output::Attribute(25) => (5, 0),
+            Output::Attribute(26) => (6, 0),
+            Output::Attribute(place @ 176..=183) => (7, u32::from(place - 176)),
+            Output::Attribute(place) => (2, u32::from(place).saturating_sub(32)),
             Output::Color(place) => (2, place.into()),
             Output::Depth => (3, 0),
             Output::Samples => (4, 0),
@@ -2189,9 +2835,15 @@ impl Writer<'_> {
                     }
                 }
                 3 => (float, vec![(11, 22)]),
-                _ => {
+                4 => {
                     let one = self.number(1);
                     (self.global(op::TypeArray, &[int, one]), vec![(11, 20)])
+                }
+                5 => (int, vec![(11, 9)]),
+                6 => (int, vec![(11, 10)]),
+                _ => {
+                    let eight = self.number(8);
+                    (self.global(op::TypeArray, &[float, eight]), vec![(11, 3)])
                 }
             };
             let start = match output {
@@ -2201,8 +2853,12 @@ impl Writer<'_> {
                     let [x, y, z, w] = parts;
                     Some(self.global(op::ConstantComposite, &[kind, x, y, z, w]))
                 }
-                Output::Attribute(32..) => {
+                Output::Attribute(32..160) => {
                     Some(self.global(op::Constant, &[float, unwritten(key.1 % 4)]))
+                }
+                Output::Attribute(176..=183) => {
+                    let z = self.global(op::Constant, &[float, 0]);
+                    Some(self.global(op::ConstantComposite, &[kind, z, z, z, z, z, z, z, z]))
                 }
                 Output::Attribute(27) => {
                     let size = self.kinds.point_size;
@@ -2217,12 +2873,28 @@ impl Writer<'_> {
             self.outputs.insert(name, (variable, kind));
             (variable, kind)
         });
-        if !matches!(key.0, 0 | 4) {
+        if !matches!(key.0, 0 | 4 | 7) {
             return (variable, kind);
         }
-        let part = if key.0 == 0 { float } else { int };
+        let part = if matches!(key.0, 0 | 7) { float } else { int };
         let (kind, at) = (self.pointer(OUTPUT, part), self.number(key.1));
         (self.emit(op::AccessChain, kind, &[variable, at]), part)
+    }
+
+    /// A boolean built-in input (`HelperInvocation`, etc.).
+    fn input_bool(&mut self, built_in: u32) -> Id {
+        let truth = self.truth();
+        let variable = if let Some(&variable) = self.inputs.get(&built_in) {
+            variable
+        } else {
+            let kind = self.pointer(INPUT, truth);
+            let variable = self.id();
+            put(&mut self.globals, op::Variable, &[kind, variable, INPUT]);
+            put(&mut self.decorations, op::Decorate, &[variable, 11, built_in]);
+            self.inputs.insert(built_in, variable);
+            variable
+        };
+        self.emit(op::Load, truth, &[variable])
     }
 
     /// An input, of three numbers where an axis is given.
@@ -2236,6 +2908,10 @@ impl Writer<'_> {
             let variable = self.id();
             put(&mut self.globals, op::Variable, &[kind, variable, INPUT]);
             put(&mut self.decorations, op::Decorate, &[variable, 11, built_in]);
+            if self.stage == Stage::Fragment && matches!(built_in, 18 | 41) {
+                // VUID-StandaloneSpirv-Flat-04744: integer Fragment inputs must be Flat.
+                put(&mut self.decorations, op::Decorate, &[variable, 14]);
+            }
             self.inputs.insert(built_in, variable);
             variable
         };
@@ -2504,14 +3180,10 @@ impl Writer<'_> {
             writer.read(at, true)
         };
         let is_by_address = self.is_by_address();
-        let is_static_only_bank =
-            u32::from(bank) < 32 && (self.dynamic_cb_banks & (1u32 << bank)) == 0;
-        if (known.is_some() && end <= WHOLE && self.host.bindless_bda && is_static_only_bank)
-            || ((end < WHOLE || most < WHOLE) && !is_by_address)
-        {
+        if (end < WHOLE || most < WHOLE) && !is_by_address {
             return read(self, row);
         }
-        let inside = if let Some(&words) = self.sizes_of.get(&variable) {
+        if let Some(&words) = self.sizes_of.get(&variable) {
             let at = if let Some(offset) = known {
                 self.number(offset / 4)
             } else {
@@ -2519,21 +3191,28 @@ impl Writer<'_> {
                 let at = self.on_ints(op::ShiftLeftLogical, &[row, two]);
                 self.on_ints(op::BitwiseOr, &[at, word])
             };
-            self.on_truths(op::ULessThan, &[at, words])
-        } else {
-            // Behind the largest buffer there is nothing, and the array has no such rows.
-            let rows = self.number(WHOLE / 16);
-            self.on_truths(op::ULessThan, &[row, rows])
-        };
+            let inside = self.on_truths(op::ULessThan, &[at, words]);
+            let (before, then, merge) = (self.label, self.id(), self.id());
+            self.plain(op::SelectionMerge, &[merge, 0]);
+            self.plain(op::BranchConditional, &[inside, then, merge]);
+            self.start(then);
+            let value = read(self, row);
+            self.branch(merge);
+            self.start(merge);
+            return self.emit(op::Phi, int, &[zero, before, value, then]);
+        }
+        // Behind the largest buffer there is nothing, and the array has no such rows.
+        let rows = self.number(WHOLE / 16);
+        let inside = self.on_truths(op::ULessThan, &[row, rows]);
         let row = self.on_ints(op::Select, &[inside, row, zero]);
         let value = read(self, row);
         self.on_ints(op::Select, &[inside, value, zero])
     }
 
-    /// The storage buffer that an access is in, the number of the word, and that of the byte in it.
-    fn part(&mut self, access: Value, low: Id, written: bool) -> [Id; 3] {
-        let address = self.program.arguments(access)[0];
-        let pointer @ (bank, offset) = self.pointers[&address];
+    /// The storage buffer for `pointer`, the word index, the byte offset within the word,
+    /// and whether the upper 32 bits match the base pointer (accounting for borrow from the low word).
+    fn part_for(&mut self, pointer: Pointer, low: Id, high: Id, written: bool) -> ([Id; 3], Id) {
+        let (bank, offset) = pointer;
         let int = self.int();
         let variable = if let Some(&variable) = self.buffers.get(&pointer) {
             variable
@@ -2551,32 +3230,153 @@ impl Writer<'_> {
                 *w |= written;
             }
         }
-        let [row, word] = [offset / 16, offset / 4 % 4].map(|x| self.number(x));
-        let base = self.load_constant(bank, row, word, (Some(offset), offset));
+        let [row, word_lo, word_hi] =
+            [offset / 16, offset / 4 % 4, (offset + 4) / 4 % 4].map(|x| self.number(x));
+        let base_lo = self.load_constant(bank, row, word_lo, (Some(offset), offset));
+        let base_hi = self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4));
         let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
-        let base = self.on_ints(op::BitwiseAnd, &[base, mask]);
-        let bytes = self.on_ints(op::ISub, &[low, base]);
+        let base_lo = self.on_ints(op::BitwiseAnd, &[base_lo, mask]);
+        let bytes = self.on_ints(op::ISub, &[low, base_lo]);
+        let borrow = self.on_truths(op::ULessThan, &[low, base_lo]);
+        let (zero, one) = (self.number(0), self.number(1));
+        let borrow_u32 = self.on_ints(op::Select, &[borrow, one, zero]);
+        let high_diff = self.on_ints(op::ISub, &[high, base_hi]);
+        let high_ok = self.on_truths(op::IEqual, &[high_diff, borrow_u32]);
         let (two, three) = (self.number(2), self.number(3));
         let word = self.on_ints(op::ShiftRightLogical, &[bytes, two]);
-        [variable, word, self.on_ints(op::BitwiseAnd, &[bytes, three])]
+        ([variable, word, self.on_ints(op::BitwiseAnd, &[bytes, three])], high_ok)
     }
 
-    /// The word of a storage buffer that an access is in, and the bits before the bytes that it means.
-    fn place(&mut self, access: Value, low: Id, written: bool) -> (Id, Id) {
-        let [variable, word, byte] = self.part(access, low, written);
-        let (int, eight, zero) = (self.int(), self.number(8), self.number(0));
-        let before = self.on_ints(op::IMul, &[byte, eight]);
-        let class = if self.is_by_address() { BY_ADDRESS } else { STORAGE };
-        let kind = self.pointer(class, int);
-        (self.emit(op::AccessChain, kind, &[variable, zero, word]), before)
+    /// Checks whether `word` is inside `buffer` (using `sizes_of` in BDA mode, or `OpArrayLength`
+    /// in SSBO mode when `exact_len` is true).
+    fn buffer_in_bounds(&mut self, buffer: Id, word: Id, high_ok: Id, exact_len: bool) -> Id {
+        if self.is_by_address() {
+            let end = self.sizes_of[&buffer];
+            let in_size = self.on_truths(op::ULessThan, &[word, end]);
+            self.on_truths(op::LogicalAnd, &[high_ok, in_size])
+        } else if exact_len {
+            let end = self.on_ints(op::ArrayLength, &[buffer, 0]);
+            let in_size = self.on_truths(op::ULessThan, &[word, end]);
+            self.on_truths(op::LogicalAnd, &[high_ok, in_size])
+        } else {
+            high_ok
+        }
     }
 
-    /// The same for each kind of memory.
-    fn word(&mut self, access: Value, space: Space, low: Id, written: bool) -> (Id, Id) {
-        let Some(class) = class(space) else { return self.place(access, low, written) };
+    /// Resolves bounds and global buffer addressing once before the conditional branch for a
+    /// single-pointer global access or any non-global access.
+    fn prepare_access(
+        &mut self,
+        access: Value,
+        space: Space,
+        low: Id,
+        high: Id,
+        when: Id,
+        written: bool,
+    ) -> (Id, Option<[Id; 3]>) {
+        if space != Space::Global {
+            let end = self.words_in(space).saturating_mul(4);
+            let address = self.program.arguments(access)[0];
+            if most(self.program, address, self.sizes.workgroup) < end {
+                return (when, None);
+            }
+            let end = self.number(end);
+            let inside = self.on_truths(op::ULessThan, &[low, end]);
+            return (self.on_truths(op::LogicalAnd, &[inside, when]), None);
+        }
+        let address = self.program.arguments(access)[0];
+        let pointer = self.pointers[&address][0];
+        let (parts @ [buffer, word, _], high_ok) = self.part_for(pointer, low, high, written);
+        let inside = self.buffer_in_bounds(buffer, word, high_ok, false);
+        (self.on_truths(op::LogicalAnd, &[inside, when]), Some(parts))
+    }
+
+    /// Recursive helper for `route_global` producing strictly nested `SelectionMerge` blocks.
+    fn route_step(
+        &mut self,
+        routes: &[Pointer],
+        address: [Id; 2],
+        written: bool,
+        has_result: bool,
+        body: &mut impl FnMut(&mut Self, [Id; 3]) -> Id,
+    ) -> Id {
+        let Some((&pointer, rest)) = routes.split_first() else {
+            return if has_result { self.number(0) } else { 0 };
+        };
+        let (int, zero) = (self.int(), self.number(0));
+        let (parts @ [buffer, word, _], high_ok) =
+            self.part_for(pointer, address[0], address[1], written);
+        let in_bounds = self.buffer_in_bounds(buffer, word, high_ok, true);
+        let (before, hit, merge) = (self.label, self.id(), self.id());
+        if rest.is_empty() {
+            self.plain(op::SelectionMerge, &[merge, 0]);
+            self.plain(op::BranchConditional, &[in_bounds, hit, merge]);
+            self.start(hit);
+            let hit_val = body(self, parts);
+            let hit_end = self.label;
+            self.branch(merge);
+            self.start(merge);
+            return if has_result {
+                self.emit(op::Phi, int, &[zero, before, hit_val, hit_end])
+            } else {
+                0
+            };
+        }
+        let miss = self.id();
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[in_bounds, hit, miss]);
+        self.start(hit);
+        let hit_val = body(self, parts);
+        let hit_end = self.label;
+        self.branch(merge);
+        self.start(miss);
+        let miss_val = self.route_step(rest, address, written, has_result, body);
+        let miss_end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        if has_result {
+            self.emit(op::Phi, int, &[hit_val, hit_end, miss_val, miss_end])
+        } else {
+            0
+        }
+    }
+
+    /// Runs `body` against the first matching storage buffer in `routes` (multi-pointer `Select`/`Phi`).
+    fn route_global(
+        &mut self,
+        routes: &[Pointer],
+        address: [Id; 2],
+        when: Id,
+        written: bool,
+        has_result: bool,
+        mut body: impl FnMut(&mut Self, [Id; 3]) -> Id,
+    ) -> Id {
+        let (int, zero) = (self.int(), self.number(0));
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        let result = self.route_step(routes, address, written, has_result, &mut body);
+        let end = self.label;
+        self.branch(merge);
+        self.start(merge);
+        if has_result { self.emit(op::Phi, int, &[zero, before, result, end]) } else { 0 }
+    }
+
+    /// The word pointer and bit shift for a memory access, reusing precomputed global `parts`.
+    fn word_at(&mut self, space: Space, low: Id, global: Option<[Id; 3]>) -> (Id, Id) {
         let int = self.int();
+        let eight = self.number(8);
+        if let Some([variable, word, byte]) = global {
+            let zero = self.number(0);
+            let before = self.on_ints(op::IMul, &[byte, eight]);
+            let class = if self.is_by_address() { BY_ADDRESS } else { STORAGE };
+            let kind = self.pointer(class, int);
+            return (self.emit(op::AccessChain, kind, &[variable, zero, word]), before);
+        }
+        let class = class(space).expect("non-global space has a storage class");
         let variable = self.region(space);
-        let (two, three, eight) = (self.number(2), self.number(3), self.number(8));
+        let (two, three) = (self.number(2), self.number(3));
         let word = self.on_ints(op::ShiftRightLogical, &[low, two]);
         let byte = self.on_ints(op::BitwiseAnd, &[low, three]);
         let before = self.on_ints(op::IMul, &[byte, eight]);
@@ -2609,35 +3409,15 @@ impl Writer<'_> {
         bytes.div_ceil(4).max(1)
     }
 
-    /// Whether an access happens. Behind the end of memory nothing does. For storage buffers the host sees to that, but not when
-    /// they are read by address.
-    fn reaches(&mut self, access: Value, space: Space, low: Id, when: Id) -> Id {
-        let inside = if space != Space::Global {
-            let end = self.words_in(space).saturating_mul(4);
-            let address = self.program.arguments(access)[0];
-            if most(self.program, address, self.sizes.workgroup) < end {
-                return when;
-            }
-            let end = self.number(end);
-            self.on_truths(op::ULessThan, &[low, end])
-        } else if self.is_by_address() {
-            let [buffer, word, _] = self.part(access, low, false);
-            let end = self.sizes_of[&buffer];
-            self.on_truths(op::ULessThan, &[word, end])
-        } else {
-            return when;
-        };
-        self.on_truths(op::LogicalAnd, &[inside, when])
-    }
-
-    fn load(&mut self, value: Value, space: Space, bytes: u8, signed: bool, x: &[Id]) -> Id {
-        let (int, zero) = (self.int(), self.number(0));
-        let when = self.reaches(value, space, x[0], x[2]);
-        let (before, then, merge) = (self.label, self.id(), self.id());
-        self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[when, then, merge]);
-        self.start(then);
-        let (at, by) = self.word(value, space, x[0], false);
+    fn load_body(
+        &mut self,
+        space: Space,
+        bytes: u8,
+        signed: bool,
+        low: Id,
+        global: Option<[Id; 3]>,
+    ) -> Id {
+        let (at, by) = self.word_at(space, low, global);
         let mut loaded = self.read(at, space == Space::Global);
         if bytes < 4 {
             let rest = self.number(32 - 8 * u32::from(bytes));
@@ -2646,25 +3426,45 @@ impl Writer<'_> {
             let code = if signed { op::ShiftRightArithmetic } else { op::ShiftRightLogical };
             loaded = self.on_ints(code, &[loaded, rest]);
         }
+        loaded
+    }
+
+    fn load(&mut self, value: Value, space: Space, bytes: u8, signed: bool, x: &[Id]) -> Id {
+        if space == Space::Global {
+            let address = self.program.arguments(value)[0];
+            if self.pointers[&address].len() > 1 {
+                let routes = self.pointers[&address].clone();
+                return self.route_global(
+                    &routes,
+                    [x[0], x[1]],
+                    x[2],
+                    false,
+                    true,
+                    |writer, parts| writer.load_body(space, bytes, signed, x[0], Some(parts)),
+                );
+            }
+        }
+        let (int, zero) = (self.int(), self.number(0));
+        let (when, global) = self.prepare_access(value, space, x[0], x[1], x[2], false);
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        let loaded = self.load_body(space, bytes, signed, x[0], global);
         self.branch(merge);
         self.start(merge);
         self.emit(op::Phi, int, &[zero, before, loaded, then])
     }
 
-    fn store(&mut self, value: Value, space: Space, bytes: u8, x: &[Id]) -> Id {
-        let when = self.reaches(value, space, x[0], x[2]);
-        let (then, merge) = (self.id(), self.id());
-        self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[when, then, merge]);
-        self.start(then);
-        let (at, by) = self.word(value, space, x[0], true);
+    fn store_body(&mut self, space: Space, bytes: u8, low: Id, val: Id, global: Option<[Id; 3]>) {
+        let (at, by) = self.word_at(space, low, global);
         if bytes == 4 && space == Space::Global && self.is_by_address() {
-            self.plain(op::Store, &[at, x[3], 2, 4]);
+            self.plain(op::Store, &[at, val, 2, 4]);
         } else if bytes == 4 {
-            self.plain(op::Store, &[at, x[3]]);
+            self.plain(op::Store, &[at, val]);
         } else {
             let mask = self.number((1 << (8 * u32::from(bytes))) - 1);
-            let bits = self.on_ints(op::BitwiseAnd, &[x[3], mask]);
+            let bits = self.on_ints(op::BitwiseAnd, &[val, mask]);
             let bits = self.on_ints(op::ShiftLeftLogical, &[bits, by]);
             let hole = self.on_ints(op::ShiftLeftLogical, &[mask, by]);
             let hole = self.on_ints(op::Not, &[hole]);
@@ -2675,12 +3475,40 @@ impl Writer<'_> {
                 let new = self.on_ints(op::BitwiseOr, &[old, bits]);
                 self.plain(op::Store, &[at, new]);
             } else {
-                // Another invocation can write the word's other bytes at the same time, so each step leaves them alone.
-                let (scope, relaxed) = (self.scope(space), self.number(0));
-                self.on_ints(op::AtomicAnd, &[at, scope, relaxed, hole]);
-                self.on_ints(op::AtomicOr, &[at, scope, relaxed, bits]);
+                // Single CAS commit so concurrent readers never observe a transient zeroed sub-word.
+                let scope = self.scope(space);
+                self.until_kept(at, scope, |writer, old| {
+                    let kept = writer.on_ints(op::BitwiseAnd, &[old, hole]);
+                    writer.on_ints(op::BitwiseOr, &[kept, bits])
+                });
             }
         }
+    }
+
+    fn store(&mut self, value: Value, space: Space, bytes: u8, x: &[Id]) -> Id {
+        if space == Space::Global {
+            let address = self.program.arguments(value)[0];
+            if self.pointers[&address].len() > 1 {
+                let routes = self.pointers[&address].clone();
+                return self.route_global(
+                    &routes,
+                    [x[0], x[1]],
+                    x[2],
+                    true,
+                    false,
+                    |writer, parts| {
+                        writer.store_body(space, bytes, x[0], x[3], Some(parts));
+                        0
+                    },
+                );
+            }
+        }
+        let (when, global) = self.prepare_access(value, space, x[0], x[1], x[2], true);
+        let (then, merge) = (self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        self.store_body(space, bytes, x[0], x[3], global);
         self.branch(merge);
         self.start(merge);
         0
@@ -2691,23 +3519,48 @@ impl Writer<'_> {
         self.number(if space == Space::Shared { 2 } else { 1 })
     }
 
-    fn atomic(&mut self, value: Value, space: Space, atomic: Atomic, x: &[Id]) -> Id {
-        let (int, zero) = (self.int(), self.number(0));
-        let when = self.reaches(value, space, x[0], x[2]);
-        let (before, then, merge) = (self.label, self.id(), self.id());
-        self.plain(op::SelectionMerge, &[merge, 0]);
-        self.plain(op::BranchConditional, &[when, then, merge]);
-        self.start(then);
-        let (at, _) = self.word(value, space, x[0], true);
+    fn atomic_body(
+        &mut self,
+        space: Space,
+        atomic: Atomic,
+        x: &[Id],
+        global: Option<[Id; 3]>,
+    ) -> Id {
+        let zero = self.number(0);
+        let (at, _) = self.word_at(space, x[0], global);
         let scope = self.scope(space);
         let code = simple_atomic(atomic);
-        let old = if code != 0 {
+        if code != 0 {
             self.on_ints(code, &[at, scope, zero, x[3]])
         } else if atomic == Atomic::CompareExchange {
             self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, x[3], x[4]])
         } else {
             self.until_kept(at, scope, |writer, old| writer.changed(atomic, old, x[3]))
-        };
+        }
+    }
+
+    fn atomic(&mut self, value: Value, space: Space, atomic: Atomic, x: &[Id]) -> Id {
+        if space == Space::Global {
+            let address = self.program.arguments(value)[0];
+            if self.pointers[&address].len() > 1 {
+                let routes = self.pointers[&address].clone();
+                return self.route_global(
+                    &routes,
+                    [x[0], x[1]],
+                    x[2],
+                    true,
+                    true,
+                    |writer, parts| writer.atomic_body(space, atomic, x, Some(parts)),
+                );
+            }
+        }
+        let (int, zero) = (self.int(), self.number(0));
+        let (when, global) = self.prepare_access(value, space, x[0], x[1], x[2], true);
+        let (before, then, merge) = (self.label, self.id(), self.id());
+        self.plain(op::SelectionMerge, &[merge, 0]);
+        self.plain(op::BranchConditional, &[when, then, merge]);
+        self.start(then);
+        let old = self.atomic_body(space, atomic, x, global);
         let end = self.label;
         self.branch(merge);
         self.start(merge);
@@ -2741,16 +3594,37 @@ impl Writer<'_> {
 
     /// Tries until nobody else has changed the word in between. Gives what was there before.
     fn until_kept(&mut self, at: Id, scope: Id, new: impl FnOnce(&mut Self, Id) -> Id) -> Id {
+        let int = self.int();
+        self.until_kept_typed(at, int, scope, new)
+    }
+
+    /// Typed CAS loop that reuses the previous `OpAtomicCompareExchange` return value via `OpPhi`
+    /// instead of re-loading inside the loop (prevents infinite spin on stale loads on AMD).
+    fn until_kept_typed(
+        &mut self,
+        at: Id,
+        ty: Id,
+        scope: Id,
+        new: impl FnOnce(&mut Self, Id) -> Id,
+    ) -> Id {
         let zero = self.number(0);
+        let initial = self.emit(op::AtomicLoad, ty, &[at, scope, zero]);
+        let before = self.label;
         let [head, inside, again, merge] = [(); 4].map(|()| self.id());
         self.branch(head);
         self.start(head);
+        let old = self.id();
+        let found = self.id();
+        put(&mut self.code, op::Phi, &[ty, old, initial, before, found, again]);
         self.plain(op::LoopMerge, &[merge, again, 0]);
         self.branch(inside);
         self.start(inside);
-        let old = self.on_ints(op::AtomicLoad, &[at, scope, zero]);
-        let new = new(self, old);
-        let found = self.on_ints(op::AtomicCompareExchange, &[at, scope, zero, zero, new, old]);
+        let next = new(self, old);
+        put(
+            &mut self.code,
+            op::AtomicCompareExchange,
+            &[ty, found, at, scope, zero, zero, next, old],
+        );
         let kept = self.on_truths(op::IEqual, &[found, old]);
         self.branch(again);
         self.start(again);

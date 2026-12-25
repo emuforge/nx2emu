@@ -45,6 +45,7 @@ pub enum TextureKind {
     D1Array,
     D2,
     D2Array,
+    D2Rect,
     D3,
     Cube,
     CubeArray,
@@ -57,7 +58,7 @@ impl TextureKind {
         match self {
             Self::D1 | Self::Buffer => (1, false),
             Self::D1Array => (1, true),
-            Self::D2 => (2, false),
+            Self::D2 | Self::D2Rect => (2, false),
             Self::D2Array => (2, true),
             Self::D3 | Self::Cube => (3, false),
             Self::CubeArray => (3, true),
@@ -115,6 +116,11 @@ pub trait Environment {
     }
     /// Whether the 8 bytes at this place of a constant buffer are a graphics address that is mapped.
     fn is_pointer(&mut self, bank: u32, offset: u32) -> bool;
+    /// Whether the 8 bytes at this place of a constant buffer are currently null and should be bound as a
+    /// fallback storage buffer when no mapped pointer reaches a global access.
+    fn is_null_pointer(&mut self, _bank: u32, _offset: u32) -> bool {
+        false
+    }
     /// The workgroup's size and the bytes of shared and of local memory, for compute.
     fn compute(&self) -> ComputeSizes;
     /// The mesh registers: SET_MESH_SHADER_A, SET_MESH_SHADER_B and SET_MESH_INIT_SHADER.
@@ -186,6 +192,15 @@ pub trait Environment {
     fn blit_constants(&mut self) -> Option<u8> {
         None
     }
+    /// Whether the pipeline uses OpenGL `[-1, 1]` NDC depth that must be converted to `[0, 1]`
+    /// when the host lacks `VK_EXT_depth_clip_control`.
+    fn converts_depth(&self) -> bool {
+        false
+    }
+    /// For a pixel program: whether written `FragDepth` should be quantized to 24-bit UNORM.
+    fn quantizes_frag_depth_d24(&self) -> bool {
+        false
+    }
 }
 
 /// Sizes that a compute launch sets.
@@ -246,6 +261,14 @@ pub struct HostProfile {
     pub rescaling: Option<Rescaling>,
     /// Where the push constants of [`Rescaling`] and of the render area begin, in bytes.
     pub push_constants_at: u32,
+    /// Host supports `SPV_EXT_demote_to_helper_invocation`. When false, `KILL` emits `OpKill`.
+    pub demote_to_helper: bool,
+    /// Host supports OpenGL-style `BuiltIn::InstanceId` directly instead of `InstanceIndex - BaseInstance`.
+    pub vertex_instance_id: bool,
+    /// Host supports native OpenGL `[-1, 1]` NDC via `VK_EXT_depth_clip_control` (no shader conversion needed).
+    pub native_ndc: bool,
+    /// Host subgroup size may exceed 32 lanes (e.g. AMD Wave64), requiring 32-lane warp partitioning.
+    pub warp_size_potentially_larger_than_guest: bool,
 }
 
 /// A resource that a translated program uses, in the order of its binding numbers.
@@ -280,6 +303,8 @@ pub enum Resource {
         kind: TextureKind,
         /// Whether it is compared with a depth.
         depth: bool,
+        /// Whether it is multisampled (`TLD.MS`).
+        ms: bool,
     },
     /// Images that are read or written without a sampler.
     Image {
@@ -326,6 +351,12 @@ pub struct Translation {
     pub reads_render_area: bool,
     /// Blocks that run in a loop with a switch, as their control flow has no structure. 0 when it has one.
     pub unstructured_blocks: u32,
+    /// Whether the program requires coherent global memory (fences or strong-ordered global accesses).
+    pub coherent_global: bool,
+    /// Whether the program requires coherent image memory (fences or strong-ordered image accesses).
+    pub coherent_image: bool,
+    /// Whether the program uses native `SPV_KHR_cooperative_matrix`.
+    pub uses_cooperative_matrix: bool,
 }
 
 /// Why a program cannot be translated.
@@ -363,6 +394,73 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// A lifted and pointer-resolved program, ready to be summarized or emitted to SPIR-V for any
+/// pipeline state without re-decoding or re-lifting the guest bytecode.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    stage: Stage,
+    program: ir::Program,
+    pointers: std::collections::BTreeMap<ir::Value, Vec<pointers::Pointer>>,
+    layout: spirv::Layout,
+    sizes: ComputeSizes,
+}
+
+impl Prepared {
+    /// Emits SPIR-V for this prepared program under the given pipeline environment and host profile.
+    pub fn emit(
+        &self,
+        set: u32,
+        environment: &mut dyn Environment,
+        host: &HostProfile,
+    ) -> Result<Translation, Error> {
+        let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
+        spirv::write(
+            &self.program,
+            &self.pointers,
+            self.stage,
+            set,
+            &kinds,
+            (self.sizes, self.layout.clone()),
+            host,
+        )
+    }
+
+    /// Computes metadata (`resources`, `inputs`, `outputs`, `needs_subgroup32`, etc.) without
+    /// emitting SPIR-V words, for shader discovery (`translate_program`).
+    pub fn summary(
+        &self,
+        environment: &mut dyn Environment,
+        host: &HostProfile,
+    ) -> Result<Translation, Error> {
+        let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
+        spirv::summarize(
+            &self.program,
+            &self.pointers,
+            self.stage,
+            &kinds,
+            (self.sizes, self.layout.clone()),
+            host,
+        )
+    }
+}
+
+/// Lifts a program and resolves its global memory pointers once.
+pub fn prepare(
+    stage: Stage,
+    environment: &mut dyn Environment,
+    host: &HostProfile,
+) -> Result<Prepared, Error> {
+    if matches!(stage, Stage::TessellationControl | Stage::TessellationEvaluation | Stage::Geometry)
+    {
+        return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
+    }
+    let program = lift::lift(stage, environment, host.exact_floats)?;
+    let pointers = pointers::find(&program, environment)?;
+    let layout = spirv::Layout::of(stage, environment)?;
+    let sizes = environment.compute();
+    Ok(Prepared { stage, program, pointers, layout, sizes })
+}
+
 /// Translates a program. All its bindings are in the descriptor set `set`, so each stage of a pipeline needs its own.
 pub fn translate(
     stage: Stage,
@@ -370,14 +468,5 @@ pub fn translate(
     environment: &mut dyn Environment,
     host: &HostProfile,
 ) -> Result<Translation, Error> {
-    if matches!(stage, Stage::TessellationControl | Stage::TessellationEvaluation | Stage::Geometry)
-    {
-        return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
-    }
-    let program = lift::lift(stage, environment, host.exact_floats)?;
-    let pointers = pointers::find(&program, environment)?;
-    let kinds = spirv::Kinds::of(stage, &program, environment);
-    let layout = spirv::Layout::of(stage, environment)?;
-    let sizes = environment.compute();
-    spirv::write(&program, &pointers, stage, set, &kinds, (sizes, layout), host)
+    prepare(stage, environment, host)?.emit(set, environment, host)
 }
