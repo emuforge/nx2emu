@@ -9,11 +9,12 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ash::vk;
+use nx2_gpu::nx2::Semaphores;
 
 use self::vk_wait_stall::WaitStall;
 use crate::vulkan_common::vulkan_device::{Device, settings};
@@ -164,6 +165,8 @@ struct Shared {
     /// `gpu_tick.wait` and `gpu_tick.notify_one`, which atomics do not have here.
     tick_mutex: Mutex<()>,
     tick_cv: Condvar,
+    /// `Nx2PendingWake`: wakes `Front` immediately when `gpu_tick` advances past a pending copy tick.
+    semaphores: OnceLock<Arc<Semaphores>>,
     /// `std::stop_token` of both threads.
     stop: AtomicBool,
 }
@@ -216,6 +219,7 @@ impl MasterSemaphore {
                 free_queue: Mutex::default(),
                 tick_mutex: Mutex::new(()),
                 tick_cv: Condvar::new(),
+                semaphores: OnceLock::new(),
                 stop: AtomicBool::new(false),
             }),
             current_tick: Aligned(AtomicU64::new(1)),
@@ -285,6 +289,12 @@ impl MasterSemaphore {
         this
     }
 
+    /// Registers the front-end `Semaphores` so GPU tick advances wake waiting command-list reads
+    /// immediately (`Semaphores::on_gpu_tick`).
+    pub fn set_semaphores(&self, semaphores: Arc<Semaphores>) {
+        let _ = self.shared.semaphores.set(semaphores);
+    }
+
     /// Returns the current logical tick.
     #[must_use]
     pub fn current_tick(&self) -> u64 {
@@ -334,6 +344,9 @@ impl MasterSemaphore {
                 .compare_exchange_weak(this_tick, counter, Ordering::Release, Ordering::Relaxed)
                 .is_ok()
             {
+                if let Some(semaphores) = self.shared.semaphores.get() {
+                    semaphores.on_gpu_tick(counter);
+                }
                 return;
             }
         }
@@ -693,6 +706,9 @@ impl MasterSemaphore {
                 shared.gpu_tick.0.store(host_tick, Ordering::Release);
             }
             shared.tick_cv.notify_all();
+            if let Some(semaphores) = shared.semaphores.get() {
+                semaphores.on_gpu_tick(host_tick);
+            }
         }
     }
 

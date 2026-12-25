@@ -219,11 +219,16 @@ impl BufferCache {
     /// Whether `tick_frame` must run on this frame (high memory, pending downloads/deaths).
     #[must_use]
     pub fn needs_full_frame_tick(&self) -> bool {
-        self.has_channel() && (self.buffer_bytes >= 1 << 30 || self.frame_tick % 600 == 0)
+        self.has_channel()
+            && (self.buffer_bytes >= 1 << 30
+                || self.frame_tick % 600 == 0
+                || !self.async_buffers_death_ring.is_empty()
+                || !self.read_downloads.is_empty())
     }
 
-    /// Lightweight per-frame tick: updates per-frame tracking state without freeing buffers.
-    pub fn tick_frame_light(&mut self, runtime: &mut Runtime<'_>) {
+    /// Lightweight per-frame tick: updates pure `GPUBack` per-frame tracking state without
+    /// touching `scheduler`, `staging_pool`, or freeing host buffers.
+    pub fn tick_frame_light(&mut self) {
         if !self.has_channel() {
             return;
         }
@@ -231,10 +236,6 @@ impl BufferCache {
         self.reset_native_uniform_upload_history();
         self.advance_uniform_history();
         self.frame_tick += 1;
-        self.write_completed_read_downloads(runtime);
-        for mut buffer in std::mem::take(&mut self.async_buffers_death_ring) {
-            runtime.free_deferred_staging_buffer(&mut buffer);
-        }
     }
 
     pub fn unmap_gpu_memory(&mut self, as_id: usize, gpu_addr: GPUVAddr, size: usize) {

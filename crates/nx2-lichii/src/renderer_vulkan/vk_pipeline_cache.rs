@@ -3868,7 +3868,7 @@ impl PipelineCache {
     /// Call once per presented frame. Moves graphics pipelines unused for a while out of the cache and
     /// destroys the ones moved out before once the GPU is done with them. allow_evict is false for
     /// frames presented by GPURender while the GPU thread may use this cache.
-    pub fn tick_frame(&mut self, scheduler: &mut Scheduler, allow_evict: bool) {
+    pub fn tick_frame(&mut self, scheduler: &Scheduler, allow_evict: bool) {
         self.frame_count += 1;
         self.native_wait_budget_us = settings::NATIVE_PIPELINE_WAIT_MS * 1000;
         if self.shared.fragment_library_workers.is_some() {

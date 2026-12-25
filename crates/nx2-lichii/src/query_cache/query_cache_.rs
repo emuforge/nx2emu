@@ -457,6 +457,95 @@ impl QueryCacheBase {
         }
     }
 
+    /// Executes a posted query or fence report strictly on `"GPURender"` without touching
+    /// `BufferCache` or `Maxwell3D` (`PostedOp::QueryReport` / `PostedOp::FenceReport` /
+    /// `PostedOp::PayloadWrite`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn counter_report_posted(
+        rasterizer: &mut RasterizerVulkan,
+        addr: GPUVAddr,
+        cpu_addr: DAddr,
+        asid: usize,
+        counter_type: QueryType,
+        flags: QueryPropertiesFlags,
+        payload: u32,
+        subreport: u32,
+        skip_buffer_sync: bool,
+    ) {
+        let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
+        let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
+        let mirrored = flags.has(QueryPropertiesFlags::Nx2Mirror);
+        let streamer_id = counter_type.0 as usize;
+        let sync_timestamp;
+        let report_timestamp;
+        let query_location;
+        {
+            let (_, runtime, mut context) = rasterizer.query_parts_render(None);
+            sync_timestamp = has_timestamp
+                && !mirrored
+                && !is_fence
+                && (counter_type == QueryType::ZPassPixelCount64
+                    || counter_type == QueryType::Payload);
+            let new_query_id = runtime
+                .with_streamer_interface(counter_type, |streamer, _| {
+                    let new_query_id = streamer.write_counter(
+                        &mut context,
+                        cpu_addr,
+                        has_timestamp,
+                        payload,
+                        Some(subreport),
+                    );
+                    if is_fence && let Some(query) = streamer.get_query(new_query_id) {
+                        query.flags |= QueryFlagBits::IS_FENCE;
+                    }
+                    if skip_buffer_sync {
+                        streamer.forget_pending_sync(new_query_id);
+                    }
+                    new_query_id
+                })
+                .expect("posted query counter has a streamer");
+            report_timestamp = if sync_timestamp { context.gpu.get_ticks() } else { 0 };
+            query_location = QueryLocation::new(streamer_id, new_query_id);
+        }
+        let report_size = if has_timestamp { 16 } else { 4 };
+        let report_op = ReportOp {
+            timestamp: report_timestamp,
+            addr,
+            location: query_location,
+            asid: asid as u32,
+            counter_type,
+            mirrored,
+            wide: has_timestamp,
+            noted: false,
+            timestamp_captured: sync_timestamp,
+        };
+        let operation: Operation =
+            Box::new(move |rasterizer: &mut RasterizerVulkan| run_report(rasterizer, report_op));
+        if is_fence {
+            G_SIGNALING_QUERY_REPORT_FENCE.set(true);
+            crate::fence_manager::FenceManager::signal_fence(rasterizer, operation);
+            G_SIGNALING_QUERY_REPORT_FENCE.set(false);
+        } else {
+            rasterizer.fence_manager.sync_operation(operation);
+        }
+        let (cont_addr, base) = gen_caching_indexing(cpu_addr);
+        let (cache, runtime, _) = rasterizer.query_parts_render(None);
+        cache.page_filter.mark(cpu_addr, 16);
+        if cache.has_pending_timestamps() {
+            cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
+        }
+        if sync_timestamp && !skip_buffer_sync {
+            cache.pending_timestamps.entry(cpu_addr).or_insert(report_timestamp);
+        }
+        let sub_container = cache.cached_queries.entry(cont_addr).or_default();
+        cache.active_page_filter.set_page(cont_addr);
+        if let Some(old) = sub_container.insert(base, query_location) {
+            Self::obtain_query(runtime, old, |old_query| {
+                old_query.flags |= QueryFlagBits::IS_REWRITTEN;
+            });
+        }
+    }
+
     /// Whether a release's timestamp is synced to the host at the next NotifyWFI.
     #[must_use]
     pub fn defers_timestamp(has_timestamp: bool, mirrored: bool) -> bool {
@@ -684,8 +773,7 @@ impl QueryCacheBase {
         });
         self.flushes_pending.push_back(mask);
         context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            let (cache, runtime, _) = rasterizer.query_parts(None);
-            cache.unregister_pending(runtime);
+            rasterizer.query_cache.unregister_pending(&mut rasterizer.query_cache_runtime);
         }));
         let mut ran_mask = !mask;
         while mask != 0 {
@@ -830,7 +918,11 @@ fn finish_reads(context: &mut QueryContext<'_>, address: DAddr, size: u64) {
 
 /// The body of the operation in `QueryCacheBase::CounterReport`.
 fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
-    let (cache, runtime, mut context) = rasterizer.query_parts(None);
+    let (cache, runtime, mut context) = if rasterizer.is_posted_fence_playing() {
+        rasterizer.query_parts_render(None)
+    } else {
+        rasterizer.query_parts(None)
+    };
     let Some(mut query_base) = QueryCacheBase::obtain_query(runtime, op.location, |query| *query)
     else {
         unreachable!("query_cache.h: a report without its query");
@@ -866,7 +958,9 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
             },
         );
         let wide = query_base.flags.has(QueryFlagBits::HAS_TIMESTAMP);
-        finish_reads(&mut context, op_cpu_addr, if wide { 16 } else { 4 });
+        if context.buffer_cache.is_some() {
+            finish_reads(&mut context, op_cpu_addr, if wide { 16 } else { 4 });
+        }
         let semaphores = context.gpu.semaphores();
         if context.device_memory.get_pointer(op_cpu_addr).is_none() {
             // Unmapped since the report: nothing to write.

@@ -644,8 +644,7 @@ impl SamplesStreamer {
         self.segments.lock().samples.pause_counter(context.scheduler);
         self.abandon_current_query();
         context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            let (_, runtime, _) = rasterizer.query_parts(None);
-            let state = &mut runtime.sample_streamer.base.state;
+            let state = &mut rasterizer.query_cache_runtime.sample_streamer.base.state;
             state.amend_value = 0;
             state.accumulation_value = 0;
         }));
@@ -767,8 +766,7 @@ impl SamplesStreamer {
         let index = self.build_query_of_current(context.scheduler, new_query);
         self.pending_flush_queries.push(index);
         context.uncommitted_operations.push(Box::new(move |rasterizer: &mut RasterizerVulkan| {
-            let (_, runtime, _) = rasterizer.query_parts(None);
-            let streamer = &mut runtime.sample_streamer;
+            let streamer = &mut rasterizer.query_cache_runtime.sample_streamer;
             let amend_value = streamer.get_amend_value();
             let query = &mut streamer.base.slot_queries[index];
             query.value = query.value.wrapping_add(amend_value);
@@ -1065,8 +1063,7 @@ impl StreamerInterface for SamplesStreamer {
         self.has_gpu_carry = self.has_current_query;
         self.replicate_current_query_if_needed(context);
         context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            let (_, runtime, _) = rasterizer.query_parts(None);
-            let state = &mut runtime.sample_streamer.base.state;
+            let state = &mut rasterizer.query_cache_runtime.sample_streamer.base.state;
             state.amend_value = state.accumulation_value;
         }));
         self.abandon_current_query();

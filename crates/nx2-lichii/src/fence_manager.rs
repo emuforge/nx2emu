@@ -128,13 +128,14 @@ macro_rules! textures {
 
 /// A function of the query cache with its runtime and what that reaches
 macro_rules! queries {
-    ($rasterizer:expr, $function:ident()) => {
+    ($rasterizer:expr, $function:ident()) => {{
+        let skip_buf = $rasterizer.fence_manager.skip_buffer_half;
         $rasterizer.query_cache.$function(
             &mut $rasterizer.query_cache_runtime,
             &mut QueryContext {
                 device_memory: &$rasterizer.device_memory,
-                buffer_cache: Some(&mut $rasterizer.buffer_cache),
-                buffer_cache_runtime: Some(&mut $rasterizer.buffer_cache_runtime),
+                buffer_cache: (!skip_buf).then_some(&mut $rasterizer.buffer_cache),
+                buffer_cache_runtime: (!skip_buf).then_some(&mut $rasterizer.buffer_cache_runtime),
                 device: &$rasterizer.device,
                 memory_allocator: &$rasterizer.memory_allocator,
                 state_tracker: &mut $rasterizer.state_tracker,
@@ -148,7 +149,7 @@ macro_rules! queries {
                 uncommitted_operations: &mut $rasterizer.fence_manager.uncommitted_operations,
             },
         )
-    };
+    }};
 }
 
 const TEXTURE_FLUSHES: u8 = 1;
@@ -236,6 +237,8 @@ pub struct FenceManager {
     /// Lock-free count of fences in `fences` carrying `BUFFER_FLUSHES` (read from `GPUBack` and
     /// `GPUFencingThread` to decide whether fence work can run on `GPURender`).
     pending_buffer_flushes: Arc<AtomicUsize>,
+    /// Lock-free count of operations queued in `uncommitted_operations`.
+    uncommitted_count: Arc<AtomicUsize>,
 }
 
 impl FenceManager {
@@ -255,6 +258,7 @@ impl FenceManager {
             skip_buffer_half: false,
             pending_count: Arc::new(AtomicUsize::new(0)),
             pending_buffer_flushes: Arc::new(AtomicUsize::new(0)),
+            uncommitted_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -367,6 +371,18 @@ impl FenceManager {
         Arc::clone(&self.pending_buffer_flushes)
     }
 
+    /// Shared lock-free counter of operations queued in `uncommitted_operations`.
+    #[must_use]
+    pub fn uncommitted_count_flag(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.uncommitted_count)
+    }
+
+    /// Publishes the current `uncommitted_operations.len()` to `uncommitted_count`.
+    #[inline]
+    pub fn sync_uncommitted_count(&self) {
+        self.uncommitted_count.store(self.uncommitted_operations.len(), Ordering::Release);
+    }
+
     // Unlike other fences, this one doesn't
     pub fn signal_ordering(rasterizer: &mut RasterizerVulkan) {
         Self::release_signaled(rasterizer);
@@ -381,6 +397,7 @@ impl FenceManager {
 
     pub fn sync_operation(&mut self, func: Operation) {
         self.uncommitted_operations.push(func);
+        self.uncommitted_count.store(self.uncommitted_operations.len(), Ordering::Release);
     }
 
     pub fn signal_fence(rasterizer: &mut RasterizerVulkan, func: Operation) {
@@ -519,6 +536,7 @@ impl FenceManager {
     /// Takes `uncommitted_operations`, and puts a spare list in its place.
     fn take_uncommitted(&mut self) -> OperationList {
         let next = self.spare_operations.pop().unwrap_or_else(|| OperationList::with_capacity(64));
+        self.uncommitted_count.store(0, Ordering::Release);
         std::mem::replace(&mut self.uncommitted_operations, next)
     }
 
