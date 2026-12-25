@@ -162,9 +162,83 @@ impl AddressSpace {
 
     /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
     /// It worked when that is `expected`, and then all marks there have ended.
+    ///
+    /// Follows ARMv8.4-A `FEAT_LSE2`: 1/2/4/8-byte atomic exchanges never alignment-fault (including
+    /// across 16-byte granule or 4 KiB page boundaries), while 16-byte exchanges require 16-byte alignment.
     pub fn compare_exchange<T: Atomic>(&self, at: VAddr, expected: T, new: T) -> Result<T, Fault> {
-        self.exchange(at, expected, new, |monitor, physical| Some(monitor.hold(physical)))
-            .map(|found| found.expect("it does not depend on a mark"))
+        let size = size_of::<T>();
+        if size == 16 {
+            return self
+                .exchange(at, expected, new, |monitor, physical| Some(monitor.hold(physical)))
+                .map(|found| found.expect("it does not depend on a mark"));
+        }
+        let memory = &self.0.memory;
+        if at.page_offset() + size as u64 <= PAGE_SIZE {
+            let physical = self.find(at, FaultKind::Write)?;
+            memory.tracker().before_guest_read(physical);
+            let (mut h0, mut h1) =
+                memory.monitor().hold_range(physical, physical.add(size as u64 - 1));
+            let found = if (physical.0 % 8) + size as u64 <= 8 {
+                let page = memory.page_to_write(physical);
+                let (word, shift) =
+                    ((physical.page_offset() / 8) as usize, (physical.0 % 8) as usize);
+                let mask = (u64::MAX >> (64 - 8 * size)) << (8 * shift);
+                let place = |value: T| {
+                    let mut bytes = [0; 8];
+                    bytes[shift..][..size].copy_from_slice(bytemuck::bytes_of(&value));
+                    u64::from_le_bytes(bytes)
+                };
+                let result = page[word].try_update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                    (old & mask == place(expected)).then_some((old & !mask) | place(new))
+                });
+                let (Ok(old) | Err(old)) = result;
+                let mut found = T::zeroed();
+                bytemuck::bytes_of_mut(&mut found)
+                    .copy_from_slice(&old.to_le_bytes()[shift..][..size]);
+                found
+            } else {
+                let _one_at_a_time = memory.wide_lock();
+                let found: T = memory.read(physical);
+                if found == expected {
+                    memory.write(physical, new);
+                }
+                found
+            };
+            if found == expected {
+                h0.written();
+                if let Some(h1) = &mut h1 {
+                    h1.written();
+                }
+                drop((h0, h1));
+                memory.tracker().after_guest_write(physical);
+            }
+            return Ok(found);
+        }
+        // Unaligned 2/4/8-byte atomic crossing a 4 KiB page boundary: validate both pages first.
+        let p0 = self.find(at, FaultKind::Write)?;
+        let n0 = (PAGE_SIZE - p0.page_offset()) as usize;
+        let p1 = self.find(at.add(n0 as u64), FaultKind::Write)?;
+        memory.tracker().before_guest_read(p0);
+        memory.tracker().before_guest_read(p1);
+        let _one_at_a_time = memory.wide_lock();
+        let (mut h0, mut h1) = memory.monitor().hold_range(p0, p1);
+        let mut found = T::zeroed();
+        let found_bytes = bytemuck::bytes_of_mut(&mut found);
+        memory.copy_out(p0, &mut found_bytes[..n0]);
+        memory.copy_out(p1, &mut found_bytes[n0..size]);
+        if found == expected {
+            let new_bytes = bytemuck::bytes_of(&new);
+            memory.copy_in(p0, &new_bytes[..n0]);
+            memory.copy_in(p1, &new_bytes[n0..size]);
+            h0.written();
+            if let Some(h1) = &mut h1 {
+                h1.written();
+            }
+            drop((h0, h1, _one_at_a_time));
+            memory.tracker().after_guest_write(p0);
+            memory.tracker().after_guest_write(p1);
+        }
+        Ok(found)
     }
 
     /// Reads a value, and marks it for [`AddressSpace::store_exclusive`].
@@ -251,6 +325,26 @@ impl AddressSpace {
         }
     }
 
+    fn find(&self, address: VAddr, kind: FaultKind) -> Result<PAddr, Fault> {
+        let untagged = untag(address);
+        let entry = self
+            .0
+            .pages
+            .read()
+            .expect("no panic under the lock")
+            .get(&untagged.page_index())
+            .copied();
+        let allowed = |p: Permission| match kind {
+            FaultKind::Read => p.read,
+            FaultKind::Execute => p.execute,
+            FaultKind::Write | FaultKind::Unaligned => p.write,
+        };
+        let Some((page, _)) = entry.filter(|&(_, permission)| allowed(permission)) else {
+            return Err(Fault { address, kind });
+        };
+        Ok(page.add(untagged.page_offset()))
+    }
+
     fn each_page(
         &self,
         at: VAddr,
@@ -261,24 +355,9 @@ impl AddressSpace {
         let mut done = 0;
         while done < size {
             let address = at.add(done as u64);
-            let untagged = untag(address);
-            let entry = self
-                .0
-                .pages
-                .read()
-                .expect("no panic under the lock")
-                .get(&untagged.page_index())
-                .copied();
-            let allowed = |p: Permission| match kind {
-                FaultKind::Read => p.read,
-                FaultKind::Execute => p.execute,
-                FaultKind::Write | FaultKind::Unaligned => p.write,
-            };
-            let Some((page, _)) = entry.filter(|&(_, permission)| allowed(permission)) else {
-                return Err(Fault { address, kind });
-            };
-            let count = (PAGE_SIZE - untagged.page_offset()).min((size - done) as u64) as usize;
-            f(page.add(untagged.page_offset()), done..done + count);
+            let physical = self.find(address, kind)?;
+            let count = (PAGE_SIZE - physical.page_offset()).min((size - done) as u64) as usize;
+            f(physical, done..done + count);
             done += count;
         }
         Ok(())

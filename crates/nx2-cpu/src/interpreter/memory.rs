@@ -194,7 +194,7 @@ fn atomic(space: &AddressSpace, t: &mut ThreadContext, word: u32) -> Result<(), 
         7 => old.min(operand),
         _ => operand,
     };
-    aligned(address, size)?;
+    // ARMv8.4-A FEAT_LSE2: LSE atomic read-modify-write instructions do not alignment-fault.
     let mut old = load(space, address, size)? as u64;
     loop {
         let found = ordered(bits(word, 22, 2) != 0, || {
@@ -427,14 +427,14 @@ impl Interpreter {
                 atomic_access(&self.space, t, op, word)?;
             }
             Op::Ldar => {
+                // ARMv8.4-A FEAT_LSE2: LDAR/LDAPR do not alignment-fault when SCTLR_EL1.A == 0.
                 let (address, size) = (t.x_or_sp(n), 1 << bits(word, 30, 2));
-                aligned(address, size)?;
                 let value = ordered(true, || self.load(address, size))?;
                 t.set_x(register, value as u64);
             }
             Op::Stlr => {
+                // ARMv8.4-A FEAT_LSE2: STLR does not alignment-fault when SCTLR_EL1.A == 0.
                 let (address, size) = (t.x_or_sp(n), 1 << bits(word, 30, 2));
-                aligned(address, size)?;
                 ordered(true, || self.store(address, size, t.x(register).into()))?;
             }
             Op::Ldra => {

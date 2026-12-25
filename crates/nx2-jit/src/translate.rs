@@ -1505,13 +1505,13 @@ impl Block {
             }
             Op::Ldar => {
                 // The host never does a load before an earlier one, nor a store.
+                // ARMv8.4-A FEAT_LSE2: LDAR/LDAPR do not alignment-fault.
                 let base = self.base(n);
-                self.aligned(base, bits(word, 30, 2));
                 self.transfer(word & !(3 << 22) | 1 << 22, Self::guest(base, 0));
             }
             Op::Stlr => {
+                // ARMv8.4-A FEAT_LSE2: STLR does not alignment-fault.
                 let base = self.base(n);
-                self.aligned(base, bits(word, 30, 2));
                 self.store(bits(word, 30, 2), d, Self::guest(base, 0));
                 self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
             }

@@ -1,6 +1,6 @@
 //! The console's main memory.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr};
@@ -16,6 +16,8 @@ struct Inner {
     shared: Shared,
     tracker: Tracker,
     monitor: Monitor,
+    /// Serializes rare unaligned LSE2 atomic exchanges that cross a 4 KiB page boundary.
+    cross_page: Mutex<()>,
 }
 
 /// The console's main memory: a handle that is cheap to clone. Pages that were never written read as zero.
@@ -34,6 +36,7 @@ impl PhysicalMemory {
             shared: Shared::new(size),
             tracker: Tracker::new(size / PAGE_SIZE),
             monitor: Monitor::new(),
+            cross_page: Mutex::default(),
         }))
     }
 
@@ -57,6 +60,10 @@ impl PhysicalMemory {
 
     pub(super) fn monitor(&self) -> &Monitor {
         &self.0.monitor
+    }
+
+    pub(super) fn cross_page_lock(&self) -> MutexGuard<'_, ()> {
+        self.0.cross_page.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Copies from guest memory. This is the graphics processor's side: it is not tracked.

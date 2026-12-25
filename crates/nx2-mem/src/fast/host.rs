@@ -173,9 +173,10 @@ impl Shared {
     #[inline(always)]
     pub fn compare_exchange<T: Atomic>(&self, offset: u64, expected: T, new: T) -> T {
         let at = self.at(offset, size_of::<T>());
-        assert!(offset.is_multiple_of(size_of::<T>() as u64), "an aligned address");
-        // SAFETY: `at` has the bytes that the instruction exchanges, and for 16 of them it is aligned, as it has to be.
-        // RBX cannot be named as an operand, so it is swapped with a register that can, and swapped back.
+        assert!(size_of::<T>() <= 8 || offset.is_multiple_of(16), "a 16-byte aligned address");
+        // SAFETY: `at` has the bytes that the instruction exchanges. x86-64 `lock cmpxchg` supports unaligned
+        // 1/2/4/8-byte addresses (ARMv8.4-A FEAT_LSE2), and for 16 bytes `at` is 16-byte aligned as required by
+        // `lock cmpxchg16b`. RBX cannot be named as an operand, so it is swapped with a register that can, and swapped back.
         unsafe {
             match size_of::<T>() {
                 1 => {

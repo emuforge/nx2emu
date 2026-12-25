@@ -210,6 +210,51 @@ macro_rules! tests {
             }
 
             #[test]
+            fn unaligned_lse2_exchanges_work_within_and_across_pages() {
+                let space = space();
+                space.map(BASE, PAddr(0), 0x2000, Permission::RW).unwrap();
+                // Offset +1 (e.g. 0x...5f1) inside a 16-byte granule.
+                let off1 = BASE.add(0x5f1);
+                space.write(off1, 0x1122_3344_5566_7788_u64).unwrap();
+                assert_eq!(
+                    space.compare_exchange(off1, 0x1122_3344_5566_7788_u64, 0x99aa_bbcc_ddee_ff00),
+                    Ok(0x1122_3344_5566_7788)
+                );
+                assert_eq!(space.read::<u64>(off1), Ok(0x99aa_bbcc_ddee_ff00));
+                assert_eq!(space.compare_exchange(off1, 0x7788_u16, 0x1234), Ok(0xff00));
+                assert_eq!(space.compare_exchange(off1, 0xff00_u16, 0x1234), Ok(0xff00));
+                assert_eq!(space.read::<u16>(off1), Ok(0x1234));
+                // Crossing a 16-byte granule boundary (0x5fc..0x604) invalidates marks in both granules.
+                let cross16 = BASE.add(0x5fc);
+                let mark_hi = space.load_exclusive::<u64>(BASE.add(0x600)).unwrap().1;
+                assert_eq!(space.compare_exchange(cross16, 0_u64, 0xdead_beef_cafe_babe), Ok(0));
+                assert_eq!(space.read::<u64>(cross16), Ok(0xdead_beef_cafe_babe));
+                assert_eq!(
+                    space.store_exclusive(BASE.add(0x600), mark_hi, 0xdead_beef_u64, 1),
+                    Ok(false)
+                );
+                // Crossing a 4 KiB page boundary (0xffd..0x1005).
+                let cross_page = BASE.add(0xffd);
+                space.write(cross_page, 0x0102_0304_0506_0708_u64).unwrap();
+                assert_eq!(
+                    space.compare_exchange(
+                        cross_page,
+                        0x0102_0304_0506_0708_u64,
+                        0xf1f2_f3f4_f5f6_f7f8
+                    ),
+                    Ok(0x0102_0304_0506_0708)
+                );
+                assert_eq!(space.read::<u64>(cross_page), Ok(0xf1f2_f3f4_f5f6_f7f8));
+                // Page-straddling exchange where second page is read-only faults without partial write.
+                space.protect(BASE.add(0x1000), 0x1000, Permission::R).unwrap();
+                assert_eq!(
+                    space.compare_exchange(cross_page, 0xf1f2_f3f4_f5f6_f7f8_u64, 0),
+                    Err(Fault { address: BASE.add(0x1000), kind: FaultKind::Write })
+                );
+                assert_eq!(space.read::<u64>(cross_page), Ok(0xf1f2_f3f4_f5f6_f7f8));
+            }
+
+            #[test]
             fn exchanges_of_many_threads_all_count() {
                 let space = space();
                 space.map(BASE, PAddr(0), 0x1000, Permission::RW).unwrap();

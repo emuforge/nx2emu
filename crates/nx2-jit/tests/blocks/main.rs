@@ -668,3 +668,39 @@ fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     assert_eq!(jit.counts().interpreted(), [(Op::FdivScalar, 1)]);
     assert_eq!((jit.counts().faults(), jit.counts().checked()), (0, 1));
 }
+
+/// ARMv8.4-A FEAT_LSE2: unaligned STLR, LDAR, LDAPR, CAS, LDADD, and SWP execute without faulting
+/// and match the interpreter in both fast and checking modes.
+#[test]
+fn unaligned_lse2_atomics_and_ordered_accesses_match_interpreter() {
+    let code = [
+        0xc89f_fc22, // stlr x2, [x1]
+        0xc8df_fc20, // ldar x0, [x1]
+        0xf8bf_c023, // ldapr x3, [x1]
+        0xc8e0_fc24, // casal x0, x4, [x1]
+        0xf8e5_0026, // ldaddal x5, x6, [x1]
+        0xf8e7_8028, // swpal x7, x8, [x1]
+        0xd420_0000, // brk #0
+    ];
+    for offset in [0x5f1_u64, 0x5fc, 0xffd] {
+        for check in [false, true] {
+            let space = AddressSpace::new(PhysicalMemory::new(0x3000), 39);
+            space.map(VAddr(CODE), PAddr(0), 0x1000, Permission::RX).unwrap();
+            space.map(VAddr(DATA), PAddr(0x1000), 0x2000, Permission::RW).unwrap();
+            write(&space, 0, &code);
+            let jit = with(1, check);
+            let mut t = at(CODE);
+            t.x[1] = DATA + offset;
+            t.x[2] = 0x1122_3344_5566_7788;
+            t.x[4] = 0x1000;
+            t.x[5] = 0x234;
+            t.x[7] = 0x99aa_bbcc_ddee_ff00;
+            assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
+            assert_eq!(t.x[0], 0x1122_3344_5566_7788);
+            assert_eq!(t.x[3], 0x1122_3344_5566_7788);
+            assert_eq!(t.x[6], 0x1000);
+            assert_eq!(t.x[8], 0x1234);
+            assert_eq!(space.read::<u64>(VAddr(DATA + offset)), Ok(0x99aa_bbcc_ddee_ff00));
+        }
+    }
+}

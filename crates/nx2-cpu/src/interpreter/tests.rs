@@ -481,6 +481,41 @@ fn atomic_operations() {
     assert_eq!((t.x[6], t.x[7], space.read(VAddr(DATA))), (5, 0, Ok([5_u64, 6])));
 }
 
+#[test]
+fn unaligned_lse2_ldar_stlr_cas_and_atomic_ops_work() {
+    let space = space();
+    for addr in [DATA + 0x5f1, DATA + 0x5fc, DATA + 0xffd] {
+        // STLR X2, [X1] and LDAR X0, [X1] + LDAPR X3, [X1]
+        let mut t = registers(&[0, addr, 0x1122_3344_5566_7788, 0]);
+        assert_eq!(run_in(&space, &mut t, (0xc89ffc22, "stlr x2, [x1]")), Exit::Preempted);
+        assert_eq!(run_in(&space, &mut t, (0xc8dffc20, "ldar x0, [x1]")), Exit::Preempted);
+        assert_eq!(run_in(&space, &mut t, (0xf8bfc023, "ldapr x3, [x1]")), Exit::Preempted);
+        assert_eq!((t.x[0], t.x[3]), (0x1122_3344_5566_7788, 0x1122_3344_5566_7788));
+
+        // CASAL X0, X4, [X1] (matches) and LDADDAL X5, X6, [X1] + SWPAL X7, X8, [X1]
+        t.x[4] = 0x1000;
+        t.x[5] = 0x234;
+        t.x[7] = 0x5555_6666_7777_8888;
+        assert_eq!(run_in(&space, &mut t, (0xc8e0fc24, "casal x0, x4, [x1]")), Exit::Preempted);
+        assert_eq!((t.x[0], space.read::<u64>(VAddr(addr))), (0x1122_3344_5566_7788, Ok(0x1000)));
+        assert_eq!(run_in(&space, &mut t, (0xf8e50026, "ldaddal x5, x6, [x1]")), Exit::Preempted);
+        assert_eq!((t.x[6], space.read::<u64>(VAddr(addr))), (0x1000, Ok(0x1234)));
+        assert_eq!(run_in(&space, &mut t, (0xf8e78028, "swpal x7, x8, [x1]")), Exit::Preempted);
+        assert_eq!((t.x[8], space.read::<u64>(VAddr(addr))), (0x1234, Ok(0x5555_6666_7777_8888)));
+
+        // CASP W2, W3, W4, W5, [X1] (8-byte pair at unaligned address)
+        (t.x[2], t.x[3], t.x[4], t.x[5]) = (0x7777_8888, 0x5555_6666, 0xaaaa_bbbb, 0xcccc_dddd);
+        assert_eq!(
+            run_in(&space, &mut t, (0x08227c24, "casp w2, w3, w4, w5, [x1]")),
+            Exit::Preempted
+        );
+        assert_eq!(
+            (t.x[2], t.x[3], space.read::<u64>(VAddr(addr))),
+            (0x7777_8888, 0x5555_6666, Ok(0xcccc_dddd_aaaa_bbbb))
+        );
+    }
+}
+
 /// Two cores add to one number, one with LDADD and the other with an exclusive pair.
 #[test]
 fn atomic_operations_of_two_cores_all_count() {

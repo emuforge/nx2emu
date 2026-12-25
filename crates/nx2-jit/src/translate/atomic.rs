@@ -64,12 +64,22 @@ impl Block {
         let scale = bits(word, 30, 2);
         self.clobber();
         let base = self.base(n);
-        self.aligned(base, scale);
+        if matches!(op, Op::Ldxr | Op::Stxr) {
+            self.aligned(base, scale);
+        }
         // All that is used has its register before the first jump, and results have their old value until the end.
         let mut hold = |n: u32| (n != 31).then(|| self.hold(n, true, false));
         let (t_reg, s_reg) = (hold(t), if op == Op::Ldxr { None } else { hold(s) });
         let before = self.held;
         let mut from = Vec::new();
+        // ARMv8.4-A FEAT_LSE2: unaligned LSE atomics do not fault; route them through the slow path
+        // so cross-granule and cross-page accesses lock every touched granule cleanly.
+        if matches!(op, Op::Cas | Op::AtomicOp) && scale != 0 {
+            self.opcode(0, false, 0xf6, 0, 0, base, base >= 4); // TEST r8, (1 << scale) - 1
+            self.byte(0xc0 | base & 7);
+            self.byte((1 << scale) - 1);
+            self.leave_when(NOT_EQUAL, &mut from);
+        }
         let memory = Self::guest(base, 0);
         let (result, value) = match op {
             Op::Cas => {

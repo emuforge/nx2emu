@@ -110,6 +110,18 @@ impl Monitor {
         }
     }
 
+    /// Holds the one or two 16-byte granules touched by an access from `first` through `last`,
+    /// always acquiring in ascending granule-slot order to prevent deadlock.
+    pub fn hold_range(&self, first: PAddr, last: PAddr) -> (Held<'_>, Option<Held<'_>>) {
+        let a = (first.page_offset() / 16) as usize;
+        let b = (last.page_offset() / 16) as usize;
+        if a == b {
+            return (self.hold(first), None);
+        }
+        let (lo, hi) = if a < b { (first, last) } else { (last, first) };
+        (self.hold(lo), Some(self.hold(hi)))
+    }
+
     /// For an exclusive store at the address of the mark: nothing when somebody has written there since.
     pub fn hold_marked(&self, at: PAddr, mark: Mark) -> Option<Held<'_>> {
         let entry = self.entry(at);

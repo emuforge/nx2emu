@@ -286,9 +286,62 @@ impl AddressSpace {
 
     /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
     /// It worked when that is `expected`, and then all marks there have ended.
+    ///
+    /// Follows ARMv8.4-A `FEAT_LSE2`: 1/2/4/8-byte atomic exchanges never alignment-fault (including
+    /// across 16-byte granule or 4 KiB page boundaries), while 16-byte exchanges require 16-byte alignment.
     pub fn compare_exchange<T: Atomic>(&self, at: VAddr, expected: T, new: T) -> Result<T, Fault> {
-        self.exchange(at, expected, new, |monitor, physical| Some(monitor.hold(physical)))
-            .map(|found| found.expect("it does not depend on a mark"))
+        let size = size_of::<T>();
+        if size == 16 {
+            return self
+                .exchange(at, expected, new, |monitor, physical| Some(monitor.hold(physical)))
+                .map(|found| found.expect("it does not depend on a mark"));
+        }
+        let memory = &self.0.memory;
+        if in_one_page(at, size) {
+            let physical = self.find(at, FaultKind::Write)?;
+            memory.tracker().before_guest_access(physical);
+            let found = memory.shared().load::<T>(physical.0);
+            if found != expected {
+                return Ok(found);
+            }
+            let (mut h0, mut h1) =
+                memory.monitor().hold_range(physical, physical.add(size as u64 - 1));
+            let found = memory.shared().compare_exchange(physical.0, expected, new);
+            if found == expected {
+                h0.written();
+                if let Some(h1) = &mut h1 {
+                    h1.written();
+                }
+                drop((h0, h1));
+                memory.tracker().after_guest_write(physical);
+            }
+            return Ok(found);
+        }
+        // Unaligned 2/4/8-byte atomic crossing a 4 KiB page boundary: validate both pages first.
+        let p0 = self.find(at, FaultKind::Write)?;
+        let n0 = (PAGE_SIZE - p0.page_offset()) as usize;
+        let p1 = self.find(at.add(n0 as u64), FaultKind::Write)?;
+        memory.tracker().before_guest_access(p0);
+        memory.tracker().before_guest_access(p1);
+        let _guard = memory.cross_page_lock();
+        let (mut h0, mut h1) = memory.monitor().hold_range(p0, p1);
+        let mut found = T::zeroed();
+        let found_bytes = bytemuck::bytes_of_mut(&mut found);
+        memory.shared().copy_out(p0.0, &mut found_bytes[..n0]);
+        memory.shared().copy_out(p1.0, &mut found_bytes[n0..size]);
+        if found == expected {
+            let new_bytes = bytemuck::bytes_of(&new);
+            memory.shared().copy_in(p0.0, &new_bytes[..n0]);
+            memory.shared().copy_in(p1.0, &new_bytes[n0..size]);
+            h0.written();
+            if let Some(h1) = &mut h1 {
+                h1.written();
+            }
+            drop((h0, h1, _guard));
+            memory.tracker().after_guest_write(p0);
+            memory.tracker().after_guest_write(p1);
+        }
+        Ok(found)
     }
 
     /// Reads a value, and marks it for [`AddressSpace::store_exclusive`].
