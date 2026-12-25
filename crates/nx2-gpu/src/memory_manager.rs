@@ -88,13 +88,14 @@ impl Shared {
         let Some(space) = self.spaces.get_mut(&number) else { return false };
         if let Some(split) = &mut self.split {
             // Defer the mapping change on the back (where `modify_gpu_memory` / `unmap_memory`
-            // downloads run against the old mappings), record the mapping-change epoch, invalidate
-            // the front QMD table (`QmdLoss::Mappings`), and drain the split before exposing the
-            // new mapping to later front reads (`DrainSite::Map`, gpu_thread.cpp:208-213).
+            // downloads run against the old mappings), record the mapping-change epoch, and drain
+            // the split before exposing the new mapping to later front reads (`DrainSite::Map`,
+            // gpu_thread.cpp:208-213). Do NOT call `lose_launches()` here: mapping changes do not
+            // schedule QMDs behind the front's back, and losing the table forces thousands of
+            // subsequent launches into unplaced `note_writer` stalls.
             split.ring.defer(move |back| _ = back.gpu.shared.change_space(number, mapping));
             let pos = split.ring.position();
             split.writes.note_mapping_change(pos);
-            split.lose_launches();
             let before_later_reads = matches!(
                 mapping,
                 Mapping::Map { .. } | Mapping::MapSparse { .. } | Mapping::Unmap { .. }

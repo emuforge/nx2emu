@@ -191,6 +191,18 @@ impl Split {
         self.launches.lose();
     }
 
+    /// `FrontQmdView::MaybeTakeOver` (`gpu_thread.cpp:122, 187`): if the front lost or has waiting
+    /// QMD signals and the back has finished everything queued, take over the back's QMD table
+    /// immediately before new work is queued.
+    pub(crate) fn maybe_take_over(&mut self) {
+        if !self.launches.is_current()
+            && self.ring.ran(self.ring.position())
+            && let Some(table) = self.ring.run(|back| back.gpu.shared.native_qmd.clone())
+        {
+            self.launches.take_over(table);
+        }
+    }
+
     /// What the back will do for a method that is about to be sent, and signals the QMD at `address`.
     fn signal(
         &mut self,
@@ -200,13 +212,7 @@ impl Split {
         argument: u32,
         inline: Option<&Descriptor>,
     ) -> SignalResult {
-        // `MaybeTakeOver`.
-        if !self.launches.is_current()
-            && self.ring.ran(self.ring.position())
-            && let Some(table) = self.ring.run(|back| back.gpu.shared.native_qmd.clone())
-        {
-            self.launches.take_over(table);
-        }
+        self.maybe_take_over();
         let position = self.ring.position() + 1;
         let mut launches = std::mem::take(&mut self.launches);
         let result = launches.signal(&self.eye(memory, space), position, address, argument, inline);

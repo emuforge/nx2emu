@@ -114,7 +114,7 @@ impl BackState {
             match next {
                 Next::Batch(mut batch) => {
                     self.gpu.shared.renderer.begin_batch();
-                    self.take(&mut batch);
+                    self.take(&mut batch, &ring);
                     self.gpu.shared.renderer.end_batch();
                     ring.done(batch);
                 }
@@ -151,13 +151,15 @@ impl BackState {
         Some(f(&mut Context { shared: &mut self.gpu.shared, channel }))
     }
 
-    fn take(&mut self, batch: &mut Batch<Self>) {
+    fn take(&mut self, batch: &mut Batch<Self>, ring: &Back<Self>) {
         let is_ending = self.ending.load(Ordering::Relaxed);
         let mut words = &batch.words[..];
         let state_writes = &batch.state_writes[..];
         let cb_words = &batch.cb_words[..];
+        let mut pos = batch.start;
         let mut entries = batch.entries.drain(..);
         while let Some(entry) = entries.next() {
+            let step = entry.positions();
             match entry {
                 Entry::Call(f) => f(self),
                 Entry::FastDrawBreak => nx2_fast_draw::break_unsplit(Reason::Call),
@@ -177,10 +179,18 @@ impl BackState {
                         if let Entry::Multi { count, .. } = first {
                             words = &words[count as usize..];
                         }
+                        pos += step;
+                        if ring.waiting_target() <= pos {
+                            ring.notify_mid_batch(pos);
+                        }
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
                     context.do_entry(&first, &mut words, state_writes, cb_words, is_ending);
+                    pos += step;
+                    if ring.waiting_target() <= pos {
+                        ring.notify_mid_batch(pos);
+                    }
                     while entries.as_slice().first().is_some_and(|e| {
                         !matches!(
                             e,
@@ -193,12 +203,23 @@ impl BackState {
                         )
                     }) {
                         if let Some(next) = entries.next() {
+                            let next_step = next.positions();
                             context.do_entry(&next, &mut words, state_writes, cb_words, is_ending);
+                            pos += next_step;
+                            if ring.waiting_target() <= pos {
+                                ring.notify_mid_batch(pos);
+                            }
                         }
                     }
+                    continue;
                 }
             }
+            pos += step;
+            if ring.waiting_target() <= pos {
+                ring.notify_mid_batch(pos);
+            }
         }
+        debug_assert_eq!(pos, batch.end);
     }
 
     /// Takes on a list that the front waits for.

@@ -108,6 +108,8 @@ pub(crate) struct ChannelFront {
     pub(super) list_words: ListWordsFront,
     /// Those of the compute class.
     upload: UploadKeeper,
+    /// Those of the inline-to-memory class (`KeplerMemory`).
+    memory_upload: UploadKeeper,
 }
 
 impl ChannelFront {
@@ -185,6 +187,7 @@ impl Default for ChannelFront {
             is_coming: false,
             list_words: ListWordsFront::default(),
             upload: UploadKeeper::default(),
+            memory_upload: UploadKeeper::default(),
         }
     }
 }
@@ -806,13 +809,36 @@ impl Context<'_> {
                     if let Some(register) = regs.get_mut(method) {
                         *register = argument;
                     }
-                    if method == kepler_compute::DATA_UPLOAD {
+                    if method == kepler_compute::EXEC_UPLOAD {
+                        let upload = engine_upload::Registers::of(regs);
                         let wrote = uploaded(regs);
-                        self.send_words(class, method, words, pending, wrote);
+                        let space = self.channel.space;
+                        halves!(self, split, memory);
+                        let kept = &mut self.channel.front.memory_upload;
+                        match wrote {
+                            Wrote::At(at, size) if upload.line_count == 1 => {
+                                kept.begin(&split.eye(memory, space), at, size);
+                            }
+                            _ => kept.end(),
+                        }
+                    } else if method == kepler_compute::DATA_UPLOAD {
+                        let wrote = uploaded(regs);
+                        let space = self.channel.space;
+                        let is_last = pending <= words.len();
+                        halves!(self, split, memory);
+                        let kept = &mut self.channel.front.memory_upload;
+                        match wrote {
+                            Wrote::At(at, size) => kept.check(&split.eye(memory, space), at, size),
+                            _ => kept.end(),
+                        }
+                        split.ring.multi_method(class, method, words, pending);
+                        split.note(memory, wrote);
                         if let Wrote::At(at, size) = wrote {
-                            halves!(self, split, memory);
                             split.note_placed_writer(memory, at, size);
                         }
+                        let mut launches = std::mem::take(&mut split.launches);
+                        kept.sent(&mut launches, &split.eye(memory, space), words, is_last);
+                        split.launches = launches;
                         return;
                     }
                 }

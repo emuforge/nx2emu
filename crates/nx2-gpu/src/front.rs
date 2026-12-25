@@ -469,15 +469,23 @@ impl Worker {
         self.gpu.channels.values().any(|channel| channel.hold.is_some())
     }
 
-    /// `wake.Arm()` + `ResumePending` (`gpu_thread.cpp:114-121`): arms semaphore wakes, polls
-    /// completed fences, and resumes any suspended channels whose wait condition is now met.
+    /// `wake.Arm()` + `ResumePending` (`gpu_thread.cpp:114-123`): arms semaphore wakes, polls
+    /// completed fences, resumes any suspended channels whose wait condition is now met, and
+    /// recovers the front QMD table if the back is caught up.
     fn resume_pending(&mut self) -> bool {
         self.gpu.shared.semaphores.hear();
         self.gpu.shared.look_at_fences();
-        self.gpu.run_pending()
+        let resumed = self.gpu.run_pending();
+        if let Some(split) = &mut self.gpu.shared.split {
+            split.maybe_take_over();
+        }
+        resumed
     }
 
     fn handle_job(&mut self, job: Job) {
+        if let Some(split) = &mut self.gpu.shared.split {
+            split.maybe_take_over();
+        }
         if matches!(job, Job::Wake) {
             self.gpu.shared.semaphores.hear();
         } else {

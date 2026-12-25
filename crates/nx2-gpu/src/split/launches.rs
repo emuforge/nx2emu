@@ -21,7 +21,7 @@ use crate::renderer::View;
 const LARGEST_UPLOAD: u64 = 2048;
 /// How many inline QMDs and uploads are kept.
 const INLINE: usize = 256;
-const UPLOADS: usize = 128;
+const UPLOADS: usize = 512;
 /// Maximum queued waiting signals before falling back to next takeover.
 const MAX_WAITING: usize = 4096;
 /// Uploads that are put together for one read, at most.
@@ -238,37 +238,55 @@ impl Launches {
         }
         let mut last = target;
         let granule = at & !(GRANULE - 1);
-        let (mut chain, mut base) = (Vec::new(), None);
+        let (mut chain, mut base, mut covered) = (Vec::new(), None, false);
         while last > eye.ran {
-            if at + size as u64 > granule + GRANULE || chain.len() == CHAIN {
+            if chain.len() == CHAIN {
                 return Err(Some(target));
             }
             let place = device & !(GRANULE - 1);
             let write = self.inline.binary_search_by_key(&last, |write| write.position);
             let write = write.ok().map(|i| &self.inline[i]);
-            if let Some(write) = write.filter(|write| write.device == place && !write.overwritten) {
+            if at + size as u64 <= granule + GRANULE
+                && let Some(write) =
+                    write.filter(|write| write.device == place && !write.overwritten)
+            {
                 base = Some(&write.qmd);
                 break;
             }
-            let is_there = |upload: &&Upload| {
-                upload.space == eye.space
-                    && upload.at < granule + GRANULE
-                    && granule < upload.at + upload.bytes.len() as u64
-            };
             let upload = self.uploads.binary_search_by_key(&last, |upload| upload.position);
-            let upload = upload.ok().map(|i| &self.uploads[i]).filter(is_there);
-            let Some(upload) = upload else { return Err(Some(target)) };
+            let Some(upload) = upload.ok().map(|i| &self.uploads[i]) else {
+                return Err(Some(target));
+            };
+            if upload.space != eye.space {
+                return Err(Some(target));
+            }
+            // Lichii `front_qmd.h:174-184, 578`: a queued upload that covers `[at, at + size)`
+            // completely determines all requested bytes without walking older writes (or requiring
+            // `[at, at + size)` to stay within one 256-byte granule).
+            if upload.at <= at && upload.at + upload.bytes.len() as u64 >= at + size as u64 {
+                chain.push(upload);
+                covered = true;
+                break;
+            }
+            if at + size as u64 > granule + GRANULE
+                || !(upload.at < granule + GRANULE
+                    && granule < upload.at + upload.bytes.len() as u64)
+            {
+                return Err(Some(target));
+            }
             chain.push(upload);
             last = upload.before;
         }
         let from = (at - granule) as usize;
-        match base {
-            Some(qmd) => {
-                let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
-                out.copy_from_slice(&bytes[from..from + size]);
+        if !covered {
+            match base {
+                Some(qmd) => {
+                    let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    out.copy_from_slice(&bytes[from..from + size]);
+                }
+                None if !eye.memory.read_block_unsafe(at, out) => return Err(None),
+                None => {}
             }
-            None if !eye.memory.read_block_unsafe(at, out) => return Err(None),
-            None => {}
         }
         for upload in chain.into_iter().rev() {
             let end = upload.at + upload.bytes.len() as u64;
@@ -868,5 +886,36 @@ mod tests {
         kept.check(&eye, AT, 8);
         kept.sent(&mut launches, &eye, &[1, 2], true);
         assert!(launches.uploads.is_empty());
+    }
+
+    #[test]
+    fn an_upload_that_covers_the_read_stops_walking_prior_writes() {
+        let mut space = Space::default();
+        space.map(GpuVa(0x1000), 0x1000, 0x2000, 0);
+        let memory = Memory::new(PhysicalMemory::new(0x4000));
+        let memory = MemoryManager { space: Some(&space), memory: &memory };
+        let mut writes = Writes::default();
+        let mut launches = Launches::default();
+        let mut keeper = UploadKeeper::default();
+        let mut pos = 0u64;
+
+        // Reuse the same slot more than CHAIN (8) times while back stays at ran = 0, and cross
+        // a 256-byte granule boundary at 0x10fc..0x1104.
+        for round in 1..=12u32 {
+            pos += 1;
+            let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 0 };
+            keeper.begin(&eye, 0x10f8, 16);
+            writes.note(0x10f8, 16, pos);
+            let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 0 };
+            keeper.sent(&mut launches, &eye, &[round, round + 1, round + 2, round + 3], true);
+        }
+
+        let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 0 };
+        let mut out = [0u8; 8];
+        // Crosses the 256-byte boundary (0x10fc..0x1104) after 12 (> CHAIN) overwrites.
+        assert!(launches.read(&eye, 0x10fc, &mut out));
+        let lo = u32::from_le_bytes(out[0..4].try_into().unwrap());
+        let hi = u32::from_le_bytes(out[4..8].try_into().unwrap());
+        assert_eq!((lo, hi), (13, 14));
     }
 }

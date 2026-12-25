@@ -75,13 +75,28 @@ pub(crate) enum Entry<T> {
     Call(Call<T>),
 }
 
+impl<T> Entry<T> {
+    /// Number of ring positions advanced by this entry (`1` for single entries, `count` for
+    /// coalesced blocks).
+    #[inline]
+    pub const fn positions(&self) -> u64 {
+        match *self {
+            Self::StateBlock { count, .. } | Self::CbData { count, .. } => count as u64,
+            Self::AddInstances { count, .. } => count as u64,
+            _ => 1,
+        }
+    }
+}
+
 pub(crate) struct Batch<T> {
     pub entries: Vec<Entry<T>>,
     pub words: Vec<u32>,
     pub state_writes: Vec<u64>,
     pub cb_words: Vec<u32>,
+    /// The position before its first entry.
+    pub start: u64,
     /// The position behind its last entry.
-    end: u64,
+    pub end: u64,
 }
 
 impl<T> Default for Batch<T> {
@@ -91,6 +106,7 @@ impl<T> Default for Batch<T> {
             words: Vec::new(),
             state_writes: Vec::with_capacity(256),
             cb_words: Vec::with_capacity(128),
+            start: 0,
             end: 0,
         }
     }
@@ -102,6 +118,7 @@ impl<T> Batch<T> {
         self.words.clear();
         self.state_writes.clear();
         self.cb_words.clear();
+        self.start = 0;
         self.end = 0;
     }
 }
@@ -491,12 +508,14 @@ impl<T> Front<T> {
             return;
         }
         self.batch.end = self.position;
-        let next = self.take_free_batch();
+        let mut next = self.take_free_batch();
         if self.common.is_gone.load(Ordering::Acquire) {
             self.batch = next;
             self.batch.clear();
+            self.batch.start = self.position;
             return;
         }
+        next.start = self.position;
         let batch = std::mem::replace(&mut self.batch, next);
         let idx = (self.write_seq as usize) & RING_MASK;
         *self.common.work_slots[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
@@ -507,12 +526,22 @@ impl<T> Front<T> {
 
     /// `WaitUntil`: sleeps until the back did everything before a position. Whether something was left to do.
     pub fn wait_until(&mut self, position: u64) -> bool {
+        struct ResetTarget<'a>(&'a AtomicU64);
+        impl Drop for ResetTarget<'_> {
+            fn drop(&mut self) {
+                self.0.store(u64::MAX, Ordering::Relaxed);
+            }
+        }
         let position = position.min(self.position);
         if self.ran(position) {
             return false;
         }
+        // Arm `target` BEFORE publishing and spinning so the back publishes `consumed` mid-batch
+        // the instant it finishes `position` instead of waiting for the rest of a 256-entry batch.
+        self.common.target.store(position, Ordering::SeqCst);
         self.publish();
         let common = &self.common;
+        let _reset = ResetTarget(&common.target);
         let spin_deadline = Instant::now() + SPIN_BUDGET;
         loop {
             for _ in 0..16 {
@@ -528,7 +557,6 @@ impl<T> Front<T> {
             }
         }
         let mut guard = common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        common.target.store(position, Ordering::SeqCst);
         common.front_wake.sleeping.store(true, Ordering::SeqCst);
         while common.consumed.0.load(Ordering::SeqCst) < position
             && !common.is_gone.load(Ordering::SeqCst)
@@ -536,7 +564,6 @@ impl<T> Front<T> {
             guard = common.front_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
         common.front_wake.sleeping.store(false, Ordering::Relaxed);
-        common.target.store(u64::MAX, Ordering::SeqCst);
         true
     }
 
@@ -690,6 +717,19 @@ impl<T> Back<T> {
         let ready = ready.map(|(_, call)| call).collect();
         self.common.has_urgent.store(!urgent.is_empty(), Ordering::SeqCst);
         ready
+    }
+
+    /// Position the front is currently waiting for (`u64::MAX` when no wait is active).
+    #[inline]
+    pub fn waiting_target(&self) -> u64 {
+        self.common.target.load(Ordering::Relaxed)
+    }
+
+    /// Publishes mid-batch progress `pos` and wakes the front when it is waiting for `<= pos`.
+    #[cold]
+    pub fn notify_mid_batch(&self, pos: u64) {
+        self.common.consumed.0.fetch_max(pos, Ordering::SeqCst);
+        self.common.wake_front();
     }
 
     /// Marks all back fence operations up to the current `consumed` position as landed.
@@ -851,5 +891,45 @@ mod tests {
         front.wait_until(front.position());
         assert_eq!(front.run(|()| 1), None);
         assert_eq!(front.ask(0, |()| 1), None);
+    }
+
+    #[test]
+    fn wait_until_wakes_mid_batch_before_trailing_entries_finish() {
+        use std::sync::Barrier;
+
+        let (mut front, mut back) = ring::<()>();
+        let gate = Arc::new(Barrier::new(2));
+        let gate_back = gate.clone();
+        let thread = std::thread::spawn(move || {
+            while let Next::Batch(mut batch) = back.next(None) {
+                let mut pos = batch.start;
+                for entry in batch.entries.drain(..) {
+                    let step = entry.positions();
+                    if let Entry::Call(f) = entry {
+                        f(&mut ());
+                    }
+                    pos += step;
+                    if back.waiting_target() <= pos {
+                        back.notify_mid_batch(pos);
+                    }
+                }
+                assert_eq!(pos, batch.end);
+                back.done(batch);
+            }
+        });
+
+        // Entry 1..=2: target position we wait for.
+        front.state_write(0x10, 1, false, Dirty(0));
+        front.state_write(0x11, 2, false, Dirty(0));
+        let target = front.position();
+        // Entry 3 in the SAME batch blocks on `gate` until the front wakes from `wait_until(target)`.
+        front.defer(move |_| {
+            gate_back.wait();
+        });
+        assert!(front.wait_until(target));
+        // If `wait_until` waited for the entire batch, this would deadlock!
+        gate.wait();
+        drop(front);
+        thread.join().unwrap();
     }
 }
