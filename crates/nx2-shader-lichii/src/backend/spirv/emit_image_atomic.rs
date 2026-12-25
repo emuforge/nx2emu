@@ -26,7 +26,8 @@ fn image_atomic_u32(
     value: Id,
     atomic_fn: fn(&mut Module, Id, Id, Id, Id, Id) -> Id,
 ) -> Id {
-    if !index.is_immediate(arena) || index.u32(arena) != 0 {
+    let index = index.resolve(arena);
+    if !index.is_empty() && (!index.is_immediate(arena) || index.u32(arena) != 0) {
         throw_not_implemented("Image indexing");
     }
     let info = arena.inst(inst).texture_inst_info();
