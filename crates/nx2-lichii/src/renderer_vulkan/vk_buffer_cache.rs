@@ -1144,7 +1144,13 @@ impl BufferCacheRuntime {
     }
 
     fn null_buffer_size(&self) -> vk::DeviceSize {
-        if self.device.is_molten_vk() { MOLTENVK_BUFFER_TAIL } else { 16 }
+        if self.device.is_molten_vk() {
+            MOLTENVK_BUFFER_TAIL
+        } else if self.device.is_bindless_bda_supported() {
+            0x1_0000
+        } else {
+            16
+        }
     }
 }
 

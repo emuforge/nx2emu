@@ -2812,6 +2812,8 @@ impl BufferCache {
         let size = binding.size.min(shader_size);
         let bytes = u64::from(size);
         let has_host_buffer = buffer_id != NULL_BUFFER_ID;
+        let needs_bindless_pad =
+            runtime.device.is_bindless_bda_supported() && has_host_buffer && size > 0 && size < shader_size;
         // Native programs keep tables next to their code in a 64 KiB bank read with indirect
         // offsets. Writes to that memory can go unnoticed by the memory tracker, leaving stale host
         // contents, so upload such a bank again once per frame.
@@ -2822,7 +2824,11 @@ impl BufferCache {
         // Unnoticed writes would reach a kept bank too: those stream as before.
         // A range with GPU-written list words owed in it streams: they go over the stream
         // (Nx2ListIndirect).
-        if self.uniform_range_kept(stage, index, device_addr, size) && !native_bank && !range_owes {
+        if !needs_bindless_pad
+            && self.uniform_range_kept(stage, index, device_addr, size)
+            && !native_bank
+            && !range_owes
+        {
             let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
             if self.ubo_keep_verify {
                 // Only the ranges rebind_kept_uniform would bind again: the others are streamed.
@@ -2859,11 +2865,12 @@ impl BufferCache {
         self.touch_buffer_once(&mut touch, buffer_id);
         self.uniform_touches[stage][slot] = touch;
         let may_be_gpu_modified = nx2::nx2_may_be_gpu_written(device_addr, bytes);
+        let gpu_mod = may_be_gpu_modified
+            && self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
+            && self.gpu_modified_ranges.intersects(device_addr, bytes);
         let mut use_fast_buffer = has_host_buffer
-            && size <= channel!(self).uniform_buffer_skip_cache_size
-            && (!may_be_gpu_modified
-                || !self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
-                || !self.gpu_modified_ranges.intersects(device_addr, bytes));
+            && !gpu_mod
+            && (needs_bindless_pad || size <= channel!(self).uniform_buffer_skip_cache_size);
         let mut offset = 0;
         if !use_fast_buffer && has_host_buffer {
             offset = self.slot_buffers[buffer_id].offset(device_addr);
@@ -2871,13 +2878,13 @@ impl BufferCache {
             use_fast_buffer = alignment > 1 && offset % alignment != 0;
         }
         if use_fast_buffer {
-            self.note_fast_bound_uniform(stage, binding_index, size);
+            self.note_fast_bound_uniform(stage, binding_index, if needs_bindless_pad { shader_size } else { size });
             // Stream buffer path to avoid stalling on non-Nvidia drivers or Vulkan
             let mut streamed = false;
             // The same bytes as this slot's previous bind, in the same command buffer: bind that
             // stream allocation again instead of allocating and copying (uniform_stream_reuse).
             // EDEN_NX2_UBOREUSE=0 turns it off.
-            if uniform_stream_reuse_enabled() && !range_owes {
+            if !needs_bindless_pad && uniform_stream_reuse_enabled() && !range_owes {
                 let mut kept_size = size;
                 let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
                 streamed = bind_small_uniform_reusing(
@@ -2899,14 +2906,26 @@ impl BufferCache {
                 }
             }
             if !streamed {
-                self.stream_uniform(
-                    runtime,
-                    stage,
-                    binding_index,
-                    device_addr,
-                    size,
-                    OwedReader::GraphicsUniform,
-                );
+                if needs_bindless_pad {
+                    self.stream_uniform_padded(
+                        runtime,
+                        stage,
+                        binding_index,
+                        device_addr,
+                        size,
+                        shader_size,
+                        OwedReader::GraphicsUniform,
+                    );
+                } else {
+                    self.stream_uniform(
+                        runtime,
+                        stage,
+                        binding_index,
+                        device_addr,
+                        size,
+                        OwedReader::GraphicsUniform,
+                    );
+                }
             }
             return;
         }
@@ -3016,6 +3035,33 @@ impl BufferCache {
     ) {
         let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, size);
         self.device_memory.read_block_unsafe(device_addr, &mut span[..size as usize]);
+        let stream = runtime.last_stream_uniform_ref();
+        runtime.nx2_patch_owed(
+            &self.device_memory,
+            device_addr,
+            size,
+            stream.buffer,
+            u64::from(stream.offset),
+            reader,
+        );
+    }
+
+    /// Streams a short uniform buffer into a zero-padded `padded_size` slice so static BDA CB
+    /// loads past `size` read zero without per-load shader bounds checks.
+    fn stream_uniform_padded(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        stage: usize,
+        binding_index: u32,
+        device_addr: DAddr,
+        size: u32,
+        padded_size: u32,
+        reader: OwedReader,
+    ) {
+        let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, padded_size);
+        let copy_len = (size as usize).min(span.len());
+        self.device_memory.read_block_unsafe(device_addr, &mut span[..copy_len]);
+        span[copy_len..].fill(0);
         let stream = runtime.last_stream_uniform_ref();
         runtime.nx2_patch_owed(
             &self.device_memory,
@@ -3420,11 +3466,16 @@ impl BufferCache {
             let channel_state = &channel!(self);
             let mut binding = channel_state.compute_uniform_buffers[slot];
             let sizes = channel_state.compute_uniform_buffer_sizes.as_ref();
-            binding.size = binding.size.min(sizes.expect("the pipeline set them")[slot]);
+            let shader_size = sizes.expect("the pipeline set them")[slot];
+            binding.size = binding.size.min(shader_size);
             let skip_cache_size = channel_state.uniform_buffer_skip_cache_size;
             let Binding { buffer_id, device_addr, size, .. } = binding;
             let bytes = u64::from(size);
             let has_host_buffer = buffer_id != NULL_BUFFER_ID;
+            let needs_bindless_pad = runtime.device.is_bindless_bda_supported()
+                && has_host_buffer
+                && size > 0
+                && size < shader_size;
             let offset =
                 if has_host_buffer { self.slot_buffers[buffer_id].offset(device_addr) } else { 0 };
             let alignment = runtime.get_uniform_buffer_alignment();
@@ -3438,6 +3489,7 @@ impl BufferCache {
                 && self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
                 && self.gpu_modified_ranges.intersects(device_addr, bytes);
             let use_fast_buffer = needs_alignment_stream
+                || (needs_bindless_pad && !gpu_mod)
                 || (has_host_buffer
                     && size <= MAX_COMPUTE_STREAM
                     && !gpu_mod
@@ -3445,7 +3497,26 @@ impl BufferCache {
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes)));
             if use_fast_buffer {
                 self.shader_read_pages.mark(device_addr, bytes);
-                self.stream_uniform(runtime, 0, 0, device_addr, size, OwedReader::ComputeUniform);
+                if needs_bindless_pad {
+                    self.stream_uniform_padded(
+                        runtime,
+                        0,
+                        0,
+                        device_addr,
+                        size,
+                        shader_size,
+                        OwedReader::ComputeUniform,
+                    );
+                } else {
+                    self.stream_uniform(
+                        runtime,
+                        0,
+                        0,
+                        device_addr,
+                        size,
+                        OwedReader::ComputeUniform,
+                    );
+                }
                 continue;
             }
 

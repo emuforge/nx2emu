@@ -505,7 +505,7 @@ impl PipelineBinaries {
         // driver, and each blob is checked against its pipeline's key.
         let mut pipeline_cache_uuid = *device.get_pipeline_cache_uuid();
         if device.is_bindless_bda_supported() {
-            pipeline_cache_uuid[0] ^= 0xbd;
+            pipeline_cache_uuid[0] ^= 0xbe;
         }
         let identity = DeviceIdentity {
             vendor_id: device.get_vendor_id(),

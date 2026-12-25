@@ -286,6 +286,8 @@ struct Writer<'a> {
     bindless_texture_slots: BTreeMap<u16, (Id, Id)>,
     /// In `bindless_bda` mode: `img_slot_id` loaded in `self.early` for each storage image number.
     bindless_image_slots: BTreeMap<u16, Id>,
+    /// Read-only (`NonWritable`) buffer block struct types, keyed by `(array_op, words)`.
+    read_only_blocks: HashMap<(u16, Vec<u32>), Id>,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -461,6 +463,7 @@ pub fn write(
         bindless_storage_images: BTreeMap::new(),
         bindless_texture_slots: BTreeMap::new(),
         bindless_image_slots: BTreeMap::new(),
+        read_only_blocks: HashMap::new(),
     };
     writer.module()
 }
@@ -2316,7 +2319,7 @@ impl Writer<'_> {
         let int = self.int();
         let (pair, four) =
             (self.global(op::TypeVector, &[int, 2]), self.global(op::TypeVector, &[int, 4]));
-        let rows = self.buffer_type(four, op::TypeRuntimeArray, 16, &[]);
+        let rows = self.buffer_type_ro(four, op::TypeRuntimeArray, 16, &[]);
         let address = if self.host.bindless_bda {
             let pushed = self.unified_pushed_var();
             let (kind, member) = (self.pointer(PUSHED, pair), self.number(4));
@@ -2420,6 +2423,31 @@ impl Writer<'_> {
         block
     }
 
+    /// A read-only (`NonWritable`) struct with one member, for `PhysicalStorageBuffer` draw tables
+    /// and constant buffers so GPU drivers can use hardware constant/read-only caches and hoist
+    /// loads out of loops.
+    fn buffer_type_ro(&mut self, member: Id, code: u16, stride: u32, more: &[u32]) -> Id {
+        let mut words = vec![member];
+        words.extend_from_slice(more);
+        let key = (code, words.clone());
+        if let Some(&block) = self.read_only_blocks.get(&key) {
+            return block;
+        }
+        let array_known = self.shared.contains_key(&key);
+        let array = self.global(code, &words);
+        if !array_known {
+            put(&mut self.decorations, op::Decorate, &[array, 6, stride]);
+        }
+        let block = self.id();
+        put(&mut self.globals, op::TypeStruct, &[block, array]);
+        put(&mut self.decorations, op::Decorate, &[block, 2]);
+        put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, 0]);
+        // MemberDecorate NonWritable (24)
+        put(&mut self.decorations, op::MemberDecorate, &[block, 0, 24]);
+        self.read_only_blocks.insert(key, block);
+        block
+    }
+
     /// A word of a constant buffer, by its row of four words and its place there. `known` is the offset, where it is a number.
     /// `most` is as large as the offset can be.
     fn load_constant(
@@ -2436,7 +2464,11 @@ impl Writer<'_> {
             variable
         } else {
             let count = self.number(WHOLE / 16);
-            let block = self.buffer_type(vector, op::TypeArray, 16, &[count]);
+            let block = if self.is_by_address() {
+                self.buffer_type_ro(vector, op::TypeArray, 16, &[count])
+            } else {
+                self.buffer_type(vector, op::TypeArray, 16, &[count])
+            };
             let resource = Resource::ConstantBuffer { bank: bank.into(), size: 0 };
             let variable = self.bind(UNIFORM, block, resource);
             self.banks.insert(bank, variable);
@@ -2458,7 +2490,9 @@ impl Writer<'_> {
             writer.read(at, true)
         };
         let is_by_address = self.is_by_address();
-        if (end < WHOLE || most < WHOLE) && !is_by_address {
+        if (known.is_some() && end <= WHOLE && self.host.bindless_bda)
+            || ((end < WHOLE || most < WHOLE) && !is_by_address)
+        {
             return read(self, row);
         }
         let inside = if let Some(&words) = self.sizes_of.get(&variable) {
