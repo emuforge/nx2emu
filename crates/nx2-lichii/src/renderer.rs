@@ -827,6 +827,7 @@ impl Renderer for VulkanRenderer {
 
     fn draw_indirect(&mut self, state: &mut dyn EngineState) {
         self.with_channel(state, |inner, channel| {
+            inner.renderer.rasterizer.sync_bound_render_view(channel.maxwell3d);
             inner.renderer.rasterizer.draw_indirect(channel);
             inner.report.draws += 1;
         });
@@ -834,6 +835,7 @@ impl Renderer for VulkanRenderer {
 
     fn draw_texture(&mut self, state: &mut dyn EngineState) {
         self.with_channel(state, |inner, channel| {
+            inner.renderer.rasterizer.sync_bound_render_view(channel.maxwell3d);
             inner.renderer.rasterizer.draw_texture(channel);
             inner.report.draws += 1;
             let (maxwell3d, gpu_memory) = (&*channel.maxwell3d, channel.gpu_memory);

@@ -94,8 +94,8 @@ use crate::renderer_vulkan::vk_buffer_cache::static_vertex_repack_enabled;
 use crate::renderer_vulkan::vk_compute_pipeline::{ComputeBackSpec, ComputePipeline, EmitModule};
 use crate::renderer_vulkan::vk_descriptor_pool::{DescriptorPool, PipelineLayoutCache};
 use crate::renderer_vulkan::vk_graphics_pipeline::{
-    EmitStages, GraphicsBackSpec, GraphicsPipeline, GraphicsPipelineCacheKey, KeptGraphicsStages,
-    MeshEmulationSetup,
+    BackHalfCaches, EmitStages, GraphicsBackSpec, GraphicsPipeline, GraphicsPipelineCacheKey,
+    KeptGraphicsStages, MeshEmulationSetup,
 };
 use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
 use crate::renderer_vulkan::vk_rasterizer::LookupCaches;
@@ -1009,6 +1009,7 @@ pub struct PipelineCache {
     unlent_graphics_by_key:
         HashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
     unlent_graphics_specs: HashMap<usize, (Arc<GraphicsBackSpec>, u64)>,
+    unlent_graphics_caches: HashMap<usize, Box<BackHalfCaches>>,
     unlent_compute_by_key:
         HashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
@@ -1519,6 +1520,7 @@ impl PipelineCache {
             compute_cache: HashMap::new(),
             unlent_graphics_by_key: HashMap::new(),
             unlent_graphics_specs: HashMap::new(),
+            unlent_graphics_caches: HashMap::new(),
             unlent_compute_by_key: HashMap::new(),
             retired_compute_pipelines: VecDeque::new(),
             graphics_cache: HashMap::new(),
@@ -1720,6 +1722,11 @@ impl PipelineCache {
     #[must_use]
     pub const fn graphics_lookups(&self) -> u64 {
         self.graphics_lookups
+    }
+
+    /// Returns the `GPUBack`-exclusive `BackHalfCaches` for an unlent graphics pipeline.
+    pub fn back_half_cache_mut(&mut self, ptr: *mut GraphicsPipeline) -> &mut BackHalfCaches {
+        self.unlent_graphics_caches.entry(ptr as usize).or_default()
     }
 
     /// Registers `current_pipeline` in the unlent side tables if it is now built and unlendable.
@@ -3920,7 +3927,9 @@ impl PipelineCache {
                 continue;
             };
             self.unlent_graphics_by_key.remove(key);
-            self.unlent_graphics_specs.remove(&(std::ptr::from_ref(&*pipeline) as usize));
+            let ptr_key = std::ptr::from_ref(&*pipeline) as usize;
+            self.unlent_graphics_specs.remove(&ptr_key);
+            self.unlent_graphics_caches.remove(&ptr_key);
             let hash = key.hash_value();
             if self.used_this_session.remove(&std::ptr::from_ref(&*pipeline)) {
                 self.used_and_evicted.insert(hash);

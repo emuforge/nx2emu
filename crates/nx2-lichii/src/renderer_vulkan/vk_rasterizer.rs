@@ -1368,7 +1368,7 @@ pub struct RasterizerVulkan {
     last_integer_targets: u32,
     /// The render targets' formats the integer mask above was taken from
     last_target_formats: u64,
-    dynamic_state_mask: Flags,
+    dynamic_state_mask_u64: [u64; 32],
     last_repack_dynamic_input: bool,
     last_repack_engine: *const Maxwell3D,
 
@@ -1415,6 +1415,8 @@ pub struct RasterizerVulkan {
     /// vkCmdSetVertexInputEXT is always the only place the host gets the strides.
     input_strides: [u32; VertexInputKey::MAX_ENTRIES],
     input_stride_streams: u32,
+    vertex_input_synced: bool,
+    vertex_input_tick: u64,
     recorded_vertex_input: VertexInputState,
     vertex_input_recorded: bool,
     /// A whole-surface zero colour clear clear_impl recorded over these guest bytes (address, size):
@@ -1446,6 +1448,7 @@ pub struct RasterizerVulkan {
 
     /// 3rd GPU thread (`GPURender`) disjoint resources and SPSC follower host.
     unlend_capture: GuestDescriptorQueue,
+    active_render_view: Option<(i32, Box<Maxwell3D>)>,
     render_views: HashMap<i32, Box<Maxwell3D>>,
     render_kepler_dummy: Option<Box<KeplerCompute>>,
     null_buffer_address: vk::DeviceAddress,
@@ -1890,6 +1893,16 @@ impl RasterizerVulkan {
         for i in 0..NUM_VERTEX_ARRAYS {
             dynamic_state_mask[common_dirty::VertexBuffer0 as usize + i] = true;
         }
+        let mut dynamic_state_mask_u64 = [0u64; 32];
+        for (dst, chunk) in
+            dynamic_state_mask_u64.iter_mut().zip(dynamic_state_mask.chunks_exact(8))
+        {
+            let mut bytes = [0u8; 8];
+            for (b, &flag) in bytes.iter_mut().zip(chunk) {
+                *b = u8::from(flag);
+            }
+            *dst = u64::from_ne_bytes(bytes);
+        }
 
         Self {
             gpu,
@@ -1929,7 +1942,7 @@ impl RasterizerVulkan {
             last_color_output_mask: 0,
             last_integer_targets: 0,
             last_target_formats: 0,
-            dynamic_state_mask,
+            dynamic_state_mask_u64,
             last_repack_dynamic_input: false,
             last_repack_engine: std::ptr::null(),
             mesh_task_probe: MeshTaskProbe::default(),
@@ -1966,6 +1979,8 @@ impl RasterizerVulkan {
             vertex_input_cache: VertexInputCache::default(),
             input_strides: [0; VertexInputKey::MAX_ENTRIES],
             input_stride_streams: 0,
+            vertex_input_synced: false,
+            vertex_input_tick: u64::MAX,
             recorded_vertex_input: VertexInputState::default(),
             vertex_input_recorded: false,
             pending_zero_clear: None,
@@ -1986,6 +2001,7 @@ impl RasterizerVulkan {
             trace_failure_details: 0,
             skipped_draws_seen: HashSet::new(),
             unlend_capture,
+            active_render_view: None,
             render_views: HashMap::new(),
             render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
             null_buffer_address: 0,
@@ -2079,13 +2095,55 @@ impl RasterizerVulkan {
                 let _ = handle.join();
             }
         }
+        self.active_render_view = None;
         self.render_views.clear();
+    }
+
+    #[inline]
+    fn take_render_view(&mut self, channel_id: i32) -> Box<Maxwell3D> {
+        if let Some((active_id, view)) = self.active_render_view.take() {
+            if active_id == channel_id {
+                return view;
+            }
+            self.render_views.insert(active_id, view);
+        }
+        self.render_views.remove(&channel_id).unwrap_or_else(|| {
+            let mut view = Box::new(Maxwell3D::default());
+            view.dirty.flags.fill(true);
+            view
+        })
+    }
+
+    #[inline]
+    fn put_render_view(&mut self, channel_id: i32, view: Box<Maxwell3D>) {
+        if let Some((old_id, old_view)) = self.active_render_view.replace((channel_id, view)) {
+            self.render_views.insert(old_id, old_view);
+        }
+    }
+
+    /// Synchronizes `GPURender`'s cached `Maxwell3D` dirty flags back into `GPUBack`'s engine
+    /// for the currently bound channel (called after `drain_render_follower` on lent channel ops).
+    pub fn sync_bound_render_view(&mut self, maxwell3d: &mut Maxwell3D) {
+        let channel_id = self.bound_channel_id;
+        if channel_id >= 0 {
+            self.sync_render_view_into_engine(channel_id, maxwell3d);
+        }
     }
 
     /// Synchronizes `GPURender`'s cached `Maxwell3D` dirty flags back into `GPUBack`'s engine
     /// after draining `GPURender` so a lent draw/clear/channel-bind sees every submit invalidation.
     fn sync_render_view_into_engine(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
-        if let Some(view) = self.render_views.remove(&channel_id) {
+        let view = if let Some((active_id, view)) = self.active_render_view.take() {
+            if active_id == channel_id {
+                Some(view)
+            } else {
+                self.render_views.insert(active_id, view);
+                self.render_views.remove(&channel_id)
+            }
+        } else {
+            self.render_views.remove(&channel_id)
+        };
+        if let Some(view) = view {
             for (dst, src) in maxwell3d.dirty.flags.iter_mut().zip(&view.dirty.flags) {
                 *dst |= *src;
             }
@@ -2286,8 +2344,7 @@ impl RasterizerVulkan {
     }
 
     fn play_unlent_flush_commands(&mut self, channel_id: i32) {
-        let mut view =
-            self.render_views.remove(&channel_id).unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        let mut view = self.take_render_view(channel_id);
         // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
         let _guard = SwapFlagsGuard {
@@ -2296,7 +2353,7 @@ impl RasterizerVulkan {
         };
         self.flush_commands();
         drop(_guard);
-        self.render_views.insert(channel_id, view);
+        self.put_render_view(channel_id, view);
     }
 
     /// Handles `invalidate_cached_writes` directly on `GPUBack` when no range touches
@@ -2497,7 +2554,7 @@ impl RasterizerVulkan {
             return self.note_draw_lend(LendReason::NotBuilt);
         };
         if self.buffer_cache_runtime.nx2_slots().has_owed() {
-            let slots = self.buffer_cache_runtime.nx2_slots();
+            let map_serial = channel.gpu_memory.map_serial();
             let mut owes = false;
             'owed_check: for (stage, &mask) in back_spec.handle_constant_buffers.iter().enumerate()
             {
@@ -2520,11 +2577,50 @@ impl RasterizerVulkan {
                         continue;
                     }
                     let w_addr = cbuf.address + u64::from(w_begin);
-                    let w_size = (w_end - w_begin) as usize;
+                    let w_size = w_end - w_begin;
+                    let page_mask = DEVICE_PAGESIZE - 1;
+                    if u64::from(w_size) <= DEVICE_PAGESIZE - (w_addr & page_mask) {
+                        if let Some(dev_page) = self.buffer_cache.lookup_gpu_page_device_fast(
+                            channel.gpu_memory,
+                            w_addr & !page_mask,
+                            map_serial,
+                        ) && self
+                            .buffer_cache_runtime
+                            .nx2_slots()
+                            .owes(dev_page + (w_addr & page_mask), u64::from(w_size))
+                        {
+                            owes = true;
+                            break 'owed_check;
+                        }
+                        continue;
+                    }
+                    if w_size <= 0x1_0000 {
+                        let mut cur = w_addr;
+                        let mut rem = w_size;
+                        while rem != 0 {
+                            let off = (cur & page_mask) as u32;
+                            let chunk = rem.min(DEVICE_PAGESIZE as u32 - off);
+                            if let Some(dev_page) = self.buffer_cache.lookup_gpu_page_device_fast(
+                                channel.gpu_memory,
+                                cur & !page_mask,
+                                map_serial,
+                            ) && self
+                                .buffer_cache_runtime
+                                .nx2_slots()
+                                .owes(dev_page + u64::from(off), u64::from(chunk))
+                            {
+                                owes = true;
+                                break 'owed_check;
+                            }
+                            cur += u64::from(chunk);
+                            rem -= chunk;
+                        }
+                        continue;
+                    }
                     for (device_addr, size) in
-                        channel.gpu_memory.get_submapped_device_range(w_addr, w_size)
+                        channel.gpu_memory.get_submapped_device_range(w_addr, w_size as usize)
                     {
-                        if slots.owes(device_addr, size as u64) {
+                        if self.buffer_cache_runtime.nx2_slots().owes(device_addr, size as u64) {
                             owes = true;
                             break 'owed_check;
                         }
@@ -2582,13 +2678,15 @@ impl RasterizerVulkan {
             self.scheduler.flush_pending_arena();
         }
         self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
-        if nx2_fast_draw::uniform_delta_enabled() {
+        let has_active_delta = if nx2_fast_draw::uniform_delta_enabled() {
             nx2_fast_draw::take_delta(&mut self.taken_delta);
             let active_delta = (!self.uniform_writes_lost).then_some(&self.taken_delta);
             self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, active_delta);
+            active_delta.is_some()
         } else {
             self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, None);
-        }
+            false
+        };
         self.uniform_writes_lost = false;
         self.taken_delta_unconsumed = false;
 
@@ -2612,17 +2710,23 @@ impl RasterizerVulkan {
             render_follower,
             buffer_cache,
             buffer_cache_runtime,
+            pipeline_cache,
             memory_allocator,
             unlend_capture,
             unlent_vb_engine,
+            taken_delta,
             ..
         } = self;
+        let back_caches = pipeline_cache.back_half_cache_mut(pipeline_ptr);
+        let active_delta = has_active_delta.then_some(&*taken_delta);
         let host = render_follower.as_mut().expect("render_follower checked");
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::Draw;
             let draw = &mut slot.draw;
             draw.channel_id = channel_id;
-            draw.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            if draw.gpu_memory.as_ref().is_none_or(|m| !Arc::ptr_eq(m, gpu_memory_arc)) {
+                draw.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            }
             draw.pipeline = pipeline_ptr;
             draw.params = draw_params;
             draw.is_indexed = is_indexed;
@@ -2645,6 +2749,8 @@ impl RasterizerVulkan {
                     channel.gpu_memory,
                     buffer_cache,
                     &mut back_runtime,
+                    back_caches,
+                    active_delta,
                     is_indexed,
                     &mut draw.half,
                 );
@@ -2676,16 +2782,13 @@ impl RasterizerVulkan {
 
     /// `RasterizerVulkan::PlayUnlentDraw` (`vk_rasterizer.cpp:2437-2525`): runs on `"GPURender"`.
     fn play_unlent_draw(&mut self, draw: &mut UnlentDraw) {
-        let Some(gpu_memory) = draw.gpu_memory.take() else {
+        let Some(gpu_memory) = draw.gpu_memory.as_deref() else {
             return;
         };
-        let mut view = self
-            .render_views
-            .remove(&draw.channel_id)
-            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        let mut view = self.take_render_view(draw.channel_id);
         nx2_render_view::apply(&mut view, &draw.view);
         // SAFETY: `view` lives until the end of this function, and `guard` restores the previous
-        // `dirty.flags` pointer on every exit path before `view` is put back into `render_views`.
+        // `dirty.flags` pointer on every exit path before `view` is put back.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
         let _guard = SwapFlagsGuard {
             state_tracker: std::ptr::from_mut(&mut self.state_tracker),
@@ -2702,7 +2805,7 @@ impl RasterizerVulkan {
             let mut channel = ChannelInfo {
                 maxwell3d: &mut view,
                 kepler_compute: &mut kepler_dummy,
-                gpu_memory: &gpu_memory,
+                gpu_memory,
                 front: None,
                 queries: None,
             };
@@ -2730,12 +2833,15 @@ impl RasterizerVulkan {
             let mut channel = ChannelInfo {
                 maxwell3d: &mut view,
                 kepler_compute: &mut kepler_dummy,
-                gpu_memory: &gpu_memory,
+                gpu_memory,
                 front: None,
                 queries: None,
             };
             self.update_dynamic_states_impl(&mut channel, Some(pipeline), true);
             channel.maxwell3d.dirty.flags[common_dirty::VertexBuffers as usize] = false;
+            for i in 0..NUM_VERTEX_ARRAYS {
+                channel.maxwell3d.dirty.flags[common_dirty::VertexBuffer0 as usize + i] = false;
+            }
             queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
             let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
             queries_render!(
@@ -2761,7 +2867,7 @@ impl RasterizerVulkan {
         }
         self.render_kepler_dummy = Some(kepler_dummy);
         drop(_guard);
-        self.render_views.insert(draw.channel_id, view);
+        self.put_render_view(draw.channel_id, view);
     }
 
     /// `RasterizerVulkan::TryUnlendClear` (`vk_rasterizer.cpp:3241-3335`).
@@ -2860,12 +2966,15 @@ impl RasterizerVulkan {
         let seq = self.unlend_sequence;
         let channel_id = self.bound_channel_id;
         self.unlent_stats.unlent_clears += 1;
+        let forwarded = nx2_render_view::forwarded();
         let host = self.render_follower.as_mut().expect("render_follower checked");
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::Clear;
             let clear = &mut slot.clear;
             clear.channel_id = channel_id;
-            clear.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            if clear.gpu_memory.as_ref().is_none_or(|m| !Arc::ptr_eq(m, gpu_memory_arc)) {
+                clear.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            }
             clear.layer_count = layer_count;
             let mut writes = channel
                 .maxwell3d
@@ -2874,30 +2983,28 @@ impl RasterizerVulkan {
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
             writes.pack_into(channel.maxwell3d, true, &mut clear.view);
             channel.maxwell3d.render_view_writes = Some(writes);
-        });
-        let forwarded = nx2_render_view::forwarded();
-        for i in 0..256 {
-            if forwarded[i]
-                && i != common_dirty::Shaders as usize
-                && i != common_dirty::VertexBuffers as usize
-                && i != Dirty::VertexInput as usize
-                && i != Dirty::ViewportSwizzles as usize
-            {
-                channel.maxwell3d.dirty.flags[i] = false;
+            for i in 0..256 {
+                if forwarded[i] {
+                    clear.view.raised[i] |= channel.maxwell3d.dirty.flags[i];
+                    if i != common_dirty::Shaders as usize
+                        && i != common_dirty::VertexBuffers as usize
+                        && i != Dirty::VertexInput as usize
+                        && i != Dirty::ViewportSwizzles as usize
+                    {
+                        channel.maxwell3d.dirty.flags[i] = false;
+                    }
+                }
             }
-        }
+        });
         true
     }
 
     /// `RasterizerVulkan::PlayUnlentClear` (`vk_rasterizer.cpp:3336-3360`): runs on `"GPURender"`.
     fn play_unlent_clear(&mut self, clear: &mut UnlentClear) {
-        let Some(gpu_memory) = clear.gpu_memory.take() else {
+        let Some(gpu_memory) = clear.gpu_memory.as_deref() else {
             return;
         };
-        let mut view = self
-            .render_views
-            .remove(&clear.channel_id)
-            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        let mut view = self.take_render_view(clear.channel_id);
         nx2_render_view::apply(&mut view, &clear.view);
         // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
@@ -2912,7 +3019,7 @@ impl RasterizerVulkan {
             let mut channel = ChannelInfo {
                 maxwell3d: &mut view,
                 kepler_compute: &mut kepler_dummy,
-                gpu_memory: &gpu_memory,
+                gpu_memory,
                 front: None,
                 queries: None,
             };
@@ -2920,7 +3027,7 @@ impl RasterizerVulkan {
         }
         self.render_kepler_dummy = Some(kepler_dummy);
         drop(_guard);
-        self.render_views.insert(clear.channel_id, view);
+        self.put_render_view(clear.channel_id, view);
     }
 
     /// `RasterizerVulkan::TryUnlendDispatch` (`vk_rasterizer.cpp:3722-3905`).
@@ -2987,7 +3094,9 @@ impl RasterizerVulkan {
             slot.kind = RenderPacketKind::Dispatch;
             let dispatch = &mut slot.dispatch;
             dispatch.channel_id = channel_id;
-            dispatch.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            if dispatch.gpu_memory.as_ref().is_none_or(|m| !Arc::ptr_eq(m, gpu_memory_arc)) {
+                dispatch.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            }
             dispatch.pipeline = pipeline_ptr;
             dispatch.tic = tic;
             dispatch.tsc = tsc;
@@ -3050,13 +3159,10 @@ impl RasterizerVulkan {
 
     /// `RasterizerVulkan::PlayUnlentDispatch` (`vk_rasterizer.cpp:3909-4045`): runs on `"GPURender"`.
     fn play_unlent_dispatch(&mut self, dispatch: &mut UnlentDispatch) {
-        let Some(gpu_memory) = dispatch.gpu_memory.take() else {
+        let Some(gpu_memory) = dispatch.gpu_memory.as_deref() else {
             return;
         };
-        let mut view = self
-            .render_views
-            .remove(&dispatch.channel_id)
-            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        let mut view = self.take_render_view(dispatch.channel_id);
         // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
         let _guard = SwapFlagsGuard {
@@ -3082,7 +3188,7 @@ impl RasterizerVulkan {
             let mut channel = ChannelInfo {
                 maxwell3d: &mut view,
                 kepler_compute: &mut kepler_dummy,
-                gpu_memory: &gpu_memory,
+                gpu_memory,
                 front: None,
                 queries: None,
             };
@@ -3164,7 +3270,7 @@ impl RasterizerVulkan {
             }
         }
         drop(_guard);
-        self.render_views.insert(dispatch.channel_id, view);
+        self.put_render_view(dispatch.channel_id, view);
     }
 
     /// The query cache, its runtime and what both reach, apart from each other.
@@ -7594,6 +7700,7 @@ impl RasterizerVulkan {
             pipeline.is_some_and(|p| p.is_emulated_mesh() || p.is_mesh_pipeline());
         if no_input_assembly {
             self.state_tracker.invalidate_input_state();
+            self.vertex_input_synced = false;
         }
         let topology = channel.maxwell3d.draw_manager.draw_state.topology;
         let topology_changed =
@@ -7634,13 +7741,29 @@ impl RasterizerVulkan {
             && self.device.is_ext_extended_dynamic_state_supported()
             && blending_clean
             && !amd_logic_op
-            && !channel
-                .maxwell3d
-                .dirty
-                .flags
-                .iter()
-                .zip(&self.dynamic_state_mask)
-                .any(|(flag, mask)| *flag && *mask)
+            && {
+                let mut any_dirty = 0u64;
+                for (chunk, &mask) in channel
+                    .maxwell3d
+                    .dirty
+                    .flags
+                    .chunks_exact(8)
+                    .zip(&self.dynamic_state_mask_u64)
+                {
+                    let word = u64::from_ne_bytes([
+                        u8::from(chunk[0]),
+                        u8::from(chunk[1]),
+                        u8::from(chunk[2]),
+                        u8::from(chunk[3]),
+                        u8::from(chunk[4]),
+                        u8::from(chunk[5]),
+                        u8::from(chunk[6]),
+                        u8::from(chunk[7]),
+                    ]);
+                    any_dirty |= word & mask;
+                }
+                any_dirty == 0
+            }
             // The render target flags that deleting or scaling an image left in the texture cache.
             && !self.texture_cache.render_targets_dirty(channel.maxwell3d)
         {
@@ -8409,14 +8532,16 @@ impl RasterizerVulkan {
         if !playing_unlent {
             self.buffer_cache.apply_deleted_flags(maxwell3d);
         }
+        let current_tick = self.scheduler.current_tick();
         let mut record = maxwell3d.dirty.flags[Dirty::VertexInput as usize]
-            || maxwell3d.dirty.flags[common_dirty::VertexBuffers as usize];
+            || !self.vertex_input_synced
+            || self.vertex_input_tick != current_tick;
         if !record {
             // Dynamic vertex input pipelines omit VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT and
             // BufferArena sets pass_strides=false for them, so vkCmdBindVertexBuffers2 carries no
             // strides even when extended dynamic state is supported: only vkCmdSetVertexInputEXT gives
-            // the host the strides. A stride written alone raises only the vertex buffer flags, which
-            // the buffer cache consumed when it bound this draw's buffers.
+            // the host the strides. Check active streams' strides even when only VertexBuffers changed
+            // (address-only changes skip rebuilding and recording vkCmdSetVertexInputEXT).
             let regs = &*maxwell3d.regs;
             record = vertex_input_stride_changed(
                 self.input_stride_streams,
@@ -8486,6 +8611,8 @@ impl RasterizerVulkan {
             self.vertex_input_recorded = true;
         }
 
+        self.vertex_input_synced = true;
+        self.vertex_input_tick = current_tick;
         self.scheduler.record(move |cmdbuf| {
             cmdbuf.set_vertex_input_ext(&state.bindings, &state.attributes);
         });
@@ -8587,6 +8714,7 @@ impl RasterizerVulkan {
         self.sync_render_view_into_engine(channel_id, maxwell3d);
         self.last_repack_engine = std::ptr::null();
         self.unlent_vb_engine = std::ptr::null();
+        self.vertex_input_synced = false;
         self.uniform_writes_lost = true;
         self.texture_cache_runtime.end_depth_feedback();
         self.texture_cache.bind_to_channel(channel_id);
@@ -8599,11 +8727,15 @@ impl RasterizerVulkan {
 
     pub fn release_channel(&mut self, channel_id: i32) {
         self.drain_render_follower();
+        if self.active_render_view.as_ref().is_some_and(|(id, _)| *id == channel_id) {
+            self.active_render_view = None;
+        }
         self.render_views.remove(&channel_id);
         if channel_id == self.bound_channel_id {
             self.state_tracker.clear_channel();
             self.last_repack_engine = std::ptr::null();
             self.unlent_vb_engine = std::ptr::null();
+            self.vertex_input_synced = false;
             self.bound_channel_id = -1;
         }
         self.texture_cache.erase_channel(channel_id);
