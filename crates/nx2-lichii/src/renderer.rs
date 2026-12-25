@@ -504,7 +504,12 @@ impl VulkanRenderer {
         guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
         {
             let weak = Arc::downgrade(&inner);
+            let urgent_fence = lock(&inner).renderer.rasterizer.urgent_fence_release_flag();
+            let pending_buf_flushes = Arc::clone(&pending_buffer_flushes);
             let wake_release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if pending_buf_flushes.load(Ordering::Acquire) == 0 {
+                    urgent_fence.store(true, Ordering::Release);
+                }
                 if let Some(inner) = weak.upgrade() {
                     let mut guard = lock(&inner);
                     if guard.renderer.rasterizer.try_post_release_signaled_fences() {
@@ -1119,11 +1124,13 @@ impl Renderer for VulkanRenderer {
     }
 
     fn kick_pending_fences(&mut self) {
-        let mut inner = lock(&self.inner);
-        let rasterizer = &mut inner.renderer.rasterizer;
-        if rasterizer.try_post_kick_pending_fences() {
+        if self.pending_fences.load(Ordering::Acquire) == 0
+            && !self.flush_pending.load(Ordering::Acquire)
+        {
             return;
         }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
         rasterizer.drain_render_follower();
         rasterizer.note_cpu_writes();
         rasterizer.kick_pending_fences();

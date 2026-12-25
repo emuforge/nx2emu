@@ -706,6 +706,28 @@ impl StagingBufferPool {
         self.release_cache(MemoryUsage::DeviceLocal);
         self.release_cache(MemoryUsage::Upload);
         self.release_cache(MemoryUsage::Download);
+
+        // Reclaim excess idle large staging buffers (>= 4 MiB) every frame instead of waiting up
+        // to 31 frames for `current_delete_level` to reach their bucket (levels <= 32 MiB still
+        // retain `KEEP_PER_LEVEL = 2` idle buffers in `release_level`).
+        const LARGE_REAP_START_LEVEL: usize = 22;
+        for level in LARGE_REAP_START_LEVEL..NUM_LEVELS {
+            if !self.upload_cache[level].entries.is_empty()
+                || !self.upload_cache[level].deferred.is_empty()
+            {
+                self.release_level(MemoryUsage::Upload, level);
+            }
+            if !self.device_local_cache[level].entries.is_empty()
+                || !self.device_local_cache[level].deferred.is_empty()
+            {
+                self.release_level(MemoryUsage::DeviceLocal, level);
+            }
+            if !self.download_cache[level].entries.is_empty()
+                || !self.download_cache[level].deferred.is_empty()
+            {
+                self.release_level(MemoryUsage::Download, level);
+            }
+        }
     }
 
     /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.

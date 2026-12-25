@@ -371,6 +371,14 @@ pub enum Op {
     ToInteger {
         signed: bool,
     },
+    /// Unpacks one 16-bit binary16 lane (`high == false` for low 16 bits, `true` for high 16 bits)
+    /// of a 32-bit word into an IEEE-754 binary32 float (bits).
+    UnpackHalf {
+        high: bool,
+    },
+    /// Packs two IEEE-754 binary32 floats (bits: `[low, high]`) into a pair of binary16 halves
+    /// using round-to-nearest-even.
+    PackHalf2,
 
     Input(Input),
     /// A word of a constant buffer, at an offset in bytes whose lowest two bits do not count.
@@ -660,6 +668,55 @@ fn flushed(bits: u32) -> u32 {
     if bits & 0x7f80_0000 == 0 { bits & 0x8000_0000 } else { bits }
 }
 
+fn f16_to_f32_bits(half: u16) -> u32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let exp = u32::from((half >> 10) & 0x1f);
+    let mant = u32::from(half & 0x3ff);
+    if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            ((mant as f32) * f32::from_bits(0x3380_0000)).to_bits() | sign
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    }
+}
+
+fn f32_bits_to_f16(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7fff_ffff;
+    if abs > 0x7f80_0000 {
+        return 0x7e00;
+    }
+    if abs >= 0x4780_0000 {
+        return sign | 0x7c00;
+    }
+    if abs < 0x3880_0000 {
+        if abs == 0 {
+            return sign;
+        }
+        let exp = abs >> 23;
+        let shift = 126u32.saturating_sub(exp);
+        if shift >= 25 {
+            return sign;
+        }
+        let sig = (abs & 0x007f_ffff) | 0x0080_0000;
+        let kept = sig >> shift;
+        let rem = sig & ((1u32 << shift) - 1);
+        let half_bit = 1u32 << (shift - 1);
+        let up = rem > half_bit || (rem == half_bit && (kept & 1) != 0);
+        return sign | ((kept + u32::from(up)) as u16);
+    }
+    let rebased = abs - (112 << 23);
+    let kept = rebased >> 13;
+    let rem = rebased & 0x1fff;
+    let up = rem > 0x1000 || (rem == 0x1000 && (kept & 1) != 0);
+    sign | ((kept + u32::from(up)) as u16)
+}
+
 /// What a pure operation gives. Truth values are 0 and 1.
 pub fn compute(op: Op, arguments: &[u32]) -> u32 {
     let flush = op.flushes() == Some(true);
@@ -741,6 +798,15 @@ pub fn compute(op: Op, arguments: &[u32]) -> u32 {
         Op::ToFloat { signed: true } => (raw(0) as i32 as f32).to_bits(),
         Op::ToInteger { signed: false } => float(0) as u32,
         Op::ToInteger { signed: true } => float(0) as i32 as u32,
+        Op::UnpackHalf { high } => {
+            let half = if high { (raw(0) >> 16) as u16 } else { raw(0) as u16 };
+            f16_to_f32_bits(half)
+        }
+        Op::PackHalf2 => {
+            let lo = u32::from(f32_bits_to_f16(raw(0)));
+            let hi = u32::from(f32_bits_to_f16(raw(1)));
+            lo | (hi << 16)
+        }
         Op::Phi { .. }
         | Op::Input(_)
         | Op::LoadConstant { .. }

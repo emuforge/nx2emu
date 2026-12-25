@@ -99,7 +99,7 @@ fn stays(program: &Program, stage: Stage, value: Value, never: &[bool]) -> bool 
     };
     match op {
         Op::Const(bits) => bits & 0x7f80_0000 != 0 || bits & !SIGN == 0,
-        Op::ToFloat { .. } | Op::FloatRound { .. } => true,
+        Op::ToFloat { .. } | Op::FloatRound { .. } | Op::UnpackHalf { .. } => true,
         Op::FloatFunction {
             function: Function::Cos | Function::Log2 | Function::ReciprocalRoot | Function::Root,
             ..

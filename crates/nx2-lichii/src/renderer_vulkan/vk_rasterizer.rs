@@ -534,7 +534,7 @@ macro_rules! pipelines {
 
 /// `submission_policy.h`
 pub mod submission_policy {
-    pub const DEFAULT_NATIVE_BUDGET: u32 = 256;
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 128;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action {
@@ -1454,6 +1454,7 @@ pub struct RasterizerVulkan {
     render_retired_list_copies: Vec<(u64, StagingBufferRef)>,
     render_flush_flags: Flags,
     urgent_flush_requested: Arc<AtomicBool>,
+    urgent_fence_release: Arc<AtomicBool>,
     posted_fence_playing: bool,
     query_sync_owed: bool,
     active_render_view: Option<(i32, Box<Maxwell3D>)>,
@@ -1535,7 +1536,6 @@ enum RenderPacketKind {
     FlushDeferredIfDue,
     SignalFence,
     SignalReference,
-    KickPendingFences,
     ReleaseSignaledFences,
     TextureWrites,
     TickFrameRender,
@@ -2032,6 +2032,7 @@ impl RasterizerVulkan {
             render_retired_list_copies: Vec::new(),
             render_flush_flags: std::array::from_fn(|_| false),
             urgent_flush_requested: Arc::new(AtomicBool::new(false)),
+            urgent_fence_release: Arc::new(AtomicBool::new(false)),
             posted_fence_playing: false,
             query_sync_owed: false,
             active_render_view: None,
@@ -2070,7 +2071,7 @@ impl RasterizerVulkan {
         let wake = Arc::new(WakeSignal::new());
         let (sender, mut receiver) =
             nx2_render_follower::follower::<RenderSlot, ()>(nx2_render_follower::Config {
-                slots: 256,
+                slots: 512,
                 render_wake: Some(Arc::clone(&wake)),
                 ..nx2_render_follower::Config::default()
             });
@@ -2135,6 +2136,13 @@ impl RasterizerVulkan {
     #[must_use]
     pub fn urgent_flush_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.urgent_flush_requested)
+    }
+
+    /// Shared urgent fence-release flag set by `GPUFencingThread` so `GPURender` releases
+    /// signaled GPU fences right after the next packet instead of queuing behind buffered draws.
+    #[must_use]
+    pub fn urgent_fence_release_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.urgent_fence_release)
     }
 
     /// Whether the `"GPURender"` follower thread is currently active.
@@ -2498,11 +2506,6 @@ impl RasterizerVulkan {
                     crate::fence_manager::FenceManager::signal_reference(this);
                 });
             }
-            RenderPacketKind::KickPendingFences => {
-                self.run_posted_fence_on_render(|this| {
-                    crate::fence_manager::FenceManager::kick_pending_fences(this);
-                });
-            }
             RenderPacketKind::ReleaseSignaledFences => {
                 self.run_posted_fence_on_render(|this| {
                     crate::fence_manager::FenceManager::flush_unsubmitted_and_release(this);
@@ -2523,6 +2526,14 @@ impl RasterizerVulkan {
             && self.urgent_flush_requested.swap(false, Ordering::AcqRel)
         {
             self.flush_deferred_on_render();
+        }
+        if self.urgent_fence_release.load(Ordering::Relaxed)
+            && !self.fence_manager.has_pending_buffer_flushes()
+            && self.urgent_fence_release.swap(false, Ordering::AcqRel)
+        {
+            self.run_posted_fence_on_render(|this| {
+                crate::fence_manager::FenceManager::flush_unsubmitted_and_release(this);
+            });
         }
     }
 
@@ -2551,9 +2562,12 @@ impl RasterizerVulkan {
         if self.render_follower.is_none() {
             return false;
         }
-        if !self.scheduler.has_flush_pending()
-            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
-        {
+        let pending = self.render_follower.as_ref().is_some_and(|h| h.sender.pending());
+        if !self.scheduler.has_flush_pending() && !pending {
+            return true;
+        }
+        self.urgent_flush_requested.store(true, Ordering::Release);
+        if pending {
             return true;
         }
         self.unlend_sequence += 1;
@@ -2630,20 +2644,6 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `kick_pending_fences` onto `"GPURender"` when `fence_postable()`.
-    pub fn try_post_kick_pending_fences(&mut self) -> bool {
-        if !self.fence_postable() {
-            return false;
-        }
-        self.unlend_sequence += 1;
-        let seq = self.unlend_sequence;
-        let host = self.render_follower.as_mut().expect("render_follower checked");
-        host.sender.emplace(seq, |slot| {
-            slot.kind = RenderPacketKind::KickPendingFences;
-        });
-        true
-    }
-
     /// Posts `flush_unsubmitted_and_release` onto `"GPURender"` (called by `GPUFencingThread`)
     /// without draining `GPURender` whenever no queued fence carries `BUFFER_FLUSHES`.
     pub fn try_post_release_signaled_fences(&mut self) -> bool {
@@ -2651,6 +2651,11 @@ impl RasterizerVulkan {
             return false;
         }
         if !self.fence_manager.has_pending_fences() && !self.scheduler.has_flush_pending() {
+            return true;
+        }
+        self.urgent_fence_release.store(true, Ordering::Release);
+        let pending = self.render_follower.as_ref().is_some_and(|h| h.sender.pending());
+        if pending {
             return true;
         }
         self.unlend_sequence += 1;

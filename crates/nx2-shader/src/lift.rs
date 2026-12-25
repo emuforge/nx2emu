@@ -1488,17 +1488,24 @@ impl Lift {
             Code::F2fp => {
                 refuse(instruction.flag(Field::High))?;
                 let to = Self::rounding(instruction);
-                let high = if instruction.flag(Field::Merge) {
-                    let c = self.plain(instruction, Field::C, 0)?;
-                    self.with(Op::And, c, 0xffff)
-                } else {
-                    let a = self.float(instruction, Field::A)?;
-                    self.pack(a, to)
-                };
-                let high = self.with(Op::ShiftLeft, high, 16);
-                let low = self.float(instruction, Field::B)?;
-                let low = self.pack(low, to);
-                let value = self.emit(Op::Or, &[high, low]);
+                let value =
+                    if !self.exact && to == Rounding::Even && !instruction.flag(Field::Merge) {
+                        let a = self.float(instruction, Field::A)?;
+                        let b = self.float(instruction, Field::B)?;
+                        self.emit(Op::PackHalf2, &[b, a])
+                    } else {
+                        let high = if instruction.flag(Field::Merge) {
+                            let c = self.plain(instruction, Field::C, 0)?;
+                            self.with(Op::And, c, 0xffff)
+                        } else {
+                            let a = self.float(instruction, Field::A)?;
+                            self.pack(a, to)
+                        };
+                        let high = self.with(Op::ShiftLeft, high, 16);
+                        let low = self.float(instruction, Field::B)?;
+                        let low = self.pack(low, to);
+                        self.emit(Op::Or, &[high, low])
+                    };
                 self.write(instruction, &[value])?;
             }
             Code::F2ip => {

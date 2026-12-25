@@ -196,6 +196,7 @@ const TASK_ROW: u32 = 64;
 
 type Id = u32;
 type HmmaCacheEntry = ((u8, bool, Vec<Value>), Id);
+type SampleCacheEntry = ((u16, Sampling, [i8; 3], Vec<Value>), Id, Id);
 
 fn put(section: &mut Vec<u32>, code: u16, words: &[u32]) {
     section.push(((words.len() as u32 + 1) << 16) | u32::from(code));
@@ -283,6 +284,17 @@ struct Writer<'a> {
     denormals: Denormals,
     /// The image and arguments of the load before this instruction, and the texel. Its components are loads of their own.
     texel: Option<((u16, Vec<Value>), Id)>,
+    /// Last emitted multi-component texture sample result `(vec4_id, component_type)` in this block,
+    /// shared across components of the same guest `TEX`/`TLD`/`TLD4`/`TXD` instruction.
+    sample_cache: Option<SampleCacheEntry>,
+    /// Per-block cache of `GLSL.std.450` `UnpackHalf2x16` results keyed by source `u32` SPIR-V id.
+    unpack_half_cache: HashMap<Id, Id>,
+    /// Bitmask of constant-buffer banks that have at least one dynamically indexed load.
+    dynamic_cb_banks: u32,
+    /// Storage buffer pointers that are written or atomically modified by this shader.
+    written_ssbos: BTreeSet<Pointer>,
+    /// Hoisted `(base_lo_aligned, base_hi)` constant-buffer loads for direct SSBO pointers in `self.early`.
+    pointer_bases: HashMap<Pointer, (Id, Id)>,
     /// The number of the last meeting that a lane with more to do came to, and how often this one has met the others.
     meetings: Option<[Id; 2]>,
     /// The push constants of [`Rescaling`], and those with the render area's size.
@@ -306,7 +318,7 @@ struct Writer<'a> {
     bindless_sampled_images: BTreeMap<Id, Id>,
     /// Global bindless storage-image runtime arrays at `(Set 0, Binding 2)`, keyed by `OpTypeImage` id.
     bindless_storage_images: BTreeMap<Id, Id>,
-    /// In `bindless_bda` mode: `(img_slot_id, samp_slot_id)` loaded in `self.early` for each texture number.
+    /// In `bindless_bda` mode: `(img_val_id, samp_val_id)` loaded in `self.early` for each texture number.
     bindless_texture_slots: BTreeMap<u16, (Id, Id)>,
     /// In `bindless_bda` mode: `img_slot_id` loaded in `self.early` for each storage image number.
     bindless_image_slots: BTreeMap<u16, Id>,
@@ -776,6 +788,28 @@ pub fn write(
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
 ) -> Result<SpirvOutput, Error> {
+    let mut dynamic_cb_banks = 0u32;
+    let mut written_ssbos = BTreeSet::new();
+    for block in &program.blocks {
+        for &value in &block.instructions {
+            match program.op(value) {
+                Op::LoadConstant { bank }
+                    if !matches!(program.op(program.arguments(value)[0]), Op::Const(_))
+                        && u32::from(bank) < 32 =>
+                {
+                    dynamic_cb_banks |= 1u32 << bank;
+                }
+                Op::Store { space: Space::Global, .. }
+                | Op::Atomic { space: Space::Global, .. } => {
+                    let addr = program.arguments(value)[0];
+                    if let Some(ptrs) = pointers.get(&addr) {
+                        written_ssbos.extend(ptrs.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let writer = Writer {
         program,
         pointers,
@@ -822,6 +856,11 @@ pub fn write(
         flush_by_hand: false,
         denormals: Denormals::new(program, stage),
         texel: None,
+        sample_cache: None,
+        unpack_half_cache: HashMap::new(),
+        dynamic_cb_banks,
+        written_ssbos,
+        pointer_bases: HashMap::new(),
         meetings: None,
         rescaling_words: None,
         render_area: None,
@@ -1781,16 +1820,22 @@ impl Writer<'_> {
     fn block(&mut self, at: usize) -> Result<(), Error> {
         self.here.clear();
         self.texel = None;
+        self.sample_cache = None;
+        self.unpack_half_cache.clear();
         self.hmma_cache = None;
         let program = self.program;
         for &value in &program.blocks[at].instructions {
-            if matches!(program.op(value), Op::Phi { .. } | Op::Const(_) | Op::Bool(_)) {
+            let op = program.op(value);
+            if matches!(op, Op::Phi { .. } | Op::Const(_) | Op::Bool(_)) {
                 continue;
             }
-            if !matches!(program.op(value), Op::ImageLoad { .. }) {
+            if !matches!(op, Op::ImageLoad { .. }) {
                 self.texel = None;
             }
-            if !matches!(program.op(value), Op::Hmma { .. }) {
+            if op.has_effect() || matches!(op, Op::Barrier | Op::Meet) {
+                self.sample_cache = None;
+            }
+            if !matches!(op, Op::Hmma { .. }) {
                 self.hmma_cache = None;
             }
             let id = self.instruction(value);
@@ -1962,6 +2007,29 @@ impl Writer<'_> {
                 self.on_ints(op::Bitcast, &[id])
             }
             Op::ToInteger { signed } => self.as_integer(signed, x[0]),
+            Op::UnpackHalf { high } => {
+                let pair = self.global(op::TypeVector, &[float, 2]);
+                let unpacked = match self.unpack_half_cache.get(&x[0]).copied() {
+                    Some(cached) => cached,
+                    None => {
+                        // GLSL.std.450 UnpackHalf2x16 = 62
+                        let vec2 = self.library(pair, 62, &[x[0]]);
+                        self.unpack_half_cache.insert(x[0], vec2);
+                        vec2
+                    }
+                };
+                let lane = self.emit(op::CompositeExtract, float, &[unpacked, u32::from(high)]);
+                self.on_ints(op::Bitcast, &[lane])
+            }
+            Op::PackHalf2 => {
+                let int = self.int();
+                let pair = self.global(op::TypeVector, &[float, 2]);
+                let lo = self.emit(op::Bitcast, float, &[x[0]]);
+                let hi = self.emit(op::Bitcast, float, &[x[1]]);
+                let vec2 = self.emit(op::CompositeConstruct, pair, &[lo, hi]);
+                // GLSL.std.450 PackHalf2x16 = 58
+                self.library(int, 58, &[vec2])
+            }
             Op::Input(input) => match input {
                 Input::Local(axis) => self.input(27, Some(axis)),
                 Input::Group(axis) => self.input(26, Some(axis)),
@@ -2131,7 +2199,7 @@ impl Writer<'_> {
                 let bits = self.attribute(place, what);
                 self.rescaled_position(place, bits)
             }
-            Op::Sample { .. } => self.sample(what, &x),
+            Op::Sample { .. } => self.sample(value, what, &x),
             Op::TextureSize { texture, place } => {
                 let size = self.texture_size(texture, place, x[0]);
                 self.rescaled_size(texture, place, size)
@@ -2415,27 +2483,27 @@ impl Writer<'_> {
         }
         let sampled = self.global(op::TypeSampledImage, &[image]);
         if self.host.bindless_bda {
-            let (img_slot, samp_slot) =
+            let (img_val, samp_val) =
                 self.bindless_texture_slots.get(&number).copied().unwrap_or_else(|| {
                     let (bank, offset) = (bank.into(), offset.into());
                     let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
                     let row = self.load_draw_row_with_meta(resource, u32::MAX, handle_program);
+                    let img_arr = self.bindless_image_array(image, 1);
+                    let samp_arr = self.bindless_sampler_array();
+                    let sampler_ty = self.global(op::TypeSampler, &[]);
+                    let img_ptr_ty = self.pointer(0, image);
+                    let samp_ptr_ty = self.pointer(0, sampler_ty);
                     std::mem::swap(&mut self.code, &mut self.early);
                     let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
                     let samp_slot = self.on_ints(op::CompositeExtract, &[row, 1]);
+                    let img_ptr = self.emit(op::AccessChain, img_ptr_ty, &[img_arr, img_slot]);
+                    let samp_ptr = self.emit(op::AccessChain, samp_ptr_ty, &[samp_arr, samp_slot]);
+                    let img_val = self.emit(op::Load, image, &[img_ptr]);
+                    let samp_val = self.emit(op::Load, sampler_ty, &[samp_ptr]);
                     std::mem::swap(&mut self.code, &mut self.early);
-                    self.bindless_texture_slots.insert(number, (img_slot, samp_slot));
-                    (img_slot, samp_slot)
+                    self.bindless_texture_slots.insert(number, (img_val, samp_val));
+                    (img_val, samp_val)
                 });
-            let img_arr = self.bindless_image_array(image, 1);
-            let samp_arr = self.bindless_sampler_array();
-            let sampler_ty = self.global(op::TypeSampler, &[]);
-            let img_ptr_ty = self.pointer(0, image);
-            let samp_ptr_ty = self.pointer(0, sampler_ty);
-            let img_ptr = self.emit(op::AccessChain, img_ptr_ty, &[img_arr, img_slot]);
-            let samp_ptr = self.emit(op::AccessChain, samp_ptr_ty, &[samp_arr, samp_slot]);
-            let img_val = self.emit(op::Load, image, &[img_ptr]);
-            let samp_val = self.emit(op::Load, sampler_ty, &[samp_ptr]);
             let combined = self.emit(op::SampledImage, sampled, &[img_val, samp_val]);
             return (combined, image);
         }
@@ -2449,8 +2517,8 @@ impl Writer<'_> {
         (self.emit(op::Load, sampled, &[variable]), image)
     }
 
-    /// A component's bits. Each component is a sample of its own, and drivers make one of those that are the same.
-    fn sample(&mut self, sample: Op, x: &[Id]) -> Id {
+    /// A component's bits. Components of the same guest sample share one emitted vector sample.
+    fn sample(&mut self, value: Value, sample: Op, x: &[Id]) -> Id {
         const BIAS: u32 = 1;
         const LEVEL: u32 = 2;
         const GRAD: u32 = 4;
@@ -2461,7 +2529,23 @@ impl Writer<'_> {
             unreachable!("only samples come here");
         };
         let Texture { kind, texel, depth, .. } = self.program.textures[usize::from(number)];
+        let is_one = depth && !matches!(how, Sampling::Gather(_) | Sampling::GatherPtp { .. });
         let (int, float) = (self.int(), self.float());
+        let key = (!is_one).then(|| (number, how, offsets, self.program.arguments(value).to_vec()));
+        if let Some((cached_vec, cached_of)) = key.as_ref().and_then(|key| {
+            self.sample_cache
+                .as_ref()
+                .filter(|(cached_key, _, _)| cached_key == key)
+                .map(|&(_, vec_id, of_ty)| (vec_id, of_ty))
+        }) {
+            let extracted =
+                self.emit(op::CompositeExtract, cached_of, &[cached_vec, component.into()]);
+            return if cached_of == int {
+                extracted
+            } else {
+                self.on_ints(op::Bitcast, &[extracted])
+            };
+        }
         let of = self.kind(texel);
         let (texture, image) = self.load_texture(number);
         let (axes, is_array) = kind.axes();
@@ -2618,13 +2702,15 @@ impl Writer<'_> {
             words.extend(options);
         }
         // A comparison gives one value, and all others four.
-        let is_one = depth && !matches!(how, Sampling::Gather(_) | Sampling::GatherPtp { .. });
         let value = if is_one {
             self.emit(code, float, &words)
         } else {
             let four = self.global(op::TypeVector, &[of, 4]);
-            let value = self.emit(code, four, &words);
-            self.emit(op::CompositeExtract, of, &[value, component.into()])
+            let vec_val = self.emit(code, four, &words);
+            if let Some(key) = key {
+                self.sample_cache = Some((key, vec_val, of));
+            }
+            self.emit(op::CompositeExtract, of, &[vec_val, component.into()])
         };
         if of == int { value } else { self.on_ints(op::Bitcast, &[value]) }
     }
@@ -3284,11 +3370,14 @@ impl Writer<'_> {
     fn buffer_type(&mut self, member: Id, code: u16, stride: u32, more: &[u32]) -> Id {
         let mut words = vec![member];
         words.extend_from_slice(more);
-        let known = self.shared.contains_key(&(code, words.clone()));
+        let array_known = self.shared.contains_key(&(code, words.clone()));
         let array = self.global(code, &words);
-        let block = self.global(op::TypeStruct, &[array]);
-        if !known {
+        if !array_known {
             put(&mut self.decorations, op::Decorate, &[array, 6, stride]);
+        }
+        let block_known = self.shared.contains_key(&(op::TypeStruct, vec![array]));
+        let block = self.global(op::TypeStruct, &[array]);
+        if !block_known {
             put(&mut self.decorations, op::Decorate, &[block, 2]);
             put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, 0]);
         }
@@ -3370,7 +3459,11 @@ impl Writer<'_> {
             writer.read(at, true)
         };
         let is_by_address = self.is_by_address();
-        if (end < WHOLE || most < WHOLE) && !is_by_address {
+        let is_static_only_bank =
+            u32::from(bank) < 32 && (self.dynamic_cb_banks & (1u32 << bank)) == 0;
+        if (known.is_some() && end <= WHOLE && self.host.bindless_bda && is_static_only_bank)
+            || ((end < WHOLE || most < WHOLE) && !is_by_address)
+        {
             return read(self, row);
         }
         if let Some(&words) = self.sizes_of.get(&variable) {
@@ -3382,6 +3475,17 @@ impl Writer<'_> {
                 self.on_ints(op::BitwiseOr, &[at, word])
             };
             let inside = self.on_truths(op::ULessThan, &[at, words]);
+            if self.host.bindless_bda {
+                // In bindless BDA mode, unbound rows point to the 64 KiB zeroed null buffer and
+                // every bound buffer has at least 4 valid bytes at offset 0, so clamping out-of-range
+                // reads to (row=0, word=0) keeps dynamic CB loads completely branchless.
+                let safe_row = self.on_ints(op::Select, &[inside, row, zero]);
+                let safe_word = self.on_ints(op::Select, &[inside, word, zero]);
+                let at_ptr =
+                    self.emit(op::AccessChain, kind, &[variable, zero, safe_row, safe_word]);
+                let value = self.read(at_ptr, true);
+                return self.on_ints(op::Select, &[inside, value, zero]);
+            }
             let (before, then, merge) = (self.label, self.id(), self.id());
             self.plain(op::SelectionMerge, &[merge, 0]);
             self.plain(op::BranchConditional, &[inside, then, merge]);
@@ -3405,7 +3509,12 @@ impl Writer<'_> {
         let variable = if let Some(&variable) = self.buffers.get(&pointer) {
             variable
         } else {
-            let block = self.buffer_type(int, op::TypeRuntimeArray, 4, &[]);
+            let read_only = !self.program.coherent_global && !self.written_ssbos.contains(&pointer);
+            let block = if read_only && self.is_by_address() {
+                self.buffer_type_ro(int, op::TypeRuntimeArray, 4, &[])
+            } else {
+                self.buffer_type(int, op::TypeRuntimeArray, 4, &[])
+            };
             let resource = Resource::StorageBuffer {
                 bank: pointer.bank.into(),
                 offset: pointer.offset,
@@ -3413,6 +3522,10 @@ impl Writer<'_> {
             };
             let variable =
                 self.bind_with_meta(STORAGE, block, resource, pointer.indirect_offset, u32::MAX);
+            if read_only && !self.is_by_address() {
+                // Decorate NonWritable (24)
+                put(&mut self.decorations, op::Decorate, &[variable, 24]);
+            }
             self.buffers.insert(pointer, variable);
             variable
         };
@@ -3447,7 +3560,7 @@ impl Writer<'_> {
             let w1 = self.on_ints(op::IAdd, &[w0, one]);
             let class = if self.is_by_address() { BY_ADDRESS } else { STORAGE };
             let ptr_ty = self.pointer(class, int);
-            if self.is_by_address() {
+            let (lo, hi) = if self.is_by_address() {
                 let end = self.sizes_of[&holder];
                 let in_bounds = self.on_truths(op::ULessThan, &[w1, end]);
                 let (before, then, merge) = (self.label, self.id(), self.id());
@@ -3469,15 +3582,35 @@ impl Writer<'_> {
                 let p1 = self.emit(op::AccessChain, ptr_ty, &[holder, zero, w1]);
                 let hi = self.read(p1, true);
                 (lo, hi)
-            }
+            };
+            let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
+            (self.on_ints(op::BitwiseAnd, &[lo, mask]), hi)
+        } else if let Some(&cached) = self.pointer_bases.get(&pointer) {
+            cached
         } else {
-            (
-                self.load_constant(bank, row, word_lo, (Some(offset), offset)),
-                self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4)),
-            )
+            const WHOLE: u32 = 0x1_0000;
+            let end = (offset & !3).saturating_add(8);
+            let is_static_only_bank =
+                u32::from(bank) < 32 && (self.dynamic_cb_banks & (1u32 << bank)) == 0;
+            let can_hoist_early = (end <= WHOLE && self.host.bindless_bda && is_static_only_bank)
+                || (end < WHOLE && !self.is_by_address());
+            if can_hoist_early {
+                self.ensure_constant_bank(bank, end);
+                std::mem::swap(&mut self.code, &mut self.early);
+                let lo = self.load_constant(bank, row, word_lo, (Some(offset), offset));
+                let hi = self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4));
+                let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
+                let aligned_lo = self.on_ints(op::BitwiseAnd, &[lo, mask]);
+                std::mem::swap(&mut self.code, &mut self.early);
+                self.pointer_bases.insert(pointer, (aligned_lo, hi));
+                (aligned_lo, hi)
+            } else {
+                let lo = self.load_constant(bank, row, word_lo, (Some(offset), offset));
+                let hi = self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4));
+                let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
+                (self.on_ints(op::BitwiseAnd, &[lo, mask]), hi)
+            }
         };
-        let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
-        let base_lo = self.on_ints(op::BitwiseAnd, &[base_lo, mask]);
         let bytes = self.on_ints(op::ISub, &[low, base_lo]);
         let borrow = self.on_truths(op::ULessThan, &[low, base_lo]);
         let (zero, one) = (self.number(0), self.number(1));
@@ -3740,6 +3873,12 @@ impl Writer<'_> {
         }
         let (int, zero) = (self.int(), self.number(0));
         let (when, global) = self.prepare_access(value, space, x[0], x[1], x[2], false);
+        if space != Space::Global
+            && self.program.op(self.program.arguments(value)[2]) == Op::Bool(true)
+            && when == x[2]
+        {
+            return self.load_body(space, bytes, signed, x[0], global);
+        }
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);
@@ -3802,6 +3941,13 @@ impl Writer<'_> {
             }
         }
         let (when, global) = self.prepare_access(value, space, x[0], x[1], x[2], true);
+        if space != Space::Global
+            && self.program.op(self.program.arguments(value)[2]) == Op::Bool(true)
+            && when == x[2]
+        {
+            self.store_body(space, bytes, x[0], x[3], global);
+            return 0;
+        }
         let (then, merge) = (self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);

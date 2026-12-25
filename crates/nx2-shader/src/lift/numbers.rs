@@ -455,6 +455,10 @@ impl Lift {
 
     /// A float of 32 bits as a half in the lowest 16.
     pub(super) fn pack(&mut self, value: Value, to: Rounding) -> Value {
+        if !self.exact && to == Rounding::Even {
+            let zero = self.number(0);
+            return self.emit(Op::PackHalf2, &[value, zero]);
+        }
         let below = Op::Less { signed: false };
         let one = self.number(1);
         let top = self.right(value, 16);
@@ -551,8 +555,19 @@ impl Lift {
                 _ => return Err(unsupported(self.offset, instruction)),
             };
             let word = self.plain(instruction, field, 0)?;
-            let word = if high { self.right(word, 16) } else { word };
-            self.unpack(word, flush)
+            if !self.exact {
+                let mut unpacked = self.emit(Op::UnpackHalf { high }, &[word]);
+                if flush {
+                    let mag = self.with(Op::And, unpacked, !SIGN);
+                    let small = self.with(Op::Less { signed: false }, mag, 0x3880_0000);
+                    let sign = self.with(Op::And, unpacked, SIGN);
+                    unpacked = self.emit(Op::Select, &[small, sign, unpacked]);
+                }
+                unpacked
+            } else {
+                let word = if high { self.right(word, 16) } else { word };
+                self.unpack(word, flush)
+            }
         };
         if source.absolute {
             value = self.with(Op::And, value, !SIGN);
@@ -585,6 +600,7 @@ impl Lift {
         let flush = instruction.flag(Field::FlushDenormals) || zero_wins;
         let wide = instruction.flag(Field::Wide);
         let plain = Op::FloatMul { flush: false };
+        let pack_pair_fast = !wide && !self.exact && !flush && relu_pred.is_none();
         let mut results = Vec::new();
         for lane in 0..if wide { 1 } else { 2 } {
             let a = self.half(instruction, Field::A, lane, flush)?;
@@ -608,16 +624,27 @@ impl Lift {
                 }
                 Code::Hfma2 => {
                     let c = self.half(instruction, Field::C, lane, flush)?;
-                    // The product is exact. The sum keeps in its last bit that it is not, for the second rounding.
-                    let product = self.emit(plain, &[a, b]);
-                    let none = either_zero(self);
-                    let product = if zero_wins {
-                        self.emit(Op::Select, &[none, zero, product])
+                    if !self.exact {
+                        if zero_wins {
+                            let product = self.emit(plain, &[a, b]);
+                            let none = either_zero(self);
+                            let product = self.emit(Op::Select, &[none, zero, product]);
+                            self.emit(Op::FloatAdd { flush: false }, &[product, c])
+                        } else {
+                            self.emit(Op::FloatFused { flush: false }, &[a, b, c])
+                        }
                     } else {
-                        product
-                    };
-                    let (sum, error) = self.sum_and_error(product, c);
-                    if wide { sum } else { self.odd(sum, error) }
+                        // The product is exact. The sum keeps in its last bit that it is not, for the second rounding.
+                        let product = self.emit(plain, &[a, b]);
+                        let none = either_zero(self);
+                        let product = if zero_wins {
+                            self.emit(Op::Select, &[none, zero, product])
+                        } else {
+                            product
+                        };
+                        let (sum, error) = self.sum_and_error(product, c);
+                        if wide { sum } else { self.odd(sum, error) }
+                    }
                 }
                 _ => {
                     let least = self.predicate(instruction, Field::PredicateIn);
@@ -631,7 +658,7 @@ impl Lift {
                 value = self.emit(Op::FloatMax { flush: false }, &[value, zero]);
                 value = self.emit(Op::FloatMin { flush: false }, &[value, one]);
             }
-            if !wide {
+            if !wide && !pack_pair_fast {
                 value = self.pack(value, Rounding::Even);
                 if flush {
                     let size = self.with(Op::And, value, 0x7fff);
@@ -655,8 +682,12 @@ impl Lift {
             results.push(value);
         }
         let value = if let [low, high] = results[..] {
-            let high = self.with(Op::ShiftLeft, high, 16);
-            self.emit(Op::Or, &[low, high])
+            if pack_pair_fast {
+                self.emit(Op::PackHalf2, &[low, high])
+            } else {
+                let high = self.with(Op::ShiftLeft, high, 16);
+                self.emit(Op::Or, &[low, high])
+            }
         } else {
             results[0]
         };
