@@ -709,8 +709,10 @@ impl QuadIndexBuffer {
     }
 
     fn update_buffer(&mut self, runtime: &mut Runtime<'_>, num_indices: u32) {
-        while self.retired_buffers.first().is_some_and(|(tick, _)| runtime.is_free(*tick)) {
-            self.retired_buffers.remove(0);
+        if runtime.scheduler.is_some() {
+            while self.retired_buffers.first().is_some_and(|(tick, _)| runtime.is_free(*tick)) {
+                self.retired_buffers.remove(0);
+            }
         }
         if num_indices <= self.num_indices {
             return;

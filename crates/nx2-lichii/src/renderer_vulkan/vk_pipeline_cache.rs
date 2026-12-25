@@ -80,6 +80,7 @@ use crate::cache_types::GPUVAddr;
 use crate::common::thread_worker::ThreadWorker;
 use crate::memory_manager::{BoundMemoryManager, MemoryManager};
 use crate::rasterizer_interface::{DiskResourceLoadCallback, LoadCallbackStage};
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::fast_graphics_pipeline::vk_pipeline_library::GraphicsPipelineLibraryCache;
 use crate::renderer_vulkan::fixed_pipeline_state::disabled_color_aliases::can_keep_draw_color_formats;
 use crate::renderer_vulkan::fixed_pipeline_state::{
@@ -1007,11 +1008,11 @@ pub struct PipelineCache {
     compute_cache: ComputeCache,
     /// Zero-aliasing unlent side tables read by `GPUBack` while `GPURender` owns `&mut Pipeline`.
     unlent_graphics_by_key:
-        HashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
-    unlent_graphics_specs: HashMap<usize, (Arc<GraphicsBackSpec>, u64)>,
-    unlent_graphics_caches: HashMap<usize, Box<BackHalfCaches>>,
+        FastHashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
+    unlent_graphics_specs: FastHashMap<usize, (Arc<GraphicsBackSpec>, u64)>,
+    unlent_graphics_caches: FastHashMap<usize, Box<BackHalfCaches>>,
     unlent_compute_by_key:
-        HashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
+        FastHashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
     /// them (tick, pipeline)
     retired_compute_pipelines: VecDeque<(u64, Box<ComputePipeline>)>,
@@ -1518,10 +1519,10 @@ impl PipelineCache {
             rebuilt_from_kept: 0,
             translated_again: 0,
             compute_cache: HashMap::new(),
-            unlent_graphics_by_key: HashMap::new(),
-            unlent_graphics_specs: HashMap::new(),
-            unlent_graphics_caches: HashMap::new(),
-            unlent_compute_by_key: HashMap::new(),
+            unlent_graphics_by_key: FastHashMap::default(),
+            unlent_graphics_specs: FastHashMap::default(),
+            unlent_graphics_caches: FastHashMap::default(),
+            unlent_compute_by_key: FastHashMap::default(),
             retired_compute_pipelines: VecDeque::new(),
             graphics_cache: HashMap::new(),
             async_runtime_builds: HashMap::new(),
@@ -1859,8 +1860,7 @@ impl PipelineCache {
         let mut flushed = false;
         if key_unchanged
             && let Some(ptr) = self.current_pipeline
-            && !self.vertex_input_lent
-            && !mesh_draw
+            && (mesh_draw || !self.vertex_input_lent)
         {
             let bound = BoundMemoryManager {
                 memory: gpu_memory,
@@ -1868,15 +1868,19 @@ impl PipelineCache {
                     flushed = true;
                 },
             };
-            if self.base.stages_clean(maxwell3d, &bound) && !flushed {
-                if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
-                    && !spec.is_mesh_pipeline
-                {
-                    *last_used = frame_count;
-                    return Some((ptr, Arc::clone(spec)));
-                }
+            let clean = self.base.stages_clean(maxwell3d, &bound);
+            if flushed {
+                return None;
             }
-            return None;
+            if clean
+                && let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+                && spec.is_mesh_pipeline == mesh_draw
+            {
+                *last_used = frame_count;
+                return Some((ptr, Arc::clone(spec)));
+            }
+            // Fall through when shader stages changed (or current pipeline was not yet unlent)
+            // so already-built pipelines in `unlent_graphics_by_key` hit without lending.
         }
         let hashes = self.graphics_key.unique_hashes;
         let refreshed = {
@@ -1893,18 +1897,14 @@ impl PipelineCache {
         }
         if key_unchanged
             && let Some(ptr) = self.current_pipeline
-            && !mesh_draw
-            && !self.vertex_input_lent
+            && (mesh_draw || !self.vertex_input_lent)
             && hashes == self.graphics_key.unique_hashes
             && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
+            && let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+            && spec.is_mesh_pipeline == mesh_draw
         {
-            if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
-                && !spec.is_mesh_pipeline
-            {
-                *last_used = frame_count;
-                return Some((ptr, Arc::clone(spec)));
-            }
-            return None;
+            *last_used = frame_count;
+            return Some((ptr, Arc::clone(spec)));
         }
         if self.vertex_input_lent && !mesh_draw {
             self.vertex_input_lent = false;
@@ -1956,7 +1956,28 @@ impl PipelineCache {
             workgroup_size: [qmd.block_dim_x(), qmd.block_dim_y(), qmd.block_dim_z()],
         };
         let lookup = dispatch_lookup_key(kepler_compute, &key);
-        let (ptr, spec) = self.unlent_compute_by_key.get(&lookup)?;
+        let at = find_compute_pipeline(&self.compute_cache, &lookup)?;
+        let entry = self.compute_cache.get(&at)?;
+        if entry.pending_rebuild.is_some()
+            || (!entry.null_pointer_slots.is_empty()
+                && entry.rebuilds < MAX_COMPUTE_REBUILDS
+                && stale_null_pointer_slot(kepler_compute, gpu_memory, entry))
+        {
+            return None;
+        }
+        if kepler_compute.is_native_mode() {
+            let schema_gen = nx2_compute_writes::generation();
+            let program_address =
+                kepler_compute.regs.code_loc.address() + u64::from(qmd.program_start());
+            let as_id = gpu_memory.get_id() as u64;
+            if entry.write_schema_generation != schema_gen
+                || entry.write_schema_addr != program_address
+                || entry.write_schema_as != as_id
+            {
+                return None;
+            }
+        }
+        let (ptr, spec) = self.unlent_compute_by_key.get(&at)?;
         Some((*ptr, Arc::clone(spec)))
     }
 
@@ -2004,11 +2025,21 @@ impl PipelineCache {
                     report_runtime_pipeline(RuntimeBuild::Prebuild, waited, "", None);
                 }
                 for (stored_lookup, stored_entry) in prebuilt.entries {
-                    cache_built_compute_pipeline(
+                    let cached = cache_built_compute_pipeline(
                         &mut self.compute_cache,
                         &stored_lookup,
                         stored_entry,
                     );
+                    if cached
+                        && let Some(stored) = self.compute_cache.get_mut(&stored_lookup)
+                        && let Some(pipeline) = stored.pipeline.as_deref_mut()
+                        && pipeline.can_unlend()
+                        && pipeline.is_built()
+                    {
+                        let ptr = std::ptr::from_mut(pipeline);
+                        let spec = pipeline.back_spec();
+                        self.unlent_compute_by_key.insert(stored_lookup, (ptr, spec));
+                    }
                 }
                 found = find_compute_pipeline(&self.compute_cache, &lookup);
             }
@@ -2147,8 +2178,7 @@ impl PipelineCache {
                 entry.write_schema_as = as_id;
             }
         }
-        let unlent_spec = if entry.pending_rebuild.is_none() && entry.null_pointer_slots.is_empty()
-        {
+        let unlent_spec = if entry.pending_rebuild.is_none() {
             entry
                 .pipeline
                 .as_deref()
@@ -2158,13 +2188,9 @@ impl PipelineCache {
             None
         };
         if let Some(spec) = unlent_spec {
-            self.unlent_compute_by_key.insert(at, (result, Arc::clone(&spec)));
-            if at != lookup {
-                self.unlent_compute_by_key.insert(lookup, (result, spec));
-            }
+            self.unlent_compute_by_key.insert(at, (result, spec));
         } else {
             self.unlent_compute_by_key.remove(&at);
-            self.unlent_compute_by_key.remove(&lookup);
         }
         if self.used_compute_this_session.insert(key.hash_value())
             && self.used_pipelines_saved.elapsed() > SAVE_USED_INTERVAL
@@ -3184,10 +3210,28 @@ impl PipelineCache {
             let mut inner = state.inner();
             for (lookup, entry) in inner.compute.drain(..) {
                 let cached = cache_built_compute_pipeline(&mut self.compute_cache, &lookup, entry);
+                if cached
+                    && let Some(stored) = self.compute_cache.get_mut(&lookup)
+                    && let Some(pipeline) = stored.pipeline.as_deref_mut()
+                    && pipeline.can_unlend()
+                    && pipeline.is_built()
+                {
+                    let ptr = std::ptr::from_mut(pipeline);
+                    let spec = pipeline.back_spec();
+                    self.unlent_compute_by_key.insert(lookup, (ptr, spec));
+                }
                 compute_built += usize::from(cached);
             }
             for (key, pipeline) in inner.graphics.drain(..) {
-                self.graphics_cache.entry(key).or_insert(Some(pipeline));
+                let ptr = self
+                    .graphics_cache
+                    .entry(key)
+                    .or_insert(Some(pipeline))
+                    .as_deref_mut()
+                    .map(std::ptr::from_mut);
+                if let Some(ptr) = ptr {
+                    self.register_unlent_graphics(key, ptr);
+                }
             }
         }
         if prebuild_with_boot {

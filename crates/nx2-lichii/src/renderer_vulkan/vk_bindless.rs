@@ -4,11 +4,12 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ash::vk;
 
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
@@ -227,8 +228,8 @@ struct SlotTables {
     storage_images: SlotAllocator,
     /// Fallback maps for transient views (feedback snapshots, byte-addressed shadows) and handles
     /// that do not carry an inline cached slot.
-    transient_sampled: HashMap<vk::ImageView, u32>,
-    transient_storage: HashMap<vk::ImageView, u32>,
+    transient_sampled: FastHashMap<vk::ImageView, u32>,
+    transient_storage: FastHashMap<vk::ImageView, u32>,
     null_sampler_written: bool,
     null_sampled_written: bool,
     null_storage_written: bool,
@@ -874,8 +875,8 @@ impl BindlessHeap {
                 samplers: SlotAllocator::new(max_samplers),
                 sampled_images: SlotAllocator::new(max_sampled_images),
                 storage_images: SlotAllocator::new(max_storage_images),
-                transient_sampled: HashMap::new(),
-                transient_storage: HashMap::new(),
+                transient_sampled: FastHashMap::default(),
+                transient_storage: FastHashMap::default(),
                 null_sampler_written: false,
                 null_sampled_written: false,
                 null_storage_written: false,

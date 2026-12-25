@@ -10,7 +10,7 @@
 //! What a destructor does through such a reference is in a function that the owner calls (`Image::destroy`).
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -24,6 +24,7 @@ use crate::common::slot_vector::SlotVector;
 use crate::compatible_formats::is_view_compatible;
 use crate::fermi_2d;
 use crate::nx2::{self, SparseRegions};
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::framebuffer_limits::{FramebufferSize, clamp_framebuffer_size};
 use crate::renderer_vulkan::maxwell_to_vk::{self, FormatInfo};
@@ -1869,7 +1870,7 @@ pub struct TextureCacheRuntime {
     buffers: [vkw::Buffer; INDEXING_SLOTS],
 
     msaa_scratch_images: Vec<MsaaScratchImage>,
-    resolve_shadows: HashMap<vk::Image, ResolveShadow>,
+    resolve_shadows: FastHashMap<vk::Image, ResolveShadow>,
     pending_resolve_shadows: Vec<(u64, ResolveShadow)>,
 
     pending_byte_addressed_shadows: VecDeque<PendingByteAddressedShadow>,
@@ -1878,7 +1879,7 @@ pub struct TextureCacheRuntime {
     depth_feedback_snapshots: Vec<DepthFeedbackSnapshot>,
     active_depth_feedback: ActiveDepthFeedback,
     transient_pools: Arc<Mutex<TransientPools>>,
-    format_view_caps: HashMap<vk::Format, u8>,
+    format_view_caps: FastHashMap<vk::Format, u8>,
     /// Which sparse regions there are, of the console. C++ has them once for the process.
     pub sparse_regions: Arc<SparseRegions>,
     pub bindless_registry: Option<Arc<crate::renderer_vulkan::vk_bindless::BindlessRegistry>>,
@@ -1937,14 +1938,14 @@ impl TextureCacheRuntime {
             view_formats: std::array::from_fn(|_| Vec::new()),
             buffers: std::array::from_fn(|_| vkw::Buffer::default()),
             msaa_scratch_images: Vec::new(),
-            resolve_shadows: HashMap::new(),
+            resolve_shadows: FastHashMap::default(),
             pending_resolve_shadows: Vec::new(),
             pending_byte_addressed_shadows: VecDeque::new(),
             color_feedback_snapshots: Vec::new(),
             depth_feedback_snapshots: Vec::new(),
             active_depth_feedback: ActiveDepthFeedback::default(),
             transient_pools,
-            format_view_caps: HashMap::new(),
+            format_view_caps: FastHashMap::default(),
             sparse_regions,
             bindless_registry: None,
         };
