@@ -5169,22 +5169,35 @@ impl GraphicsPipeline {
 
         if half.handles_deferred {
             let inline_slices = &half.inline_cbuf_slices[..half.inline_cbuf_count as usize];
+            let has_inline = !inline_slices.is_empty();
             let gpu_mem = context.channel.gpu_memory;
+            let memory_id = gpu_mem.get_id();
+            let map_serial = gpu_mem.map_serial();
+            let trans_gen = device_memory.translation_generation();
             let mut read_u32 = |addr: GPUVAddr| -> u32 {
                 if let Some(resolver) = render_uniforms.as_deref_mut() {
-                    for s in inline_slices {
-                        if addr >= s.gpu_begin && addr + 4 <= s.gpu_begin + u64::from(s.size) {
-                            let rel = (addr - s.gpu_begin) as usize;
-                            let bytes = resolver.inline_slice(s.ring_offset, s.size);
-                            return u32::from_le_bytes([
-                                bytes[rel],
-                                bytes[rel + 1],
-                                bytes[rel + 2],
-                                bytes[rel + 3],
-                            ]);
+                    if has_inline {
+                        for s in inline_slices {
+                            if addr >= s.gpu_begin && addr + 4 <= s.gpu_begin + u64::from(s.size) {
+                                let rel = (addr - s.gpu_begin) as usize;
+                                let bytes = resolver.inline_slice(s.ring_offset, s.size);
+                                return u32::from_le_bytes([
+                                    bytes[rel],
+                                    bytes[rel + 1],
+                                    bytes[rel + 2],
+                                    bytes[rel + 3],
+                                ]);
+                            }
                         }
                     }
-                    return resolver.read_gpu_u32_cached(gpu_mem, device_memory, addr);
+                    return resolver.read_gpu_u32_fast(
+                        gpu_mem,
+                        device_memory,
+                        memory_id,
+                        map_serial,
+                        trans_gen,
+                        addr,
+                    );
                 }
                 u32::from_le_bytes(gpu_mem.read::<4>(addr))
             };
@@ -5321,50 +5334,42 @@ impl GraphicsPipeline {
                     device_memory,
                 );
             }
-            let mut hit_views = std::mem::take(&mut self.render_scratch_images.views);
-            hit_views.clear();
-            let bound_view_serial;
-            {
-                let cache = self.render_image_cache.as_deref().expect("cache hit");
-                let hit = &cache.buckets[cache_bucket][way];
-                bound_view_serial = hit.removal_serial;
-                hit_views.extend_from_slice(&hit.views);
-                if is_bindless {
+            let cache = self.render_image_cache.take().expect("cache hit");
+            let hit = &cache.buckets[cache_bucket][way];
+            let bound_view_serial = hit.removal_serial;
+            if is_bindless {
+                context
+                    .guest_descriptor_queue
+                    .acquire_bindless_bda(context.scheduler, num_descriptor_entries);
+            } else {
+                context.guest_descriptor_queue.acquire_descriptor_buffer(
+                    context.scheduler,
+                    num_descriptor_entries,
+                    uses_descriptor_buffer,
+                );
+            }
+            for stage in spec.stages() {
+                let info = &self.shared.stage_infos[stage];
+                let (first, count) = half.stage_entries[stage];
+                if count != 0 {
+                    let first = first as usize;
+                    let count = count as usize;
+                    context.guest_descriptor_queue.add_entries(&half.entries[first..first + count]);
+                }
+                if stage == 4 {
+                    fragment_entry = context.guest_descriptor_queue.update_count();
+                }
+                let (img_first, img_count) = hit.stage_ranges[stage];
+                if img_count != 0 {
+                    let img_first = img_first as usize;
+                    let img_count = img_count as usize;
                     context
                         .guest_descriptor_queue
-                        .acquire_bindless_bda(context.scheduler, num_descriptor_entries);
-                } else {
-                    context.guest_descriptor_queue.acquire_descriptor_buffer(
-                        context.scheduler,
-                        num_descriptor_entries,
-                        uses_descriptor_buffer,
-                    );
+                        .add_entries(&hit.entries[img_first..img_first + img_count]);
                 }
-                for stage in spec.stages() {
-                    let info = &self.shared.stage_infos[stage];
-                    let (first, count) = half.stage_entries[stage];
-                    if count != 0 {
-                        let first = first as usize;
-                        let count = count as usize;
-                        context
-                            .guest_descriptor_queue
-                            .add_entries(&half.entries[first..first + count]);
-                    }
-                    if stage == 4 {
-                        fragment_entry = context.guest_descriptor_queue.update_count();
-                    }
-                    let (img_first, img_count) = hit.stage_ranges[stage];
-                    if img_count != 0 {
-                        let img_first = img_first as usize;
-                        let img_count = img_count as usize;
-                        context
-                            .guest_descriptor_queue
-                            .add_entries(&hit.entries[img_first..img_first + img_count]);
-                    }
-                    Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
-                }
-                rescaling.assign(&hit.rescaling);
+                Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
             }
+            rescaling.assign(&hit.rescaling);
             context.scheduler.play_collected_arena(
                 &half.commands,
                 half.stamp,
@@ -5373,14 +5378,14 @@ impl GraphicsPipeline {
             let geometry_tick = context.scheduler.current_tick();
             let mesh_reads_target = self.configure_render_targets(
                 context,
-                &hit_views,
-                &hit_views,
+                &hit.views,
+                &hit.views,
                 &spec.enabled_stages,
                 fragment_entry,
                 bound_view_serial,
                 &[],
             );
-            self.render_scratch_images.views = hit_views;
+            self.render_image_cache = Some(cache);
             let Some(mesh_reads_target) = mesh_reads_target else {
                 return false;
             };
@@ -5419,6 +5424,19 @@ impl GraphicsPipeline {
         if should_capture {
             sampler_indices.reserve(self.num_textures);
         }
+        context.texture_cache.prepare_graphics_sampler_table();
+        let mut tex_runtime = crate::renderer_vulkan::vk_texture_cache::Runtime {
+            this: &mut *context.texture_cache_runtime,
+            scheduler: &mut *context.scheduler,
+            state_tracker: &mut *context.state_tracker,
+            memory_allocator: context.memory_allocator,
+            staging_pool: &mut *context.staging_pool,
+            blit_image: &mut *context.blit_image,
+            render_pass_cache: &mut *context.render_pass_cache,
+            descriptor_pool: &mut *context.descriptor_pool,
+            compute_pass_descriptor_queue: &mut *context.compute_pass_descriptor_queue,
+            flush: None,
+        };
         let mut handle_it = half.handles.iter().copied();
         for stage in spec.stages() {
             let info = &self.shared.stage_infos[stage];
@@ -5443,7 +5461,11 @@ impl GraphicsPipeline {
                         sampler_indices.push(handle.1);
                     }
                     if last_sampler_index != Some(handle.1) {
-                        last_sampler = textures!(context, get_sampler_id(handle.1, false));
+                        last_sampler = context.texture_cache.get_sampler_id_prepared(
+                            &mut tex_runtime,
+                            handle.1,
+                            false,
+                        );
                         last_sampler_index = Some(handle.1);
                     }
                     images.samplers.push(last_sampler);
@@ -6797,6 +6819,90 @@ impl GraphicsPipeline {
                 context.descriptor_buffer_ring.binding_info(binding.descriptor_buffer_chunk),
             )
         });
+        if is_built && !self.failed() {
+            let pipeline = shared.pipeline();
+            if bind_pipeline {
+                let worker = scheduler.worker_state();
+                if pipeline == vk::Pipeline::null() {
+                    scheduler.record(move |_cmdbuf| {
+                        worker.set_graphics_pipeline_missing(true);
+                    });
+                    return;
+                }
+                scheduler.record(move |cmdbuf| {
+                    let descriptor_data = descriptor_data;
+                    if let Some(binding_info) = &binding_info {
+                        cmdbuf.bind_descriptor_buffers_ext(&[binding_info.0]);
+                    }
+                    worker.set_graphics_pipeline_missing(false);
+                    cmdbuf.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    shared.record_bindings(
+                        cmdbuf,
+                        &binding,
+                        descriptor_data,
+                        push_stages,
+                        update_rescaling_words,
+                        update_rescaling,
+                        update_descriptors,
+                    );
+                });
+            } else {
+                // Fast path for repeated draws on the same built pipeline: zero `Arc::clone` on
+                // `self.build` and `worker_state`, and compact command-chunk closures when push
+                // constants and set 1 are unchanged.
+                let plain_push = has_set
+                    && !is_mesh_emulation
+                    && shared.bindless.is_none()
+                    && shared.num_descriptor_entries != 0
+                    && !update_rescaling_words
+                    && !update_rescaling
+                    && !binding.render_area.uses_render_area
+                    && binding.separate_set.is_none();
+                if plain_push && shared.uses_push_descriptor {
+                    scheduler.record(move |cmdbuf| {
+                        let descriptor_data = descriptor_data;
+                        // SAFETY: the queue has an entry for each descriptor of the template.
+                        unsafe {
+                            cmdbuf.push_descriptor_set_with_template_khr(
+                                *shared.descriptor_update_template,
+                                shared.pipeline_layout,
+                                0,
+                                descriptor_data.get().cast(),
+                            );
+                        }
+                    });
+                } else if plain_push && shared.uses_descriptor_buffer && binding_info.is_none() {
+                    let layout = shared.pipeline_layout;
+                    let offset = binding.descriptor_buffer_offset;
+                    scheduler.record(move |cmdbuf| {
+                        cmdbuf.set_descriptor_buffer_offsets_ext(
+                            vk::PipelineBindPoint::GRAPHICS,
+                            layout,
+                            0,
+                            &[0],
+                            &[offset],
+                        );
+                    });
+                } else {
+                    scheduler.record(move |cmdbuf| {
+                        let descriptor_data = descriptor_data;
+                        if let Some(binding_info) = &binding_info {
+                            cmdbuf.bind_descriptor_buffers_ext(&[binding_info.0]);
+                        }
+                        shared.record_bindings(
+                            cmdbuf,
+                            &binding,
+                            descriptor_data,
+                            push_stages,
+                            update_rescaling_words,
+                            update_rescaling,
+                            update_descriptors,
+                        );
+                    });
+                }
+            }
+            return;
+        }
         let worker = scheduler.worker_state();
         let build = Arc::clone(&self.build);
         scheduler.record(move |cmdbuf| {

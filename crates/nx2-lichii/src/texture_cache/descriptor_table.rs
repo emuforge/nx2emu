@@ -6,8 +6,6 @@
 //!
 //! The pages it keeps are device addresses instead of host pointers (see `memory_manager`).
 
-use nx2_types::PAddr;
-
 use crate::cache_types::{DEVICE_PAGEBITS, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::slot_vector::SlotId;
 use crate::memory_manager::MemoryManager;
@@ -55,11 +53,19 @@ fn from_bytes<T: Descriptor>(bytes: &[u8; DESCRIPTOR_SIZE]) -> T {
     T::from_raw(raw)
 }
 
+/// Direct host pointer to a 4 KiB guest page inside `PhysicalMemory`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HostPagePtr(*const u8);
+
+// SAFETY: `HostPagePtr` points into the immutable host mapping of `PhysicalMemory`, which
+// outlives `DescriptorTable` and is never relocated across threads.
+unsafe impl Send for HostPagePtr {}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostPage {
     Unresolved,
     Null,
-    At(PAddr),
+    At(HostPagePtr),
 }
 
 #[derive(Clone, Default)]
@@ -129,6 +135,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
     }
 
+    #[inline]
     fn prepare_host_pages(&mut self, gpu_memory: &MemoryManager) {
         let host_serial = gpu_memory.host_pointer_serial();
         let mem_id = gpu_memory.get_id();
@@ -141,46 +148,45 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
     }
 
-    pub fn get_page_pointer(
+    /// Resolves a single-page GPU address to a direct host pointer into `PhysicalMemory` using the
+    /// per-table page cache (bypassing both GMMU and `DeviceRanges` lookups on hits).
+    #[inline]
+    fn resolve_page_ptr(
         &mut self,
         gpu_memory: &MemoryManager,
         gpu_addr: GPUVAddr,
-    ) -> Option<PAddr> {
-        self.prepare_host_pages(gpu_memory);
-        self.resolve_page(gpu_memory, gpu_addr)
-    }
-
-    /// Resolves a single-page GPU address to a guest `PAddr` using the per-table page cache
-    /// (bypassing both GMMU and `DeviceRanges` lookups on hits).
-    fn resolve_page(&mut self, gpu_memory: &MemoryManager, gpu_addr: GPUVAddr) -> Option<PAddr> {
-        let page_offset = gpu_addr & DEVICE_PAGEMASK;
+    ) -> Option<*const u8> {
+        let page_offset = (gpu_addr & DEVICE_PAGEMASK) as usize;
         let page_idx = (gpu_addr >> DEVICE_PAGEBITS).wrapping_sub(self.base_page);
         let mem = gpu_memory.memory();
-        let resolve_phys = |page_gpu: GPUVAddr| -> Option<PAddr> {
+        let resolve_host = |page_gpu: GPUVAddr| -> Option<*const u8> {
             let dev_page = gpu_memory.get_pointer(page_gpu)?;
-            let paddr = mem.get_pointer(dev_page)?;
-            mem.physical().contains(paddr, DEVICE_PAGESIZE).then_some(paddr)
+            mem.get_direct_page_ptr(dev_page)
         };
         let Some(entry) =
             usize::try_from(page_idx).ok().and_then(|index| self.host_pages.get_mut(index))
         else {
-            return resolve_phys(gpu_addr & !DEVICE_PAGEMASK).map(|p| PAddr(p.0 + page_offset));
+            // SAFETY: `resolve_host` returns a full 4 KiB page pointer and `page_offset < 4096`.
+            return resolve_host(gpu_addr & !DEVICE_PAGEMASK)
+                .map(|p| unsafe { p.add(page_offset) });
         };
         if *entry == HostPage::Unresolved {
-            *entry = resolve_phys(gpu_addr & !DEVICE_PAGEMASK).map_or(HostPage::Null, HostPage::At);
+            *entry = resolve_host(gpu_addr & !DEVICE_PAGEMASK)
+                .map_or(HostPage::Null, |p| HostPage::At(HostPagePtr(p)));
         }
         match *entry {
-            HostPage::At(page) => Some(PAddr(page.0 + page_offset)),
+            // SAFETY: `page.0` points to a full 4 KiB guest page and `page_offset < 4096`.
+            HostPage::At(page) => Some(unsafe { page.0.add(page_offset) }),
             _ => None,
         }
     }
 
+    #[inline]
     pub fn matches_snapshot(&mut self, gpu_memory: &MemoryManager, snapshot: &Snapshot<T>) -> bool {
         if !snapshot.valid {
             return false;
         }
         self.prepare_host_pages(gpu_memory);
-        let physical = gpu_memory.memory().physical();
         let mut entry_cursor = 0usize;
         for &(first, count) in &snapshot.runs {
             let run_entries = &snapshot.entries[entry_cursor..entry_cursor + count as usize];
@@ -189,10 +195,12 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             for entry in run_entries {
                 let page_off = addr & DEVICE_PAGEMASK;
                 if page_off + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE {
-                    let Some(paddr) = self.resolve_page(gpu_memory, addr) else {
+                    let Some(ptr) = self.resolve_page_ptr(gpu_memory, addr) else {
                         return false;
                     };
-                    if physical.read::<[u64; 4]>(paddr) != entry.raw() {
+                    // SAFETY: `ptr` lies within a 4 KiB guest page with `page_off + 32 <= 4096`.
+                    let actual = unsafe { ptr.cast::<[u64; 4]>().read_unaligned() };
+                    if actual != entry.raw() {
                         return false;
                     }
                 } else {
@@ -228,6 +236,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         &mut self.bound_ids[..count]
     }
 
+    #[inline(always)]
     pub fn contains_index(&self, index: u32) -> bool {
         index <= self.current_limit && (index as usize) < self.bound_ids.len()
     }
@@ -257,6 +266,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
     }
 
     /// The new descriptor, or `None` when it is as it was read before.
+    #[inline]
     pub fn read_if_changed_prepared(
         &mut self,
         gpu_memory: &MemoryManager,
@@ -266,9 +276,10 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         let gpu_addr = self.current_gpu_addr + u64::from(index) * DESCRIPTOR_SIZE as u64;
         let page_offset = gpu_addr & DEVICE_PAGEMASK;
         let one_page = page_offset + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE;
-        let paddr = if one_page { self.resolve_page(gpu_memory, gpu_addr) } else { None };
-        let value = match paddr {
-            Some(paddr) => T::from_raw(gpu_memory.memory().physical().read(paddr)),
+        let ptr = if one_page { self.resolve_page_ptr(gpu_memory, gpu_addr) } else { None };
+        let value = match ptr {
+            // SAFETY: `ptr` lies within a 4 KiB guest page with `page_offset + 32 <= 4096`.
+            Some(ptr) => T::from_raw(unsafe { ptr.cast::<[u64; 4]>().read_unaligned() }),
             None => from_bytes(&gpu_memory.read(gpu_addr)),
         };
         let bit = 1u64 << (index & 63);

@@ -972,27 +972,27 @@ thread_local! {
 }
 
 /// The `resolve` of `PushImageDescriptors`
+#[inline(always)]
 fn resolve(
     texture_cache: &mut TextureCache,
     desc: &TextureDescriptor,
     rescaling_active: bool,
-    mut image_view_id: ImageViewId,
+    image_view_id: ImageViewId,
     sampler_id: SamplerId,
 ) -> SampledEntry {
+    let mut image_view = &texture_cache.slot_image_views[image_view_id];
     if desc.is_depth
         && image_view_id != NULL_IMAGE_VIEW_ID
-        && is_uncomparable(texture_cache.get_image_view(image_view_id), desc.handle_program != !0)
+        && is_uncomparable(image_view, desc.handle_program != !0)
     {
-        image_view_id = NULL_IMAGE_VIEW_ID;
+        image_view = &texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID];
     }
-    let mut vk_image_view = texture_cache.get_image_view(image_view_id).handle(desc.type_);
+    let mut vk_image_view = image_view.handle(desc.type_);
     if vk_image_view == vk::ImageView::null() {
-        vk_image_view = texture_cache.get_image_view(NULL_IMAGE_VIEW_ID).handle(desc.type_);
+        vk_image_view = texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID].handle(desc.type_);
     }
-    let rescaled = rescaling_active
-        && texture_cache.is_rescaling_view(texture_cache.get_image_view(image_view_id));
+    let rescaled = rescaling_active && texture_cache.is_rescaling_view(image_view);
     // The fields of GetImageView and GetSampler, as a sampler makes its variant for the view.
-    let image_view = &texture_cache.slot_image_views[image_view_id];
     let sampler = texture_cache.slot_samplers[sampler_id].handle_for(image_view, desc.is_depth);
     SampledEntry { view: vk_image_view, sampler, rescaled }
 }
@@ -1254,6 +1254,7 @@ pub fn push_image_descriptors_bindless(
 /// `separate`: the stage keeps its large texture arrays in set 1; their entries go there.
 ///
 /// `samplers` and `views` are moved on past what the stage took, as the iterators are in C++.
+#[inline]
 pub fn push_image_descriptors(
     texture_cache: &mut TextureCache,
     guest_descriptor_queue: &mut GuestDescriptorQueue,
@@ -1289,13 +1290,30 @@ pub fn push_image_descriptors(
             rescaling.push_texture(rescaled);
             continue;
         }
-        let mut is_rescaled = false;
-        for (view, sampler) in desc_views.iter().zip(desc_samplers) {
-            let entry = resolve(texture_cache, desc, rescaling_active, view.id, *sampler);
-            guest_descriptor_queue.add_sampled_image(entry.view, entry.sampler);
-            is_rescaled |= entry.rescaled;
+        if !rescaling_active && !desc.is_depth {
+            let image_views = &texture_cache.slot_image_views;
+            let null_view = &image_views[NULL_IMAGE_VIEW_ID];
+            let samplers_slot = &mut texture_cache.slot_samplers;
+            let tex_type = desc.type_;
+            for (view, sampler) in desc_views.iter().zip(desc_samplers) {
+                let image_view = &image_views[view.id];
+                let mut vk_image_view = image_view.handle(tex_type);
+                if vk_image_view == vk::ImageView::null() {
+                    vk_image_view = null_view.handle(tex_type);
+                }
+                let vk_sampler = samplers_slot[*sampler].handle_for(image_view, false);
+                guest_descriptor_queue.add_sampled_image(vk_image_view, vk_sampler);
+            }
+            rescaling.push_texture(false);
+        } else {
+            let mut is_rescaled = false;
+            for (view, sampler) in desc_views.iter().zip(desc_samplers) {
+                let entry = resolve(texture_cache, desc, rescaling_active, view.id, *sampler);
+                guest_descriptor_queue.add_sampled_image(entry.view, entry.sampler);
+                is_rescaled |= entry.rescaled;
+            }
+            rescaling.push_texture(is_rescaled);
         }
-        rescaling.push_texture(is_rescaled);
     }
     for desc in &info.image_descriptors {
         let mut is_rescaled = false;
@@ -1324,6 +1342,7 @@ pub fn push_image_descriptors(
 /// The same array of views and samplers (the same table bound to many draws) takes the entries it
 /// had before, while no view went away, no image changed its scale and the sampler table is the
 /// same. In set 1 (`separate`) they go to the draw's set 1 instead of its set 0 entries.
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 fn push_array(
     kept_state: &mut KeptArrays,

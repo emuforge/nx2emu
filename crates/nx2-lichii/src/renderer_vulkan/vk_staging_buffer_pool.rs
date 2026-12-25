@@ -16,6 +16,7 @@ use ash::vk;
 use self::vk_staging_buffer_entries::StagingBufferEntries;
 use self::vk_stream_ring::StreamRing;
 use crate::buffer_cache::command_arena::ArenaClock;
+use crate::renderer_vulkan::vk_buffer_cache::StreamUniformRef;
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::vulkan_common::vulkan_device::Device;
@@ -33,7 +34,11 @@ pub mod vk_stream_ring {
     pub struct StreamRing<const NUM_REGIONS: usize> {
         size: usize,
         region_size: usize,
+        /// `region_size.trailing_zeros()` when `region_size` is a power of two, else `u8::MAX`.
+        region_shift: u8,
         alignment: usize,
+        /// `alignment - 1` when `alignment` is a power of two, else `0`.
+        align_mask: usize,
         /// Where the next range starts
         iterator: usize,
         /// Ranges from here to the cursor are not marked yet
@@ -49,12 +54,21 @@ pub mod vk_stream_ring {
 
         #[must_use]
         pub fn new(size: usize, alignment: usize) -> Self {
+            let region_size = size / NUM_REGIONS;
+            let region_shift = if region_size.is_power_of_two() {
+                region_size.trailing_zeros() as u8
+            } else {
+                u8::MAX
+            };
+            let align_mask = if alignment.is_power_of_two() { alignment - 1 } else { 0 };
             let mut region_epochs = [0; NUM_REGIONS];
             region_epochs[0] = 1;
             Self {
                 size,
-                region_size: size / NUM_REGIONS,
+                region_size,
+                region_shift,
                 alignment,
+                align_mask,
                 iterator: 0,
                 used_iterator: 0,
                 free_iterator: 0,
@@ -63,6 +77,7 @@ pub mod vk_stream_ring {
             }
         }
 
+        #[inline(always)]
         #[must_use]
         pub fn region_size(&self) -> usize {
             self.region_size
@@ -70,6 +85,7 @@ pub mod vk_stream_ring {
 
         /// Epoch pair for `[offset, offset + bytes)`, used to verify that neither region was recycled
         /// before reusing an earlier stream allocation across Vulkan submissions.
+        #[inline]
         #[must_use]
         pub fn region_epochs(&self, offset: usize, bytes: usize) -> (u64, u64) {
             if bytes == 0 || offset + bytes > self.size {
@@ -82,6 +98,7 @@ pub mod vk_stream_ring {
 
         /// True if `[offset, offset + bytes)` has not been recycled since `(epoch0, epoch1)` and sits
         /// close enough behind the cursor that extending its sync tick will not pin a wrapping region.
+        #[inline]
         #[must_use]
         pub fn is_range_reusable(
             &self,
@@ -99,12 +116,17 @@ pub mod vk_stream_ring {
                 return false;
             }
             let cur = self.region(self.iterator);
-            let lag = (cur + NUM_REGIONS - r0) % NUM_REGIONS;
+            let lag = if NUM_REGIONS.is_power_of_two() {
+                (cur + NUM_REGIONS - r0) & (NUM_REGIONS - 1)
+            } else {
+                (cur + NUM_REGIONS - r0) % NUM_REGIONS
+            };
             lag <= Self::MAX_REUSE_REGION_LAG
         }
 
         /// Extends the lifetime of `[offset, offset + bytes)` to at least `tick` when reused by a
         /// later draw or dispatch.
+        #[inline]
         pub fn touch_range(&mut self, offset: usize, bytes: usize, tick: u64) {
             if bytes == 0 || offset + bytes > self.size {
                 return;
@@ -145,18 +167,41 @@ pub mod vk_stream_ring {
         /// larger than a region always get none.
         /// Fast path when `bytes` stays inside the already-cleared current region without crossing
         /// a region boundary (no tick/clock query needed).
+        #[inline]
         pub fn try_allocate_fast(&mut self, bytes: usize) -> Option<usize> {
             let end = self.iterator + bytes;
+            let iter_region = self.region(self.iterator);
             if bytes <= self.region_size
                 && end < self.size
-                && self.region(self.used_iterator) == self.region(self.iterator)
+                && self.region(self.used_iterator) == iter_region
                 && self.region(end) <= self.region(self.free_iterator)
             {
                 let offset = self.iterator;
                 self.used_iterator = self.iterator;
                 self.free_iterator = self.free_iterator.max(end);
-                self.iterator = end.next_multiple_of(self.alignment);
+                self.iterator = self.align_up(end);
                 return Some(offset);
+            }
+            None
+        }
+
+        /// Combined fast allocation + epoch lookup, avoiding duplicate region computations.
+        #[inline]
+        pub fn try_allocate_fast_with_epochs(&mut self, bytes: usize) -> Option<(usize, u64, u64)> {
+            let end = self.iterator + bytes;
+            let r0 = self.region(self.iterator);
+            if bytes != 0
+                && bytes <= self.region_size
+                && end < self.size
+                && self.region(self.used_iterator) == r0
+                && self.region(end) <= self.region(self.free_iterator)
+            {
+                let offset = self.iterator;
+                let r1 = self.region(end - 1);
+                self.used_iterator = self.iterator;
+                self.free_iterator = self.free_iterator.max(end);
+                self.iterator = self.align_up(end);
+                return Some((offset, self.region_epochs[r0], self.region_epochs[r1]));
             }
             None
         }
@@ -207,7 +252,7 @@ pub mod vk_stream_ring {
                 self.renew_epochs(prev_free_region);
             }
             let offset = self.iterator;
-            self.iterator = (self.iterator + bytes).next_multiple_of(self.alignment);
+            self.iterator = self.align_up(self.iterator + bytes);
             Some(offset)
         }
 
@@ -233,7 +278,7 @@ pub mod vk_stream_ring {
             let offset = self.iterator;
             self.free_iterator = self.free_iterator.max(offset + bytes);
             self.renew_epochs(prev_free_region);
-            self.iterator = (offset + bytes).next_multiple_of(self.alignment);
+            self.iterator = self.align_up(offset + bytes);
             Some(offset)
         }
 
@@ -245,8 +290,22 @@ pub mod vk_stream_ring {
             }
         }
 
+        #[inline(always)]
         fn region(&self, iter: usize) -> usize {
-            iter / self.region_size
+            if self.region_shift != u8::MAX {
+                iter >> self.region_shift
+            } else {
+                iter / self.region_size
+            }
+        }
+
+        #[inline(always)]
+        fn align_up(&self, value: usize) -> usize {
+            if self.align_mask != 0 {
+                (value + self.align_mask) & !self.align_mask
+            } else {
+                value.next_multiple_of(self.alignment)
+            }
         }
 
         fn are_regions_active(
@@ -610,6 +669,7 @@ impl StagingBufferPool {
         *self.stream_buffer
     }
 
+    #[inline]
     #[must_use]
     pub fn is_stream_range_reusable(
         &self,
@@ -621,6 +681,7 @@ impl StagingBufferPool {
         self.stream_ring.is_range_reusable(offset as usize, size, epoch0, epoch1)
     }
 
+    #[inline]
     pub fn touch_stream_range(
         &mut self,
         _scheduler: &Scheduler,
@@ -631,9 +692,16 @@ impl StagingBufferPool {
     }
 
     /// Touches a stream range without needing `&Scheduler` (safe during `GPUBack::ConfigureBack`).
+    #[inline]
     pub fn touch_stream_range_direct(&mut self, offset: vk::DeviceSize, size: usize) {
         let now = self.now();
         self.stream_ring.touch_range(offset as usize, size, now);
+    }
+
+    /// Touches a stream range with a caller-cached current tick (avoids per-uniform atomic loads).
+    #[inline]
+    pub fn touch_stream_range_with_tick(&mut self, offset: vk::DeviceSize, size: usize, tick: u64) {
+        self.stream_ring.touch_range(offset as usize, size, tick);
     }
 
     fn now(&self) -> u64 {
@@ -663,8 +731,59 @@ impl StagingBufferPool {
         self.request_direct(memory_allocator, size, usage, deferred)
     }
 
+    /// Fast inline stream-buffer upload allocation for `RenderUniformResolver`: avoids building
+    /// and returning the full 72-byte `StagingBufferRef` on the hot path.
+    #[inline(always)]
+    pub fn alloc_stream_upload(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        size: usize,
+    ) -> (StreamUniformRef, *mut u8) {
+        if let Some((offset, stream_epoch0, stream_epoch1)) =
+            self.stream_ring.try_allocate_fast_with_epochs(size)
+        {
+            debug_assert!(offset + size <= self.stream_pointer.size);
+            let ref_ = StreamUniformRef {
+                buffer: *self.stream_buffer,
+                device_address: self.stream_buffer_address,
+                offset: offset as u32,
+                alloc_size: size as u32,
+                stream_epoch0,
+                stream_epoch1,
+            };
+            // SAFETY: `try_allocate_fast_with_epochs` ensures `offset + size < self.size <= stream_pointer.size`.
+            let ptr = unsafe { self.stream_pointer.data.add(offset) };
+            return (ref_, ptr);
+        }
+        self.alloc_stream_upload_slow(memory_allocator, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_stream_upload_slow(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        size: usize,
+    ) -> (StreamUniformRef, *mut u8) {
+        let mut staging = if size <= self.stream_ring.region_size() {
+            self.get_stream_buffer_slow(memory_allocator, size)
+        } else {
+            self.get_staging_buffer(memory_allocator, size, MemoryUsage::Upload, false)
+        };
+        let ref_ = StreamUniformRef {
+            buffer: staging.buffer,
+            device_address: staging.device_address,
+            offset: staging.offset as u32,
+            alloc_size: size as u32,
+            stream_epoch0: staging.stream_epoch0,
+            stream_epoch1: staging.stream_epoch1,
+        };
+        (ref_, staging.mapped_span_mut().as_mut_ptr())
+    }
+
     /// Allocates a staging buffer without needing `&Scheduler` (uses atomic `master_semaphore` /
     /// `ArenaClock`, safe during `GPUBack::ConfigureBack`).
+    #[inline]
     pub fn request_direct(
         &mut self,
         memory_allocator: &MemoryAllocator,
@@ -745,17 +864,34 @@ impl StagingBufferPool {
         f(&mut self.stream_ring, &is_free)
     }
 
+    #[inline]
     fn get_stream_buffer(
         &mut self,
         memory_allocator: &MemoryAllocator,
         size: usize,
     ) -> StagingBufferRef {
-        let mut offset = self.stream_ring.try_allocate_fast(size);
-        if offset.is_none() {
-            let now = self.now();
-            offset = self
-                .with_region_free(|stream_ring, is_free| stream_ring.allocate(size, now, is_free));
+        if let Some((offset, stream_epoch0, stream_epoch1)) =
+            self.stream_ring.try_allocate_fast_with_epochs(size)
+        {
+            return StagingBufferRef {
+                stream_epoch0,
+                stream_epoch1,
+                ..self.stream_ref(offset, size)
+            };
         }
+        self.get_stream_buffer_slow(memory_allocator, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_stream_buffer_slow(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        size: usize,
+    ) -> StagingBufferRef {
+        let now = self.now();
+        let offset =
+            self.with_region_free(|stream_ring, is_free| stream_ring.allocate(size, now, is_free));
         let Some(offset) = offset else {
             // Avoid waiting for the previous usages to be free
             return self.get_staging_buffer(memory_allocator, size, MemoryUsage::Upload, false);
@@ -764,6 +900,7 @@ impl StagingBufferPool {
         StagingBufferRef { stream_epoch0, stream_epoch1, ..self.stream_ref(offset, size) }
     }
 
+    #[inline(always)]
     fn stream_ref(&self, offset: usize, size: usize) -> StagingBufferRef {
         StagingBufferRef {
             buffer: *self.stream_buffer,

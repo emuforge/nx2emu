@@ -8769,6 +8769,8 @@ impl ImageView {
         self.device.as_ref().expect("the view has no device")
     }
 
+    #[cold]
+    #[inline(never)]
     fn create_lazy_view(&self, tex_type: TextureType) -> vk::ImageView {
         let Some(device) = &self.device else {
             return vk::ImageView::null();
@@ -9122,6 +9124,7 @@ impl ImageView {
             .expect("vkCreateImageView")
     }
 
+    #[inline]
     #[must_use]
     pub fn handle(&self, texture_type: TextureType) -> vk::ImageView {
         let idx = texture_type as usize;
@@ -9615,6 +9618,7 @@ impl Sampler {
         self.default_handle
     }
 
+    #[inline]
     #[must_use]
     pub fn handle_for(&mut self, image_view: &ImageView, is_depth: bool) -> vk::Sampler {
         let low_check = image_view.sampler_variant_mask() | if is_depth { 0x00 } else { 0x40 };
@@ -9788,6 +9792,8 @@ impl Sampler {
         handle
     }
 
+    #[cold]
+    #[inline(never)]
     fn handle_for_slow(&mut self, image_view: &ImageView, is_depth: bool) -> vk::Sampler {
         let mut key = self.make_key(image_view, is_depth);
         if self.variants.len() >= MAX_VARIANTS {

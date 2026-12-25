@@ -33,8 +33,11 @@ impl TexelViewStamps {
         }
     }
 
+    #[inline(always)]
     pub fn clear(&mut self) {
-        self.stamps.clear();
+        if !self.stamps.is_empty() {
+            self.stamps.clear();
+        }
     }
 
     #[must_use]

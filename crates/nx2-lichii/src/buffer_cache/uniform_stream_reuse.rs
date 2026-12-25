@@ -321,7 +321,7 @@ pub const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bo
 /// using the per-slot 4 KiB page pointer cache (`cached_host_serial`, `cached_page`,
 /// `cached_page_ptr`) matching Lichii `BindUniformSlotReusing` (`uniform_stream_reuse.h:254-267`).
 #[inline(always)]
-fn resolve_direct_ptr(
+pub(crate) fn resolve_direct_ptr(
     slot: &mut Slot,
     device_memory: &MaxwellDeviceMemoryManager,
     device_addr: u64,

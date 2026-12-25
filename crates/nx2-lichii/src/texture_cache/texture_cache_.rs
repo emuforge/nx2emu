@@ -2254,6 +2254,7 @@ impl TextureCache {
     }
 
     /// Return a reference to the given image view id. `GetImageView(ImageViewId)`
+    #[inline(always)]
     pub fn get_image_view(&self, id: ImageViewId) -> &ImageView {
         &self.slot_image_views[id]
     }
@@ -2556,6 +2557,7 @@ impl TextureCache {
                         }
                         view.id = self.visit_image_view_prepared(
                             runtime,
+                            &gpu_memory,
                             view.index,
                             compute,
                             native_tiling,
@@ -2570,8 +2572,13 @@ impl TextureCache {
                     if self.image_table_mut(compute).invalidated {
                         self.image_table_mut(compute).prepare_read(&gpu_memory);
                     }
-                    view.id =
-                        self.visit_image_view_prepared(runtime, view.index, compute, native_tiling);
+                    view.id = self.visit_image_view_prepared(
+                        runtime,
+                        &gpu_memory,
+                        view.index,
+                        compute,
+                        native_tiling,
+                    );
                 }
                 previous = Some(*view);
                 if blacklist && view.blacklist && view.id != NULL_IMAGE_VIEW_ID {
@@ -2640,6 +2647,7 @@ impl TextureCache {
     }
 
     /// The part of preparing an image for sampling that is left when nothing of it changes.
+    #[inline]
     fn touch_or_prepare_image(&mut self, runtime: &mut Runtime<'_>, image_id: ImageId) {
         let image = &mut self.slot_images[image_id];
         if self.prepare_log.is_none()
@@ -2860,7 +2868,44 @@ impl TextureCache {
         })
     }
 
+    /// Prepares the graphics sampler descriptor table once before a batch of `get_sampler_id_prepared`
+    /// lookups in a draw, avoiding per-sampler atomic serial checks.
+    #[inline]
+    pub fn prepare_graphics_sampler_table(&mut self) {
+        let gpu_memory = self.gpu_memory.as_deref().expect("a channel is bound");
+        self.channel_storage[self.current_channel_id]
+            .graphics_sampler_table
+            .prepare_read(gpu_memory);
+    }
+
+    /// Get the sampler id from a prepared graphics or compute descriptor table.
+    #[inline]
+    pub fn get_sampler_id_prepared(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        index: u32,
+        compute: bool,
+    ) -> SamplerId {
+        let gpu_memory = self.gpu_memory.as_deref().expect("a channel is bound");
+        let channel = &mut self.channel_storage[self.current_channel_id];
+        let table = if compute {
+            &mut channel.compute_sampler_table
+        } else {
+            &mut channel.graphics_sampler_table
+        };
+        if !table.contains_index(index) {
+            return NULL_SAMPLER_ID;
+        }
+        if let Some(descriptor) = table.read_if_changed_prepared(gpu_memory, index) {
+            let id = self.find_sampler(runtime, &descriptor, compute);
+            self.sampler_table_mut(compute).bound_ids[index as usize] = id;
+            return id;
+        }
+        table.bound_ids[index as usize]
+    }
+
     /// Get the sampler id from the graphics or compute descriptor table in the specified index
+    #[inline]
     pub fn get_sampler_id(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -3370,24 +3415,26 @@ impl TextureCache {
     ) -> ImageViewId {
         let gpu_memory = self.gpu_memory();
         self.image_table_mut(compute).prepare_read(&gpu_memory);
-        self.visit_image_view_prepared(runtime, index, compute, gpu_memory.uses_native_tiling())
+        let native_tiling = gpu_memory.uses_native_tiling();
+        self.visit_image_view_prepared(runtime, &gpu_memory, index, compute, native_tiling)
     }
 
+    #[inline]
     fn visit_image_view_prepared(
         &mut self,
         runtime: &mut Runtime<'_>,
+        gpu_memory: &MemoryManager,
         index: u32,
         compute: bool,
         native_tiling: bool,
     ) -> ImageViewId {
-        let gpu_memory = self.gpu_memory();
         let table = self.image_table_mut(compute);
         let index = texture_header_index(index, table.current_limit);
         if !table.contains_index(index) {
             return NULL_IMAGE_VIEW_ID;
         }
-        if let Some(descriptor) = table.read_if_changed_prepared(&gpu_memory, index) {
-            if !is_valid_entry(&gpu_memory, &descriptor) {
+        if let Some(descriptor) = table.read_if_changed_prepared(gpu_memory, index) {
+            if !is_valid_entry(gpu_memory, &descriptor) {
                 self.bind_image_view_tic_slot(index, NULL_IMAGE_VIEW_ID, compute);
                 return NULL_IMAGE_VIEW_ID;
             }
@@ -3447,6 +3494,7 @@ impl TextureCache {
     }
 
     /// `bytes_ready` of VisitImageViewPrepared
+    #[inline]
     fn view_bytes_ready(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -4533,11 +4581,13 @@ impl TextureCache {
     }
 
     /// `IsRescaling()`
+    #[inline(always)]
     pub fn is_rescaling(&self) -> bool {
         self.is_rescaling
     }
 
     /// `IsRescaling(const ImageViewBase&)`
+    #[inline]
     pub fn is_rescaling_view(&self, image_view: &ImageViewBase) -> bool {
         if !self.is_rescaling || image_view.r#type == ImageViewType::Buffer {
             return false;

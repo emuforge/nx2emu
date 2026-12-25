@@ -1047,12 +1047,68 @@ impl Body for BindVerticesBody {
                 }
             }
         }
+        let slice = &bindings[begin..end];
+        let len = slice.len();
+        let first_slot = first + begin as u32;
+        let pass_strides = player.pass_strides;
+        if len == 1 {
+            let b = slice[0];
+            if extended {
+                scheduler.record(move |cmdbuf| {
+                    let strides = [b.stride];
+                    cmdbuf.bind_vertex_buffers2_ext(
+                        first_slot,
+                        1,
+                        &[b.buffer],
+                        &[b.offset],
+                        &[b.size],
+                        if pass_strides { &strides } else { &[] },
+                    );
+                });
+            } else {
+                scheduler.record(move |cmdbuf| {
+                    cmdbuf.bind_vertex_buffer(first_slot, b.buffer, b.offset);
+                });
+            }
+            return;
+        }
+        if len <= 4 {
+            let mut small_buffers = [vk::Buffer::null(); 4];
+            let mut small_offsets = [0u64; 4];
+            for (i, b) in slice.iter().enumerate() {
+                small_buffers[i] = b.buffer;
+                small_offsets[i] = b.offset;
+            }
+            let count = len as u32;
+            if extended {
+                let mut small_sizes = [0u64; 4];
+                let mut small_strides = [0u64; 4];
+                for (i, b) in slice.iter().enumerate() {
+                    small_sizes[i] = b.size;
+                    small_strides[i] = b.stride;
+                }
+                scheduler.record(move |cmdbuf| {
+                    cmdbuf.bind_vertex_buffers2_ext(
+                        first_slot,
+                        count,
+                        &small_buffers,
+                        &small_offsets,
+                        &small_sizes,
+                        if pass_strides { &small_strides } else { &[] },
+                    );
+                });
+            } else {
+                scheduler.record(move |cmdbuf| {
+                    cmdbuf.bind_vertex_buffers(first_slot, count, &small_buffers, &small_offsets);
+                });
+            }
+            return;
+        }
         let mut buffers = [vk::Buffer::null(); NUM_VERTEX_BUFFERS];
         let mut offsets = [0; NUM_VERTEX_BUFFERS];
         let mut sizes = [0; NUM_VERTEX_BUFFERS];
         let mut strides = [0; NUM_VERTEX_BUFFERS];
-        let len = end - begin;
-        for (i, binding) in bindings[begin..end].iter().enumerate() {
+        for (i, binding) in slice.iter().enumerate() {
             buffers[i] = binding.buffer;
             offsets[i] = binding.offset;
             sizes[i] = binding.size;
@@ -1060,9 +1116,9 @@ impl Body for BindVerticesBody {
         }
         record_vertices_range(
             scheduler,
-            first + begin as u32,
+            first_slot,
             extended,
-            player.pass_strides,
+            pass_strides,
             &buffers[..len],
             &offsets[..len],
             if extended { &sizes[..len] } else { &[] },

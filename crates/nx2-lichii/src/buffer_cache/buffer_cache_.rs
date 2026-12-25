@@ -3235,10 +3235,14 @@ impl BufferCache {
                                 };
                                 if let Some(src) = ptr {
                                     // SAFETY: `src` is valid for `size` bytes in guest RAM and
-                                    // `dst` is `size` bytes inside `RenderInlineRing`.
+                                    // `dst` is `size` bytes inside `RenderInlineRing` (disjoint).
                                     unsafe {
-                                        small_bytes_copy(dst.as_mut_ptr(), src, size as usize)
-                                    };
+                                        std::ptr::copy_nonoverlapping(
+                                            src,
+                                            dst.as_mut_ptr(),
+                                            size as usize,
+                                        );
+                                    }
                                 } else {
                                     self.device_memory.read_block_unsafe(device_addr, dst);
                                 }
@@ -3246,8 +3250,14 @@ impl BufferCache {
                                 self.device_memory.get_direct_ptr(device_addr, size as usize)
                             {
                                 // SAFETY: `src` is valid for `size` contiguous bytes in guest RAM
-                                // and `dst` is `size` bytes inside `RenderInlineRing`.
-                                unsafe { small_bytes_copy(dst.as_mut_ptr(), src, size as usize) };
+                                // and `dst` is `size` bytes inside `RenderInlineRing` (disjoint).
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src,
+                                        dst.as_mut_ptr(),
+                                        size as usize,
+                                    );
+                                }
                             } else {
                                 self.device_memory.read_block_unsafe(device_addr, dst);
                             }

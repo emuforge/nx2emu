@@ -947,15 +947,32 @@ struct RenderLargeUniformSlot {
 /// uniform binds and deferred handle cbuf slices without ever touching `BufferCacheRuntime`.
 const RENDER_GPU_PAGE_CACHE_SLOTS: usize = 16;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct RenderGpuPageEntry {
     gpu_page: u64,
     memory_id: usize,
     map_serial: u64,
     trans_gen: u64,
-    paddr: nx2_types::PAddr,
+    host_ptr: *const u8,
     valid: bool,
 }
+
+impl Default for RenderGpuPageEntry {
+    fn default() -> Self {
+        Self {
+            gpu_page: 0,
+            memory_id: 0,
+            map_serial: 0,
+            trans_gen: 0,
+            host_ptr: std::ptr::null(),
+            valid: false,
+        }
+    }
+}
+
+// SAFETY: `host_ptr` points into the immutable host mapping of `PhysicalMemory`, which outlives
+// `RenderUniformResolver` and is never moved across threads independently of `PhysicalMemory`.
+unsafe impl Send for RenderGpuPageEntry {}
 
 pub struct RenderUniformResolver {
     ring: Arc<RenderInlineRing>,
@@ -985,22 +1002,23 @@ impl RenderUniformResolver {
         }
     }
 
-    /// `LookupRenderGpuPageHost`: 16-entry GPURender-private GPU page -> physical page cache for
-    /// deferred handle reads (`vk_graphics_pipeline.cpp:1834`), avoiding full GPU page table walks.
+    /// `LookupRenderGpuPageHost`: 16-entry GPURender-private GPU page -> direct host page pointer
+    /// cache for deferred handle reads (`vk_graphics_pipeline.cpp:1834`), with caller-hoisted
+    /// `(memory_id, map_serial, trans_gen)` to avoid per-handle atomic loads.
     #[inline]
-    pub fn read_gpu_u32_cached(
+    pub fn read_gpu_u32_fast(
         &mut self,
         gpu_memory: &crate::memory_manager::MemoryManager,
         device_memory: &MaxwellDeviceMemoryManager,
+        memory_id: usize,
+        map_serial: u64,
+        trans_gen: u64,
         addr: u64,
     ) -> u32 {
         const PAGE_MASK: u64 = 0xfff;
         let offset = addr & PAGE_MASK;
         if offset <= 0xffc {
             let gpu_page = addr & !PAGE_MASK;
-            let memory_id = gpu_memory.get_id();
-            let map_serial = gpu_memory.map_serial();
-            let trans_gen = device_memory.translation_generation();
             let idx = ((gpu_page >> 12) as usize) & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
             let entry = &mut self.gpu_page_cache[idx];
             if entry.valid
@@ -1009,26 +1027,41 @@ impl RenderUniformResolver {
                 && entry.map_serial == map_serial
                 && entry.trans_gen == trans_gen
             {
-                return device_memory
-                    .physical()
-                    .read::<u32>(nx2_types::PAddr(entry.paddr.0 + offset));
+                // SAFETY: `entry.host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
+                return unsafe {
+                    entry.host_ptr.add(offset as usize).cast::<u32>().read_unaligned()
+                };
             }
             if let Some(dev_page) = gpu_memory.gpu_to_cpu_address(gpu_page)
-                && let Some(paddr) = device_memory.get_pointer(dev_page)
-                && device_memory.physical().contains(paddr, 0x1000)
+                && let Some(host_ptr) = device_memory.get_direct_page_ptr(dev_page)
             {
                 *entry = RenderGpuPageEntry {
                     gpu_page,
                     memory_id,
                     map_serial,
                     trans_gen,
-                    paddr,
+                    host_ptr,
                     valid: true,
                 };
-                return device_memory.physical().read::<u32>(nx2_types::PAddr(paddr.0 + offset));
+                // SAFETY: `host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
+                return unsafe { host_ptr.add(offset as usize).cast::<u32>().read_unaligned() };
             }
         }
         u32::from_le_bytes(gpu_memory.read::<4>(addr))
+    }
+
+    /// Convenience wrapper over [`Self::read_gpu_u32_fast`].
+    #[inline]
+    pub fn read_gpu_u32_cached(
+        &mut self,
+        gpu_memory: &crate::memory_manager::MemoryManager,
+        device_memory: &MaxwellDeviceMemoryManager,
+        addr: u64,
+    ) -> u32 {
+        let memory_id = gpu_memory.get_id();
+        let map_serial = gpu_memory.map_serial();
+        let trans_gen = device_memory.translation_generation();
+        self.read_gpu_u32_fast(gpu_memory, device_memory, memory_id, map_serial, trans_gen, addr)
     }
 
     /// Reads an inline byte slice written by `GPUBack` for the currently executing `RenderSlot`.
@@ -1099,10 +1132,10 @@ impl RenderUniformResolver {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_ref_alive(
         pool: &StagingBufferPool,
-        master_semaphore: &MasterSemaphore,
+        cur_tick: u64,
         ref_: &StreamUniformRef,
         slot_tick: u64,
     ) -> bool {
@@ -1113,39 +1146,27 @@ impl RenderUniformResolver {
                 ref_.stream_epoch0,
                 ref_.stream_epoch1,
             ))
-            || slot_tick == master_semaphore.current_tick()
+            || slot_tick == cur_tick
     }
 
-    #[inline]
-    fn alloc_and_write<'a>(
-        pool: &'a mut StagingBufferPool,
+    #[inline(always)]
+    fn alloc_and_write(
+        pool: &mut StagingBufferPool,
         memory_allocator: &MemoryAllocator,
         target: &mut DescriptorUpdateEntry,
         bound_size: u32,
         use_descriptor_buffer: bool,
         use_bindless_bda: bool,
-    ) -> (StreamUniformRef, &'a mut [u8]) {
-        let mut staging =
-            pool.request_direct(memory_allocator, bound_size as usize, MemoryUsage::Upload, false);
-        let ref_ = StreamUniformRef {
-            buffer: staging.buffer,
-            device_address: staging.device_address,
-            offset: staging.offset as u32,
-            alloc_size: bound_size,
-            stream_epoch0: staging.stream_epoch0,
-            stream_epoch1: staging.stream_epoch1,
-        };
+    ) -> (StreamUniformRef, *mut u8) {
+        let (ref_, ptr) = pool.alloc_stream_upload(memory_allocator, bound_size as usize);
         Self::write_entry(target, &ref_, bound_size, use_descriptor_buffer, use_bindless_bda);
-        let span = staging.mapped_span_mut();
-        // SAFETY: mapped staging memory outlives the borrow of `pool` and is exclusively owned
-        // for this allocation until the GPU completes its tick.
-        let out = unsafe { std::slice::from_raw_parts_mut(span.as_mut_ptr(), bound_size as usize) };
-        (ref_, out)
+        (ref_, ptr)
     }
 
-    #[inline]
+    #[inline(always)]
     fn rebind_ref(
         pool: &mut StagingBufferPool,
+        cur_tick: u64,
         target: &mut DescriptorUpdateEntry,
         ref_: &StreamUniformRef,
         bound_size: u32,
@@ -1153,7 +1174,11 @@ impl RenderUniformResolver {
         use_bindless_bda: bool,
     ) {
         if ref_.stream_epoch0 != 0 {
-            pool.touch_stream_range_direct(u64::from(ref_.offset), ref_.alloc_size as usize);
+            pool.touch_stream_range_with_tick(
+                u64::from(ref_.offset),
+                ref_.alloc_size as usize,
+                cur_tick,
+            );
         }
         Self::write_entry(target, ref_, bound_size, use_descriptor_buffer, use_bindless_bda);
     }
@@ -1179,7 +1204,7 @@ impl RenderUniformResolver {
             let ring = &self.ring;
             for u in uniforms {
                 let target = &mut entries[u.entry_index as usize];
-                let (_, span) = Self::alloc_and_write(
+                let (_, dst_ptr) = Self::alloc_and_write(
                     pool,
                     memory_allocator,
                     target,
@@ -1190,15 +1215,24 @@ impl RenderUniformResolver {
                 let bytes = u.size as usize;
                 if (u.device_addr >> 63) != 0 {
                     let off = (u.device_addr & 0x7FFF_FFFF) as u32;
-                    // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
-                    let src =
-                        unsafe { std::slice::from_raw_parts(ring.buf.add(off as usize), bytes) };
-                    span[..bytes].copy_from_slice(src);
+                    // SAFETY: `off..off + bytes` is valid in `ring` and `dst_ptr` holds `bound_size >= bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ring.buf.add(off as usize), dst_ptr, bytes);
+                    }
                 } else {
-                    device_memory.read_block_unsafe(u.device_addr, &mut span[..bytes]);
+                    // SAFETY: `dst_ptr` is exclusively owned mapped staging memory of `bound_size >= bytes`.
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes) };
+                    device_memory.read_block_unsafe(u.device_addr, dst_slice);
                 }
                 if u.bound_size > u.size {
-                    span[bytes..].fill(0);
+                    // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                    unsafe {
+                        std::ptr::write_bytes(
+                            dst_ptr.add(bytes),
+                            0,
+                            (u.bound_size - u.size) as usize,
+                        );
+                    }
                 }
             }
             return;
@@ -1209,7 +1243,7 @@ impl RenderUniformResolver {
         let reuse =
             self.reuse[channel_id].get_or_insert_with(|| Box::new(UniformStreamReuse::default()));
         let pool = &mut self.pool;
-        let master = &self.master_semaphore;
+        let cur_tick = self.master_semaphore.current_tick();
         let ring = &self.ring;
         let large_slots = &mut self.large_slots;
         let large_scratch = &mut self.large_scratch;
@@ -1233,10 +1267,11 @@ impl RenderUniformResolver {
                 {
                     let slot = &mut reuse.slots[stage][slot_idx];
                     if slot_size_compatible(slot, u.size, bound_size)
-                        && Self::is_ref_alive(pool, master, &slot.ref_, slot.tick)
+                        && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
                     {
                         Self::rebind_ref(
                             pool,
+                            cur_tick,
                             target,
                             &slot.ref_,
                             bound_size,
@@ -1246,7 +1281,7 @@ impl RenderUniformResolver {
                         continue;
                     }
                     // Safe fallback if the previous allocation rotated out: snapshot into CPU
-                    // memory first (never read back from write-combined staging BAR `span`).
+                    // memory first (never read back from write-combined staging BAR `dst_ptr`).
                     let real_addr = u.device_addr
                         & crate::buffer_cache::uniform_stream_reuse::DEFERRED_ADDR_MASK;
                     if let Some(direct) = device_memory.get_direct_ptr(real_addr, bytes) {
@@ -1262,7 +1297,7 @@ impl RenderUniformResolver {
                     } else {
                         device_memory.read_block_unsafe(real_addr, &mut slot.bytes[..bytes]);
                     }
-                    let (ref_, span) = Self::alloc_and_write(
+                    let (ref_, dst_ptr) = Self::alloc_and_write(
                         pool,
                         memory_allocator,
                         target,
@@ -1270,12 +1305,20 @@ impl RenderUniformResolver {
                         use_descriptor_buffer,
                         use_bindless_bda,
                     );
-                    span[..bytes].copy_from_slice(&slot.bytes[..bytes]);
+                    // SAFETY: `slot.bytes` and `dst_ptr` do not overlap and hold at least `bytes`.
+                    unsafe { std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), dst_ptr, bytes) };
                     if bound_size > u.size {
-                        span[bytes..].fill(0);
+                        // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                dst_ptr.add(bytes),
+                                0,
+                                (bound_size - u.size) as usize,
+                            );
+                        }
                     }
                     slot.ref_ = ref_;
-                    slot.tick = master.current_tick();
+                    slot.tick = cur_tick;
                     slot.device_addr = real_addr;
                     slot.size = u.size;
                     slot.bound_size = bound_size;
@@ -1285,12 +1328,14 @@ impl RenderUniformResolver {
             if is_inline {
                 let off = (u.device_addr & 0x7FFF_FFFF) as u32;
                 // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
-                let src = unsafe { std::slice::from_raw_parts(ring.buf.add(off as usize), bytes) };
+                let src_ptr = unsafe { ring.buf.add(off as usize) };
+                let stage = u.stage as usize;
+                let slot_idx = u.slot as usize;
                 if u.size > REUSE_MAX_BYTES
-                    || (u.stage as usize) >= REUSE_NUM_STAGES
-                    || (u.slot as usize) >= REUSE_NUM_SLOTS
+                    || stage >= REUSE_NUM_STAGES
+                    || slot_idx >= REUSE_NUM_SLOTS
                 {
-                    let (_, span) = Self::alloc_and_write(
+                    let (_, dst_ptr) = Self::alloc_and_write(
                         pool,
                         memory_allocator,
                         target,
@@ -1298,16 +1343,24 @@ impl RenderUniformResolver {
                         use_descriptor_buffer,
                         use_bindless_bda,
                     );
-                    span[..bytes].copy_from_slice(src);
+                    // SAFETY: `src_ptr` is valid for `bytes` and does not overlap `dst_ptr`.
+                    unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
                     if bound_size > u.size {
-                        span[bytes..].fill(0);
+                        // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                dst_ptr.add(bytes),
+                                0,
+                                (bound_size - u.size) as usize,
+                            );
+                        }
                     }
                     continue;
                 }
-                let slot = &mut reuse.slots[u.stage as usize][u.slot as usize];
+                let slot = &mut reuse.slots[stage][slot_idx];
                 if slot.direct > 0 {
                     slot.direct -= 1;
-                    let (ref_, span) = Self::alloc_and_write(
+                    let (ref_, dst_ptr) = Self::alloc_and_write(
                         pool,
                         memory_allocator,
                         target,
@@ -1315,28 +1368,53 @@ impl RenderUniformResolver {
                         use_descriptor_buffer,
                         use_bindless_bda,
                     );
-                    span[..bytes].copy_from_slice(src);
+                    // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
+                    // Uses `copy_nonoverlapping` (glibc AVX2/ERMS memcpy) for full WC BAR throughput.
+                    unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
                     if bound_size > u.size {
-                        span[bytes..].fill(0);
+                        // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                dst_ptr.add(bytes),
+                                0,
+                                (bound_size - u.size) as usize,
+                            );
+                        }
                     }
                     if slot.direct == 0 {
-                        slot.bytes[..bytes].copy_from_slice(src);
+                        // SAFETY: `src_ptr` and `slot.bytes` do not overlap and hold at least `bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src_ptr, slot.bytes.as_mut_ptr(), bytes);
+                        }
                     }
                     slot.ref_ = ref_;
-                    slot.tick = master.current_tick();
+                    slot.tick = cur_tick;
                     slot.device_addr = u.device_addr;
                     slot.size = u.size;
                     slot.bound_size = bound_size;
                     continue;
                 }
                 if slot_size_compatible(slot, u.size, bound_size)
-                    && Self::is_ref_alive(pool, master, &slot.ref_, slot.tick)
-                    && slot.bytes[..bytes] == *src
+                    && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
+                    && {
+                        // SAFETY: `slot.bytes` and `src_ptr` are valid host-RAM buffers of `bytes`.
+                        // Fast 8-byte head check rejects changing UBOs in one load before calling
+                        // glibc AVX2 `bcmp` via slice equality.
+                        let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, bytes) };
+                        let head_eq = bytes < 8
+                            // SAFETY: `bytes >= 8`, so 8 bytes are readable at both pointers.
+                            || unsafe {
+                                slot.bytes.as_ptr().cast::<u64>().read_unaligned()
+                                    == src_ptr.cast::<u64>().read_unaligned()
+                            };
+                        head_eq && slot.bytes[..bytes] == *src_slice
+                    }
                 {
                     slot.misses = 0;
                     slot.direct_cap = DIRECT_BINDS;
                     Self::rebind_ref(
                         pool,
+                        cur_tick,
                         target,
                         &slot.ref_,
                         bound_size,
@@ -1345,7 +1423,7 @@ impl RenderUniformResolver {
                     );
                     continue;
                 }
-                let (ref_, span) = Self::alloc_and_write(
+                let (ref_, dst_ptr) = Self::alloc_and_write(
                     pool,
                     memory_allocator,
                     target,
@@ -1353,9 +1431,17 @@ impl RenderUniformResolver {
                     use_descriptor_buffer,
                     use_bindless_bda,
                 );
-                span[..bytes].copy_from_slice(src);
+                // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
+                unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
                 if bound_size > u.size {
-                    span[bytes..].fill(0);
+                    // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                    unsafe {
+                        std::ptr::write_bytes(
+                            dst_ptr.add(bytes),
+                            0,
+                            (bound_size - u.size) as usize,
+                        );
+                    }
                 }
                 slot.misses += 1;
                 if slot.misses >= MISS_STREAK {
@@ -1363,32 +1449,170 @@ impl RenderUniformResolver {
                     slot.direct_cap = (slot.direct_cap * 2).min(DIRECT_BINDS_MAX);
                     slot.misses = 0;
                 } else {
-                    slot.bytes[..bytes].copy_from_slice(src);
+                    // SAFETY: `src_ptr` and `slot.bytes` do not overlap and hold at least `bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_ptr, slot.bytes.as_mut_ptr(), bytes);
+                    }
                 }
                 slot.ref_ = ref_;
-                slot.tick = master.current_tick();
+                slot.tick = cur_tick;
                 slot.device_addr = u.device_addr;
                 slot.size = u.size;
                 slot.bound_size = bound_size;
                 continue;
             }
-            // Non-inline fallback (large or guest-address deferred uniform).
-            if large_scratch.len() < bytes {
-                large_scratch.resize(bytes, 0);
+            // Non-inline small uniform (`BindSmallUniformReusing`, Lichii `vk_buffer_cache.cpp:992`).
+            let stage = u.stage as usize;
+            let slot_idx = u.slot as usize;
+            if u.size > 0
+                && u.size <= REUSE_MAX_BYTES
+                && stage < REUSE_NUM_STAGES
+                && slot_idx < REUSE_NUM_SLOTS
+            {
+                let slot = &mut reuse.slots[stage][slot_idx];
+                let direct_ptr = crate::buffer_cache::uniform_stream_reuse::resolve_direct_ptr(
+                    slot,
+                    device_memory,
+                    u.device_addr,
+                    u.size,
+                );
+                let src_ptr = if !direct_ptr.is_null() {
+                    direct_ptr
+                } else {
+                    device_memory.read_block_unsafe(u.device_addr, &mut reuse.scratch[..bytes]);
+                    reuse.scratch.as_ptr()
+                };
+                if slot.direct > 0 {
+                    slot.direct -= 1;
+                    let (ref_, dst_ptr) = Self::alloc_and_write(
+                        pool,
+                        memory_allocator,
+                        target,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
+                    unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
+                    if bound_size > u.size {
+                        // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                dst_ptr.add(bytes),
+                                0,
+                                (bound_size - u.size) as usize,
+                            );
+                        }
+                    }
+                    if slot.direct == 0 {
+                        // SAFETY: `src_ptr` and `slot.bytes` do not overlap and hold at least `bytes`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src_ptr, slot.bytes.as_mut_ptr(), bytes);
+                        }
+                    }
+                    slot.ref_ = ref_;
+                    slot.tick = cur_tick;
+                    slot.device_addr = u.device_addr;
+                    slot.size = u.size;
+                    slot.bound_size = bound_size;
+                    continue;
+                }
+                if slot_size_compatible(slot, u.size, bound_size)
+                    && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
+                    // SAFETY: `slot.bytes` and `src_ptr` are valid for `bytes`; uses raw SIMD
+                    // loads without materializing a Rust slice reference to live guest memory.
+                    && unsafe {
+                        crate::buffer_cache::uniform_stream_reuse::small_bytes_equal(
+                            slot.bytes.as_ptr(),
+                            src_ptr,
+                            bytes,
+                        )
+                    }
+                {
+                    slot.misses = 0;
+                    slot.direct_cap = DIRECT_BINDS;
+                    slot.device_addr = u.device_addr;
+                    slot.size = u.size;
+                    Self::rebind_ref(
+                        pool,
+                        cur_tick,
+                        target,
+                        &slot.ref_,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    continue;
+                }
+                let (ref_, dst_ptr) = Self::alloc_and_write(
+                    pool,
+                    memory_allocator,
+                    target,
+                    bound_size,
+                    use_descriptor_buffer,
+                    use_bindless_bda,
+                );
+                // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
+                unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
+                if bound_size > u.size {
+                    // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                    unsafe {
+                        std::ptr::write_bytes(
+                            dst_ptr.add(bytes),
+                            0,
+                            (bound_size - u.size) as usize,
+                        );
+                    }
+                }
+                slot.misses += 1;
+                if slot.misses >= MISS_STREAK {
+                    slot.direct = slot.direct_cap;
+                    slot.direct_cap = (slot.direct_cap * 2).min(DIRECT_BINDS_MAX);
+                    slot.misses = 0;
+                } else {
+                    // SAFETY: `src_ptr` and `slot.bytes` do not overlap and hold at least `bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src_ptr, slot.bytes.as_mut_ptr(), bytes);
+                    }
+                }
+                slot.ref_ = ref_;
+                slot.tick = cur_tick;
+                slot.device_addr = u.device_addr;
+                slot.size = u.size;
+                slot.bound_size = bound_size;
+                continue;
             }
-            device_memory.read_block_unsafe(u.device_addr, &mut large_scratch[..bytes]);
+            // Non-inline large fallback (uses direct guest-RAM pointer when contiguous, matching
+            // Lichii `vk_buffer_cache.cpp:998-1025`).
+            let src_ptr = if let Some(direct) = device_memory.get_direct_ptr(u.device_addr, bytes) {
+                direct
+            } else {
+                if large_scratch.len() < bytes {
+                    large_scratch.resize(bytes, 0);
+                }
+                device_memory.read_block_unsafe(u.device_addr, &mut large_scratch[..bytes]);
+                large_scratch.as_ptr()
+            };
             let lidx = (((u.device_addr >> 10) ^ (u.device_addr >> 16)) as usize)
                 & (RENDER_LARGE_UNIFORM_SLOTS - 1);
             let lslot = &mut large_slots[lidx];
             if lslot.device_addr == u.device_addr
                 && lslot.size == u.size
                 && lslot.bound_size >= bound_size
-                && Self::is_ref_alive(pool, master, &lslot.ref_, lslot.tick)
+                && Self::is_ref_alive(pool, cur_tick, &lslot.ref_, lslot.tick)
                 && lslot.bytes.len() >= bytes
-                && lslot.bytes[..bytes] == large_scratch[..bytes]
+                // SAFETY: `lslot.bytes` and `src_ptr` are valid for `bytes`.
+                && unsafe {
+                    crate::buffer_cache::uniform_stream_reuse::small_bytes_equal(
+                        lslot.bytes.as_ptr(),
+                        src_ptr,
+                        bytes,
+                    )
+                }
             {
                 Self::rebind_ref(
                     pool,
+                    cur_tick,
                     target,
                     &lslot.ref_,
                     bound_size,
@@ -1397,7 +1621,7 @@ impl RenderUniformResolver {
                 );
                 continue;
             }
-            let (ref_, span) = Self::alloc_and_write(
+            let (ref_, dst_ptr) = Self::alloc_and_write(
                 pool,
                 memory_allocator,
                 target,
@@ -1405,14 +1629,19 @@ impl RenderUniformResolver {
                 use_descriptor_buffer,
                 use_bindless_bda,
             );
-            span[..bytes].copy_from_slice(&large_scratch[..bytes]);
+            // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
+            unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
             if bound_size > u.size {
-                span[bytes..].fill(0);
+                // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
+                unsafe {
+                    std::ptr::write_bytes(dst_ptr.add(bytes), 0, (bound_size - u.size) as usize);
+                }
             }
-            lslot.bytes.clear();
-            lslot.bytes.extend_from_slice(&large_scratch[..bytes]);
+            lslot.bytes.resize(bytes, 0);
+            // SAFETY: `src_ptr` and `lslot.bytes` do not overlap and hold at least `bytes`.
+            unsafe { std::ptr::copy_nonoverlapping(src_ptr, lslot.bytes.as_mut_ptr(), bytes) };
             lslot.ref_ = ref_;
-            lslot.tick = master.current_tick();
+            lslot.tick = cur_tick;
             lslot.device_addr = u.device_addr;
             lslot.size = u.size;
             lslot.bound_size = bound_size;

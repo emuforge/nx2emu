@@ -109,6 +109,7 @@ pub mod vk_descriptor_buffer {
         chunk_addresses: Vec<vk::DeviceAddress>,
         chunk_hosts: Vec<*mut u8>,
         alignment: vk::DeviceSize,
+        align_mask: vk::DeviceSize,
         chunk_size: vk::DeviceSize,
         chunk_capacity: vk::DeviceSize,
         max_chunks_per_frame: usize,
@@ -134,6 +135,7 @@ pub mod vk_descriptor_buffer {
                 chunk_addresses: Vec::new(),
                 chunk_hosts: Vec::new(),
                 alignment: 1,
+                align_mask: 0,
                 chunk_size: 0,
                 chunk_capacity: 0,
                 max_chunks_per_frame: 0,
@@ -153,6 +155,7 @@ pub mod vk_descriptor_buffer {
             }
             let props = device.descriptor_buffer_properties();
             this.alignment = props.descriptor_buffer_offset_alignment.max(1);
+            this.align_mask = if this.alignment.is_power_of_two() { this.alignment - 1 } else { 0 };
 
             let max_bound = props
                 .max_sampler_descriptor_buffer_range
@@ -189,14 +192,25 @@ pub mod vk_descriptor_buffer {
             this
         }
 
+        #[inline(always)]
+        const fn align_up(&self, size: vk::DeviceSize) -> vk::DeviceSize {
+            if self.align_mask != 0 {
+                (size + self.align_mask) & !self.align_mask
+            } else {
+                size.next_multiple_of(self.alignment)
+            }
+        }
+
+        #[inline(always)]
         #[must_use]
         pub const fn current_generation(&self) -> u64 {
             self.generation
         }
 
+        #[inline(always)]
         #[must_use]
         pub const fn can_allocate(&self, size: vk::DeviceSize) -> bool {
-            size.next_multiple_of(self.alignment) <= self.chunk_capacity
+            self.align_up(size) <= self.chunk_capacity
         }
 
         #[must_use]
@@ -257,10 +271,12 @@ pub mod vk_descriptor_buffer {
                     >= scheduler.current_tick()
         }
 
+        #[inline]
         pub fn touch_frame(&mut self, scheduler: &Scheduler) {
             self.frame_ticks[self.frame_index] = scheduler.current_tick();
         }
 
+        #[inline]
         #[must_use]
         pub fn allocate(
             &mut self,
@@ -269,11 +285,36 @@ pub mod vk_descriptor_buffer {
             state_tracker: &mut StateTracker,
             size: vk::DeviceSize,
         ) -> Allocation {
-            assert!(self.valid);
-            if !self.can_allocate(size) {
+            debug_assert!(self.valid);
+            let needed = self.align_up(size);
+            if needed > self.chunk_capacity {
                 return Allocation::default();
             }
-            let needed = size.next_multiple_of(self.alignment);
+            if self.frame_reused || self.cursor + needed > self.chunk_capacity {
+                return self.allocate_slow(memory_allocator, scheduler, state_tracker, needed);
+            }
+            let chunk = self.frame_index * self.max_chunks_per_frame + self.chunk_cursor;
+            let offset = self.cursor;
+            self.cursor += needed;
+            self.frame_ticks[self.frame_index] = scheduler.current_tick();
+            Allocation {
+                // SAFETY: the cursor stays within the chunk's capacity.
+                host: unsafe { self.chunk_hosts[chunk].add(offset as usize) },
+                offset,
+                chunk: chunk as u32,
+                generation: self.generation,
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn allocate_slow(
+            &mut self,
+            memory_allocator: &MemoryAllocator,
+            scheduler: &mut Scheduler,
+            state_tracker: &mut StateTracker,
+            needed: vk::DeviceSize,
+        ) -> Allocation {
             if self.frame_reused {
                 self.frame_reused = false;
                 scheduler.wait(state_tracker, self.frame_ticks[self.frame_index]);
@@ -440,6 +481,7 @@ impl UpdateDescriptorQueue {
 
     /// Starts capturing a single draw or dispatch's buffer/BDA entries on `GPUBack` without
     /// touching `Scheduler`.
+    #[inline]
     pub fn begin_capture(&mut self, use_descriptor_buffer: bool, use_bindless_bda: bool) {
         self.use_descriptor_buffer = self.supports_descriptor_buffer && use_descriptor_buffer;
         self.use_bindless_bda = use_bindless_bda;
@@ -451,6 +493,7 @@ impl UpdateDescriptorQueue {
     }
 
     /// Entries written since the last `begin_capture` (or `acquire`).
+    #[inline]
     #[must_use]
     pub fn captured_entries(&self) -> &[DescriptorUpdateEntry] {
         let count = self.update_count();
@@ -463,6 +506,7 @@ impl UpdateDescriptorQueue {
 
     /// Reserves one placeholder slot for a deferred uniform bind and returns its index relative to
     /// `upload_start` (`ReserveDeferredEntry`, `vk_update_descriptor.h:165`).
+    #[inline]
     #[must_use]
     pub fn reserve_deferred_entry(&mut self) -> u16 {
         let index = self.update_count() as u16;
@@ -495,26 +539,32 @@ impl UpdateDescriptorQueue {
     }
 
     /// `Acquire(scheduler, required_entries)`, without a descriptor buffer as by default in C++
+    #[inline]
     pub fn acquire(&mut self, scheduler: &mut Scheduler, required_entries: usize) {
         self.acquire_descriptor_buffer(scheduler, required_entries, false);
     }
 
     /// Reserve one batch for a BDA + Global Bindless draw or dispatch.
+    #[inline]
     pub fn acquire_bindless_bda(&mut self, scheduler: &mut Scheduler, required_entries: usize) {
         self.acquire_inner(scheduler, required_entries, false, true);
     }
 
     /// Reserve one batch, growing drained host storage when possible, otherwise reusing it safely.
+    #[inline]
     pub fn acquire_descriptor_buffer(
         &mut self,
         scheduler: &mut Scheduler,
         required_entries: usize,
         use_descriptor_buffer: bool,
     ) {
-        scheduler.invalidate_bindless();
+        if self.use_bindless_bda {
+            scheduler.invalidate_bindless();
+        }
         self.acquire_inner(scheduler, required_entries, use_descriptor_buffer, false);
     }
 
+    #[inline]
     fn acquire_inner(
         &mut self,
         scheduler: &mut Scheduler,
@@ -531,57 +581,65 @@ impl UpdateDescriptorQueue {
         const DEFAULT_REQUIRED_ENTRIES: usize = 0x400;
         let reserve =
             if required_entries > 0 { required_entries } else { DEFAULT_REQUIRED_ENTRIES };
-        assert!(
-            reserve <= self.maximum_frame_payload_size,
-            "Descriptor reservation exceeds the bounded staging capacity"
-        );
         // SAFETY: both point into the payload.
         let used = unsafe { self.payload_cursor.offset_from(self.payload_start) } as usize;
         if reserve > self.frame_payload_size || used > self.frame_payload_size - reserve {
-            let old_capacity = self.frame_payload_size;
-            let mut result = PayloadGrowthResult::AtLimit;
-            if !self.growth_disabled {
-                result = grow_descriptor_payload(
-                    &mut self.payload,
-                    &mut self.frame_payload_size,
-                    self.maximum_frame_payload_size,
-                    FRAMES_IN_FLIGHT,
-                    (used + reserve).min(self.maximum_frame_payload_size),
-                    || scheduler.wait_worker(),
-                    allocate_payload,
-                );
-            }
-            if result == PayloadGrowthResult::Grown {
-                log_info!(
-                    "Descriptor payload grew: {old_capacity} -> {} entries/frame, host storage {} MiB, used={used}, reserve={reserve}",
-                    self.frame_payload_size,
-                    self.frame_payload_size * FRAMES_IN_FLIGHT * size_of::<DescriptorUpdateEntry>()
-                        / 1_048_576
-                );
-            } else {
-                self.growth_disabled |= result == PayloadGrowthResult::AllocationFailed;
-                assert!(reserve <= self.frame_payload_size, "memory for the descriptor payload");
-                if !self.fallback_reported {
-                    log_warning!(
-                        "Descriptor payload growth {} at {} entries/frame; using worker drain fallback",
-                        if self.growth_disabled { "allocation failed" } else { "limit reached" },
-                        self.frame_payload_size
-                    );
-                    self.fallback_reported = true;
-                }
-                scheduler.wait_worker();
-            }
-            self.payload_start = self.frame_start();
-            self.payload_cursor = self.payload_start;
+            self.grow_or_drain(scheduler, used, reserve);
         }
         self.upload_start = self.payload_cursor;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_or_drain(&mut self, scheduler: &mut Scheduler, used: usize, reserve: usize) {
+        assert!(
+            reserve <= self.maximum_frame_payload_size,
+            "Descriptor reservation exceeds the bounded staging capacity"
+        );
+        let old_capacity = self.frame_payload_size;
+        let mut result = PayloadGrowthResult::AtLimit;
+        if !self.growth_disabled {
+            result = grow_descriptor_payload(
+                &mut self.payload,
+                &mut self.frame_payload_size,
+                self.maximum_frame_payload_size,
+                FRAMES_IN_FLIGHT,
+                (used + reserve).min(self.maximum_frame_payload_size),
+                || scheduler.wait_worker(),
+                allocate_payload,
+            );
+        }
+        if result == PayloadGrowthResult::Grown {
+            log_info!(
+                "Descriptor payload grew: {old_capacity} -> {} entries/frame, host storage {} MiB, used={used}, reserve={reserve}",
+                self.frame_payload_size,
+                self.frame_payload_size * FRAMES_IN_FLIGHT * size_of::<DescriptorUpdateEntry>()
+                    / 1_048_576
+            );
+        } else {
+            self.growth_disabled |= result == PayloadGrowthResult::AllocationFailed;
+            assert!(reserve <= self.frame_payload_size, "memory for the descriptor payload");
+            if !self.fallback_reported {
+                log_warning!(
+                    "Descriptor payload growth {} at {} entries/frame; using worker drain fallback",
+                    if self.growth_disabled { "allocation failed" } else { "limit reached" },
+                    self.frame_payload_size
+                );
+                self.fallback_reported = true;
+            }
+            scheduler.wait_worker();
+        }
+        self.payload_start = self.frame_start();
+        self.payload_cursor = self.payload_start;
+    }
+
+    #[inline(always)]
     #[must_use]
     pub const fn update_data(&self) -> *const DescriptorUpdateEntry {
         self.upload_start
     }
 
+    #[inline(always)]
     #[must_use]
     pub fn update_count(&self) -> usize {
         if self.upload_start.is_null() {
@@ -627,6 +685,7 @@ impl UpdateDescriptorQueue {
     }
 
     /// `*(payload_cursor++) = entry`
+    #[inline(always)]
     fn push(&mut self, entry: DescriptorUpdateEntry) {
         // SAFETY: `acquire` reserved the entries of the batch.
         unsafe {
@@ -638,6 +697,7 @@ impl UpdateDescriptorQueue {
         }
     }
 
+    #[inline(always)]
     pub fn add_sampled_image(&mut self, image_view: vk::ImageView, sampler: vk::Sampler) {
         self.push(DescriptorUpdateEntry {
             image: vk::DescriptorImageInfo {
@@ -648,16 +708,19 @@ impl UpdateDescriptorQueue {
         });
     }
 
+    #[inline(always)]
     pub fn add_image(&mut self, image_view: vk::ImageView) {
         self.add_sampled_image(image_view, vk::Sampler::null());
     }
 
+    #[inline(always)]
     pub fn add_buffer(&mut self, buffer: vk::Buffer, offset: vk::DeviceSize, size: vk::DeviceSize) {
         self.push(DescriptorUpdateEntry {
             buffer: vk::DescriptorBufferInfo { buffer, offset, range: size },
         });
     }
 
+    #[inline]
     pub fn add_buffer_address(
         &mut self,
         buffer: vk::Buffer,
@@ -719,6 +782,7 @@ impl UpdateDescriptorQueue {
     }
 
     /// Entries an earlier draw added (delta draws).
+    #[inline]
     pub fn add_entries(&mut self, entries: &[DescriptorUpdateEntry]) {
         // SAFETY: `acquire` reserved the entries of the batch, and `entries` are not in the free part of the payload.
         unsafe {
