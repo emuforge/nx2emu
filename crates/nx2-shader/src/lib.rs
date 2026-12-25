@@ -394,6 +394,17 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// A translation together with per-resource metadata needed by `nx2-lichii` (such as indirect
+/// storage buffer offsets) without changing [`Translation`] or [`Resource`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetailedTranslation {
+    /// The translated program and its resources.
+    pub translation: Translation,
+    /// Indirect byte offset for each entry in `translation.resources` (`u32::MAX` unless an
+    /// indirect `Resource::StorageBuffer`).
+    pub resource_indirect_offsets: Vec<u32>,
+}
+
 /// A lifted and pointer-resolved program, ready to be summarized or emitted to SPIR-V for any
 /// pipeline state without re-decoding or re-lifting the guest bytecode.
 #[derive(Clone, Debug)]
@@ -413,8 +424,18 @@ impl Prepared {
         environment: &mut dyn Environment,
         host: &HostProfile,
     ) -> Result<Translation, Error> {
+        Ok(self.emit_detailed(set, environment, host)?.translation)
+    }
+
+    /// Emits SPIR-V together with indirect storage-buffer offsets (1:1 with `translation.resources`).
+    pub fn emit_detailed(
+        &self,
+        set: u32,
+        environment: &mut dyn Environment,
+        host: &HostProfile,
+    ) -> Result<DetailedTranslation, Error> {
         let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
-        spirv::write(
+        let (translation, resource_indirect_offsets) = spirv::write(
             &self.program,
             &self.pointers,
             self.stage,
@@ -422,7 +443,8 @@ impl Prepared {
             &kinds,
             (self.sizes, self.layout.clone()),
             host,
-        )
+        )?;
+        Ok(DetailedTranslation { translation, resource_indirect_offsets })
     }
 
     /// Whether this prepared program will emit native `SPV_KHR_cooperative_matrix` when the host
@@ -459,15 +481,25 @@ impl Prepared {
         environment: &mut dyn Environment,
         host: &HostProfile,
     ) -> Result<Translation, Error> {
+        Ok(self.summary_detailed(environment, host)?.translation)
+    }
+
+    /// Computes metadata together with indirect storage-buffer offsets (1:1 with `translation.resources`).
+    pub fn summary_detailed(
+        &self,
+        environment: &mut dyn Environment,
+        host: &HostProfile,
+    ) -> Result<DetailedTranslation, Error> {
         let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
-        spirv::summarize(
+        let (translation, resource_indirect_offsets) = spirv::summarize(
             &self.program,
             &self.pointers,
             self.stage,
             &kinds,
             (self.sizes, self.layout.clone()),
             host,
-        )
+        )?;
+        Ok(DetailedTranslation { translation, resource_indirect_offsets })
     }
 }
 

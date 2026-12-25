@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use nx2_shader::isa::{self, Field, Value};
 use nx2_shader::{
-    AlphaTest, Comparison, ComputeSizes, HostProfile, Prepared, Rescaling, Resource, TexelKind,
-    TextureKind, Translation,
+    AlphaTest, Comparison, ComputeSizes, DetailedTranslation, HostProfile, Prepared, Rescaling,
+    Resource, TexelKind, TextureKind, Translation,
 };
 
 use super::log::log_warning;
@@ -602,6 +602,7 @@ fn gather_info_from_header(sph: &ProgramHeader, stage: Stage, info: &mut Info) {
 /// order: the kind's list and the index there.
 fn collect_descriptors(
     resources: &[Resource],
+    indirect_offsets: &[u32],
     body: &Body,
     info: &mut Info,
 ) -> ShaderResult<Vec<(DescriptorKind, usize)>> {
@@ -612,16 +613,17 @@ fn collect_descriptors(
         texture.is_some_and(|(_, texels)| texels != TexelKind::Float)
     };
     let mut banks: Vec<(u32, u32)> = Vec::new();
-    let mut ssbos: Vec<(u32, u32, bool)> = Vec::new();
+    let mut ssbos: Vec<(u32, u32, u32, bool)> = Vec::new();
     let mut tex_bufs: Vec<(u32, u32, u32)> = Vec::new();
     let mut textures: Vec<(u32, u32, TextureKind, bool, bool, u32)> = Vec::new();
     let mut img_bufs: Vec<(u32, u32, u32, bool)> = Vec::new();
     let mut images: Vec<(u32, u32, TextureKind, u32, bool)> = Vec::new();
-    for &resource in resources {
+    for (idx, &resource) in resources.iter().enumerate() {
+        let ind = indirect_offsets.get(idx).copied().unwrap_or(u32::MAX);
         match resource {
             Resource::ConstantBuffer { bank, size } => banks.push((bank, size)),
             Resource::StorageBuffer { bank, offset, written } => {
-                ssbos.push((bank, offset, written))
+                ssbos.push((bank, offset, ind, written))
             }
             Resource::Texture { bank, offset, count, kind: TextureKind::Buffer, .. } => {
                 tex_bufs.push((bank, offset, count))
@@ -638,7 +640,7 @@ fn collect_descriptors(
         }
     }
     banks.sort_unstable();
-    ssbos.sort_unstable_by_key(|&(bank, offset, _)| (bank, offset));
+    ssbos.sort_unstable_by_key(|&(bank, offset, ind, _)| (bank, offset, ind != u32::MAX, ind));
     tex_bufs.sort_unstable_by_key(|&(bank, offset, _)| (bank, offset));
     textures.sort_unstable_by_key(|&(bank, offset, kind, depth, ms, _)| {
         (bank, offset, kind, depth, ms)
@@ -660,10 +662,11 @@ fn collect_descriptors(
             Info::MAX_SSBOS
         )));
     }
-    for &(bank, offset, written) in &ssbos {
+    for &(bank, offset, indirect_offset, written) in &ssbos {
         info.storage_buffers_descriptors.push(StorageBufferDescriptor {
             cbuf_index: bank,
             cbuf_offset: offset,
+            indirect_offset,
             count: 1,
             is_written: written,
             ..StorageBufferDescriptor::default()
@@ -719,14 +722,15 @@ fn collect_descriptors(
     }
 
     let mut places = Vec::with_capacity(resources.len());
-    for &resource in resources {
+    for (idx, &resource) in resources.iter().enumerate() {
+        let ind = indirect_offsets.get(idx).copied().unwrap_or(u32::MAX);
         places.push(match resource {
             Resource::ConstantBuffer { bank, .. } => {
                 let index = banks.iter().position(|&(other, _)| other == bank);
                 (DescriptorKind::ConstantBuffer, index.expect("a bank of the list"))
             }
             Resource::StorageBuffer { bank, offset, .. } => {
-                let index = ssbos.iter().position(|&(b, o, _)| (b, o) == (bank, offset));
+                let index = ssbos.iter().position(|&(b, o, i, _)| (b, o, i) == (bank, offset, ind));
                 (DescriptorKind::StorageBuffer, index.expect("an ssbo of the list"))
             }
             Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
@@ -838,7 +842,8 @@ pub fn translate_program(
         }
     }
 
-    let (translation, body) = run(env, host_info)?;
+    let (DetailedTranslation { translation, resource_indirect_offsets }, body) =
+        run(env, host_info)?;
     let is_in_pixels = body.is_in_pixels;
     let info = &mut program.info;
     info.nvn_buffer_base = match stage {
@@ -888,7 +893,7 @@ pub fn translate_program(
             info.stores.set(Attribute(u64::from(*line)), true);
         }
     }
-    collect_descriptors(&translation.resources, &body, info)?;
+    collect_descriptors(&translation.resources, &resource_indirect_offsets, &body, info)?;
     limit_sampled_texture_arrays(info, host_info)?;
     program.body = Some(Arc::new(body));
     Ok(program)
@@ -897,7 +902,7 @@ pub fn translate_program(
 fn run(
     env: &mut dyn Environment,
     host_info: &HostTranslateInfo,
-) -> ShaderResult<(Translation, Body)> {
+) -> ShaderResult<(DetailedTranslation, Body)> {
     let stage = env.shader_stage();
     let primitive_header = env.mesh_primitive_header().raw;
     let is_in_pixels = stage == Stage::VertexB && env.read_viewport_transform_state() == 0;
@@ -930,7 +935,7 @@ fn run(
         return Err(error);
     }
     let prepared = prepared.map_err(convert_error)?;
-    let summary = prepared.summary(&mut recording, &host);
+    let summary = prepared.summary_detailed(&mut recording, &host);
     if let Some(error) = recording.error {
         return Err(error);
     }
@@ -1176,16 +1181,24 @@ pub fn emit_spirv(
     let mut replaying = Replaying { body, runtime_info, stage: program.stage, missing: None };
     let host = host_profile(profile, body.support_float16, bindings);
     let result = if let Some(prepared) = &body.prepared {
-        prepared.emit(0, &mut replaying, &host)
+        prepared.emit_detailed(0, &mut replaying, &host)
     } else {
-        nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host)
+        nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host).map(
+            |translation| DetailedTranslation {
+                resource_indirect_offsets: vec![u32::MAX; translation.resources.len()],
+                translation,
+            },
+        )
     };
     if let Some(what) = replaying.missing {
         return Err(ShaderError::Logic(format!("Emitting reads what translating did not: {what}")));
     }
-    let Translation { mut spirv, resources, .. } = result.map_err(convert_error)?;
+    let DetailedTranslation {
+        translation: Translation { mut spirv, resources, .. },
+        resource_indirect_offsets,
+    } = result.map_err(convert_error)?;
     let mut info = Info::default();
-    let places = collect_descriptors(&resources, body, &mut info)?;
+    let places = collect_descriptors(&resources, &resource_indirect_offsets, body, &mut info)?;
     let numbers = number_bindings(profile, program.stage, &info, &places, bindings);
     if !profile.bindless_bda {
         patch_bindings(&mut spirv, &numbers);

@@ -149,9 +149,8 @@ impl Lift {
         };
         let offset = instruction.value(Field::Offset).unwrap_or_default();
         if instruction.op() == Code::Ipa {
-            let place = u8::try_from(offset).unwrap_or(0);
+            let mut place = u8::try_from(offset).unwrap_or(0);
             let refused = self.stage != Stage::Fragment
-                || instruction.has(Field::Base)
                 || !is_zero(Field::B)
                 || Self::writes(instruction, Field::PredicateOut)
                 || instruction.named(Field::Mode) == Some("SC")
@@ -161,6 +160,61 @@ impl Lift {
             }
             let centroid = instruction.named(Field::Place) == Some("CENTROID");
             let constant = instruction.named(Field::Mode) == Some("CONSTANT");
+            if instruction.has(Field::Base) {
+                let base = self.plain(instruction, Field::Base, 0)?;
+                if let Some(byte_off) = self.program.constant(base) {
+                    if !byte_off.is_multiple_of(4) {
+                        return Err(error);
+                    }
+                    place = place
+                        .checked_add(u8::try_from(byte_off / 4).map_err(|_| error.clone())?)
+                        .ok_or_else(|| error.clone())?;
+                } else {
+                    // Indexed IPA (`IPA.PASS Rd, URn, offset`): URn is a byte offset added to `place * 4`.
+                    let word_base = self.with(Op::ShiftRight { signed: false }, base, 2);
+                    let target = self.with(Op::Add, word_base, u32::from(place));
+                    let step_16 = matches!(self.program.op(base), Op::ShiftLeft)
+                        && self
+                            .program
+                            .constant(self.program.arguments(base)[1])
+                            .is_some_and(|shift| shift >= 4);
+                    let w_place = *POSITION.end();
+                    let mut acc = self.number(0);
+                    for comp in 0..128_u8 {
+                        let word = self.header[6 + usize::from(comp / 16)];
+                        if (word >> ((comp % 16) * 2)) & 3 == 0 {
+                            continue;
+                        }
+                        if step_16
+                            && GENERIC.contains(&place)
+                            && (comp % 4) != ((place - GENERIC.start) % 4)
+                        {
+                            continue;
+                        }
+                        let between = self.between(comp, constant)?;
+                        let use_centroid = centroid && between != Between::Flat;
+                        let attr_place = GENERIC.start + comp;
+                        let mut val = self.emit(
+                            Op::Attribute { place: attr_place, between, centroid: use_centroid },
+                            &[],
+                        );
+                        if between == Between::Space {
+                            let w = self.emit(
+                                Op::Attribute {
+                                    place: w_place,
+                                    between: Between::Flat,
+                                    centroid: false,
+                                },
+                                &[],
+                            );
+                            val = self.follow(Op::FloatMul { flush: false }, &[val, w]);
+                        }
+                        let hit = self.with(Op::Equal, target, u32::from(attr_place));
+                        acc = self.emit(Op::Select, &[hit, val, acc]);
+                    }
+                    return self.write(instruction, &[acc]);
+                }
+            }
             let between = if GENERIC.contains(&place) {
                 self.between(place - GENERIC.start, constant)?
             } else if POSITION.contains(&place)

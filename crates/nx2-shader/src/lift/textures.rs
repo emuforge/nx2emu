@@ -23,6 +23,7 @@ impl Operands {
 pub(super) struct PendingTexture {
     pub(super) slot: u16,
     pub(super) handle: Value,
+    pub(super) guard: Value,
     pub(super) inst_kind: Option<TextureKind>,
     pub(super) depth: bool,
     pub(super) ms: bool,
@@ -37,18 +38,20 @@ pub(super) struct PendingTexture {
 pub(super) struct PendingImage {
     pub(super) slot: u16,
     pub(super) handle: Value,
+    pub(super) guard: Value,
     pub(super) inst_kind: TextureKind,
     pub(super) for_atomic: bool,
     pub(super) offset: u32,
     pub(super) instruction: Instruction,
 }
 
-/// A deferred packed texel offset resolution for loop-invariant phis on instructions that require
-/// constant offsets (`TEX`, `TLD4`, `TLD4.PTP`, `TXD`).
+/// A deferred packed texel offset resolution for loop-invariant phis or predicated selects
+/// on instructions that require constant offsets (`TEX`, `TLD4`, `TLD4.PTP`, `TXD`).
 pub(super) struct PendingOffset {
     pub(super) samples: Vec<Value>,
     pub(super) packed: Value,
     pub(super) packed2: Option<Value>,
+    pub(super) guard: Value,
     pub(super) axes: usize,
     pub(super) stride: u32,
     pub(super) width: u32,
@@ -75,9 +78,53 @@ fn unpack_ptp_offsets(packed0: u32, packed1: u32) -> [[i8; 2]; 4] {
     ]
 }
 
-/// Traces a handle value through uniform broadcasts (`R2UR` -> `Op::Shuffle`) to a constant buffer load.
-fn trace_cbuf_handle(program: &crate::ir::Program, mut handle: Value) -> Option<(u8, u16)> {
-    for _ in 0..8 {
+/// Returns whether `guard` implies `cond == want`.
+fn guard_implies(program: &crate::ir::Program, guard: Value, cond: Value, want: bool) -> bool {
+    if want && guard == cond {
+        return true;
+    }
+    if !want
+        && ((program.op(guard) == Op::Not && program.arguments(guard)[0] == cond)
+            || (program.op(cond) == Op::Not && program.arguments(cond)[0] == guard))
+    {
+        return true;
+    }
+    if program.op(guard) == Op::Both {
+        let args = program.arguments(guard);
+        return guard_implies(program, args[0], cond, want)
+            || guard_implies(program, args[1], cond, want);
+    }
+    false
+}
+
+/// Unwraps predicated `Op::Select` values whose condition is implied by the instruction's `guard`.
+fn resolve_under_guard(program: &crate::ir::Program, mut value: Value, guard: Value) -> Value {
+    for _ in 0..16 {
+        if program.op(value) == Op::Select {
+            let args = program.arguments(value);
+            if guard_implies(program, guard, args[0], true) {
+                value = args[1];
+                continue;
+            }
+            if guard_implies(program, guard, args[0], false) {
+                value = args[2];
+                continue;
+            }
+        }
+        break;
+    }
+    value
+}
+
+/// Traces a handle value through predicated selects and uniform broadcasts (`R2UR` -> `Op::Shuffle`)
+/// to a constant buffer load.
+fn trace_cbuf_handle(
+    program: &crate::ir::Program,
+    mut handle: Value,
+    guard: Value,
+) -> Option<(u8, u16)> {
+    for _ in 0..16 {
+        handle = resolve_under_guard(program, handle, guard);
         match program.op(handle) {
             Op::Shuffle => handle = program.arguments(handle)[0],
             Op::LoadConstant { bank } => {
@@ -222,8 +269,10 @@ impl Lift {
         } else if matches!(how, Sampling::Level | Sampling::Texel) {
             arguments.push(self.number(0));
         }
-        let packed = has_offsets.then(|| operands.take());
-        let packed2 = is_ptp.then(|| operands.take());
+        let packed =
+            has_offsets.then(|| resolve_under_guard(&self.program, operands.take(), self.guard));
+        let packed2 =
+            is_ptp.then(|| resolve_under_guard(&self.program, operands.take(), self.guard));
         let known = packed.and_then(|packed| self.program.constant(packed));
         let known2 = packed2.and_then(|packed2| self.program.constant(packed2));
         let mut offsets = [0_i8; 3];
@@ -260,17 +309,11 @@ impl Lift {
             if (known.is_none() || known2.is_none())
                 && let (Some(p0), Some(p1)) = (packed, packed2)
             {
-                if matches!(self.program.op(p0), Op::Phi { .. })
-                    || matches!(self.program.op(p1), Op::Phi { .. })
-                {
-                    defer_offset = Some((p0, Some(p1)));
-                } else {
-                    return Err(error());
-                }
+                defer_offset = Some((p0, Some(p1)));
             }
         } else if let Some(packed) = packed.filter(|_| known.is_none()) {
             // Hosts take only offsets that are known. Others are added to the coordinates, where the level is known: the
-            // first one for a sample. If `packed` is a phi, defer resolution until loop-invariant phis collapse.
+            // first one for a sample. Otherwise defer resolution until post-lift phi collapse & constant folding.
             if matches!(how, Sampling::Texel | Sampling::TexelSample)
                 || how == Sampling::Level && !has_level
             {
@@ -293,10 +336,8 @@ impl Lift {
                     let part = self.emit(Op::FloatMul { flush: false }, &[texels, part]);
                     *coordinate = self.emit(Op::FloatAdd { flush: false }, &[*coordinate, part]);
                 }
-            } else if matches!(self.program.op(packed), Op::Phi { .. }) {
-                defer_offset = Some((packed, None));
             } else {
-                return Err(error());
+                defer_offset = Some((packed, None));
             }
         }
         let components = self.components(instruction);
@@ -312,6 +353,7 @@ impl Lift {
                 samples: values.clone(),
                 packed,
                 packed2,
+                guard: self.guard,
                 axes,
                 stride: offset_stride,
                 width: offset_width,
@@ -653,7 +695,7 @@ impl Lift {
     ) -> Result<u16, Error> {
         let place = match (bound, handle) {
             (Some(isa::Value::Constant { bank, offset }), _) => Some((bank, offset)),
-            (_, Some(handle)) => trace_cbuf_handle(&self.program, handle),
+            (_, Some(handle)) => trace_cbuf_handle(&self.program, handle, self.guard),
             _ => None,
         };
         if let Some((bank, offset)) = place {
@@ -675,6 +717,7 @@ impl Lift {
             self.pending_textures.push(PendingTexture {
                 slot,
                 handle,
+                guard: self.guard,
                 inst_kind,
                 depth,
                 ms,
@@ -703,7 +746,7 @@ impl Lift {
     ) -> Result<u16, Error> {
         let place = match (bound, handle) {
             (Some(isa::Value::Constant { bank, offset }), _) => Some((bank, offset)),
-            (_, Some(handle)) => trace_cbuf_handle(&self.program, handle),
+            (_, Some(handle)) => trace_cbuf_handle(&self.program, handle, self.guard),
             _ => None,
         };
         if let Some((bank, offset)) = place {
@@ -729,6 +772,7 @@ impl Lift {
             self.pending_images.push(PendingImage {
                 slot,
                 handle,
+                guard: self.guard,
                 inst_kind,
                 for_atomic,
                 offset: self.offset,
@@ -764,21 +808,24 @@ impl Lift {
         environment: &mut dyn Environment,
     ) -> Result<(), Error> {
         let mut tracked = Vec::with_capacity(
-            self.pending_textures.len()
-                + self.pending_images.len()
-                + self.pending_offsets.len() * 2,
+            self.pending_textures.len() * 2
+                + self.pending_images.len() * 2
+                + self.pending_offsets.len() * 3,
         );
         for item in &self.pending_textures {
             tracked.push(item.handle);
+            tracked.push(item.guard);
         }
         for item in &self.pending_images {
             tracked.push(item.handle);
+            tracked.push(item.guard);
         }
         for item in &self.pending_offsets {
             tracked.push(item.packed);
             if let Some(p2) = item.packed2 {
                 tracked.push(p2);
             }
+            tracked.push(item.guard);
         }
         self.program.collapse_and_fold(&mut tracked);
         let mut cursor = 0;
@@ -789,8 +836,9 @@ impl Lift {
         let mut tex_remap: Vec<(u16, u16)> = Vec::new();
         for item in pending_textures {
             let handle = tracked[cursor];
-            cursor += 1;
-            let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle) else {
+            let guard = tracked[cursor + 1];
+            cursor += 2;
+            let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle, guard) else {
                 return Err(Error::Other(format!(
                     "the handle of {} at {:#x} does not come straight from a constant buffer",
                     item.instruction, item.offset
@@ -823,8 +871,9 @@ impl Lift {
         let mut img_remap: Vec<(u16, u16)> = Vec::new();
         for item in pending_images {
             let handle = tracked[cursor];
-            cursor += 1;
-            let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle) else {
+            let guard = tracked[cursor + 1];
+            cursor += 2;
+            let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle, guard) else {
                 return Err(Error::Other(format!(
                     "the handle of {} at {:#x} does not come straight from a constant buffer",
                     item.instruction, item.offset
@@ -852,13 +901,17 @@ impl Lift {
         }
 
         for item in pending_offsets {
-            let packed_val = tracked[cursor];
+            let packed_raw = tracked[cursor];
             cursor += 1;
-            let packed2_val = item.packed2.map(|_| {
+            let packed2_raw = item.packed2.map(|_| {
                 let v = tracked[cursor];
                 cursor += 1;
                 v
             });
+            let guard = tracked[cursor];
+            cursor += 1;
+            let packed_val = resolve_under_guard(&self.program, packed_raw, guard);
+            let packed2_val = packed2_raw.map(|v| resolve_under_guard(&self.program, v, guard));
             let Some(packed) = self.program.constant(packed_val) else {
                 return Err(unsupported(item.offset, &item.instruction));
             };

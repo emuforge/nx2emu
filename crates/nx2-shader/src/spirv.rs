@@ -292,6 +292,9 @@ struct Writer<'a> {
     unified_pushed: Option<Id>,
     /// Indices into `self.globals` of each resource's row-index `OpConstant` value word (1:1 with `self.resources`).
     bindless_row_consts: Vec<usize>,
+    /// Indirect byte offset for each resource (1:1 with `self.resources`; `u32::MAX` unless an
+    /// indirect `StorageBuffer`).
+    resource_indirect_offsets: Vec<u32>,
     /// Global bindless sampler runtime array variable at `(Set 0, Binding 0)`.
     bindless_samplers: Option<Id>,
     /// Global bindless sampled-image runtime arrays at `(Set 0, Binding 1)`, keyed by `OpTypeImage` id.
@@ -428,20 +431,27 @@ fn simple_atomic(atomic: Atomic) -> u16 {
 }
 
 /// Canonical ordering shared by `summarize`, `patch_bindless_rows`, and `translate::collect_descriptors`.
-fn resource_sort_key(resource: &Resource) -> (u8, u32, u32, Option<TextureKind>, bool, bool) {
+fn resource_sort_key(
+    resource: &Resource,
+    indirect_offset: u32,
+) -> (u8, u32, u32, bool, u32, Option<TextureKind>, bool, bool) {
     match *resource {
-        Resource::ConstantBuffer { bank, .. } => (0, bank, 0, None, false, false),
-        Resource::StorageBuffer { bank, offset, .. } => (1, bank, offset, None, false, false),
+        Resource::ConstantBuffer { bank, .. } => (0, bank, 0, false, 0, None, false, false),
+        Resource::StorageBuffer { bank, offset, .. } => {
+            (1, bank, offset, indirect_offset != u32::MAX, indirect_offset, None, false, false)
+        }
         Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
-            (2, bank, offset, Some(TextureKind::Buffer), false, false)
+            (2, bank, offset, false, 0, Some(TextureKind::Buffer), false, false)
         }
         Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => {
-            (3, bank, offset, Some(TextureKind::Buffer), false, false)
+            (3, bank, offset, false, 0, Some(TextureKind::Buffer), false, false)
         }
         Resource::Texture { bank, offset, kind, depth, ms, .. } => {
-            (4, bank, offset, Some(kind), depth, ms)
+            (4, bank, offset, false, 0, Some(kind), depth, ms)
         }
-        Resource::Image { bank, offset, kind, .. } => (5, bank, offset, Some(kind), false, false),
+        Resource::Image { bank, offset, kind, .. } => {
+            (5, bank, offset, false, 0, Some(kind), false, false)
+        }
     }
 }
 
@@ -453,7 +463,7 @@ pub fn summarize(
     kinds: &Kinds,
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
-) -> Result<Translation, Error> {
+) -> Result<(Translation, Vec<u32>), Error> {
     let is_mesh = matches!(stage, Stage::Task | Stage::Mesh);
     let samples = !program.textures.is_empty() || !program.images.is_empty();
     if !host.bindless_bda && (host.meshes_by_address && is_mesh) && samples {
@@ -533,10 +543,13 @@ pub fn summarize(
                 let written = !matches!(program.op(value), Op::Load { .. });
                 let addr = program.arguments(value)[0];
                 if let Some(ptrs) = pointers.get(&addr) {
-                    for &ptr @ (bank, off) in ptrs {
+                    for &ptr in ptrs {
                         *ssbos.entry(ptr).or_insert(false) |= written;
-                        note_cbuf(bank, Some(off));
-                        note_cbuf(bank, Some(off + 4));
+                        if ptr.is_indirect() {
+                            ssbos.entry(ptr.holder()).or_insert(false);
+                        }
+                        note_cbuf(ptr.bank, Some(ptr.offset));
+                        note_cbuf(ptr.bank, Some(ptr.offset + 4));
                     }
                 }
             }
@@ -604,35 +617,46 @@ pub fn summarize(
         reads_rescaling = true;
     }
 
-    let mut resources = Vec::new();
+    let mut keyed_resources: Vec<(Resource, u32)> = Vec::new();
     for (bank, size) in cbuf_sizes {
-        resources.push(Resource::ConstantBuffer { bank: bank.into(), size });
+        keyed_resources.push((Resource::ConstantBuffer { bank: bank.into(), size }, u32::MAX));
     }
-    for ((bank, offset), written) in ssbos {
-        resources.push(Resource::StorageBuffer { bank: bank.into(), offset, written });
+    for (ptr, written) in ssbos {
+        keyed_resources.push((
+            Resource::StorageBuffer { bank: ptr.bank.into(), offset: ptr.offset, written },
+            ptr.indirect_offset,
+        ));
     }
     for number in used_textures {
         let t = program.textures[usize::from(number)];
-        resources.push(Resource::Texture {
-            bank: t.bank.into(),
-            offset: t.offset.into(),
-            count: 1,
-            kind: t.kind,
-            depth: t.depth,
-            ms: t.ms,
-        });
+        keyed_resources.push((
+            Resource::Texture {
+                bank: t.bank.into(),
+                offset: t.offset.into(),
+                count: 1,
+                kind: t.kind,
+                depth: t.depth,
+                ms: t.ms,
+            },
+            u32::MAX,
+        ));
     }
     for (number, written) in used_images {
         let img = program.images[usize::from(number)];
-        resources.push(Resource::Image {
-            bank: img.bank.into(),
-            offset: img.offset.into(),
-            count: 1,
-            kind: img.kind,
-            written,
-        });
+        keyed_resources.push((
+            Resource::Image {
+                bank: img.bank.into(),
+                offset: img.offset.into(),
+                count: 1,
+                kind: img.kind,
+                written,
+            },
+            u32::MAX,
+        ));
     }
-    resources.sort_unstable_by_key(resource_sort_key);
+    keyed_resources.sort_unstable_by_key(|&(ref res, ind)| resource_sort_key(res, ind));
+    let (resources, resource_indirect_offsets): (Vec<Resource>, Vec<u32>) =
+        keyed_resources.into_iter().unzip();
     let coherent_global = device_fences || program.coherent_global;
     let coherent_image = program.coherent_image;
     let has_f16_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: false, .. })));
@@ -654,30 +678,33 @@ pub fn summarize(
         0
     };
 
-    Ok(Translation {
-        spirv: Vec::new(),
-        resources,
-        outputs,
-        first_row: (host.bindless_bda || (host.meshes_by_address && is_mesh)).then_some(
-            if host.bindless_bda {
-                host.bindless_first_row
-            } else if stage == Stage::Task {
-                TASK_ROW
-            } else {
-                0
-            },
-        ),
-        reads_point,
-        primitive_outputs,
-        inputs,
-        needs_subgroup32,
-        reads_rescaling,
-        reads_render_area,
-        unstructured_blocks: 0,
-        coherent_global,
-        coherent_image,
-        uses_cooperative_matrix,
-    })
+    Ok((
+        Translation {
+            spirv: Vec::new(),
+            resources,
+            outputs,
+            first_row: (host.bindless_bda || (host.meshes_by_address && is_mesh)).then_some(
+                if host.bindless_bda {
+                    host.bindless_first_row
+                } else if stage == Stage::Task {
+                    TASK_ROW
+                } else {
+                    0
+                },
+            ),
+            reads_point,
+            primitive_outputs,
+            inputs,
+            needs_subgroup32,
+            reads_rescaling,
+            reads_render_area,
+            unstructured_blocks: 0,
+            coherent_global,
+            coherent_image,
+            uses_cooperative_matrix,
+        },
+        resource_indirect_offsets,
+    ))
 }
 
 /// Writes a program.
@@ -689,7 +716,7 @@ pub fn write(
     kinds: &Kinds,
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
-) -> Result<Translation, Error> {
+) -> Result<(Translation, Vec<u32>), Error> {
     let writer = Writer {
         program,
         pointers,
@@ -742,6 +769,7 @@ pub fn write(
         reads_render_area: false,
         unified_pushed: None,
         bindless_row_consts: Vec::new(),
+        resource_indirect_offsets: Vec::new(),
         bindless_samplers: None,
         bindless_sampled_images: BTreeMap::new(),
         bindless_storage_images: BTreeMap::new(),
@@ -896,7 +924,7 @@ impl Writer<'_> {
         variable
     }
 
-    fn module(mut self) -> Result<Translation, Error> {
+    fn module(mut self) -> Result<(Translation, Vec<u32>), Error> {
         let samples = !self.program.textures.is_empty() || !self.program.images.is_empty();
         if !self.host.bindless_bda && self.is_by_address() && samples {
             let text = "the host's task and mesh programs have no textures";
@@ -1071,22 +1099,25 @@ impl Writer<'_> {
         }
         let first_row = self.is_by_address().then(|| self.first_row());
         let uses_cooperative_matrix = self.native_coop_matrix;
-        Ok(Translation {
-            spirv,
-            first_row,
-            resources: self.resources,
-            unstructured_blocks,
-            needs_subgroup32,
-            inputs: self.used[0],
-            outputs: self.used[1],
-            primitive_outputs: self.for_primitives,
-            reads_point: self.attributes.contains_key(&184),
-            reads_rescaling: self.reads_rescaling,
-            reads_render_area: self.reads_render_area,
-            coherent_global,
-            coherent_image,
-            uses_cooperative_matrix,
-        })
+        Ok((
+            Translation {
+                spirv,
+                first_row,
+                resources: self.resources,
+                unstructured_blocks,
+                needs_subgroup32,
+                inputs: self.used[0],
+                outputs: self.used[1],
+                primitive_outputs: self.for_primitives,
+                reads_point: self.attributes.contains_key(&184),
+                reads_rescaling: self.reads_rescaling,
+                reads_render_area: self.reads_render_area,
+                coherent_global,
+                coherent_image,
+                uses_cooperative_matrix,
+            },
+            self.resource_indirect_offsets,
+        ))
     }
 
     /// Barrier memory semantics; adds `MakeAvailable | MakeVisible` under the Vulkan memory model.
@@ -2326,7 +2357,7 @@ impl Writer<'_> {
         const LEVEL: u32 = 2;
         const GRAD: u32 = 4;
         const OFFSETS: u32 = 8;
-        const CONST_OFFSETS: u32 = 16;
+        const CONST_OFFSETS: u32 = 32;
         const SAMPLE_OP: u32 = 64;
         let Op::Sample { texture: number, how, component, offsets } = sample else {
             unreachable!("only samples come here");
@@ -3003,8 +3034,11 @@ impl Writer<'_> {
     /// `bindless_first_row`.
     fn patch_bindless_rows(&mut self) {
         debug_assert_eq!(self.bindless_row_consts.len(), self.resources.len());
+        debug_assert_eq!(self.resource_indirect_offsets.len(), self.resources.len());
         let mut order: Vec<usize> = (0..self.resources.len()).collect();
-        order.sort_unstable_by_key(|&idx| resource_sort_key(&self.resources[idx]));
+        order.sort_unstable_by_key(|&idx| {
+            resource_sort_key(&self.resources[idx], self.resource_indirect_offsets[idx])
+        });
         let mut row = self.host.bindless_first_row;
         for idx in order {
             self.globals[self.bindless_row_consts[idx]] = row;
@@ -3055,6 +3089,10 @@ impl Writer<'_> {
 
     /// Loads one 16-byte `uvec4` row from the draw table in `self.early` and registers `resource`.
     fn load_draw_row(&mut self, resource: Resource) -> Id {
+        self.load_draw_row_with_indirect(resource, u32::MAX)
+    }
+
+    fn load_draw_row_with_indirect(&mut self, resource: Resource, indirect_offset: u32) -> Id {
         const ALIGNED: u32 = 2;
         std::mem::swap(&mut self.code, &mut self.early);
         let int = self.int();
@@ -3070,13 +3108,14 @@ impl Writer<'_> {
         let row = self.emit(op::AccessChain, to_row, &[table, zero, row_idx]);
         let row = self.emit(op::Load, four, &[row, ALIGNED, 16]);
         self.resources.push(resource);
+        self.resource_indirect_offsets.push(indirect_offset);
         std::mem::swap(&mut self.code, &mut self.early);
         row
     }
 
     /// Where the next resource's address is, read before the program's first block: a pointer to `kind`.
-    fn find(&mut self, kind: Id, resource: Resource) -> Id {
-        let row = self.load_draw_row(resource);
+    fn find(&mut self, kind: Id, resource: Resource, indirect_offset: u32) -> Id {
+        let row = self.load_draw_row_with_indirect(resource, indirect_offset);
         std::mem::swap(&mut self.code, &mut self.early);
         let int = self.int();
         let pair = self.global(op::TypeVector, &[int, 2]);
@@ -3099,8 +3138,18 @@ impl Writer<'_> {
 
     /// A variable for the next resource, with its descriptor set and binding.
     fn bind(&mut self, class: u32, kind: Id, resource: Resource) -> Id {
+        self.bind_with_indirect(class, kind, resource, u32::MAX)
+    }
+
+    fn bind_with_indirect(
+        &mut self,
+        class: u32,
+        kind: Id,
+        resource: Resource,
+        indirect_offset: u32,
+    ) -> Id {
         if self.is_by_address() {
-            return self.find(kind, resource);
+            return self.find(kind, resource, indirect_offset);
         }
         let kind = self.pointer(class, kind);
         let variable = self.id();
@@ -3109,6 +3158,7 @@ impl Writer<'_> {
         let binding = self.resources.len() as u32;
         put(&mut self.decorations, op::Decorate, &[variable, 33, binding]);
         self.resources.push(resource);
+        self.resource_indirect_offsets.push(indirect_offset);
         self.others.push(variable);
         variable
     }
@@ -3224,31 +3274,83 @@ impl Writer<'_> {
         self.on_ints(op::Select, &[inside, value, zero])
     }
 
-    /// The storage buffer for `pointer`, the word index, the byte offset within the word,
-    /// and whether the upper 32 bits match the base pointer (accounting for borrow from the low word).
-    fn part_for(&mut self, pointer: Pointer, low: Id, high: Id, written: bool) -> ([Id; 3], Id) {
-        let (bank, offset) = pointer;
+    /// Binds or looks up the storage buffer for `pointer` and marks it written if needed.
+    fn storage_var(&mut self, pointer: Pointer, written: bool) -> Id {
         let int = self.int();
         let variable = if let Some(&variable) = self.buffers.get(&pointer) {
             variable
         } else {
             let block = self.buffer_type(int, op::TypeRuntimeArray, 4, &[]);
-            let resource = Resource::StorageBuffer { bank: bank.into(), offset, written: false };
-            let variable = self.bind(STORAGE, block, resource);
+            let resource = Resource::StorageBuffer {
+                bank: pointer.bank.into(),
+                offset: pointer.offset,
+                written: false,
+            };
+            let variable =
+                self.bind_with_indirect(STORAGE, block, resource, pointer.indirect_offset);
             self.buffers.insert(pointer, variable);
             variable
         };
-        for resource in &mut self.resources {
+        for (resource, &ind) in self.resources.iter_mut().zip(&self.resource_indirect_offsets) {
             if let Resource::StorageBuffer { bank: b, offset: o, written: w } = resource
-                && (*b, *o) == (u32::from(bank), offset)
+                && (*b, *o, ind)
+                    == (u32::from(pointer.bank), pointer.offset, pointer.indirect_offset)
             {
                 *w |= written;
             }
         }
+        variable
+    }
+
+    /// The storage buffer for `pointer`, the word index, the byte offset within the word,
+    /// and whether the upper 32 bits match the base pointer (accounting for borrow from the low word).
+    fn part_for(&mut self, pointer: Pointer, low: Id, high: Id, written: bool) -> ([Id; 3], Id) {
+        let (bank, offset) = (pointer.bank, pointer.offset);
+        let int = self.int();
+        let variable = self.storage_var(pointer, written);
         let [row, word_lo, word_hi] =
             [offset / 16, offset / 4 % 4, (offset + 4) / 4 % 4].map(|x| self.number(x));
-        let base_lo = self.load_constant(bank, row, word_lo, (Some(offset), offset));
-        let base_hi = self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4));
+        let (base_lo, base_hi) = if pointer.is_indirect() {
+            let holder = self.storage_var(pointer.holder(), false);
+            let holder_lo = self.load_constant(bank, row, word_lo, (Some(offset), offset));
+            let align_rem_mask = self.number(self.host.storage_alignment.max(1) - 1);
+            let align_rem = self.on_ints(op::BitwiseAnd, &[holder_lo, align_rem_mask]);
+            let ind = self.number(pointer.indirect_offset);
+            let byte = self.on_ints(op::IAdd, &[align_rem, ind]);
+            let (two, one, zero) = (self.number(2), self.number(1), self.number(0));
+            let w0 = self.on_ints(op::ShiftRightLogical, &[byte, two]);
+            let w1 = self.on_ints(op::IAdd, &[w0, one]);
+            let class = if self.is_by_address() { BY_ADDRESS } else { STORAGE };
+            let ptr_ty = self.pointer(class, int);
+            if self.is_by_address() {
+                let end = self.sizes_of[&holder];
+                let in_bounds = self.on_truths(op::ULessThan, &[w1, end]);
+                let (before, then, merge) = (self.label, self.id(), self.id());
+                self.plain(op::SelectionMerge, &[merge, 0]);
+                self.plain(op::BranchConditional, &[in_bounds, then, merge]);
+                self.start(then);
+                let p0 = self.emit(op::AccessChain, ptr_ty, &[holder, zero, w0]);
+                let lo = self.read(p0, true);
+                let p1 = self.emit(op::AccessChain, ptr_ty, &[holder, zero, w1]);
+                let hi = self.read(p1, true);
+                self.branch(merge);
+                self.start(merge);
+                let lo = self.emit(op::Phi, int, &[zero, before, lo, then]);
+                let hi = self.emit(op::Phi, int, &[zero, before, hi, then]);
+                (lo, hi)
+            } else {
+                let p0 = self.emit(op::AccessChain, ptr_ty, &[holder, zero, w0]);
+                let lo = self.read(p0, true);
+                let p1 = self.emit(op::AccessChain, ptr_ty, &[holder, zero, w1]);
+                let hi = self.read(p1, true);
+                (lo, hi)
+            }
+        } else {
+            (
+                self.load_constant(bank, row, word_lo, (Some(offset), offset)),
+                self.load_constant(bank, row, word_hi, (Some(offset + 4), offset + 4)),
+            )
+        };
         let mask = self.number(!(self.host.storage_alignment.max(1) - 1));
         let base_lo = self.on_ints(op::BitwiseAnd, &[base_lo, mask]);
         let bytes = self.on_ints(op::ISub, &[low, base_lo]);

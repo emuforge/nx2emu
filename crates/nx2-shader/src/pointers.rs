@@ -7,8 +7,69 @@ use crate::ir::{Op, Program, Space, Value};
 use crate::{Environment, Error};
 use std::collections::BTreeMap;
 
-/// A pointer's place: bank and offset.
-pub type Pointer = (u8, u32);
+/// A pointer's place: constant buffer bank, constant buffer offset, and optional byte offset
+/// inside the holder storage buffer (`u32::MAX` for direct constant-buffer pointers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pointer {
+    pub bank: u8,
+    pub offset: u32,
+    pub indirect_offset: u32,
+}
+
+impl Pointer {
+    pub const fn direct(bank: u8, offset: u32) -> Self {
+        Self { bank, offset, indirect_offset: u32::MAX }
+    }
+
+    pub const fn indirect(bank: u8, offset: u32, indirect_offset: u32) -> Self {
+        Self { bank, offset, indirect_offset }
+    }
+
+    pub const fn is_indirect(self) -> bool {
+        self.indirect_offset != u32::MAX
+    }
+
+    pub const fn holder(self) -> Self {
+        Self::direct(self.bank, self.offset)
+    }
+}
+
+/// Follows a global load's address back to a direct constant-buffer pointer plus a constant
+/// non-negative 8-byte-aligned displacement, returning `(holder_bank, holder_offset, disp)`.
+fn indirect_holder(program: &Program, mut value: Value) -> Option<(u8, u32, u32)> {
+    let mut disp: u32 = 0;
+    for _ in 0..16 {
+        let args = program.arguments(value);
+        match program.op(value) {
+            Op::Shuffle => value = args[0],
+            Op::Add => {
+                if let Some(c) = program.constant(args[0]) {
+                    disp = disp.wrapping_add(c);
+                    value = args[1];
+                } else {
+                    let c = program.constant(args[1])?;
+                    disp = disp.wrapping_add(c);
+                    value = args[0];
+                }
+            }
+            Op::Sub => {
+                let c = program.constant(args[1])?;
+                disp = disp.wrapping_sub(c);
+                value = args[0];
+            }
+            Op::LoadConstant { bank } => {
+                let offset = program.constant(args[0])?;
+                let aligned = offset & !3;
+                if aligned.is_multiple_of(8) && (disp as i32) >= 0 && disp.is_multiple_of(8) {
+                    return Some((bank, aligned, disp));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
 
 /// The pointer(s) for each value that is the low word of a global address in use.
 /// Multiple pointers arise from `Select`/`Phi` across different buffers and are routed at runtime.
@@ -18,7 +79,7 @@ pub fn find(
 ) -> Result<BTreeMap<Value, Vec<Pointer>>, Error> {
     const MAX_ROUTES: usize = 8;
     let mut found = BTreeMap::new();
-    let mut known: BTreeMap<Pointer, bool> = BTreeMap::new();
+    let mut known: BTreeMap<(u8, u32), bool> = BTreeMap::new();
     for block in &program.blocks {
         for &access in &block.instructions {
             let global = match program.op(access) {
@@ -49,10 +110,11 @@ pub fn find(
                         if let Op::Const(offset) = program.op(arguments[0]) {
                             let aligned = offset & !3;
                             if aligned.is_multiple_of(8) {
-                                let pointer = (bank, aligned);
-                                let is_pointer = *known.entry(pointer).or_insert_with(|| {
-                                    environment.is_pointer(bank.into(), pointer.1)
+                                let key = (bank, aligned);
+                                let is_pointer = *known.entry(key).or_insert_with(|| {
+                                    environment.is_pointer(bank.into(), aligned)
                                 });
+                                let pointer = Pointer::direct(bank, aligned);
                                 if is_pointer {
                                     if !bases.contains(&pointer) {
                                         bases.push(pointer);
@@ -60,6 +122,24 @@ pub fn find(
                                 } else if !candidates.contains(&pointer) {
                                     candidates.push(pointer);
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    Op::Load { space: Space::Global, bytes: 4, .. } => {
+                        if let Some((bank, aligned, disp)) = indirect_holder(program, arguments[0])
+                        {
+                            let key = (bank, aligned);
+                            let is_pointer = *known
+                                .entry(key)
+                                .or_insert_with(|| environment.is_pointer(bank.into(), aligned));
+                            let pointer = Pointer::indirect(bank, aligned, disp);
+                            if is_pointer {
+                                if !bases.contains(&pointer) {
+                                    bases.push(pointer);
+                                }
+                            } else if !candidates.contains(&pointer) {
+                                candidates.push(pointer);
                             }
                         }
                         continue;
@@ -74,7 +154,7 @@ pub fn find(
             }
             if bases.is_empty() {
                 for pointer in candidates {
-                    if environment.is_null_pointer(pointer.0.into(), pointer.1)
+                    if environment.is_null_pointer(pointer.bank.into(), pointer.offset)
                         && !bases.contains(&pointer)
                     {
                         bases.push(pointer);

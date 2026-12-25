@@ -1008,3 +1008,114 @@ fn bindless_bda_sorts_out_of_order_ssbos_to_match_summary() {
     }
     assert_eq!(row_consts, vec![10, 12, 11]);
 }
+
+#[test]
+fn predicated_tld4_ptp_indexed_ipa_and_indirect_ssbo_validate() {
+    struct Env {
+        header: [u32; 32],
+        code: Vec<u128>,
+    }
+    impl Env {
+        fn new(asm: &str, header6: u32) -> Self {
+            let mut header = [0; 32];
+            header[6] = header6;
+            let code = asm
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| assemble(line).unwrap_or_else(|e| panic!("{e}")).bits())
+                .collect();
+            Self { header, code }
+        }
+    }
+    impl Environment for Env {
+        fn header(&self) -> &[u32; 32] {
+            &self.header
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, _: u32, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
+            Some((TextureKind::D2, TexelKind::Float))
+        }
+        fn is_pointer(&mut self, _: u32, offset: u32) -> bool {
+            matches!(offset, 0x10 | 0x60)
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [1; 3], ..ComputeSizes::default() }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            [0; 3]
+        }
+    }
+
+    // 1. Predicated TLD4.SCR.2D.PTP.R with ConstOffsets (0x20) + predicated offset loads.
+    let ptp_asm = "
+        ISETP.U32.AND.NE P1, PT, R0, RZ, PT, PT
+        @!P1 IMAD.U32 R16, PT, RZ, RZ, 0xfffeffff, !PT
+        @!P1 IMAD.U32 R17, PT, RZ, RZ, 0xfffcfffd, !PT
+        @!P1 TLD4.SCR.2D.PTP.R R24, R14, PT, R6, R16, c[0x0][0x1f0], mask=0xf
+        ULDC.B64 UR4, c[0x0][0x10]
+        STG.UR64.B32 RZ, UR4, 0x0, R24
+        EXIT PT
+    ";
+    let mut env = Env::new(ptp_asm, 0);
+    for (name, host) in [
+        ("tld4_ptp_ssbo", HostProfile::default()),
+        ("tld4_ptp_bda", HostProfile { bindless_bda: true, ..HostProfile::default() }),
+    ] {
+        let tr = translate(Stage::Compute, 0, &mut env, &host).unwrap();
+        validate_spirv(name, &tr.spirv);
+    }
+
+    // 2. Indexed fragment IPA with uniform byte offset register (UR4 = UR5 << 4).
+    let ipa_asm = "
+        ULDC.B32 UR5, c[0x0][0x20]
+        USHF.L.U32 UR4, UR5, 0x4, URZ
+        IPA.PASS R0, PT, UR4, 0x20, RZ
+        IPA.PASS R1, PT, UR4, 0x21, RZ
+        EXIT PT
+    ";
+    let mut env = Env::new(ipa_asm, 0xaaaa_aaaa);
+    let tr = translate(Stage::Fragment, 0, &mut env, &HostProfile::default()).unwrap();
+    validate_spirv("indexed_ipa_fragment", &tr.spirv);
+
+    // 3. Indirect 64-bit storage pointer loaded from a holder SSBO at byte offset 0x8.
+    let ind_asm = "
+        ULDC.B64 UR8, c[0x0][0x60]
+        LDG.A64.UR64.B64.CONSTANT R12, PT, RZ, UR8, 0x8, PT
+        LDG.E.B32 R4, PT, R12, 0x10, PT
+        STG.E.B32 R12, 0x14, R4
+        EXIT PT
+    ";
+    let mut env = Env::new(ind_asm, 0);
+    for (name, host) in [
+        ("indirect_ssbo_std", HostProfile { storage_alignment: 16, ..HostProfile::default() }),
+        (
+            "indirect_ssbo_bda",
+            HostProfile { bindless_bda: true, storage_alignment: 16, ..HostProfile::default() },
+        ),
+    ] {
+        let prep = crate::prepare(Stage::Compute, &mut env, &host).unwrap();
+        let sum = prep.summary_detailed(&mut env, &host).unwrap();
+        let em = prep.emit_detailed(0, &mut env, &host).unwrap();
+        validate_spirv(name, &em.translation.spirv);
+        let sum_ssbos: Vec<_> = sum
+            .translation
+            .resources
+            .iter()
+            .zip(&sum.resource_indirect_offsets)
+            .filter_map(|(r, &ind)| match *r {
+                Resource::StorageBuffer { bank, offset, written } => {
+                    Some((bank, offset, ind, written))
+                }
+                _ => None,
+            })
+            .collect();
+        // Holder (u32::MAX, read-only) sorted before indirect (0x8, written).
+        assert_eq!(sum_ssbos, vec![(0, 0x60, u32::MAX, false), (0, 0x60, 0x8, true)]);
+    }
+}
