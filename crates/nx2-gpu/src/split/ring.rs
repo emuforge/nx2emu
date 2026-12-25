@@ -17,11 +17,11 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: entries that go over together while the back has something to do.
-const TOGETHER: usize = 512;
+const TOGETHER: usize = 256;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 2048;
+const STATE_WRITES_PUBLISH: usize = 1024;
 /// Max CB words per batch before publishing.
 const CB_WORDS_PUBLISH: usize = 1024;
 /// Power-of-two number of batch slots in the SPSC ring.
