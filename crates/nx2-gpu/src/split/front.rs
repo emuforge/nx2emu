@@ -37,10 +37,10 @@ use crate::engines::maxwell_3d::{
 };
 use crate::engines::maxwell_dma;
 use crate::engines::puller::method;
-use crate::gpu::{Context, Shared};
+use crate::gpu::{Context, MACRO_REGISTERS_START, Shared};
 use crate::gpu_written_lists::ListWords;
 use crate::list_slots::is_placeholder;
-use crate::macro_engine::BackMacroGuard;
+use crate::macro_engine::{BackMacroGuard, UNCHANGED};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::nx2::{ACQUIRE_GEQUAL, WRITE_LONG, matches};
 use crate::nx2_fast_draw::{self, Reason};
@@ -88,6 +88,12 @@ pub(crate) struct ChannelFront {
     /// Same for shadow RAM (`FrontState::back_shadow`), kept separate so a Passthrough write does
     /// not discard a back-tracked shadow entry.
     back_shadow: Box<[u64; NUM_REGS]>,
+    /// Per-register fast-read mask (`FrontState::fast_read_mask`): 1 when `back_regs[m] == 0`,
+    /// 0 when a macro reading `m` must call `FrontRegister` to sync it lazily from the back.
+    fast_read_mask: Box<[u8; NUM_REGS]>,
+    /// Per-register unchanged-write fast-skip mask (`FrontState::fast_skip_mask`): 0 whenever
+    /// `m` is back-owned or non-plain, matching `UNCHANGED[m]` otherwise.
+    fast_skip_mask: Box<[u8; MACRO_REGISTERS_START]>,
     /// Number of registers with a non-zero `back_regs` or `back_shadow` entry.
     back_owned_count: usize,
     /// Ring position of the latest back-executed macro for this channel.
@@ -111,8 +117,27 @@ impl ChannelFront {
     }
 
     #[inline]
+    pub(crate) fn fast_read_mask(&self) -> &[u8] {
+        self.fast_read_mask.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn fast_skip_mask(&self) -> &[u8] {
+        self.fast_skip_mask.as_slice()
+    }
+
+    #[inline]
     fn is_back_owned(&self, method: usize) -> bool {
         self.back_regs[method] != 0 || self.back_shadow[method] != 0
+    }
+
+    #[inline]
+    fn sync_fast_masks(&mut self, method: usize) {
+        self.fast_read_mask[method] = u8::from(self.back_regs[method] == 0);
+        if method < MACRO_REGISTERS_START {
+            self.fast_skip_mask[method] =
+                if self.is_back_owned(method) { 0 } else { UNCHANGED[method] };
+        }
     }
 
     #[inline]
@@ -130,16 +155,29 @@ impl ChannelFront {
             (true, false) => self.back_owned_count -= 1,
             _ => {}
         }
+        self.sync_fast_masks(method);
+    }
+
+    fn clear_all_back_owned(&mut self) {
+        self.back_regs.fill(0);
+        self.back_shadow.fill(0);
+        self.fast_read_mask.fill(1);
+        self.fast_skip_mask.copy_from_slice(&UNCHANGED);
+        self.back_owned_count = 0;
     }
 }
 
 impl Default for ChannelFront {
     fn default() -> Self {
+        let mut fast_skip_mask = Box::new([0u8; MACRO_REGISTERS_START]);
+        fast_skip_mask.copy_from_slice(&UNCHANGED);
         Self {
             draw_pending: true,
             in_instance_loop: false,
             back_regs: Box::new([0; NUM_REGS]),
             back_shadow: Box::new([0; NUM_REGS]),
+            fast_read_mask: Box::new([1; NUM_REGS]),
+            fast_skip_mask,
             back_owned_count: 0,
             back_last: 0,
             list: None,
@@ -246,9 +284,7 @@ impl Context<'_> {
                 maxwell_3d.invalidate_bind_stage(stage);
             }
         }
-        self.channel.front.back_regs.fill(0);
-        self.channel.front.back_shadow.fill(0);
-        self.channel.front.back_owned_count = 0;
+        self.channel.front.clear_all_back_owned();
     }
 
     /// `FrontRunOnBack`: offloads a memory-reading 3D macro to the split back thread so the front
@@ -326,93 +362,22 @@ impl Context<'_> {
         true
     }
 
-    /// Syncs only the `back_owned` registers that the front macro at `start` can actually read
-    /// (`FrontRegister` / `effects.register_reads`). Avoids stalling on back macros whose written
-    /// registers are never read by the upcoming front macro.
-    pub(crate) fn front_sync_for_macro(&mut self, start: u32) {
-        if !self.channel.front.has_any_back_owned() {
-            return;
+    /// `Maxwell3D::FrontRegister` (`maxwell_3d.cpp:3138-3148`): lazily syncs a single `back_owned`
+    /// register from the split back ONLY when a front macro actually reads it at runtime.
+    pub(crate) fn front_register(&mut self, method: usize) -> u32 {
+        if method >= NUM_REGS {
+            return 0;
         }
-        let (reads_known, reads) = {
-            let effects = self.shared.macros[0].macro_effects(start);
-            (effects.register_reads_known, effects.register_reads.clone())
-        };
-        if !reads_known {
-            return self.front_sync_all_back_owned();
-        }
-        let mut after = 0_u64;
-        let mut indices = Vec::new();
-        for r in reads {
-            let idx = r as usize;
-            if idx < NUM_REGS && self.channel.front.back_regs[idx] != 0 {
-                after = after.max(self.channel.front.back_regs[idx]);
-                indices.push(idx);
+        let pos = self.channel.front.back_regs[method];
+        if pos != 0 {
+            if let Some(value) = self.on_back("back-macro register", pos, move |ctx| {
+                ctx.channel.engines.maxwell_3d.regs.reg_array()[method]
+            }) {
+                self.channel.engines.maxwell_3d.regs.reg_array_mut()[method] = value;
             }
+            self.channel.front.update_back_owned(method, Some(0), None);
         }
-        if indices.is_empty() {
-            return;
-        }
-        let ask_indices = indices.clone();
-        if let Some(synced) = self.on_back("back-macro registers", after, move |ctx| {
-            let regs = ctx.channel.engines.maxwell_3d.regs.reg_array();
-            ask_indices.into_iter().map(|i| (i, regs[i])).collect::<Vec<_>>()
-        }) {
-            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-            for (i, reg) in synced {
-                maxwell_3d.regs.reg_array_mut()[i] = reg;
-            }
-        }
-        for i in indices {
-            self.channel.front.update_back_owned(i, Some(0), None);
-        }
-    }
-
-    /// Syncs all `back_owned` registers from the back thread before a front-executed 3D macro runs.
-    pub(crate) fn front_sync_all_back_owned(&mut self) {
-        if !self.channel.front.has_any_back_owned() {
-            return;
-        }
-        let need_shadow = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control
-            == ShadowRamControl::Replay;
-        let mut after = 0_u64;
-        let mut indices = Vec::new();
-        for i in 0..NUM_REGS {
-            let pos = if need_shadow {
-                self.channel.front.back_regs[i].max(self.channel.front.back_shadow[i])
-            } else {
-                self.channel.front.back_regs[i]
-            };
-            if pos != 0 {
-                after = after.max(pos);
-                indices.push(i);
-            }
-        }
-        if indices.is_empty() {
-            if need_shadow {
-                self.channel.front.back_owned_count = 0;
-            }
-            return;
-        }
-        let ask_indices = indices.clone();
-        if let Some(synced) = self.on_back("back-macro registers", after, move |ctx| {
-            let regs = ctx.channel.engines.maxwell_3d.regs.reg_array();
-            let shadow = ctx.channel.engines.maxwell_3d.shadow_state.reg_array();
-            ask_indices.into_iter().map(|i| (i, regs[i], shadow[i])).collect::<Vec<_>>()
-        }) {
-            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-            for (i, reg, sh) in synced {
-                maxwell_3d.regs.reg_array_mut()[i] = reg;
-                if need_shadow {
-                    maxwell_3d.shadow_state.reg_array_mut()[i] = sh;
-                }
-            }
-        }
-        for i in indices {
-            self.channel.front.update_back_owned(i, Some(0), need_shadow.then_some(0));
-        }
-        if need_shadow {
-            self.channel.front.back_owned_count = 0;
-        }
+        self.channel.engines.maxwell_3d.regs.reg_array()[method]
     }
 
     /// `FrontWrite` for a method of the 3D class that is not a macro.

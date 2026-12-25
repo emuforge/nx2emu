@@ -94,6 +94,10 @@ impl<H: Host> Host for Recorder<'_, H> {
         self.host.registers()
     }
 
+    fn read_register(&mut self, method: u32) -> u32 {
+        self.host.read_register(method)
+    }
+
     fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]) -> bool {
         self.writes.push([method, value]);
         self.moves_data |= MOVES_DATA.contains(&(method as usize));

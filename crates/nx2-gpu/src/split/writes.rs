@@ -254,7 +254,12 @@ impl Writes {
 
     /// `NoteSync`: what comes after this is fetched when the work before it is done.
     pub const fn note_sync(&mut self, position: u64) {
-        (self.sync, self.synced_writer) = (position, self.writer);
+        if position > self.sync {
+            self.sync = position;
+        }
+        if self.writer > self.synced_writer {
+            self.synced_writer = self.writer;
+        }
     }
 
     /// `WritesTarget`: once the back ran this, all that was sent and can write the range has done so.

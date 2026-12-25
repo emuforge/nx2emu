@@ -112,8 +112,63 @@ impl Gpu {
     /// `Push` and `ResumePending`: runs all channels until each is done or waits for something that no other channel does.
     /// Whether one did anything.
     pub fn run(&mut self) -> bool {
+        self.run_channel_first(None)
+    }
+
+    /// `ResumePending` (`scheduler.cpp:69-94`): runs only suspended (`hold.is_some()`) channels
+    /// whose wait condition is now met, looping until none makes progress.
+    pub(crate) fn run_pending(&mut self) -> bool {
         let is_rasterizer = self.shared.renderer.is_rasterizer();
         let mut has_moved = false;
+        loop {
+            let mut moved = false;
+            for channel in self.channels.values_mut() {
+                if self.shared.is_stopping() {
+                    break;
+                }
+                if channel.hold.is_none() || channel.waiting() == 0 {
+                    continue;
+                }
+                let mut context = Context { shared: &mut self.shared, channel };
+                if context.can_resume() {
+                    context.bind_channel();
+                    context.dispatch_calls();
+                    moved = true;
+                }
+            }
+            has_moved |= moved;
+            if self.shared.is_stopping() {
+                break;
+            }
+            let held = || self.channels.values().any(|channel| channel.hold.is_some());
+            if !moved && (is_rasterizer || !held() || !self.shared.finish()) {
+                break;
+            }
+        }
+        if has_moved {
+            self.shared.submit();
+            self.shared.take_notes();
+        }
+        has_moved
+    }
+
+    /// `Push` followed by `ResumePending` (`scheduler.cpp:47-66`): runs the newly submitted
+    /// channel `first` before iterating other channels, so a lower-numbered channel cannot
+    /// overtake a higher-numbered channel whose submit arrived first.
+    pub(crate) fn run_channel_first(&mut self, first: Option<i32>) -> bool {
+        let is_rasterizer = self.shared.renderer.is_rasterizer();
+        let mut has_moved = false;
+        if let Some(id) = first
+            && !self.shared.is_stopping()
+            && let Some(channel) = self.channels.get_mut(&id)
+        {
+            let mut context = Context { shared: &mut self.shared, channel };
+            if context.channel.waiting() > 0 && context.can_resume() {
+                context.bind_channel();
+                context.dispatch_calls();
+                has_moved = true;
+            }
+        }
         loop {
             let mut moved = false;
             for channel in self.channels.values_mut() {

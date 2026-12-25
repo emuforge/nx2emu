@@ -213,19 +213,30 @@ impl Semaphores {
 
     /// `Nx2SemaphoreWaiters::WordStored`: checks whether guest memory at any watched waiter's
     /// device word now satisfies its acquire condition (used by the GPU front's 2 us polling loop).
+    /// Latches every matching waiter so a transient guest CPU store cannot be missed before the
+    /// channel resumes.
     #[must_use]
     pub fn word_stored(&self, memory: &DeviceMemory) -> bool {
-        let waiters = lock(&self.waiters);
-        for slot in waiters.iter() {
+        let mut waiters = lock(&self.waiters);
+        let mut matched = false;
+        for slot in waiters.iter_mut() {
             if slot.latched {
-                return true;
+                matched = true;
+                continue;
             }
             let guest: u32 = memory.read_in_page(slot.address);
             if matches(slot.operation, slot.value, guest) {
-                return true;
+                slot.latched = true;
+                matched = true;
             }
         }
-        false
+        matched
+    }
+
+    /// Whether any waiter is already latched and ready to resume immediately.
+    #[must_use]
+    pub fn any_latched(&self) -> bool {
+        lock(&self.waiters).iter().any(|slot| slot.latched)
     }
 
     /// `Nx2SemaphoreWaiters::OnWrite`: a GPU write of `value` to the word at `device_address`.
@@ -394,5 +405,29 @@ mod tests {
         assert_eq!(semaphores.promised(0x40), Some(7));
         semaphores.on_write(0x40, 7);
         assert_eq!((semaphores.promised(0x40), semaphores.latched(2)), (None, true));
+    }
+
+    #[test]
+    fn word_stored_latches_transient_guest_write() {
+        use crate::device_ranges::DeviceRanges;
+        use nx2_mem::PhysicalMemory;
+        use nx2_types::PAddr;
+
+        let memory = PhysicalMemory::new(0x4000);
+        let ranges = Arc::new(DeviceRanges::new(memory.size()));
+        let device_memory = DeviceMemory { physical: memory.clone(), ranges };
+        let semaphores = Semaphores::default();
+        assert!(semaphores.add(6, 0x100, 0x4a4, ACQUIRE_EQUAL));
+        memory.write(PAddr(0x100), 0x4a3u32);
+        assert!(!semaphores.word_stored(&device_memory));
+        assert!(!semaphores.any_latched());
+
+        // Transient guest CPU write of 0x4a4 observed by word_stored must latch the waiter even
+        // if guest memory advances to 0x4a5 immediately afterward.
+        memory.write(PAddr(0x100), 0x4a4u32);
+        assert!(semaphores.word_stored(&device_memory));
+        memory.write(PAddr(0x100), 0x4a5u32);
+        assert!(semaphores.latched(6));
+        assert!(semaphores.any_latched());
     }
 }

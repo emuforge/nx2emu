@@ -24,6 +24,11 @@ pub const LONGEST: u32 = 1_000_000;
 pub trait Host {
     /// The registers of its class.
     fn registers(&self) -> Registers<'_>;
+    /// Reads a register that [`Registers::fast_read`] marked as not directly readable (e.g. a
+    /// back-owned register synced lazily from the split back). Defaults to `registers().get(method)`.
+    fn read_register(&mut self, method: u32) -> u32 {
+        self.registers().get(method)
+    }
     /// Writes a method. It can add to the end of `fifo`, which the macro reads its parameters from, and change `data`. `false`
     /// for a method that a macro cannot write, which ends it.
     fn write(&mut self, method: u32, value: u32, fifo: &mut Vec<u32>, data: &mut [u32]) -> bool;
@@ -38,6 +43,10 @@ pub trait Host {
 pub struct Registers<'a> {
     /// By method. The others are 0.
     pub values: &'a [u32],
+    /// Per-register fast-read mask (`fast_read_mask`): when `Some(mask)`, registers with
+    /// `mask[method] == 0` call [`Host::read_register`] instead of reading `values[method]`
+    /// directly. `None` means all registers in `values` are directly readable.
+    pub fast_read: Option<&'a [u8]>,
     /// Which writes may be left out.
     pub unchanged: Option<Unchanged<'a>>,
 }

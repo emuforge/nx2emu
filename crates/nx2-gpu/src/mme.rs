@@ -460,7 +460,13 @@ impl<'a> Machine<'a> {
             op @ 17..=21 => 0_u32.wrapping_sub(u32::from(holds(op))),
             22 => {
                 self.effects.reads_registers = true;
-                host.registers().get(x.wrapping_add(y) & 0xffff)
+                let addr = x.wrapping_add(y) & 0xffff;
+                let regs = host.registers();
+                let is_fast = regs
+                    .fast_read
+                    .and_then(|mask| mask.get(addr as usize))
+                    .is_none_or(|&ok| ok != 0);
+                if is_fast { regs.get(addr) } else { host.read_register(addr) }
             }
             23 if self.again != 0 || imm < 2 => return Err(Error::InvalidLoop),
             23 => {
@@ -613,7 +619,7 @@ pub(crate) mod tests {
         fn registers(&self) -> Registers<'_> {
             let shadow = self.shadow.as_deref();
             let unchanged = Some(Unchanged { methods: &self.methods, shadow });
-            Registers { values: &self.registers, unchanged }
+            Registers { values: &self.registers, fast_read: None, unchanged }
         }
 
         fn left_out(&mut self, count: u32) {
@@ -1045,6 +1051,70 @@ pub(crate) mod tests {
             let mut log = Log::default();
             run(9, &mut code, 0, &mut Vec::new(), &mut [], &mut log).unwrap();
             assert_eq!(log.writes, [(0x100, value)]);
+        }
+    }
+
+    #[test]
+    fn fast_read_mask_triggers_lazy_sync_only_on_back_owned_registers() {
+        struct LazyHost {
+            values: [u32; 16],
+            back_values: [u32; 16],
+            fast_read: [u8; 16],
+            synced: Vec<u32>,
+            writes: Vec<(u32, u32)>,
+        }
+        impl Host for LazyHost {
+            fn registers(&self) -> Registers<'_> {
+                Registers {
+                    values: &self.values,
+                    fast_read: Some(&self.fast_read),
+                    unchanged: None,
+                }
+            }
+            fn read_register(&mut self, method: u32) -> u32 {
+                self.synced.push(method);
+                let idx = method as usize;
+                self.values[idx] = self.back_values[idx];
+                self.fast_read[idx] = 1;
+                self.values[idx]
+            }
+            fn write(&mut self, method: u32, value: u32, _: &mut Vec<u32>, _: &mut [u32]) -> bool {
+                self.writes.push((method, value));
+                true
+            }
+        }
+        // Read reg 2 (fast, mask=1), read reg 5 (slow, mask=0), read reg 5 again (now mask=1),
+        // emit all three to method 0x100..=0x102.
+        let read_emit = |reg, method, end| Make {
+            end,
+            lanes: [(22, 0, 25, 24, reg), (0, 24, 24, 24, method)],
+            out: [(6, 1), (0, 0)],
+            ..IDLE
+        };
+        let mut code = load(
+            [read_emit(2, 0x100, false), read_emit(5, 0x101, true), read_emit(5, 0x102, false)]
+                .iter()
+                .map(|it| it.words()),
+        );
+        let mk = || {
+            let mut fast_read = [1u8; 16];
+            fast_read[5] = 0;
+            let mut values = [0u32; 16];
+            values[2] = 0x2222;
+            values[5] = 0xdead;
+            let mut back_values = values;
+            back_values[5] = 0x5555;
+            LazyHost { values, back_values, fast_read, synced: Vec::new(), writes: Vec::new() }
+        };
+        let mut interp = mk();
+        run(16, &mut code, 0, &mut Vec::new(), &mut [], &mut interp).unwrap();
+        assert_eq!(interp.synced, vec![5]);
+        assert_eq!(interp.writes, vec![(0x100, 0x2222), (0x101, 0x5555), (0x102, 0x5555)]);
+        if let Some(program) = Program::new(&code.instructions()) {
+            let mut jit = mk();
+            program.run(16, 0, &mut Vec::new(), &mut [], &mut jit).unwrap();
+            assert_eq!(jit.synced, vec![5]);
+            assert_eq!(jit.writes, vec![(0x100, 0x2222), (0x101, 0x5555), (0x102, 0x5555)]);
         }
     }
 }

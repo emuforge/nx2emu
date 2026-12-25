@@ -465,6 +465,32 @@ struct Worker {
 }
 
 impl Worker {
+    fn has_held(&self) -> bool {
+        self.gpu.channels.values().any(|channel| channel.hold.is_some())
+    }
+
+    /// `wake.Arm()` + `ResumePending` (`gpu_thread.cpp:114-121`): arms semaphore wakes, polls
+    /// completed fences, and resumes any suspended channels whose wait condition is now met.
+    fn resume_pending(&mut self) -> bool {
+        self.gpu.shared.semaphores.hear();
+        self.gpu.shared.look_at_fences();
+        self.gpu.run_pending()
+    }
+
+    fn handle_job(&mut self, job: Job) {
+        if matches!(job, Job::Wake) {
+            self.gpu.shared.semaphores.hear();
+        } else {
+            self.gpu.shared.break_fast_draw();
+        }
+        let submitted = self.take(job);
+        // With each job, too: while they come one after another there is no timeout.
+        self.gpu.shared.look_at_fences();
+        if self.gpu.run_channel_first(submitted) {
+            self.moved = Instant::now();
+        }
+    }
+
     fn run(mut self, jobs: &Receiver<Job>) {
         // The waits below are short, and the default timer slack adds up to 50 us (gpu_thread.cpp:70-71).
         #[cfg(target_os = "linux")]
@@ -473,39 +499,92 @@ impl Worker {
         {
             log::error(format_args!("The timer slack of the graphics thread stays: {error}"));
         }
+        let mut last_was_timeout = false;
         loop {
-            let look_again = self.look_again();
-            let start = Instant::now();
-            self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
-            let job = match look_again {
-                Some(after) => self.wait_job_or_word(jobs, after),
-                None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
-            self.woke_up(start.elapsed());
-            let mut is_look = false;
-            match job {
-                Ok(job) => {
-                    // `resumed || popped`, while something is held.
-                    if look_again.is_some() {
-                        self.moved = Instant::now();
-                    }
-                    if matches!(job, Job::Wake) {
-                        self.gpu.shared.semaphores.hear();
-                    } else {
-                        self.gpu.shared.break_fast_draw();
-                    }
-                    self.take(job);
-                }
-                Err(RecvTimeoutError::Timeout) => is_look = true,
-                Err(RecvTimeoutError::Disconnected) => break,
+            if self.gpu.shared.ending.load(Ordering::Relaxed) {
+                break;
             }
-            // With each job, too: while they come one after another there is no timeout.
-            self.gpu.shared.look_at_fences();
-            if self.gpu.run() {
-                if is_look && let Some(split) = &mut self.gpu.shared.split {
-                    split.waits.add("(found by looking)", self.moved.elapsed());
+            if self.has_held() {
+                // Lichii `gpu_thread.cpp:114-125`: resume suspended channels BEFORE popping a new
+                // job so a lower-numbered producer channel cannot overtake a woken waiter (such as
+                // an `ACQUIRE_EQUAL` waiter whose prior step just landed).
+                let resumed = self.resume_pending();
+                if resumed {
+                    if last_was_timeout && let Some(split) = &mut self.gpu.shared.split {
+                        split.waits.add("(found by looking)", self.moved.elapsed());
+                    }
+                    self.moved = Instant::now();
                 }
-                self.moved = Instant::now();
+                last_was_timeout = false;
+                if self.gpu.shared.ending.load(Ordering::Relaxed) {
+                    break;
+                }
+                self.settle();
+                while self.show() {}
+                match jobs.try_recv() {
+                    Ok(job) => {
+                        self.moved = Instant::now();
+                        self.handle_job(job);
+                        if self.gpu.shared.ending.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        self.settle();
+                        while self.show() {}
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                if !self.has_held() {
+                    continue;
+                }
+                let after = self.look_again().unwrap_or(POLL_SLOW);
+                let start = Instant::now();
+                self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
+                let job = self.wait_job_or_word(jobs, after);
+                self.woke_up(start.elapsed());
+                match job {
+                    Ok(job) => {
+                        // A suspended channel may have been satisfied just before `job` arrived
+                        // (e.g. a submit raced ahead of `Job::Wake` in `jobs`): resume held
+                        // channels FIRST before taking the new job.
+                        if self.resume_pending() {
+                            self.moved = Instant::now();
+                            if self.gpu.shared.ending.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            self.settle();
+                            while self.show() {}
+                        }
+                        self.moved = Instant::now();
+                        self.handle_job(job);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        last_was_timeout = true;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                last_was_timeout = false;
+                let look_again = self.look_again();
+                let start = Instant::now();
+                self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
+                let job = match look_again {
+                    Some(after) => jobs.recv_timeout(after),
+                    None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                self.woke_up(start.elapsed());
+                match job {
+                    Ok(job) => self.handle_job(job),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.gpu.shared.look_at_fences();
+                        if self.gpu.run() {
+                            self.moved = Instant::now();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             if self.gpu.shared.ending.load(Ordering::Relaxed) {
                 break;
@@ -527,6 +606,9 @@ impl Worker {
         jobs: &Receiver<Job>,
         after: Duration,
     ) -> Result<Job, RecvTimeoutError> {
+        if self.gpu.shared.semaphores.any_latched() {
+            return Err(RecvTimeoutError::Timeout);
+        }
         let can_word_poll = self.gpu.shared.split.is_some()
             && self.gpu.shared.semaphores.has_waiters()
             && self.moved.elapsed() < POLLS_FAST_FOR;
@@ -620,7 +702,7 @@ impl Worker {
         })
     }
 
-    fn take(&mut self, job: Job) {
+    fn take(&mut self, job: Job) -> Option<i32> {
         let last = self.submitted;
         let shared = &mut self.gpu.shared;
         match job {
@@ -647,9 +729,11 @@ impl Worker {
             }
             Job::Close(channel) => _ = self.closed.insert(channel.cast_signed()),
             Job::Submit(mut work) => {
+                let channel = work.channel.cast_signed();
                 self.submitted += 1;
                 work.list.number = self.submitted;
                 self.gpu.queue(work);
+                return Some(channel);
             }
             Job::After(space, f) => {
                 self.afters.push(After { space, last, then: Then::Call(f) });
@@ -661,6 +745,7 @@ impl Worker {
             }
             Job::Wake | Job::End => {}
         }
+        None
     }
 
     /// Does what waited for lists that are done now.
@@ -1025,5 +1110,45 @@ mod tests {
         drop(gpu);
         assert_eq!(Arc::strong_count(&syncpoints), 1, "the thread has the others");
         assert_eq!(memory.read::<u32>(PAddr(0x1004)), 0);
+    }
+
+    #[test]
+    fn suspended_high_channel_resumes_before_low_channel_submit_overwrites_acquire_equal() {
+        let (gpu, memory, space, low_channel) = machine();
+        let high_channel = gpu.open_channel(space);
+        assert!(high_channel > low_channel);
+        const EQUAL: u32 = crate::nx2::ACQUIRE_EQUAL;
+
+        for round in 0..10u32 {
+            let wait_val = round * 2 + 1;
+            let next_val = wait_val + 1;
+            // High channel waits on ACQUIRE_EQUAL(wait_val), then signals VALUES + 4 = wait_val.
+            let high_words =
+                [semaphore(VALUES, wait_val, EQUAL), semaphore(VALUES + 4, wait_val, RELEASE)]
+                    .concat();
+            let high_entry = put(&memory, 0, &high_words);
+            gpu.submit(high_channel, &[high_entry], &[], &[]).unwrap();
+
+            // Wait until high_channel is suspended on ACQUIRE_EQUAL(wait_val).
+            let expected = format!("waits for the value at 0x20000 == {wait_val:#x}");
+            let start = Instant::now();
+            while !gpu.report().contains(&expected) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+
+            // Satisfy ACQUIRE_EQUAL(wait_val) and immediately submit a low-channel list that
+            // overwrites VALUES with next_val. Because Worker resumes suspended channels BEFORE
+            // taking the new low_channel submit, high_channel always observes wait_val before
+            // low_channel advances VALUES to next_val.
+            let low_words = semaphore(VALUES, next_val, RELEASE);
+            let low_entry = put(&memory, 0x200, &low_words);
+            memory.write(PAddr(0x1000), wait_val);
+            gpu.submit(low_channel, &[low_entry], &[], &[]).unwrap();
+
+            wait(&after(&gpu, space));
+            assert_eq!(memory.read::<u32>(PAddr(0x1000)), next_val);
+            assert_eq!(memory.read::<u32>(PAddr(0x1004)), wait_val);
+        }
     }
 }

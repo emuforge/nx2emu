@@ -45,8 +45,12 @@ struct State {
     left_out: u32,
     user: *mut (),
     emit: extern "C" fn(*mut State, u32, u32) -> bool,
+    read_reg: extern "C" fn(*mut State, u32) -> u32,
     values: *const u32,
     values_size: u32,
+    /// Per-register fast-read mask (`0` calls `read_reg`, non-zero reads `values` directly).
+    fast_read: *const u8,
+    fast_read_size: u32,
     /// How many methods can be left out at most, and for which there is not 0 here.
     unchanged_size: u32,
     unchanged: *const u8,
@@ -71,6 +75,12 @@ impl<H: Host> Call<'_, H> {
         let registers = self.host.registers();
         state.values = registers.values.as_ptr();
         state.values_size = registers.values.len() as u32;
+        state.fast_read = std::ptr::null();
+        state.fast_read_size = 0;
+        if let Some(mask) = registers.fast_read {
+            state.fast_read = mask.as_ptr();
+            state.fast_read_size = mask.len().min(registers.values.len()) as u32;
+        }
         state.unchanged_size = 0;
         if let Some(unchanged) = registers.unchanged {
             let shadow = unchanged.shadow.map_or(usize::MAX, <[u32]>::len);
@@ -102,6 +112,17 @@ extern "C" fn emit<H: Host>(state: *mut State, method: u32, value: u32) -> bool 
         call.refresh(state);
     }
     is_done
+}
+
+/// Slow-path register read callback (`fast_read_mask[method] == 0`), e.g. lazy `FrontRegister`.
+extern "C" fn read_reg<H: Host>(state: *mut State, method: u32) -> u32 {
+    // SAFETY: `run` gives code its own state, and nothing else uses it while this runs.
+    let state = unsafe { &mut *state };
+    // SAFETY: `state.user` points to the `Call` of the active `run` invocation of the same `H`.
+    let call = unsafe { &mut *state.user.cast::<Call<'_, H>>() };
+    let value = call.host.read_register(method);
+    call.refresh(state);
+    value
 }
 
 type Entry = extern "C" fn(*mut State) -> u32;
@@ -190,8 +211,11 @@ impl Program {
             left_out: 0,
             user: std::ptr::null_mut(),
             emit: emit::<H>,
+            read_reg: read_reg::<H>,
             values: std::ptr::null(),
             values_size: 0,
+            fast_read: std::ptr::null(),
+            fast_read_size: 0,
             unchanged_size: 0,
             unchanged: std::ptr::null(),
             shadow: std::ptr::null(),
@@ -731,12 +755,22 @@ impl Generator {
                 self.asm.code.extend([0xf7, 0xd8]); // NEG EAX
             }
             22 => {
-                let done = self.label();
+                let [direct, done] = std::array::from_fn(|_| self.label());
                 self.asm.lea(false, RCX, entry(RCX, RDX, 0));
                 self.asm.ri(false, 4, RCX, 0xffff);
                 self.zero(RAX);
                 self.compare(RCX, field!(values_size));
                 self.jump_if(NOT_BELOW, done);
+                self.compare(RCX, field!(fast_read_size));
+                self.jump_if(NOT_BELOW, direct);
+                self.load_pointer(RAX, field!(fast_read));
+                self.compare_byte(entry(RAX, RCX, 0), 0);
+                self.jump_if(NOT_EQUAL, direct);
+                self.asm.mov(true, RDI, RBX);
+                self.asm.mov(false, RSI, RCX);
+                self.asm.rm(0, false, 0xff, 2, field!(read_reg), false); // CALL
+                self.jump(done);
+                self.place(direct);
                 self.load_pointer(RAX, field!(values));
                 self.load(RAX, entry(RAX, RCX, 2));
                 self.place(done);

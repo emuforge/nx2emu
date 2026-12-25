@@ -9,8 +9,8 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nx2_types::Fence;
 
@@ -24,6 +24,69 @@ use crate::nx2_fast_draw::{self, Reason};
 use crate::pushbuffer::Entry;
 use crate::split::FrontList;
 use crate::trace;
+
+/// Bounded bucketed recycle pool for command-list snapshot buffers (`CommandWordsPool`), avoiding
+/// per-submit `Vec<u32>` allocation and page-fault churn on large GPU submissions.
+mod words_pool {
+    use super::{Mutex, PoisonError};
+
+    /// Smallest pooled capacity (256 words = 1 KiB); largest (1 MiB words = 4 MiB).
+    const MIN_SHIFT: u32 = 8;
+    const MAX_SHIFT: u32 = 20;
+    const BUCKETS: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
+    const MAX_PER_BUCKET: usize = 8;
+    const MAX_POOL_WORDS: usize = 4 << 20; // 16 MiB total cap
+
+    struct Pool {
+        buckets: [Vec<Vec<u32>>; BUCKETS],
+        total_words: usize,
+    }
+
+    static POOL: Mutex<Pool> =
+        Mutex::new(Pool { buckets: [const { Vec::new() }; BUCKETS], total_words: 0 });
+
+    fn bucket_of(cap: usize) -> Option<usize> {
+        if cap == 0 || cap > (1 << MAX_SHIFT) {
+            return None;
+        }
+        let shift = cap.next_power_of_two().trailing_zeros().max(MIN_SHIFT);
+        Some((shift - MIN_SHIFT) as usize)
+    }
+
+    pub(super) fn take(len: usize) -> Vec<u32> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let Some(idx) = bucket_of(len) else {
+            return vec![0; len];
+        };
+        let mut buf = {
+            let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+            pool.buckets[idx].pop().inspect(|v| {
+                pool.total_words = pool.total_words.saturating_sub(v.capacity());
+            })
+        }
+        .unwrap_or_else(|| Vec::with_capacity(1 << (MIN_SHIFT + idx as u32)));
+        buf.resize(len, 0);
+        buf
+    }
+
+    pub(super) fn recycle(mut buf: Vec<u32>) {
+        let cap = buf.capacity();
+        if cap < (1 << MIN_SHIFT) || !cap.is_power_of_two() || cap > (1 << MAX_SHIFT) {
+            return;
+        }
+        let idx = (cap.trailing_zeros() - MIN_SHIFT) as usize;
+        buf.clear();
+        let mut pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.buckets[idx].len() < MAX_PER_BUCKET
+            && pool.total_words.saturating_add(cap) <= MAX_POOL_WORDS
+        {
+            pool.total_words += cap;
+            pool.buckets[idx].push(buf);
+        }
+    }
+}
 
 /// `CommandList`: what was handed in together.
 #[derive(Debug, Default)]
@@ -179,7 +242,7 @@ impl CommandList {
             list.submitted_offsets.push(words);
             words += entry.size() as u32;
         }
-        list.submitted_words = vec![0; words as usize];
+        list.submitted_words = words_pool::take(words as usize);
         copy_entries(memory, &mut list, 0..entries.len() as u32);
         list
     }
@@ -405,6 +468,7 @@ impl Context<'_> {
         let pusher = &mut self.channel.dma_pusher;
         pusher.dma_pushbuffer_subindex = 0;
         let Some(list) = pusher.dma_pushbuffer.pop_front() else { return };
+        words_pool::recycle(list.submitted_words);
         if !list.raise.is_empty() {
             self.wait_for_idle();
         }

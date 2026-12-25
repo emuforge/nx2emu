@@ -265,7 +265,7 @@ const DMA_SYNC: usize = 0x15c;
 pub(crate) const MOVES_DATA: RangeInclusive<usize> = DMA_READ..=DMA_SYNC;
 
 /// `fast_skip_mask`: 1 for the methods of the 3D class that do nothing but set their register.
-static UNCHANGED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub(crate) static UNCHANGED: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let is_plain = |method: usize| {
         !is_method_executable(method)
             && !MOVES_DATA.contains(&method)
@@ -703,12 +703,6 @@ impl Context<'_> {
             if self.front_try_run_on_back(method, parameters) {
                 return;
             }
-            let (code, start) = self.macro_entry(class, method);
-            if code == 0 {
-                self.front_sync_for_macro(start);
-            } else {
-                self.front_sync_all_back_owned();
-            }
         }
         self.execute_macro_inner(class, method, parameters, data_ram, None);
     }
@@ -881,20 +875,31 @@ impl mme::Host for Host<'_, '_> {
     fn registers(&self) -> Registers<'_> {
         let engines = &self.context.channel.engines;
         let shadow = &engines.maxwell_3d.shadow_state;
-        // Disable unchanged-write fast-skip while any register is back-owned (or under a back
-        // write-set guard) so every emitted register write goes through `write()` / `front_threed`.
-        let skip_ok = self.guard.is_none()
-            && !(self.context.is_front() && self.context.channel.front.has_any_back_owned());
+        let is_front_3d = self.context.is_front() && self.class == Class::Threed;
+        let has_back_owned = is_front_3d && self.context.channel.front.has_any_back_owned();
+        // Per-register `fast_skip_mask` (`FrontSyncFastMasks`): keep unchanged-write fast-skip
+        // active for all non-back-owned registers even while a few registers are back-owned;
+        // only disable completely under a back write-set guard.
+        let methods: &[u8] =
+            if has_back_owned { self.context.channel.front.fast_skip_mask() } else { &UNCHANGED };
         let shadow = match shadow.shadow_ram_control {
-            _ if self.class != Class::Threed || !skip_ok => None,
+            _ if self.class != Class::Threed || self.guard.is_some() => None,
             ShadowRamControl::Replay => None,
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 Some(Some(shadow.reg_array()))
             }
             _ => Some(None),
         };
-        let unchanged = shadow.map(|shadow| Unchanged { methods: &UNCHANGED, shadow });
-        Registers { values: engines.registers(self.class), unchanged }
+        let unchanged = shadow.map(|shadow| Unchanged { methods, shadow });
+        let fast_read = has_back_owned.then(|| self.context.channel.front.fast_read_mask());
+        Registers { values: engines.registers(self.class), fast_read, unchanged }
+    }
+
+    fn read_register(&mut self, method: u32) -> u32 {
+        if self.context.is_front() && self.class == Class::Threed {
+            return self.context.front_register(method as usize);
+        }
+        self.registers().get(method)
     }
 
     fn left_out(&mut self, count: u32) {
