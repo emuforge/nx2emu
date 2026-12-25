@@ -981,6 +981,7 @@ pub struct PipelineCache {
     vertex_input_lent: bool,
 
     frame_count: u64,
+    graphics_lookups: u64,
     /// Wait budget of native draws for unbuilt pipelines left in this frame, in microseconds
     /// (native_async_draws = Bounded). Only touched on the GPU thread; reset in tick_frame.
     native_wait_budget_us: i64,
@@ -1007,7 +1008,7 @@ pub struct PipelineCache {
     /// Zero-aliasing unlent side tables read by `GPUBack` while `GPURender` owns `&mut Pipeline`.
     unlent_graphics_by_key:
         HashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
-    unlent_graphics_specs: HashMap<usize, Arc<GraphicsBackSpec>>,
+    unlent_graphics_specs: HashMap<usize, (Arc<GraphicsBackSpec>, u64)>,
     unlent_compute_by_key:
         HashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
@@ -1503,6 +1504,7 @@ impl PipelineCache {
             mesh_vertex_inputs_seeded: false,
             vertex_input_lent: false,
             frame_count: 0,
+            graphics_lookups: 0,
             native_wait_budget_us: 8000,
             native_wait_used_us: 0,
             bounded_waits_window: None,
@@ -1715,6 +1717,34 @@ impl PipelineCache {
         self.current_pipeline.map(|pipeline| unsafe { &*pipeline })
     }
 
+    #[must_use]
+    pub const fn graphics_lookups(&self) -> u64 {
+        self.graphics_lookups
+    }
+
+    /// Registers `current_pipeline` in the unlent side tables if it is now built and unlendable.
+    pub fn register_unlent_current(&mut self) {
+        if let Some(ptr) = self.current_pipeline {
+            self.register_unlent_graphics(self.graphics_key, ptr);
+        }
+    }
+
+    fn register_unlent_graphics(
+        &mut self,
+        key: GraphicsPipelineCacheKey,
+        ptr: *mut GraphicsPipeline,
+    ) {
+        // SAFETY: `ptr` lives in a heap-boxed `GraphicsPipeline` owned by `graphics_cache`,
+        // and this is called on `GPUBack` while `GPURender` is drained.
+        let pipeline = unsafe { &*ptr };
+        if pipeline.is_built() && pipeline.can_unlend() {
+            let spec = pipeline.back_spec();
+            let frame_count = self.frame_count;
+            self.unlent_graphics_specs.insert(ptr as usize, (Arc::clone(&spec), frame_count));
+            self.unlent_graphics_by_key.insert(key, (ptr, spec));
+        }
+    }
+
     /// Marks the current pipeline used. Gives it when it is built, or what built_pipeline gives.
     fn use_current(
         &mut self,
@@ -1727,11 +1757,7 @@ impl PipelineCache {
         let pipeline = self.current()?;
         pipeline.mark_used(frame_count);
         if pipeline.is_built() {
-            if pipeline.can_unlend() {
-                let spec = pipeline.back_spec();
-                self.unlent_graphics_specs.insert(ptr as usize, Arc::clone(&spec));
-                self.unlent_graphics_by_key.insert(graphics_key, (ptr, spec));
-            }
+            self.register_unlent_graphics(graphics_key, ptr);
             return self.current_pipeline;
         }
         self.built_pipeline(caches, maxwell3d, ptr)
@@ -1748,6 +1774,7 @@ impl PipelineCache {
         gpu_memory: &MemoryManager,
         key_unchanged: bool,
     ) -> Option<*mut GraphicsPipeline> {
+        self.graphics_lookups += 1;
         // `native_turing` of the macro engine is always set: every program is a Switch 2 one.
         let mesh_draw = maxwell3d.regs.is_mesh_enabled();
         if key_unchanged
@@ -1814,8 +1841,14 @@ impl PipelineCache {
         maxwell3d: &mut Maxwell3D,
         gpu_memory: &MemoryManager,
         key_unchanged: bool,
+        unlend_mesh: bool,
     ) -> Option<(*mut GraphicsPipeline, Arc<GraphicsBackSpec>)> {
+        self.graphics_lookups += 1;
         let mesh_draw = maxwell3d.regs.is_mesh_enabled();
+        if mesh_draw && (!unlend_mesh || !self.mesh_vertex_inputs_seeded) {
+            return None;
+        }
+        let frame_count = self.frame_count;
         let mut flushed = false;
         if key_unchanged
             && let Some(ptr) = self.current_pipeline
@@ -1829,7 +1862,10 @@ impl PipelineCache {
                 },
             };
             if self.base.stages_clean(maxwell3d, &bound) && !flushed {
-                if let Some(spec) = self.unlent_graphics_specs.get(&(ptr as usize)) {
+                if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+                    && !spec.is_mesh_pipeline
+                {
+                    *last_used = frame_count;
                     return Some((ptr, Arc::clone(spec)));
                 }
             }
@@ -1855,19 +1891,34 @@ impl PipelineCache {
             && hashes == self.graphics_key.unique_hashes
             && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
         {
-            if let Some(spec) = self.unlent_graphics_specs.get(&(ptr as usize)) {
+            if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+                && !spec.is_mesh_pipeline
+            {
+                *last_used = frame_count;
                 return Some((ptr, Arc::clone(spec)));
             }
             return None;
         }
-        if self.vertex_input_lent || mesh_draw {
-            return None;
+        if self.vertex_input_lent && !mesh_draw {
+            self.vertex_input_lent = false;
+            maxwell3d.dirty.flags[Dirty::VertexInput as usize] = true;
         }
         self.graphics_key.state.refresh(maxwell3d, &self.dynamic_features);
+        if mesh_draw {
+            self.vertex_input_lent |= self.mesh_vertex_inputs.lend(&mut self.graphics_key);
+        }
         let key = self.graphics_key;
         let (ptr, spec) = self.unlent_graphics_by_key.get(&key)?;
-        self.current_pipeline = Some(*ptr);
-        Some((*ptr, Arc::clone(spec)))
+        if spec.is_mesh_pipeline != mesh_draw {
+            return None;
+        }
+        let ptr = *ptr;
+        let spec = Arc::clone(spec);
+        self.current_pipeline = Some(ptr);
+        if let Some((_, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize)) {
+            *last_used = frame_count;
+        }
+        Some((ptr, spec))
     }
 
     /// `PipelineCache::UnlentComputePipeline` (`vk_pipeline_cache.cpp:1527-1572`): read-only
@@ -3813,10 +3864,16 @@ impl PipelineCache {
         // recently used first; a prebuilt one no draw has used counts as used at boot.
         let cutoff = self.frame_count - EVICT_AFTER_FRAMES;
         let current = self.current_pipeline.map(<*mut GraphicsPipeline>::cast_const);
+        let unlent_specs = &self.unlent_graphics_specs;
+        let last_use_of = |pipeline: &GraphicsPipeline| -> u64 {
+            let unlent_use =
+                unlent_specs.get(&(std::ptr::from_ref(pipeline) as usize)).map_or(0, |&(_, f)| f);
+            pipeline.last_use().max(unlent_use)
+        };
         let unused = |pipeline: &GraphicsPipeline| {
             Some(std::ptr::from_ref(pipeline)) != current
                 && pipeline.is_built()
-                && pipeline.last_use() < cutoff
+                && last_use_of(pipeline) < cutoff
         };
         let mut evict = Vec::new();
         let kept = kept_pipelines();
@@ -3836,7 +3893,7 @@ impl PipelineCache {
                     && unused(pipeline)
                 {
                     keys.push(*key);
-                    last_uses.push(if pipeline.was_used() { pipeline.last_use() } else { 0 });
+                    last_uses.push(if pipeline.was_used() { last_use_of(pipeline) } else { 0 });
                 }
             }
             for index in pipelines_to_evict(&last_uses, built, kept) {
@@ -4005,13 +4062,18 @@ impl PipelineCache {
         maxwell3d: &Maxwell3D,
         pointer: *mut GraphicsPipeline,
     ) -> Option<*mut GraphicsPipeline> {
+        let key = self.graphics_key;
         // SAFETY: a pipeline in a box of graphics_cache, which nothing here takes out
         let pipeline = unsafe { &*pointer };
         if pipeline.is_built() || !self.use_asynchronous_shaders {
+            self.register_unlent_graphics(key, pointer);
             return Some(pointer);
         }
         match self.evaluate_pending_draw_action(caches, maxwell3d, Some(pipeline)) {
-            NativeDrawAction::Wait => return Some(pointer),
+            NativeDrawAction::Wait => {
+                self.register_unlent_graphics(key, pointer);
+                return Some(pointer);
+            }
             NativeDrawAction::Skip => {}
             NativeDrawAction::WaitTimed => {
                 let built = wait_within_budget(
@@ -4021,6 +4083,7 @@ impl PipelineCache {
                 );
                 self.log_bounded_waits();
                 if built {
+                    self.register_unlent_graphics(key, pointer);
                     return Some(pointer);
                 }
             }

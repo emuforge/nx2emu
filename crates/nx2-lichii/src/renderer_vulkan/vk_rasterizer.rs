@@ -1451,6 +1451,60 @@ pub struct RasterizerVulkan {
     null_buffer_address: vk::DeviceAddress,
     render_follower: Option<RenderFollowerHost>,
     unlend_sequence: u64,
+    unlent_vb_engine: *const Maxwell3D,
+    unlent_lookup: UnlentLookup,
+    unlent_cpu_pages: Vec<DAddr>,
+    unlent_cb_applied: Vec<(DAddr, usize)>,
+    unlent_stats: UnlentStats,
+}
+
+#[derive(Clone, Copy)]
+struct UnlentLookup {
+    engine: *const Maxwell3D,
+    lookups: u64,
+    topology: maxwell::PrimitiveTopology,
+}
+
+impl Default for UnlentLookup {
+    fn default() -> Self {
+        Self { engine: std::ptr::null(), lookups: 0, topology: maxwell::PrimitiveTopology::Points }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum LendReason {
+    Disabled,
+    Mode,
+    Topology,
+    CpuWrites,
+    FlushCaching,
+    NotBuilt,
+    ListOwed,
+    Repack,
+    Count,
+}
+
+const LEND_REASON_NAMES: [&str; LendReason::Count as usize] = [
+    "disabled",
+    "mode",
+    "topology",
+    "cpu_writes",
+    "flush_caching",
+    "not_built",
+    "list_owed",
+    "repack",
+];
+
+#[derive(Default)]
+struct UnlentStats {
+    unlent_draws: u64,
+    lent_draws: u64,
+    unlent_clears: u64,
+    lent_clears: u64,
+    unlent_dispatches: u64,
+    lent_dispatches: u64,
+    draw_lend_reasons: [u64; LendReason::Count as usize],
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1460,6 +1514,8 @@ enum RenderPacketKind {
     Draw,
     Clear,
     Dispatch,
+    FragmentBarrier,
+    FlushCommands,
 }
 
 struct UnlentDraw {
@@ -1539,6 +1595,7 @@ unsafe impl Send for UnlentDispatch {}
 #[derive(Default)]
 struct RenderSlot {
     kind: RenderPacketKind,
+    channel_id: i32,
     draw: UnlentDraw,
     clear: UnlentClear,
     dispatch: UnlentDispatch,
@@ -1577,6 +1634,24 @@ fn render_follower_enabled() -> bool {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| env_first("EDEN_NX2_RENDER_FOLLOWER") != Some(b'0'));
     *ENABLED
+}
+
+/// EDEN_NX2_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
+/// EDEN_NX2_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
+/// to compare the same scene with and without them in one run.
+fn mesh_draws_disabled() -> bool {
+    static NO_MESH_ALWAYS: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH").is_some());
+    static NO_MESH_FILE: LazyLock<Option<std::ffi::OsString>> =
+        LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH_FILE"));
+    static NO_MESH: AtomicBool = AtomicBool::new(false);
+    static NO_MESH_CHECK: AtomicU64 = AtomicU64::new(0);
+    if let Some(file) = &*NO_MESH_FILE
+        && NO_MESH_CHECK.fetch_add(1, Ordering::Relaxed) % 1024 == 0
+    {
+        NO_MESH.store(std::path::Path::new(file).exists(), Ordering::Relaxed);
+    }
+    if NO_MESH_FILE.is_some() { NO_MESH.load(Ordering::Relaxed) } else { *NO_MESH_ALWAYS }
 }
 
 // SAFETY: the raw pointers name pipelines, which the pipeline cache of the same rasterizer owns, and engines, which are only
@@ -1916,6 +1991,11 @@ impl RasterizerVulkan {
             null_buffer_address: 0,
             render_follower: None,
             unlend_sequence: 0,
+            unlent_vb_engine: std::ptr::null(),
+            unlent_lookup: UnlentLookup::default(),
+            unlent_cpu_pages: Vec::new(),
+            unlent_cb_applied: Vec::new(),
+            unlent_stats: UnlentStats::default(),
         }
     }
 
@@ -2013,35 +2093,153 @@ impl RasterizerVulkan {
         }
     }
 
-    /// Non-destructive check for pending guest CPU writes or landed list words.
-    fn has_pending_cpu_writes(&self) -> bool {
-        !self.landed_words.texture_cache.is_empty()
+    /// Processes buffer-only guest CPU writes inline on `GPUBack` without draining `GPURender`.
+    /// Returns `false` (leaving the blocking write in `self.gpu` for `note_cpu_writes`) whenever a
+    /// landed list word exists or a written page touches `TextureCache`, `PipelineCache`, or a
+    /// GPU-modified buffer page.
+    fn note_cpu_writes_unlent(&mut self) -> bool {
+        if !self.landed_words.texture_cache.is_empty()
             || !self.landed_words.pipeline_cache.is_empty()
-            || self.gpu.next_written(&self.device_memory).is_some()
-    }
-
-    /// Checks whether `flush_caching` has no pending writes without draining `GPURender`.
-    /// Returns `false` if writes exist (leaving them buffered in `self.cached_writes` for the
-    /// lent path to apply after draining `GPURender`).
-    fn try_empty_flush_caching(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
-        if !self.accumulated_invalidations.is_empty()
-            || !self.cached_writes.inner.is_empty()
-            || !self.cached_writes.inline_data.is_empty()
-            || !self.cached_writes.constant_buffer_data.is_empty()
         {
             return false;
         }
-        if let Some(front) = channel.front.as_deref_mut() {
-            let mut writes = std::mem::take(&mut self.cached_writes);
-            front.flush_caching(&mut writes);
-            let empty = writes.inner.is_empty()
-                && writes.inline_data.is_empty()
-                && writes.constant_buffer_data.is_empty();
-            self.cached_writes = writes;
-            empty
-        } else {
-            true
+        let mut pages = std::mem::take(&mut self.unlent_cpu_pages);
+        pages.clear();
+        let mut ok = true;
+        while let Some(range) = self.gpu.next_written(&self.device_memory) {
+            let (addr, size) = range;
+            if self.texture_cache.page_filter.any(addr, size)
+                || self.pipeline_cache.page_filter.any(addr, size)
+            {
+                ok = false;
+                break;
+            }
+            if self.buffer_cache.is_region_registered(addr, size as usize) {
+                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+                let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
+                let page_len = page_end - page_begin;
+                if nx2_may_be_gpu_written(page_begin, page_len)
+                    && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+                {
+                    ok = false;
+                    break;
+                }
+                let Self {
+                    buffer_cache,
+                    buffer_cache_runtime,
+                    memory_allocator,
+                    unlend_capture,
+                    ..
+                } = self;
+                let mut back_runtime = vk_buffer_cache::Runtime {
+                    this: buffer_cache_runtime,
+                    memory_allocator,
+                    scheduler: None,
+                    state_tracker: None,
+                    staging_pool: None,
+                    guest_descriptor_queue: unlend_capture,
+                    compute_pass_descriptor_queue: None,
+                    descriptor_pool: None,
+                };
+                let collect = buffer_cache.on_cpu_write(&mut back_runtime, addr, size);
+                debug_assert!(!collect);
+            }
+            self.gpu.noted_written(range, false);
+            pages.push(addr);
         }
+        if !pages.is_empty() {
+            self.device_memory.watch_cached(&pages);
+        }
+        self.unlent_cpu_pages = pages;
+        ok
+    }
+
+    /// Applies `flush_caching` inline on `GPUBack` when all pending writes only affect non-GPU-
+    /// modified buffer pages (or streamed uniform pages that never reached `BufferCache`).
+    /// Returns `false` (keeping `self.cached_writes` intact for the lent path after draining
+    /// `GPURender`) if any range hits `TextureCache`, `QueryCache`, `PipelineCache`, or a
+    /// GPU-modified buffer page.
+    fn try_unlend_flush_caching(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
+        let mut writes = std::mem::take(&mut self.cached_writes);
+        if let Some(front) = channel.front.as_deref_mut() {
+            front.flush_caching(&mut writes);
+        }
+        writes.inner.append(&mut self.accumulated_invalidations);
+        if writes.inner.is_empty()
+            && writes.inline_data.is_empty()
+            && writes.constant_buffer_data.is_empty()
+        {
+            self.cached_writes = writes;
+            return true;
+        }
+        let touches_render_caches = |list: &[(DAddr, usize)]| {
+            list.iter().any(|&(addr, size)| {
+                let size = size as u64;
+                self.texture_cache.page_filter.any(addr, size)
+                    || self.query_cache.page_filter.any(addr, size)
+                    || self.pipeline_cache.page_filter.any(addr, size)
+            })
+        };
+        if touches_render_caches(&writes.inner)
+            || touches_render_caches(&writes.inline_data)
+            || touches_render_caches(&writes.constant_buffer_data)
+        {
+            self.cached_writes = writes;
+            return false;
+        }
+        let mut cb_applied = std::mem::take(&mut self.unlent_cb_applied);
+        cb_applied.clear();
+        let Self { buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, .. } =
+            self;
+        let mut back_runtime = vk_buffer_cache::Runtime {
+            this: buffer_cache_runtime,
+            memory_allocator,
+            scheduler: None,
+            state_tracker: None,
+            staging_pool: None,
+            guest_descriptor_queue: unlend_capture,
+            compute_pass_descriptor_queue: None,
+            descriptor_pool: None,
+        };
+        if !SKIP_CPU_INNER_INVALIDATION {
+            for &(addr, size) in &writes.constant_buffer_data {
+                if buffer_cache.constant_data_reaches_buffers(&back_runtime, addr, size as u64) {
+                    cb_applied.push((addr, size));
+                }
+            }
+        }
+        let hits_gpu_buffer = |list: &[(DAddr, usize)]| {
+            list.iter().any(|&(addr, size)| {
+                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+                let page_end = align_up(addr + size as u64, DEVICE_PAGESIZE as usize);
+                let page_len = page_end - page_begin;
+                nx2_may_be_gpu_written(page_begin, page_len)
+                    && buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+            })
+        };
+        if (!SKIP_CPU_INNER_INVALIDATION
+            && (hits_gpu_buffer(&writes.inner) || hits_gpu_buffer(&cb_applied)))
+            || hits_gpu_buffer(&writes.inline_data)
+        {
+            self.unlent_cb_applied = cb_applied;
+            self.cached_writes = writes;
+            return false;
+        }
+        if !SKIP_CPU_INNER_INVALIDATION {
+            for &(addr, size) in &writes.inner {
+                buffer_cache.write_memory(&mut back_runtime, addr, size as u64, true, true, false);
+            }
+            for &(addr, size) in &cb_applied {
+                buffer_cache.write_memory(&mut back_runtime, addr, size as u64, true, true, false);
+            }
+        }
+        for &(addr, size) in &writes.inline_data {
+            buffer_cache.write_memory(&mut back_runtime, addr, size as u64, true, true, false);
+        }
+        writes.clear();
+        self.unlent_cb_applied = cb_applied;
+        self.cached_writes = writes;
+        true
     }
 
     /// Dispatches one unlent packet on the `"GPURender"` thread.
@@ -2051,8 +2249,195 @@ impl RasterizerVulkan {
             RenderPacketKind::Draw => self.play_unlent_draw(&mut slot.draw),
             RenderPacketKind::Clear => self.play_unlent_clear(&mut slot.clear),
             RenderPacketKind::Dispatch => self.play_unlent_dispatch(&mut slot.dispatch),
+            RenderPacketKind::FragmentBarrier => self.scheduler.defer_fragment_barrier(),
+            RenderPacketKind::FlushCommands => self.play_unlent_flush_commands(slot.channel_id),
         }
         slot.kind = RenderPacketKind::Empty;
+    }
+
+    /// Posts `fragment_barrier` to `"GPURender"` when the follower is active.
+    pub fn try_unlend_fragment_barrier(&mut self) -> bool {
+        if self.render_follower.is_none() || self.bound_channel_id < 0 {
+            return false;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::FragmentBarrier;
+        });
+        true
+    }
+
+    /// Posts `flush_commands` to `"GPURender"` when the follower is active.
+    pub fn try_unlend_flush_commands(&mut self) -> bool {
+        if self.render_follower.is_none() || self.bound_channel_id < 0 {
+            return false;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let channel_id = self.bound_channel_id;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::FlushCommands;
+            slot.channel_id = channel_id;
+        });
+        true
+    }
+
+    fn play_unlent_flush_commands(&mut self, channel_id: i32) {
+        let mut view =
+            self.render_views.remove(&channel_id).unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
+        let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
+        let _guard = SwapFlagsGuard {
+            state_tracker: std::ptr::from_mut(&mut self.state_tracker),
+            prev: prev_flags,
+        };
+        self.flush_commands();
+        drop(_guard);
+        self.render_views.insert(channel_id, view);
+    }
+
+    /// Handles `invalidate_cached_writes` directly on `GPUBack` when no range touches
+    /// `TextureCache`, `QueryCache`, `PipelineCache`, or a GPU-modified buffer page.
+    pub fn try_unlend_invalidate_cached_writes(
+        &mut self,
+        sequences: &[(DAddr, usize)],
+        constant_buffer_data: bool,
+        allow_skip: bool,
+    ) -> bool {
+        if sequences.is_empty() {
+            return true;
+        }
+        if sequences.iter().any(|&(addr, size)| {
+            let size = size as u64;
+            self.texture_cache.page_filter.any(addr, size)
+                || self.query_cache.page_filter.any(addr, size)
+                || self.pipeline_cache.page_filter.any(addr, size)
+        }) {
+            return false;
+        }
+        if allow_skip && SKIP_CPU_INNER_INVALIDATION {
+            return true;
+        }
+        let mut applied = std::mem::take(&mut self.unlent_cb_applied);
+        applied.clear();
+        let Self { buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, .. } =
+            self;
+        let mut back_runtime = vk_buffer_cache::Runtime {
+            this: buffer_cache_runtime,
+            memory_allocator,
+            scheduler: None,
+            state_tracker: None,
+            staging_pool: None,
+            guest_descriptor_queue: unlend_capture,
+            compute_pass_descriptor_queue: None,
+            descriptor_pool: None,
+        };
+        for &(addr, size) in sequences {
+            if !constant_buffer_data
+                || buffer_cache.constant_data_reaches_buffers(&back_runtime, addr, size as u64)
+            {
+                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+                let page_end = align_up(addr + size as u64, DEVICE_PAGESIZE as usize);
+                let page_len = page_end - page_begin;
+                if nx2_may_be_gpu_written(page_begin, page_len)
+                    && buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+                {
+                    self.unlent_cb_applied = applied;
+                    return false;
+                }
+                applied.push((addr, size));
+            }
+        }
+        for &(addr, size) in &applied {
+            buffer_cache.write_memory(&mut back_runtime, addr, size as u64, true, true, false);
+        }
+        self.unlent_cb_applied = applied;
+        true
+    }
+
+    /// Handles a deferred inline write directly on `GPUBack` when it touches no shader, query,
+    /// or GPU-modified buffer page.
+    pub fn try_unlend_inline_to_device_memory(&mut self, cpu_addr: DAddr, memory: &[u8]) -> bool {
+        if !inline_defers() {
+            return false;
+        }
+        let copy_size = memory.len() as u64;
+        if self.pipeline_cache.page_filter.any(cpu_addr, copy_size)
+            || self.query_cache.page_filter.any(cpu_addr, copy_size)
+        {
+            return false;
+        }
+        let page_begin = align_down(cpu_addr, DEVICE_PAGESIZE as usize);
+        let page_end = align_up(cpu_addr + copy_size, DEVICE_PAGESIZE as usize);
+        let page_len = page_end - page_begin;
+        if nx2_may_be_gpu_written(page_begin, page_len)
+            && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+        {
+            return false;
+        }
+        self.device_memory.write_block_unsafe(cpu_addr, memory);
+        self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
+        match self.accumulated_invalidations.last_mut() {
+            Some((begin, size)) if *begin + *size as u64 == cpu_addr => *size += memory.len(),
+            _ => self.accumulated_invalidations.push((cpu_addr, memory.len())),
+        }
+        true
+    }
+
+    /// `accelerate_inline_to_memory` without draining `GPURender` for deferred buffer-only writes.
+    pub fn accelerate_inline_to_memory_unlent(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        let mut pieces = Vec::new();
+        let mut offset = 0;
+        if split_inline_write(channel.gpu_memory, address, memory, |piece_address, piece| {
+            pieces.push((piece_address, offset, piece.len()));
+            offset += piece.len();
+        }) {
+            for (piece_address, offset, size) in pieces {
+                self.inline_to_memory_piece_unlent(
+                    channel,
+                    piece_address,
+                    &memory[offset..offset + size],
+                );
+            }
+            return;
+        }
+        self.inline_to_memory_piece_unlent(channel, address, memory);
+    }
+
+    fn inline_to_memory_piece_unlent(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        address: GPUVAddr,
+        memory: &[u8],
+    ) {
+        static INLINE_TRACE_ACTIVE: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("EDEN_NX2_SEM_WATCH").is_some());
+        if *INLINE_TRACE_ACTIVE {
+            Self::trace_inline_to_memory(address, memory);
+        }
+        let Some(cpu_addr) = channel.gpu_memory.gpu_to_cpu_address(address) else {
+            return;
+        };
+        if self.try_unlend_inline_to_device_memory(cpu_addr, memory) {
+            return;
+        }
+        self.drain_render_follower();
+        self.note_cpu_writes();
+        self.inline_to_device_memory(cpu_addr, memory);
+    }
+
+    fn note_draw_lend(&mut self, reason: LendReason) -> bool {
+        self.unlent_stats.lent_draws += 1;
+        self.unlent_stats.draw_lend_reasons[reason as usize] += 1;
+        false
     }
 
     /// `RasterizerVulkan::TryUnlendDraw` (`vk_rasterizer.cpp:2139-2435`).
@@ -2063,56 +2448,165 @@ impl RasterizerVulkan {
         is_indexed: bool,
         draw_params: DrawParams,
     ) -> bool {
-        let topology = channel.maxwell3d.draw_manager.draw_state.topology;
-        if self.render_follower.is_none()
-            || self.bound_channel_id < 0
-            || self.frame_dump.is_capturing
+        if self.render_follower.is_none() || self.bound_channel_id < 0 {
+            return self.note_draw_lend(LendReason::Disabled);
+        }
+        if self.frame_dump.is_capturing
             || self.frame_dump.is_counting
             || render_trace::enabled()
             || draw_reuse_probe_enabled()
             || crate::query_cache::frame_trace::enabled()
             || channel.maxwell3d.regs.transform_feedback_enabled != 0
-            || channel.maxwell3d.regs.is_mesh_enabled()
-            || topology == maxwell::PrimitiveTopology::Quads
+        {
+            return self.note_draw_lend(LendReason::Mode);
+        }
+        let topology = channel.maxwell3d.draw_manager.draw_state.topology;
+        if topology == maxwell::PrimitiveTopology::Quads
             || topology == maxwell::PrimitiveTopology::QuadStrip
             || (is_indexed
                 && channel.maxwell3d.regs.index_buffer.format == maxwell::IndexFormat::UnsignedByte
                 && !self.device.is_ext_index_type_uint8_supported())
-            || self.buffer_cache_runtime.has_vertex_repack_pass()
-            || self.buffer_cache_runtime.any_vertex_repacked()
-            || self.has_pending_cpu_writes()
-            || !self.try_empty_flush_caching(channel)
         {
-            return false;
+            return self.note_draw_lend(LendReason::Topology);
         }
-        let key_unchanged = channel
-            .maxwell3d
-            .render_view_writes
-            .as_deref()
-            .is_some_and(|w| !w.key_words_written(channel.maxwell3d));
+        let unlend_mesh = self.device.is_ext_mesh_shader_supported() && !mesh_draws_disabled();
+        if channel.maxwell3d.regs.is_mesh_enabled() && !unlend_mesh {
+            return self.note_draw_lend(LendReason::Mode);
+        }
+        if !self.note_cpu_writes_unlent() {
+            return self.note_draw_lend(LendReason::CpuWrites);
+        }
+        if !self.try_unlend_flush_caching(channel) {
+            return self.note_draw_lend(LendReason::FlushCaching);
+        }
+        let maxwell3d_ptr = std::ptr::from_ref::<Maxwell3D>(channel.maxwell3d);
+        let key_unchanged = self.unlent_lookup.engine == maxwell3d_ptr
+            && self.unlent_lookup.lookups == self.pipeline_cache.graphics_lookups()
+            && self.unlent_lookup.topology == topology
+            && channel
+                .maxwell3d
+                .render_view_writes
+                .as_deref()
+                .is_some_and(|w| !w.key_words_written(channel.maxwell3d));
         let Some((pipeline_ptr, back_spec)) = self.pipeline_cache.try_unlent_graphics_pipeline(
             channel.maxwell3d,
             channel.gpu_memory,
             key_unchanged,
+            unlend_mesh,
         ) else {
-            return false;
+            return self.note_draw_lend(LendReason::NotBuilt);
         };
+        if self.buffer_cache_runtime.nx2_slots().has_owed() {
+            let slots = self.buffer_cache_runtime.nx2_slots();
+            let mut owes = false;
+            'owed_check: for (stage, &mask) in back_spec.handle_constant_buffers.iter().enumerate()
+            {
+                let cbufs = &channel.maxwell3d.state.shader_stages[stage].const_buffers;
+                let mut bits = mask;
+                while bits != 0 {
+                    let index = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if index >= cbufs.len() {
+                        break;
+                    }
+                    let cbuf = &cbufs[index];
+                    if !cbuf.enabled || cbuf.address == 0 || cbuf.size == 0 {
+                        continue;
+                    }
+                    let (r_begin, r_end) = back_spec.handle_ranges[stage][index];
+                    let w_begin = if r_begin < r_end && r_begin < cbuf.size { r_begin } else { 0 };
+                    let w_end = if r_begin < r_end { r_end.min(cbuf.size) } else { cbuf.size };
+                    if w_end <= w_begin {
+                        continue;
+                    }
+                    let w_addr = cbuf.address + u64::from(w_begin);
+                    let w_size = (w_end - w_begin) as usize;
+                    for (device_addr, size) in
+                        channel.gpu_memory.get_submapped_device_range(w_addr, w_size)
+                    {
+                        if slots.owes(device_addr, size as u64) {
+                            owes = true;
+                            break 'owed_check;
+                        }
+                    }
+                }
+            }
+            if owes {
+                return self.note_draw_lend(LendReason::ListOwed);
+            }
+        }
+        if !back_spec.is_mesh_pipeline && self.buffer_cache_runtime.has_vertex_repack_pass() {
+            let dyn_vi = back_spec.has_dynamic_vertex_input;
+            let flags = &channel.maxwell3d.dirty.flags;
+            if flags[Dirty::VertexInput as usize]
+                || flags[common_dirty::VertexBuffers as usize]
+                || dyn_vi != self.last_repack_dynamic_input
+                || maxwell3d_ptr != self.last_repack_engine
+            {
+                let next_mask = self
+                    .buffer_cache_runtime
+                    .compute_vertex_repack_mask(&channel.maxwell3d.regs, dyn_vi);
+                if next_mask != 0 {
+                    return self.note_draw_lend(LendReason::Repack);
+                }
+                self.last_repack_dynamic_input = dyn_vi;
+                self.last_repack_engine = maxwell3d_ptr;
+                if self.buffer_cache_runtime.vertex_repack_bindings_mask() != 0 {
+                    let repack_dirty = self
+                        .buffer_cache_runtime
+                        .set_vertex_repack_layout(&channel.maxwell3d.regs, dyn_vi);
+                    if repack_dirty != 0 {
+                        let flags = &mut channel.maxwell3d.dirty.flags;
+                        flags[common_dirty::VertexBuffers as usize] = true;
+                        flags[Dirty::VertexInput as usize] = true;
+                        for binding in 0..32 {
+                            if repack_dirty & (1 << binding) != 0 {
+                                flags[common_dirty::VertexBuffer0 as usize + binding] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !back_spec.is_mesh_pipeline && self.buffer_cache_runtime.any_vertex_repacked() {
+            return self.note_draw_lend(LendReason::Repack);
+        }
+        if !back_spec.is_mesh_pipeline && self.unlent_vb_engine != maxwell3d_ptr {
+            for binding in 0..NUM_VERTEX_ARRAYS {
+                channel.maxwell3d.dirty.flags[common_dirty::VertexBuffer0 as usize + binding] =
+                    true;
+            }
+        }
 
         if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
             self.scheduler.flush_pending_arena();
         }
         self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
-        self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, None);
-        self.uniform_writes_lost = true;
+        if nx2_fast_draw::uniform_delta_enabled() {
+            nx2_fast_draw::take_delta(&mut self.taken_delta);
+            let active_delta = (!self.uniform_writes_lost).then_some(&self.taken_delta);
+            self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, active_delta);
+        } else {
+            self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, None);
+        }
+        self.uniform_writes_lost = false;
+        self.taken_delta_unconsumed = false;
+
         let forwarded = nx2_render_view::forwarded();
         let mut start_flags = [false; 256];
         for i in 0..256 {
             start_flags[i] = channel.maxwell3d.dirty.flags[i] && forwarded[i];
         }
         channel.maxwell3d.render_view_writes_mut().key_words_seen();
+        self.unlent_lookup = UnlentLookup {
+            engine: maxwell3d_ptr,
+            lookups: self.pipeline_cache.graphics_lookups(),
+            topology,
+        };
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let channel_id = self.bound_channel_id;
+        self.unlent_stats.unlent_draws += 1;
 
         let Self {
             render_follower,
@@ -2120,6 +2614,7 @@ impl RasterizerVulkan {
             buffer_cache_runtime,
             memory_allocator,
             unlend_capture,
+            unlent_vb_engine,
             ..
         } = self;
         let host = render_follower.as_mut().expect("render_follower checked");
@@ -2154,16 +2649,18 @@ impl RasterizerVulkan {
                     &mut draw.half,
                 );
             }
+            if !back_spec.is_mesh_pipeline {
+                *unlent_vb_engine = maxwell3d_ptr;
+            }
             let (commands, stamp) = buffer_cache_runtime.arena().close_collect();
             draw.half.commands = commands;
             draw.half.stamp = stamp;
 
-            let writes = channel
+            let mut writes = channel
                 .maxwell3d
                 .render_view_writes
                 .take()
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
-            let mut writes = writes;
             writes.pack_into(channel.maxwell3d, true, &mut draw.view);
             channel.maxwell3d.render_view_writes = Some(writes);
             for i in 0..256 {
@@ -2238,6 +2735,7 @@ impl RasterizerVulkan {
                 queries: None,
             };
             self.update_dynamic_states_impl(&mut channel, Some(pipeline), true);
+            channel.maxwell3d.dirty.flags[common_dirty::VertexBuffers as usize] = false;
             queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
             let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
             queries_render!(
@@ -2248,7 +2746,18 @@ impl RasterizerVulkan {
             let hashes = pipeline.shader_hashes();
             self.scheduler.trace_graphics_pipeline(hashes);
             self.trace_draw_hashes = (hashes[1], hashes[5]);
-            record_direct_draw(&mut self.scheduler, draw.params, self.trace_draw_hashes);
+            if pipeline.is_mesh_pipeline() {
+                let groups = draw.params.num_vertices;
+                let worker = self.scheduler.worker_state();
+                self.scheduler.record(move |cmdbuf| {
+                    if worker.graphics_pipeline_missing() {
+                        return;
+                    }
+                    cmdbuf.draw_mesh_tasks_ext(groups, 1, 1);
+                });
+            } else {
+                record_direct_draw(&mut self.scheduler, draw.params, self.trace_draw_hashes);
+            }
         }
         self.render_kepler_dummy = Some(kepler_dummy);
         drop(_guard);
@@ -2269,8 +2778,9 @@ impl RasterizerVulkan {
             || render_trace::enabled()
             || draw_reuse_probe_enabled()
             || crate::query_cache::frame_trace::enabled()
-            || self.has_pending_cpu_writes()
+            || !self.note_cpu_writes_unlent()
         {
+            self.unlent_stats.lent_clears += 1;
             return false;
         }
         let regs = &*channel.maxwell3d.regs;
@@ -2279,6 +2789,7 @@ impl RasterizerVulkan {
         // Volume color-only clears can take `clear_volume_slices` (which reads staging / guest).
         if surface.z() == 0 && surface.s() == 0 && slot < regs.rt.len() && regs.rt[slot].depth() > 1
         {
+            self.unlent_stats.lent_clears += 1;
             return false;
         }
         // Whole-surface zero color clears mirror zeros into overlapping storage buffers and guest
@@ -2321,12 +2832,14 @@ impl RasterizerVulkan {
                             as u64
                             == size
                     {
+                        self.unlent_stats.lent_clears += 1;
                         return false;
                     }
                 }
             }
         }
-        if !self.try_empty_flush_caching(channel) {
+        if !self.try_unlend_flush_caching(channel) {
+            self.unlent_stats.lent_clears += 1;
             return false;
         }
         if surface.r() == 0
@@ -2336,6 +2849,7 @@ impl RasterizerVulkan {
             && surface.z() == 0
             && surface.s() == 0
         {
+            self.unlent_stats.unlent_clears += 1;
             return true;
         }
 
@@ -2345,6 +2859,7 @@ impl RasterizerVulkan {
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let channel_id = self.bound_channel_id;
+        self.unlent_stats.unlent_clears += 1;
         let host = self.render_follower.as_mut().expect("render_follower checked");
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::Clear;
@@ -2424,9 +2939,10 @@ impl RasterizerVulkan {
             || channel.kepler_compute.get_indirect_list_slot().is_some()
             || self.buffer_cache.nx2_has_list_copy_requests()
             || self.buffer_cache.has_early_downloads()
-            || self.has_pending_cpu_writes()
-            || !self.try_empty_flush_caching(channel)
+            || !self.note_cpu_writes_unlent()
+            || !self.try_unlend_flush_caching(channel)
         {
+            self.unlent_stats.lent_dispatches += 1;
             return false;
         }
         let indirect_address = channel.kepler_compute.get_indirect_compute_address();
@@ -2435,12 +2951,14 @@ impl RasterizerVulkan {
         if indirect_address.is_none() {
             let max_dim = self.device.get_max_compute_work_group_count();
             if grid[0] > max_dim[0] || grid[1] > max_dim[1] || grid[2] > max_dim[2] {
+                self.unlent_stats.lent_dispatches += 1;
                 return false;
             }
         }
         let Some((pipeline_ptr, back_spec)) =
             self.pipeline_cache.unlent_compute_pipeline(channel.kepler_compute, channel.gpu_memory)
         else {
+            self.unlent_stats.lent_dispatches += 1;
             return false;
         };
 
@@ -2451,6 +2969,7 @@ impl RasterizerVulkan {
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let channel_id = self.bound_channel_id;
+        self.unlent_stats.unlent_dispatches += 1;
         let tic = channel.kepler_compute.regs.tic;
         let tsc = channel.kepler_compute.regs.tsc;
         let launch_description = channel.kepler_compute.launch_description;
@@ -3019,6 +3538,41 @@ impl RasterizerVulkan {
 
 impl Drop for RasterizerVulkan {
     fn drop(&mut self) {
+        let stats = &self.unlent_stats;
+        let total_draws = stats.unlent_draws + stats.lent_draws;
+        let total_clears = stats.unlent_clears + stats.lent_clears;
+        let total_dispatches = stats.unlent_dispatches + stats.lent_dispatches;
+        if total_draws != 0 || total_clears != 0 || total_dispatches != 0 {
+            let mut reasons = String::new();
+            for (i, &count) in stats.draw_lend_reasons.iter().enumerate() {
+                if count != 0 {
+                    if !reasons.is_empty() {
+                        reasons.push_str(", ");
+                    }
+                    reasons.push_str(&format!("{}={count}", LEND_REASON_NAMES[i]));
+                }
+            }
+            let draw_pct = if total_draws != 0 {
+                (stats.unlent_draws as f64 * 100.0) / total_draws as f64
+            } else {
+                0.0
+            };
+            log_info!(
+                "GPURender unlend stats: draws {}/{} ({draw_pct:.1}%), clears {}/{}, dispatches \
+                 {}/{}{}",
+                stats.unlent_draws,
+                total_draws,
+                stats.unlent_clears,
+                total_clears,
+                stats.unlent_dispatches,
+                total_dispatches,
+                if reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | draw lends: {reasons}")
+                }
+            );
+        }
         // The channels are gone by now, and submitting invalidates the state tracker's flags.
         self.state_tracker.clear_channel();
         self.scheduler.wait_worker();
@@ -3527,6 +4081,7 @@ impl RasterizerVulkan {
         reuse_start: u64,
         reuse: &mut (DrawReuse, DrawPath, u64),
     ) -> bool {
+        self.unlent_vb_engine = std::ptr::null();
         // Latched here, on the thread that draws: turning fast draws on starts with a full resolve,
         // and with them off nothing below runs.
         let on = nx2_fast_draw::enabled();
@@ -3599,22 +4154,7 @@ impl RasterizerVulkan {
         let pipeline = unsafe { &mut *pipeline_ptr };
         // Task/mesh pipelines: the draw's vertex count is the number of task workgroups.
         self.mesh_draw = pipeline.is_mesh_pipeline();
-        // EDEN_NX2_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
-        // EDEN_NX2_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
-        // to compare the same scene with and without them in one run.
-        static NO_MESH_ALWAYS: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH").is_some());
-        static NO_MESH_FILE: LazyLock<Option<std::ffi::OsString>> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH_FILE"));
-        static NO_MESH: AtomicBool = AtomicBool::new(false);
-        static NO_MESH_CHECK: AtomicU64 = AtomicU64::new(0);
-        if let Some(file) = &*NO_MESH_FILE
-            && NO_MESH_CHECK.fetch_add(1, Ordering::Relaxed) % 1024 == 0
-        {
-            NO_MESH.store(std::path::Path::new(file).exists(), Ordering::Relaxed);
-        }
-        let no_mesh =
-            if NO_MESH_FILE.is_some() { NO_MESH.load(Ordering::Relaxed) } else { *NO_MESH_ALWAYS };
+        let no_mesh = mesh_draws_disabled();
         let emulated_mesh = self.mesh_draw && pipeline.is_emulated_mesh();
         if self.mesh_draw
             && (no_mesh
@@ -3714,6 +4254,7 @@ impl RasterizerVulkan {
                 self.trace_render_state(channel.maxwell3d, is_indexed, "configure-failed", None);
                 return false;
             }
+            self.pipeline_cache.register_unlent_current();
             if verify_kept && pipeline.delta_mismatch() {
                 self.fast_draw_stats.view_mismatches += 1;
             }
@@ -4029,7 +4570,7 @@ impl RasterizerVulkan {
             }
             return true;
         }
-        if instance_count != 0
+        if (instance_count != 0 || channel.maxwell3d.regs.is_mesh_enabled())
             && let Some(gpu_memory_arc) = gpu_memory_arc
             && self.try_unlend_draw(channel, gpu_memory_arc, is_indexed, draw_params)
         {
@@ -8045,6 +8586,7 @@ impl RasterizerVulkan {
         self.drain_render_follower();
         self.sync_render_view_into_engine(channel_id, maxwell3d);
         self.last_repack_engine = std::ptr::null();
+        self.unlent_vb_engine = std::ptr::null();
         self.uniform_writes_lost = true;
         self.texture_cache_runtime.end_depth_feedback();
         self.texture_cache.bind_to_channel(channel_id);
@@ -8061,6 +8603,7 @@ impl RasterizerVulkan {
         if channel_id == self.bound_channel_id {
             self.state_tracker.clear_channel();
             self.last_repack_engine = std::ptr::null();
+            self.unlent_vb_engine = std::ptr::null();
             self.bound_channel_id = -1;
         }
         self.texture_cache.erase_channel(channel_id);

@@ -114,7 +114,8 @@ use crate::surface::{
 };
 use crate::texture_cache::texture_cache_base::TextureCache;
 use crate::texture_cache::texture_cache_base::{
-    DepthFeedback, ImageViewInOut, SampledTextureMemo, SamplerSnapshot, TextureHandleRead,
+    DepthFeedback, ImageSnapshot, ImageViewInOut, SampledTextureMemo, SamplerSnapshot,
+    TextureHandleRead,
 };
 use crate::texture_cache::types::{FramebufferId, ImageId, ImageViewId, SamplerId};
 use crate::textures::texture::texture_pair;
@@ -1760,6 +1761,10 @@ pub struct GraphicsBackSpec {
     texture_is_storage_ptr: Vec<bool>,
     stage_texture_ptr_base: [usize; NUM_STAGES],
     any_texture_is_storage_ptr: bool,
+    pub has_dynamic_vertex_input: bool,
+    pub is_mesh_pipeline: bool,
+    pub handle_constant_buffers: [u32; NUM_STAGES],
+    pub handle_ranges: SlotRanges,
 }
 
 impl GraphicsBackSpec {
@@ -1875,6 +1880,40 @@ pub struct PreparedBinding {
 
 type SlotRanges = [[(u32, u32); MAX_CONST_BUFFERS]; NUM_STAGES];
 
+const RENDER_IMAGE_CACHE_BUCKETS: usize = 8;
+const RENDER_IMAGE_CACHE_WAYS: usize = 2;
+
+#[derive(Default)]
+struct RenderImageCacheEntry {
+    valid: bool,
+    via_header_index: bool,
+    hash: u64,
+    use_tick: u64,
+    frame_tick: u64,
+    removal_serial: u64,
+    scale_epoch: u64,
+    sampling_serial: u64,
+    image_table: usize,
+    image_changes: u64,
+    sampler_table: usize,
+    sampler_changes: u64,
+    gpu_memory: usize,
+    handles: Vec<u32>,
+    image_snapshot: ImageSnapshot,
+    sampler_snapshot: SamplerSnapshot,
+    views: Vec<ImageViewInOut>,
+    entries: Vec<DescriptorUpdateEntry>,
+    stage_ranges: [(u16, u16); NUM_STAGES],
+    rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+}
+
+#[derive(Default)]
+struct RenderImageCache {
+    buckets: [[RenderImageCacheEntry; RENDER_IMAGE_CACHE_WAYS]; RENDER_IMAGE_CACHE_BUCKETS],
+    tick: u64,
+    misses: u32,
+}
+
 pub struct GraphicsPipeline {
     shared: Arc<Shared>,
     back_spec: Arc<GraphicsBackSpec>,
@@ -1962,6 +2001,8 @@ pub struct GraphicsPipeline {
     /// The framebuffer that the last `configure` gave a draw
     draw_framebuffer: Option<FramebufferId>,
     built_cached: AtomicBool,
+    /// Per-pipeline 8x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
+    render_image_cache: Option<Box<RenderImageCache>>,
 
     build: Arc<PipelineBuild>,
 }
@@ -2357,6 +2398,10 @@ impl GraphicsPipeline {
             texture_is_storage_ptr: texture_is_storage_ptr.clone(),
             stage_texture_ptr_base,
             any_texture_is_storage_ptr,
+            has_dynamic_vertex_input: key.state.dynamic_vertex_input() != 0,
+            is_mesh_pipeline,
+            handle_constant_buffers: handles.constant_buffers,
+            handle_ranges: handles.ranges,
         });
         let build = Arc::new(PipelineBuild::new(build_queue, task, emit));
         Ok(Self {
@@ -2422,6 +2467,7 @@ impl GraphicsPipeline {
             any_texture_is_storage_ptr,
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
+            render_image_cache: None,
             build,
         })
     }
@@ -4279,11 +4325,171 @@ impl GraphicsPipeline {
 
         let via_header_index =
             context.channel.maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
+        let can_cache_images = !spec.has_images
+            && self.separate_set_layout == vk::DescriptorSetLayout::null()
+            && shared.num_image_elements > 0
+            && shared.num_image_elements == self.num_textures
+            && shared.num_image_elements <= 32
+            && half.handles.len() <= 32
+            && !draw_reuse_probe_enabled()
+            && !recording_sampled_textures();
+
+        let mut handle_hash = 0u64;
+        let mut cache_bucket = 0usize;
+        let mut hit_slot: Option<usize> = None;
+        if can_cache_images {
+            let mut h: u64 =
+                if via_header_index { 0x9E37_79B9_7F4A_7C15 } else { 0x517C_C1B7_2722_0A95 };
+            for &word in &half.handles {
+                h ^= u64::from(word)
+                    .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(h << 6)
+                    .wrapping_add(h >> 2);
+            }
+            handle_hash = h;
+            cache_bucket = ((h ^ (h >> 16)) as usize) & (RENDER_IMAGE_CACHE_BUCKETS - 1);
+            if let Some(cache) = self.render_image_cache.as_deref_mut() {
+                let frame_tick = context.texture_cache.frame_tick();
+                let removal_serial = context.texture_cache.image_view_removal_serial();
+                let scale_epoch = context.texture_cache.scale_epoch();
+                let image_table = context.texture_cache.graphics_image_table_key();
+                let image_changes = context.texture_cache.graphics_image_table_changes();
+                let sampler_table = context.texture_cache.graphics_sampler_table_key();
+                let sampler_changes = context.texture_cache.graphics_sampler_table_changes();
+                let gpu_mem = context.texture_cache.gpu_memory_key();
+                for (way, slot) in cache.buckets[cache_bucket].iter_mut().enumerate() {
+                    if !slot.valid
+                        || slot.hash != handle_hash
+                        || slot.via_header_index != via_header_index
+                        || slot.handles.len() != half.handles.len()
+                        || slot.frame_tick != frame_tick
+                        || slot.removal_serial != removal_serial
+                        || slot.scale_epoch != scale_epoch
+                        || slot.image_table != image_table
+                        || slot.image_changes != image_changes
+                        || slot.sampler_table != sampler_table
+                        || slot.sampler_changes != sampler_changes
+                        || slot.gpu_memory != gpu_mem
+                        || slot.handles != half.handles
+                    {
+                        continue;
+                    }
+                    if !context.texture_cache.graphics_images_match(&slot.image_snapshot)
+                        || !context.texture_cache.graphics_samplers_match(&slot.sampler_snapshot)
+                    {
+                        continue;
+                    }
+                    let sampling_serial = context.texture_cache.sampling_change_serial();
+                    if slot.sampling_serial != sampling_serial {
+                        if context.texture_cache.sampled_views_change(&slot.views) {
+                            continue;
+                        }
+                        slot.sampling_serial = sampling_serial;
+                    }
+                    cache.tick += 1;
+                    slot.use_tick = cache.tick;
+                    cache.misses = 0;
+                    hit_slot = Some(way);
+                    break;
+                }
+            }
+        }
+
+        let mut rescaling = RescalingPushConstant::default();
+        let mut render_area = RenderAreaPushConstant::default();
+        let mut fragment_entry = 0usize;
+
+        if let Some(way) = hit_slot {
+            let mut hit_views = [ImageViewInOut::default(); 32];
+            let hit_view_count;
+            let bound_view_serial;
+            {
+                let cache = self.render_image_cache.as_deref().expect("cache hit");
+                let hit = &cache.buckets[cache_bucket][way];
+                bound_view_serial = hit.removal_serial;
+                hit_view_count = hit.views.len();
+                hit_views[..hit_view_count].copy_from_slice(&hit.views);
+                if shared.bindless.is_some() {
+                    context
+                        .guest_descriptor_queue
+                        .acquire_bindless_bda(context.scheduler, shared.num_descriptor_entries);
+                } else {
+                    context.guest_descriptor_queue.acquire_descriptor_buffer(
+                        context.scheduler,
+                        shared.num_descriptor_entries,
+                        shared.uses_descriptor_buffer,
+                    );
+                }
+                for stage in spec.stages() {
+                    let info = &shared.stage_infos[stage];
+                    let (first, count) = half.stage_entries[stage];
+                    if count != 0 {
+                        let first = first as usize;
+                        let count = count as usize;
+                        context
+                            .guest_descriptor_queue
+                            .add_entries(&half.entries[first..first + count]);
+                    }
+                    if stage == 4 {
+                        fragment_entry = context.guest_descriptor_queue.update_count();
+                    }
+                    let (img_first, img_count) = hit.stage_ranges[stage];
+                    if img_count != 0 {
+                        let img_first = img_first as usize;
+                        let img_count = img_count as usize;
+                        context
+                            .guest_descriptor_queue
+                            .add_entries(&hit.entries[img_first..img_first + img_count]);
+                    }
+                    Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+                }
+                rescaling.assign(&hit.rescaling);
+            }
+            context.scheduler.play_collected_arena(
+                &half.commands,
+                half.stamp,
+                half.ensure_vertex_mask,
+            );
+            let geometry_tick = context.scheduler.current_tick();
+            let view_slice = &hit_views[..hit_view_count];
+            let Some(mesh_reads_target) = self.configure_render_targets(
+                context,
+                view_slice,
+                view_slice,
+                &spec.enabled_stages,
+                fragment_entry,
+                bound_view_serial,
+                &[],
+            ) else {
+                return false;
+            };
+            if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed())
+            {
+                return false;
+            }
+            if context.scheduler.current_tick() != geometry_tick {
+                context.scheduler.extend_collected_stamp(half.stamp);
+                context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
+            }
+            return self.configure_draw(context, &rescaling, &render_area, mesh_reads_target);
+        }
+
+        let should_capture = can_cache_images
+            && self
+                .render_image_cache
+                .as_deref()
+                .is_none_or(|cache| cache.misses < 8 || (cache.misses & 15) == 0);
+        if can_cache_images && let Some(cache) = self.render_image_cache.as_deref_mut() {
+            cache.misses = cache.misses.wrapping_add(1);
+        }
+
         let mut images = ResolvedImages {
             views: Vec::with_capacity(shared.num_image_elements),
             samplers: Vec::with_capacity(self.num_textures),
             ..Default::default()
         };
+        let mut sampler_indices =
+            if should_capture { Vec::with_capacity(self.num_textures) } else { Vec::new() };
         let mut handle_it = half.handles.iter().copied();
         for stage in spec.stages() {
             let info = &shared.stage_infos[stage];
@@ -4304,6 +4510,9 @@ impl GraphicsPipeline {
                         texture_pair(raw, via_header_index)
                     };
                     images.views.push(image_in_out(handle.0, false, ImageViewId::default()));
+                    if should_capture {
+                        sampler_indices.push(handle.1);
+                    }
                     if handle.1 != last_sampler_index {
                         last_sampler = textures!(context, get_sampler_id(handle.1, false));
                         last_sampler_index = handle.1;
@@ -4326,13 +4535,13 @@ impl GraphicsPipeline {
         }
         debug_assert!(images.views.len() == shared.num_image_elements);
         debug_assert!(images.samplers.len() == self.num_textures);
-        let bound_view_serial = context.texture_cache.image_view_removal_serial();
         self.find_array_ranges(&mut images);
         if images.array_ranges.is_empty() {
             textures!(context, fill_graphics_image_views(&mut images.views, spec.has_images));
         } else {
             self.fill_with_kept_arrays(context, &mut images);
         }
+        let bound_view_serial = context.texture_cache.image_view_removal_serial();
         if draw_reuse_probe_enabled() || recording_sampled_textures() {
             self.note_sampled_images(&images);
         }
@@ -4349,11 +4558,8 @@ impl GraphicsPipeline {
             );
         }
 
-        let mut rescaling = RescalingPushConstant::default();
-        let mut render_area = RenderAreaPushConstant::default();
         let mut samplers_it = &*images.samplers;
         let mut views_it = &*images.views;
-        let mut fragment_entry = 0;
         let mut separate_refs =
             SeparateArrayRefs { draw: next_separate_draw(), ..Default::default() };
         if images.range_fill.len() == images.array_ranges.len() {
@@ -4364,6 +4570,8 @@ impl GraphicsPipeline {
                 }
             }
         }
+        let mut captured_entries: Vec<DescriptorUpdateEntry> = Vec::new();
+        let mut captured_ranges = [(0u16, 0u16); NUM_STAGES];
         for stage in spec.stages() {
             let info = &shared.stage_infos[stage];
             let (first, count) = half.stage_entries[stage];
@@ -4400,7 +4608,77 @@ impl GraphicsPipeline {
                     self.stage_separates[stage].then_some(&mut separate_refs),
                 );
             }
+            if should_capture {
+                let end_entry = context.guest_descriptor_queue.update_count();
+                let img_count = end_entry - first_entry;
+                captured_ranges[stage] = (captured_entries.len() as u16, img_count as u16);
+                if img_count != 0 {
+                    // SAFETY: the queue has `end_entry` valid entries in its active batch.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(
+                            context.guest_descriptor_queue.update_data().add(first_entry),
+                            img_count,
+                        )
+                    };
+                    captured_entries.extend_from_slice(slice);
+                }
+            }
             Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+        }
+
+        if should_capture
+            && bound_view_serial == context.texture_cache.image_view_removal_serial()
+            && !context.texture_cache.sampled_views_change(&images.views)
+        {
+            let cache = self.render_image_cache.get_or_insert_with(|| {
+                let mut c = Box::<RenderImageCache>::default();
+                c.misses = 1;
+                c
+            });
+            let bucket = &mut cache.buckets[cache_bucket];
+            let target_way = if !bucket[0].valid
+                || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick)
+            {
+                0
+            } else {
+                1
+            };
+            let target = &mut bucket[target_way];
+            target.valid = false;
+            if context
+                .texture_cache
+                .capture_graphics_images(&images.views, &mut target.image_snapshot)
+            {
+                context.texture_cache.capture_graphics_samplers(
+                    &mut sampler_indices,
+                    &images.samplers,
+                    &mut target.sampler_snapshot,
+                );
+                if target.sampler_snapshot.valid {
+                    target.hash = handle_hash;
+                    target.handles.clear();
+                    target.handles.extend_from_slice(&half.handles);
+                    target.via_header_index = via_header_index;
+                    target.frame_tick = context.texture_cache.frame_tick();
+                    target.removal_serial = bound_view_serial;
+                    target.scale_epoch = context.texture_cache.scale_epoch();
+                    target.sampling_serial = context.texture_cache.sampling_change_serial();
+                    target.image_table = context.texture_cache.graphics_image_table_key();
+                    target.image_changes = context.texture_cache.graphics_image_table_changes();
+                    target.sampler_table = context.texture_cache.graphics_sampler_table_key();
+                    target.sampler_changes = context.texture_cache.graphics_sampler_table_changes();
+                    target.gpu_memory = context.texture_cache.gpu_memory_key();
+                    target.views.clear();
+                    target.views.extend_from_slice(&images.views);
+                    target.entries.clear();
+                    target.entries.extend_from_slice(&captured_entries);
+                    target.stage_ranges = captured_ranges;
+                    target.rescaling = *rescaling.data();
+                    cache.tick += 1;
+                    target.use_tick = cache.tick;
+                    target.valid = true;
+                }
+            }
         }
 
         context.scheduler.play_collected_arena(&half.commands, half.stamp, half.ensure_vertex_mask);

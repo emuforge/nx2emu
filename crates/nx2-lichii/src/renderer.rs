@@ -889,7 +889,14 @@ impl Renderer for VulkanRenderer {
     }
 
     fn inline_write(&mut self, at: PAddr, data: &[u8]) {
-        self.inner().renderer.rasterizer.inline_to_device_memory(at.0, data);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_inline_to_device_memory(at.0, data) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.inline_to_device_memory(at.0, data);
     }
 
     /// The front end never asks a rasterizer.
@@ -1150,15 +1157,36 @@ impl Renderer for VulkanRenderer {
     }
 
     fn inner_invalidation(&mut self, sequences: &[(DAddr, usize)]) {
-        self.inner().renderer.rasterizer.inner_invalidation(sequences);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_invalidate_cached_writes(sequences, false, true) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.inner_invalidation(sequences);
     }
 
     fn invalidate_inline_data(&mut self, sequences: &[(DAddr, usize)]) {
-        self.inner().renderer.rasterizer.invalidate_inline_data(sequences);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_invalidate_cached_writes(sequences, false, false) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.invalidate_inline_data(sequences);
     }
 
     fn invalidate_constant_buffer_data(&mut self, sequences: &[(DAddr, usize)]) {
-        self.inner().renderer.rasterizer.invalidate_constant_buffer_data(sequences);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_invalidate_cached_writes(sequences, true, true) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.invalidate_constant_buffer_data(sequences);
     }
 
     fn on_cache_invalidation(&mut self, addr: DAddr, size: u64) {
@@ -1211,19 +1239,31 @@ impl Renderer for VulkanRenderer {
     }
 
     fn fragment_barrier(&mut self) {
-        self.inner().renderer.rasterizer.fragment_barrier();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_fragment_barrier() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.fragment_barrier();
     }
 
-    fn tiled_cache_barrier(&mut self) {
-        self.inner().renderer.rasterizer.tiled_cache_barrier();
-    }
+    fn tiled_cache_barrier(&mut self) {}
 
     fn submit(&mut self) {
         self.flush_commands();
     }
 
     fn flush_commands(&mut self) {
-        self.inner().renderer.rasterizer.flush_commands();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_flush_commands() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.flush_commands();
     }
 
     /// `RendererVulkan::Composite` does this at the end of each picture. The front end does not call it.
@@ -1255,8 +1295,8 @@ impl Renderer for VulkanRenderer {
         address: GPUVAddr,
         memory: &[u8],
     ) {
-        self.with_channel(state, |inner, channel| {
-            inner.renderer.rasterizer.accelerate_inline_to_memory(channel, address, memory);
+        self.with_channel_unlent(state, |inner, channel, _| {
+            inner.renderer.rasterizer.accelerate_inline_to_memory_unlent(channel, address, memory);
         });
     }
 
@@ -1332,7 +1372,7 @@ impl Renderer for VulkanRenderer {
     }
 
     fn has_draw_transform_feedback(&mut self) -> bool {
-        self.inner().renderer.rasterizer.has_draw_transform_feedback()
+        lock(&self.inner).renderer.rasterizer.has_draw_transform_feedback()
     }
 
     fn load_disk_resources(&mut self, title_id: u64) {
