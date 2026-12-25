@@ -30,6 +30,7 @@ use super::nx2_owed_words::OwedReader;
 use super::range_sets::RangeSet;
 use super::uniform_cache_history::advance_uniform_cache_history;
 use super::uniform_stream_reuse::{
+    DeferredStreamUniform, MAX_BOUND_BYTES, MAX_BYTES as REUSE_MAX_BYTES,
     bind_small_uniform_reusing, kept_uniform_holds, kept_uniform_matches, rebind_kept_uniform,
     stream_uniform_slot_alive, uniform_stream_reuse_enabled,
 };
@@ -1618,12 +1619,53 @@ impl BufferCache {
         }
     }
 
+    /// `GPUBack::ConfigureBack`: binds a stage's buffers while deferring clean small uniform binds
+    /// into `RenderInlineRing` + `deferred_out` for `GPURender` (`ResolveDeferredUniforms`).
+    pub fn bind_host_stage_buffers_deferred(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
+        stage: usize,
+        deferred_out: Option<&mut Vec<DeferredStreamUniform>>,
+    ) {
+        if let Some(deferred_out) = deferred_out
+            && !self.ubo_keep_verify
+            && runtime.has_render_inline()
+        {
+            self.bind_host_graphics_uniform_buffers_deferred(
+                runtime,
+                maxwell3d,
+                gpu_memory,
+                stage,
+                deferred_out,
+            );
+        } else {
+            self.bind_host_graphics_uniform_buffers(runtime, maxwell3d, stage);
+        }
+        if channel!(self).enabled_storage_buffers[stage] != 0 {
+            self.bind_host_graphics_storage_buffers(runtime, gpu_memory, stage);
+        }
+        if channel!(self).enabled_texture_buffers[stage] != 0 {
+            self.bind_host_graphics_texture_buffers(runtime, stage);
+        }
+    }
+
     pub fn bind_host_compute_buffers(
         &mut self,
         runtime: &mut Runtime<'_>,
         gpu_memory: &MemoryManager,
     ) {
-        self.bind_host_compute_uniform_buffers(runtime);
+        self.bind_host_compute_buffers_deferred(runtime, gpu_memory, None);
+    }
+
+    pub fn bind_host_compute_buffers_deferred(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        gpu_memory: &MemoryManager,
+        deferred_out: Option<&mut Vec<DeferredStreamUniform>>,
+    ) {
+        self.bind_host_compute_uniform_buffers(runtime, deferred_out);
         if channel!(self).enabled_compute_storage_buffers != 0 {
             self.bind_host_compute_storage_buffers(runtime, gpu_memory);
         }
@@ -2760,6 +2802,142 @@ impl BufferCache {
         }
     }
 
+    /// Lichii `BufferCache::BindHostGraphicsUniformBuffers` deferred fast path
+    /// (`buffer_cache.h:3400-3530`): snapshots clean small uniform buffers into `RenderInlineRing`
+    /// and pushes a `DeferredStreamUniform` so `GPURender` performs reuse + staging allocation.
+    fn bind_host_graphics_uniform_buffers_deferred(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        maxwell3d: &Maxwell3D,
+        gpu_memory: &MemoryManager,
+        stage: usize,
+        deferred_out: &mut Vec<DeferredStreamUniform>,
+    ) {
+        const MAX_DEFERRED_LARGE: u32 = 16384;
+        let mask = channel!(self).enabled_uniform_buffer_masks[stage];
+        if mask == 0 {
+            return;
+        }
+        let has_owed = self.nx2_has_owed(runtime);
+        let skip_limit = channel!(self).uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
+        let native_tiling = gpu_memory.uses_native_tiling();
+        let is_bindless = runtime.device.is_bindless_bda_supported();
+        let uniform_alignment = runtime.get_uniform_buffer_alignment();
+        let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
+        let mut deferred_mask = 0u32;
+        let mut shots = 0u32;
+        for index in enabled_bits(mask) {
+            if index != 17 {
+                let slot = index as usize;
+                let binding = channel!(self).uniform_buffers[stage][slot];
+                let shader_size =
+                    channel!(self).uniform_buffer_sizes.as_ref().expect("the pipeline set them")
+                        [stage][slot];
+                let size = binding.size.min(shader_size);
+                let device_addr = binding.device_addr;
+                let bytes = u64::from(size);
+                let has_host_buffer = binding.buffer_id != NULL_BUFFER_ID;
+                let needs_bindless_pad = is_bindless
+                    && has_host_buffer
+                    && shader_size < 0x1_0000
+                    && size > 0
+                    && size < shader_size;
+                let bound_size = if needs_bindless_pad { shader_size } else { size };
+                if has_host_buffer
+                    && size > 0
+                    && size <= MAX_DEFERRED_LARGE
+                    && (!needs_bindless_pad || bound_size <= MAX_BOUND_BYTES)
+                    && (needs_bindless_pad
+                        || size <= skip_limit
+                        || (shader_size == 0x1_0000 && native_tiling)
+                        || self.memory_tracker.is_region_cpu_modified(device_addr, bytes))
+                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
+                {
+                    let may_be_gpu_mod = nx2::nx2_may_be_gpu_written(device_addr, bytes);
+                    if !may_be_gpu_mod
+                        || !self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
+                        || !self.gpu_modified_ranges.intersects(device_addr, bytes)
+                    {
+                        if let Some((dst, ring_off)) = runtime.alloc_render_inline(size) {
+                            let page_off = device_addr & DEVICE_PAGEMASK;
+                            if page_off + bytes <= DEVICE_PAGESIZE {
+                                if let Some(paddr) = self.device_memory.get_pointer(device_addr)
+                                    && self.device_memory.physical().contains(paddr, bytes)
+                                {
+                                    self.device_memory.physical().copy_out(paddr, dst);
+                                } else {
+                                    self.device_memory.read_block_unsafe(device_addr, dst);
+                                }
+                            } else {
+                                self.device_memory.read_block_unsafe(device_addr, dst);
+                            }
+                            self.shader_read_pages.mark(device_addr, bytes);
+                            shots += 1;
+                            let mut touch = self.uniform_touches[stage][slot];
+                            self.touch_buffer_once(&mut touch, binding.buffer_id);
+                            self.uniform_touches[stage][slot] = touch;
+                            deferred_mask |= 1u32 << index;
+                            channel!(self).uniform_buffer_binding_sizes[stage][0] = bound_size;
+                            let entry_index = runtime.reserve_deferred_uniform_entry();
+                            deferred_out.push(DeferredStreamUniform {
+                                device_addr: (1u64 << 63) | u64::from(ring_off),
+                                size,
+                                bound_size,
+                                entry_index,
+                                stage: stage as u8,
+                                slot: index as u8,
+                            });
+                            continue;
+                        }
+                    }
+                } else if has_host_buffer
+                    && size > MAX_DEFERRED_LARGE
+                    && !needs_bindless_pad
+                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
+                {
+                    let is_native_bank = shader_size == 0x1_0000 && native_tiling;
+                    let mut memo = self.uniform_bind_memo[stage][slot];
+                    if (!is_native_bank || memo.native_checked)
+                        && self.bind_memo_sync_hit(&mut memo, binding.buffer_id, device_addr, size)
+                    {
+                        let offset = self.slot_buffers[binding.buffer_id].offset(device_addr);
+                        let aligned = uniform_alignment <= 1
+                            || if uniform_align_pow2 {
+                                (offset & (uniform_alignment - 1)) == 0
+                            } else {
+                                offset % uniform_alignment == 0
+                            };
+                        if aligned {
+                            let cur_tick = runtime.current_tick();
+                            let buffer = &mut self.slot_buffers[binding.buffer_id];
+                            if !memo.usage_marked || memo.tick != cur_tick {
+                                buffer.mark_usage(runtime, u64::from(offset), bytes);
+                                memo.tick = cur_tick;
+                                memo.usage_marked = true;
+                            }
+                            self.uniform_bind_memo[stage][slot] = memo;
+                            shots += 1;
+                            channel!(self).uniform_cache_hits[0] += 1;
+                            let mut touch = self.uniform_touches[stage][slot];
+                            self.touch_buffer_once(&mut touch, binding.buffer_id);
+                            self.uniform_touches[stage][slot] = touch;
+                            deferred_mask |= 1u32 << index;
+                            let buffer = &self.slot_buffers[binding.buffer_id];
+                            runtime.bind_uniform_buffer(buffer, offset, size);
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
+        }
+        if deferred_mask != 0 {
+            self.uniform_keep.clean[stage] &= !deferred_mask;
+            channel!(self).fast_bound_uniform_buffers[stage] |= 1;
+        }
+        channel!(self).uniform_cache_shots[0] += shots;
+    }
+
     /// Marks a uniform buffer binding as one of the stream buffer.
     fn note_fast_bound_uniform(&mut self, stage: usize, binding_index: u32, size: u32) {
         let channel_state = &mut channel!(self);
@@ -3475,7 +3653,13 @@ impl BufferCache {
         runtime.bind_texture_buffer(buffer, offset, size, binding.format);
     }
 
-    fn bind_host_compute_uniform_buffers(&mut self, runtime: &mut Runtime<'_>) {
+    fn bind_host_compute_uniform_buffers(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        mut deferred_out: Option<&mut Vec<DeferredStreamUniform>>,
+    ) {
+        let can_defer = deferred_out.is_some() && runtime.has_render_inline();
+        let has_owed = can_defer && self.nx2_has_owed(runtime);
         for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
             let slot = index as usize;
             let channel_state = &channel!(self);
@@ -3492,6 +3676,7 @@ impl BufferCache {
                 && shader_size < 0x1_0000
                 && size > 0
                 && size < shader_size;
+            let bound_size = if needs_bindless_pad { shader_size } else { size };
             let offset =
                 if has_host_buffer { self.slot_buffers[buffer_id].offset(device_addr) } else { 0 };
             let alignment = runtime.get_uniform_buffer_alignment();
@@ -3513,6 +3698,37 @@ impl BufferCache {
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes)));
             if use_fast_buffer {
                 self.shader_read_pages.mark(device_addr, bytes);
+                if can_defer
+                    && size > 0
+                    && size <= MAX_COMPUTE_STREAM
+                    && (!needs_bindless_pad || bound_size <= MAX_BOUND_BYTES)
+                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
+                    && let Some(out) = deferred_out.as_deref_mut()
+                    && let Some((dst, ring_off)) = runtime.alloc_render_inline(size)
+                {
+                    let page_off = device_addr & DEVICE_PAGEMASK;
+                    if page_off + bytes <= DEVICE_PAGESIZE {
+                        if let Some(paddr) = self.device_memory.get_pointer(device_addr)
+                            && self.device_memory.physical().contains(paddr, bytes)
+                        {
+                            self.device_memory.physical().copy_out(paddr, dst);
+                        } else {
+                            self.device_memory.read_block_unsafe(device_addr, dst);
+                        }
+                    } else {
+                        self.device_memory.read_block_unsafe(device_addr, dst);
+                    }
+                    let entry_index = runtime.reserve_deferred_uniform_entry();
+                    out.push(DeferredStreamUniform {
+                        device_addr: (1u64 << 63) | u64::from(ring_off),
+                        size,
+                        bound_size,
+                        entry_index,
+                        stage: u8::MAX,
+                        slot: index as u8,
+                    });
+                    continue;
+                }
                 if needs_bindless_pad {
                     self.stream_uniform_padded(
                         runtime,
@@ -4051,9 +4267,11 @@ impl BufferCache {
             return;
         }
         let collect = self.nx2_collect_list_copies;
+        let mut list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
             let page_addr = page << nx2::NX2_WRITTEN_PAGE_BITS;
-            let entry = self.nx2_list_pages.entry(page_addr).or_default();
+            let entry = list_pages.entry(page_addr).or_default();
             entry.writes += 1;
             nx2::nx2_set_command_list_page_synced(page_addr, false);
             nx2::nx2_note_command_list_page_write(page_addr);
@@ -4095,11 +4313,14 @@ impl BufferCache {
             };
             // A copy recorded earlier in the open tick is read only once the tick is done, after
             // this one: copy into its buffer again.
-            let open_copy = self
-                .nx2_list_pages
-                .get(&page)
-                .filter(|state| state.copy_tick == runtime.current_tick())
-                .and_then(|state| state.copy.clone());
+            let open_copy = {
+                let list_pages =
+                    self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                list_pages
+                    .get(&page)
+                    .filter(|state| state.copy_tick == runtime.current_tick())
+                    .and_then(|state| state.copy.clone())
+            };
             let reuses = open_copy.is_some();
             let staging = open_copy
                 .unwrap_or_else(|| runtime.download_staging_buffer(LIST_PAGE_SIZE as usize, true));
@@ -4116,7 +4337,9 @@ impl BufferCache {
             }
             runtime.copy_buffer(staging.buffer, buffer.handle(), &[copy], false, false);
             recorded = true;
-            let entry = self.nx2_list_pages.entry(page).or_default();
+            let mut list_pages =
+                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = list_pages.entry(page).or_default();
             if let Some(old) = entry.copy.replace(staging)
                 && !reuses
             {
@@ -4158,41 +4381,60 @@ impl BufferCache {
         if end > LIST_PAGE_SIZE {
             return Nx2ListRead::Unknown;
         }
-        let Some(entry) = self.nx2_list_pages.get(&page) else {
+        let (wait_tick, wait_writes) = {
+            let list_pages =
+                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = list_pages.get(&page) else {
+                return Nx2ListRead::Unknown;
+            };
+            if entry.draw_written {
+                // EDEN_NX2_CMDPAGE_DRAIN=1: drain and flush for every list on such pages.
+                static ALWAYS_DRAIN: OnceLock<bool> = OnceLock::new();
+                if *ALWAYS_DRAIN
+                    .get_or_init(|| std::env::var_os("EDEN_NX2_CMDPAGE_DRAIN").is_some())
+                {
+                    return Nx2ListRead::Unknown;
+                }
+                if !past_sync {
+                    return Nx2ListRead::NeedsSync;
+                }
+            }
+            // Pages the CPU writes the lists of (GPU-written once, long before) stay synced.
+            if entry.synced_writes == entry.writes {
+                return Nx2ListRead::Synced;
+            }
+            let is_current = entry.copy_writes == entry.writes
+                && offset >= u64::from(entry.copy_begin)
+                && end <= u64::from(entry.copy_end);
+            let Some(copy) = entry.copy.as_ref().filter(|_| is_current) else {
+                return Nx2ListRead::Unknown;
+            };
+            // The lists after the first of a batch find the copy done: read it at once.
+            if runtime.is_free(entry.copy_tick) {
+                out.copy_from_slice(&copy.mapped_span()[offset as usize..end as usize]);
+                return Nx2ListRead::Copied;
+            }
+            if let Some(pending_tick) = pending_tick {
+                *pending_tick = entry.copy_tick;
+                return Nx2ListRead::Pending;
+            }
+            (entry.copy_tick, entry.copy_writes)
+        };
+        // Submitted with the work that wrote the page (nx2_copy_list_pages's caller flushes).
+        runtime.wait_submitted_tick(wait_tick);
+        let list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = list_pages.get(&page) else {
             return Nx2ListRead::Unknown;
         };
-        if entry.draw_written {
-            // EDEN_NX2_CMDPAGE_DRAIN=1: drain and flush for every list on such pages.
-            static ALWAYS_DRAIN: OnceLock<bool> = OnceLock::new();
-            if *ALWAYS_DRAIN.get_or_init(|| std::env::var_os("EDEN_NX2_CMDPAGE_DRAIN").is_some()) {
-                return Nx2ListRead::Unknown;
-            }
-            if !past_sync {
-                return Nx2ListRead::NeedsSync;
-            }
-            // Past the sync the back noted every write the list can see: a copy made after the last
-            // of them holds the page, without a flush and Scheduler::Finish.
-        }
-        // Pages the CPU writes the lists of (GPU-written once, long before) stay synced.
-        if entry.synced_writes == entry.writes {
-            return Nx2ListRead::Synced;
-        }
         let is_current = entry.copy_writes == entry.writes
+            && entry.copy_tick == wait_tick
+            && entry.copy_writes == wait_writes
             && offset >= u64::from(entry.copy_begin)
             && end <= u64::from(entry.copy_end);
         let Some(copy) = entry.copy.as_ref().filter(|_| is_current) else {
             return Nx2ListRead::Unknown;
         };
-        // The lists after the first of a batch find the copy done: read it at once.
-        if !runtime.is_free(entry.copy_tick) {
-            if let Some(pending_tick) = pending_tick {
-                *pending_tick = entry.copy_tick;
-                return Nx2ListRead::Pending;
-            }
-            // Submitted with the work that wrote the page (nx2_copy_list_pages's caller flushes).
-            // Nothing can write the page during the wait, so the copy stays current.
-            runtime.wait_submitted_tick(entry.copy_tick);
-        }
         out.copy_from_slice(&copy.mapped_span()[offset as usize..end as usize]);
         Nx2ListRead::Copied
     }
@@ -4200,7 +4442,9 @@ impl BufferCache {
     /// The bytes that the current copy of a page has, once the host GPU made it, and where in the
     /// page they begin.
     pub fn nx2_list_page_copy(&self, runtime: &Runtime<'_>, page: DAddr) -> Option<(u32, Vec<u8>)> {
-        let entry = self.nx2_list_pages.get(&page)?;
+        let list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = list_pages.get(&page)?;
         let copy = entry.copy.as_ref()?;
         if entry.copy_writes != entry.writes
             || entry.synced_writes == entry.writes
@@ -4214,7 +4458,9 @@ impl BufferCache {
 
     /// The front flushed the page: guest memory holds it.
     pub fn nx2_note_list_synced(&mut self, page: DAddr) {
-        let entry = self.nx2_list_pages.entry(page).or_default();
+        let mut list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = list_pages.entry(page).or_default();
         entry.synced_writes = entry.writes;
         nx2::nx2_set_command_list_page_synced(page, true);
     }
@@ -4224,15 +4470,21 @@ impl BufferCache {
         let mut ranges: Vec<(DAddr, u64)> =
             pages.iter().map(|page| (*page, LIST_PAGE_SIZE)).collect();
         let mut drawn = Vec::new();
-        for (page, entry) in &self.nx2_list_pages {
-            if entry.draw_written && entry.synced_writes != entry.writes {
-                ranges.push((*page, LIST_PAGE_SIZE));
-                drawn.push((*page, entry.writes));
+        {
+            let list_pages =
+                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (page, entry) in list_pages.iter() {
+                if entry.draw_written && entry.synced_writes != entry.writes {
+                    ranges.push((*page, LIST_PAGE_SIZE));
+                    drawn.push((*page, entry.writes));
+                }
             }
         }
         self.download_ranges_memory(runtime, &ranges);
+        let mut list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (page, writes) in drawn {
-            if let Some(entry) = self.nx2_list_pages.get_mut(&page)
+            if let Some(entry) = list_pages.get_mut(&page)
                 && entry.writes == writes
             {
                 entry.synced_writes = writes;
@@ -4246,10 +4498,12 @@ impl BufferCache {
         if size == 0 || !nx2::G_NX2_HAS_COMMAND_LIST_PAGES.load(Ordering::Relaxed) {
             return;
         }
+        let mut list_pages =
+            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
             let page = page << nx2::NX2_WRITTEN_PAGE_BITS;
             nx2::nx2_note_command_list_page_write(page);
-            if let Some(entry) = self.nx2_list_pages.get_mut(&page) {
+            if let Some(entry) = list_pages.get_mut(&page) {
                 let synced = entry.synced_writes == entry.writes;
                 entry.writes += 1;
                 if synced {

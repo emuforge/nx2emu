@@ -113,5 +113,6 @@ pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(game::Ga
 
 /// Does all that the desktop app does.
 pub fn main() -> std::process::ExitCode {
+    nx2_core::configure_nvidia_shader_disk_cache();
     forge_app::standalone::main_with_paths(&EMULATOR, game::Game::open)
 }

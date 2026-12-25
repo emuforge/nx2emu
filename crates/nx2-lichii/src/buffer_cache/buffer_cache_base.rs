@@ -14,9 +14,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nx2_types::PAddr;
+
+use crate::renderer_vulkan::FastHashMap;
+use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 
 use super::compute_write_grid::ComputeLaunch;
 use super::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
@@ -576,6 +579,74 @@ pub struct PendingReport {
     pub rewritten: bool,
 }
 
+/// Command list page size (`1 << NX2_WRITTEN_PAGE_BITS`).
+pub const LIST_PAGE_SIZE: u64 = 1 << nx2::NX2_WRITTEN_PAGE_BITS;
+
+/// Thread-safe map of command-list page copies shared between `GPUBack` (`BufferCache`) and the
+/// front `graphics` thread (`CacheView::try_read_gpu_written_command_list`).
+pub(crate) type SharedListPages = Arc<Mutex<FastHashMap<DAddr, Nx2ListPage>>>;
+
+/// Reads a completed command-list page copy directly on the front thread without waking `GPUBack`,
+/// matching Lichii `BufferCache::Nx2ReadListCopy`. Returns `None` only when a non-pending read
+/// must wait on `Scheduler` for an unsubmitted/in-flight copy.
+pub(crate) fn try_read_list_copy_direct(
+    pages: &SharedListPages,
+    master_semaphore: &MasterSemaphore,
+    device_addr: DAddr,
+    out: &mut [u8],
+    past_sync: bool,
+    pending_tick: Option<&mut u64>,
+) -> Option<Nx2ListRead> {
+    let page = device_addr & !(LIST_PAGE_SIZE - 1);
+    let offset = device_addr - page;
+    let end = offset + out.len() as u64;
+    if end > LIST_PAGE_SIZE {
+        return Some(Nx2ListRead::Unknown);
+    }
+    let map = pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(entry) = map.get(&page) else {
+        return Some(Nx2ListRead::Unknown);
+    };
+    if entry.draw_written {
+        static ALWAYS_DRAIN: OnceLock<bool> = OnceLock::new();
+        if *ALWAYS_DRAIN.get_or_init(|| std::env::var_os("EDEN_NX2_CMDPAGE_DRAIN").is_some()) {
+            return Some(Nx2ListRead::Unknown);
+        }
+        if !past_sync {
+            return Some(Nx2ListRead::NeedsSync);
+        }
+    }
+    if entry.synced_writes == entry.writes {
+        return Some(Nx2ListRead::Synced);
+    }
+    let is_current = entry.copy_writes == entry.writes
+        && offset >= u64::from(entry.copy_begin)
+        && end <= u64::from(entry.copy_end);
+    let Some(copy) = entry.copy.as_ref().filter(|_| is_current) else {
+        return Some(Nx2ListRead::Unknown);
+    };
+    if !master_semaphore.is_free(entry.copy_tick) {
+        if let Some(pending_tick) = pending_tick {
+            *pending_tick = entry.copy_tick;
+            return Some(Nx2ListRead::Pending);
+        }
+        master_semaphore.refresh();
+        if !master_semaphore.is_free(entry.copy_tick) {
+            return None;
+        }
+    }
+    out.copy_from_slice(&copy.mapped_span()[offset as usize..end as usize]);
+    Some(Nx2ListRead::Copied)
+}
+
+impl BufferCache {
+    /// Shared handle to `nx2_list_pages` for lock-free front-thread list reads.
+    #[must_use]
+    pub(crate) fn shared_list_pages(&self) -> SharedListPages {
+        Arc::clone(&self.nx2_list_pages)
+    }
+}
+
 /// A command list page (Nx2CopyListPages): the GPU writes noted to it and the last copy.
 pub struct Nx2ListPage {
     /// GPU writes noted to the page
@@ -777,7 +848,7 @@ pub struct BufferCache {
     pub(super) shader_read_pages: FastPageBitmap,
     pub(super) tmp_buffer: ScratchBuffer<u8>,
 
-    pub(super) nx2_list_pages: HashMap<DAddr, Nx2ListPage>,
+    pub(super) nx2_list_pages: SharedListPages,
     /// Copies replaced while the GPU may still write them: freed once it is past their tick.
     pub(super) nx2_retired_list_copies: Vec<(u64, StagingBufferRef)>,
     pub(super) nx2_list_copy_requests: Vec<(BufferId, DAddr)>,
@@ -1793,7 +1864,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         page_table: vec![BufferId::default(); PAGE_TABLE_SIZE].into_boxed_slice(),
         shader_read_pages: FastPageBitmap::new(),
         tmp_buffer: ScratchBuffer::new(0),
-        nx2_list_pages: HashMap::new(),
+        nx2_list_pages: Arc::new(Mutex::new(FastHashMap::default())),
         nx2_retired_list_copies: Vec::new(),
         nx2_list_copy_requests: Vec::new(),
         nx2_collect_list_copies: false,

@@ -115,6 +115,14 @@ fn swizzle_impl<const TO_LINEAR: bool, const BYTES_PER_PIXEL: u32>(
         // their offsets in a GOB come from a table instead of being computed one by one.
         let unit_offsets = gob_unit_offsets(native_tiling);
         let gobs_wide = div_ceil(width, 4);
+        let total_linear =
+            (depth as usize).saturating_mul(height as usize).saturating_mul(pitch as usize);
+        let total_swizzled = (depth as usize)
+            .saturating_sub(1)
+            .checked_shr(block_depth)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .saturating_mul(slice_size as usize);
         if TO_LINEAR {
             // Swizzling, the writes go to the block linear side: walk it GOB by GOB, in address
             // order, so each 512-byte GOB is filled whole from 8 rows of 64 linear bytes. Row by
@@ -122,6 +130,10 @@ fn swizzle_impl<const TO_LINEAR: bool, const BYTES_PER_PIXEL: u32>(
             // (Unswizzling keeps the row order, which writes the linear side in order.)
             let gobs_high = div_ceil_log2(height, GOB_SIZE_Y_SHIFT);
             let block_gobs = 1u32 << block_height;
+            let fast_unchecked =
+                total_linear <= input.len() && total_swizzled <= output.len() && width > 0;
+            let out_ptr = output.as_mut_ptr();
+            let in_ptr = input.as_ptr();
             for slice in 0..depth {
                 let offset_z = (slice >> block_depth) * slice_size
                     + ((slice & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
@@ -132,6 +144,49 @@ fn swizzle_impl<const TO_LINEAR: bool, const BYTES_PER_PIXEL: u32>(
                     for gob_x in 0..gobs_wide {
                         let units = (width - gob_x * 4).min(4);
                         let mut gob_offset = offset_z + block_y * block_size + (gob_x << x_shift);
+                        if fast_unchecked && units == 4 {
+                            for gob_y in 0..gob_rows {
+                                let first_line = (block_y * block_gobs + gob_y) * GOB_SIZE_Y;
+                                let lines = GOB_SIZE_Y.min(height - first_line);
+                                for row in 0..lines {
+                                    let r = row as usize * 4;
+                                    let src =
+                                        (slice_linear + (first_line + row) * pitch + gob_x * 64)
+                                            as usize;
+                                    let d0 = (gob_offset + unit_offsets[r]) as usize;
+                                    let d1 = (gob_offset + unit_offsets[r + 1]) as usize;
+                                    let d2 = (gob_offset + unit_offsets[r + 2]) as usize;
+                                    let d3 = (gob_offset + unit_offsets[r + 3]) as usize;
+                                    // SAFETY: `total_linear <= input.len()` and
+                                    // `total_swizzled <= output.len()` were checked above, and
+                                    // every unit offset lies within its 512-byte GOB.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            in_ptr.add(src),
+                                            out_ptr.add(d0),
+                                            16,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            in_ptr.add(src + 16),
+                                            out_ptr.add(d1),
+                                            16,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            in_ptr.add(src + 32),
+                                            out_ptr.add(d2),
+                                            16,
+                                        );
+                                        std::ptr::copy_nonoverlapping(
+                                            in_ptr.add(src + 48),
+                                            out_ptr.add(d3),
+                                            16,
+                                        );
+                                    }
+                                }
+                                gob_offset += GOB_SIZE;
+                            }
+                            continue;
+                        }
                         for gob_y in 0..gob_rows {
                             let first_line = (block_y * block_gobs + gob_y) * GOB_SIZE_Y;
                             let lines = GOB_SIZE_Y.min(height - first_line);
@@ -156,6 +211,10 @@ fn swizzle_impl<const TO_LINEAR: bool, const BYTES_PER_PIXEL: u32>(
             }
             return;
         }
+        let fast_unchecked =
+            total_linear <= output.len() && total_swizzled <= input.len() && width > 0;
+        let out_ptr = output.as_mut_ptr();
+        let in_ptr = input.as_ptr();
         for slice in 0..depth {
             let offset_z = (slice >> block_depth) * slice_size
                 + ((slice & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
@@ -163,8 +222,58 @@ fn swizzle_impl<const TO_LINEAR: bool, const BYTES_PER_PIXEL: u32>(
                 let block_y = line >> GOB_SIZE_Y_SHIFT;
                 let offset_y = (block_y >> block_height) * block_size
                     + ((block_y & block_height_mask) << GOB_SIZE_SHIFT);
-                let row_offsets = &unit_offsets[(line & (GOB_SIZE_Y - 1)) as usize * 4..][..4];
+                let r = (line & (GOB_SIZE_Y - 1)) as usize * 4;
+                let row_offsets = &unit_offsets[r..r + 4];
                 let row_linear = slice * pitch * height + line * pitch;
+                if fast_unchecked {
+                    let full_gobs = width >> 2;
+                    let base_y = offset_z + offset_y;
+                    let (o0, o1, o2, o3) =
+                        (row_offsets[0], row_offsets[1], row_offsets[2], row_offsets[3]);
+                    for gob_x in 0..full_gobs {
+                        let gob_offset = base_y + (gob_x << x_shift);
+                        let dst = (row_linear + gob_x * 64) as usize;
+                        // SAFETY: `total_linear <= output.len()` and
+                        // `total_swizzled <= input.len()` were checked above, and every unit
+                        // offset lies within its 512-byte GOB.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                in_ptr.add((gob_offset + o0) as usize),
+                                out_ptr.add(dst),
+                                16,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                in_ptr.add((gob_offset + o1) as usize),
+                                out_ptr.add(dst + 16),
+                                16,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                in_ptr.add((gob_offset + o2) as usize),
+                                out_ptr.add(dst + 32),
+                                16,
+                            );
+                            std::ptr::copy_nonoverlapping(
+                                in_ptr.add((gob_offset + o3) as usize),
+                                out_ptr.add(dst + 48),
+                                16,
+                            );
+                        }
+                    }
+                    let tail_units = width & 3;
+                    if tail_units != 0 {
+                        let gob_offset = base_y + (full_gobs << x_shift);
+                        for unit in 0..tail_units {
+                            copy::<TO_LINEAR>(
+                                output,
+                                input,
+                                gob_offset + row_offsets[unit as usize],
+                                row_linear + (full_gobs * 4 + unit) * 16,
+                                16,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 for gob_x in 0..gobs_wide {
                     let gob_offset = offset_z + offset_y + (gob_x << x_shift);
                     let units = (width - gob_x * 4).min(4);

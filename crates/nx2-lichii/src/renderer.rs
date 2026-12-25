@@ -30,6 +30,9 @@ use nx2_gpu::{
 use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
+use crate::buffer_cache::buffer_cache_base::{
+    Nx2ListRead, SharedListPages, try_read_list_copy_direct,
+};
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::{
     nx2_command_list_page_writes, nx2_is_gpu_written, nx2_mark_command_list_page,
@@ -48,6 +51,7 @@ use crate::rasterizer_interface::{
 use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
 use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
+use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
 use crate::shader_cache::nx2_compute_writes;
 use crate::share::{Pictures, Shares, Side};
@@ -716,6 +720,8 @@ struct CacheView {
     images: Arc<ActivePageFilter>,
     reports: ActivePageFilter,
     slots: Option<Arc<ListSlotHolds>>,
+    list_pages: SharedListPages,
+    master_semaphore: Weak<MasterSemaphore>,
 }
 
 impl View for CacheView {
@@ -758,6 +764,31 @@ impl View for CacheView {
         let begin = addr.saturating_sub(15);
         self.reports.any(begin, addr + size - begin)
     }
+
+    fn try_read_gpu_written_command_list(
+        &self,
+        addr: DAddr,
+        out: &mut [u8],
+        past_sync: bool,
+        pending_tick: Option<&mut u64>,
+    ) -> Option<GpuWrittenList> {
+        let master_semaphore = self.master_semaphore.upgrade()?;
+        let read = try_read_list_copy_direct(
+            &self.list_pages,
+            &master_semaphore,
+            addr,
+            out,
+            past_sync,
+            pending_tick,
+        )?;
+        Some(match read {
+            Nx2ListRead::Copied => GpuWrittenList::Copied,
+            Nx2ListRead::Synced => GpuWrittenList::Synced,
+            Nx2ListRead::NeedsSync => GpuWrittenList::NeedsSync,
+            Nx2ListRead::Pending => GpuWrittenList::Pending,
+            Nx2ListRead::Unknown => GpuWrittenList::Unknown,
+        })
+    }
 }
 
 impl Renderer for VulkanRenderer {
@@ -772,6 +803,8 @@ impl Renderer for VulkanRenderer {
             images: rasterizer.texture_cache.gpu_modified_page_filter.clone(),
             reports: rasterizer.query_cache.active_page_filter.clone(),
             slots: has_slots.then(|| rasterizer.nx2_list_slot_holds()),
+            list_pages: rasterizer.buffer_cache.shared_list_pages(),
+            master_semaphore: Arc::downgrade(rasterizer.scheduler.get_master_semaphore()),
         }))
     }
 
@@ -1274,7 +1307,15 @@ impl Renderer for VulkanRenderer {
     }
 
     fn accelerate_conditional_rendering(&mut self, state: &mut dyn EngineState) -> bool {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
+            if let Some(result) =
+                inner.renderer.rasterizer.try_unlend_conditional_rendering(channel)
+            {
+                return result;
+            }
+            inner.renderer.rasterizer.drain_render_follower();
+            inner.renderer.rasterizer.sync_bound_render_view(channel.maxwell3d);
+            inner.renderer.rasterizer.note_cpu_writes();
             inner.renderer.rasterizer.accelerate_conditional_rendering(channel)
         })
     }

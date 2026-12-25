@@ -9,9 +9,10 @@
 //! class has references to. All calls to the scheduler, the arena and the staging pool go through
 //! the small functions at the start of `Runtime`.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ash::vk;
@@ -23,6 +24,11 @@ use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2_async_readback::T_READING;
 use crate::buffer_cache::nx2_owed_words::OwedReader;
 use crate::buffer_cache::texel_view_cache::{BoundView, TexelViewCache};
+use crate::buffer_cache::uniform_stream_reuse::{
+    DIRECT_BINDS, DIRECT_BINDS_MAX, DeferredStreamUniform, MAX_BYTES as REUSE_MAX_BYTES,
+    MISS_STREAK, NUM_SLOTS as REUSE_NUM_SLOTS, NUM_STAGES as REUSE_NUM_STAGES, UniformStreamReuse,
+    slot_size_compatible, uniform_stream_reuse_enabled,
+};
 use crate::buffer_cache::usage_tracker::UsageTracker;
 use crate::cache_types::DAddr;
 use crate::common::slot_vector::SlotVector;
@@ -32,13 +38,14 @@ use crate::renderer_vulkan::nx2_list_slots::{self, Nx2ListSlots};
 use crate::renderer_vulkan::vk_buffer_arena::{Barrier, BufferArena, CopyMode};
 use crate::renderer_vulkan::vk_compute_pass::{QuadIndexedPass, Uint8Pass, VertexRepackPass};
 use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
-use crate::renderer_vulkan::vk_master_semaphore::WaitSource;
+use crate::renderer_vulkan::vk_master_semaphore::{MasterSemaphore, WaitSource};
 use crate::renderer_vulkan::vk_multi_range_buffer::{MultiRangeBufferCache, MultiRangeSource};
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::{StagingBufferPool, StagingBufferRef};
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::renderer_vulkan::vk_update_descriptor::{
-    ComputePassDescriptorQueue, GuestDescriptorQueue,
+    BindlessEntry, ComputePassDescriptorQueue, DescriptorAddress, DescriptorUpdateEntry,
+    GuestDescriptorQueue,
 };
 use crate::surface::PixelFormat;
 use crate::texture_cache::types::BufferCopy;
@@ -837,14 +844,474 @@ struct RetiredSparseSource {
 /// destroyed, so a view a draw still reads cannot be freed by a sweep that ran a tick early.
 const TEXEL_VIEW_TICKS_TO_DESTROY: usize = 8;
 
+/// Capacity of the zero-malloc SPSC inline snapshot ring (`RenderInlineRingBytes` in Lichii).
+pub const RENDER_INLINE_RING_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(RENDER_INLINE_RING_BYTES.is_power_of_two());
+
+struct RenderInlineRing {
+    buf: *mut u8,
+    freed: AtomicU64,
+}
+
+// SAFETY: `GPUBack` (`RenderInlineWriter`) and `GPURender` (`RenderUniformResolver`) access
+// strictly disjoint subranges synchronized via the `freed` atomic watermark and the SPSC packet
+// queue release/acquire barrier.
+unsafe impl Send for RenderInlineRing {}
+// SAFETY: as above.
+unsafe impl Sync for RenderInlineRing {}
+
+impl RenderInlineRing {
+    fn new() -> Self {
+        let layout = Layout::from_size_align(RENDER_INLINE_RING_BYTES, 64)
+            .expect("valid render inline ring layout");
+        // SAFETY: layout has non-zero size and power-of-two alignment 64.
+        let buf = unsafe { alloc_zeroed(layout) };
+        assert!(!buf.is_null(), "render inline ring allocation failed");
+        Self { buf, freed: AtomicU64::new(0) }
+    }
+}
+
+impl Drop for RenderInlineRing {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(RENDER_INLINE_RING_BYTES, 64)
+            .expect("valid render inline ring layout");
+        // SAFETY: `self.buf` was allocated with this exact layout and no references remain.
+        unsafe { dealloc(self.buf, layout) };
+    }
+}
+
+/// Producer half of the SPSC `RenderInlineRing`, owned exclusively by `GPUBack` inside
+/// `BufferCacheRuntime`.
+struct RenderInlineWriter {
+    ring: Arc<RenderInlineRing>,
+    write_pos: u64,
+    freed_cache: u64,
+}
+
+impl RenderInlineWriter {
+    fn new(ring: Arc<RenderInlineRing>) -> Self {
+        Self { ring, write_pos: 0, freed_cache: 0 }
+    }
+
+    #[inline]
+    fn alloc(&mut self, bytes: u32) -> Option<(&mut [u8], u32)> {
+        if bytes == 0 || bytes > 65536 {
+            return None;
+        }
+        let alloc = u64::from((bytes + 7) & !7);
+        let off = (self.write_pos as usize) & (RENDER_INLINE_RING_BYTES - 1);
+        let pad = if off + alloc as usize > RENDER_INLINE_RING_BYTES {
+            (RENDER_INLINE_RING_BYTES - off) as u64
+        } else {
+            0
+        };
+        let needed = pad + alloc;
+        if self.write_pos + needed - self.freed_cache > RENDER_INLINE_RING_BYTES as u64 {
+            self.freed_cache = self.ring.freed.load(Ordering::Acquire);
+            if self.write_pos + needed - self.freed_cache > RENDER_INLINE_RING_BYTES as u64 {
+                return None;
+            }
+        }
+        let res_off = if pad != 0 { 0u32 } else { off as u32 };
+        self.write_pos += needed;
+        // SAFETY: `res_off..res_off + bytes` lies within the 16 MiB ring and does not overlap any
+        // unread consumer range because `write_pos - freed <= RENDER_INLINE_RING_BYTES`.
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(self.ring.buf.add(res_off as usize), bytes as usize)
+        };
+        Some((slice, res_off))
+    }
+
+    #[inline]
+    const fn write_pos(&self) -> u64 {
+        self.write_pos
+    }
+}
+
+const RENDER_LARGE_UNIFORM_SLOTS: usize = 64;
+
+#[derive(Default)]
+struct RenderLargeUniformSlot {
+    device_addr: u64,
+    size: u32,
+    bound_size: u32,
+    tick: u64,
+    ref_: StreamUniformRef,
+    bytes: Vec<u8>,
+}
+
+/// Consumer half of `RenderInlineRing` plus `GPURender`'s dedicated lock-free uniform stream pool
+/// and per-channel `UniformStreamReuse` caches (`render_uniform_pool` in Lichii).
+///
+/// Owned exclusively by `GPURender` inside `RasterizerVulkan` so `GPURender` resolves deferred
+/// uniform binds and deferred handle cbuf slices without ever touching `BufferCacheRuntime`.
+pub struct RenderUniformResolver {
+    ring: Arc<RenderInlineRing>,
+    pool: StagingBufferPool,
+    master_semaphore: Arc<MasterSemaphore>,
+    reuse: Vec<Option<Box<UniformStreamReuse>>>,
+    large_slots: Box<[RenderLargeUniformSlot; RENDER_LARGE_UNIFORM_SLOTS]>,
+    large_scratch: Vec<u8>,
+}
+
+impl RenderUniformResolver {
+    fn new(
+        ring: Arc<RenderInlineRing>,
+        device: &Arc<Device>,
+        memory_allocator: &MemoryAllocator,
+        scheduler: &Scheduler,
+    ) -> Self {
+        Self {
+            ring,
+            pool: StagingBufferPool::new(device, memory_allocator, scheduler, None, 2),
+            master_semaphore: Arc::clone(scheduler.get_master_semaphore()),
+            reuse: Vec::new(),
+            large_slots: Box::new(std::array::from_fn(|_| RenderLargeUniformSlot::default())),
+            large_scratch: Vec::new(),
+        }
+    }
+
+    /// Reads an inline byte slice written by `GPUBack` for the currently executing `RenderSlot`.
+    #[inline]
+    #[must_use]
+    pub fn inline_slice(&self, offset: u32, len: u32) -> &[u8] {
+        let end = (offset as usize).saturating_add(len as usize);
+        debug_assert!(end <= RENDER_INLINE_RING_BYTES);
+        // SAFETY: `GPUBack` finished writing `offset..end` before publishing the packet and will
+        // not overwrite it until `release_inline` advances `ring.freed`.
+        unsafe { std::slice::from_raw_parts(self.ring.buf.add(offset as usize), len as usize) }
+    }
+
+    /// Advances the SPSC inline snapshot ring consumer watermark (`ReleaseRenderInline`).
+    #[inline]
+    pub fn release_inline(&self, end_pos: u64) {
+        if end_pos != 0 {
+            self.ring.freed.store(end_pos, Ordering::Release);
+        }
+    }
+
+    /// `BufferCacheRuntime::TickFrameRender`: ticks `GPURender`'s dedicated uniform staging pool.
+    pub fn tick_frame(&mut self, memory_allocator: &MemoryAllocator, scheduler: &Scheduler) {
+        self.pool.tick_frame(memory_allocator, scheduler);
+    }
+
+    /// `BufferCacheRuntime::ExtendRenderUniformsTick`: extends lifetimes when a scheduler flush
+    /// happened between deferred uniform resolution and draw/dispatch recording.
+    pub fn extend_tick(&mut self, from_tick: u64) {
+        self.pool.extend_tick(from_tick);
+    }
+
+    #[inline]
+    fn write_entry(
+        target: &mut DescriptorUpdateEntry,
+        ref_: &StreamUniformRef,
+        bound_size: u32,
+        use_descriptor_buffer: bool,
+        use_bindless_bda: bool,
+    ) {
+        if use_bindless_bda {
+            let row = if ref_.device_address == 0 {
+                [0, 0, 0, 1]
+            } else {
+                let address = ref_.device_address + u64::from(ref_.offset);
+                [address as u32, (address >> 32) as u32, bound_size, 0]
+            };
+            *target = DescriptorUpdateEntry {
+                bindless: BindlessEntry { row, view: vk::ImageView::null() },
+            };
+        } else if use_descriptor_buffer {
+            let (address, range) = if ref_.device_address == 0 {
+                (0, vk::WHOLE_SIZE)
+            } else {
+                (ref_.device_address + u64::from(ref_.offset), u64::from(bound_size))
+            };
+            *target = DescriptorUpdateEntry {
+                address: DescriptorAddress { address, range, format: vk::Format::UNDEFINED },
+            };
+        } else {
+            *target = DescriptorUpdateEntry {
+                buffer: vk::DescriptorBufferInfo {
+                    buffer: ref_.buffer,
+                    offset: u64::from(ref_.offset),
+                    range: u64::from(bound_size),
+                },
+            };
+        }
+    }
+
+    #[inline]
+    fn is_ref_alive(
+        pool: &StagingBufferPool,
+        master_semaphore: &MasterSemaphore,
+        ref_: &StreamUniformRef,
+        slot_tick: u64,
+    ) -> bool {
+        (ref_.stream_epoch0 != 0
+            && pool.is_stream_range_reusable(
+                u64::from(ref_.offset),
+                ref_.alloc_size as usize,
+                ref_.stream_epoch0,
+                ref_.stream_epoch1,
+            ))
+            || slot_tick == master_semaphore.current_tick()
+    }
+
+    #[inline]
+    fn alloc_and_write<'a>(
+        pool: &'a mut StagingBufferPool,
+        memory_allocator: &MemoryAllocator,
+        target: &mut DescriptorUpdateEntry,
+        bound_size: u32,
+        use_descriptor_buffer: bool,
+        use_bindless_bda: bool,
+    ) -> (StreamUniformRef, &'a mut [u8]) {
+        let mut staging =
+            pool.request_direct(memory_allocator, bound_size as usize, MemoryUsage::Upload, false);
+        let ref_ = StreamUniformRef {
+            buffer: staging.buffer,
+            device_address: staging.device_address,
+            offset: staging.offset as u32,
+            alloc_size: bound_size,
+            stream_epoch0: staging.stream_epoch0,
+            stream_epoch1: staging.stream_epoch1,
+        };
+        Self::write_entry(target, &ref_, bound_size, use_descriptor_buffer, use_bindless_bda);
+        let span = staging.mapped_span_mut();
+        // SAFETY: mapped staging memory outlives the borrow of `pool` and is exclusively owned
+        // for this allocation until the GPU completes its tick.
+        let out = unsafe { std::slice::from_raw_parts_mut(span.as_mut_ptr(), bound_size as usize) };
+        (ref_, out)
+    }
+
+    #[inline]
+    fn rebind_ref(
+        pool: &mut StagingBufferPool,
+        target: &mut DescriptorUpdateEntry,
+        ref_: &StreamUniformRef,
+        bound_size: u32,
+        use_descriptor_buffer: bool,
+        use_bindless_bda: bool,
+    ) {
+        if ref_.stream_epoch0 != 0 {
+            pool.touch_stream_range_direct(u64::from(ref_.offset), ref_.alloc_size as usize);
+        }
+        Self::write_entry(target, ref_, bound_size, use_descriptor_buffer, use_bindless_bda);
+    }
+
+    /// `BufferCacheRuntime::ResolveDeferredUniforms`: resolves deferred small uniform binds on
+    /// `GPURender`, writing descriptors directly into `entries`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn resolve_deferred_uniforms(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        channel_id: usize,
+        uniforms: &[DeferredStreamUniform],
+        entries: &mut [DescriptorUpdateEntry],
+        use_descriptor_buffer: bool,
+        use_bindless_bda: bool,
+        device_memory: &MaxwellDeviceMemoryManager,
+    ) {
+        if uniforms.is_empty() {
+            return;
+        }
+        if !uniform_stream_reuse_enabled() {
+            let pool = &mut self.pool;
+            let ring = &self.ring;
+            for u in uniforms {
+                let target = &mut entries[u.entry_index as usize];
+                let (_, span) = Self::alloc_and_write(
+                    pool,
+                    memory_allocator,
+                    target,
+                    u.bound_size,
+                    use_descriptor_buffer,
+                    use_bindless_bda,
+                );
+                let bytes = u.size as usize;
+                if (u.device_addr >> 63) != 0 {
+                    let off = (u.device_addr & 0x7FFF_FFFF) as u32;
+                    // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
+                    let src =
+                        unsafe { std::slice::from_raw_parts(ring.buf.add(off as usize), bytes) };
+                    span[..bytes].copy_from_slice(src);
+                } else {
+                    device_memory.read_block_unsafe(u.device_addr, &mut span[..bytes]);
+                }
+                if u.bound_size > u.size {
+                    span[bytes..].fill(0);
+                }
+            }
+            return;
+        }
+        if self.reuse.len() <= channel_id {
+            self.reuse.resize_with(channel_id + 1, || None);
+        }
+        let reuse =
+            self.reuse[channel_id].get_or_insert_with(|| Box::new(UniformStreamReuse::default()));
+        let pool = &mut self.pool;
+        let master = &self.master_semaphore;
+        let ring = &self.ring;
+        let large_slots = &mut self.large_slots;
+        let large_scratch = &mut self.large_scratch;
+
+        for u in uniforms {
+            let target = &mut entries[u.entry_index as usize];
+            let bytes = u.size as usize;
+            let bound_size = u.bound_size;
+            let is_inline = (u.device_addr >> 63) != 0;
+            if is_inline {
+                let off = (u.device_addr & 0x7FFF_FFFF) as u32;
+                // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
+                let src = unsafe { std::slice::from_raw_parts(ring.buf.add(off as usize), bytes) };
+                if u.size > REUSE_MAX_BYTES
+                    || (u.stage as usize) >= REUSE_NUM_STAGES
+                    || (u.slot as usize) >= REUSE_NUM_SLOTS
+                {
+                    let (_, span) = Self::alloc_and_write(
+                        pool,
+                        memory_allocator,
+                        target,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    span[..bytes].copy_from_slice(src);
+                    if bound_size > u.size {
+                        span[bytes..].fill(0);
+                    }
+                    continue;
+                }
+                let slot = &mut reuse.slots[u.stage as usize][u.slot as usize];
+                if slot.direct > 0 {
+                    slot.direct -= 1;
+                    let (ref_, span) = Self::alloc_and_write(
+                        pool,
+                        memory_allocator,
+                        target,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    span[..bytes].copy_from_slice(src);
+                    if bound_size > u.size {
+                        span[bytes..].fill(0);
+                    }
+                    if slot.direct == 0 {
+                        slot.bytes[..bytes].copy_from_slice(src);
+                        slot.ref_ = ref_;
+                        slot.tick = master.current_tick();
+                        slot.device_addr = u.device_addr;
+                        slot.size = u.size;
+                        slot.bound_size = bound_size;
+                    }
+                    continue;
+                }
+                if slot_size_compatible(slot, u.size, bound_size)
+                    && Self::is_ref_alive(pool, master, &slot.ref_, slot.tick)
+                    && slot.bytes[..bytes] == *src
+                {
+                    slot.misses = 0;
+                    slot.direct_cap = DIRECT_BINDS;
+                    Self::rebind_ref(
+                        pool,
+                        target,
+                        &slot.ref_,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    continue;
+                }
+                let (ref_, span) = Self::alloc_and_write(
+                    pool,
+                    memory_allocator,
+                    target,
+                    bound_size,
+                    use_descriptor_buffer,
+                    use_bindless_bda,
+                );
+                span[..bytes].copy_from_slice(src);
+                if bound_size > u.size {
+                    span[bytes..].fill(0);
+                }
+                slot.misses += 1;
+                if slot.misses >= MISS_STREAK {
+                    slot.direct = slot.direct_cap;
+                    slot.direct_cap = (slot.direct_cap * 2).min(DIRECT_BINDS_MAX);
+                    slot.misses = 0;
+                    slot.size = 0;
+                    slot.bound_size = 0;
+                } else {
+                    slot.bytes[..bytes].copy_from_slice(src);
+                    slot.ref_ = ref_;
+                    slot.tick = master.current_tick();
+                    slot.device_addr = u.device_addr;
+                    slot.size = u.size;
+                    slot.bound_size = bound_size;
+                }
+                continue;
+            }
+            // Non-inline fallback (large or guest-address deferred uniform).
+            if large_scratch.len() < bytes {
+                large_scratch.resize(bytes, 0);
+            }
+            device_memory.read_block_unsafe(u.device_addr, &mut large_scratch[..bytes]);
+            let lidx = (((u.device_addr >> 10) ^ (u.device_addr >> 16)) as usize)
+                & (RENDER_LARGE_UNIFORM_SLOTS - 1);
+            let lslot = &mut large_slots[lidx];
+            if lslot.device_addr == u.device_addr
+                && lslot.size == u.size
+                && lslot.bound_size >= bound_size
+                && Self::is_ref_alive(pool, master, &lslot.ref_, lslot.tick)
+                && lslot.bytes.len() >= bytes
+                && lslot.bytes[..bytes] == large_scratch[..bytes]
+            {
+                Self::rebind_ref(
+                    pool,
+                    target,
+                    &lslot.ref_,
+                    bound_size,
+                    use_descriptor_buffer,
+                    use_bindless_bda,
+                );
+                continue;
+            }
+            let (ref_, span) = Self::alloc_and_write(
+                pool,
+                memory_allocator,
+                target,
+                bound_size,
+                use_descriptor_buffer,
+                use_bindless_bda,
+            );
+            span[..bytes].copy_from_slice(&large_scratch[..bytes]);
+            if bound_size > u.size {
+                span[bytes..].fill(0);
+            }
+            lslot.bytes.clear();
+            lslot.bytes.extend_from_slice(&large_scratch[..bytes]);
+            lslot.ref_ = ref_;
+            lslot.tick = master.current_tick();
+            lslot.device_addr = u.device_addr;
+            lslot.size = u.size;
+            lslot.bound_size = bound_size;
+        }
+    }
+}
+
 pub struct BufferCacheRuntime {
     pub device: Arc<Device>,
-    master_semaphore: Arc<crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore>,
+    master_semaphore: Arc<MasterSemaphore>,
     uniform_buffer_alignment: u32,
     storage_buffer_alignment: u32,
     arena: BufferArena,
     /// The uploads' pool while the arena queues, whose memory is free by the arena's stamps.
     upload_pool: Option<StagingBufferPool>,
+    /// Producer half of the 16 MiB SPSC inline snapshot ring (`GPUBack` only).
+    render_inline: Option<RenderInlineWriter>,
+    /// Consumer half + `render_uniform_pool`, moved to `RasterizerVulkan` on startup for
+    /// exclusive `GPURender` ownership.
+    pending_render_resolver: Option<RenderUniformResolver>,
     quad_array_index_buffer: QuadIndexBuffer,
     quad_strip_index_buffer: QuadIndexBuffer,
     null_buffer: vkw::Buffer,
@@ -917,16 +1384,25 @@ impl BufferCacheRuntime {
                 compute_pass_descriptor_queue,
             )
         });
-        // Only the split's packets fill the C++'s `render_uniform_pool` and `render_inline_ring`.
         let upload_pool = scheduler.buffer_arena_enabled().then(|| {
             StagingBufferPool::new(device, memory_allocator, scheduler, arena.clock().cloned(), 2)
         });
+        let (render_inline, pending_render_resolver) = if scheduler.buffer_arena_enabled() {
+            let ring = Arc::new(RenderInlineRing::new());
+            let writer = RenderInlineWriter::new(Arc::clone(&ring));
+            let resolver = RenderUniformResolver::new(ring, device, memory_allocator, scheduler);
+            (Some(writer), Some(resolver))
+        } else {
+            (None, None)
+        };
         Self {
             master_semaphore: Arc::clone(scheduler.get_master_semaphore()),
             uniform_buffer_alignment: device.get_uniform_buffer_alignment() as u32,
             storage_buffer_alignment: device.get_storage_buffer_alignment() as u32,
             arena,
             upload_pool,
+            render_inline,
+            pending_render_resolver,
             quad_array_index_buffer: QuadIndexBuffer::new(QuadKind::Array),
             quad_strip_index_buffer: QuadIndexBuffer::new(QuadKind::Strip),
             null_buffer: vkw::Buffer::default(),
@@ -1005,6 +1481,31 @@ impl BufferCacheRuntime {
     #[must_use]
     pub const fn has_upload_pool(&self) -> bool {
         self.upload_pool.is_some()
+    }
+
+    /// Takes the `GPURender`-owned deferred uniform resolver once during `RasterizerVulkan::new`.
+    pub fn take_render_uniform_resolver(&mut self) -> Option<RenderUniformResolver> {
+        self.pending_render_resolver.take()
+    }
+
+    /// Whether `GPUBack` can defer clean small uniform binds into `RenderInlineRing`.
+    #[inline]
+    #[must_use]
+    pub const fn has_render_inline(&self) -> bool {
+        self.render_inline.is_some()
+    }
+
+    /// Bump-allocates `bytes` from the zero-malloc SPSC inline snapshot ring (`AllocRenderInline`).
+    #[inline]
+    pub fn alloc_render_inline(&mut self, bytes: u32) -> Option<(&mut [u8], u32)> {
+        self.render_inline.as_mut()?.alloc(bytes)
+    }
+
+    /// Current producer watermark of `RenderInlineRing` (`InlineRingWritePos`).
+    #[inline]
+    #[must_use]
+    pub fn inline_ring_write_pos(&self) -> u64 {
+        self.render_inline.as_ref().map_or(0, RenderInlineWriter::write_pos)
     }
 
     /// Read-only accessor for the null buffer's BDA (safe to read once initialized).
@@ -1926,6 +2427,12 @@ impl Runtime<'_> {
             &bindings.offsets,
             &bindings.sizes,
         );
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn reserve_deferred_uniform_entry(&mut self) -> u16 {
+        self.guest_descriptor_queue.reserve_deferred_entry()
     }
 
     pub fn bind_mapped_uniform_buffer(

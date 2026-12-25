@@ -10,11 +10,27 @@ use std::fs::File;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use bytemuck::{Pod, bytes_of, cast};
 
 use crate::types::{Atomic, Permission};
+
+/// Cached runtime check for AVX2 support (0 = unknown, 1 = no, 2 = yes).
+static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
+fn has_avx2() -> bool {
+    match AVX2_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let supported = is_x86_feature_detected!("avx2");
+            AVX2_STATE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+            supported
+        }
+    }
+}
 
 fn mmap(at: *mut u8, size: u64, protection: i32, flags: i32, file: i32, offset: u64) -> *mut u8 {
     // SAFETY: the callers pass MAP_FIXED only for addresses inside a range that they have reserved. Any other mapping is
@@ -121,12 +137,14 @@ impl Shared {
         }
     }
 
+    #[inline]
     pub fn copy_out(&self, offset: u64, out: &mut [u8]) {
         let at = self.at(offset, out.len());
         // SAFETY: `at` has as many bytes as `out`.
         unsafe { copy_out(at, out) }
     }
 
+    #[inline]
     pub fn copy_in(&self, offset: u64, data: &[u8]) {
         let at = self.at(offset, data.len());
         // SAFETY: `at` has as many bytes as `data`.
@@ -134,21 +152,11 @@ impl Shared {
     }
 
     /// Whether these bytes are there.
+    #[inline]
     pub fn matches(&self, offset: u64, data: &[u8]) -> bool {
         let at = self.at(offset, data.len());
-        let (words, rest) = data.as_chunks::<8>();
-        let mut done = 0;
-        for word in words {
-            // SAFETY: `at` has as many bytes as `data`.
-            if unsafe { load_word(at.add(done)) } != u64::from_ne_bytes(*word) {
-                return false;
-            }
-            done += 8;
-        }
-        let mut last = [0; 8];
-        // SAFETY: as above, and `last` has room for the less than eight bytes that are left.
-        unsafe { copy_part(at.add(done), last.as_mut_ptr(), rest.len()) };
-        last[..rest.len()] == *rest
+        // SAFETY: `at` has as many bytes as `data`.
+        unsafe { matches_guest(at, data) }
     }
 
     pub fn fill(&self, offset: u64, size: u64, byte: u8) {
@@ -312,14 +320,423 @@ unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
     }
 }
 
+/// Compares up to 15 bytes between guest memory at `at` and host bytes at `data`.
+///
+/// # Safety
+/// `count < 16` and `count` bytes can be read at `at` and `data`.
+#[inline(always)]
+unsafe fn matches_small(mut at: *const u8, mut data: *const u8, mut count: usize) -> bool {
+    if count >= 8 {
+        // SAFETY: `count >= 8`, so 8 bytes are readable at `at`.
+        let g = unsafe { load_word(at) };
+        // SAFETY: `count >= 8`, so 8 bytes are readable at `data`.
+        let h = unsafe { data.cast::<u64>().read_unaligned() };
+        if g != h {
+            return false;
+        }
+        // SAFETY: advancing by 8 stays within `count`.
+        unsafe {
+            at = at.add(8);
+            data = data.add(8);
+        }
+        count -= 8;
+    }
+    if count == 0 {
+        return true;
+    }
+    let mut tmp = [0u8; 8];
+    // SAFETY: `count < 8`, so `tmp` has room and `at` has `count` bytes.
+    unsafe { copy_part(at, tmp.as_mut_ptr(), count) };
+    // SAFETY: `data` has `count` readable host bytes.
+    let rhs = unsafe { std::slice::from_raw_parts(data, count) };
+    tmp[..count] == *rhs
+}
+
+/// Compares `rem` bytes starting at 16-byte-aligned guest pointer `g` using AVX2.
+///
+/// # Safety
+/// `g` is 16-byte aligned in guest memory, `rem` bytes are readable at `g` and `h`, and the CPU
+/// supports AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn matches_aligned_avx2(mut g: *const u8, mut h: *const u8, mut rem: usize) -> bool {
+    if (g as usize) & 16 != 0 && rem >= 16 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vmovdqu {b}, [{h}]",
+                "vpcmpeqb {a}, {a}, {b}",
+                "vpmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(16);
+            h = h.add(16);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 16;
+    }
+    while rem >= 64 {
+        let mask: u32;
+        // SAFETY: `g` is 32-byte aligned in guest memory and `rem >= 64`. Aligned 32-byte AVX2
+        // loads preserve 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vmovdqu {c}, [{h}]",
+                "vpcmpeqb {a}, {a}, {c}",
+                "vmovdqa {b}, [{g} + 32]",
+                "vmovdqu {d}, [{h} + 32]",
+                "vpcmpeqb {b}, {b}, {d}",
+                "vpand {a}, {a}, {b}",
+                "vpmovmskb {mask:e}, {a}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(64);
+            h = h.add(64);
+        }
+        if mask != u32::MAX {
+            return false;
+        }
+        rem -= 64;
+    }
+    if rem >= 32 {
+        let mask: u32;
+        // SAFETY: `g` is 32-byte aligned and `rem >= 32`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vmovdqu {b}, [{h}]",
+                "vpcmpeqb {a}, {a}, {b}",
+                "vpmovmskb {mask:e}, {a}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(32);
+            h = h.add(32);
+        }
+        if mask != u32::MAX {
+            return false;
+        }
+        rem -= 32;
+    }
+    if rem >= 16 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vmovdqu {b}, [{h}]",
+                "vpcmpeqb {a}, {a}, {b}",
+                "vpmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(16);
+            h = h.add(16);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 16;
+    }
+    // SAFETY: `rem < 16` bytes remain readable at `g` and `h`.
+    unsafe { matches_small(g, h, rem) }
+}
+
+/// Compares `data` against guest memory at `at` using SIMD loads from guest memory.
+///
+/// # Safety
+/// `at` has as many bytes of guest memory as `data`.
+#[inline]
+unsafe fn matches_guest(at: *const u8, data: &[u8]) -> bool {
+    let len = data.len();
+    if len == 0 {
+        return true;
+    }
+    let h_base = data.as_ptr();
+    if len >= 8 {
+        // Fast first-word reject before aligning for SIMD.
+        // SAFETY: `len >= 8`, so 8 bytes are readable at `at`.
+        let g0 = unsafe { load_word(at) };
+        // SAFETY: `len >= 8`, so 8 bytes are readable at `h_base`.
+        let h0 = unsafe { h_base.cast::<u64>().read_unaligned() };
+        if g0 != h0 {
+            return false;
+        }
+        if len == 8 {
+            return true;
+        }
+    }
+    if len < 16 {
+        // SAFETY: `len < 16` bytes are readable at `at` and `h_base`.
+        return unsafe { matches_small(at, h_base, len) };
+    }
+    let head = (at as usize).wrapping_neg() & 15;
+    if head != 0 {
+        // SAFETY: `head < 16 <= len`.
+        if !unsafe { matches_small(at, h_base, head) } {
+            return false;
+        }
+    }
+    // SAFETY: `head <= len`, and `g` is now 16-byte aligned.
+    let mut g = unsafe { at.add(head) };
+    // SAFETY: `head <= len`, so `h` stays within `data`.
+    let mut h = unsafe { h_base.add(head) };
+    let mut rem = len - head;
+    if rem >= 128 && has_avx2() {
+        // SAFETY: `g` is 16-byte aligned, `rem` bytes are valid, and AVX2 is supported.
+        return unsafe { matches_aligned_avx2(g, h, rem) };
+    }
+    while rem >= 64 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned in guest memory and `rem >= 64`. Aligned 16-byte SSE2
+        // loads preserve 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "movdqa {a}, [{g}]",
+                "movdqu {e}, [{h}]",
+                "pcmpeqb {a}, {e}",
+                "movdqa {b}, [{g} + 16]",
+                "movdqu {f}, [{h} + 16]",
+                "pcmpeqb {b}, {f}",
+                "pand {a}, {b}",
+                "movdqa {c}, [{g} + 32]",
+                "movdqu {k}, [{h} + 32]",
+                "pcmpeqb {c}, {k}",
+                "pand {a}, {c}",
+                "movdqa {d}, [{g} + 48]",
+                "movdqu {m}, [{h} + 48]",
+                "pcmpeqb {d}, {m}",
+                "pand {a}, {d}",
+                "pmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+                c = out(xmm_reg) _,
+                d = out(xmm_reg) _,
+                e = out(xmm_reg) _,
+                f = out(xmm_reg) _,
+                k = out(xmm_reg) _,
+                m = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(64);
+            h = h.add(64);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 64;
+    }
+    while rem >= 16 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "movdqa {a}, [{g}]",
+                "movdqu {b}, [{h}]",
+                "pcmpeqb {a}, {b}",
+                "pmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                h = in(reg) h,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(16);
+            h = h.add(16);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 16;
+    }
+    // SAFETY: `rem < 16` bytes remain readable at `g` and `h`.
+    unsafe { matches_small(g, h, rem) }
+}
+
+/// # Safety
+/// `from` is 8-byte aligned in guest memory, `count` 8-byte words can be read at `from` and
+/// written at `to`, and the CPU supports AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn copy_words_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut count: usize) {
+    while ((from as usize) & 31) != 0 && count > 0 {
+        // SAFETY: `count > 0`, so at least 1 word is valid.
+        unsafe {
+            asm!(
+                "mov {v}, [{from}]",
+                "mov [{to}], {v}",
+                v = out(reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(8);
+            to = to.add(8);
+        }
+        count -= 1;
+    }
+    while count >= 16 {
+        // SAFETY: `from` is 32-byte aligned in guest memory; aligned 32-byte AVX2 loads preserve
+        // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{from}]",
+                "vmovdqa {b}, [{from} + 32]",
+                "vmovdqa {c}, [{from} + 64]",
+                "vmovdqa {d}, [{from} + 96]",
+                "vmovdqu [{to}], {a}",
+                "vmovdqu [{to} + 32], {b}",
+                "vmovdqu [{to} + 64], {c}",
+                "vmovdqu [{to} + 96], {d}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(128);
+            to = to.add(128);
+        }
+        count -= 16;
+    }
+    while count >= 4 {
+        // SAFETY: `from` is 32-byte aligned and `count >= 4` (32 bytes).
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{from}]",
+                "vmovdqu [{to}], {a}",
+                a = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        count -= 4;
+    }
+    for n in 0..count {
+        // SAFETY: the caller's.
+        unsafe {
+            asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// # Safety
+/// `to` is 8-byte aligned in guest memory, `count` 8-byte words can be read at `from` and
+/// written at `to`, and the CPU supports AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn copy_words_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut count: usize) {
+    while ((to as usize) & 31) != 0 && count > 0 {
+        // SAFETY: `count > 0`, so at least 1 word is valid.
+        unsafe {
+            asm!(
+                "mov {v}, [{from}]",
+                "mov [{to}], {v}",
+                v = out(reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(8);
+            to = to.add(8);
+        }
+        count -= 1;
+    }
+    while count >= 16 {
+        // SAFETY: `to` is 32-byte aligned in guest memory; aligned 32-byte AVX2 stores preserve
+        // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqu {a}, [{from}]",
+                "vmovdqu {b}, [{from} + 32]",
+                "vmovdqu {c}, [{from} + 64]",
+                "vmovdqu {d}, [{from} + 96]",
+                "vmovdqa [{to}], {a}",
+                "vmovdqa [{to} + 32], {b}",
+                "vmovdqa [{to} + 64], {c}",
+                "vmovdqa [{to} + 96], {d}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(128);
+            to = to.add(128);
+        }
+        count -= 16;
+    }
+    while count >= 4 {
+        // SAFETY: `to` is 32-byte aligned and `count >= 4` (32 bytes).
+        unsafe {
+            asm!(
+                "vmovdqu {a}, [{from}]",
+                "vmovdqa [{to}], {a}",
+                a = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        count -= 4;
+    }
+    for n in 0..count {
+        // SAFETY: the caller's.
+        unsafe {
+            asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
+        }
+    }
+}
+
 /// # Safety
 /// `from` is 8-byte aligned in guest memory and `count` 8-byte words can be read at `from` and
 /// written at `to`.
 #[inline(always)]
 unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
-    if count >= 8 {
+    if count >= 16 && has_avx2() {
+        // SAFETY: caller guarantees `from` is 8-byte aligned and `count` words are valid; AVX2 was
+        // just detected.
+        unsafe { copy_words_from_guest_avx2(from, to, count) };
+        return;
+    }
+    if count >= 2 {
         if (from as usize) & 8 != 0 {
-            // SAFETY: `count >= 8`, so at least 1 word is valid.
+            // SAFETY: `count >= 2`, so at least 1 word is valid.
             unsafe {
                 asm!(
                     "mov {v}, [{from}]",
@@ -360,31 +777,22 @@ unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count:
             }
             count -= 8;
         }
-    }
-    while count >= 4 {
-        // SAFETY: the caller's.
-        unsafe {
-            asm!(
-                "mov {a}, [{from}]",
-                "mov {b}, [{from} + 8]",
-                "mov {c}, [{from} + 16]",
-                "mov {d}, [{from} + 24]",
-                "mov [{to}], {a}",
-                "mov [{to} + 8], {b}",
-                "mov [{to} + 16], {c}",
-                "mov [{to} + 24], {d}",
-                a = out(reg) _,
-                b = out(reg) _,
-                c = out(reg) _,
-                d = out(reg) _,
-                from = in(reg) from,
-                to = in(reg) to,
-                options(nostack, preserves_flags)
-            );
-            from = from.add(32);
-            to = to.add(32);
+        while count >= 2 {
+            // SAFETY: `from` is 16-byte aligned and `count >= 2` (16 bytes).
+            unsafe {
+                asm!(
+                    "movdqa {a}, [{from}]",
+                    "movdqu [{to}], {a}",
+                    a = out(xmm_reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(16);
+                to = to.add(16);
+            }
+            count -= 2;
         }
-        count -= 4;
     }
     for n in 0..count {
         // SAFETY: the caller's.
@@ -399,9 +807,15 @@ unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count:
 /// written at `to`.
 #[inline(always)]
 unsafe fn copy_words_to_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
-    if count >= 8 {
+    if count >= 16 && has_avx2() {
+        // SAFETY: caller guarantees `to` is 8-byte aligned and `count` words are valid; AVX2 was
+        // just detected.
+        unsafe { copy_words_to_guest_avx2(from, to, count) };
+        return;
+    }
+    if count >= 2 {
         if (to as usize) & 8 != 0 {
-            // SAFETY: `count >= 8`, so at least 1 word is valid.
+            // SAFETY: `count >= 2`, so at least 1 word is valid.
             unsafe {
                 asm!(
                     "mov {v}, [{from}]",
@@ -442,31 +856,22 @@ unsafe fn copy_words_to_guest(mut from: *const u8, mut to: *mut u8, mut count: u
             }
             count -= 8;
         }
-    }
-    while count >= 4 {
-        // SAFETY: the caller's.
-        unsafe {
-            asm!(
-                "mov {a}, [{from}]",
-                "mov {b}, [{from} + 8]",
-                "mov {c}, [{from} + 16]",
-                "mov {d}, [{from} + 24]",
-                "mov [{to}], {a}",
-                "mov [{to} + 8], {b}",
-                "mov [{to} + 16], {c}",
-                "mov [{to} + 24], {d}",
-                a = out(reg) _,
-                b = out(reg) _,
-                c = out(reg) _,
-                d = out(reg) _,
-                from = in(reg) from,
-                to = in(reg) to,
-                options(nostack, preserves_flags)
-            );
-            from = from.add(32);
-            to = to.add(32);
+        while count >= 2 {
+            // SAFETY: `to` is 16-byte aligned and `count >= 2` (16 bytes).
+            unsafe {
+                asm!(
+                    "movdqu {a}, [{from}]",
+                    "movdqa [{to}], {a}",
+                    a = out(xmm_reg) _,
+                    from = in(reg) from,
+                    to = in(reg) to,
+                    options(nostack, preserves_flags)
+                );
+                from = from.add(16);
+                to = to.add(16);
+            }
+            count -= 2;
         }
-        count -= 4;
     }
     for n in 0..count {
         // SAFETY: the caller's.
@@ -610,6 +1015,43 @@ impl Drop for View {
         unsafe {
             let all = self.base.sub(AROUND as usize);
             libc::munmap(all.cast(), (self.size + 2 * AROUND) as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shared;
+
+    #[test]
+    fn simd_copy_and_matches_agree_across_alignments_and_sizes() {
+        let shared = Shared::new(0x10000);
+        let sizes = [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 96, 127, 128,
+            129, 192, 255, 256, 257, 513, 4096,
+        ];
+        for offset in 0u64..32 {
+            for &size in &sizes {
+                let mut src = vec![0u8; size];
+                for (i, b) in src.iter_mut().enumerate() {
+                    *b = ((i as u64).wrapping_mul(37).wrapping_add(offset).wrapping_add(1)) as u8;
+                }
+                shared.copy_in(offset, &src);
+                assert!(shared.matches(offset, &src), "match failed off={offset} size={size}");
+                let mut dst = vec![0xA5u8; size];
+                shared.copy_out(offset, &mut dst);
+                assert_eq!(dst, src, "copy_out mismatch off={offset} size={size}");
+                if size > 0 {
+                    for flip in [0, size / 2, size - 1] {
+                        src[flip] ^= 0xFF;
+                        assert!(
+                            !shared.matches(offset, &src),
+                            "mismatch missed off={offset} size={size} flip={flip}"
+                        );
+                        src[flip] ^= 0xFF;
+                    }
+                }
+            }
         }
     }
 }

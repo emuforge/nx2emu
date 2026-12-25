@@ -172,8 +172,7 @@ impl ActivePageFilter {
         while page <= last {
             let bit = page & 63;
             let count = (64 - bit).min(last - page + 1);
-            if self.words[(page >> 6) as usize].load(Ordering::Acquire) & mask_of(bit, count) != 0
-            {
+            if self.words[(page >> 6) as usize].load(Ordering::Acquire) & mask_of(bit, count) != 0 {
                 return true;
             }
             page += count;

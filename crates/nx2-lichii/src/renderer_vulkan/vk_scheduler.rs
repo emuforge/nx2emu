@@ -1688,6 +1688,7 @@ impl Scheduler {
             std::thread::Builder::new()
                 .name("VulkanWorker".into())
                 .spawn(move || {
+                    nx2_types::affinity::pin_vulkan_worker();
                     // An exception that leaves a thread ends the program in C++.
                     if catch_unwind(AssertUnwindSafe(|| Self::worker_thread(&work, &worker)))
                         .is_err()

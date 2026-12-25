@@ -4,11 +4,11 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::maxwell_to_vk::surface_format;
 use crate::surface::{PixelFormat, SurfaceType};
 use crate::vulkan_common::vulkan_device::{Device, FormatType};
@@ -136,7 +136,7 @@ pub fn supports_depth_stencil_resolve(device: &Device, depth_format: PixelFormat
 #[derive(Clone)]
 pub struct RenderPassCache {
     device: Arc<Device>,
-    cache: Arc<Mutex<HashMap<RenderPassKey, RenderPass>>>,
+    cache: Arc<Mutex<FastHashMap<RenderPassKey, RenderPass>>>,
 }
 
 impl RenderPassCache {

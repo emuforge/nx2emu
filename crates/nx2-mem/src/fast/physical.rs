@@ -67,28 +67,33 @@ impl PhysicalMemory {
     }
 
     /// Copies from guest memory. This is the graphics processor's side: it is not tracked.
+    #[inline]
     pub fn copy_out(&self, address: PAddr, out: &mut [u8]) {
         self.0.shared.copy_out(address.0, out);
     }
 
     /// Copies to guest memory. This is the graphics processor's side: it is not tracked.
+    #[inline]
     pub fn copy_in(&self, address: PAddr, data: &[u8]) {
         self.0.shared.copy_in(address.0, data);
     }
 
     /// Whether guest memory has these bytes. This is the graphics processor's side: it is not tracked.
+    #[inline]
     #[must_use]
     pub fn matches(&self, address: PAddr, data: &[u8]) -> bool {
         self.0.shared.matches(address.0, data)
     }
 
     /// Reads one value.
+    #[inline]
     #[must_use]
     pub fn read<T: Pod>(&self, address: PAddr) -> T {
         self.0.shared.load(address.0)
     }
 
     /// Writes one value.
+    #[inline]
     pub fn write<T: Pod>(&self, address: PAddr, value: T) {
         self.0.shared.store(address.0, value);
     }

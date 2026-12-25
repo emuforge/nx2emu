@@ -461,6 +461,15 @@ impl UpdateDescriptorQueue {
         unsafe { std::slice::from_raw_parts(self.upload_start, count) }
     }
 
+    /// Reserves one placeholder slot for a deferred uniform bind and returns its index relative to
+    /// `upload_start` (`ReserveDeferredEntry`, `vk_update_descriptor.h:165`).
+    #[must_use]
+    pub fn reserve_deferred_entry(&mut self) -> u16 {
+        let index = self.update_count() as u16;
+        self.push(DescriptorUpdateEntry { buffer: vk::DescriptorBufferInfo::default() });
+        index
+    }
+
     #[must_use]
     pub const fn uses_descriptor_buffer(&self) -> bool {
         self.use_descriptor_buffer

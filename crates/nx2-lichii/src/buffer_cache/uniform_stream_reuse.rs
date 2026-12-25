@@ -14,6 +14,23 @@ use nx2_types::PAddr;
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::{Runtime, StreamUniformRef};
 
+/// A clean, non-stream-written small uniform buffer bind deferred from `GPUBack` to `GPURender`.
+/// Carries only the inline-ring / range descriptor (zero staging-pool work on `GPUBack`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeferredStreamUniform {
+    /// When bit 63 is set, low 31 bits are an offset into `RenderInlineRing`; otherwise a guest
+    /// device address (`DAddr`).
+    pub device_addr: u64,
+    /// Guest payload byte count.
+    pub size: u32,
+    /// Host allocation size (`>= size`; equals `shader_size` when bindless zero-padded).
+    pub bound_size: u32,
+    /// Index in `BackHalf::entries` reserved for this uniform buffer descriptor.
+    pub entry_index: u16,
+    pub stage: u8,
+    pub slot: u8,
+}
+
 /// EDEN_NX2_UBOREUSE=0 turns the reuse off (every small uniform buffer is copied, as before).
 #[must_use]
 pub fn uniform_stream_reuse_enabled() -> bool {
@@ -113,7 +130,7 @@ const fn qualifies(stage: usize, index: u32, size: u32, bound_size: u32) -> bool
         && (index as usize) < NUM_SLOTS
 }
 
-const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bool {
+pub const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bool {
     if bound_size > size {
         // Bindless zero-padded bind: bytes `[size..bound_size]` must be guaranteed zero, so the
         // previous allocation must have written exactly `size` guest bytes and zero-padded at

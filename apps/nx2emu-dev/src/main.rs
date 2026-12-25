@@ -57,6 +57,7 @@ SETTINGS are those of the app that the renderer reads. The first of each is the 
      --wait-for-shaders        no draw is left out while its program is compiled. A replay always waits";
 
 fn main() -> ExitCode {
+    nx2_core::configure_nvidia_shader_disk_cache();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments[..] {

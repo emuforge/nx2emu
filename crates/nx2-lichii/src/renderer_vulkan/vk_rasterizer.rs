@@ -10,7 +10,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
@@ -52,15 +52,16 @@ use crate::framebuffer_config::FramebufferConfig;
 use crate::maxwell_dma as dma;
 use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
-use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
+use crate::query_cache::types::{ComparisonMode, QueryPropertiesFlags, QueryType};
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation, OperationList, RasterizerDownloadArea,
 };
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
 use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::vk_bindless::BindlessHeap;
-use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
+use crate::renderer_vulkan::vk_buffer_cache::{BufferCacheRuntime, RenderUniformResolver};
 use crate::renderer_vulkan::vk_compute_pipeline::{
     BindCommand, ComputeBackHalf, ComputePipeline, ConfigureResult,
 };
@@ -1448,12 +1449,15 @@ pub struct RasterizerVulkan {
 
     /// 3rd GPU thread (`GPURender`) disjoint resources and SPSC follower host.
     unlend_capture: GuestDescriptorQueue,
+    render_uniforms: Option<RenderUniformResolver>,
     active_render_view: Option<(i32, Box<Maxwell3D>)>,
-    render_views: HashMap<i32, Box<Maxwell3D>>,
+    render_views: FastHashMap<i32, Box<Maxwell3D>>,
     render_kepler_dummy: Option<Box<KeplerCompute>>,
     null_buffer_address: vk::DeviceAddress,
     render_follower: Option<RenderFollowerHost>,
     unlend_sequence: u64,
+    unlent_frame_ticks: u64,
+    host_conditional_may_be_set: bool,
     unlent_vb_engine: *const Maxwell3D,
     unlent_lookup: UnlentLookup,
     unlent_cpu_pages: Vec<DAddr>,
@@ -1521,6 +1525,8 @@ enum RenderPacketKind {
     FragmentBarrier,
     FlushCommands,
     TextureWrites,
+    TickFrameRender,
+    EndConditionalRendering,
 }
 
 struct UnlentDraw {
@@ -1907,6 +1913,7 @@ impl RasterizerVulkan {
             *dst = u64::from_ne_bytes(bytes);
         }
 
+        let render_uniforms = buffer_cache_runtime.take_render_uniform_resolver();
         Self {
             gpu,
             device_memory,
@@ -2004,12 +2011,15 @@ impl RasterizerVulkan {
             trace_failure_details: 0,
             skipped_draws_seen: HashSet::new(),
             unlend_capture,
+            render_uniforms,
             active_render_view: None,
-            render_views: HashMap::new(),
+            render_views: FastHashMap::default(),
             render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
             null_buffer_address: 0,
             render_follower: None,
             unlend_sequence: 0,
+            unlent_frame_ticks: 0,
+            host_conditional_may_be_set: false,
             unlent_vb_engine: std::ptr::null(),
             unlent_lookup: UnlentLookup::default(),
             unlent_cpu_pages: Vec::new(),
@@ -2044,6 +2054,7 @@ impl RasterizerVulkan {
             });
         let ptr = SendRasterizerPtr(std::ptr::from_mut(self));
         match std::thread::Builder::new().name("GPURender".into()).spawn(move || {
+            nx2_types::affinity::pin_gpu_render();
             let ptr = ptr;
             loop {
                 let kind = receiver.play_next(
@@ -2061,6 +2072,22 @@ impl RasterizerVulkan {
                                 }));
                             if res.is_err() {
                                 log_error!("GPURender panicked while playing an unlent packet");
+                                if matches!(slot.kind, RenderPacketKind::Draw) {
+                                    // SAFETY: `render_uniforms` is exclusively owned by `GPURender`.
+                                    unsafe {
+                                        if let Some(resolver) = &(*ptr.0).render_uniforms {
+                                            resolver.release_inline(slot.draw.half.inline_ring_end);
+                                        }
+                                    }
+                                } else if matches!(slot.kind, RenderPacketKind::Dispatch) {
+                                    // SAFETY: `render_uniforms` is exclusively owned by `GPURender`.
+                                    unsafe {
+                                        if let Some(resolver) = &(*ptr.0).render_uniforms {
+                                            resolver
+                                                .release_inline(slot.dispatch.half.inline_ring_end);
+                                        }
+                                    }
+                                }
                                 slot.kind = RenderPacketKind::Empty;
                             }
                         }
@@ -2363,6 +2390,10 @@ impl RasterizerVulkan {
                 for &(addr, size) in &slot.texture_writes {
                     textures_render!(self, write_memory(addr, size));
                 }
+            }
+            RenderPacketKind::TickFrameRender => self.tick_frame_render(),
+            RenderPacketKind::EndConditionalRendering => {
+                queries_render!(self, None, end_host_conditional_rendering());
             }
         }
         slot.kind = RenderPacketKind::Empty;
@@ -2871,7 +2902,11 @@ impl RasterizerVulkan {
 
     /// `RasterizerVulkan::PlayUnlentDraw` (`vk_rasterizer.cpp:2437-2525`): runs on `"GPURender"`.
     fn play_unlent_draw(&mut self, draw: &mut UnlentDraw) {
+        let inline_ring_end = draw.half.inline_ring_end;
         let Some(gpu_memory) = draw.gpu_memory.as_deref() else {
+            if let Some(resolver) = &self.render_uniforms {
+                resolver.release_inline(inline_ring_end);
+            }
             return;
         };
         let mut view = self.take_render_view(draw.channel_id);
@@ -2914,10 +2949,15 @@ impl RasterizerVulkan {
                 &mut self.render_pass_cache,
                 &mut channel,
                 self.null_buffer_address,
-                &draw.half,
+                self.render_uniforms.as_mut(),
+                &self.device_memory,
+                &mut draw.half,
                 draw.params.is_indexed,
             )
         };
+        if let Some(resolver) = &self.render_uniforms {
+            resolver.release_inline(inline_ring_end);
+        }
         if configured {
             let mut channel = ChannelInfo {
                 maxwell3d: &mut view,
@@ -3260,6 +3300,9 @@ impl RasterizerVulkan {
     /// `RasterizerVulkan::PlayUnlentDispatch` (`vk_rasterizer.cpp:3909-4045`): runs on `"GPURender"`.
     fn play_unlent_dispatch(&mut self, dispatch: &mut UnlentDispatch) {
         let Some(gpu_memory) = dispatch.gpu_memory.as_deref() else {
+            if let Some(resolver) = &self.render_uniforms {
+                resolver.release_inline(dispatch.half.inline_ring_end);
+            }
             return;
         };
         let mut view = self.take_render_view(dispatch.channel_id);
@@ -3313,11 +3356,16 @@ impl RasterizerVulkan {
             };
             pipeline.configure_render(
                 &mut context,
-                &dispatch.half,
+                self.render_uniforms.as_mut(),
+                &self.device_memory,
+                &mut dispatch.half,
                 linked_tsc,
                 if defer_bind { Some(&mut deferred_bind) } else { None },
             ) == ConfigureResult::Ready
         };
+        if let Some(resolver) = &self.render_uniforms {
+            resolver.release_inline(dispatch.half.inline_ring_end);
+        }
         self.render_kepler_dummy = Some(kepler_dummy);
         if configured {
             let shader_hash = pipeline.shader_hash();
@@ -7228,8 +7276,21 @@ impl RasterizerVulkan {
         }
         self.fence_manager.tick_frame();
         self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
+        if let Some(resolver) = &mut self.render_uniforms {
+            resolver.tick_frame(&self.memory_allocator, &self.scheduler);
+        }
         textures!(self, tick_frame());
         self.scheduler.join_recorders();
+    }
+
+    fn tick_frame_back_light(&mut self) {
+        for (address, value, real) in
+            self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler)
+        {
+            self.nx2_land_owed_word(address, value, real);
+        }
+        buffers!(self, tick_frame_light());
+        self.pipeline_cache.tick_frame(&mut self.scheduler, false);
     }
 
     fn tick_frame_back_full(&mut self) {
@@ -7251,17 +7312,77 @@ impl RasterizerVulkan {
 
     pub fn tick_frame(&mut self) {
         self.drain_render_follower();
+        if self.render_follower.is_some() {
+            self.unlent_frame_ticks = self.unlent_frame_ticks.wrapping_add(1);
+            let full = (self.unlent_frame_ticks & 7) == 0
+                || self.frame_dump.is_capturing
+                || self.frame_dump.is_counting
+                || self.fast_draw_on
+                || draw_reuse_probe_enabled()
+                || self.buffer_cache.needs_full_frame_tick();
+            if full {
+                self.tick_frame_back_full();
+            } else {
+                self.tick_frame_back_light();
+            }
+            self.unlend_sequence += 1;
+            let seq = self.unlend_sequence;
+            let host = self.render_follower.as_mut().expect("render_follower checked");
+            host.sender.emplace(seq, |slot| {
+                slot.kind = RenderPacketKind::TickFrameRender;
+            });
+            return;
+        }
         self.tick_frame_render();
         self.tick_frame_back_full();
     }
 
+    /// Lichii `RasterizerVulkan::AccelerateConditionalRendering` (`vk_rasterizer.cpp:6736-6762`):
+    /// static render enable (`override != UseRenderEnable` or `True`/`False`) is decided from
+    /// `GPUBack`'s registers without draining `GPURender`, posting `EndConditionalRendering` only
+    /// when a dynamic conditional render may be active.
+    pub fn try_unlend_conditional_rendering(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+    ) -> Option<bool> {
+        if self.render_follower.is_none() || self.bound_channel_id < 0 {
+            return None;
+        }
+        let regs = &channel.maxwell3d.regs;
+        let mode = ComparisonMode(regs.render_enable.mode.0);
+        let dynamic = regs.render_enable_override
+            == maxwell::render_enable::Override::UseRenderEnable
+            && mode != ComparisonMode::True
+            && mode != ComparisonMode::False;
+        if !dynamic {
+            if !self.try_unlend_flush_caching(channel) {
+                return None;
+            }
+            if self.host_conditional_may_be_set {
+                self.host_conditional_may_be_set = false;
+                self.unlend_sequence += 1;
+                let seq = self.unlend_sequence;
+                let host = self.render_follower.as_mut().expect("render_follower checked");
+                host.sender.emplace(seq, |slot| {
+                    slot.kind = RenderPacketKind::EndConditionalRendering;
+                });
+            }
+            return Some(false);
+        }
+        self.host_conditional_may_be_set = true;
+        None
+    }
+
     pub fn accelerate_conditional_rendering(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
         self.flush_caching(channel);
-        queries!(
+        let result = queries!(
             self,
             Some(&*channel.maxwell3d),
             accelerate_host_conditional_rendering(channel.gpu_memory)
-        )
+        );
+        self.host_conditional_may_be_set =
+            self.query_cache_runtime.is_host_conditional_rendering_set();
+        result
     }
 
     #[must_use]

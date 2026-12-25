@@ -19,7 +19,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry as MapEntry;
 use std::ffi::{c_int, c_void};
 use std::hash::{Hash, Hasher};
@@ -39,10 +38,13 @@ use nx2_gpu::formats::{DepthFormat, RenderTargetFormat};
 use crate::buffer_cache::buffer_cache_base::{BufferCache, UniformBufferSizes};
 use crate::buffer_cache::command_arena::CommandArena;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
-use crate::cache_types::{DAddr, GPUVAddr};
+use crate::buffer_cache::nx2::nx2_may_be_gpu_written;
+use crate::buffer_cache::uniform_stream_reuse::DeferredStreamUniform;
+use crate::cache_types::{DAddr, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
 use crate::common::settings as common_settings;
 use crate::common::thread_worker::ThreadWorker;
 use crate::memory_manager::MemoryManager;
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::fast_graphics_pipeline::build_fast_linked_graphics_pipeline;
 use crate::renderer_vulkan::fast_graphics_pipeline::vk_pipeline_library::{
@@ -72,7 +74,7 @@ use crate::renderer_vulkan::vk_bindless::{
 };
 use crate::renderer_vulkan::vk_buffer_arena::VertexReads;
 use crate::renderer_vulkan::vk_buffer_arena::vertex_bind_tracker::vertex_buffers_read;
-use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
+use crate::renderer_vulkan::vk_buffer_cache::{BufferCacheRuntime, RenderUniformResolver};
 use crate::renderer_vulkan::vk_descriptor_pool::{
     DescriptorAllocator, DescriptorBankInfo, DescriptorPool, PipelineLayoutCache,
 };
@@ -329,7 +331,7 @@ static HANDLE_ARRAY_SERIAL: AtomicU64 = AtomicU64::new(0);
 /// The `thread_local`s of `cached_handle_array`
 #[derive(Default)]
 struct HandleArrayCache {
-    cache: HashMap<HandleArrayKey, HandleArrayEntry>,
+    cache: FastHashMap<HandleArrayKey, HandleArrayEntry>,
     scratch: Vec<u8>,
     sampler_indices: Vec<u32>,
 }
@@ -349,7 +351,7 @@ struct SeparateSetEntry {
 /// is freed only once the GPU has passed the last tick that bound it.
 #[derive(Default)]
 struct SeparateSetCache {
-    sets: HashMap<u64, SeparateSetEntry>,
+    sets: FastHashMap<u64, SeparateSetEntry>,
     retired: Vec<Arc<SeparateArraySet>>,
     pools: Vec<vkw::DescriptorPool>,
     scratch: Vec<vk::DescriptorImageInfo>,
@@ -1711,14 +1713,29 @@ struct ComputedHandles {
     values: Vec<u32>,
 }
 
+/// One constant-buffer slice snapshotted into `RenderInlineRing` on `GPUBack` for deferred handle
+/// reading on `GPURender` (`BackHalf::InlineCbufSlice` in Lichii).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InlineCbufSlice {
+    pub gpu_begin: GPUVAddr,
+    pub size: u32,
+    pub ring_offset: u32,
+}
+
 /// `GraphicsPipeline::BackHalf`: GPUBack-prepared graphics draw packet played by `GPURender`.
 #[derive(Default)]
 pub struct GraphicsBackHalf {
     pub commands: CommandArena,
     pub stamp: u64,
     pub ensure_vertex_mask: u32,
+    pub channel_id: usize,
+    pub inline_ring_end: u64,
+    pub handles_deferred: bool,
+    pub inline_cbuf_count: u8,
+    pub inline_cbuf_slices: [InlineCbufSlice; 8],
     pub handles: Vec<u32>,
     pub entries: Vec<DescriptorUpdateEntry>,
+    pub stream_uniforms: Vec<DeferredStreamUniform>,
     pub stage_entries: [(u32, u32); NUM_STAGES],
 }
 
@@ -1727,8 +1744,13 @@ impl GraphicsBackHalf {
         self.commands.clear();
         self.stamp = 0;
         self.ensure_vertex_mask = 0;
+        self.channel_id = 0;
+        self.inline_ring_end = 0;
+        self.handles_deferred = false;
+        self.inline_cbuf_count = 0;
         self.handles.clear();
         self.entries.clear();
+        self.stream_uniforms.clear();
         self.stage_entries = [(0, 0); NUM_STAGES];
     }
 }
@@ -1958,7 +1980,12 @@ impl GraphicsBackSpec {
     ) {
         half.handles.clear();
         half.entries.clear();
+        half.stream_uniforms.clear();
         half.stage_entries = [(0, 0); NUM_STAGES];
+        half.handles_deferred = false;
+        half.inline_cbuf_count = 0;
+        half.inline_ring_end = 0;
+        let inline_ring_start = buffer_runtime.inline_ring_write_pos();
         buffer_cache.set_uniform_buffers_state(
             &self.enabled_uniform_buffer_masks,
             &self.uniform_buffer_sizes,
@@ -1967,6 +1994,7 @@ impl GraphicsBackSpec {
         let engine = std::ptr::from_ref::<Maxwell3D>(maxwell3d) as usize;
         let memory_id = gpu_memory.get_id();
         let channel_id = buffer_cache.current_channel_id();
+        half.channel_id = channel_id;
         let host_serial = gpu_memory.host_pointer_serial();
         let map_serial = gpu_memory.map_serial();
         let deletions = buffer_cache.buffer_deletions();
@@ -2137,125 +2165,293 @@ impl GraphicsBackSpec {
         if cache_hit {
             half.handles.extend_from_slice(&caches.handles);
         } else if num_image_elements != 0 {
-            half.handles.reserve(num_image_elements);
-            let storage_alignment = self.shared.device.get_storage_buffer_alignment();
-            let read_u32_fast = |bc: &mut BufferCache, addr: GPUVAddr| -> u32 {
-                bc.read_u32_fast(gpu_memory, addr, map_serial)
-            };
-
-            for stage in self.spec.stages() {
-                let info = &self.shared.stage_infos[stage];
-                let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
-                let root_tables = &maxwell3d.root_tables;
-                let read_cbuf_word = |bc: &mut BufferCache, cbuf_index: u32, offset: u32| -> u32 {
-                    let cbuf = &cbufs[cbuf_index as usize];
-                    if cbuf_index == 17 && !cbuf.enabled {
-                        let tables = &root_tables.tables;
-                        if root_tables.loaded
-                            && offset % 4 == 0
-                            && (offset as usize) < size_of_val(tables)
-                        {
-                            return tables[offset as usize / 256][(offset as usize % 256) / 4];
+            const MAX_INLINE_HANDLE_CBUF_BYTES: u32 = 4096;
+            let mut can_defer_handles =
+                !self.back_has_indirect_reads && buffer_runtime.has_render_inline();
+            if can_defer_handles {
+                let mut stages = self.handle_cbuf_stages_mask;
+                'defer_handles: while stages != 0 {
+                    let stage = stages.trailing_zeros() as usize;
+                    stages &= stages - 1;
+                    let mut mask =
+                        self.handle_only_cbufs[stage] & ((1u32 << MAX_CONST_BUFFERS) - 1);
+                    let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+                    while mask != 0 {
+                        let slot = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let cbuf = &cbufs[slot];
+                        if slot == 17 && !cbuf.enabled && maxwell3d.root_tables.loaded {
+                            can_defer_handles = false;
+                            break 'defer_handles;
                         }
-                        return 0;
-                    }
-                    read_u32_fast(bc, cbuf.address + u64::from(offset))
-                };
-                let mut reader: Option<HandleReader<'_>> = None;
-                let mut ptr_elem = self.stage_texture_ptr_base[stage];
-                for desc in &info.texture_descriptors {
-                    if desc.count > 1 && desc.handle_program != !0 {
-                        let r = reader.get_or_insert_with(|| {
-                            HandleReader::new(info, maxwell3d, stage, gpu_memory, storage_alignment)
-                        });
-                        half.handles.extend(r.evaluate_all(desc.handle_program, desc.count));
-                        ptr_elem += desc.count as usize;
-                        continue;
-                    }
-                    for index in 0..desc.count {
-                        let element = ptr_elem + index as usize;
-                        let raw = if self.any_texture_is_storage_ptr
-                            && self.texture_is_storage_ptr[element]
+                        if !cbuf.enabled || cbuf.size == 0 {
+                            continue;
+                        }
+                        let (r_begin, r_end) = self.handle_only_cbuf_ranges[stage][slot];
+                        let w_begin =
+                            if r_begin < r_end && r_begin < cbuf.size { r_begin } else { 0 };
+                        let w_end = if r_begin < r_end { r_end.min(cbuf.size) } else { cbuf.size };
+                        let watch_size = w_end.saturating_sub(w_begin);
+                        if watch_size == 0 {
+                            continue;
+                        }
+                        if watch_size > MAX_INLINE_HANDLE_CBUF_BYTES
+                            || (half.inline_cbuf_count as usize) >= half.inline_cbuf_slices.len()
                         {
-                            0
-                        } else if desc.handle_program != !0 {
-                            let r = reader.get_or_insert_with(|| {
-                                HandleReader::new(
-                                    info,
-                                    maxwell3d,
-                                    stage,
-                                    gpu_memory,
-                                    storage_alignment,
-                                )
+                            can_defer_handles = false;
+                            break 'defer_handles;
+                        }
+                        let slice_begin = cbuf.address + u64::from(w_begin);
+                        let slice_end = slice_begin + u64::from(watch_size);
+                        let already_inlined = half.inline_cbuf_slices
+                            [..half.inline_cbuf_count as usize]
+                            .iter()
+                            .any(|s| {
+                                slice_begin >= s.gpu_begin
+                                    && slice_end <= s.gpu_begin + u64::from(s.size)
                             });
-                            r.read_raw(desc, index)
-                        } else {
-                            let offset = desc.cbuf_offset + (index << desc.size_shift);
-                            let word = read_cbuf_word(buffer_cache, desc.cbuf_index, offset);
-                            if desc.has_secondary {
-                                let sec = read_cbuf_word(
-                                    buffer_cache,
-                                    desc.secondary_cbuf_index,
-                                    desc.secondary_cbuf_offset,
-                                );
-                                (word << desc.shift_left) | (sec << desc.secondary_shift_left)
-                            } else {
-                                word
+                        if already_inlined {
+                            continue;
+                        }
+                        let first_page_off = slice_begin & DEVICE_PAGEMASK;
+                        if u64::from(watch_size) <= DEVICE_PAGESIZE - first_page_off {
+                            let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
+                                gpu_memory,
+                                slice_begin & !DEVICE_PAGEMASK,
+                                map_serial,
+                            ) else {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            };
+                            let dev_addr = dev_page + first_page_off;
+                            if nx2_may_be_gpu_written(dev_addr, u64::from(watch_size))
+                                || (has_owed
+                                    && buffer_runtime.nx2_owes(dev_addr, u64::from(watch_size)))
+                            {
+                                can_defer_handles = false;
+                                break 'defer_handles;
                             }
+                            let device_memory = buffer_cache.device_memory();
+                            let Some(paddr) = device_memory.get_pointer(dev_addr) else {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            };
+                            if !device_memory.physical().contains(paddr, u64::from(watch_size)) {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            }
+                            let Some((dst, ring_offset)) =
+                                buffer_runtime.alloc_render_inline(watch_size)
+                            else {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            };
+                            device_memory.physical().copy_out(paddr, dst);
+                            let idx = half.inline_cbuf_count as usize;
+                            half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                                gpu_begin: slice_begin,
+                                size: watch_size,
+                                ring_offset,
+                            };
+                            half.inline_cbuf_count += 1;
+                            continue;
+                        }
+                        let mut chunks = [(nx2_types::PAddr(0), 0usize); 2];
+                        let mut chunk_count = 0usize;
+                        let mut cur = slice_begin;
+                        let mut rem = watch_size as usize;
+                        while rem > 0 {
+                            if chunk_count >= chunks.len() {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            }
+                            let page_off = cur & DEVICE_PAGEMASK;
+                            let chunk = rem.min((DEVICE_PAGESIZE - page_off) as usize);
+                            let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
+                                gpu_memory,
+                                cur & !DEVICE_PAGEMASK,
+                                map_serial,
+                            ) else {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            };
+                            let dev_addr = dev_page + page_off;
+                            if nx2_may_be_gpu_written(dev_addr, chunk as u64)
+                                || (has_owed && buffer_runtime.nx2_owes(dev_addr, chunk as u64))
+                            {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            }
+                            let device_memory = buffer_cache.device_memory();
+                            let Some(paddr) = device_memory.get_pointer(dev_addr) else {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            };
+                            if !device_memory.physical().contains(paddr, chunk as u64) {
+                                can_defer_handles = false;
+                                break 'defer_handles;
+                            }
+                            chunks[chunk_count] = (paddr, chunk);
+                            chunk_count += 1;
+                            cur += chunk as u64;
+                            rem -= chunk;
+                        }
+                        let Some((dst, ring_offset)) =
+                            buffer_runtime.alloc_render_inline(watch_size)
+                        else {
+                            can_defer_handles = false;
+                            break 'defer_handles;
                         };
-                        half.handles.push(raw);
-                    }
-                    ptr_elem += desc.count as usize;
-                }
-                for desc in &info.image_descriptors {
-                    for index in 0..desc.count {
-                        let raw = if desc.handle_program != !0 {
-                            let r = reader.get_or_insert_with(|| {
-                                HandleReader::new(
-                                    info,
-                                    maxwell3d,
-                                    stage,
-                                    gpu_memory,
-                                    storage_alignment,
-                                )
-                            });
-                            r.read_raw(desc, index)
-                        } else {
-                            let offset = desc.cbuf_offset + (index << desc.size_shift);
-                            read_cbuf_word(buffer_cache, desc.cbuf_index, offset)
+                        let device_memory = buffer_cache.device_memory();
+                        let mut dst_off = 0usize;
+                        for &(paddr, chunk) in &chunks[..chunk_count] {
+                            device_memory
+                                .physical()
+                                .copy_out(paddr, &mut dst[dst_off..dst_off + chunk]);
+                            dst_off += chunk;
+                        }
+                        let idx = half.inline_cbuf_count as usize;
+                        half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                            gpu_begin: slice_begin,
+                            size: watch_size,
+                            ring_offset,
                         };
-                        half.handles.push(raw);
+                        half.inline_cbuf_count += 1;
                     }
                 }
             }
-            if self.handle_cache_eligible {
-                let snap = &mut caches.handles_snap;
-                Self::capture_cbuf_snapshots(
-                    self.handle_cbuf_stages_mask,
-                    &self.handle_only_cbufs,
-                    &self.handle_only_cbuf_ranges,
-                    maxwell3d,
-                    gpu_memory,
-                    buffer_cache,
-                    map_serial,
-                    &mut snap.cbufs,
-                );
-                caches.handles.clear();
-                caches.handles.extend_from_slice(&half.handles);
-                snap.engine = engine;
-                snap.memory_id = memory_id;
-                snap.channel_id = channel_id;
-                snap.host_serial = host_serial;
-                snap.map_serial = map_serial;
-                snap.deletions = deletions;
-                snap.ext_cpu_serial = ext_cpu_serial;
-                snap.tracked_write_serial = tracked_write_serial;
-                snap.gpu_serial = gpu_serial;
-                snap.sync_serial = sync_serial;
-                snap.draw_generation = draw_gen;
-                snap.cb_write_serial = cb_write_serial;
-                snap.root_tables_serial = root_tables_serial;
-                snap.valid = true;
+            if can_defer_handles {
+                half.handles_deferred = true;
+            } else {
+                half.inline_cbuf_count = 0;
+                half.handles.reserve(num_image_elements);
+                let storage_alignment = self.shared.device.get_storage_buffer_alignment();
+                let read_u32_fast = |bc: &mut BufferCache, addr: GPUVAddr| -> u32 {
+                    bc.read_u32_fast(gpu_memory, addr, map_serial)
+                };
+
+                for stage in self.spec.stages() {
+                    let info = &self.shared.stage_infos[stage];
+                    let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+                    let root_tables = &maxwell3d.root_tables;
+                    let read_cbuf_word =
+                        |bc: &mut BufferCache, cbuf_index: u32, offset: u32| -> u32 {
+                            let cbuf = &cbufs[cbuf_index as usize];
+                            if cbuf_index == 17 && !cbuf.enabled {
+                                let tables = &root_tables.tables;
+                                if root_tables.loaded
+                                    && offset % 4 == 0
+                                    && (offset as usize) < size_of_val(tables)
+                                {
+                                    return tables[offset as usize / 256]
+                                        [(offset as usize % 256) / 4];
+                                }
+                                return 0;
+                            }
+                            read_u32_fast(bc, cbuf.address + u64::from(offset))
+                        };
+                    let mut reader: Option<HandleReader<'_>> = None;
+                    let mut ptr_elem = self.stage_texture_ptr_base[stage];
+                    for desc in &info.texture_descriptors {
+                        if desc.count > 1 && desc.handle_program != !0 {
+                            let r = reader.get_or_insert_with(|| {
+                                HandleReader::new(
+                                    info,
+                                    maxwell3d,
+                                    stage,
+                                    gpu_memory,
+                                    storage_alignment,
+                                )
+                            });
+                            half.handles.extend(r.evaluate_all(desc.handle_program, desc.count));
+                            ptr_elem += desc.count as usize;
+                            continue;
+                        }
+                        for index in 0..desc.count {
+                            let element = ptr_elem + index as usize;
+                            let raw = if self.any_texture_is_storage_ptr
+                                && self.texture_is_storage_ptr[element]
+                            {
+                                0
+                            } else if desc.handle_program != !0 {
+                                let r = reader.get_or_insert_with(|| {
+                                    HandleReader::new(
+                                        info,
+                                        maxwell3d,
+                                        stage,
+                                        gpu_memory,
+                                        storage_alignment,
+                                    )
+                                });
+                                r.read_raw(desc, index)
+                            } else {
+                                let offset = desc.cbuf_offset + (index << desc.size_shift);
+                                let word = read_cbuf_word(buffer_cache, desc.cbuf_index, offset);
+                                if desc.has_secondary {
+                                    let sec = read_cbuf_word(
+                                        buffer_cache,
+                                        desc.secondary_cbuf_index,
+                                        desc.secondary_cbuf_offset,
+                                    );
+                                    (word << desc.shift_left) | (sec << desc.secondary_shift_left)
+                                } else {
+                                    word
+                                }
+                            };
+                            half.handles.push(raw);
+                        }
+                        ptr_elem += desc.count as usize;
+                    }
+                    for desc in &info.image_descriptors {
+                        for index in 0..desc.count {
+                            let raw = if desc.handle_program != !0 {
+                                let r = reader.get_or_insert_with(|| {
+                                    HandleReader::new(
+                                        info,
+                                        maxwell3d,
+                                        stage,
+                                        gpu_memory,
+                                        storage_alignment,
+                                    )
+                                });
+                                r.read_raw(desc, index)
+                            } else {
+                                let offset = desc.cbuf_offset + (index << desc.size_shift);
+                                read_cbuf_word(buffer_cache, desc.cbuf_index, offset)
+                            };
+                            half.handles.push(raw);
+                        }
+                    }
+                }
+                if self.handle_cache_eligible {
+                    let snap = &mut caches.handles_snap;
+                    Self::capture_cbuf_snapshots(
+                        self.handle_cbuf_stages_mask,
+                        &self.handle_only_cbufs,
+                        &self.handle_only_cbuf_ranges,
+                        maxwell3d,
+                        gpu_memory,
+                        buffer_cache,
+                        map_serial,
+                        &mut snap.cbufs,
+                    );
+                    caches.handles.clear();
+                    caches.handles.extend_from_slice(&half.handles);
+                    snap.engine = engine;
+                    snap.memory_id = memory_id;
+                    snap.channel_id = channel_id;
+                    snap.host_serial = host_serial;
+                    snap.map_serial = map_serial;
+                    snap.deletions = deletions;
+                    snap.ext_cpu_serial = ext_cpu_serial;
+                    snap.tracked_write_serial = tracked_write_serial;
+                    snap.gpu_serial = gpu_serial;
+                    snap.sync_serial = sync_serial;
+                    snap.draw_generation = draw_gen;
+                    snap.cb_write_serial = cb_write_serial;
+                    snap.root_tables_serial = root_tables_serial;
+                    snap.valid = true;
+                }
             }
         }
 
@@ -2281,15 +2477,29 @@ impl GraphicsBackSpec {
         }
         half.ensure_vertex_mask = buffer_cache.enabled_vertex_buffers_mask();
 
+        let defer_uniforms = buffer_runtime.has_render_inline();
+        buffer_runtime
+            .guest_descriptor_queue
+            .begin_capture(self.shared.uses_descriptor_buffer, self.shared.bindless.is_some());
         for stage in self.spec.stages() {
-            buffer_runtime
-                .guest_descriptor_queue
-                .begin_capture(self.shared.uses_descriptor_buffer, self.shared.bindless.is_some());
-            buffer_cache.bind_host_stage_buffers(buffer_runtime, maxwell3d, gpu_memory, stage);
-            let first = half.entries.len() as u32;
-            half.entries
-                .extend_from_slice(buffer_runtime.guest_descriptor_queue.captured_entries());
-            half.stage_entries[stage] = (first, (half.entries.len() as u32) - first);
+            let first = buffer_runtime.guest_descriptor_queue.update_count() as u32;
+            buffer_cache.bind_host_stage_buffers_deferred(
+                buffer_runtime,
+                maxwell3d,
+                gpu_memory,
+                stage,
+                defer_uniforms.then_some(&mut half.stream_uniforms),
+            );
+            let count = (buffer_runtime.guest_descriptor_queue.update_count() as u32) - first;
+            half.stage_entries[stage] = (first, count);
+        }
+        let captured = buffer_runtime.guest_descriptor_queue.captured_entries();
+        if !captured.is_empty() {
+            half.entries.extend_from_slice(captured);
+        }
+        let inline_ring_now = buffer_runtime.inline_ring_write_pos();
+        if inline_ring_now != inline_ring_start {
+            half.inline_ring_end = inline_ring_now;
         }
         if buffer_cache.any_buffer_uploaded {
             buffer_runtime.post_copy_barrier();
@@ -2438,6 +2648,7 @@ pub struct GraphicsPipeline {
     /// Per-pipeline 8x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
     render_image_cache: Option<Box<RenderImageCache>>,
     /// Reusable scratch storage for `configure_render_impl` cache misses (zero heap allocs).
+    render_scratch_handles: Vec<u32>,
     render_scratch_views: Vec<ImageViewInOut>,
     render_scratch_samplers: Vec<SamplerId>,
     render_scratch_sampler_indices: Vec<u32>,
@@ -3065,6 +3276,7 @@ impl GraphicsPipeline {
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
+            render_scratch_handles: Vec::new(),
             render_scratch_views: Vec::new(),
             render_scratch_samplers: Vec::new(),
             render_scratch_sampler_indices: Vec::new(),
@@ -3740,7 +3952,9 @@ impl GraphicsPipeline {
         render_pass_cache: &mut RenderPassCache,
         channel: &mut ChannelInfo<'_>,
         null_buffer_address: vk::DeviceAddress,
-        half: &GraphicsBackHalf,
+        render_uniforms: Option<&mut RenderUniformResolver>,
+        device_memory: &MaxwellDeviceMemoryManager,
+        half: &mut GraphicsBackHalf,
         is_indexed: bool,
     ) -> bool {
         self.configure_render_impl(
@@ -3763,6 +3977,8 @@ impl GraphicsPipeline {
                 channel,
                 null_buffer_address,
             },
+            render_uniforms,
+            device_memory,
             half,
             is_indexed,
         )
@@ -4914,7 +5130,9 @@ impl GraphicsPipeline {
     fn configure_render_impl(
         &mut self,
         context: &mut ConfigureContext<'_, '_>,
-        half: &GraphicsBackHalf,
+        mut render_uniforms: Option<&mut RenderUniformResolver>,
+        device_memory: &MaxwellDeviceMemoryManager,
+        half: &mut GraphicsBackHalf,
         is_indexed: bool,
     ) -> bool {
         let spec = self.spec;
@@ -4927,6 +5145,68 @@ impl GraphicsPipeline {
             context.channel.kepler_compute,
             false,
         );
+
+        if half.handles_deferred {
+            let inline_slices = &half.inline_cbuf_slices[..half.inline_cbuf_count as usize];
+            let resolver_ref = render_uniforms.as_deref();
+            let gpu_mem = context.channel.gpu_memory;
+            let read_u32 = |addr: GPUVAddr| -> u32 {
+                if let Some(resolver) = resolver_ref {
+                    for s in inline_slices {
+                        if addr >= s.gpu_begin && addr + 4 <= s.gpu_begin + u64::from(s.size) {
+                            let rel = (addr - s.gpu_begin) as usize;
+                            let bytes = resolver.inline_slice(s.ring_offset, s.size);
+                            return u32::from_le_bytes([
+                                bytes[rel],
+                                bytes[rel + 1],
+                                bytes[rel + 2],
+                                bytes[rel + 3],
+                            ]);
+                        }
+                    }
+                }
+                u32::from_le_bytes(gpu_mem.read::<4>(addr))
+            };
+            half.handles.clear();
+            half.handles.reserve(num_image_elements);
+            for stage in spec.stages() {
+                let info = &self.shared.stage_infos[stage];
+                let cbufs = &context.channel.maxwell3d.state.shader_stages[stage].const_buffers;
+                let mut ptr_elem = self.stage_texture_ptr_base[stage];
+                for desc in &info.texture_descriptors {
+                    for index in 0..desc.count {
+                        let element = ptr_elem + index as usize;
+                        let raw = if self.any_texture_is_storage_ptr
+                            && self.texture_is_storage_ptr[element]
+                        {
+                            0
+                        } else {
+                            let cbuf = &cbufs[desc.cbuf_index as usize];
+                            let offset = desc.cbuf_offset + (index << desc.size_shift);
+                            let word = read_u32(cbuf.address + u64::from(offset));
+                            if desc.has_secondary {
+                                let sec_cbuf = &cbufs[desc.secondary_cbuf_index as usize];
+                                let sec = read_u32(
+                                    sec_cbuf.address + u64::from(desc.secondary_cbuf_offset),
+                                );
+                                (word << desc.shift_left) | (sec << desc.secondary_shift_left)
+                            } else {
+                                word
+                            }
+                        };
+                        half.handles.push(raw);
+                    }
+                    ptr_elem += desc.count as usize;
+                }
+                for desc in &info.image_descriptors {
+                    for index in 0..desc.count {
+                        let cbuf = &cbufs[desc.cbuf_index as usize];
+                        let offset = desc.cbuf_offset + (index << desc.size_shift);
+                        half.handles.push(read_u32(cbuf.address + u64::from(offset)));
+                    }
+                }
+            }
+        }
 
         let via_header_index =
             context.channel.maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
@@ -5005,6 +5285,21 @@ impl GraphicsPipeline {
         let mut fragment_entry = 0usize;
 
         if let Some(way) = hit_slot {
+            let mut uniform_resolve_tick = 0u64;
+            if !half.stream_uniforms.is_empty()
+                && let Some(resolver) = render_uniforms.as_deref_mut()
+            {
+                uniform_resolve_tick = context.scheduler.current_tick();
+                resolver.resolve_deferred_uniforms(
+                    context.memory_allocator,
+                    half.channel_id,
+                    &half.stream_uniforms,
+                    &mut half.entries,
+                    uses_descriptor_buffer,
+                    is_bindless,
+                    device_memory,
+                );
+            }
             let mut hit_views = [ImageViewInOut::default(); 32];
             let hit_view_count;
             let bound_view_serial;
@@ -5075,6 +5370,12 @@ impl GraphicsPipeline {
             if context.scheduler.current_tick() != geometry_tick {
                 context.scheduler.extend_collected_stamp(half.stamp);
                 context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
+            }
+            if !half.stream_uniforms.is_empty()
+                && context.scheduler.current_tick() != uniform_resolve_tick
+                && let Some(resolver) = render_uniforms.as_deref_mut()
+            {
+                resolver.extend_tick(uniform_resolve_tick);
             }
             return self.configure_draw(context, &rescaling, &render_area, mesh_reads_target);
         }
@@ -5156,6 +5457,21 @@ impl GraphicsPipeline {
             self.note_sampled_images(&images);
         }
 
+        let mut uniform_resolve_tick = 0u64;
+        if !half.stream_uniforms.is_empty()
+            && let Some(resolver) = render_uniforms.as_deref_mut()
+        {
+            uniform_resolve_tick = context.scheduler.current_tick();
+            resolver.resolve_deferred_uniforms(
+                context.memory_allocator,
+                half.channel_id,
+                &half.stream_uniforms,
+                &mut half.entries,
+                uses_descriptor_buffer,
+                is_bindless,
+                device_memory,
+            );
+        }
         if is_bindless {
             context
                 .guest_descriptor_queue
@@ -5322,6 +5638,12 @@ impl GraphicsPipeline {
         if context.scheduler.current_tick() != geometry_tick {
             context.scheduler.extend_collected_stamp(half.stamp);
             context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
+        }
+        if !half.stream_uniforms.is_empty()
+            && context.scheduler.current_tick() != uniform_resolve_tick
+            && let Some(resolver) = render_uniforms.as_deref_mut()
+        {
+            resolver.extend_tick(uniform_resolve_tick);
         }
         self.configure_draw(context, &rescaling, &render_area, mesh_reads_target)
     }

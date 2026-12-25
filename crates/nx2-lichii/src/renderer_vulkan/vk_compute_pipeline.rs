@@ -26,6 +26,8 @@ use nx2_gpu::engines::kepler_compute::KeplerCompute;
 
 use crate::buffer_cache::buffer_cache_base::{BufferCache, ComputeUniformBufferSizes};
 use crate::buffer_cache::command_arena::CommandArena;
+use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
+use crate::buffer_cache::uniform_stream_reuse::DeferredStreamUniform;
 use crate::cache_types::GPUVAddr;
 use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
@@ -45,7 +47,7 @@ use crate::renderer_vulkan::pipeline_helper::{
 use crate::renderer_vulkan::vk_bindless::{
     BINDLESS_DRAW_TABLE_BDA_OFFSET, BindlessHeap, BindlessShared,
 };
-use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
+use crate::renderer_vulkan::vk_buffer_cache::{BufferCacheRuntime, RenderUniformResolver};
 use crate::renderer_vulkan::vk_descriptor_pool::{
     DescriptorAllocator, DescriptorPool, PipelineLayoutCache,
 };
@@ -162,16 +164,22 @@ struct BuildState {
 pub struct ComputeBackHalf {
     pub commands: CommandArena,
     pub stamp: u64,
+    pub channel_id: usize,
+    pub inline_ring_end: u64,
     pub handles: Vec<u32>,
     pub entries: Vec<DescriptorUpdateEntry>,
+    pub stream_uniforms: Vec<DeferredStreamUniform>,
 }
 
 impl ComputeBackHalf {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.stamp = 0;
+        self.channel_id = 0;
+        self.inline_ring_end = 0;
         self.handles.clear();
         self.entries.clear();
+        self.stream_uniforms.clear();
     }
 }
 
@@ -199,6 +207,10 @@ impl ComputeBackSpec {
         let info = &self.shared.info;
         half.handles.clear();
         half.entries.clear();
+        half.stream_uniforms.clear();
+        half.inline_ring_end = 0;
+        half.channel_id = buffer_cache.current_channel_id();
+        let inline_ring_start = buffer_runtime.inline_ring_write_pos();
         buffer_cache.set_compute_uniform_buffer_state(
             info.constant_buffer_mask,
             &self.uniform_buffer_sizes,
@@ -250,12 +262,21 @@ impl ComputeBackSpec {
         }
 
         buffer_cache.unbind_compute_texture_buffers();
+        let defer_uniforms = buffer_runtime.has_render_inline();
         buffer_runtime
             .guest_descriptor_queue
             .begin_capture(self.shared.uses_descriptor_buffer, self.shared.bindless.is_some());
         buffer_cache.update_compute_buffers(buffer_runtime, gpu_memory);
-        buffer_cache.bind_host_compute_buffers(buffer_runtime, gpu_memory);
+        buffer_cache.bind_host_compute_buffers_deferred(
+            buffer_runtime,
+            gpu_memory,
+            defer_uniforms.then_some(&mut half.stream_uniforms),
+        );
         half.entries.extend_from_slice(buffer_runtime.guest_descriptor_queue.captured_entries());
+        let inline_ring_now = buffer_runtime.inline_ring_write_pos();
+        if inline_ring_now != inline_ring_start {
+            half.inline_ring_end = inline_ring_now;
+        }
         if buffer_cache.any_buffer_uploaded {
             buffer_runtime.post_copy_barrier();
             buffer_cache.any_buffer_uploaded = false;
@@ -907,7 +928,9 @@ impl ComputePipeline {
     pub fn configure_render(
         &mut self,
         context: &mut ConfigureContext<'_, '_>,
-        half: &ComputeBackHalf,
+        mut render_uniforms: Option<&mut RenderUniformResolver>,
+        device_memory: &MaxwellDeviceMemoryManager,
+        half: &mut ComputeBackHalf,
         linked_tsc: bool,
         deferred_bind: Option<&mut Option<BindCommand>>,
     ) -> ConfigureResult {
@@ -971,6 +994,21 @@ impl ComputePipeline {
                 image_index += 1;
             }
         }
+        let mut uniform_resolve_tick = 0u64;
+        if !half.stream_uniforms.is_empty()
+            && let Some(resolver) = render_uniforms.as_deref_mut()
+        {
+            uniform_resolve_tick = context.scheduler.current_tick();
+            resolver.resolve_deferred_uniforms(
+                context.memory_allocator,
+                half.channel_id,
+                &half.stream_uniforms,
+                &mut half.entries,
+                shared.uses_descriptor_buffer,
+                shared.bindless.is_some(),
+                device_memory,
+            );
+        }
         if shared.bindless.is_some() {
             context
                 .guest_descriptor_queue
@@ -984,6 +1022,12 @@ impl ComputePipeline {
         }
         context.guest_descriptor_queue.add_entries(&half.entries);
         context.scheduler.play_collected_arena(&half.commands, half.stamp, 0);
+        if !half.stream_uniforms.is_empty()
+            && context.scheduler.current_tick() != uniform_resolve_tick
+            && let Some(resolver) = render_uniforms.as_deref_mut()
+        {
+            resolver.extend_tick(uniform_resolve_tick);
+        }
         self.finish_configure(context, &views, &samplers, None, None, deferred_bind)
     }
 

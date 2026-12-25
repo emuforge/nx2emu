@@ -62,12 +62,14 @@ impl MaxwellDeviceMemoryManager {
     }
 
     /// `GetPointer`: where a device address is in memory, or `None` when nothing is behind it.
+    #[inline]
     #[must_use]
     pub fn get_pointer(&self, address: DAddr) -> Option<PAddr> {
         self.memory.ranges.find(address, 1).0
     }
 
     /// `TranslationGeneration`: changes whenever other memory is behind device addresses.
+    #[inline]
     #[must_use]
     pub fn translation_generation(&self) -> u64 {
         self.memory.ranges.generation()
@@ -96,15 +98,23 @@ impl MaxwellDeviceMemoryManager {
         self.memory.write_block_unsafe(address, src);
     }
 
+    #[inline]
     #[must_use]
     pub fn read_u32(&self, address: DAddr) -> u32 {
+        if (address & (DEVICE_PAGESIZE - 1)) <= DEVICE_PAGESIZE - 4 {
+            return self.memory.read_in_page::<u32>(address);
+        }
         let mut value = [0; 4];
         self.read_block_unsafe(address, &mut value);
         u32::from_le_bytes(value)
     }
 
+    #[inline]
     #[must_use]
     pub fn read_u64(&self, address: DAddr) -> u64 {
+        if (address & (DEVICE_PAGESIZE - 1)) <= DEVICE_PAGESIZE - 8 {
+            return self.memory.read_in_page::<u64>(address);
+        }
         let mut value = [0; 8];
         self.read_block_unsafe(address, &mut value);
         u64::from_le_bytes(value)

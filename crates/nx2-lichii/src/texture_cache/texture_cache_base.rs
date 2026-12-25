@@ -27,6 +27,7 @@ use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::fermi_2d;
 use crate::memory_manager::MemoryManager;
 use crate::page_filter::{ActivePageFilter, ActivePageRefCounts, PageFilter};
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::renderer_vulkan::vk_texture_cache::{
     AsyncBuffer, Framebuffer, Image, ImageAlloc, ImageView, Runtime, Sampler, TextureCacheParams,
@@ -176,8 +177,8 @@ pub struct TextureCacheChannelInfo {
     pub compute_image_table: DescriptorTable<TICEntry, ImageViewId>,
     pub compute_sampler_table: DescriptorTable<TSCEntry, SamplerId>,
 
-    pub image_views: HashMap<TICEntry, ImageViewId>,
-    pub samplers: HashMap<TSCEntry, SamplerId>,
+    pub(crate) image_views: FastHashMap<TICEntry, ImageViewId>,
+    pub(crate) samplers: FastHashMap<TSCEntry, SamplerId>,
 
     /// Indices into `gpu_page_table_storage`, which C++ points into.
     pub gpu_page_table: usize,
@@ -193,8 +194,8 @@ impl TextureCacheChannelInfo {
             graphics_sampler_table: DescriptorTable::default(),
             compute_image_table: DescriptorTable::default(),
             compute_sampler_table: DescriptorTable::default(),
-            image_views: HashMap::new(),
-            samplers: HashMap::new(),
+            image_views: FastHashMap::default(),
+            samplers: FastHashMap::default(),
             gpu_page_table: usize::MAX,
             sparse_page_table: usize::MAX,
         }
@@ -1035,7 +1036,7 @@ pub struct TextureCache {
 
     pub(super) rt_view_cache: [RenderTargetViewCacheEntry; RENDER_TARGET_VIEW_CACHE_SIZE],
 
-    pub(super) framebuffers: HashMap<RenderTargets, FramebufferId>,
+    pub(super) framebuffers: FastHashMap<RenderTargets, FramebufferId>,
     pub(super) view_framebuffers: HashMap<ImageViewId, Vec<RenderTargets>>,
     pub(super) page_table: PageMap<u64, Vec<ImageMapId>>,
     pub(super) sparse_views: HashMap<ImageId, Vec<ImageViewId>>,
@@ -1136,7 +1137,7 @@ pub struct TextureCache {
     pub(super) sentenced_image_view: DelayedDestructionRing<ImageView, TICKS_TO_DESTROY>,
     pub(super) sentenced_framebuffers: DelayedDestructionRing<Framebuffer, TICKS_TO_DESTROY>,
 
-    pub(super) image_allocs_table: HashMap<GPUVAddr, ImageAllocId>,
+    pub(super) image_allocs_table: FastHashMap<GPUVAddr, ImageAllocId>,
 
     pub(super) swizzle_data_buffer: ScratchBuffer<u8>,
     pub(super) unswizzle_data_buffer: ScratchBuffer<u8>,
@@ -1146,7 +1147,7 @@ pub struct TextureCache {
     pub(super) modification_tick: u64,
     pub(super) frame_tick: u64,
 
-    pub(super) kept_view_ranges: HashMap<u64, KeptViewRange>,
+    pub(super) kept_view_ranges: FastHashMap<u64, KeptViewRange>,
     pub(super) view_range_scratch: Vec<u32>,
     pub(super) view_header_scratch: Vec<u32>,
     pub(super) next_fill_serial: u64,

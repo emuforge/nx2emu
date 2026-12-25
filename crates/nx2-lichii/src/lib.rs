@@ -38,3 +38,41 @@ pub use renderer::{
 };
 pub use renderer_vulkan::vk_frame_dump::{self, Readbacks};
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
+
+/// Configures NVIDIA's shader disk cache environment variables before any Vulkan/GL driver loads
+/// (matching Lichii `main.cpp:SetUpNvidiaShaderDiskCache`). Respects user overrides if either
+/// variable is already set. Must be called once at process startup before spawning threads.
+pub fn configure_nvidia_shader_disk_cache() {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        use std::path::PathBuf;
+
+        if std::env::var_os("__GL_SHADER_DISK_CACHE_PATH").is_none() {
+            let base = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| v.as_encoded_bytes().first() == Some(&b'/'))
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| v.as_encoded_bytes().first() == Some(&b'/'))
+                        .map(|h| PathBuf::from(h).join(".cache"))
+                });
+            if let Some(base) = base {
+                let folder = base.join("nx2emu").join("nvidia");
+                if std::fs::create_dir_all(&folder).is_ok() {
+                    // SAFETY: called once at process startup in main() before threads are spawned
+                    // or graphics drivers are loaded.
+                    unsafe {
+                        std::env::set_var("__GL_SHADER_DISK_CACHE_PATH", &folder);
+                    }
+                }
+            }
+        }
+        if std::env::var_os("__GL_SHADER_DISK_CACHE_SIZE").is_none() {
+            // SAFETY: called once at process startup in main() before threads are spawned or
+            // graphics drivers are loaded.
+            unsafe {
+                std::env::set_var("__GL_SHADER_DISK_CACHE_SIZE", "10737418240");
+            }
+        }
+    }
+}
