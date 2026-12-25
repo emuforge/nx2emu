@@ -402,3 +402,155 @@ fn a_barrier_that_all_lanes_pass_stays_where_it_is() {
     assert!(meets("R0", nothing));
     assert!(meets("R2", skip));
 }
+
+#[test]
+fn bindless_bda_spirv_validates_for_buffers_textures_images_and_push_constants() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    struct BindlessWorld {
+        code: Vec<u128>,
+        in_pixels: bool,
+    }
+    impl BindlessWorld {
+        fn new(text: &str, in_pixels: bool) -> Self {
+            let code = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| assemble(line).unwrap_or_else(|e| panic!("{e}")).bits())
+                .collect();
+            Self { code, in_pixels }
+        }
+    }
+    impl Environment for BindlessWorld {
+        fn header(&self) -> &[u32; 32] {
+            &[0; 32]
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, bank: u32, offset: u32) -> Option<u32> {
+            Some(match (bank, offset) {
+                (0, 0x10) => 0x0,
+                (0, 0x14) => 0x1,
+                (0, 0x20) => 0x100,
+                (0, 0x24) => 0x200,
+                (0, 0x28) => 0x300,
+                (0, 0x2c) => 0x400,
+                _ => 0,
+            })
+        }
+        fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
+            Some(match handle {
+                0x100 => (TextureKind::D2, TexelKind::Float),
+                0x200 => (TextureKind::D2, TexelKind::Uint),
+                0x300 => (TextureKind::D2Array, TexelKind::Float),
+                0x400 => (TextureKind::D2, TexelKind::Uint),
+                _ => (TextureKind::D2, TexelKind::Float),
+            })
+        }
+        fn is_pointer(&mut self, bank: u32, offset: u32) -> bool {
+            bank == 0 && offset == 0x10
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [8, 1, 1], ..ComputeSizes::default() }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            [0; 3]
+        }
+        fn is_in_pixels(&mut self) -> bool {
+            self.in_pixels
+        }
+    }
+
+    fn validate_spirv(name: &str, spirv: &[u32]) {
+        let mut child = match Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.2", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!("failed to spawn spirv-val: {err}"),
+        };
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "spirv-val failed for {name}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let host = HostProfile {
+        bindless_bda: true,
+        bindless_first_row: 3,
+        formatless_reads: true,
+        nonuniform_indexing: true,
+        rescaling: Some(crate::Rescaling {
+            up_scale: 2,
+            down_shift: 0,
+            first_texture: 0,
+            first_image: 0,
+        }),
+        ..HostProfile::default()
+    };
+
+    // 1. Compute shader: out-of-order CB banks (2 then 0), SSBO read+write, 2D Texture sample,
+    //    StorageImage read (SULD), StorageImage write (SUST), StorageImage atomic (SUATOM), and BAR.SYNC.
+    let compute_asm = "
+        LDC.B32 R10, RZ, c[0x2][0x0]
+        ULDC.B64 UR4, c[0x0][0x10]
+        MOV R2, RZ, lanes=0xf
+        MOV R3, RZ, lanes=0xf
+        TEX.2D.LZ R4, RZ, PT, R2, RZ, c[0x0][0x20], mask=0x1
+        MOV R8, c[0x0][0x24], lanes=0xf
+        SULD.P.2D.STRONG_SYS.LU R12, PT, R2, R8, mask=0x1
+        SUST.P.2D.STRONG_SYS.LU R2, R12, R8, mask=0x1
+        MOV R9, c[0x0][0x2c], lanes=0xf
+        SUATOM.2D.U32.STRONG_SYS.LU.ADD R16, PT, R2, R10, R9
+        BAR.SYNC
+        IADD3 R0, PT, PT, R4, R12, R16, !PT, !PT
+        STG.UR64.B32 RZ, UR4, 0x0, R0
+        EXIT PT
+    ";
+    let mut world = BindlessWorld::new(compute_asm, false);
+    let tr = translate(Stage::Compute, 0, &mut world, &host).expect("compute bindless_bda");
+    assert_eq!(tr.first_row, Some(3));
+    validate_spirv("compute_bindless_bda", &tr.spirv);
+
+    // 2. Vertex shader combining CB, Texture (TLD -> rescaling), AND RenderArea (is_in_pixels) in ONE push constant block.
+    let vertex_asm = "
+        LDC.B32 R2, RZ, c[0x0][0x0]
+        MOV R3, RZ, lanes=0xf
+        TLD.2D.LZ R4, RZ, PT, R2, RZ, c[0x0][0x20], mask=0x1
+        AST RZ, 0x70, RZ, R4, more=0x0
+        AST RZ, 0x74, RZ, R4, more=0x0
+        AST RZ, 0x78, RZ, R4, more=0x0
+        AST RZ, 0x7c, RZ, R4, more=0x0
+        EXIT PT
+    ";
+    let mut vworld = BindlessWorld::new(vertex_asm, true);
+    let vtr = translate(Stage::Vertex, 0, &mut vworld, &host).expect("vertex bindless_bda");
+    assert!(vtr.reads_rescaling);
+    assert!(vtr.reads_render_area);
+    validate_spirv("vertex_bindless_bda", &vtr.spirv);
+
+    // 3. Fragment shader with depth texture + color 2D array texture + rescaling + non-zero first_row.
+    let frag_asm = "
+        MOV R2, RZ, lanes=0xf
+        MOV R3, RZ, lanes=0xf
+        MOV R4, RZ, lanes=0xf
+        TEX.2D.DC.LZ R8, RZ, PT, R2, R4, c[0x0][0x20], mask=0x1
+        TEX.ARRAY_2D.LZ R12, RZ, PT, R2, R4, c[0x0][0x28], mask=0x1
+        FADD R0, R8, R12
+        EXIT PT
+    ";
+    let mut fworld = BindlessWorld::new(frag_asm, false);
+    let ftr = translate(Stage::Fragment, 0, &mut fworld, &host).expect("fragment bindless_bda");
+    validate_spirv("fragment_bindless_bda", &ftr.spirv);
+}

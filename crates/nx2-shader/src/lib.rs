@@ -234,6 +234,12 @@ pub struct HostProfile {
     /// Task and mesh programs read their buffers by address, for drivers that lose the descriptor sets of these stages. See
     /// [`Translation::first_row`]. This needs `bufferDeviceAddress`.
     pub meshes_by_address: bool,
+    /// Read all buffers via PhysicalStorageBuffer BDA and all textures/images via global bindless
+    /// descriptor arrays (Set 0: Binding 0 samplers, Binding 1 sampled images, Binding 2 storage
+    /// images) indexed by a draw-table BDA at push constant byte offset 48.
+    pub bindless_bda: bool,
+    /// First 16-byte row in the draw table belonging to this stage when [`Self::bindless_bda`] is true.
+    pub bindless_first_row: u32,
     /// Cooperative matrices of 16-bit floats: rows, columns and inner size. `None` when there are none.
     pub cooperative_matrix: Option<[u32; 3]>,
     /// The host draws at another size than the console.

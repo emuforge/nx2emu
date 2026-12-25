@@ -44,7 +44,9 @@ mod op {
     pub const CompositeConstruct: u16 = 80;
     pub const ConstantComposite: u16 = 44;
     pub const TypeImage: u16 = 25;
+    pub const TypeSampler: u16 = 26;
     pub const TypeSampledImage: u16 = 27;
+    pub const SampledImage: u16 = 86;
     pub const ImageSampleImplicitLod: u16 = 87;
     pub const ImageSampleExplicitLod: u16 = 88;
     pub const ImageSampleDrefImplicitLod: u16 = 89;
@@ -270,6 +272,20 @@ struct Writer<'a> {
     /// The push constants of [`Rescaling`], and those with the render area's size.
     rescaling_words: Option<Id>,
     render_area: Option<Id>,
+    /// Unified 64-byte push constant block used when `host.bindless_bda` is true.
+    unified_pushed: Option<Id>,
+    /// Indices into `self.globals` of each resource's row-index `OpConstant` value word (1:1 with `self.resources`).
+    bindless_row_consts: Vec<usize>,
+    /// Global bindless sampler runtime array variable at `(Set 0, Binding 0)`.
+    bindless_samplers: Option<Id>,
+    /// Global bindless sampled-image runtime arrays at `(Set 0, Binding 1)`, keyed by `OpTypeImage` id.
+    bindless_sampled_images: BTreeMap<Id, Id>,
+    /// Global bindless storage-image runtime arrays at `(Set 0, Binding 2)`, keyed by `OpTypeImage` id.
+    bindless_storage_images: BTreeMap<Id, Id>,
+    /// In `bindless_bda` mode: `(img_slot_id, samp_slot_id)` loaded in `self.early` for each texture number.
+    bindless_texture_slots: BTreeMap<u16, (Id, Id)>,
+    /// In `bindless_bda` mode: `img_slot_id` loaded in `self.early` for each storage image number.
+    bindless_image_slots: BTreeMap<u16, Id>,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -438,6 +454,13 @@ pub fn write(
         meetings: None,
         rescaling_words: None,
         render_area: None,
+        unified_pushed: None,
+        bindless_row_consts: Vec::new(),
+        bindless_samplers: None,
+        bindless_sampled_images: BTreeMap::new(),
+        bindless_storage_images: BTreeMap::new(),
+        bindless_texture_slots: BTreeMap::new(),
+        bindless_image_slots: BTreeMap::new(),
     };
     writer.module()
 }
@@ -537,17 +560,55 @@ impl Writer<'_> {
     }
 
     fn is_by_address(&self) -> bool {
-        self.host.meshes_by_address && matches!(self.stage, Stage::Task | Stage::Mesh)
+        self.host.bindless_bda
+            || (self.host.meshes_by_address && matches!(self.stage, Stage::Task | Stage::Mesh))
     }
 
     /// The first row of the program's resources in the table.
     fn first_row(&self) -> u32 {
-        if self.stage == Stage::Task { TASK_ROW } else { 0 }
+        if self.host.bindless_bda {
+            self.host.bindless_first_row
+        } else if self.stage == Stage::Task {
+            TASK_ROW
+        } else {
+            0
+        }
+    }
+
+    /// Unified 64-byte PushConstant block for `bindless_bda` shaders:
+    ///   offset  0: rescaling_textures: uint[4]
+    ///   offset 16: rescaling_images:   uint[2]
+    ///   offset 24: down_factor:        float
+    ///   offset 32: render_area:        vec4<float>
+    ///   offset 48: draw_table_bda:     uvec2
+    pub(super) fn unified_pushed_var(&mut self) -> Id {
+        if let Some(variable) = self.unified_pushed {
+            return variable;
+        }
+        let (int, float) = (self.int(), self.float());
+        let [textures, images] = [4u32, 2u32].map(|count| {
+            let count = self.number(count);
+            let array = self.id();
+            put(&mut self.globals, op::TypeArray, &[array, int, count]);
+            put(&mut self.decorations, op::Decorate, &[array, 6, 4]);
+            array
+        });
+        let vec4_f = self.global(op::TypeVector, &[float, 4]);
+        let uvec2 = self.global(op::TypeVector, &[int, 2]);
+        let block = self.id();
+        put(&mut self.globals, op::TypeStruct, &[block, textures, images, float, vec4_f, uvec2]);
+        put(&mut self.decorations, op::Decorate, &[block, 2]);
+        for (member, offset) in [(0u32, 0u32), (1, 16), (2, 24), (3, 32), (4, 48)] {
+            put(&mut self.decorations, op::MemberDecorate, &[block, member, 35, offset]);
+        }
+        let variable = self.pushed(block);
+        self.unified_pushed = Some(variable);
+        variable
     }
 
     fn module(mut self) -> Result<Translation, Error> {
         let samples = !self.program.textures.is_empty() || !self.program.images.is_empty();
-        if self.is_by_address() && samples {
+        if !self.host.bindless_bda && self.is_by_address() && samples {
             let text = "the host's task and mesh programs have no textures";
             return Err(Error::Other(text.into()));
         }
@@ -633,8 +694,12 @@ impl Writer<'_> {
         self.plain(op::FunctionEnd, &[]);
         let early = std::mem::take(&mut self.early);
         self.code.splice(self.early_at..self.early_at, early);
-        if self.is_by_address() && self.resources.len() > TASK_ROW as usize {
+        if !self.host.bindless_bda && self.is_by_address() && self.resources.len() > TASK_ROW as usize
+        {
             return Err(Error::Other("a task or mesh program has too many buffers".into()));
+        }
+        if self.host.bindless_bda {
+            self.patch_bindless_rows();
         }
         if has_epilogue {
             let main = self.main;
@@ -676,10 +741,11 @@ impl Writer<'_> {
         entry.extend(self.outputs.values().map(|(variable, _)| variable));
         // From version 1.4 on, an entry point lists all variables. The extension for mesh programs needs that version.
         let needs_mesh = is_mesh || self.reads_primitives;
-        if needs_mesh {
+        let needs_1_4 = needs_mesh || self.host.bindless_bda;
+        if needs_1_4 {
             entry.extend(&self.others);
         }
-        let version = if needs_mesh { 0x0001_0400 } else { 0x0001_0300 };
+        let version = if needs_1_4 { 0x0001_0400 } else { 0x0001_0300 };
         put(&mut self.head, op::EntryPoint, &entry);
         let mut spirv = vec![0x0723_0203, version, 0, self.next, 0];
         for section in [&self.head, &self.modes, &self.decorations, &self.globals, &self.code] {
@@ -786,6 +852,12 @@ impl Writer<'_> {
         if self.is_by_address() {
             capabilities.push(5347);
         }
+        let uses_bindless_images = self.host.bindless_bda
+            && (!self.program.textures.is_empty() || !self.program.images.is_empty());
+        if uses_bindless_images {
+            // RuntimeDescriptorArray (SPV_EXT_descriptor_indexing)
+            capabilities.push(5302);
+        }
         if counts_lanes {
             // Groups: their numbers, votes, arithmetic, ballots and shuffles.
             capabilities.extend([61, 62, 63, 64, 65]);
@@ -825,6 +897,9 @@ impl Writer<'_> {
         }
         if self.is_by_address() {
             put(&mut self.head, op::Extension, &text("SPV_KHR_physical_storage_buffer"));
+        }
+        if uses_bindless_images {
+            put(&mut self.head, op::Extension, &text("SPV_EXT_descriptor_indexing"));
         }
         let mut import = vec![self.extended];
         import.extend(text("GLSL.std.450"));
@@ -1664,6 +1739,31 @@ impl Writer<'_> {
         let words = [of, dimension, depth.into(), kind.axes().1.into(), 0, 1, 0];
         let image = self.global(op::TypeImage, &words);
         let sampled = self.global(op::TypeSampledImage, &[image]);
+        if self.host.bindless_bda {
+            let (img_slot, samp_slot) =
+                self.bindless_texture_slots.get(&number).copied().unwrap_or_else(|| {
+                    let (bank, offset) = (bank.into(), offset.into());
+                    let resource = Resource::Texture { bank, offset, count: 1, kind, depth };
+                    let row = self.load_draw_row(resource);
+                    std::mem::swap(&mut self.code, &mut self.early);
+                    let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
+                    let samp_slot = self.on_ints(op::CompositeExtract, &[row, 1]);
+                    std::mem::swap(&mut self.code, &mut self.early);
+                    self.bindless_texture_slots.insert(number, (img_slot, samp_slot));
+                    (img_slot, samp_slot)
+                });
+            let img_arr = self.bindless_image_array(image, 1);
+            let samp_arr = self.bindless_sampler_array();
+            let sampler_ty = self.global(op::TypeSampler, &[]);
+            let img_ptr_ty = self.pointer(0, image);
+            let samp_ptr_ty = self.pointer(0, sampler_ty);
+            let img_ptr = self.emit(op::AccessChain, img_ptr_ty, &[img_arr, img_slot]);
+            let samp_ptr = self.emit(op::AccessChain, samp_ptr_ty, &[samp_arr, samp_slot]);
+            let img_val = self.emit(op::Load, image, &[img_ptr]);
+            let samp_val = self.emit(op::Load, sampler_ty, &[samp_ptr]);
+            let combined = self.emit(op::SampledImage, sampled, &[img_val, samp_val]);
+            return (combined, image);
+        }
         let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
             let (bank, offset) = (bank.into(), offset.into());
             let resource = Resource::Texture { bank, offset, count: 1, kind, depth };
@@ -1806,13 +1906,31 @@ impl Writer<'_> {
                 _ => None,
             });
         let image = self.global(op::TypeImage, &[of, dimension, 0, is_array.into(), 0, 2, format]);
-        let variable = self.images.get(&number).copied().unwrap_or_else(|| {
-            let (bank, offset) = (bank.into(), offset.into());
-            let resource = Resource::Image { bank, offset, count: 1, kind, written };
-            let variable = self.bind(0, image, resource);
-            self.images.insert(number, variable);
-            variable
-        });
+        let variable = if self.host.bindless_bda {
+            let img_slot = self.bindless_image_slots.get(&number).copied().unwrap_or_else(|| {
+                let (bank, offset) = (bank.into(), offset.into());
+                let resource = Resource::Image { bank, offset, count: 1, kind, written };
+                let row = self.load_draw_row(resource);
+                std::mem::swap(&mut self.code, &mut self.early);
+                let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
+                std::mem::swap(&mut self.code, &mut self.early);
+                self.bindless_image_slots.insert(number, img_slot);
+                img_slot
+            });
+            let img_arr = self.bindless_image_array(image, 2);
+            let ptr_ty = self.pointer(0, image);
+            let ptr = self.emit(op::AccessChain, ptr_ty, &[img_arr, img_slot]);
+            self.images.insert(number, ptr);
+            ptr
+        } else {
+            self.images.get(&number).copied().unwrap_or_else(|| {
+                let (bank, offset) = (bank.into(), offset.into());
+                let resource = Resource::Image { bank, offset, count: 1, kind, written };
+                let variable = self.bind(0, image, resource);
+                self.images.insert(number, variable);
+                variable
+            })
+        };
         let mut place = x[..axes + usize::from(is_array)].to_vec();
         if is_read {
             self.rescale_image_read(number, &mut place);
@@ -2110,15 +2228,100 @@ impl Writer<'_> {
         }
     }
 
-    /// Where the next resource's address is, read before the program's first block: a pointer to `kind`.
-    fn find(&mut self, kind: Id, resource: Resource) -> Id {
-        const ALIGNED: u32 = 2;
-        std::mem::swap(&mut self.code, &mut self.early);
+    /// Global bindless sampler runtime array at `(Set 0, Binding 0)`.
+    fn bindless_sampler_array(&mut self) -> Id {
+        if let Some(variable) = self.bindless_samplers {
+            return variable;
+        }
+        let sampler = self.global(op::TypeSampler, &[]);
+        let array = self.global(op::TypeRuntimeArray, &[sampler]);
+        let ptr_ty = self.pointer(0, array);
+        let variable = self.id();
+        put(&mut self.globals, op::Variable, &[ptr_ty, variable, 0]);
+        put(&mut self.decorations, op::Decorate, &[variable, 34, 0]);
+        put(&mut self.decorations, op::Decorate, &[variable, 33, 0]);
+        self.others.push(variable);
+        self.bindless_samplers = Some(variable);
+        variable
+    }
+
+    /// Global bindless image runtime array at `(Set 0, Binding binding)` (1 = sampled, 2 = storage).
+    fn bindless_image_array(&mut self, image_type: Id, binding: u32) -> Id {
+        let map = if binding == 1 {
+            &self.bindless_sampled_images
+        } else {
+            &self.bindless_storage_images
+        };
+        if let Some(&variable) = map.get(&image_type) {
+            return variable;
+        }
+        let array = self.global(op::TypeRuntimeArray, &[image_type]);
+        let ptr_ty = self.pointer(0, array);
+        let variable = self.id();
+        put(&mut self.globals, op::Variable, &[ptr_ty, variable, 0]);
+        put(&mut self.decorations, op::Decorate, &[variable, 34, 0]);
+        put(&mut self.decorations, op::Decorate, &[variable, 33, binding]);
+        self.others.push(variable);
+        if binding == 1 {
+            self.bindless_sampled_images.insert(image_type, variable);
+        } else {
+            self.bindless_storage_images.insert(image_type, variable);
+        }
+        variable
+    }
+
+    /// Non-deduplicated `OpConstant %u32` placeholder for a resource's draw-table row index.
+    fn next_bindless_row_const(&mut self) -> Id {
+        let int = self.int();
+        let id = self.id();
+        put(&mut self.globals, op::Constant, &[int, id, 0]);
+        self.bindless_row_consts.push(self.globals.len() - 1);
+        id
+    }
+
+    /// Patches each resource's row-index `OpConstant` to match Lichii's canonical descriptor order:
+    /// ConstantBuffers (sorted by bank), StorageBuffers, Textures, Images, offset by `bindless_first_row`.
+    fn patch_bindless_rows(&mut self) {
+        debug_assert_eq!(self.bindless_row_consts.len(), self.resources.len());
+        let mut cbs: Vec<(u32, usize)> = Vec::new();
+        let mut ssbos: Vec<usize> = Vec::new();
+        let mut textures: Vec<usize> = Vec::new();
+        let mut images: Vec<usize> = Vec::new();
+        for (idx, resource) in self.resources.iter().enumerate() {
+            match *resource {
+                Resource::ConstantBuffer { bank, .. } => cbs.push((bank, idx)),
+                Resource::StorageBuffer { .. } => ssbos.push(idx),
+                Resource::Texture { .. } => textures.push(idx),
+                Resource::Image { .. } => images.push(idx),
+            }
+        }
+        cbs.sort_unstable_by_key(|&(bank, _)| bank);
+        let mut row = self.host.bindless_first_row;
+        for (_, idx) in cbs {
+            self.globals[self.bindless_row_consts[idx]] = row;
+            row += 1;
+        }
+        for idx in ssbos.into_iter().chain(textures).chain(images) {
+            self.globals[self.bindless_row_consts[idx]] = row;
+            row += 1;
+        }
+    }
+
+    /// Loads the PhysicalStorageBuffer table pointer once in `self.early`.
+    fn table_ptr(&mut self) -> Id {
+        if let Some(table) = self.table {
+            return table;
+        }
         let int = self.int();
         let (pair, four) =
             (self.global(op::TypeVector, &[int, 2]), self.global(op::TypeVector, &[int, 4]));
         let rows = self.buffer_type(four, op::TypeRuntimeArray, 16, &[]);
-        let table = self.table.unwrap_or_else(|| {
+        let address = if self.host.bindless_bda {
+            let pushed = self.unified_pushed_var();
+            let (kind, member) = (self.pointer(PUSHED, pair), self.number(4));
+            let at = self.emit(op::AccessChain, kind, &[pushed, member]);
+            self.emit(op::Load, pair, &[at])
+        } else {
             let block = self.global(op::TypeStruct, &[four, four]);
             put(&mut self.decorations, op::Decorate, &[block, 2]);
             for member in 0..2 {
@@ -2133,23 +2336,47 @@ impl Writer<'_> {
             let words = self.emit(op::AccessChain, kind, &[pushed, zero]);
             let words = self.emit(op::Load, four, &[words]);
             // Mesa before 25.1 on Intel has pushed words two places further on: what is at 2 and 3 are the first ones.
-            let address = self.emit(op::VectorShuffle, pair, &[words, words, 2, 3]);
-            let kind = self.pointer(BY_ADDRESS, rows);
-            self.emit(op::Bitcast, kind, &[address])
-        });
+            self.emit(op::VectorShuffle, pair, &[words, words, 2, 3])
+        };
+        let kind = self.pointer(BY_ADDRESS, rows);
+        let table = self.emit(op::Bitcast, kind, &[address]);
         self.table = Some(table);
-        let row = self.first_row() + self.resources.len() as u32;
-        let (to_row, zero, row) =
-            (self.pointer(BY_ADDRESS, four), self.number(0), self.number(row));
-        let row = self.emit(op::AccessChain, to_row, &[table, zero, row]);
+        table
+    }
+
+    /// Loads one 16-byte `uvec4` row from the draw table in `self.early` and registers `resource`.
+    fn load_draw_row(&mut self, resource: Resource) -> Id {
+        const ALIGNED: u32 = 2;
+        std::mem::swap(&mut self.code, &mut self.early);
+        let int = self.int();
+        let four = self.global(op::TypeVector, &[int, 4]);
+        let table = self.table_ptr();
+        let row_idx = if self.host.bindless_bda {
+            self.next_bindless_row_const()
+        } else {
+            let row = self.first_row() + self.resources.len() as u32;
+            self.number(row)
+        };
+        let (to_row, zero) = (self.pointer(BY_ADDRESS, four), self.number(0));
+        let row = self.emit(op::AccessChain, to_row, &[table, zero, row_idx]);
         let row = self.emit(op::Load, four, &[row, ALIGNED, 16]);
+        self.resources.push(resource);
+        std::mem::swap(&mut self.code, &mut self.early);
+        row
+    }
+
+    /// Where the next resource's address is, read before the program's first block: a pointer to `kind`.
+    fn find(&mut self, kind: Id, resource: Resource) -> Id {
+        let row = self.load_draw_row(resource);
+        std::mem::swap(&mut self.code, &mut self.early);
+        let int = self.int();
+        let pair = self.global(op::TypeVector, &[int, 2]);
         let address = self.emit(op::VectorShuffle, pair, &[row, row, 0, 1]);
         let kind = self.pointer(BY_ADDRESS, kind);
         let address = self.emit(op::Bitcast, kind, &[address]);
         let (bytes, two) = (self.on_ints(op::CompositeExtract, &[row, 2]), self.number(2));
         let words = self.on_ints(op::ShiftRightLogical, &[bytes, two]);
         self.sizes_of.insert(address, words);
-        self.resources.push(resource);
         std::mem::swap(&mut self.code, &mut self.early);
         address
     }

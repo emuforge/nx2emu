@@ -55,6 +55,11 @@ impl Writer<'_> {
         if let Some(variable) = self.rescaling_words {
             return variable;
         }
+        if self.host.bindless_bda {
+            let variable = self.unified_pushed_var();
+            self.rescaling_words = Some(variable);
+            return variable;
+        }
         let (int, float) = (self.int(), self.float());
         // These types have a layout, so they are not those that other variables share.
         let [textures, images] = [TEXTURE_WORDS, IMAGE_WORDS].map(|count| {

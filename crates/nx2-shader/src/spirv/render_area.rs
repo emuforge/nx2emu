@@ -82,17 +82,24 @@ impl Writer<'_> {
     fn render_area(&mut self, axis: u32) -> Id {
         let float = self.float();
         let four = self.global(op::TypeVector, &[float, 4]);
-        let variable = self.render_area.unwrap_or_else(|| {
-            let block = self.id();
-            put(&mut self.globals, op::TypeStruct, &[block, four]);
-            put(&mut self.decorations, op::Decorate, &[block, 2]);
-            let start = self.host.push_constants_at;
-            put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, start]);
-            self.pushed(block)
-        });
-        self.render_area = Some(variable);
-        let (kind, zero) = (self.pointer(PUSHED, four), self.number(0));
-        let at = self.emit(op::AccessChain, kind, &[variable, zero]);
+        let (variable, member) = if self.host.bindless_bda {
+            let variable = self.unified_pushed_var();
+            self.render_area = Some(variable);
+            (variable, self.number(3))
+        } else {
+            let variable = self.render_area.unwrap_or_else(|| {
+                let block = self.id();
+                put(&mut self.globals, op::TypeStruct, &[block, four]);
+                put(&mut self.decorations, op::Decorate, &[block, 2]);
+                let start = self.host.push_constants_at;
+                put(&mut self.decorations, op::MemberDecorate, &[block, 0, 35, start]);
+                self.pushed(block)
+            });
+            self.render_area = Some(variable);
+            (variable, self.number(0))
+        };
+        let kind = self.pointer(PUSHED, four);
+        let at = self.emit(op::AccessChain, kind, &[variable, member]);
         let area = self.emit(op::Load, four, &[at]);
         self.emit(op::CompositeExtract, float, &[area, axis])
     }
