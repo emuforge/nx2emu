@@ -89,7 +89,8 @@ impl Gpu {
                     back.gpu.channels.get(&id).map(|c| c.engines.maxwell_3d.dirty.tables.clone())
                 }) {
                     for i in 0..crate::engines::maxwell_3d::NUM_REGS {
-                        self.shared.dirty_bits[i] = (tables[0][i], tables[1][i]);
+                        self.shared.state_pack_meta[i] =
+                            crate::gpu::pack_state_meta(i, tables[0][i], tables[1][i]);
                     }
                     channel.engines.maxwell_3d.dirty.tables = tables;
                     self.shared.dirty_tables_synced = true;
@@ -97,9 +98,9 @@ impl Gpu {
             } else {
                 split.ring.defer(move |back| back.gpu.open(id, space));
                 let tables = &mut channel.engines.maxwell_3d.dirty.tables;
-                for (i, &(d0, d1)) in self.shared.dirty_bits.iter().enumerate() {
-                    tables[0][i] = d0;
-                    tables[1][i] = d1;
+                for (i, &meta) in self.shared.state_pack_meta.iter().enumerate() {
+                    tables[0][i] = ((meta >> 16) & 0xff) as u8;
+                    tables[1][i] = (meta >> 24) as u8;
                 }
             }
         } else if self.shared.renderer.is_rasterizer() {

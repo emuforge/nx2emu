@@ -484,9 +484,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    let dirty = self.shared.dirty_bits[method];
+                    let meta = self.shared.state_pack_meta[method];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
+                        split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
@@ -499,9 +499,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    let dirty = self.shared.dirty_bits[method];
+                    let meta = self.shared.state_pack_meta[method];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
+                        split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
@@ -587,10 +587,10 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    let dirty = self.shared.dirty_bits[method];
+                    let meta = self.shared.state_pack_meta[method];
                     self.named(class, method);
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
+                        split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
@@ -604,10 +604,10 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
-                    let dirty = self.shared.dirty_bits[method];
+                    let meta = self.shared.state_pack_meta[method];
                     self.named(class, method);
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(method, argument, breaks_fast_draw, groups, dirty);
+                        split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
@@ -694,12 +694,12 @@ impl Context<'_> {
             front.in_instance_loop = false;
             let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
             let groups = self.shared.groups[method];
-            let dirty = self.shared.dirty_bits[method];
+            let meta = self.shared.state_pack_meta[method];
             if (flags & FLAG_KNOWN) == 0 {
                 self.named(class, method);
             }
             if let Some(split) = self.shared.split() {
-                split.ring.state_write(method, value, breaks_fast_draw, groups, dirty);
+                split.ring.state_write(meta, value, breaks_fast_draw, groups);
             }
             return;
         }
@@ -902,9 +902,9 @@ impl Context<'_> {
                     self.channel.front.in_instance_loop = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[m];
-                    let dirty = self.shared.dirty_bits[m];
+                    let meta = self.shared.state_pack_meta[m];
                     if let Some(split) = self.shared.split() {
-                        split.ring.state_write(m, arg, breaks_fast_draw, groups, dirty);
+                        split.ring.state_write(meta, arg, breaks_fast_draw, groups);
                     }
                     continue;
                 }

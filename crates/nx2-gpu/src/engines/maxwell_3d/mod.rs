@@ -400,14 +400,13 @@ impl Context<'_> {
     }
 
     /// Coalesced back-side state register block write (`Maxwell3D::StoreStateRegisters`).
-    /// Each packed word holds `(method as u64) | ((value as u64) << 32)`. Applies the
-    /// front-accumulated 256-bit `dirty_mask` once per block instead of probing `dirty.tables` on
-    /// every register (matching Lichii `maxwell_3d.cpp:912-1005`).
+    /// Each packed word holds `method (0..12) | watched (bit 12) | is_key (bit 13) | d0 (16..24) |
+    /// d1 (24..32) | (value << 32)`, so the hot loop needs zero `dirty.tables`/`WATCH_MASK`/
+    /// `key_mask` memory loads per register.
     #[inline]
     pub(crate) fn maxwell_3d_store_state_registers(
         &mut self,
         writes: &[u64],
-        dirty_mask: &[u64; 4],
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
@@ -426,66 +425,116 @@ impl Context<'_> {
             ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
-        // Tight register + shadow + render_view loop with zero `dirty.tables` touches.
+        let flags = &mut maxwell_3d.dirty.flags;
         match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
-            (true, Some(rv)) => {
+            (true, Some(rv)) if !rv.has_custom_key_mask() => {
                 let mut words_mask = rv.dirty_words_mask();
                 let mut key = rv.key_dirty();
                 for &entry in writes {
-                    let method = (entry as u32) as usize;
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
                     if method >= NUM_REGS {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
+                    rv.note_prepacked_into(
+                        method,
+                        u64::from((lo >> 12) & 1),
+                        u64::from((lo >> 13) & 1),
+                        &mut words_mask,
+                        &mut key,
+                    );
+                }
+                rv.commit_noted(words_mask, key);
+            }
+            (false, Some(rv)) if !rv.has_custom_key_mask() => {
+                let mut words_mask = rv.dirty_words_mask();
+                let mut key = rv.key_dirty();
+                for &entry in writes {
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
+                    rv.note_prepacked_into(
+                        method,
+                        u64::from((lo >> 12) & 1),
+                        u64::from((lo >> 13) & 1),
+                        &mut words_mask,
+                        &mut key,
+                    );
+                }
+                rv.commit_noted(words_mask, key);
+            }
+            (true, Some(rv)) => {
+                let mut words_mask = rv.dirty_words_mask();
+                let mut key = rv.key_dirty();
+                for &entry in writes {
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    shadow[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
+                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
+                }
+                rv.commit_noted(words_mask, key);
+            }
+            (false, Some(rv)) => {
+                let mut words_mask = rv.dirty_words_mask();
+                let mut key = rv.key_dirty();
+                for &entry in writes {
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
+                    let value = (entry >> 32) as u32;
+                    regs[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
                     rv.note_unchecked_into(method, &mut words_mask, &mut key);
                 }
                 rv.commit_noted(words_mask, key);
             }
             (true, None) => {
                 for &entry in writes {
-                    let method = (entry as u32) as usize;
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
                     if method >= NUM_REGS {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
                 }
-            }
-            (false, Some(rv)) => {
-                let mut words_mask = rv.dirty_words_mask();
-                let mut key = rv.key_dirty();
-                for &entry in writes {
-                    let method = (entry as u32) as usize;
-                    if method >= NUM_REGS {
-                        continue;
-                    }
-                    let value = (entry >> 32) as u32;
-                    regs[method] = value;
-                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
-                }
-                rv.commit_noted(words_mask, key);
             }
             (false, None) => {
                 for &entry in writes {
-                    let method = (entry as u32) as usize;
+                    let lo = entry as u32;
+                    let method = (lo & 0xfff) as usize;
                     if method >= NUM_REGS {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
+                    flags[((lo >> 16) & 0xff) as usize] = true;
+                    flags[(lo >> 24) as usize] = true;
                 }
-            }
-        }
-        let flags = &mut maxwell_3d.dirty.flags;
-        for (word, &bits) in dirty_mask.iter().enumerate() {
-            let mut bits = bits;
-            let base = word * 64;
-            while bits != 0 {
-                flags[base + bits.trailing_zeros() as usize] = true;
-                bits &= bits - 1;
             }
         }
     }
@@ -899,28 +948,40 @@ impl Context<'_> {
         nx2_fast_draw::break_(Reason::TickWork, 0);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn note_unknown_cb(&mut self, msg: &'static str) {
+        self.shared.unknown(msg.into());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn process_cb_multi_data_fallback(&mut self, address: u64, bytes: &[u8]) {
+        if nx2_fast_draw::uniform_delta_enabled() {
+            self.note_fast_draw_constant_data(address, address + bytes.len() as u64);
+        }
+        self.write_block_cached(address, bytes, Order::List, "a constant");
+    }
+
     /// `ProcessCBMultiData`.
     #[inline]
     fn process_cb_multi_data(&mut self, words: &[u32]) {
         // Write the input value to the current const buffer at the current position.
         let const_buffer = self.channel.engines.maxwell_3d.regs.const_buffer;
-        let (offset, size) = (const_buffer.offset, const_buffer.size);
-        if const_buffer.address() == 0 {
-            self.shared.unknown("constants for a buffer without an address".into());
+        let (address, offset, size) =
+            (const_buffer.address(), const_buffer.offset, const_buffer.size);
+        if address == 0 {
+            self.note_unknown_cb("constants for a buffer without an address");
         }
         // Don't allow writing past the end of the buffer.
         let room = size.saturating_sub(offset) as usize / 4;
         const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
         let bytes: &[u8] = bytemuck::cast_slice(&words[..words.len().min(room)]);
-        if !bytes.is_empty() && !self.write_bound_constant_buffer(offset, bytes) {
-            let address = const_buffer.address() + u64::from(offset);
-            if nx2_fast_draw::uniform_delta_enabled() {
-                self.note_fast_draw_constant_data(address, address + bytes.len() as u64);
-            }
-            self.write_block_cached(address, bytes, Order::List, "a constant");
+        if !bytes.is_empty() && !self.write_bound_constant_buffer(address, size, offset, bytes) {
+            self.process_cb_multi_data_fallback(address + u64::from(offset), bytes);
         }
         if bytes.len() != words.len() * 4 {
-            self.shared.unknown("constants past the end of their buffer".into());
+            self.note_unknown_cb("constants past the end of their buffer");
         }
         // Increment the current buffer position.
         let const_buffer = &mut self.channel.engines.maxwell_3d.regs.const_buffer;

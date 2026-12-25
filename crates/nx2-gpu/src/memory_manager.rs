@@ -224,6 +224,7 @@ impl Caching {
     }
 
     /// The first half of `FlushCaching`: adds the ranges to `writes`, which the caller gives to the renderer.
+    #[inline]
     pub fn flush(&mut self, memory: MemoryManager<'_>, writes: &mut CachedWrites) {
         for (accumulator, out) in [
             (&mut self.accumulator, &mut writes.inner),

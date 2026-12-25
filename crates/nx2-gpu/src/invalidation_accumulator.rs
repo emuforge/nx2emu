@@ -47,6 +47,7 @@ impl InvalidationAccumulator {
         self.start_address == 0
     }
 
+    #[inline]
     pub fn invalidate_all(&mut self, mut f: impl FnMut(GPUVAddr, usize)) -> bool {
         if self.start_address > 0 {
             for &(address, size) in &self.buffer {

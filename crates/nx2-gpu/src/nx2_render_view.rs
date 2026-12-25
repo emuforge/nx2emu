@@ -103,6 +103,14 @@ pub const fn watched(index: u32) -> bool {
     idx < NUM_REGS && ((WATCH_MASK[idx / 64] >> (idx % 64)) & 1) != 0
 }
 
+/// Whether register `index` is in the default pipeline [`KEY_MASK`].
+#[must_use]
+#[inline]
+pub const fn in_default_key_mask(index: u32) -> bool {
+    let idx = index as usize;
+    idx < NUM_REGS && ((KEY_MASK[idx / 64] >> (idx % 64)) & 1) != 0
+}
+
 /// Forwarded dirty flag mask.
 #[must_use]
 #[inline]
@@ -372,6 +380,7 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
 pub struct Writes {
     dirty: KeyMaskArray,
     key_mask: KeyMaskArray,
+    custom_key_mask: bool,
     /// Non-zero words in `dirty` (bit `w` => `dirty[w] != 0`).
     dirty_words_mask: u64,
     /// KeyMask words noted since the last `pack_into`.
@@ -398,6 +407,7 @@ impl Writes {
         Self {
             dirty: [0; MASK_WORDS],
             key_mask: KEY_MASK,
+            custom_key_mask: false,
             dirty_words_mask: 0,
             key_dirty: 0,
             binds: [0; 2],
@@ -412,7 +422,14 @@ impl Writes {
 
     pub fn set_key_mask(&mut self, mask: KeyMaskArray) {
         self.key_mask = mask;
+        self.custom_key_mask = true;
         self.key_words_written = true;
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_custom_key_mask(&self) -> bool {
+        self.custom_key_mask
     }
 
     #[inline]
@@ -428,6 +445,26 @@ impl Writes {
                 self.key_dirty |= self.key_mask[word] & bit;
             }
         }
+    }
+
+    /// Zero-table-load fast path for `maxwell_3d_store_state_registers` when `custom_key_mask` is
+    /// false: `watched` and `is_key` are pre-packed (`0` or `1`) in the ring entry metadata.
+    #[inline(always)]
+    pub fn note_prepacked_into(
+        &mut self,
+        index: usize,
+        watched: u64,
+        is_key: u64,
+        words_mask: &mut u64,
+        key: &mut u64,
+    ) {
+        if index >= NUM_REGS {
+            return;
+        }
+        let word = index >> 6;
+        self.dirty[word] |= watched << (index & 63);
+        *words_mask |= watched << word;
+        *key |= is_key;
     }
 
     /// Inline single-register accumulation for fused state-register write loops

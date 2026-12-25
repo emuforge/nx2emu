@@ -262,6 +262,16 @@ impl SpaceMap {
     }
 }
 
+/// Packs per-register metadata for `StateBlock` ring entries:
+/// `method (0..12) | watched (bit 12) | in_default_key_mask (bit 13) | d0 (16..24) | d1 (24..32)`.
+#[inline]
+pub(crate) const fn pack_state_meta(method: usize, d0: u8, d1: u8) -> u32 {
+    let m = (method as u32) & 0xfff;
+    let watched = if crate::nx2_render_view::watched(m) { 1u32 << 12 } else { 0 };
+    let is_key = if crate::nx2_render_view::in_default_key_mask(m) { 1u32 << 13 } else { 0 };
+    m | watched | is_key | ((d0 as u32) << 16) | ((d1 as u32) << 24)
+}
+
 /// What all channels share.
 pub struct Shared {
     /// Memory.
@@ -293,10 +303,11 @@ pub struct Shared {
     /// Precomputed 1-byte per-method flags for `Context::front_threed` (avoids `LazyLock` atomic
     /// check on every 3D register write).
     pub(crate) front_threed_flags: Box<[u8; MACRO_REGISTERS_START]>,
-    /// Interleaved `(table0, table1)` dirty flag indices per 3D register, synced from the back
-    /// channel's renderer `StateTracker` on first split channel open so `front` pre-accumulates
-    /// 256-bit dirty masks per `StateBlock` (matching Lichii `WriteStateRegisters`).
-    pub(crate) dirty_bits: Box<[(u8, u8); MACRO_REGISTERS_START]>,
+    /// Pre-packed per-register metadata for `StateBlock` ring entries:
+    /// `method (0..12) | watched (bit 12) | in_default_key_mask (bit 13) | d0 (16..24) | d1 (24..32)`.
+    /// Synced from the back channel's renderer `StateTracker` on first split channel open so
+    /// `maxwell_3d_store_state_registers` needs zero `dirty.tables`/`WATCH_MASK`/`key_mask` loads.
+    pub(crate) state_pack_meta: Box<[u32; MACRO_REGISTERS_START]>,
     pub(crate) dirty_tables_synced: bool,
     /// Writes that the renderer's caches were not told of yet, by address space.
     pub(crate) caching: CachingMap,
@@ -673,9 +684,10 @@ impl Gpu {
         let ending = renderer.ending();
         renderer.set_semaphores(semaphores.clone());
         let default_dirty = crate::engines::maxwell_3d::DirtyState::default();
-        let mut dirty_bits = Box::new([(0u8, 0u8); MACRO_REGISTERS_START]);
+        let mut state_pack_meta = Box::new([0u32; MACRO_REGISTERS_START]);
         for i in 0..MACRO_REGISTERS_START {
-            dirty_bits[i] = (default_dirty.tables[0][i], default_dirty.tables[1][i]);
+            state_pack_meta[i] =
+                pack_state_meta(i, default_dirty.tables[0][i], default_dirty.tables[1][i]);
         }
         let shared = Shared {
             memory,
@@ -692,7 +704,7 @@ impl Gpu {
             macros: Default::default(),
             groups: groups(),
             front_threed_flags: Box::new(split::front_threed_flags_table()),
-            dirty_bits,
+            state_pack_meta,
             dirty_tables_synced: false,
             caching: CachingMap::default(),
             bound_channel: None,

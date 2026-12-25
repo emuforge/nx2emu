@@ -552,7 +552,7 @@ pub fn note_constant_data(begin: GPUVAddr, end: GPUVAddr) {
 }
 
 /// The device addresses [begin, end) that inline constant buffer data landed on.
-#[inline]
+#[inline(always)]
 pub fn note_device_data_unchecked(begin: DAddr, end: DAddr) {
     G_THREAD_DELTA.with_borrow_mut(|state| {
         let serial = state.serial;

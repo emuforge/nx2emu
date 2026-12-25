@@ -23,9 +23,10 @@ const SLOTS: usize = 4;
 /// Addresses and sizes of the texture and sampler header tables.
 type Headers = [(GPUVAddr, u64); 2];
 
-/// What a slot was looked up with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Key {
+/// `BoundConstantBuffer`
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    valid: bool,
     address: GPUVAddr,
     size: u32,
     space: u32,
@@ -33,13 +34,6 @@ struct Key {
     host_serial: u64,
     /// `checked_headers` and those, when draws are reused.
     headers: Option<Headers>,
-}
-
-/// `BoundConstantBuffer`
-#[derive(Clone, Copy, Debug)]
-struct Slot {
-    valid: bool,
-    key: Key,
     /// `None`: the general path writes its data.
     device: Option<DAddr>,
     /// The page that was written last, and where it is in memory.
@@ -50,20 +44,23 @@ struct Slot {
 impl Slot {
     const EMPTY: Self = Self {
         valid: false,
-        key: Key { address: 0, size: 0, space: 0, host_serial: 0, headers: None },
+        address: 0,
+        size: 0,
+        space: 0,
+        host_serial: 0,
+        headers: None,
         device: None,
         cached_page: DAddr::MAX,
         cached_place: None,
     };
 
-    #[inline]
-    fn matches(&self, key: &Key, full_fast_draw: bool) -> bool {
+    #[inline(always)]
+    fn matches_scalar(&self, address: GPUVAddr, size: u32, space: u32, host_serial: u64) -> bool {
         self.valid
-            && self.key.address == key.address
-            && self.key.size == key.size
-            && self.key.host_serial == key.host_serial
-            && self.key.space == key.space
-            && (!full_fast_draw || self.key.headers == key.headers)
+            && self.address == address
+            && self.size == size
+            && self.host_serial == host_serial
+            && self.space == space
     }
 }
 
@@ -81,29 +78,48 @@ impl Default for BoundConstantBuffers {
 }
 
 impl BoundConstantBuffers {
-    /// The slot of a buffer, which is the first one then, or a new one with the device address that `translate` gives.
-    #[inline]
-    fn get(
+    /// Out-of-line slow path when `slots[0]` misses: probes `slots[1..SLOTS]` or translates a new
+    /// slot without bloating `maxwell_3d_write_cb_block`'s hot register frame.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_slow(
         &mut self,
-        key: Key,
+        address: GPUVAddr,
+        size: u32,
+        space_id: u32,
+        host_serial: u64,
         full_fast_draw: bool,
-        translate: impl FnOnce() -> Option<DAddr>,
+        headers: Option<Headers>,
+        memory: &crate::space::Memory,
+        space: &crate::space::Space,
+        header_spans: &mut DeviceSpans,
+        sampler_spans: &mut DeviceSpans,
     ) -> &mut Slot {
-        // Fast path: slot 0 hit (~90%+ of consecutive constant buffer writes).
-        if self.slots[0].matches(&key, full_fast_draw) {
-            return &mut self.slots[0];
-        }
         for i in 1..SLOTS {
-            if self.slots[i].matches(&key, full_fast_draw) {
+            if self.slots[i].matches_scalar(address, size, space_id, host_serial)
+                && (!full_fast_draw || self.slots[i].headers == headers)
+            {
                 self.slots.swap(0, i);
                 return &mut self.slots[0];
             }
         }
+        let serial = (space_id as usize, memory.mapping_changes(space));
+        let channel_mem = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
+        let device = translate(&channel_mem, address, size, headers, header_spans, sampler_spans);
         self.next = self.next.wrapping_add(1);
         let idx = self.next & (SLOTS - 1);
-        let device = translate();
-        self.slots[idx] =
-            Slot { valid: true, key, device, cached_page: DAddr::MAX, cached_place: None };
+        self.slots[idx] = Slot {
+            valid: true,
+            address,
+            size,
+            space: space_id,
+            host_serial,
+            headers,
+            device,
+            cached_page: DAddr::MAX,
+            cached_place: None,
+        };
         &mut self.slots[idx]
     }
 }
@@ -112,11 +128,12 @@ impl BoundConstantBuffers {
 /// the general path looks at one by one.
 fn translate(
     memory: &ChannelMemory<'_>,
-    key: &Key,
+    address: GPUVAddr,
+    size: u32,
+    headers: Option<Headers>,
     header_spans: &mut DeviceSpans,
     sampler_spans: &mut DeviceSpans,
 ) -> Option<DAddr> {
-    let Key { address, size, headers, .. } = *key;
     if address == 0 || size == 0 || !memory.0.is_continuous_range(address, size as usize) {
         return None;
     }
@@ -137,11 +154,29 @@ fn translate(
     Some(device)
 }
 
+#[cold]
+#[inline(never)]
+fn multipage_matches(memory: &crate::space::Memory, device: DAddr, data: &[u8]) -> bool {
+    memory.ranges.matches(&memory.physical, device, data)
+}
+
+#[cold]
+#[inline(never)]
+fn multipage_write(memory: &crate::space::Memory, device: DAddr, data: &[u8]) {
+    memory.ranges.write_block_unsafe(&memory.physical, device, data);
+}
+
 impl Context<'_> {
     /// `WriteBoundConstantBuffer`: writes constants to the buffer that is selected, from `offset` in it on. `false` when the
     /// general path has to, and nothing is written then.
     #[inline]
-    pub(super) fn write_bound_constant_buffer(&mut self, offset: u32, data: &[u8]) -> bool {
+    pub(super) fn write_bound_constant_buffer(
+        &mut self,
+        address: GPUVAddr,
+        cb_size: u32,
+        offset: u32,
+        data: &[u8],
+    ) -> bool {
         let full_fast_draw = nx2_fast_draw::enabled();
         if !(full_fast_draw || nx2_fast_draw::uniform_delta_enabled())
             || !self.shared.renderer.is_rasterizer()
@@ -151,29 +186,45 @@ impl Context<'_> {
         let number = self.channel.space;
         let Some(space) = self.shared.spaces.get(&number) else { return false };
         let memory = &self.shared.memory;
+        let host_serial = memory.changes(space);
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-        let regs = &maxwell_3d.regs;
-        let headers = full_fast_draw.then(|| {
-            [
+        let headers = if full_fast_draw {
+            let regs = &maxwell_3d.regs;
+            Some([
                 (regs.tex_header.address(), fast_draw_headers_size(regs)),
                 (regs.tex_sampler.address(), fast_draw_samplers_size(regs)),
-            ]
-        });
-        let key = Key {
-            address: regs.const_buffer.address(),
-            size: regs.const_buffer.size,
-            space: number,
-            host_serial: memory.changes(space),
-            headers,
+            ])
+        } else {
+            None
         };
-        let (header_spans, sampler_spans) =
-            (&mut maxwell_3d.fast_draw_header_spans, &mut maxwell_3d.fast_draw_sampler_spans);
-        let bound = maxwell_3d.bound_constant_buffers.get(key, full_fast_draw, || {
-            let serial = (number as usize, memory.mapping_changes(space));
-            let memory = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
-            translate(&memory, &key, header_spans, sampler_spans)
-        });
-        let begin = key.address + u64::from(offset);
+        // Fast path: check `slots[0]` directly in registers (zero stack `Key` construction or swap
+        // code in the hot path).
+        let bound = if maxwell_3d.bound_constant_buffers.slots[0].matches_scalar(
+            address,
+            cb_size,
+            number,
+            host_serial,
+        ) && (!full_fast_draw
+            || maxwell_3d.bound_constant_buffers.slots[0].headers == headers)
+        {
+            &mut maxwell_3d.bound_constant_buffers.slots[0]
+        } else {
+            let (header_spans, sampler_spans) =
+                (&mut maxwell_3d.fast_draw_header_spans, &mut maxwell_3d.fast_draw_sampler_spans);
+            maxwell_3d.bound_constant_buffers.lookup_slow(
+                address,
+                cb_size,
+                number,
+                host_serial,
+                full_fast_draw,
+                headers,
+                memory,
+                space,
+                header_spans,
+                sampler_spans,
+            )
+        };
+        let begin = address + u64::from(offset);
         let size = data.len();
         let Some(base) = bound.device else { return false };
         // Words on sparse memory go to who gives it memory first.
@@ -198,7 +249,7 @@ impl Context<'_> {
         // notify the caches directly, so an identical write is also a no-op for the host caches.
         let matches = match place {
             Some(place) => memory.physical.matches(place, data),
-            None => memory.ranges.matches(&memory.physical, device, data),
+            None => multipage_matches(memory, device, data),
         };
         let renderer = &mut self.shared.renderer;
         let cached_unchanged = matches
@@ -207,13 +258,17 @@ impl Context<'_> {
         let skip_delta =
             cached_unchanged && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
         if !skip_delta {
-            nx2_fast_draw::note_constant_and_device_data_with(
-                full_fast_draw,
-                begin,
-                begin + size as u64,
-                device,
-                device + size as u64,
-            );
+            if full_fast_draw {
+                nx2_fast_draw::note_constant_and_device_data_with(
+                    true,
+                    begin,
+                    begin + size as u64,
+                    device,
+                    device + size as u64,
+                );
+            } else {
+                nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
+            }
         }
         let read_downloads = renderer.read_downloads_may_cover(device, size as u64);
         if cached_unchanged && !read_downloads {
@@ -225,7 +280,7 @@ impl Context<'_> {
         }
         match place {
             Some(place) => memory.physical.copy_in(place, data),
-            None => memory.ranges.write_block_unsafe(&memory.physical, device, data),
+            None => multipage_write(memory, device, data),
         }
         let caching = self.shared.caching.get_or_default(number);
         caching.record_constant_buffer_write(device, size);
