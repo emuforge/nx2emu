@@ -1529,6 +1529,7 @@ enum RenderPacketKind {
     Clear,
     Dispatch,
     FragmentBarrier,
+    WaitForIdle,
     FlushCommands,
     FlushDeferred,
     FlushDeferredIfDue,
@@ -1547,7 +1548,6 @@ struct UnlentDraw {
     pipeline: *mut GraphicsPipeline,
     params: DrawParams,
     is_indexed: bool,
-    view: nx2_render_view::Packet,
     half: GraphicsBackHalf,
 }
 
@@ -1559,7 +1559,6 @@ impl Default for UnlentDraw {
             pipeline: std::ptr::null_mut(),
             params: DrawParams::default(),
             is_indexed: false,
-            view: nx2_render_view::Packet::default(),
             half: GraphicsBackHalf::default(),
         }
     }
@@ -1574,7 +1573,6 @@ struct UnlentClear {
     channel_id: i32,
     gpu_memory: Option<Arc<MemoryManager>>,
     layer_count: u32,
-    view: nx2_render_view::Packet,
 }
 
 struct UnlentDispatch {
@@ -1621,6 +1619,8 @@ unsafe impl Send for UnlentDispatch {}
 struct RenderSlot {
     kind: RenderPacketKind,
     channel_id: i32,
+    /// Shared across `Draw` and `Clear` packets to keep each ring slot compact in L2 cache.
+    view: nx2_render_view::Packet,
     draw: UnlentDraw,
     clear: UnlentClear,
     dispatch: UnlentDispatch,
@@ -2474,10 +2474,13 @@ impl RasterizerVulkan {
     fn play_render_slot(&mut self, slot: &mut RenderSlot) {
         match slot.kind {
             RenderPacketKind::Empty => {}
-            RenderPacketKind::Draw => self.play_unlent_draw(&mut slot.draw),
-            RenderPacketKind::Clear => self.play_unlent_clear(&mut slot.clear),
+            RenderPacketKind::Draw => self.play_unlent_draw(&mut slot.draw, &slot.view),
+            RenderPacketKind::Clear => self.play_unlent_clear(&mut slot.clear, &slot.view),
             RenderPacketKind::Dispatch => self.play_unlent_dispatch(&mut slot.dispatch),
             RenderPacketKind::FragmentBarrier => self.scheduler.defer_fragment_barrier(),
+            RenderPacketKind::WaitForIdle => {
+                self.run_posted_fence_on_render(|this| this.wait_for_idle());
+            }
             RenderPacketKind::FlushCommands => self.play_unlent_flush_commands(slot.channel_id),
             RenderPacketKind::FlushDeferred => self.flush_deferred_on_render(),
             RenderPacketKind::FlushDeferredIfDue => self.flush_deferred_if_due_on_render(),
@@ -2516,9 +2519,31 @@ impl RasterizerVulkan {
             }
         }
         slot.kind = RenderPacketKind::Empty;
-        if self.urgent_flush_requested.swap(false, Ordering::AcqRel) {
+        if self.urgent_flush_requested.load(Ordering::Relaxed)
+            && self.urgent_flush_requested.swap(false, Ordering::AcqRel)
+        {
             self.flush_deferred_on_render();
         }
+    }
+
+    /// Posts `wait_for_idle` onto `"GPURender"` when no query sync or buffer flush is owed
+    /// (Lichii `RasterizerVulkan::WaitForIdle`, `vk_rasterizer.cpp:5752-5780`).
+    pub fn try_post_wait_for_idle(&mut self) -> bool {
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || self.query_sync_owed
+            || self.buffer_cache.has_uncommitted_flushes()
+            || self.fence_manager.has_pending_buffer_flushes()
+        {
+            return false;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::WaitForIdle;
+        });
+        true
     }
 
     /// Posts `flush_deferred` to `"GPURender"` without draining when the follower is active.
@@ -3038,15 +3063,12 @@ impl RasterizerVulkan {
         self.taken_delta_unconsumed = false;
 
         let forwarded = nx2_render_view::forwarded();
-        let mut start_flags = [0u64; 32];
-        for ((dst, d_chunk), f_chunk) in start_flags
-            .iter_mut()
-            .zip(channel.maxwell3d.dirty.flags.chunks_exact(8))
-            .zip(forwarded.chunks_exact(8))
+        let mut start_flags = [false; 256];
         {
-            let d = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(d_chunk[k])));
-            let f = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(f_chunk[k])));
-            *dst = d & f;
+            let dirty = &channel.maxwell3d.dirty.flags;
+            for i in 0..256 {
+                start_flags[i] = dirty[i] & forwarded[i];
+            }
         }
         channel.maxwell3d.render_view_writes_mut().key_words_seen();
         self.unlent_lookup = UnlentLookup {
@@ -3120,35 +3142,22 @@ impl RasterizerVulkan {
                 .render_view_writes
                 .take()
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
-            writes.pack_into(channel.maxwell3d, true, &mut draw.view);
+            writes.pack_into(channel.maxwell3d, true, &mut slot.view);
             channel.maxwell3d.render_view_writes = Some(writes);
-            for (((r_chunk, d_chunk), f_chunk), &sf) in draw
-                .view
-                .raised
-                .chunks_exact_mut(8)
-                .zip(channel.maxwell3d.dirty.flags.chunks_exact_mut(8))
-                .zip(forwarded.chunks_exact(8))
-                .zip(&start_flags)
-            {
-                let f = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(f_chunk[k])));
-                if f == 0 {
-                    continue;
-                }
-                let d = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(d_chunk[k])));
-                let r = u64::from_ne_bytes(std::array::from_fn(|k| u8::from(r_chunk[k])));
-                let nr = (r | sf | (d & f)).to_ne_bytes();
-                let nd = (d & !f).to_ne_bytes();
-                for k in 0..8 {
-                    r_chunk[k] = nr[k] != 0;
-                    d_chunk[k] = nd[k] != 0;
-                }
+            let raised = &mut slot.view.raised;
+            let dirty = &mut channel.maxwell3d.dirty.flags;
+            for i in 0..256 {
+                let f = forwarded[i];
+                let d = dirty[i];
+                raised[i] |= start_flags[i] | (d & f);
+                dirty[i] = d & !f;
             }
         });
         true
     }
 
     /// `RasterizerVulkan::PlayUnlentDraw` (`vk_rasterizer.cpp:2437-2525`): runs on `"GPURender"`.
-    fn play_unlent_draw(&mut self, draw: &mut UnlentDraw) {
+    fn play_unlent_draw(&mut self, draw: &mut UnlentDraw, view_packet: &nx2_render_view::Packet) {
         let inline_ring_end = draw.half.inline_ring_end;
         let Some(gpu_memory) = draw.gpu_memory.as_deref() else {
             if let Some(resolver) = &self.render_uniforms {
@@ -3157,7 +3166,7 @@ impl RasterizerVulkan {
             return;
         };
         let mut view = self.take_render_view(draw.channel_id);
-        nx2_render_view::apply(&mut view, &draw.view);
+        nx2_render_view::apply(&mut view, view_packet);
         // SAFETY: `view` lives until the end of this function, and `guard` restores the previous
         // `dirty.flags` pointer on every exit path before `view` is put back.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
@@ -3357,11 +3366,11 @@ impl RasterizerVulkan {
                 .render_view_writes
                 .take()
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
-            writes.pack_into(channel.maxwell3d, true, &mut clear.view);
+            writes.pack_into(channel.maxwell3d, true, &mut slot.view);
             channel.maxwell3d.render_view_writes = Some(writes);
             for i in 0..256 {
                 if forwarded[i] {
-                    clear.view.raised[i] |= channel.maxwell3d.dirty.flags[i];
+                    slot.view.raised[i] |= channel.maxwell3d.dirty.flags[i];
                     if i != common_dirty::Shaders as usize
                         && i != common_dirty::VertexBuffers as usize
                         && i != Dirty::VertexInput as usize
@@ -3376,12 +3385,16 @@ impl RasterizerVulkan {
     }
 
     /// `RasterizerVulkan::PlayUnlentClear` (`vk_rasterizer.cpp:3336-3360`): runs on `"GPURender"`.
-    fn play_unlent_clear(&mut self, clear: &mut UnlentClear) {
+    fn play_unlent_clear(
+        &mut self,
+        clear: &mut UnlentClear,
+        view_packet: &nx2_render_view::Packet,
+    ) {
         let Some(gpu_memory) = clear.gpu_memory.as_deref() else {
             return;
         };
         let mut view = self.take_render_view(clear.channel_id);
-        nx2_render_view::apply(&mut view, &clear.view);
+        nx2_render_view::apply(&mut view, view_packet);
         // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
         let _guard = SwapFlagsGuard {

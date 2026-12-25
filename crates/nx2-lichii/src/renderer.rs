@@ -1430,7 +1430,15 @@ impl Renderer for VulkanRenderer {
     }
 
     fn wait_for_idle(&mut self) {
-        self.inner().renderer.rasterizer.wait_for_idle();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_wait_for_idle() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.wait_for_idle();
+        rasterizer.clear_query_sync_owed_if_empty();
     }
 
     fn fragment_barrier(&mut self) {

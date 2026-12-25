@@ -65,7 +65,7 @@ impl MaxwellDeviceMemoryManager {
     #[inline]
     #[must_use]
     pub fn get_pointer(&self, address: DAddr) -> Option<PAddr> {
-        self.memory.ranges.find(address, 1).0
+        self.memory.ranges.place(address)
     }
 
     /// `TranslationGeneration`: changes whenever other memory is behind device addresses.

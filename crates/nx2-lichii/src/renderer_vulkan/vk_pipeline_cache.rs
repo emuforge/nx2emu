@@ -1011,6 +1011,9 @@ pub struct PipelineCache {
         FastHashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
     unlent_graphics_specs: FastHashMap<usize, (Arc<GraphicsBackSpec>, u64)>,
     unlent_graphics_caches: FastHashMap<usize, Box<BackHalfCaches>>,
+    /// Single-entry cache for the active unlent graphics pipeline to skip per-draw HashMap
+    /// lookups in `try_unlent_graphics_pipeline`.
+    last_unlent_graphics: Option<(*mut GraphicsPipeline, Arc<GraphicsBackSpec>, u64)>,
     unlent_compute_by_key:
         FastHashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
@@ -1522,6 +1525,7 @@ impl PipelineCache {
             unlent_graphics_by_key: FastHashMap::default(),
             unlent_graphics_specs: FastHashMap::default(),
             unlent_graphics_caches: FastHashMap::default(),
+            last_unlent_graphics: None,
             unlent_compute_by_key: FastHashMap::default(),
             retired_compute_pipelines: VecDeque::new(),
             graphics_cache: HashMap::new(),
@@ -1872,12 +1876,22 @@ impl PipelineCache {
             if flushed {
                 return None;
             }
-            if clean
-                && let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
-                && spec.is_mesh_pipeline == mesh_draw
-            {
-                *last_used = frame_count;
-                return Some((ptr, Arc::clone(spec)));
+            if clean {
+                if let Some((cached_ptr, spec, cached_frame)) = &self.last_unlent_graphics
+                    && *cached_ptr == ptr
+                    && *cached_frame == frame_count
+                    && spec.is_mesh_pipeline == mesh_draw
+                {
+                    return Some((ptr, Arc::clone(spec)));
+                }
+                if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+                    && spec.is_mesh_pipeline == mesh_draw
+                {
+                    *last_used = frame_count;
+                    let spec = Arc::clone(spec);
+                    self.last_unlent_graphics = Some((ptr, Arc::clone(&spec), frame_count));
+                    return Some((ptr, spec));
+                }
             }
             // Fall through when shader stages changed (or current pipeline was not yet unlent)
             // so already-built pipelines in `unlent_graphics_by_key` hit without lending.
@@ -1900,11 +1914,22 @@ impl PipelineCache {
             && (mesh_draw || !self.vertex_input_lent)
             && hashes == self.graphics_key.unique_hashes
             && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
-            && let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
-            && spec.is_mesh_pipeline == mesh_draw
         {
-            *last_used = frame_count;
-            return Some((ptr, Arc::clone(spec)));
+            if let Some((cached_ptr, spec, cached_frame)) = &self.last_unlent_graphics
+                && *cached_ptr == ptr
+                && *cached_frame == frame_count
+                && spec.is_mesh_pipeline == mesh_draw
+            {
+                return Some((ptr, Arc::clone(spec)));
+            }
+            if let Some((spec, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize))
+                && spec.is_mesh_pipeline == mesh_draw
+            {
+                *last_used = frame_count;
+                let spec = Arc::clone(spec);
+                self.last_unlent_graphics = Some((ptr, Arc::clone(&spec), frame_count));
+                return Some((ptr, spec));
+            }
         }
         if self.vertex_input_lent && !mesh_draw {
             self.vertex_input_lent = false;
@@ -1925,6 +1950,7 @@ impl PipelineCache {
         if let Some((_, last_used)) = self.unlent_graphics_specs.get_mut(&(ptr as usize)) {
             *last_used = frame_count;
         }
+        self.last_unlent_graphics = Some((ptr, Arc::clone(&spec), frame_count));
         Some((ptr, spec))
     }
 
@@ -3974,6 +4000,10 @@ impl PipelineCache {
             let ptr_key = std::ptr::from_ref(&*pipeline) as usize;
             self.unlent_graphics_specs.remove(&ptr_key);
             self.unlent_graphics_caches.remove(&ptr_key);
+            if self.last_unlent_graphics.as_ref().is_some_and(|(p, _, _)| (*p as usize) == ptr_key)
+            {
+                self.last_unlent_graphics = None;
+            }
             let hash = key.hash_value();
             if self.used_this_session.remove(&std::ptr::from_ref(&*pipeline)) {
                 self.used_and_evicted.insert(hash);

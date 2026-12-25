@@ -157,6 +157,7 @@ impl BufferCache {
         let new_skip_cache_size = if skip_preferred { DEFAULT_SKIP_CACHE_SIZE } else { 0 };
         if new_skip_cache_size < channel_state.uniform_buffer_skip_cache_size {
             self.uniform_keep.clean = [0; STAGES];
+            self.uniform_keep.deferred_clean = [0; STAGES];
         }
         channel_state.uniform_buffer_skip_cache_size = new_skip_cache_size;
     }
@@ -1698,10 +1699,12 @@ impl BufferCache {
         delta: Option<&nx2_fast_draw::Delta>,
     ) {
         self.draw_generation += 1;
-        let keep = &mut self.uniform_keep;
         let sync_serial = nx2_fast_draw::sync_serial();
         let host_serial = gpu_memory.host_pointer_serial();
+        let ext_cpu_serial = self.memory_tracker.external_cpu_dirty_serial();
         let memory_id = Some(gpu_memory.get_id());
+        let frame_tick = self.frame_tick;
+        let keep = &mut self.uniform_keep;
         let known = delta.filter(|delta| {
             !delta.no_uniform_keeps
                 && keep.draw_deletions == self.buffer_deletions
@@ -1710,30 +1713,46 @@ impl BufferCache {
                 && keep.gpu_memory == memory_id
                 && keep.channel_id == self.current_channel_id
         });
+        let same_deferred_frame = keep.deferred_frame == frame_tick;
+        let same_ext_cpu = keep.ext_cpu_serial == ext_cpu_serial;
         keep.draw_deletions = self.buffer_deletions;
+        keep.ext_cpu_serial = ext_cpu_serial;
+        keep.deferred_frame = frame_tick;
         keep.gpu_memory = memory_id;
         keep.channel_id = self.current_channel_id;
         keep.sync_serial = sync_serial;
         keep.host_serial = host_serial;
         let Some(delta) = known else {
             keep.clean = [0; STAGES];
+            keep.deferred_clean = [0; STAGES];
             return;
         };
+        if !same_deferred_frame || !same_ext_cpu {
+            keep.deferred_clean = [0; STAGES];
+        }
         let writes = delta.num_device_writes as usize;
         for stage in 0..STAGES {
-            let mut clean = keep.clean[stage] & !delta.binds[stage];
-            for index in enabled_bits(clean) {
-                let (begin, size) = keep.ranges[stage][index as usize];
-                let end = begin + u64::from(size);
-                // The device memory inline constant data landed on (writes to unmapped addresses
-                // land nowhere).
-                let written =
-                    (0..writes).any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
-                if written {
-                    clean &= !(1 << index);
+            let bind_mask = !delta.binds[stage];
+            let mut clean = keep.clean[stage] & bind_mask;
+            let mut deferred = keep.deferred_clean[stage] & bind_mask;
+            let active = clean | deferred;
+            if active != 0 && writes != 0 {
+                for index in enabled_bits(active) {
+                    let (begin, size) = keep.ranges[stage][index as usize];
+                    let end = begin + u64::from(size);
+                    // The device memory inline constant data landed on (writes to unmapped
+                    // addresses land nowhere).
+                    let written = (0..writes)
+                        .any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
+                    if written {
+                        let bit = !(1u32 << index);
+                        clean &= bit;
+                        deferred &= bit;
+                    }
                 }
             }
             keep.clean[stage] = clean;
+            keep.deferred_clean[stage] = deferred;
         }
     }
 
@@ -2822,6 +2841,7 @@ impl BufferCache {
         let skip_limit = channel!(self).uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
         let native_tiling = gpu_memory.uses_native_tiling();
         let is_bindless = runtime.device.is_bindless_bda_supported();
+        let reuse_enabled = uniform_stream_reuse_enabled();
         let uniform_alignment = runtime.get_uniform_buffer_alignment();
         let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
         let mut deferred_mask = 0u32;
@@ -2843,6 +2863,35 @@ impl BufferCache {
                     && size > 0
                     && size < shader_size;
                 let bound_size = if needs_bindless_pad { shader_size } else { size };
+                // Fast keep path: when nothing since the previous draw modified this slot's
+                // binding or guest bytes, rebind GPURender's existing StreamUniformRef without
+                // reading guest memory or copying through RenderInlineRing.
+                if reuse_enabled
+                    && has_host_buffer
+                    && shader_size != 0x1_0000
+                    && ((self.uniform_keep.deferred_clean[stage] >> index) & 1) != 0
+                    && self.uniform_keep.ranges[stage][slot] == (device_addr, size)
+                    && self.uniform_keep.deferred_bound_sizes[stage][slot] == bound_size
+                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
+                {
+                    shots += 1;
+                    let mut touch = self.uniform_touches[stage][slot];
+                    self.touch_buffer_once(&mut touch, binding.buffer_id);
+                    self.uniform_touches[stage][slot] = touch;
+                    deferred_mask |= 1u32 << index;
+                    channel!(self).uniform_buffer_binding_sizes[stage][0] = bound_size;
+                    let entry_index = runtime.reserve_deferred_uniform_entry();
+                    deferred_out.push(DeferredStreamUniform {
+                        device_addr: super::uniform_stream_reuse::DEFERRED_KEEP_BIT
+                            | (device_addr & super::uniform_stream_reuse::DEFERRED_ADDR_MASK),
+                        size,
+                        bound_size,
+                        entry_index,
+                        stage: stage as u8,
+                        slot: index as u8,
+                    });
+                    continue;
+                }
                 if has_host_buffer
                     && size > 0
                     && size <= MAX_DEFERRED_LARGE
@@ -2878,9 +2927,17 @@ impl BufferCache {
                             self.uniform_touches[stage][slot] = touch;
                             deferred_mask |= 1u32 << index;
                             channel!(self).uniform_buffer_binding_sizes[stage][0] = bound_size;
+                            if reuse_enabled && size <= REUSE_MAX_BYTES && shader_size != 0x1_0000 {
+                                self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
+                                self.uniform_keep.ranges[stage][slot] = (device_addr, size);
+                                self.uniform_keep.deferred_bound_sizes[stage][slot] = bound_size;
+                            } else {
+                                self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
+                            }
                             let entry_index = runtime.reserve_deferred_uniform_entry();
                             deferred_out.push(DeferredStreamUniform {
-                                device_addr: (1u64 << 63) | u64::from(ring_off),
+                                device_addr: super::uniform_stream_reuse::DEFERRED_INLINE_BIT
+                                    | u64::from(ring_off),
                                 size,
                                 bound_size,
                                 entry_index,
@@ -2922,6 +2979,7 @@ impl BufferCache {
                             self.touch_buffer_once(&mut touch, binding.buffer_id);
                             self.uniform_touches[stage][slot] = touch;
                             deferred_mask |= 1u32 << index;
+                            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                             let buffer = &self.slot_buffers[binding.buffer_id];
                             runtime.bind_uniform_buffer(buffer, offset, size);
                             continue;
@@ -2929,6 +2987,7 @@ impl BufferCache {
                     }
                 }
             }
+            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
             self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
         }
         if deferred_mask != 0 {
@@ -3051,6 +3110,7 @@ impl BufferCache {
             }
         }
         self.uniform_keep.clean[stage] &= !(1 << index);
+        self.uniform_keep.deferred_clean[stage] &= !(1 << index);
         // A kept range binds a stream allocation, not the buffer: the buffer is touched once it is
         // read.
         let mut touch = self.uniform_touches[stage][slot];
@@ -3845,8 +3905,14 @@ impl BufferCache {
             }
             cache.update_vertex_buffers(runtime, maxwell3d, gpu_memory);
             cache.update_transform_feedback_buffers(runtime, maxwell3d, gpu_memory);
-            for stage in 0..STAGES {
-                cache.update_uniform_buffers(runtime, stage);
+            let unresolved = channel!(cache).unresolved_uniform_buffers;
+            if (unresolved[0] | unresolved[1] | unresolved[2] | unresolved[3] | unresolved[4]) != 0
+            {
+                for stage in 0..STAGES {
+                    if unresolved[stage] != 0 {
+                        cache.update_uniform_buffers(runtime, stage);
+                    }
+                }
             }
             if !skip_storage_update {
                 for stage in 0..STAGES {
@@ -4863,10 +4929,12 @@ impl BufferCache {
     ) -> bool {
         let uploaded_nothing =
             self.upload_modified_memory(runtime, buffer_id, device_addr, size, track_shader_read);
-        let offset = self.slot_buffers[buffer_id].offset(device_addr);
-        // As ObtainIndirectBuffer: a later upload must not be reordered ahead of the copies, so
-        // this marks the usage.
-        self.patch_owed(runtime, buffer_id, device_addr, size, offset, reader);
+        if self.nx2_has_owed(runtime) {
+            let offset = self.slot_buffers[buffer_id].offset(device_addr);
+            // As ObtainIndirectBuffer: a later upload must not be reordered ahead of the copies, so
+            // this marks the usage.
+            self.patch_owed(runtime, buffer_id, device_addr, size, offset, reader);
+        }
         uploaded_nothing
     }
 
@@ -4947,17 +5015,21 @@ impl BufferCache {
             let page_end = align_up(device_addr + bytes, DEVICE_PAGESIZE);
             for stage in 0..STAGES {
                 let mut clean = self.uniform_keep.clean[stage];
-                for index in enabled_bits(clean) {
+                let mut deferred = self.uniform_keep.deferred_clean[stage];
+                for index in enabled_bits(clean | deferred) {
                     let (begin, kept_size) = self.uniform_keep.ranges[stage][index as usize];
                     let kept_size = u64::from(kept_size);
                     if page_begin < begin + kept_size
                         && begin < page_end
                         && self.memory_tracker.is_region_gpu_modified(begin, kept_size)
                     {
-                        clean &= !(1 << index);
+                        let bit = !(1u32 << index);
+                        clean &= bit;
+                        deferred &= bit;
                     }
                 }
                 self.uniform_keep.clean[stage] = clean;
+                self.uniform_keep.deferred_clean[stage] = deferred;
             }
         }
         // The runtime's uploads carry their own barriers (or run in the upload command buffer,

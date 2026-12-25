@@ -370,7 +370,9 @@ impl FenceManager {
     // Unlike other fences, this one doesn't
     pub fn signal_ordering(rasterizer: &mut RasterizerVulkan) {
         Self::release_signaled(rasterizer);
-        rasterizer.buffer_cache.accumulate_flushes();
+        if !rasterizer.fence_manager.skip_buffer_half {
+            rasterizer.buffer_cache.accumulate_flushes();
+        }
     }
 
     pub fn signal_reference(rasterizer: &mut RasterizerVulkan) {

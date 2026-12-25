@@ -14,12 +14,22 @@ use nx2_types::PAddr;
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::{Runtime, StreamUniformRef};
 
+/// Bit 63 in `DeferredStreamUniform::device_addr`: low 31 bits are an offset into `RenderInlineRing`.
+pub const DEFERRED_INLINE_BIT: u64 = 1u64 << 63;
+/// Bit 62 in `DeferredStreamUniform::device_addr`: reuse this `(channel, stage, slot)`'s previous
+/// `StreamUniformRef` on `GPURender` without copying through `RenderInlineRing`; low 62 bits hold
+/// the real `DAddr` as a safe fallback if the previous allocation is no longer live.
+pub const DEFERRED_KEEP_BIT: u64 = 1u64 << 62;
+/// Mask for the fallback `DAddr` stored alongside `DEFERRED_KEEP_BIT`.
+pub const DEFERRED_ADDR_MASK: u64 = (1u64 << 62) - 1;
+
 /// A clean, non-stream-written small uniform buffer bind deferred from `GPUBack` to `GPURender`.
-/// Carries only the inline-ring / range descriptor (zero staging-pool work on `GPUBack`).
+/// Carries only the inline-ring / keep / range descriptor (zero staging-pool work on `GPUBack`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeferredStreamUniform {
-    /// When bit 63 is set, low 31 bits are an offset into `RenderInlineRing`; otherwise a guest
-    /// device address (`DAddr`).
+    /// When bit 63 is set, low 31 bits are an offset into `RenderInlineRing`; when bit 62 is set,
+    /// reuse the slot's previous `StreamUniformRef` (low 62 bits hold the fallback `DAddr`);
+    /// otherwise a guest device address (`DAddr`).
     pub device_addr: u64,
     /// Guest payload byte count.
     pub size: u32,

@@ -1158,7 +1158,57 @@ impl RenderUniformResolver {
             let target = &mut entries[u.entry_index as usize];
             let bytes = u.size as usize;
             let bound_size = u.bound_size;
-            let is_inline = (u.device_addr >> 63) != 0;
+            let is_inline = (u.device_addr
+                & crate::buffer_cache::uniform_stream_reuse::DEFERRED_INLINE_BIT)
+                != 0;
+            let is_keep = !is_inline
+                && (u.device_addr & crate::buffer_cache::uniform_stream_reuse::DEFERRED_KEEP_BIT)
+                    != 0;
+            if is_keep {
+                let stage = u.stage as usize;
+                let slot_idx = u.slot as usize;
+                if u.size <= REUSE_MAX_BYTES
+                    && stage < REUSE_NUM_STAGES
+                    && slot_idx < REUSE_NUM_SLOTS
+                {
+                    let slot = &mut reuse.slots[stage][slot_idx];
+                    if slot_size_compatible(slot, u.size, bound_size)
+                        && Self::is_ref_alive(pool, master, &slot.ref_, slot.tick)
+                    {
+                        Self::rebind_ref(
+                            pool,
+                            target,
+                            &slot.ref_,
+                            bound_size,
+                            use_descriptor_buffer,
+                            use_bindless_bda,
+                        );
+                        continue;
+                    }
+                    // Safe fallback if the previous allocation rotated out.
+                    let real_addr = u.device_addr
+                        & crate::buffer_cache::uniform_stream_reuse::DEFERRED_ADDR_MASK;
+                    let (ref_, span) = Self::alloc_and_write(
+                        pool,
+                        memory_allocator,
+                        target,
+                        bound_size,
+                        use_descriptor_buffer,
+                        use_bindless_bda,
+                    );
+                    device_memory.read_block_unsafe(real_addr, &mut span[..bytes]);
+                    if bound_size > u.size {
+                        span[bytes..].fill(0);
+                    }
+                    slot.bytes[..bytes].copy_from_slice(&span[..bytes]);
+                    slot.ref_ = ref_;
+                    slot.tick = master.current_tick();
+                    slot.device_addr = real_addr;
+                    slot.size = u.size;
+                    slot.bound_size = bound_size;
+                    continue;
+                }
+            }
             if is_inline {
                 let off = (u.device_addr & 0x7FFF_FFFF) as u32;
                 // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
@@ -1198,12 +1248,12 @@ impl RenderUniformResolver {
                     }
                     if slot.direct == 0 {
                         slot.bytes[..bytes].copy_from_slice(src);
-                        slot.ref_ = ref_;
-                        slot.tick = master.current_tick();
-                        slot.device_addr = u.device_addr;
-                        slot.size = u.size;
-                        slot.bound_size = bound_size;
                     }
+                    slot.ref_ = ref_;
+                    slot.tick = master.current_tick();
+                    slot.device_addr = u.device_addr;
+                    slot.size = u.size;
+                    slot.bound_size = bound_size;
                     continue;
                 }
                 if slot_size_compatible(slot, u.size, bound_size)
@@ -1239,16 +1289,14 @@ impl RenderUniformResolver {
                     slot.direct = slot.direct_cap;
                     slot.direct_cap = (slot.direct_cap * 2).min(DIRECT_BINDS_MAX);
                     slot.misses = 0;
-                    slot.size = 0;
-                    slot.bound_size = 0;
                 } else {
                     slot.bytes[..bytes].copy_from_slice(src);
-                    slot.ref_ = ref_;
-                    slot.tick = master.current_tick();
-                    slot.device_addr = u.device_addr;
-                    slot.size = u.size;
-                    slot.bound_size = bound_size;
                 }
+                slot.ref_ = ref_;
+                slot.tick = master.current_tick();
+                slot.device_addr = u.device_addr;
+                slot.size = u.size;
+                slot.bound_size = bound_size;
                 continue;
             }
             // Non-inline fallback (large or guest-address deferred uniform).

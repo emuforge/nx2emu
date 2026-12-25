@@ -467,9 +467,17 @@ pub struct CleanUploadMemo {
 pub struct UniformKeep {
     /// Slots whose last stream allocation still holds what guest memory has at `ranges`.
     pub clean: [u32; STAGES],
+    /// Slots whose previous `GPURender` deferred stream allocation is still valid for the exact
+    /// `(ranges[stage][slot], deferred_bound_sizes[stage][slot])` in the current `deferred_frame`.
+    pub deferred_clean: [u32; STAGES],
     pub ranges: [[(DAddr, u32); GRAPHICS_UNIFORMS]; STAGES],
+    pub deferred_bound_sizes: [[u32; GRAPHICS_UNIFORMS]; STAGES],
+    /// `frame_tick` when `deferred_clean` entries were populated on `GPURender`
+    pub deferred_frame: u64,
     /// `buffer_deletions` when the previous draw began
     pub draw_deletions: u64,
+    /// `memory_tracker.external_cpu_dirty_serial()` when the previous draw began
+    pub ext_cpu_serial: u64,
     /// `nx2_fast_draw::sync_serial` then
     pub sync_serial: u64,
     /// `MemoryManager::HostPointerSerial` then
@@ -487,8 +495,12 @@ impl Default for UniformKeep {
     fn default() -> Self {
         Self {
             clean: [0; STAGES],
+            deferred_clean: [0; STAGES],
             ranges: [[(0, 0); GRAPHICS_UNIFORMS]; STAGES],
+            deferred_bound_sizes: [[0; GRAPHICS_UNIFORMS]; STAGES],
+            deferred_frame: !0,
             draw_deletions: 0,
+            ext_cpu_serial: 0,
             sync_serial: 0,
             host_serial: 0,
             gpu_memory: None,
@@ -1791,11 +1803,19 @@ impl BufferCache {
         // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform feedback
         // or an earlier stage's SSBO before a later stage's UBO) invalidate before the next
         // bind_host_graphics_uniform_buffer, without overflowing memory_writes.
-        for (clean, ranges) in keep.clean.iter_mut().zip(&keep.ranges) {
-            for index in enabled_bits(*clean) {
+        for ((clean, deferred), ranges) in
+            keep.clean.iter_mut().zip(&mut keep.deferred_clean).zip(&keep.ranges)
+        {
+            let active = *clean | *deferred;
+            if active == 0 {
+                continue;
+            }
+            for index in enabled_bits(active) {
                 let (begin, kept_size) = ranges[index as usize];
                 if device_addr < begin + u64::from(kept_size) && begin < write_end {
-                    *clean &= !(1 << index);
+                    let bit = !(1u32 << index);
+                    *clean &= bit;
+                    *deferred &= bit;
                 }
             }
         }

@@ -44,8 +44,8 @@ struct TlbEntry {
     device: DAddr,
 }
 
-/// `BigTlbSize`
-const TLB_SIZE: usize = 512;
+/// `BigTlbSize`: 4096 direct-mapped 64 KiB slots (160 KiB in L2) to cut BTreeMap fallback misses.
+const TLB_SIZE: usize = 4096;
 const TLB_FIB_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 const BIG_PAGE_BITS: u32 = 16;
 /// How many ranges of the front end are joined to a run at most.
