@@ -383,8 +383,10 @@ impl Context<'_> {
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
         let class = Class::Threed;
-        let map_serial = if bind_group(method).is_some() { self.map_serial() } else { 0 };
-        let was_back_owned = self.channel.front.is_back_owned(method);
+        let bind_stage = bind_group(method);
+        let map_serial = if bind_stage.is_some() { self.map_serial() } else { 0 };
+        let was_back_owned =
+            self.channel.front.has_any_back_owned() && self.channel.front.is_back_owned(method);
         if was_back_owned {
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
             let back_shadow = self.channel.front.back_shadow[method];
@@ -408,12 +410,33 @@ impl Context<'_> {
         }
         let front = &mut self.channel.front;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        // Fast path for plain non-executable 3D state writes in Passthrough mode (the vast
+        // majority of calls): avoids shadow RAM reads/writes and bind-group checks.
+        if !was_back_owned
+            && bind_stage.is_none()
+            && !is_method_executable(method)
+            && maxwell_3d.shadow_state.shadow_ram_control == ShadowRamControl::Passthrough
+        {
+            let slot = &mut maxwell_3d.regs.reg_array_mut()[method];
+            if *slot == argument {
+                return self.named(class, method);
+            }
+            *slot = argument;
+            front.in_instance_loop = false;
+            let breaks_fast_draw = !fast_draw::is_fast_draw_parameter(method);
+            let groups = self.shared.groups[method];
+            self.named(class, method);
+            if let Some(split) = self.shared.split() {
+                split.ring.state_write(method, argument, breaks_fast_draw, groups);
+            }
+            return;
+        }
         let prev_reg = maxwell_3d.regs.reg_array()[method];
         let prev_shadow = maxwell_3d.shadow_state.reg_array()[method];
         let value = maxwell_3d.process_shadow_ram(method, argument);
         let is_same_shadow = maxwell_3d.shadow_state.reg_array()[method] == prev_shadow;
         let is_same = !was_back_owned && prev_reg == value && is_same_shadow;
-        if let Some(stage) = bind_group(method) {
+        if let Some(stage) = bind_stage {
             // `FrontCbBind` (maxwell_3d.cpp:2318-2356): only early-skip a repeated bind when
             // no deferred draw is pending, dirty table entries for this register are both zero,
             // const_buffer regs are not back-owned, and both `regs` and `shadow_state` match.
@@ -704,6 +727,11 @@ impl Context<'_> {
         }
         send(&mut split.ring);
         split.note(memory, wrote);
+        match wrote {
+            Wrote::At(at, size) => split.note_placed_writer(memory, at, size),
+            Wrote::Anywhere => split.writes.note_writer(split.ring.position()),
+            _ => {}
+        }
         let mut launches = std::mem::take(&mut split.launches);
         kept.sent(&mut launches, &split.eye(memory, space), words, is_last);
         split.launches = launches;
@@ -735,6 +763,7 @@ impl Context<'_> {
         split.ring.method(Class::Compute, method, argument, is_last_call);
         if let Some(inline) = inline {
             split.note(memory, Wrote::At(inline.address, 256));
+            split.note_placed_writer(memory, inline.address, 256);
             if let Some(device) = device {
                 let releases = match &signalled {
                     Some(SignalResult::Valued(done)) => done.releases.as_slice(),
@@ -779,7 +808,12 @@ impl Context<'_> {
                     }
                     if method == kepler_compute::DATA_UPLOAD {
                         let wrote = uploaded(regs);
-                        return self.send_words(class, method, words, pending, wrote);
+                        self.send_words(class, method, words, pending, wrote);
+                        if let Wrote::At(at, size) = wrote {
+                            halves!(self, split, memory);
+                            split.note_placed_writer(memory, at, size);
+                        }
+                        return;
                     }
                 }
                 Class::Copy => {
@@ -794,15 +828,7 @@ impl Context<'_> {
                         if dst_size != 0 {
                             split.note(memory, Wrote::Caches);
                             split.note(memory, Wrote::At(dst_addr, dst_size));
-                            let pos = split.ring.position();
-                            let ran = split.ring.last_run();
-                            memory.for_each_submapped_device_range(
-                                dst_addr,
-                                dst_size as usize,
-                                |place, size| {
-                                    split.writes.note_place(place, size as u64, pos, ran);
-                                },
-                            );
+                            split.note_placed_writer(memory, dst_addr, dst_size);
                         }
                         if sem_size != 0 {
                             split.note(
@@ -811,11 +837,12 @@ impl Context<'_> {
                                     at: sem_addr,
                                     size: sem_size,
                                     payload: Some(sem_payload),
-                                    landing: Landing::Back,
+                                    landing: Landing::Fenced,
                                     at_least: false,
                                     mirror: false,
                                 },
                             );
+                            split.note_placed_writer(memory, sem_addr, sem_size);
                         }
                         continue;
                     }
@@ -977,7 +1004,7 @@ impl Context<'_> {
         let any_target = if queue_semaphore_page {
             other_target
         } else {
-            other_target.max(split.writes.writer_target(device, 4)).min(split.ring.position())
+            other_target.max(split.writes.writer_target(device, 4, ran)).min(split.ring.position())
         };
         let queued = Self::merged_queued_write(split, device);
         if let Some(q) = queued
@@ -1267,11 +1294,11 @@ impl Context<'_> {
             let words = self.on_back(WHAT, target, read);
             return words.unwrap_or_else(|| vec![0; count]);
         }
-        let mut bytes = vec![0; size];
-        if !self.read_block_unsafe(source, &mut bytes) {
+        let mut words = vec![0u32; size / 4];
+        if !self.read_block_unsafe(source, bytemuck::cast_slice_mut(&mut words)) {
             self.shared.unknown("a macro reads where nothing is mapped".into());
         }
-        crate::trace::words(&bytes)
+        words
     }
 
     /// `FrontDmaWrite` and `FrontDmaReduction`: the back writes, and the front notes where.
@@ -1307,26 +1334,40 @@ impl Context<'_> {
                 }
             };
         }
-        let runs = self.runs(at, size * 4);
+        let bytes = size * 4;
+        let runs = self.runs(at, bytes);
         let id = self.channel.id;
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
-        let (mut target, mut is_cached, mut is_written) = (0, false, false);
-        let place = runs.whole(size * 4);
-        let mut is_newer = false;
-        for (place, part) in runs {
-            let size = part.len() as u64;
-            target = split.writes.list_target(place, size).max(target);
-            is_written |= split.view.may_be_gpu_written(place, size);
-            is_newer |= split.view.may_be_newer_for_lists(place, size);
-            is_cached |=
-                split.view.may_hold_images(place, size) || split.view.may_hold_reports(place, size);
+        let last_run = split.ring.last_run();
+        let check_writers = split.writes.has_synced_writers_pending(last_run);
+        let (mut target, mut is_cached, mut is_written, mut is_newer) = (0, false, false, false);
+        let place = runs.whole(bytes);
+        if let Some(place) = place {
+            let len = bytes as u64;
+            if check_writers {
+                target = split.writes.list_target(place, len, last_run);
+            }
+            is_written = split.view.may_be_gpu_written(place, len);
+            is_newer = split.view.may_be_newer_for_lists(place, len);
+            is_cached =
+                split.view.may_hold_images(place, len) || split.view.may_hold_reports(place, len);
+        } else {
+            for (place, part) in runs.iter() {
+                let len = part.len() as u64;
+                if check_writers {
+                    target = split.writes.list_target(place, len, last_run).max(target);
+                }
+                is_written |= split.view.may_be_gpu_written(place, len);
+                is_newer |= split.view.may_be_newer_for_lists(place, len);
+                is_cached |= split.view.may_hold_images(place, len)
+                    || split.view.may_hold_reports(place, len);
+            }
         }
-        let ran = split.ring.ran(target);
+        let mut ran = target <= last_run;
         // A launch that is still to be done writes it. The words are copied behind it, too.
         let is_launched = !ran
-            && place.is_some_and(|place| {
-                split.writes.is_launch_target(place, size as u64 * 4, split.ring.last_run())
-            });
+            && place
+                .is_some_and(|place| split.writes.is_launch_target(place, bytes as u64, last_run));
         if (is_newer && ran || is_launched) && !is_cached {
             let words = place.filter(|_| ran).and_then(|place| split.kept_list(place, size));
             let words = words.or_else(|| match is_new {
@@ -1335,6 +1376,46 @@ impl Context<'_> {
             });
             if let Some(words) = words {
                 return FrontList::Words(words);
+            }
+        }
+        // Lichii `dma_pusher.cpp:620-629`: when a normal CPU-written list (!is_newer && !is_cached)
+        // only waits on synced writers (!ran), wait inline for `target` and re-check the cache view
+        // on the front thread instead of sending `urge(target, back.read_list)` and suspending the
+        // channel with a full back->front wakeup round-trip.
+        let Some(split) = self.shared.split() else { return FrontList::Unmapped };
+        if !ran && !is_newer && !is_cached {
+            let start = Instant::now();
+            if split.ring.wait_until(target) {
+                split.waits.add("a list, until the back is there", start.elapsed());
+            }
+            ran = true;
+            is_written = false;
+            is_newer = false;
+            is_cached = false;
+            if let Some(place) = place {
+                let len = bytes as u64;
+                is_written = split.view.may_be_gpu_written(place, len);
+                is_newer = split.view.may_be_newer_for_lists(place, len);
+                is_cached = split.view.may_hold_images(place, len)
+                    || split.view.may_hold_reports(place, len);
+            } else {
+                for (place, part) in runs.iter() {
+                    let len = part.len() as u64;
+                    is_written |= split.view.may_be_gpu_written(place, len);
+                    is_newer |= split.view.may_be_newer_for_lists(place, len);
+                    is_cached |= split.view.may_hold_images(place, len)
+                        || split.view.may_hold_reports(place, len);
+                }
+            }
+            if is_newer && !is_cached {
+                let words = place.and_then(|place| split.kept_list(place, size));
+                let words = words.or_else(|| match is_new {
+                    true => self.take_list_words(at, size),
+                    false => None,
+                });
+                if let Some(words) = words {
+                    return FrontList::Words(words);
+                }
             }
         }
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
@@ -1356,9 +1437,9 @@ impl Context<'_> {
         if is_copied && !is_written {
             return FrontList::Copied;
         }
-        let mut bytes = vec![0; size * 4];
-        match self.read_block_unsafe(at, &mut bytes) {
-            true => FrontList::Words(crate::trace::words(&bytes)),
+        let mut words = vec![0u32; size];
+        match self.read_block_unsafe(at, bytemuck::cast_slice_mut(&mut words)) {
+            true => FrontList::Words(words),
             false => FrontList::Unmapped,
         }
     }

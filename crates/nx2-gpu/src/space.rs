@@ -34,8 +34,8 @@ pub struct Found {
     pub kind: u8,
 }
 
-/// How many ranges a space keeps near. Neighbours of 64 KiB have different places.
-const NEAR: usize = 1024;
+/// How many ranges a space keeps near. Power-of-two table indexed with upper VA mixing.
+const NEAR: usize = 4096;
 
 /// The ranges that were found last, each with the change that it was found at and its start. Many draws ask for the same
 /// few.
@@ -249,7 +249,7 @@ impl Space {
     /// What is at an address.
     #[must_use]
     pub fn find(&self, at: GpuVa) -> Option<Found> {
-        let near = &self.near.0[(at.0 >> 16) as usize % NEAR];
+        let near = &self.near.0[((at.0 >> 16) ^ (at.0 >> 28)) as usize & (NEAR - 1)];
         let (mut changes, mut start, mut range) = near.get();
         if changes != self.changes || !(start..range.end).contains(&at.0) {
             let found = self.ranges.range(..=at.0).next_back()?;

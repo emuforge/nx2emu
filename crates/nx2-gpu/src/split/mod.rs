@@ -259,6 +259,23 @@ impl Split {
         }
     }
 
+    /// `NotePlacedWriter(memory, address, size)` (`gpu_split.cpp:1248`): notes a compute/copy
+    /// write range for exact command-list hazard tracking.
+    pub fn note_placed_writer(&mut self, memory: MemoryManager<'_>, at: GPUVAddr, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let position = self.ring.position();
+        if at.checked_add(size).is_none() {
+            return self.writes.note_writer(position);
+        }
+        let ran = self.ring.last_run();
+        let writes = &mut self.writes;
+        memory.for_each_submapped_device_range(at, size as usize, |place, len| {
+            writes.note_place(place, len as u64, position, ran);
+        });
+    }
+
     /// Notes what the entry before writes. The mappings are those of its channel.
     pub fn note(&mut self, memory: MemoryManager<'_>, wrote: Wrote) {
         let position = self.ring.position();

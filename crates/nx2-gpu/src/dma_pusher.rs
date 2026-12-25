@@ -23,7 +23,6 @@ use crate::memory_manager::{GPUVAddr, MemoryManager};
 use crate::nx2_fast_draw::{self, Reason};
 use crate::pushbuffer::Entry;
 use crate::split::FrontList;
-use crate::trace;
 
 /// Bounded bucketed recycle pool for command-list snapshot buffers (`CommandWordsPool`), avoiding
 /// per-submit `Vec<u32>` allocation and page-fault churn on large GPU submissions.
@@ -597,9 +596,9 @@ impl Context<'_> {
         } else if is_dirty {
             Some(self.read_words(address, size).unwrap_or_default())
         } else {
-            let mut bytes = vec![0; size * 4];
-            let is_mapped = self.read_block_unsafe(address, &mut bytes);
-            Some(if is_mapped { trace::words(&bytes) } else { Vec::new() })
+            let mut words = vec![0u32; size];
+            let is_mapped = self.read_block_unsafe(address, bytemuck::cast_slice_mut(&mut words));
+            Some(if is_mapped { words } else { Vec::new() })
         };
 
         let pusher = &mut self.channel.dma_pusher;

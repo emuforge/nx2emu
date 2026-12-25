@@ -170,9 +170,9 @@ impl Context<'_> {
         if self.is_front() {
             match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
             {
-                AcquireCheck::MetByQueued(release) => {
+                AcquireCheck::MetByQueued(_) => {
                     if let Some(split) = &mut self.shared.split {
-                        split.writes.note_sync(release);
+                        split.writes.note_sync(split.ring.position());
                     }
                     return true;
                 }
@@ -395,12 +395,12 @@ impl Context<'_> {
             }
             let check = self.front_check_acquire(address, operation, payload, false);
             match check {
-                AcquireCheck::MetByQueued(release) => {
+                AcquireCheck::MetByQueued(_) => {
                     if registered {
                         self.shared.semaphores.remove(owner);
                     }
                     if let Some(split) = &mut self.shared.split {
-                        split.writes.note_sync(release);
+                        split.writes.note_sync(split.ring.position());
                     }
                     self.shared.note_fast_draw_sync();
                     return;
@@ -437,9 +437,9 @@ impl Context<'_> {
                 // Re-check after registering the waiter (closes the window between the first
                 // check and `semaphores.add` for monotonic acquires as well).
                 match self.front_check_acquire(address, operation, payload, false) {
-                    AcquireCheck::MetByQueued(release) => {
+                    AcquireCheck::MetByQueued(_) => {
                         if let Some(split) = &mut self.shared.split {
-                            split.writes.note_sync(release);
+                            split.writes.note_sync(split.ring.position());
                         }
                         self.shared.note_fast_draw_sync();
                         return self.shared.semaphores.remove(owner);

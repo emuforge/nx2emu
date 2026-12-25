@@ -13,14 +13,22 @@ use crate::port::SYNCPOINTS;
 const FINE: (u32, u32, u64) = (8, 14, 0x4000);
 /// `CoarseGranuleBits`, `CoarseSlotBits`, `MaxCoarseNotedBytes`.
 const COARSE: (u32, u32, u64) = (16, 12, 16 << 20);
-/// The same for the places of launches ([`Writes::note_place`]) that are too large for [`FINE`].
-const PAGES: (u32, u32, u64) = (12, 12, 1 << 20);
-/// Huge places (> 1 MiB, up to 256 MiB) tracked in an O(1) 1 MiB granule table instead of an O(N) scan.
-const HUGE_PLACES: (u32, u32, u64) = (20, 10, 256 << 20);
+/// `MaxPlacedWriters`: circular ring capacity for in-flight placed compute/copy writers.
+const PLACED_WRITERS: usize = 1024;
+const PLACED_WRITERS_MASK: usize = PLACED_WRITERS - 1;
 /// `WriteWays`.
 const WAYS: usize = 4;
 /// Notes of semaphores are cleared of what is done when there are more.
 const SEMAPHORES: usize = 4096;
+
+/// `PlacedWriter` (`gpu_split.h:1825`): an in-flight compute/copy destination range `[begin, end)`
+/// written at split ring `position`.
+#[derive(Clone, Copy, Default)]
+struct PlacedWriter {
+    begin: DAddr,
+    end: DAddr,
+    position: u64,
+}
 
 /// `WriteSet`: granules of memory that share a place in the table, each with the position of its last write.
 #[derive(Clone, Copy, Default)]
@@ -129,11 +137,11 @@ pub(crate) struct Writes {
     unnoted_releases: u64,
     /// `syncpoint_writes`: last entry position that incremented each syncpoint.
     syncpoint_writes: [u64; SYNCPOINTS as usize],
-    /// `placed_writers`: ranges that launches/copies write through the caches, O(1) across three
-    /// granule tiers (256 B, 4 KiB, 1 MiB) so `launch_target` never scans a HashMap.
-    fine_places: Table,
-    page_places: Table,
-    huge_places: Table,
+    /// `placed_writers` (`gpu_split.cpp:1201-1287`): exact in-flight compute/copy destination
+    /// ranges ordered by `position`. Pruned in O(1) amortized from `placed_head` once executed.
+    placed_writers: Box<[PlacedWriter; PLACED_WRITERS]>,
+    placed_head: u64,
+    placed_tail: u64,
     /// `last_writer_position`, `synced_writer_position`: compute work and copies whose place is not known, and those of them
     /// that came before the last wait.
     writer: u64,
@@ -155,9 +163,9 @@ impl Default for Writes {
             last_mapping_change: 0,
             unnoted_releases: 0,
             syncpoint_writes: [0; SYNCPOINTS as usize],
-            fine_places: Table::new(FINE),
-            page_places: Table::new(PAGES),
-            huge_places: Table::new(HUGE_PLACES),
+            placed_writers: Box::new([PlacedWriter::default(); PLACED_WRITERS]),
+            placed_head: 0,
+            placed_tail: 0,
             writer: 0,
             synced_writer: 0,
             sync: 0,
@@ -240,16 +248,85 @@ impl Writes {
         self.writer = self.writer.max(position);
     }
 
-    /// `NotePlacedWriter`: what can write command lists in one range. O(1) across three granule
-    /// tiers (256 B, 4 KiB, 1 MiB); writes larger than 256 MiB fall back to [`Self::note_writer`].
-    pub fn note_place(&mut self, at: DAddr, size: u64, position: u64, _ran: u64) {
-        match size {
-            0 => {}
-            _ if size <= FINE.2 => self.fine_places.note(at, size, position),
-            _ if size <= PAGES.2 => self.page_places.note(at, size, position),
-            _ if size <= HUGE_PLACES.2 => self.huge_places.note(at, size, position),
-            _ => self.note_writer(position),
+    /// `NotePlacedWriter` (`gpu_split.cpp:1201-1246`): records an exact compute/copy destination
+    /// range `[at, at + size)` in the circular in-flight ring, coalescing same-epoch writes and
+    /// pruning completed entries (`<= ran`).
+    pub fn note_place(&mut self, at: DAddr, size: u64, position: u64, ran: u64) {
+        if size == 0 {
+            return;
         }
+        let Some(end) = at.checked_add(size) else {
+            return self.note_writer(position);
+        };
+        if self.placed_head != self.placed_tail {
+            let back =
+                &mut self.placed_writers[((self.placed_tail - 1) as usize) & PLACED_WRITERS_MASK];
+            if back.position == position && at <= back.end && back.begin <= end {
+                back.begin = back.begin.min(at);
+                back.end = back.end.max(end);
+                return;
+            }
+            if back.position > self.sync && at <= back.end && back.begin <= end {
+                back.begin = back.begin.min(at);
+                back.end = back.end.max(end);
+                back.position = back.position.max(position);
+                return;
+            }
+        }
+        self.prune_placed(ran);
+        if self.placed_tail - self.placed_head == PLACED_WRITERS as u64 {
+            let evicted =
+                self.placed_writers[(self.placed_head as usize) & PLACED_WRITERS_MASK].position;
+            self.placed_head += 1;
+            self.writer = self.writer.max(evicted);
+            if evicted <= self.sync {
+                self.synced_writer = self.synced_writer.max(evicted);
+            }
+        }
+        self.placed_writers[(self.placed_tail as usize) & PLACED_WRITERS_MASK] =
+            PlacedWriter { begin: at, end, position };
+        self.placed_tail += 1;
+    }
+
+    fn prune_placed(&mut self, ran: u64) {
+        while self.placed_head != self.placed_tail
+            && self.placed_writers[(self.placed_head as usize) & PLACED_WRITERS_MASK].position
+                <= ran
+        {
+            self.placed_head += 1;
+        }
+    }
+
+    /// `SyncedWritersPending`: fast check for whether any synced compute/copy writer is still
+    /// ahead of `ran`, letting `front_list` skip per-range lookups completely when false.
+    #[inline]
+    pub fn has_synced_writers_pending(&self, ran: u64) -> bool {
+        self.sync > ran && (self.synced_writer > ran || self.placed_head != self.placed_tail)
+    }
+
+    /// `PlacedWritersTarget` (`gpu_split.cpp:1260-1287`): latest in-flight placed writer with
+    /// `ran < position <= max_position` overlapping `[at, at + size)`.
+    fn placed_writers_target(&self, at: DAddr, size: u64, max_position: u64, ran: u64) -> u64 {
+        if self.placed_head == self.placed_tail || size == 0 || max_position <= ran {
+            return 0;
+        }
+        let end = at.saturating_add(size);
+        let mut target = 0;
+        let mut i = self.placed_head;
+        while i != self.placed_tail {
+            let w = self.placed_writers[(i as usize) & PLACED_WRITERS_MASK];
+            i += 1;
+            if w.position <= ran {
+                continue;
+            }
+            if w.position > max_position {
+                break;
+            }
+            if w.begin < end && at < w.end {
+                target = target.max(w.position);
+            }
+        }
+        target
     }
 
     /// `NoteSync`: what comes after this is fetched when the work before it is done.
@@ -294,36 +371,38 @@ impl Writes {
         self.unplaced.max(self.placed(at, size))
     }
 
-    /// `WaitForSyncedListWrites`: the same for a command list, which only waits for writers before the last wait.
-    pub fn list_target(&self, at: DAddr, size: u64) -> u64 {
-        if size == 0 {
+    /// `WaitForSyncedListWrites` (`gpu_split.cpp:1297-1309`): target position a command list at
+    /// `[at, at + size)` must wait for, checking only synced unplaced writers and exact in-flight
+    /// placed writers (never `fine`/`coarse`/`semaphore_granules` false positives).
+    pub fn list_target(&mut self, at: DAddr, size: u64, ran: u64) -> u64 {
+        if size == 0 || self.sync <= ran {
             return 0;
         }
-        let placed = self.placed(at, size).max(self.launch_target(at, size));
-        self.synced_writer.max(placed.min(self.sync))
-    }
-
-    /// The last launch or large write that has the range among its places. O(1).
-    fn launch_target(&self, at: DAddr, size: u64) -> u64 {
-        self.fine_places
-            .target(at, size)
-            .max(self.page_places.target(at, size))
-            .max(self.huge_places.target(at, size))
+        self.prune_placed(ran);
+        let placed = if self.synced_writer >= self.sync {
+            0
+        } else {
+            self.placed_writers_target(at, size, self.sync, ran)
+        };
+        self.synced_writer.max(placed)
     }
 
     /// Last compute launch or copy that can write `[at, at + size)` (placed or unplaced),
     /// excluding 3D draws (`self.anywhere`).
-    pub fn writer_target(&self, at: DAddr, size: u64) -> u64 {
+    pub fn writer_target(&self, at: DAddr, size: u64, ran: u64) -> u64 {
         if size == 0 {
             return 0;
         }
-        self.writer.max(self.launch_target(at, size))
+        self.writer.max(self.placed_writers_target(at, size, u64::MAX, ran))
     }
 
     /// Whether launches that came before the last wait, and that the back did not all do, are all that a list still waits for.
     pub fn is_launch_target(&self, at: DAddr, size: u64, ran: u64) -> bool {
-        let other = self.synced_writer.max(self.placed(at, size).min(self.sync));
-        other <= ran && self.launch_target(at, size).min(self.sync) > ran
+        if self.synced_writer > ran || self.sync <= ran {
+            return false;
+        }
+        let other = self.other_target(at, size).min(self.sync);
+        other <= ran && self.placed_writers_target(at, size, self.sync, ran) > ran
     }
 
     /// `InMemory`: whether `write` has landed in guest memory (ran on back, and if fenced, its
@@ -475,11 +554,17 @@ mod tests {
         assert_eq!((writes.target(0x90, 4), writes.memory_target(0x90, 4)), (8, 6));
         // A list in it waits for it, too, and no other.
         writes.note_sync(9);
-        assert_eq!((writes.list_target(0xfff_fff0, 4), writes.list_target(0x9000_0000, 4)), (7, 7));
+        assert_eq!(
+            (writes.list_target(0xfff_fff0, 4, 0), writes.list_target(0x9000_0000, 4, 0)),
+            (7, 7)
+        );
         let mut writes = Writes::default();
         writes.note(0, 0x1000_0000, 6);
         writes.note_sync(9);
-        assert_eq!((writes.list_target(0xfff_fff0, 4), writes.list_target(0x9000_0000, 4)), (6, 0));
+        assert_eq!(
+            (writes.list_target(0xfff_fff0, 4, 0), writes.list_target(0x9000_0000, 4, 0)),
+            (6, 0)
+        );
     }
 
     #[test]
@@ -487,29 +572,45 @@ mod tests {
         let mut writes = Writes::default();
         writes.note_place(0x1000, 0x100, 3, 0);
         writes.note_sync(4);
-        assert_eq!((writes.list_target(0x10f0, 0x20), writes.list_target(0x1100, 4)), (3, 0));
+        assert_eq!((writes.list_target(0x10f0, 0x20, 0), writes.list_target(0x1100, 4, 0)), (3, 0));
         assert_eq!(writes.memory_target(0x1000, 4), 0);
         let is_launch = |writes: &Writes, ran| writes.is_launch_target(0x1000, 4, ran);
         assert_eq!((is_launch(&writes, 2), is_launch(&writes, 3)), (true, false));
         writes.note(0x1000, 4, 4);
         assert!(!is_launch(&writes, 2));
-        // Huge range (> 256 MiB) falls back to unplaced writer.
+        // Unrelated fine/coarse/semaphore writes never cause false-positive list waits.
         let mut writes = Writes::default();
-        writes.note_place(0, HUGE_PLACES.2 + 0x1000, 7000, 0);
+        writes.note(0x2000, 0x10000, 5);
+        writes.note_semaphore_range(0x2000, 4, 6);
+        writes.note_sync(7);
+        assert_eq!(writes.list_target(0x2000, 0x100, 0), 0);
+        // Large placed range (> 256 MiB) stays exact without colliding with disjoint addresses.
+        let mut writes = Writes::default();
+        writes.note_place(0, (256 << 20) + 0x1000, 7000, 0);
         writes.note_sync(9999);
-        assert_eq!(writes.list_target(0x9000_0000, 4), 7000);
+        assert_eq!(writes.list_target(0x1000, 4, 0), 7000);
+        assert_eq!(writes.list_target(0x9000_0000, 4, 0), 0);
+        // Eviction past PLACED_WRITERS safely falls back to synced_writer.
+        let mut writes = Writes::default();
+        for i in 0..=(PLACED_WRITERS as u64) {
+            writes.note_place((i + 1) * 0x10_0000, 0x1000, i + 1, 0);
+        }
+        writes.note_sync(PLACED_WRITERS as u64 + 10);
+        assert_eq!(writes.list_target(0x9999_0000, 4, 0), 1);
     }
 
     #[test]
     fn a_list_waits_only_for_what_came_before_the_last_wait() {
         let mut writes = Writes::default();
         writes.note_writer(3);
-        assert_eq!(writes.list_target(0x1000, 4), 0);
+        assert_eq!(writes.list_target(0x1000, 4, 0), 0);
         writes.note_sync(4);
         writes.note_writer(9);
-        assert_eq!(writes.list_target(0x1000, 4), 3);
-        writes.note(0x1000, 4, 10);
-        assert_eq!(writes.list_target(0x1000, 4), 4);
+        assert_eq!(writes.list_target(0x1000, 4, 0), 3);
+        writes.note_place(0x1000, 4, 10, 0);
+        assert_eq!(writes.list_target(0x1000, 4, 0), 3);
+        // Once the back passes the sync position, list_target returns 0 immediately.
+        assert_eq!(writes.list_target(0x1000, 4, 4), 0);
     }
 
     #[test]

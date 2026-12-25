@@ -273,6 +273,11 @@ impl Runs {
             Some(_) => self.rest.push(run),
         }
     }
+
+    /// Borrows all mapped runs in order without consuming `self`.
+    pub fn iter(&self) -> impl Iterator<Item = (DAddr, &Range<usize>)> {
+        self.first.as_ref().into_iter().chain(self.rest.iter()).map(|(place, part)| (*place, part))
+    }
 }
 
 impl IntoIterator for Runs {
