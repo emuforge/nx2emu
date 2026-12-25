@@ -7,16 +7,11 @@
 /// Physical cores of the fastest class needed before GPU pipeline threads are pinned.
 pub const MIN_CORES_FOR_GPU_THREAD_PINNING: usize = 6;
 
-/// Physical performance cores needed to give `GPURender` its own dedicated physical core.
+/// Physical performance cores needed to give `GPURender` its own dedicated physical core and to
+/// isolate the GPU pipeline plus guest CPU cores inside a single L3 cache domain on a multi-CCD
+/// CPU (e.g. 8+8 dual-CCD Ryzen 9 5950X/7950X, keeping `core 0..5`, `graphics`, `draws`, and
+/// `GPURender` within one L3 domain while offloading `VulkanWorker` to the secondary L3 domain).
 pub const MIN_CORES_FOR_DEDICATED_RENDER_THREAD: usize = 8;
-
-/// Physical performance cores needed within a single L3 cache domain before restricting guest CPU
-/// and worker threads to that domain on a multi-CCD CPU (3 dedicated GPU cores, 6 guest CPU cores,
-/// and 1 worker/video core = 10 physical cores). On 8+8 dual-CCD CPUs (such as Ryzen 9 5950X or
-/// 7950X), keeping the 3 GPU threads together in CCD0 while allowing guest cores onto all 13
-/// remaining physical cores matches Lichii's Linux behavior and avoids cramming 6 guest cores,
-/// VulkanWorker, and video decode onto 5 physical cores.
-pub const MIN_CORES_FOR_SINGLE_DOMAIN_GUEST: usize = 10;
 
 /// Physical cores on a uniform SMT CPU (4 cores, 8 logical threads) where only the GPU back thread
 /// gets a dedicated physical core while all other roles share the remaining three cores.
@@ -50,8 +45,11 @@ pub struct PinningPlan {
     pub back: Vec<u32>,
     /// Logical CPUs for the GPU render (`GPURender`) thread.
     pub render: Vec<u32>,
-    /// Logical CPUs for guest CPU cores and GPU worker threads (`VulkanWorker`).
+    /// Logical CPUs for guest CPU cores.
     pub guest: Vec<u32>,
+    /// Logical CPUs for `VulkanWorker` (placed on a secondary L3 domain on multi-CCD CPUs so it
+    /// does not contend with guest cores on the primary L3 domain, otherwise equal to `guest`).
+    pub worker: Vec<u32>,
     /// Whether a multi-CCD CPU was narrowed to a single L3 cache domain.
     pub single_cache_domain: bool,
     /// Whether `GPURender` received its own dedicated physical core.
@@ -94,13 +92,13 @@ pub fn parse_cpu_list(list: &str) -> Vec<u32> {
 /// - Core 0 of the chosen domain is avoided for dedicated GPU threads because it handles most OS
 ///   interrupts; GPU front, back, and (with 8+ P-cores) render take cores 1, 2, and 3, keeping
 ///   their SMT siblings exclusive so no other emulator thread shares their physical core.
-/// - On multi-CCD CPUs, GPU front, back, and render are always placed together in the largest L3
-///   cache domain (tie-breaking to CCD0) so `split::ring` and `RenderFollower` avoid cross-CCD
-///   traffic. Guest cores and GPU workers stay off those dedicated GPU cores and their SMT
-///   siblings, and are only narrowed to the single L3 domain when that domain has at least
-///   [`MIN_CORES_FOR_SINGLE_DOMAIN_GUEST`] (10) physical performance cores (so 6 guest cores plus
-///   VulkanWorker/video decode are never crammed onto 5 physical cores on 8+8 dual-CCD CPUs,
-///   matching Lichii's Linux policy).
+/// - On multi-CCD CPUs where the largest L3 domain has 8+ performance cores (such as 8+8 dual-CCD
+///   Ryzen 9 5950X/7950X), GPU front, back, render, and guest CPU cores stay inside that single L3
+///   domain (zero cross-CCD Infinity Fabric misses between guest cores and GPU threads), while
+///   `VulkanWorker` is placed on the secondary L3 domain so it does not contend with guest cores
+///   on the primary domain.
+/// - On 6+6 dual-CCD CPUs, GPU front/back/render stay together on the primary CCD, guest cores use
+///   all remaining performance cores across both CCDs, and `VulkanWorker` uses the secondary CCD.
 /// - On 4-core / 8-thread uniform SMT CPUs, GPU back gets physical core 1 and the remaining roles
 ///   share the other three cores.
 /// - On smaller or non-SMT 4-core CPUs, returns an empty plan (no-op).
@@ -133,6 +131,7 @@ pub fn plan_gpu_thread_pinning(processors: &[LogicalProcessor]) -> PinningPlan {
                 plan.front.push(p.id);
                 plan.render.push(p.id);
                 plan.guest.push(p.id);
+                plan.worker.push(p.id);
             }
         }
         plan.back_core_reserved = true;
@@ -153,8 +152,10 @@ pub fn plan_gpu_thread_pinning(processors: &[LogicalProcessor]) -> PinningPlan {
 
     let mut restrict_domain = false;
     let mut chosen_domain = 0u32;
+    let mut has_secondary_domain = false;
     let mut best_domain_cores: Vec<u32> = Vec::new();
     if domains.len() >= 2 {
+        has_secondary_domain = true;
         for domain in domains {
             let mut domain_cores: Vec<u32> = processors
                 .iter()
@@ -169,7 +170,7 @@ pub fn plan_gpu_thread_pinning(processors: &[LogicalProcessor]) -> PinningPlan {
                 chosen_domain = domain;
             }
         }
-        if best_domain_cores.len() >= MIN_CORES_FOR_SINGLE_DOMAIN_GUEST {
+        if best_domain_cores.len() >= MIN_CORES_FOR_DEDICATED_RENDER_THREAD {
             cores = best_domain_cores.clone();
             plan.domain_cores = cores.len();
             plan.single_cache_domain = true;
@@ -194,6 +195,9 @@ pub fn plan_gpu_thread_pinning(processors: &[LogicalProcessor]) -> PinningPlan {
         if p.efficiency_class != fastest {
             continue;
         }
+        if has_secondary_domain && p.cache_domain != chosen_domain {
+            plan.worker.push(p.id);
+        }
         if restrict_domain && p.cache_domain != chosen_domain {
             continue;
         }
@@ -209,6 +213,9 @@ pub fn plan_gpu_thread_pinning(processors: &[LogicalProcessor]) -> PinningPlan {
     }
     if !dedicate_render {
         plan.render = plan.guest.clone();
+    }
+    if plan.worker.is_empty() {
+        plan.worker = plan.guest.clone();
     }
     plan
 }
@@ -234,11 +241,12 @@ pub fn pin_gpu_render() {
     linux::apply(|plan| &plan.render);
 }
 
-/// Pins the current `VulkanWorker` thread off the dedicated GPU physical cores, matching Lichii's
-/// `vk_scheduler.cpp` (`PinnedRole::GuestCore`).
+/// Pins the current `VulkanWorker` thread to the secondary L3 cache domain on multi-CCD CPUs (to
+/// avoid contending with guest cores on the primary L3 domain), or to the guest mask off the
+/// dedicated GPU cores on single-CCD CPUs.
 pub fn pin_vulkan_worker() {
     #[cfg(target_os = "linux")]
-    linux::apply(|plan| &plan.guest);
+    linux::apply(|plan| &plan.worker);
 }
 
 /// Pins a guest CPU core thread off the dedicated GPU physical cores and their SMT siblings,
@@ -408,50 +416,34 @@ mod tests {
     }
 
     #[test]
-    fn dual_ccd_16_core_pins_gpu_on_ccd0_and_guest_across_remaining_13_cores() {
+    fn dual_ccd_16_core_keeps_gpu_and_guest_on_ccd0_and_offloads_worker_to_ccd1() {
         let plan = plan_gpu_thread_pinning(&symmetric_smt(8, 2));
-        assert!(!plan.single_cache_domain);
+        assert!(plan.single_cache_domain);
         assert!(plan.render_core_dedicated);
         assert_eq!(plan.performance_cores, 16);
-        assert_eq!(plan.domain_cores, 16);
+        assert_eq!(plan.domain_cores, 8);
         assert_eq!(plan.front, vec![1, 17]);
         assert_eq!(plan.back, vec![2, 18]);
         assert_eq!(plan.render, vec![3, 19]);
-        // 13 remaining physical cores * 2 SMT siblings = 26 logical CPUs (matching Lichii Linux).
-        assert_eq!(plan.guest.len(), 26);
-        assert!(plan.guest.contains(&0));
-        assert!(plan.guest.contains(&8));
-        assert!(plan.guest.contains(&24));
-        // Guest CPUs never overlap any dedicated GPU core or its SMT sibling.
+        // Remaining 5 physical cores on CCD0 (10 logical CPUs) for guest core 0..5.
+        assert_eq!(plan.guest, vec![0, 4, 5, 6, 7, 16, 20, 21, 22, 23]);
+        // Secondary L3 domain (CCD1: 8 physical cores, 16 logical CPUs) for VulkanWorker.
+        assert_eq!(plan.worker, vec![8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]);
+        // Guest and worker CPUs never overlap any dedicated GPU core or its SMT sibling.
         for gpu in [&plan.front, &plan.back, &plan.render] {
             for cpu in gpu {
                 assert!(!plan.guest.contains(cpu));
+                assert!(!plan.worker.contains(cpu));
             }
+        }
+        // Guest (CCD0) and worker (CCD1) are completely disjoint.
+        for cpu in &plan.worker {
+            assert!(!plan.guest.contains(cpu));
         }
     }
 
     #[test]
-    fn dual_ccd_24_core_narrows_all_roles_to_ccd0_when_domain_has_10_plus_cores() {
-        let plan = plan_gpu_thread_pinning(&symmetric_smt(12, 2));
-        assert!(plan.single_cache_domain);
-        assert!(plan.render_core_dedicated);
-        assert_eq!(plan.performance_cores, 24);
-        assert_eq!(plan.domain_cores, 12);
-        assert_eq!(plan.front, vec![1, 25]);
-        assert_eq!(plan.back, vec![2, 26]);
-        assert_eq!(plan.render, vec![3, 27]);
-        // 9 remaining physical cores in CCD0 * 2 SMT siblings = 18 logical CPUs.
-        assert_eq!(plan.guest.len(), 18);
-        assert!(!plan.guest.contains(&12));
-        for gpu in [&plan.front, &plan.back, &plan.render] {
-            for cpu in gpu {
-                assert!(!plan.guest.contains(cpu));
-            }
-        }
-    }
-
-    #[test]
-    fn dual_ccd_12_core_keeps_gpu_on_ccd0_and_guest_across_both_ccds() {
+    fn dual_ccd_12_core_keeps_gpu_on_ccd0_guest_across_ccds_and_worker_on_ccd1() {
         let plan = plan_gpu_thread_pinning(&symmetric_smt(6, 2));
         assert!(!plan.single_cache_domain);
         assert!(plan.render_core_dedicated);
@@ -462,6 +454,8 @@ mod tests {
         assert!(plan.guest.contains(&6)); // CCD1 is available to guest cores
         assert!(!plan.guest.contains(&1));
         assert!(!plan.guest.contains(&13));
+        // VulkanWorker offloaded to CCD1 (6 physical cores, 12 logical CPUs).
+        assert_eq!(plan.worker, vec![6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23]);
     }
 
     #[test]
@@ -472,6 +466,7 @@ mod tests {
         assert_eq!(plan.front, vec![1, 7]);
         assert_eq!(plan.back, vec![2, 8]);
         assert_eq!(plan.render, plan.guest);
+        assert_eq!(plan.worker, plan.guest);
         assert_eq!(plan.guest, vec![0, 3, 4, 5, 6, 9, 10, 11]);
     }
 
@@ -481,6 +476,7 @@ mod tests {
         assert!(smt4.back_core_reserved);
         assert_eq!(smt4.back, vec![1, 5]);
         assert_eq!(smt4.guest, vec![0, 2, 3, 4, 6, 7]);
+        assert_eq!(smt4.worker, smt4.guest);
 
         let nosmt4: Vec<LogicalProcessor> = (0..4)
             .map(|c| LogicalProcessor { id: c, core: c, efficiency_class: 128, cache_domain: 0 })
@@ -513,6 +509,7 @@ mod tests {
         assert_eq!(plan.back, vec![2, 10]);
         assert_eq!(plan.render, vec![3, 11]);
         assert!(plan.guest.iter().all(|&id| id < 16));
+        assert_eq!(plan.worker, plan.guest);
     }
 
     #[cfg(target_os = "linux")]
@@ -525,12 +522,15 @@ mod tests {
             assert!(!plan.front.is_empty());
             assert!(!plan.back.is_empty());
             assert!(!plan.guest.is_empty());
+            assert!(!plan.worker.is_empty());
             for cpu in &plan.front {
                 assert!(!plan.back.contains(cpu));
                 assert!(!plan.guest.contains(cpu));
+                assert!(!plan.worker.contains(cpu));
             }
             for cpu in &plan.back {
                 assert!(!plan.guest.contains(cpu));
+                assert!(!plan.worker.contains(cpu));
             }
             if plan.render_core_dedicated {
                 assert!(!plan.render.is_empty());
@@ -538,6 +538,7 @@ mod tests {
                     assert!(!plan.front.contains(cpu));
                     assert!(!plan.back.contains(cpu));
                     assert!(!plan.guest.contains(cpu));
+                    assert!(!plan.worker.contains(cpu));
                 }
             }
         }
