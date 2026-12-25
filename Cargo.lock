@@ -1575,7 +1575,6 @@ dependencies = [
  "nx2-lichii",
  "nx2-mem",
  "nx2-services",
- "nx2-shader",
  "nx2-types",
  "rustix 1.1.7",
 ]
@@ -1639,7 +1638,7 @@ dependencies = [
  "ash",
  "nx2-gpu",
  "nx2-mem",
- "nx2-shader",
+ "nx2-shader-lichii",
  "nx2-types",
 ]
 
@@ -1674,6 +1673,10 @@ dependencies = [
  "nx2-mem",
  "nx2-types",
 ]
+
+[[package]]
+name = "nx2-shader-lichii"
+version = "0.1.0"
 
 [[package]]
 name = "nx2-types"
