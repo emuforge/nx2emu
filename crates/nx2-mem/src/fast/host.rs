@@ -19,16 +19,20 @@ use crate::types::{Atomic, Permission};
 /// Cached runtime check for AVX2 support (0 = unknown, 1 = no, 2 = yes).
 static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
 
+#[cold]
+#[inline(never)]
+fn detect_avx2() -> bool {
+    let supported = is_x86_feature_detected!("avx2");
+    AVX2_STATE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
+}
+
 #[inline(always)]
 fn has_avx2() -> bool {
     match AVX2_STATE.load(Ordering::Relaxed) {
         2 => true,
         1 => false,
-        _ => {
-            let supported = is_x86_feature_detected!("avx2");
-            AVX2_STATE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
-            supported
-        }
+        _ => detect_avx2(),
     }
 }
 
@@ -276,11 +280,81 @@ unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
     unsafe { copy_bytes(from, to, count) }
 }
 
+/// Fast zero-prologue AVX2 copy when `from` is 32-byte aligned and `len` is a non-zero multiple
+/// of 32 bytes (the common case for 256-byte-aligned Maxwell constant buffers).
+///
+/// # Safety
+/// `from` is 32-byte aligned in guest memory, `len` is a multiple of 32, `len` bytes are valid at
+/// `from` and `to`, and the CPU supports AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut len: usize) {
+    while len >= 128 {
+        // SAFETY: `from` is 32-byte aligned and `len >= 128`. Aligned 32-byte AVX2 loads preserve
+        // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{from}]",
+                "vmovdqa {b}, [{from} + 32]",
+                "vmovdqa {c}, [{from} + 64]",
+                "vmovdqa {d}, [{from} + 96]",
+                "vmovdqu [{to}], {a}",
+                "vmovdqu [{to} + 32], {b}",
+                "vmovdqu [{to} + 64], {c}",
+                "vmovdqu [{to} + 96], {d}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(128);
+            to = to.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `from` is 32-byte aligned and `len >= 32`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{from}]",
+                "vmovdqu [{to}], {a}",
+                a = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        len -= 32;
+    }
+    // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+    unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
+}
+
 /// Copies words that are aligned in guest memory, so that none of them is torn, and what is around them.
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `out`.
+#[inline]
 unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
+    let len = out.len();
+    if len >= 32 && ((at as usize) | len) & 31 == 0 && has_avx2() {
+        // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
+        unsafe { copy_aligned32_from_guest_avx2(at, out.as_mut_ptr(), len) };
+        return;
+    }
+    // SAFETY: caller's guarantee.
+    unsafe { copy_out_general(at, out) }
+}
+
+/// General unaligned/small fallback for [`copy_out`].
+///
+/// # Safety
+/// `at` has as many bytes of guest memory as `out`.
+unsafe fn copy_out_general(at: *const u8, out: &mut [u8]) {
     let (head, words) = parts(at, out.len());
     let to = out.as_mut_ptr();
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
@@ -650,6 +724,8 @@ unsafe fn copy_words_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut c
             asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
         }
     }
+    // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+    unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
 }
 
 /// # Safety
@@ -721,6 +797,8 @@ unsafe fn copy_words_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut cou
             asm!("mov {v}, [{from}]", "mov [{to}], {v}", v = out(reg) _, from = in(reg) from.add(8 * n), to = in(reg) to.add(8 * n), options(nostack, preserves_flags));
         }
     }
+    // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+    unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
 }
 
 /// # Safety

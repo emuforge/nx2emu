@@ -347,6 +347,7 @@ impl FastPageBitmap {
         false
     }
 
+    #[inline]
     pub fn mark(&mut self, address: u64, size: u64) {
         if size == 0 {
             return;

@@ -945,6 +945,18 @@ struct RenderLargeUniformSlot {
 ///
 /// Owned exclusively by `GPURender` inside `RasterizerVulkan` so `GPURender` resolves deferred
 /// uniform binds and deferred handle cbuf slices without ever touching `BufferCacheRuntime`.
+const RENDER_GPU_PAGE_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct RenderGpuPageEntry {
+    gpu_page: u64,
+    memory_id: usize,
+    map_serial: u64,
+    trans_gen: u64,
+    paddr: nx2_types::PAddr,
+    valid: bool,
+}
+
 pub struct RenderUniformResolver {
     ring: Arc<RenderInlineRing>,
     pool: StagingBufferPool,
@@ -952,6 +964,7 @@ pub struct RenderUniformResolver {
     reuse: Vec<Option<Box<UniformStreamReuse>>>,
     large_slots: Box<[RenderLargeUniformSlot; RENDER_LARGE_UNIFORM_SLOTS]>,
     large_scratch: Vec<u8>,
+    gpu_page_cache: [RenderGpuPageEntry; RENDER_GPU_PAGE_CACHE_SLOTS],
 }
 
 impl RenderUniformResolver {
@@ -968,7 +981,54 @@ impl RenderUniformResolver {
             reuse: Vec::new(),
             large_slots: Box::new(std::array::from_fn(|_| RenderLargeUniformSlot::default())),
             large_scratch: Vec::new(),
+            gpu_page_cache: [RenderGpuPageEntry::default(); RENDER_GPU_PAGE_CACHE_SLOTS],
         }
+    }
+
+    /// `LookupRenderGpuPageHost`: 16-entry GPURender-private GPU page -> physical page cache for
+    /// deferred handle reads (`vk_graphics_pipeline.cpp:1834`), avoiding full GPU page table walks.
+    #[inline]
+    pub fn read_gpu_u32_cached(
+        &mut self,
+        gpu_memory: &crate::memory_manager::MemoryManager,
+        device_memory: &MaxwellDeviceMemoryManager,
+        addr: u64,
+    ) -> u32 {
+        const PAGE_MASK: u64 = 0xfff;
+        let offset = addr & PAGE_MASK;
+        if offset <= 0xffc {
+            let gpu_page = addr & !PAGE_MASK;
+            let memory_id = gpu_memory.get_id();
+            let map_serial = gpu_memory.map_serial();
+            let trans_gen = device_memory.translation_generation();
+            let idx = ((gpu_page >> 12) as usize) & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
+            let entry = &mut self.gpu_page_cache[idx];
+            if entry.valid
+                && entry.gpu_page == gpu_page
+                && entry.memory_id == memory_id
+                && entry.map_serial == map_serial
+                && entry.trans_gen == trans_gen
+            {
+                return device_memory
+                    .physical()
+                    .read::<u32>(nx2_types::PAddr(entry.paddr.0 + offset));
+            }
+            if let Some(dev_page) = gpu_memory.gpu_to_cpu_address(gpu_page)
+                && let Some(paddr) = device_memory.get_pointer(dev_page)
+                && device_memory.physical().contains(paddr, 0x1000)
+            {
+                *entry = RenderGpuPageEntry {
+                    gpu_page,
+                    memory_id,
+                    map_serial,
+                    trans_gen,
+                    paddr,
+                    valid: true,
+                };
+                return device_memory.physical().read::<u32>(nx2_types::PAddr(paddr.0 + offset));
+            }
+        }
+        u32::from_le_bytes(gpu_memory.read::<4>(addr))
     }
 
     /// Reads an inline byte slice written by `GPUBack` for the currently executing `RenderSlot`.

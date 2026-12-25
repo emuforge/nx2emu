@@ -2848,26 +2848,33 @@ impl BufferCache {
         deferred_out: &mut Vec<DeferredStreamUniform>,
     ) {
         const MAX_DEFERRED_LARGE: u32 = 16384;
-        let mask = channel!(self).enabled_uniform_buffer_masks[stage];
+        let channel_state = &channel!(self);
+        let mask = channel_state.enabled_uniform_buffer_masks[stage];
         if mask == 0 {
             return;
         }
+        let stage_ubos = channel_state.uniform_buffers[stage];
+        let stage_sizes =
+            channel_state.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage];
+        let skip_limit = channel_state.uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
         let has_owed = self.nx2_has_owed(runtime);
-        let skip_limit = channel!(self).uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
         let native_tiling = gpu_memory.uses_native_tiling();
         let is_bindless = runtime.device.is_bindless_bda_supported();
         let reuse_enabled = uniform_stream_reuse_enabled();
         let uniform_alignment = runtime.get_uniform_buffer_alignment();
         let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
+        let cur_tick = runtime.current_tick();
         let mut deferred_mask = 0u32;
+        let mut last_bound_size = 0u32;
+        let mut cache_hits = 0u32;
         let mut shots = 0u32;
+        let mut cached_dev_page = u64::MAX;
+        let mut cached_paddr = nx2_types::PAddr(0);
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
-                let binding = channel!(self).uniform_buffers[stage][slot];
-                let shader_size =
-                    channel!(self).uniform_buffer_sizes.as_ref().expect("the pipeline set them")
-                        [stage][slot];
+                let binding = stage_ubos[slot];
+                let shader_size = stage_sizes[slot];
                 let size = binding.size.min(shader_size);
                 let device_addr = binding.device_addr;
                 let bytes = u64::from(size);
@@ -2894,7 +2901,7 @@ impl BufferCache {
                     self.touch_buffer_once(&mut touch, binding.buffer_id);
                     self.uniform_touches[stage][slot] = touch;
                     deferred_mask |= 1u32 << index;
-                    channel!(self).uniform_buffer_binding_sizes[stage][0] = bound_size;
+                    last_bound_size = bound_size;
                     let entry_index = runtime.reserve_deferred_uniform_entry();
                     deferred_out.push(DeferredStreamUniform {
                         device_addr: super::uniform_stream_reuse::DEFERRED_KEEP_BIT
@@ -2907,13 +2914,61 @@ impl BufferCache {
                     });
                     continue;
                 }
+                // Direct cached-buffer memo fast path for all UBOs larger than `skip_limit`
+                // (including 4 KiB..16 KiB UBOs and 64 KiB native banks after their once-per-frame
+                // upload): binds the cached Vulkan buffer directly with zero RenderInlineRing copy
+                // and zero GPURender staging copy.
+                if has_host_buffer
+                    && size > skip_limit
+                    && !needs_bindless_pad
+                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
+                {
+                    let is_native_bank = shader_size == 0x1_0000 && native_tiling;
+                    let mut memo = self.uniform_bind_memo[stage][slot];
+                    if (!is_native_bank || memo.native_checked)
+                        && self.bind_memo_sync_hit(&mut memo, binding.buffer_id, device_addr, size)
+                    {
+                        let offset = self.slot_buffers[binding.buffer_id].offset(device_addr);
+                        let aligned = uniform_alignment <= 1
+                            || if uniform_align_pow2 {
+                                (offset & (uniform_alignment - 1)) == 0
+                            } else {
+                                offset % uniform_alignment == 0
+                            };
+                        if aligned {
+                            let buffer = &mut self.slot_buffers[binding.buffer_id];
+                            if !memo.usage_marked || memo.tick != cur_tick {
+                                buffer.mark_usage(runtime, u64::from(offset), bytes);
+                                memo.tick = cur_tick;
+                                memo.usage_marked = true;
+                            }
+                            self.uniform_bind_memo[stage][slot] = memo;
+                            shots += 1;
+                            cache_hits += 1;
+                            let mut touch = self.uniform_touches[stage][slot];
+                            self.touch_buffer_once(&mut touch, binding.buffer_id);
+                            self.uniform_touches[stage][slot] = touch;
+                            deferred_mask |= 1u32 << index;
+                            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
+                            let buffer = &self.slot_buffers[binding.buffer_id];
+                            runtime.bind_uniform_buffer(buffer, offset, size);
+                            continue;
+                        }
+                    }
+                }
+                // Small / CPU-modified / bindless-padded UBOs stream into `RenderInlineRing` so
+                // `GPURender` performs reuse + staging allocation off `GPUBack`. Native 64 KiB
+                // banks larger than `skip_limit` fall through once per frame to populate
+                // `uniform_bind_memo` with `native_checked = true`, avoiding per-draw multi-page
+                // inline copies.
+                let is_large_native = shader_size == 0x1_0000 && native_tiling && size > skip_limit;
                 if has_host_buffer
                     && size > 0
                     && size <= MAX_DEFERRED_LARGE
+                    && !is_large_native
                     && (!needs_bindless_pad || bound_size <= MAX_BOUND_BYTES)
                     && (needs_bindless_pad
                         || size <= skip_limit
-                        || (shader_size == 0x1_0000 && native_tiling)
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes))
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
@@ -2925,9 +2980,25 @@ impl BufferCache {
                         if let Some((dst, ring_off)) = runtime.alloc_render_inline(size) {
                             let page_off = device_addr & DEVICE_PAGEMASK;
                             if page_off + bytes <= DEVICE_PAGESIZE {
-                                if let Some(paddr) = self.device_memory.get_pointer(device_addr)
-                                    && self.device_memory.physical().contains(paddr, bytes)
+                                let dev_page = device_addr & !DEVICE_PAGEMASK;
+                                let paddr = if dev_page == cached_dev_page {
+                                    Some(nx2_types::PAddr(cached_paddr.0 + page_off))
+                                } else if let Some(page_paddr) =
+                                    self.device_memory.get_pointer(dev_page)
+                                    && self
+                                        .device_memory
+                                        .physical()
+                                        .contains(page_paddr, DEVICE_PAGESIZE)
                                 {
+                                    cached_dev_page = dev_page;
+                                    cached_paddr = page_paddr;
+                                    Some(nx2_types::PAddr(page_paddr.0 + page_off))
+                                } else {
+                                    self.device_memory.get_pointer(device_addr).filter(|&p| {
+                                        self.device_memory.physical().contains(p, bytes)
+                                    })
+                                };
+                                if let Some(paddr) = paddr {
                                     self.device_memory.physical().copy_out(paddr, dst);
                                 } else {
                                     self.device_memory.read_block_unsafe(device_addr, dst);
@@ -2941,7 +3012,7 @@ impl BufferCache {
                             self.touch_buffer_once(&mut touch, binding.buffer_id);
                             self.uniform_touches[stage][slot] = touch;
                             deferred_mask |= 1u32 << index;
-                            channel!(self).uniform_buffer_binding_sizes[stage][0] = bound_size;
+                            last_bound_size = bound_size;
                             if reuse_enabled && size <= REUSE_MAX_BYTES && shader_size != 0x1_0000 {
                                 self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
                                 self.uniform_keep.ranges[stage][slot] = (device_addr, size);
@@ -2962,54 +3033,21 @@ impl BufferCache {
                             continue;
                         }
                     }
-                } else if has_host_buffer
-                    && size > MAX_DEFERRED_LARGE
-                    && !needs_bindless_pad
-                    && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
-                {
-                    let is_native_bank = shader_size == 0x1_0000 && native_tiling;
-                    let mut memo = self.uniform_bind_memo[stage][slot];
-                    if (!is_native_bank || memo.native_checked)
-                        && self.bind_memo_sync_hit(&mut memo, binding.buffer_id, device_addr, size)
-                    {
-                        let offset = self.slot_buffers[binding.buffer_id].offset(device_addr);
-                        let aligned = uniform_alignment <= 1
-                            || if uniform_align_pow2 {
-                                (offset & (uniform_alignment - 1)) == 0
-                            } else {
-                                offset % uniform_alignment == 0
-                            };
-                        if aligned {
-                            let cur_tick = runtime.current_tick();
-                            let buffer = &mut self.slot_buffers[binding.buffer_id];
-                            if !memo.usage_marked || memo.tick != cur_tick {
-                                buffer.mark_usage(runtime, u64::from(offset), bytes);
-                                memo.tick = cur_tick;
-                                memo.usage_marked = true;
-                            }
-                            self.uniform_bind_memo[stage][slot] = memo;
-                            shots += 1;
-                            channel!(self).uniform_cache_hits[0] += 1;
-                            let mut touch = self.uniform_touches[stage][slot];
-                            self.touch_buffer_once(&mut touch, binding.buffer_id);
-                            self.uniform_touches[stage][slot] = touch;
-                            deferred_mask |= 1u32 << index;
-                            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
-                            let buffer = &self.slot_buffers[binding.buffer_id];
-                            runtime.bind_uniform_buffer(buffer, offset, size);
-                            continue;
-                        }
-                    }
                 }
             }
             self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
             self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
         }
+        let channel_state = &mut channel!(self);
         if deferred_mask != 0 {
             self.uniform_keep.clean[stage] &= !deferred_mask;
-            channel!(self).fast_bound_uniform_buffers[stage] |= 1;
+            channel_state.fast_bound_uniform_buffers[stage] |= 1;
+            if last_bound_size != 0 {
+                channel_state.uniform_buffer_binding_sizes[stage][0] = last_bound_size;
+            }
         }
-        channel!(self).uniform_cache_shots[0] += shots;
+        channel_state.uniform_cache_hits[0] += cache_hits;
+        channel_state.uniform_cache_shots[0] += shots;
     }
 
     /// Marks a uniform buffer binding as one of the stream buffer.
@@ -4902,6 +4940,8 @@ impl BufferCache {
         });
     }
 
+    #[cold]
+    #[inline(never)]
     fn touch_buffer(&mut self, buffer_id: BufferId) {
         let buffer = &mut self.slot_buffers[buffer_id];
         if buffer_id != NULL_BUFFER_ID && buffer.get_lru_tick() != self.frame_tick {
@@ -4923,6 +4963,7 @@ impl BufferCache {
     }
 
     /// `TouchBufferOnce(memo, buffer_id)`
+    #[inline(always)]
     fn touch_buffer_once(&mut self, memo: &mut TouchMemo, buffer_id: BufferId) {
         if memo.frame != self.frame_tick
             || memo.buffer_id != buffer_id

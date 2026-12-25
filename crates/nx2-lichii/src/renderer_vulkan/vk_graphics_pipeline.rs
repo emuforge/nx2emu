@@ -2647,10 +2647,9 @@ pub struct GraphicsPipeline {
     built_cached: AtomicBool,
     /// Per-pipeline 8x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
     render_image_cache: Option<Box<RenderImageCache>>,
-    /// Reusable scratch storage for `configure_render_impl` cache misses (zero heap allocs).
-    render_scratch_handles: Vec<u32>,
-    render_scratch_views: Vec<ImageViewInOut>,
-    render_scratch_samplers: Vec<SamplerId>,
+    /// Reusable scratch storage for `configure_render_impl` (zero heap allocs per draw).
+    render_scratch_images: ResolvedImages,
+    render_scratch_separate_refs: SeparateArrayRefs,
     render_scratch_sampler_indices: Vec<u32>,
     render_scratch_entries: Vec<DescriptorUpdateEntry>,
 
@@ -3276,9 +3275,8 @@ impl GraphicsPipeline {
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
-            render_scratch_handles: Vec::new(),
-            render_scratch_views: Vec::new(),
-            render_scratch_samplers: Vec::new(),
+            render_scratch_images: ResolvedImages::default(),
+            render_scratch_separate_refs: SeparateArrayRefs::default(),
             render_scratch_sampler_indices: Vec::new(),
             render_scratch_entries: Vec::new(),
             build,
@@ -3855,6 +3853,17 @@ struct ResolvedImages {
 }
 
 impl ResolvedImages {
+    fn clear_for_reuse(&mut self) {
+        self.views.clear();
+        self.samplers.clear();
+        self.array_keys.clear();
+        self.array_ranges.clear();
+        self.range_in_set1.clear();
+        self.range_fill.clear();
+        self.range_distinct.clear();
+        self.fragment_range_start = 0;
+    }
+
     fn key_at(&self, first: u32) -> u64 {
         self.array_keys.iter().find(|(offset, _)| *offset == first).map_or(0, |&(_, key)| key)
     }
@@ -4575,9 +4584,18 @@ impl GraphicsPipeline {
         let has_images = self.spec.has_images;
         let removal_before = context.texture_cache.image_view_removal_serial();
         let ranges = images.array_ranges.len();
-        let mut reused = vec![false; ranges];
-        images.range_distinct = vec![None; ranges];
-        images.range_fill = vec![0; ranges];
+        let mut reused_stack = [false; 16];
+        let mut reused_heap = Vec::new();
+        let reused: &mut [bool] = if ranges <= reused_stack.len() {
+            &mut reused_stack[..ranges]
+        } else {
+            reused_heap.resize(ranges, false);
+            &mut reused_heap
+        };
+        images.range_distinct.clear();
+        images.range_distinct.resize(ranges, None);
+        images.range_fill.clear();
+        images.range_fill.resize(ranges, 0);
         let mut cursor = 0;
         for i in 0..ranges {
             let (first, count) = images.array_ranges[i];
@@ -4607,8 +4625,8 @@ impl GraphicsPipeline {
             textures!(context, fill_graphics_image_views(&mut images.views, has_images));
             reused.fill(false);
         }
-        for (i, reused) in reused.into_iter().enumerate() {
-            if reused {
+        for (i, &is_reused) in reused.iter().enumerate() {
+            if is_reused {
                 continue;
             }
             let (first, count) = images.array_ranges[i];
@@ -5151,10 +5169,9 @@ impl GraphicsPipeline {
 
         if half.handles_deferred {
             let inline_slices = &half.inline_cbuf_slices[..half.inline_cbuf_count as usize];
-            let resolver_ref = render_uniforms.as_deref();
             let gpu_mem = context.channel.gpu_memory;
-            let read_u32 = |addr: GPUVAddr| -> u32 {
-                if let Some(resolver) = resolver_ref {
+            let mut read_u32 = |addr: GPUVAddr| -> u32 {
+                if let Some(resolver) = render_uniforms.as_deref_mut() {
                     for s in inline_slices {
                         if addr >= s.gpu_begin && addr + 4 <= s.gpu_begin + u64::from(s.size) {
                             let rel = (addr - s.gpu_begin) as usize;
@@ -5167,6 +5184,7 @@ impl GraphicsPipeline {
                             ]);
                         }
                     }
+                    return resolver.read_gpu_u32_cached(gpu_mem, device_memory, addr);
                 }
                 u32::from_le_bytes(gpu_mem.read::<4>(addr))
             };
@@ -5303,15 +5321,14 @@ impl GraphicsPipeline {
                     device_memory,
                 );
             }
-            let mut hit_views = [ImageViewInOut::default(); 32];
-            let hit_view_count;
+            let mut hit_views = std::mem::take(&mut self.render_scratch_images.views);
+            hit_views.clear();
             let bound_view_serial;
             {
                 let cache = self.render_image_cache.as_deref().expect("cache hit");
                 let hit = &cache.buckets[cache_bucket][way];
                 bound_view_serial = hit.removal_serial;
-                hit_view_count = hit.views.len();
-                hit_views[..hit_view_count].copy_from_slice(&hit.views);
+                hit_views.extend_from_slice(&hit.views);
                 if is_bindless {
                     context
                         .guest_descriptor_queue
@@ -5354,16 +5371,17 @@ impl GraphicsPipeline {
                 half.ensure_vertex_mask,
             );
             let geometry_tick = context.scheduler.current_tick();
-            let view_slice = &hit_views[..hit_view_count];
-            let Some(mesh_reads_target) = self.configure_render_targets(
+            let mesh_reads_target = self.configure_render_targets(
                 context,
-                view_slice,
-                view_slice,
+                &hit_views,
+                &hit_views,
                 &spec.enabled_stages,
                 fragment_entry,
                 bound_view_serial,
                 &[],
-            ) else {
+            );
+            self.render_scratch_images.views = hit_views;
+            let Some(mesh_reads_target) = mesh_reads_target else {
                 return false;
             };
             if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed())
@@ -5392,13 +5410,10 @@ impl GraphicsPipeline {
             cache.misses = cache.misses.wrapping_add(1);
         }
 
-        let mut views = std::mem::take(&mut self.render_scratch_views);
-        views.clear();
-        views.reserve(num_image_elements);
-        let mut samplers = std::mem::take(&mut self.render_scratch_samplers);
-        samplers.clear();
-        samplers.reserve(self.num_textures);
-        let mut images = ResolvedImages { views, samplers, ..Default::default() };
+        let mut images = std::mem::take(&mut self.render_scratch_images);
+        images.clear_for_reuse();
+        images.views.reserve(num_image_elements);
+        images.samplers.reserve(self.num_textures);
         let mut sampler_indices = std::mem::take(&mut self.render_scratch_sampler_indices);
         sampler_indices.clear();
         if should_capture {
@@ -5449,7 +5464,9 @@ impl GraphicsPipeline {
         }
         debug_assert!(images.views.len() == num_image_elements);
         debug_assert!(images.samplers.len() == self.num_textures);
-        self.find_array_ranges(&mut images);
+        if num_image_elements >= HANDLE_ARRAY_MIN_COUNT as usize {
+            self.find_array_ranges(&mut images);
+        }
         if images.array_ranges.is_empty() {
             textures!(context, fill_graphics_image_views(&mut images.views, spec.has_images));
         } else {
@@ -5489,8 +5506,11 @@ impl GraphicsPipeline {
 
         let mut samplers_it = &*images.samplers;
         let mut views_it = &*images.views;
-        let mut separate_refs =
-            SeparateArrayRefs { draw: next_separate_draw(), ..Default::default() };
+        let mut separate_refs = std::mem::take(&mut self.render_scratch_separate_refs);
+        separate_refs.arrays.clear();
+        separate_refs.keys.clear();
+        separate_refs.next_key = 0;
+        separate_refs.draw = next_separate_draw();
         if images.range_fill.len() == images.array_ranges.len() {
             for (i, &(first, _)) in images.array_ranges.iter().enumerate() {
                 if images.range_in_set1[i] {
@@ -5556,69 +5576,32 @@ impl GraphicsPipeline {
             Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
         }
 
-        if should_capture
-            && bound_view_serial == context.texture_cache.image_view_removal_serial()
-            && !context.texture_cache.sampled_views_change(&images.views)
-        {
-            let cache = self.render_image_cache.get_or_insert_with(|| {
-                let mut c = Box::<RenderImageCache>::default();
-                c.misses = 1;
-                c
-            });
-            let bucket = &mut cache.buckets[cache_bucket];
-            let target_way = if !bucket[0].valid
-                || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick)
-            {
-                0
-            } else {
-                1
-            };
-            let target = &mut bucket[target_way];
-            target.valid = false;
-            if context
-                .texture_cache
-                .capture_graphics_images(&images.views, &mut target.image_snapshot)
-            {
-                context.texture_cache.capture_graphics_samplers(
-                    &mut sampler_indices,
-                    &images.samplers,
-                    &mut target.sampler_snapshot,
-                );
-                if target.sampler_snapshot.valid {
-                    target.hash = handle_hash;
-                    target.handles.clear();
-                    target.handles.extend_from_slice(&half.handles);
-                    target.via_header_index = via_header_index;
-                    target.frame_tick = context.texture_cache.frame_tick();
-                    target.removal_serial = bound_view_serial;
-                    target.scale_epoch = context.texture_cache.scale_epoch();
-                    target.sampling_serial = context.texture_cache.sampling_change_serial();
-                    target.image_table = context.texture_cache.graphics_image_table_key();
-                    target.image_changes = context.texture_cache.graphics_image_table_changes();
-                    target.sampler_table = context.texture_cache.graphics_sampler_table_key();
-                    target.sampler_changes = context.texture_cache.graphics_sampler_table_changes();
-                    target.gpu_memory = context.texture_cache.gpu_memory_key();
-                    target.views.clear();
-                    target.views.extend_from_slice(&images.views);
-                    target.entries.clear();
-                    target.entries.extend_from_slice(&captured_entries);
-                    target.stage_ranges = captured_ranges;
-                    target.rescaling = *rescaling.data();
-                    cache.tick += 1;
-                    target.use_tick = cache.tick;
-                    target.valid = true;
-                }
-            }
+        if should_capture {
+            self.capture_render_image_cache(
+                context,
+                cache_bucket,
+                handle_hash,
+                via_header_index,
+                bound_view_serial,
+                &half.handles,
+                &images.views,
+                &images.samplers,
+                &mut sampler_indices,
+                &captured_entries,
+                captured_ranges,
+                *rescaling.data(),
+            );
         }
-        self.render_scratch_samplers = std::mem::take(&mut images.samplers);
         self.render_scratch_sampler_indices = sampler_indices;
         self.render_scratch_entries = captured_entries;
 
         context.scheduler.play_collected_arena(&half.commands, half.stamp, half.ensure_vertex_mask);
         let geometry_tick = context.scheduler.current_tick();
 
-        if !self.bind_separate_set(context, &separate_refs) {
-            self.render_scratch_views = images.views;
+        let separate_ok = self.bind_separate_set(context, &separate_refs);
+        self.render_scratch_separate_refs = separate_refs;
+        if !separate_ok {
+            self.render_scratch_images = images;
             return false;
         }
         let sampled_views = images.sampled_views();
@@ -5632,10 +5615,10 @@ impl GraphicsPipeline {
             bound_view_serial,
             &images.range_distinct[first_array..],
         ) else {
-            self.render_scratch_views = images.views;
+            self.render_scratch_images = images;
             return false;
         };
-        self.render_scratch_views = images.views;
+        self.render_scratch_images = images;
         if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed()) {
             return false;
         }
@@ -5650,6 +5633,76 @@ impl GraphicsPipeline {
             resolver.extend_tick(uniform_resolve_tick);
         }
         self.configure_draw(context, &rescaling, &render_area, mesh_reads_target)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn capture_render_image_cache(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        cache_bucket: usize,
+        handle_hash: u64,
+        via_header_index: bool,
+        bound_view_serial: u64,
+        handles: &[u32],
+        views: &[ImageViewInOut],
+        samplers: &[SamplerId],
+        sampler_indices: &mut [u32],
+        captured_entries: &[DescriptorUpdateEntry],
+        captured_ranges: [(u16, u16); NUM_STAGES],
+        rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
+    ) {
+        if bound_view_serial != context.texture_cache.image_view_removal_serial()
+            || context.texture_cache.sampled_views_change(views)
+        {
+            return;
+        }
+        let cache = self.render_image_cache.get_or_insert_with(|| {
+            let mut c = Box::<RenderImageCache>::default();
+            c.misses = 1;
+            c
+        });
+        let bucket = &mut cache.buckets[cache_bucket];
+        let target_way =
+            if !bucket[0].valid || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick) {
+                0
+            } else {
+                1
+            };
+        let target = &mut bucket[target_way];
+        target.valid = false;
+        if context.texture_cache.capture_graphics_images(views, &mut target.image_snapshot) {
+            context.texture_cache.capture_graphics_samplers(
+                sampler_indices,
+                samplers,
+                &mut target.sampler_snapshot,
+            );
+            if target.sampler_snapshot.valid {
+                target.hash = handle_hash;
+                target.handles.clear();
+                target.handles.extend_from_slice(handles);
+                target.via_header_index = via_header_index;
+                target.frame_tick = context.texture_cache.frame_tick();
+                target.removal_serial = bound_view_serial;
+                target.scale_epoch = context.texture_cache.scale_epoch();
+                target.sampling_serial = context.texture_cache.sampling_change_serial();
+                target.image_table = context.texture_cache.graphics_image_table_key();
+                target.image_changes = context.texture_cache.graphics_image_table_changes();
+                target.sampler_table = context.texture_cache.graphics_sampler_table_key();
+                target.sampler_changes = context.texture_cache.graphics_sampler_table_changes();
+                target.gpu_memory = context.texture_cache.gpu_memory_key();
+                target.views.clear();
+                target.views.extend_from_slice(views);
+                target.entries.clear();
+                target.entries.extend_from_slice(captured_entries);
+                target.stage_ranges = captured_ranges;
+                target.rescaling = rescaling;
+                cache.tick += 1;
+                target.use_tick = cache.tick;
+                target.valid = true;
+            }
+        }
     }
 
     /// The end that `ConfigureImpl` and `ConfigureDelta` share
