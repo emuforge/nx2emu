@@ -846,6 +846,7 @@ pub struct BufferCacheRuntime {
     quad_array_index_buffer: QuadIndexBuffer,
     quad_strip_index_buffer: QuadIndexBuffer,
     null_buffer: vkw::Buffer,
+    null_buffer_address: vk::DeviceAddress,
     uint8_pass: Option<Uint8Pass>,
     vertex_repack_pass: Option<VertexRepackPass>,
     vertex_repack_mask: u32,
@@ -926,6 +927,7 @@ impl BufferCacheRuntime {
             quad_array_index_buffer: QuadIndexBuffer::new(QuadKind::Array),
             quad_strip_index_buffer: QuadIndexBuffer::new(QuadKind::Strip),
             null_buffer: vkw::Buffer::default(),
+            null_buffer_address: 0,
             uint8_pass,
             vertex_repack_pass,
             vertex_repack_mask: 0,
@@ -2067,9 +2069,20 @@ impl Runtime<'_> {
         }
     }
 
+    pub fn null_buffer_address(&mut self) -> vk::DeviceAddress {
+        self.reserve_null_buffer();
+        self.this.null_buffer_address
+    }
+
     fn reserve_null_buffer(&mut self) {
         if self.null_buffer.is_null() {
-            self.this.null_buffer = self.create_null_buffer();
+            let buffer = self.create_null_buffer();
+            self.this.null_buffer_address = if self.device.is_buffer_device_address_supported() {
+                self.device.get_logical().get_buffer_device_address(*buffer)
+            } else {
+                0
+            };
+            self.this.null_buffer = buffer;
         }
     }
 

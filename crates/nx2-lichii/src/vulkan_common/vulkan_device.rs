@@ -1730,17 +1730,12 @@ impl DeviceInfo {
             descriptor_indexing.shader_storage_buffer_array_non_uniform_indexing = vk::FALSE;
             descriptor_indexing.shader_input_attachment_array_non_uniform_indexing = vk::FALSE;
             descriptor_indexing.descriptor_binding_uniform_buffer_update_after_bind = vk::FALSE;
-            descriptor_indexing.descriptor_binding_sampled_image_update_after_bind = vk::FALSE;
-            descriptor_indexing.descriptor_binding_storage_image_update_after_bind = vk::FALSE;
             descriptor_indexing.descriptor_binding_storage_buffer_update_after_bind = vk::FALSE;
             descriptor_indexing.descriptor_binding_uniform_texel_buffer_update_after_bind =
                 vk::FALSE;
             descriptor_indexing.descriptor_binding_storage_texel_buffer_update_after_bind =
                 vk::FALSE;
-            descriptor_indexing.descriptor_binding_update_unused_while_pending = vk::FALSE;
             descriptor_indexing.descriptor_binding_variable_descriptor_count = vk::FALSE;
-            // Only the shaders of FSR 4, which is left out, declare runtime descriptor arrays.
-            descriptor_indexing.runtime_descriptor_array = vk::FALSE;
         }
 
         // VK_EXT_descriptor_buffer requires VK_KHR_buffer_device_address
@@ -1755,7 +1750,9 @@ impl DeviceInfo {
                 vk::EXT_DESCRIPTOR_BUFFER_NAME,
             );
         }
-        if !self.extensions.descriptor_buffer {
+        // Keep VK_KHR_buffer_device_address enabled whenever supported so the BDA + global
+        // bindless path can use PhysicalStorageBuffer addresses without VK_EXT_descriptor_buffer.
+        if !on(self.features.buffer_device_address.buffer_device_address) {
             remove_extension_feature(
                 &mut self.loaded_extensions,
                 &mut self.extensions.buffer_device_address,
@@ -3117,6 +3114,45 @@ impl DeviceInfo {
     }
 
     /// Returns the descriptor buffer properties of the device.
+    pub fn descriptor_indexing_properties(
+        &self,
+    ) -> &vk::PhysicalDeviceDescriptorIndexingProperties<'static> {
+        &self.properties.descriptor_indexing
+    }
+
+    /// True when the device supports unified PhysicalStorageBuffer BDA + global bindless
+    /// descriptor indexing (Set 0: samplers, sampled images, storage images) and `NX2_BINDLESS_BDA`
+    /// has not disabled it.
+    pub fn is_bindless_bda_supported(&self) -> bool {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            !std::env::var("NX2_BINDLESS_BDA")
+                .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
+        });
+        if !*ENABLED || !self.extensions.buffer_device_address {
+            return false;
+        }
+        if self.instance_version < vk::API_VERSION_1_2 {
+            return false;
+        }
+        let di = &self.features.descriptor_indexing;
+        let f = &self.features.features;
+        let props = &self.properties.descriptor_indexing;
+        on(self.features.buffer_device_address.buffer_device_address)
+            && on(f.shader_sampled_image_array_dynamic_indexing)
+            && on(f.shader_storage_image_array_dynamic_indexing)
+            && on(di.descriptor_binding_sampled_image_update_after_bind)
+            && on(di.descriptor_binding_storage_image_update_after_bind)
+            && on(di.descriptor_binding_partially_bound)
+            && on(di.descriptor_binding_update_unused_while_pending)
+            && on(di.runtime_descriptor_array)
+            && props.max_descriptor_set_update_after_bind_samplers >= 1024
+            && props.max_per_stage_descriptor_update_after_bind_samplers >= 1024
+            && props.max_descriptor_set_update_after_bind_sampled_images >= 16384
+            && props.max_per_stage_descriptor_update_after_bind_sampled_images >= 16384
+            && props.max_descriptor_set_update_after_bind_storage_images >= 4096
+            && props.max_per_stage_descriptor_update_after_bind_storage_images >= 4096
+    }
+
     pub fn descriptor_buffer_properties(
         &self,
     ) -> &vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static> {

@@ -1440,6 +1440,10 @@ struct State {
     rescaling_words_valid: bool,
     rescaling_words_stages: vk::ShaderStageFlags,
     rescaling_words: [u32; 6],
+    bindless_graphics_bound: bool,
+    bindless_compute_bound: bool,
+    bindless_graphics_bda: u64,
+    bindless_compute_bda: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1599,6 +1603,10 @@ impl Scheduler {
                 rescaling_words_valid: false,
                 rescaling_words_stages: vk::ShaderStageFlags::empty(),
                 rescaling_words: [0; 6],
+                bindless_graphics_bound: false,
+                bindless_compute_bound: false,
+                bindless_graphics_bda: 0,
+                bindless_compute_bda: 0,
             },
             recording_epoch: 0,
             num_renderpass_images: 0,
@@ -2396,6 +2404,39 @@ impl Scheduler {
         true
     }
 
+    /// Marks the global bindless Set 0 and cached draw-table BDAs as disturbed (e.g. when a legacy
+    /// pipeline or internal compute/blit pass binds its own descriptor set).
+    pub fn invalidate_bindless(&mut self) {
+        self.state.bindless_graphics_bound = false;
+        self.state.bindless_compute_bound = false;
+        self.state.bindless_graphics_bda = 0;
+        self.state.bindless_compute_bda = 0;
+    }
+
+    /// Updates bindless graphics state. Returns `(needs_bind_set0, needs_push_bda)`.
+    pub fn update_bindless_graphics(&mut self, bda: u64) -> (bool, bool) {
+        self.join_recorders();
+        let bind_set = !self.state.bindless_graphics_bound;
+        let push_bda = bda != 0 && (bind_set || self.state.bindless_graphics_bda != bda);
+        self.state.bindless_graphics_bound = true;
+        if bda != 0 {
+            self.state.bindless_graphics_bda = bda;
+        }
+        (bind_set, push_bda)
+    }
+
+    /// Updates bindless compute state. Returns `(needs_bind_set0, needs_push_bda)`.
+    pub fn update_bindless_compute(&mut self, bda: u64) -> (bool, bool) {
+        self.join_recorders();
+        let bind_set = !self.state.bindless_compute_bound;
+        let push_bda = bda != 0 && (bind_set || self.state.bindless_compute_bda != bda);
+        self.state.bindless_compute_bound = true;
+        if bda != 0 {
+            self.state.bindless_compute_bda = bda;
+        }
+        (bind_set, push_bda)
+    }
+
     /// Marks that the active render pass has enabled transform feedback.
     pub fn note_transform_feedback(&mut self) {
         self.render_pass_used_xfb = true;
@@ -2768,6 +2809,10 @@ impl Scheduler {
         self.state.rescaling_defined = false;
         self.state.rescaling_words_valid = false;
         self.state.descriptor_buffer_bound = false;
+        self.state.bindless_graphics_bound = false;
+        self.state.bindless_compute_bound = false;
+        self.state.bindless_graphics_bda = 0;
+        self.state.bindless_compute_bda = 0;
         state_tracker.invalidate_command_buffer_state();
     }
 
@@ -2792,6 +2837,8 @@ impl Scheduler {
         // incompatible pipeline layouts, disturbing both graphics rescaling words and down_factor.
         self.state.rescaling_defined = false;
         self.state.rescaling_words_valid = false;
+        self.state.bindless_graphics_bound = false;
+        self.state.bindless_graphics_bda = 0;
         self.fragment_barrier.reset();
         self.render_pass_has_stores = false;
         self.render_pass_serial += 1;

@@ -458,6 +458,8 @@ fn host_profile(profile: &Profile, support_float16: bool, bindings: &Bindings) -
         exact_floats: false,
         storage_alignment: profile.min_ssbo_alignment.max(1) as u32,
         meshes_by_address: false,
+        bindless_bda: profile.bindless_bda,
+        bindless_first_row: bindings.unified,
         cooperative_matrix: None,
         rescaling: rescaling(bindings.texture_scaling_index, bindings.image_scaling_index),
         push_constants_at: 0,
@@ -1091,7 +1093,9 @@ pub fn emit_spirv(
     let mut info = Info::default();
     let places = collect_descriptors(&resources, body, &mut info)?;
     let numbers = number_bindings(profile, program.stage, &info, &places, bindings);
-    patch_bindings(&mut spirv, &numbers);
+    if !profile.bindless_bda {
+        patch_bindings(&mut spirv, &numbers);
+    }
     Ok(spirv)
 }
 
@@ -1118,8 +1122,10 @@ fn number_bindings(
     let image_buffers = take(info.image_buffer_descriptors.len());
     let mut textures = Vec::new();
     for desc in &info.texture_descriptors {
-        let separate =
-            profile.separate_texture_arrays && graphics_stage && is_separate_texture_array(desc);
+        let separate = !profile.bindless_bda
+            && profile.separate_texture_arrays
+            && graphics_stage
+            && is_separate_texture_array(desc);
         let (set, counter) =
             if separate { (1, &mut bindings.separate_texture) } else { (0, &mut bindings.unified) };
         textures.push((set, *counter));

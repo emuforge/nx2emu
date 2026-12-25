@@ -1301,6 +1301,8 @@ pub struct Profile {
     /// Graphics stages put large sampled texture arrays in descriptor set 1
     /// (is_separate_texture_array).
     pub separate_texture_arrays: bool,
+    /// Use PhysicalStorageBuffer BDA for all buffers and global Set 0 bindless arrays for images.
+    pub bindless_bda: bool,
     pub support_descriptor_aliasing: bool,
     pub support_int8: bool,
     pub support_uniform_and_storage_buffer_8bit: bool,
@@ -1383,6 +1385,7 @@ impl Default for Profile {
             supported_subgroup_stages: 0x7f,
             unified_descriptor_binding: false,
             separate_texture_arrays: false,
+            bindless_bda: false,
             support_descriptor_aliasing: false,
             support_int8: false,
             support_uniform_and_storage_buffer_8bit: false,

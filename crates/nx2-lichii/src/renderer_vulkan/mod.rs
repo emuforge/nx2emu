@@ -10,6 +10,7 @@ pub mod pipeline_helper;
 pub mod present;
 pub mod renderer_vulkan_;
 pub mod upload_batch;
+pub mod vk_bindless;
 pub mod vk_blit_screen;
 pub mod vk_buffer_arena;
 pub mod vk_buffer_cache;

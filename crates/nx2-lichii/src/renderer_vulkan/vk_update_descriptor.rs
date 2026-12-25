@@ -343,6 +343,16 @@ pub struct DescriptorAddress {
     pub format: vk::Format,
 }
 
+/// One 16-byte draw-table row (`uvec4`) plus the `vk::ImageView` handle (used by depth/color
+/// feedback checks; `vk::ImageView::null()` for buffer rows). Exact same 24-byte size as
+/// `vk::DescriptorImageInfo`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BindlessEntry {
+    pub row: [u32; 4],
+    pub view: vk::ImageView,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union DescriptorUpdateEntry {
@@ -351,6 +361,7 @@ pub union DescriptorUpdateEntry {
     pub buffer: vk::DescriptorBufferInfo,
     pub texel_buffer: vk::BufferView,
     pub address: DescriptorAddress,
+    pub bindless: BindlessEntry,
 }
 
 /// This should be plenty for the vast majority of cases. Most desktop platforms only
@@ -372,6 +383,7 @@ pub struct UpdateDescriptorQueue {
     maximum_frame_payload_size: usize,
     supports_descriptor_buffer: bool,
     use_descriptor_buffer: bool,
+    use_bindless_bda: bool,
     rejected_texel_buffer: bool,
     frame_index: usize,
     /// The worker reads the entries of a batch while the next ones are added, so these are pointers.
@@ -406,6 +418,7 @@ impl UpdateDescriptorQueue {
             maximum_frame_payload_size: frame_payload_size * 4,
             supports_descriptor_buffer,
             use_descriptor_buffer: false,
+            use_bindless_bda: false,
             rejected_texel_buffer: false,
             frame_index: 0,
             payload_cursor: start,
@@ -421,6 +434,11 @@ impl UpdateDescriptorQueue {
     #[must_use]
     pub const fn uses_descriptor_buffer(&self) -> bool {
         self.use_descriptor_buffer
+    }
+
+    #[must_use]
+    pub const fn uses_bindless_bda(&self) -> bool {
+        self.use_bindless_bda
     }
 
     /// `payload.get() + frame_index * frame_payload_size`
@@ -442,6 +460,11 @@ impl UpdateDescriptorQueue {
         self.acquire_descriptor_buffer(scheduler, required_entries, false);
     }
 
+    /// Reserve one batch for a BDA + Global Bindless draw or dispatch.
+    pub fn acquire_bindless_bda(&mut self, scheduler: &mut Scheduler, required_entries: usize) {
+        self.acquire_inner(scheduler, required_entries, false, true);
+    }
+
     /// Reserve one batch, growing drained host storage when possible, otherwise reusing it safely.
     pub fn acquire_descriptor_buffer(
         &mut self,
@@ -449,7 +472,19 @@ impl UpdateDescriptorQueue {
         required_entries: usize,
         use_descriptor_buffer: bool,
     ) {
+        scheduler.invalidate_bindless();
+        self.acquire_inner(scheduler, required_entries, use_descriptor_buffer, false);
+    }
+
+    fn acquire_inner(
+        &mut self,
+        scheduler: &mut Scheduler,
+        required_entries: usize,
+        use_descriptor_buffer: bool,
+        use_bindless_bda: bool,
+    ) {
         self.use_descriptor_buffer = self.supports_descriptor_buffer && use_descriptor_buffer;
+        self.use_bindless_bda = use_bindless_bda;
         self.rejected_texel_buffer = false;
         // A batch that never reaches its record, or one whose stamps a caller keeps, releases them
         // here: the queue is acquired per draw or dispatch.
@@ -533,6 +568,25 @@ impl UpdateDescriptorQueue {
         unsafe { (*self.upload_start.add(entry)).image.image_view = image_view };
     }
 
+    pub fn replace_bindless_sampled_image(
+        &mut self,
+        entry: usize,
+        slot: u32,
+        image_view: vk::ImageView,
+    ) {
+        assert!(entry < self.update_count());
+        // SAFETY: the entry is one of this batch in bindless mode.
+        unsafe {
+            let item = &mut (*self.upload_start.add(entry)).bindless;
+            item.row[0] = slot;
+            item.view = image_view;
+        }
+    }
+
+    pub fn add_bindless_row(&mut self, row: [u32; 4], view: vk::ImageView) {
+        self.push(DescriptorUpdateEntry { bindless: BindlessEntry { row, view } });
+    }
+
     /// `*(payload_cursor++) = entry`
     fn push(&mut self, entry: DescriptorUpdateEntry) {
         // SAFETY: `acquire` reserved the entries of the batch.
@@ -572,6 +626,18 @@ impl UpdateDescriptorQueue {
         offset: vk::DeviceSize,
         size: vk::DeviceSize,
     ) {
+        if self.use_bindless_bda {
+            let (address, range) = if base_address == 0 || size == vk::WHOLE_SIZE {
+                (0u64, 0u32)
+            } else {
+                (base_address + offset, size.min(u64::from(u32::MAX)) as u32)
+            };
+            self.add_bindless_row(
+                [address as u32, (address >> 32) as u32, range, 0],
+                vk::ImageView::null(),
+            );
+            return;
+        }
         if !self.use_descriptor_buffer {
             self.add_buffer(buffer, offset, size);
             return;

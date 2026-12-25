@@ -503,12 +503,16 @@ impl PipelineBinaries {
         // No global key (vkGetPipelineKeyKHR without a create info): NVIDIA 610.88 overwrites the low
         // half of RDI there, a register the caller keeps. The driver version and cache UUID name the
         // driver, and each blob is checked against its pipeline's key.
+        let mut pipeline_cache_uuid = *device.get_pipeline_cache_uuid();
+        if device.is_bindless_bda_supported() {
+            pipeline_cache_uuid[0] ^= 0xbd;
+        }
         let identity = DeviceIdentity {
             vendor_id: device.get_vendor_id(),
             device_id: device.get_device_id(),
             driver_id: device.get_driver_id().as_raw() as u32,
             driver_version: device.get_driver_version(),
-            pipeline_cache_uuid: *device.get_pipeline_cache_uuid(),
+            pipeline_cache_uuid,
         };
         let file = directory.join(DRIVER_FILE_NAME);
         let binaries = Self::new(device, dld, file.clone(), &identity);
