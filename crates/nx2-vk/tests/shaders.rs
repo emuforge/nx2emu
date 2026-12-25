@@ -1758,7 +1758,7 @@ fn size(kind: TextureKind, level: usize) -> ([u32; 3], u32) {
     match kind {
         TextureKind::D1 => ([side, 1, 1], 1),
         TextureKind::D1Array => ([side, 1, 1], 3),
-        TextureKind::D2 => ([side, side, 1], 1),
+        TextureKind::D2 | TextureKind::D2Rect => ([side, side, 1], 1),
         TextureKind::D2Array => ([side, side, 1], 3),
         TextureKind::D3 => ([side; 3], 1),
         TextureKind::Cube => ([side, side, 1], 6),
@@ -1807,7 +1807,9 @@ impl Gpu {
         let (image_type, view_type) = match kind {
             TextureKind::D1 => (vk::ImageType::TYPE_1D, vk::ImageViewType::TYPE_1D),
             TextureKind::D1Array => (vk::ImageType::TYPE_1D, vk::ImageViewType::TYPE_1D_ARRAY),
-            TextureKind::D2 => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D),
+            TextureKind::D2 | TextureKind::D2Rect => {
+                (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D)
+            }
             TextureKind::D2Array => (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY),
             TextureKind::D3 => (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D),
             TextureKind::Cube => (vk::ImageType::TYPE_2D, vk::ImageViewType::CUBE),

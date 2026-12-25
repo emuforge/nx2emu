@@ -22,7 +22,7 @@ use crate::programs::{Answer, Question};
 pub type Sum = [u32; 4];
 
 /// Changes with the records.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// In front of each record.
 const MAGIC: u32 = u32::from_le_bytes(*b"nx2 ");
 /// Words of a record in front of its content: the magic number, how many follow, and a checksum of them.
@@ -141,7 +141,7 @@ const STAGES: [ShaderStage; 5] = [
     ShaderStage::Mesh,
 ];
 const TEXELS: [TexelKind; 3] = [TexelKind::Float, TexelKind::Sint, TexelKind::Uint];
-const TEXTURES: [TextureKind; 8] = [
+const TEXTURES: [TextureKind; 9] = [
     TextureKind::D1,
     TextureKind::D1Array,
     TextureKind::D2,
@@ -150,6 +150,7 @@ const TEXTURES: [TextureKind; 8] = [
     TextureKind::Cube,
     TextureKind::CubeArray,
     TextureKind::Buffer,
+    TextureKind::D2Rect,
 ];
 
 /// The place in a list. What is not in it cannot be read again.
@@ -347,6 +348,9 @@ fn write_translation(it: &Translation, out: &mut Vec<u32>) {
         reads_rescaling: _,
         reads_render_area: _,
         unstructured_blocks,
+        coherent_global,
+        coherent_image,
+        uses_cooperative_matrix,
     } = it;
     out.push(resources.len() as u32);
     for resource in resources {
@@ -355,8 +359,9 @@ fn write_translation(it: &Translation, out: &mut Vec<u32>) {
             Resource::StorageBuffer { bank, offset, written } => {
                 [1, bank, offset, written.into(), 0, 0]
             }
-            Resource::Texture { bank, offset, count, kind, depth } => {
-                [2, bank, offset, count, place(&TEXTURES, &kind), depth.into()]
+            Resource::Texture { bank, offset, count, kind, depth, ms } => {
+                let flags = u32::from(depth) | (u32::from(ms) << 1);
+                [2, bank, offset, count, place(&TEXTURES, &kind), flags]
             }
             Resource::Image { bank, offset, count, kind, written } => {
                 [3, bank, offset, count, place(&TEXTURES, &kind), written.into()]
@@ -365,7 +370,14 @@ fn write_translation(it: &Translation, out: &mut Vec<u32>) {
     }
     [*outputs, *primitive_outputs, *inputs].into_iter().for_each(|it| put_u128(it, out));
     out.extend([first_row.is_some().into(), first_row.unwrap_or(0)]);
-    out.extend([(*reads_point).into(), (*needs_subgroup32).into(), *unstructured_blocks]);
+    out.extend([
+        (*reads_point).into(),
+        (*needs_subgroup32).into(),
+        (*coherent_global).into(),
+        (*coherent_image).into(),
+        (*uses_cooperative_matrix).into(),
+        *unstructured_blocks,
+    ]);
     out.push(spirv.len() as u32);
     out.extend(spirv);
 }
@@ -377,7 +389,14 @@ fn read_translation(from: &mut Words<'_>) -> Option<Translation> {
         Some(match what {
             0 => Resource::ConstantBuffer { bank, size: offset },
             1 => Resource::StorageBuffer { bank, offset, written: count != 0 },
-            2 => Resource::Texture { bank, offset, count, kind, depth: last != 0 },
+            2 => Resource::Texture {
+                bank,
+                offset,
+                count,
+                kind,
+                depth: last & 1 != 0,
+                ms: last & 2 != 0,
+            },
             3 => Resource::Image { bank, offset, count, kind, written: last != 0 },
             _ => return None,
         })
@@ -385,6 +404,8 @@ fn read_translation(from: &mut Words<'_>) -> Option<Translation> {
     let [outputs, primitive_outputs, inputs] = [from.u128()?, from.u128()?, from.u128()?];
     let (has_row, row) = (from.truth()?, from.next()?);
     let (reads_point, needs_subgroup32) = (from.truth()?, from.truth()?);
+    let (coherent_global, coherent_image, uses_cooperative_matrix) =
+        (from.truth()?, from.truth()?, from.truth()?);
     let unstructured_blocks = from.next()?;
     let size = from.next()? as usize;
     let spirv = from.0.get(..size)?.to_vec();
@@ -400,6 +421,9 @@ fn read_translation(from: &mut Words<'_>) -> Option<Translation> {
         reads_rescaling: false,
         reads_render_area: false,
         unstructured_blocks,
+        coherent_global,
+        coherent_image,
+        uses_cooperative_matrix,
     })
 }
 
@@ -445,6 +469,7 @@ mod tests {
                 count: 1,
                 kind: TextureKind::Cube,
                 depth: true,
+                ms: false,
             },
             Resource::Image {
                 bank: 0,
@@ -477,6 +502,9 @@ mod tests {
             reads_rescaling: false,
             reads_render_area: false,
             unstructured_blocks: 2,
+            coherent_global: false,
+            coherent_image: false,
+            uses_cooperative_matrix: false,
         };
         let program = Entry {
             id: 1 << 33,

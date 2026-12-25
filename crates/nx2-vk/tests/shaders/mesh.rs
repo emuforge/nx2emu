@@ -9,9 +9,9 @@ const VERTICES: usize = 40;
 const PRIMITIVES: usize = 36;
 /// Where the bank has two coordinates for each vertex, and three corners for each primitive.
 const PLACES: usize = 0x400;
-const CORNERS: usize = 0x8000;
+const CORNERS: usize = 0x4000;
 /// The bytes of the bank.
-const END: usize = 0x9000;
+const END: usize = 0x5000;
 /// How many mesh workgroups have places of their own.
 const GROUPS: usize = 8;
 
@@ -22,7 +22,7 @@ const TASK: &str = "
     SHF.L.U32 R2, R0, 0x2, RZ
     LDC.B32 R3, R2, c[0x0][0x40]
     IMAD.U32 R3, PT, R3, 0x10dcd, R1, P0
-    LDC.B32 R7, R2, c[0x0][0xa000]
+    LDC.B32 R7, R2, c[0x0][0x6000]
     ULDC.B64 UR4, c[0x0][0x20]
     LDG.UR64.B32 R8, PT, R2, UR4, 0x200, PT
     LDG.UR64.B32 R9, PT, R2, UR4, 0xa000, PT
@@ -89,8 +89,8 @@ PRIMITIVE:
 AGAIN:
     IMAD.U32 R17, PT, R3, 0x24, R10, P0
     IMAD.U32 R17, PT, R17, 0xc, RZ, P0
-    LDC.B64 R18, R17, c[0x0][0x8000]
-    LDC.B32 R20, R17, c[0x0][0x8008]
+    LDC.B64 R18, R17, c[0x0][0x4000]
+    LDC.B32 R20, R17, c[0x0][0x4008]
     IMAD.U32 R21, PT, R10, 0x3, RZ, P0
     ISBEWR.U8.MAP.O R21, 0x4, R18
     ISBEWR.U8.MAP.O R21, 0x5, R19
