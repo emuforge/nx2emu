@@ -367,16 +367,6 @@ impl Context<'_> {
             return self.shared.unknown(format!("Invalid semaphore operation {operation}"));
         }
         self.shared.counts.acquires += 1;
-        let now = Instant::now();
-        let mut acquire = PendingAcquire {
-            address,
-            value: payload,
-            operation,
-            since: now,
-            last_fences: now,
-            last_drain: now,
-            reported: false,
-        };
         if self.is_front() {
             let owner = self.channel.id;
             // For non-monotonic acquires (ACQUIRE_EQUAL / ACQUIRE_MASK), register the waiter
@@ -451,13 +441,32 @@ impl Context<'_> {
                     AcquireCheck::NotMet | AcquireCheck::Drain => {}
                 }
             }
-            acquire.last_drain = Instant::now();
+            let now = Instant::now();
+            let acquire = PendingAcquire {
+                address,
+                value: payload,
+                operation,
+                since: now,
+                last_fences: now,
+                last_drain: now,
+                reported: false,
+            };
             self.shared.counts.holds += 1;
             self.channel.puller.pending_acquire = Some(acquire);
             self.channel.hold = Some(Hold::Memory { at: address, how: operation, payload });
             self.channel.dma_pusher.suspensions.fetch_add(1, Ordering::Release);
             return;
         }
+        let now = Instant::now();
+        let acquire = PendingAcquire {
+            address,
+            value: payload,
+            operation,
+            since: now,
+            last_fences: now,
+            last_drain: now,
+            reported: false,
+        };
         if self.is_acquired(&acquire) {
             // Found met: the CPU may have rewritten what the next draws read before it released.
             self.shared.note_fast_draw_sync();

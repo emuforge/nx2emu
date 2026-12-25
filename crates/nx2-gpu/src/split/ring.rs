@@ -17,9 +17,13 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: entries that go over together while the back has something to do.
-const TOGETHER: usize = 256;
+const TOGETHER: usize = 512;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
+/// Max state writes per batch before publishing.
+const STATE_WRITES_PUBLISH: usize = 2048;
+/// Max CB words per batch before publishing.
+const CB_WORDS_PUBLISH: usize = 1024;
 /// Power-of-two number of batch slots in the SPSC ring.
 const RING_SLOTS: usize = 64;
 const RING_MASK: usize = RING_SLOTS - 1;
@@ -29,6 +33,8 @@ const MAX_STATE_BLOCK: u16 = 128;
 const MAX_CB_BLOCK: u16 = 64;
 /// Spin budget before parking in the kernel.
 const SPIN_BUDGET: Duration = Duration::from_micros(30);
+/// Fast spin iterations before calling `Instant::now()` (avoids vDSO calls on sub-us waits).
+const FAST_SPIN_ITERS: u32 = 128;
 
 /// Cache-line padded wrapper preventing false sharing between producer and consumer atomics.
 #[repr(align(128))]
@@ -104,8 +110,8 @@ impl<T> Default for Batch<T> {
         Self {
             entries: Vec::with_capacity(TOGETHER),
             words: Vec::new(),
-            state_writes: Vec::with_capacity(256),
-            cb_words: Vec::with_capacity(128),
+            state_writes: Vec::with_capacity(STATE_WRITES_PUBLISH),
+            cb_words: Vec::with_capacity(CB_WORDS_PUBLISH),
             start: 0,
             end: 0,
         }
@@ -321,8 +327,8 @@ impl<T> Front<T> {
     fn maybe_publish(&mut self) {
         let count = self.batch.entries.len();
         if count >= TOGETHER
-            || self.batch.state_writes.len() >= 1024
-            || self.batch.cb_words.len() >= 1024
+            || self.batch.state_writes.len() >= STATE_WRITES_PUBLISH
+            || self.batch.cb_words.len() >= CB_WORDS_PUBLISH
             || (count >= AFTER_WAIT && self.common.is_idle.load(Ordering::Relaxed))
         {
             self.publish();
@@ -336,6 +342,7 @@ impl<T> Front<T> {
     }
 
     /// Coalesced non-executable 3D state register write (`GpuSplit::StateWrite`).
+    #[inline]
     pub fn state_write(
         &mut self,
         method: usize,
@@ -361,7 +368,9 @@ impl<T> Front<T> {
                 *first_break_method = method as u32;
             }
             self.position += 1;
-            self.maybe_publish();
+            if self.batch.state_writes.len() >= STATE_WRITES_PUBLISH {
+                self.publish();
+            }
             return;
         }
         let start = self.batch.state_writes.len() as u32;
@@ -376,6 +385,7 @@ impl<T> Front<T> {
     }
 
     /// Coalesced constant buffer data write (`GpuSplit::CbDataWrite`).
+    #[inline]
     pub fn cb_data_write(&mut self, base_offset: u32, word: u32, draw_pending: bool) {
         if let Some(Entry::CbData {
             base_offset: prev_offset,
@@ -390,7 +400,9 @@ impl<T> Front<T> {
             self.batch.cb_words.push(word);
             *count += 1;
             self.position += 1;
-            self.maybe_publish();
+            if self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
+                self.publish();
+            }
             return;
         }
         let start = self.batch.cb_words.len() as u32;
@@ -404,6 +416,7 @@ impl<T> Front<T> {
     }
 
     /// Coalesced `draw.begin(Subsequent)` instances (`GpuSplit::AddInstances`).
+    #[inline]
     pub fn add_instances(&mut self, topology: u32) {
         if let Some(Entry::AddInstances { count, topology: prev_topo }) =
             self.batch.entries.last_mut()
@@ -411,7 +424,6 @@ impl<T> Front<T> {
         {
             *count += 1;
             self.position += 1;
-            self.maybe_publish();
             return;
         }
         self.push(Entry::AddInstances { count: 1, topology });
@@ -456,21 +468,33 @@ impl<T> Front<T> {
             if common.is_gone.load(Ordering::Acquire) {
                 return Batch::default();
             }
-            let spin_deadline = Instant::now() + SPIN_BUDGET;
-            loop {
-                for _ in 0..16 {
+            for _ in 0..FAST_SPIN_ITERS {
+                if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
+                    || common.is_gone.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if self.free_read_seq == common.free_head.0.load(Ordering::Acquire)
+                && !common.is_gone.load(Ordering::Acquire)
+            {
+                let spin_deadline = Instant::now() + SPIN_BUDGET;
+                loop {
+                    for _ in 0..128 {
+                        if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
+                            || common.is_gone.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
                     if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
                         || common.is_gone.load(Ordering::Acquire)
+                        || Instant::now() >= spin_deadline
                     {
                         break;
                     }
-                    std::hint::spin_loop();
-                }
-                if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
-                    || common.is_gone.load(Ordering::Acquire)
-                    || Instant::now() >= spin_deadline
-                {
-                    break;
                 }
             }
             if self.free_read_seq == common.free_head.0.load(Ordering::Acquire) {
@@ -542,9 +566,17 @@ impl<T> Front<T> {
         self.publish();
         let common = &self.common;
         let _reset = ResetTarget(&common.target);
+        for _ in 0..FAST_SPIN_ITERS {
+            if common.consumed.0.load(Ordering::Acquire) >= position
+                || common.is_gone.load(Ordering::Acquire)
+            {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
         let spin_deadline = Instant::now() + SPIN_BUDGET;
         loop {
-            for _ in 0..16 {
+            for _ in 0..128 {
                 if common.consumed.0.load(Ordering::Acquire) >= position
                     || common.is_gone.load(Ordering::Acquire)
                 {
@@ -650,6 +682,13 @@ impl<T> Back<T> {
             return next;
         }
         self.common.is_idle.store(true, Ordering::Relaxed);
+        for _ in 0..FAST_SPIN_ITERS {
+            if let Some(next) = self.try_next() {
+                self.common.is_idle.store(false, Ordering::Relaxed);
+                return next;
+            }
+            std::hint::spin_loop();
+        }
         let spin_budget = match wait {
             Some(limit) => limit.min(SPIN_BUDGET),
             None => SPIN_BUDGET,
@@ -657,7 +696,7 @@ impl<T> Back<T> {
         let spin_start = Instant::now();
         let spin_deadline = spin_start + spin_budget;
         loop {
-            for _ in 0..16 {
+            for _ in 0..128 {
                 if let Some(next) = self.try_next() {
                     self.common.is_idle.store(false, Ordering::Relaxed);
                     return next;

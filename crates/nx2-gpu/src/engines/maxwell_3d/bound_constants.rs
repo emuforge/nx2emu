@@ -164,8 +164,12 @@ impl Context<'_> {
             && !renderer.may_be_gpu_written(device, size as u64)
             && renderer.is_range_cached(device, size);
         if !(cached_unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
-            nx2_fast_draw::note_constant_data(begin, begin + size as u64);
-            nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
+            nx2_fast_draw::note_constant_and_device_data(
+                begin,
+                begin + size as u64,
+                device,
+                device + size as u64,
+            );
         }
         let read_downloads = renderer.read_downloads_may_cover(device, size as u64);
         if cached_unchanged && !read_downloads {

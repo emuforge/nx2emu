@@ -252,6 +252,15 @@ impl Packet {
         self.values = EngineValues::default();
         self.has_values = false;
     }
+
+    /// Lean reset used by [`Writes::pack_into`] where flag arrays and `draw` are overwritten.
+    #[inline]
+    fn reset_for_pack(&mut self) {
+        self.seed.clear();
+        self.words.clear();
+        self.binds.clear();
+        self.has_values = false;
+    }
 }
 
 #[inline]
@@ -294,18 +303,21 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
         let dst = view.regs.reg_array_mut();
         let len = dst.len().min(packet.seed.len());
         dst[..len].copy_from_slice(&packet.seed[..len]);
+        let flags = &mut view.dirty.flags;
         for i in 0..256 {
-            view.dirty.flags[i] = (view.dirty.flags[i] && !FORWARDED[i]) || packet.raised[i];
+            flags[i] = (flags[i] & !FORWARDED[i]) | packet.raised[i];
         }
     } else {
         let dst = view.regs.reg_array_mut();
         for pair in &packet.words {
             dst[pair.index as usize] = pair.value;
         }
+        let flags = &mut view.dirty.flags;
+        let consumed = &packet.consumed;
+        let raised = &packet.raised;
+        let cleared = &packet.cleared;
         for i in 0..256 {
-            view.dirty.flags[i] = ((view.dirty.flags[i] && !packet.consumed[i])
-                || packet.raised[i])
-                && !packet.cleared[i];
+            flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
         }
     }
     for bind in &packet.binds {
@@ -436,10 +448,11 @@ impl Writes {
 
     /// Packs into an existing `packet` (reusing its backing allocations).
     pub fn pack_into(&mut self, engine: &Maxwell3D, events: bool, packet: &mut Packet) {
-        packet.clear();
+        packet.reset_for_pack();
         let mut now = [false; 256];
+        let src_flags = &engine.dirty.flags;
         for i in 0..256 {
-            now[i] = engine.dirty.flags[i] && FORWARDED[i];
+            now[i] = src_flags[i] & FORWARDED[i];
         }
         let values = values_of(engine);
         packet.draw = draw_of(engine);
@@ -452,7 +465,9 @@ impl Writes {
                     packet.binds.push(bind_of(engine, stage, slot));
                 }
             }
+            packet.consumed = [false; 256];
             packet.raised = now;
+            packet.cleared = [false; 256];
             packet.values = values;
             packet.has_values = true;
             self.key_words_written = true;
@@ -514,24 +529,35 @@ impl Writes {
             self.key_words_written = true;
         }
         if events {
+            packet.consumed = [false; 256];
             packet.raised = now;
+            packet.cleared = [false; 256];
             return;
         }
         packet.consumed = self.consumed;
         self.consumed = [false; 256];
+        let after = &self.after;
+        let raised = &mut packet.raised;
+        let cleared = &mut packet.cleared;
         for i in 0..256 {
-            packet.raised[i] = now[i] && !self.after[i];
-            packet.cleared[i] = self.after[i] && !now[i];
+            let n = now[i];
+            let a = after[i];
+            raised[i] = n & !a;
+            cleared[i] = a & !n;
         }
         self.after = now;
     }
 
     /// After a draw: the forwarded flags it cleared go into the next packet.
     pub fn draw_done(&mut self, engine: &Maxwell3D) {
+        let src_flags = &engine.dirty.flags;
+        let after = &mut self.after;
+        let consumed = &mut self.consumed;
         for i in 0..256 {
-            let exit = engine.dirty.flags[i] && FORWARDED[i];
-            self.consumed[i] |= self.after[i] && !exit;
-            self.after[i] &= exit;
+            let exit = src_flags[i] & FORWARDED[i];
+            let a = after[i];
+            consumed[i] |= a & !exit;
+            after[i] = a & exit;
         }
     }
 

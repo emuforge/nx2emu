@@ -32,6 +32,17 @@ use crate::trace::words;
 /// `positions`: where macros can start.
 pub(crate) const STARTS: usize = 0x80;
 
+/// Cached per-slot offload decision for 3D macros (`STARTS = 128` direct-indexed, zero hashing).
+#[derive(Clone)]
+pub(crate) enum BackMacroSlot {
+    Unanalyzed,
+    FrontOnly,
+    BackEligible { methods: Arc<[u32]>, escaped: Arc<AtomicBool> },
+}
+
+/// Metadata needed to offload a 3D macro to the split back with runtime write-set checking.
+pub(crate) type BackMacroInfo = (Arc<[u32]>, Arc<AtomicBool>, Arc<AtomicU64>);
+
 /// The programs of one class, and where they start. The channels share them (`NativeGraphicsContext`).
 ///
 /// A call runs the code that was there when it began: what it loads itself is for the next one.
@@ -51,6 +62,12 @@ pub(crate) struct Macros {
     /// Cached static effect analysis per macro start (valid for `effects_generation`).
     effects_generation: u64,
     effects_cache: HashMap<u32, MacroEffects>,
+    /// Direct-indexed per-entry back-offload cache (`entry = (method - 0xe00) >> 1`), valid when
+    /// `back_slots_generation == generation`. Eliminates per-call SipHash + binary search.
+    back_slots: Box<[BackMacroSlot; STARTS]>,
+    back_slots_generation: u64,
+    /// Whether any back-eligible macro has been offloaded (avoids atomic load when false).
+    has_any_back_macro: bool,
     /// Macro starts demoted to front-only after escaping their analyzed write set on the back.
     back_demoted: HashSet<u32>,
     /// Escape flags for back-eligible macros (`start` -> `escaped`).
@@ -77,6 +94,9 @@ impl Default for Macros {
             positions: vec![0; STARTS],
             effects_generation: u64::MAX,
             effects_cache: HashMap::new(),
+            back_slots: Box::new(std::array::from_fn(|_| BackMacroSlot::Unanalyzed)),
+            back_slots_generation: u64::MAX,
+            has_any_back_macro: false,
             back_demoted: HashSet::new(),
             back_escaped: HashMap::new(),
             back_escapes: Arc::new(AtomicU64::new(0)),
@@ -129,6 +149,10 @@ impl Macros {
         }
     }
 
+    fn invalidate_back_slots(&mut self) {
+        self.back_slots_generation = u64::MAX;
+    }
+
     /// Cached static effect summary for the macro at `start`.
     pub(crate) fn macro_effects(&mut self, start: u32) -> &MacroEffects {
         self.ensure_effects_generation();
@@ -141,11 +165,20 @@ impl Macros {
 
     /// Checks whether any back-executed macro escaped its analyzed write set; demotes any
     /// offenders to front-only and returns `true` when the caller must run `FrontVerify`.
+    #[inline]
     pub(crate) fn take_back_escapes(&mut self) -> bool {
+        if !self.has_any_back_macro {
+            return false;
+        }
         let seen = self.back_escapes.load(Ordering::Acquire);
         if seen == self.back_escapes_seen {
             return false;
         }
+        self.take_back_escapes_slow(seen)
+    }
+
+    #[cold]
+    fn take_back_escapes_slow(&mut self, seen: u64) -> bool {
         self.back_escapes_seen = seen;
         for (&start, flag) in &self.back_escaped {
             if flag.load(Ordering::Relaxed) && self.back_demoted.insert(start) {
@@ -154,7 +187,47 @@ impl Macros {
                 ));
             }
         }
+        self.invalidate_back_slots();
         true
+    }
+
+    /// Direct-indexed O(1) lookup of whether 3D macro `entry` (`0..STARTS`) is eligible to run on
+    /// the split back. Avoids all HashMap/HashSet SipHash and binary search on the hot path.
+    #[inline]
+    pub(crate) fn back_macro_slot(&mut self, entry: usize) -> Option<BackMacroInfo> {
+        if self.back_slots_generation == self.generation {
+            match &self.back_slots[entry] {
+                BackMacroSlot::FrontOnly => return None,
+                BackMacroSlot::BackEligible { methods, escaped } => {
+                    return Some((methods.clone(), escaped.clone(), self.back_escapes.clone()));
+                }
+                BackMacroSlot::Unanalyzed => {}
+            }
+        }
+        self.resolve_back_macro_slot(entry)
+    }
+
+    #[cold]
+    fn resolve_back_macro_slot(&mut self, entry: usize) -> Option<BackMacroInfo> {
+        if self.back_slots_generation != self.generation {
+            self.back_slots.fill(BackMacroSlot::Unanalyzed);
+            self.back_slots_generation = self.generation;
+        }
+        let start = self.positions[entry];
+        let slot = match self.back_macro_writes(start) {
+            Some((methods, escaped, _)) => {
+                self.has_any_back_macro = true;
+                BackMacroSlot::BackEligible { methods: Arc::from(methods), escaped }
+            }
+            None => BackMacroSlot::FrontOnly,
+        };
+        self.back_slots[entry] = slot;
+        match &self.back_slots[entry] {
+            BackMacroSlot::BackEligible { methods, escaped } => {
+                Some((methods.clone(), escaped.clone(), self.back_escapes.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// Returns `(written_methods, per_macro_escaped_flag, shared_escapes_counter)` if the 3D macro
@@ -174,6 +247,7 @@ impl Macros {
             && effects.methods.iter().all(|&m| is_back_writable(m as usize))
         {
             let methods = effects.methods.clone();
+            self.has_any_back_macro = true;
             let flag =
                 self.back_escaped.entry(start).or_insert_with(|| Arc::new(AtomicBool::new(false)));
             Some((methods, flag.clone(), self.back_escapes.clone()))
@@ -244,6 +318,7 @@ impl Shared {
         if let Some(position) = position {
             *position = start;
             self.macros[which].back_code_generation = u64::MAX;
+            self.macros[which].invalidate_back_slots();
             return true;
         }
         self.unknown("a macro is loaded behind the macro memory".into());
@@ -925,11 +1000,18 @@ impl mme::Host for Host<'_, '_> {
         self.context.shared.counts.macro_methods += 1;
         match self.class {
             Class::Compute => {
-                self.context.kepler_compute_call_method(method, value, true, data_ram)
+                self.context.kepler_compute_call_method(method, value, true, data_ram);
             }
-            _ => self.context.maxwell_3d_call_method(method, value, true, data_ram),
+            _ if self.context.is_front() => {
+                self.context.front_threed(method, value, true);
+            }
+            _ => {
+                self.context.maxwell_3d_call_method(method, value, true, data_ram);
+            }
         }
-        self.context.macro_dma(self.class, method, value, fifo, data_ram);
+        if MOVES_DATA.contains(&method) {
+            self.context.macro_dma(self.class, method, value, fifo, data_ram);
+        }
         true
     }
 }

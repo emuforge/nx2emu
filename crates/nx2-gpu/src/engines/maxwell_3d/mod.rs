@@ -572,6 +572,20 @@ impl Context<'_> {
         data_ram: &mut [u32],
     ) {
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        // Fast path for complete single-packet macro invocations (99%+ of calls).
+        if maxwell_3d.executing_macro == 0 && is_last_call {
+            if !method.is_multiple_of(2) {
+                self.shared.unknown("a 3D macro starts with its argument".into());
+            }
+            let mut parameters = std::mem::take(&mut self.channel.engines.maxwell_3d.macro_params);
+            parameters.clear();
+            parameters.extend_from_slice(words);
+            self.execute_macro(Class::Threed, method, &mut parameters, data_ram);
+            self.end_of_macro();
+            parameters.clear();
+            self.channel.engines.maxwell_3d.macro_params = parameters;
+            return;
+        }
         if maxwell_3d.executing_macro == 0 {
             // A macro call must begin by writing the macro method's register, not its argument.
             if !method.is_multiple_of(2) {

@@ -386,6 +386,7 @@ pub fn with_delta<R>(f: impl FnOnce(&mut Delta) -> R) -> R {
 
 /// Adds [begin, end) to a delta's range list: extends a range it touches or overlaps, else appends
 /// it. A full list widens the range that grows least instead (true then).
+#[inline]
 fn append_range(
     begins: &mut [u64; Delta::MAX_WRITES],
     ends: &mut [u64; Delta::MAX_WRITES],
@@ -394,12 +395,20 @@ fn append_range(
     end: u64,
 ) -> bool {
     let used = *count as usize;
-    let newest_first = used.checked_sub(1).into_iter().chain(0..used);
-    for i in newest_first {
-        if begin <= ends[i] && begins[i] <= end {
-            begins[i] = begins[i].min(begin);
-            ends[i] = ends[i].max(end);
+    if used > 0 {
+        // Fast path: sequential constant-buffer writes almost always extend the newest entry.
+        let last = used - 1;
+        if begin <= ends[last] && begins[last] <= end {
+            begins[last] = begins[last].min(begin);
+            ends[last] = ends[last].max(end);
             return false;
+        }
+        for i in 0..last {
+            if begin <= ends[i] && begins[i] <= end {
+                begins[i] = begins[i].min(begin);
+                ends[i] = ends[i].max(end);
+                return false;
+            }
         }
     }
     if used < Delta::MAX_WRITES {
@@ -482,6 +491,39 @@ pub fn note_device_data_unchecked(begin: DAddr, end: DAddr) {
             &mut delta.num_device_writes,
             begin,
             end,
+        );
+    });
+}
+
+/// Records both GPU and device inline constant buffer write ranges in a single TLS borrow.
+#[inline]
+pub fn note_constant_and_device_data(
+    gpu_begin: GPUVAddr,
+    gpu_end: GPUVAddr,
+    dev_begin: DAddr,
+    dev_end: DAddr,
+) {
+    let serial = G_DEVICE_WRITE_SERIAL.replace(G_DEVICE_WRITE_SERIAL.get() + 1);
+    G_DEVICE_WRITE_RING.with_borrow_mut(|ring| {
+        ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (dev_begin, dev_end);
+    });
+    let full = enabled();
+    with_delta(|delta| {
+        if full {
+            delta.no_uniform_keeps |= append_range(
+                &mut delta.write_begin,
+                &mut delta.write_end,
+                &mut delta.num_writes,
+                gpu_begin,
+                gpu_end,
+            );
+        }
+        delta.no_uniform_keeps |= append_range(
+            &mut delta.device_begin,
+            &mut delta.device_end,
+            &mut delta.num_device_writes,
+            dev_begin,
+            dev_end,
         );
     });
 }

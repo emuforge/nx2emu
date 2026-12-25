@@ -261,9 +261,16 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
     if duration.is_zero() {
         return ready();
     }
+    // Initial fast spin without calling `Instant::now()` (avoids vDSO calls on sub-us waits).
+    for _ in 0..128 {
+        if ready() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
     let deadline = Instant::now() + duration;
     loop {
-        for _ in 0..64 {
+        for _ in 0..256 {
             if ready() {
                 return true;
             }

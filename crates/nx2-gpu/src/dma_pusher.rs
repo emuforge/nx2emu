@@ -707,6 +707,17 @@ impl Context<'_> {
                         pusher.dma_state.non_incrementing = true;
                         pusher.dma_increment_once = false;
                         index += 1;
+                        let count = self.channel.dma_pusher.dma_state.method_count as usize;
+                        let method = self.channel.dma_pusher.dma_state.method;
+                        let left = commands.len() - index;
+                        if count > 0 && left > 0 && method >= NON_PULLER_METHODS {
+                            let max_write = count.min(left);
+                            self.call_multi_method(&commands[index..index + max_write]);
+                            let state = &mut self.channel.dma_pusher.dma_state;
+                            state.method_count -= max_write as u32;
+                            state.is_last_call = true;
+                            index += max_write;
+                        }
                     }
                     // `Inline`
                     4 => {
@@ -764,29 +775,36 @@ impl Context<'_> {
     }
 
     /// The class a subchannel has. Says so when it has none.
+    #[inline(always)]
     fn bound_class(&mut self, count: usize) -> Option<Class> {
         let DmaState { method, subchannel, .. } = self.channel.dma_pusher.dma_state;
         let bound = self.channel.dma_pusher.subchannels[subchannel as usize];
-        // Only the 3D engine ends the reuse of draws itself (`reports_fast_draw_breaks`).
-        if !self.is_front()
-            && !matches!(bound, Subchannel::Engine(Class::Threed) | Subchannel::Unbound)
-        {
-            nx2_fast_draw::break_unsplit(Reason::OtherEngine);
-        }
         match bound {
             Subchannel::Engine(class) => {
+                // Only the 3D engine ends the reuse of draws itself (`reports_fast_draw_breaks`).
+                if class != Class::Threed && !self.is_front() {
+                    nx2_fast_draw::break_unsplit(Reason::OtherEngine);
+                }
                 self.shared.counts.methods[class as usize] += count as u64;
                 Some(class)
             }
-            Subchannel::Nv01Timer => None,
+            Subchannel::Nv01Timer => {
+                if !self.is_front() {
+                    nx2_fast_draw::break_unsplit(Reason::OtherEngine);
+                }
+                None
+            }
             Subchannel::Unbound => {
-                log::error(format_args!(
-                    "Dropping method {method:#x} on unbound subchannel {subchannel}"
-                ));
-                self.shared.unknown(format!("methods on subchannel {subchannel} without a class"));
+                self.unbound_subchannel_error(method, subchannel);
                 None
             }
         }
+    }
+
+    #[cold]
+    fn unbound_subchannel_error(&mut self, method: u32, subchannel: u32) {
+        log::error(format_args!("Dropping method {method:#x} on unbound subchannel {subchannel}"));
+        self.shared.unknown(format!("methods on subchannel {subchannel} without a class"));
     }
 
     /// Fast dispatch for contiguous `Increasing` non-macro engine register writes

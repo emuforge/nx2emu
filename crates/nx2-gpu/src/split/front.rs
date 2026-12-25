@@ -12,8 +12,8 @@
 //   its work;
 // - `draw.begin` of the next instances is sent each time (`FrontSkipsLoopWrite`, `AddInstances`).
 
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{LazyLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::back::ListRead;
@@ -37,10 +37,10 @@ use crate::engines::maxwell_3d::{
 };
 use crate::engines::maxwell_dma;
 use crate::engines::puller::method;
-use crate::gpu::{Context, MACRO_REGISTERS_START, Shared};
+use crate::gpu::{Context, MACRO_REGISTERS_START, REPORT_SEMAPHORE_EXECUTE, Shared};
 use crate::gpu_written_lists::ListWords;
 use crate::list_slots::is_placeholder;
-use crate::macro_engine::{BackMacroGuard, UNCHANGED};
+use crate::macro_engine::{BackMacroGuard, STARTS, UNCHANGED};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::nx2::{ACQUIRE_GEQUAL, WRITE_LONG, matches};
 use crate::nx2_fast_draw::{self, Reason};
@@ -58,6 +58,35 @@ pub(crate) enum AcquireCheck {
     /// Drain the split and read the word through the back.
     Drain,
 }
+
+/// Per-method 1-byte L1 LUT for `Context::front_threed` (3.5 KiB): eliminates repeated
+/// 45-way `is_method_executable`, `bind_group`, `is_fast_draw_parameter`, and `named` checks on
+/// every 3D state write.
+const FLAG_EXECUTABLE: u8 = 1 << 0;
+const FLAG_FAST_DRAW_PARAM: u8 = 1 << 1;
+const FLAG_KNOWN: u8 = 1 << 2;
+const FLAG_BIND_GROUP: u8 = 1 << 3;
+
+static FRONT_THREED_FLAGS: LazyLock<[u8; MACRO_REGISTERS_START]> = LazyLock::new(|| {
+    let mut table = [0u8; MACRO_REGISTERS_START];
+    for (m, slot) in table.iter_mut().enumerate() {
+        let mut f = 0u8;
+        if is_method_executable(m) {
+            f |= FLAG_EXECUTABLE;
+        }
+        if fast_draw::is_fast_draw_parameter(m) {
+            f |= FLAG_FAST_DRAW_PARAM;
+        }
+        if Class::Threed.is_known(m) && m != REPORT_SEMAPHORE_EXECUTE {
+            f |= FLAG_KNOWN;
+        }
+        if bind_group(m).is_some() {
+            f |= FLAG_BIND_GROUP;
+        }
+        *slot = f;
+    }
+    table
+});
 
 /// `SYNC_INFO` and the like, which [`Context::front_threed`] only sends on.
 const fn is_only_sent(method: usize) -> bool {
@@ -292,19 +321,35 @@ impl Context<'_> {
 
     /// `FrontRunOnBack`: offloads a memory-reading 3D macro to the split back thread so the front
     /// does not stall waiting on GPU-written memory (e.g. culling/indirect draw parameters).
+    #[inline]
     pub(crate) fn front_try_run_on_back(&mut self, method: usize, parameters: &[u32]) -> bool {
         if parameters.len() > 0x1000 {
             return false;
         }
-        let (code, start) = self.macro_entry(Class::Threed, method);
-        if code != 0 {
-            return false;
-        }
+        let entry = (method.saturating_sub(MACRO_REGISTERS_START) >> 1) % STARTS;
         let Some((written_methods, escaped_flag, escapes_counter)) =
-            self.shared.macros[0].back_macro_writes(start)
+            self.shared.macros[0].back_macro_slot(entry)
         else {
             return false;
         };
+        self.front_run_on_back_slow(
+            method,
+            parameters,
+            written_methods,
+            escaped_flag,
+            escapes_counter,
+        )
+    }
+
+    #[cold]
+    fn front_run_on_back_slow(
+        &mut self,
+        method: usize,
+        parameters: &[u32],
+        written_methods: std::sync::Arc<[u32]>,
+        escaped_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        escapes_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> bool {
         let generation = self.shared.macros[0].generation();
         if self.shared.macros[0].back_code_generation != generation {
             let words = self.shared.macros[0].words().to_vec();
@@ -353,7 +398,7 @@ impl Context<'_> {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
         front.back_last = pos;
-        for m in written_methods {
+        for &m in &*written_methods {
             let idx = m as usize;
             if idx < NUM_REGS {
                 front.update_back_owned(idx, Some(pos), tracked.then_some(pos));
@@ -386,10 +431,37 @@ impl Context<'_> {
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
         let class = Class::Threed;
-        let bind_stage = bind_group(method);
+        let flags = FRONT_THREED_FLAGS[method];
+        let has_back_owned = self.channel.front.has_any_back_owned();
+        // Ultra-fast path for plain non-executable 3D state writes in Passthrough mode (~80%+ of
+        // all 3D methods): single L1 byte LUT lookup, zero bind_group/shadow/named overhead.
+        if (flags & FLAG_EXECUTABLE) == 0
+            && !has_back_owned
+            && self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control
+                == ShadowRamControl::Passthrough
+        {
+            let slot = &mut self.channel.engines.maxwell_3d.regs.reg_array_mut()[method];
+            if *slot == argument {
+                if (flags & FLAG_KNOWN) == 0 {
+                    self.named(class, method);
+                }
+                return;
+            }
+            *slot = argument;
+            self.channel.front.in_instance_loop = false;
+            let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
+            let groups = self.shared.groups[method];
+            if (flags & FLAG_KNOWN) == 0 {
+                self.named(class, method);
+            }
+            if let Some(split) = self.shared.split() {
+                split.ring.state_write(method, argument, breaks_fast_draw, groups);
+            }
+            return;
+        }
+        let bind_stage = if (flags & FLAG_BIND_GROUP) != 0 { bind_group(method) } else { None };
         let map_serial = if bind_stage.is_some() { self.map_serial() } else { 0 };
-        let was_back_owned =
-            self.channel.front.has_any_back_owned() && self.channel.front.is_back_owned(method);
+        let was_back_owned = has_back_owned && self.channel.front.is_back_owned(method);
         if was_back_owned {
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
             let back_shadow = self.channel.front.back_shadow[method];
@@ -413,27 +485,6 @@ impl Context<'_> {
         }
         let front = &mut self.channel.front;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-        // Fast path for plain non-executable 3D state writes in Passthrough mode (the vast
-        // majority of calls): avoids shadow RAM reads/writes and bind-group checks.
-        if !was_back_owned
-            && bind_stage.is_none()
-            && !is_method_executable(method)
-            && maxwell_3d.shadow_state.shadow_ram_control == ShadowRamControl::Passthrough
-        {
-            let slot = &mut maxwell_3d.regs.reg_array_mut()[method];
-            if *slot == argument {
-                return self.named(class, method);
-            }
-            *slot = argument;
-            front.in_instance_loop = false;
-            let breaks_fast_draw = !fast_draw::is_fast_draw_parameter(method);
-            let groups = self.shared.groups[method];
-            self.named(class, method);
-            if let Some(split) = self.shared.split() {
-                split.ring.state_write(method, argument, breaks_fast_draw, groups);
-            }
-            return;
-        }
         let prev_reg = maxwell_3d.regs.reg_array()[method];
         let prev_shadow = maxwell_3d.shadow_state.reg_array()[method];
         let value = maxwell_3d.process_shadow_ram(method, argument);
@@ -478,14 +529,19 @@ impl Context<'_> {
             return;
         }
         maxwell_3d.regs.reg_array_mut()[method] = value;
-        if !is_method_executable(method) {
+        if (flags & FLAG_EXECUTABLE) == 0 {
             if is_same {
-                return self.named(class, method);
+                if (flags & FLAG_KNOWN) == 0 {
+                    self.named(class, method);
+                }
+                return;
             }
             front.in_instance_loop = false;
-            let breaks_fast_draw = !fast_draw::is_fast_draw_parameter(method);
+            let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
             let groups = self.shared.groups[method];
-            self.named(class, method);
+            if (flags & FLAG_KNOWN) == 0 {
+                self.named(class, method);
+            }
             if let Some(split) = self.shared.split() {
                 split.ring.state_write(method, value, breaks_fast_draw, groups);
             }
