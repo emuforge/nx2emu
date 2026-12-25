@@ -155,6 +155,34 @@ impl ActivePageFilter {
         }
     }
 
+    /// Sets up to 64 page bits in a single 64-page word and returns how many transitioned 0 -> 1.
+    #[inline]
+    fn set_word_mask(&self, word_idx: usize, mask: u64) -> u64 {
+        let prev = self.words[word_idx].fetch_or(mask, Ordering::Release);
+        u64::from((mask & !prev).count_ones())
+    }
+
+    /// Clears up to 64 page bits in a single 64-page word and returns how many transitioned 1 -> 0.
+    #[inline]
+    fn clear_word_mask(&self, word_idx: usize, mask: u64) -> u64 {
+        let prev = self.words[word_idx].fetch_and(!mask, Ordering::Release);
+        u64::from((mask & prev).count_ones())
+    }
+
+    #[inline]
+    fn add_active_pages(&self, delta: u64) {
+        if delta != 0 {
+            self.active_pages.fetch_add(delta, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn sub_active_pages(&self, delta: u64) {
+        if delta != 0 {
+            self.active_pages.fetch_sub(delta, Ordering::Release);
+        }
+    }
+
     /// Whether any active page overlaps `[address, address + size)`.
     pub fn any(&self, address: u64, size: u64) -> bool {
         if size == 0 {
@@ -206,47 +234,75 @@ impl ActivePageRefCounts {
     pub fn add_range(&mut self, filter: &ActivePageFilter, first_page: u64, last_page: u64) {
         let end = last_page.min(NUM_PAGES - 1);
         let mut page = first_page;
+        let mut added_pages = 0u64;
         while page <= end {
             let leaf_idx = (page >> Self::LEAF_BITS) as usize;
-            let start_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
             let leaf_end_page = ((leaf_idx as u64 + 1) << Self::LEAF_BITS) - 1;
-            let stop = end.min(leaf_end_page);
-            let count = (stop - page) as usize + 1;
+            let leaf_stop = end.min(leaf_end_page);
             let leaf =
                 self.leaves[leaf_idx].get_or_insert_with(|| Box::new([0u16; Self::LEAF_SIZE]));
-            for i in 0..count {
-                let c = &mut leaf[start_in_leaf + i];
-                if *c == 0 {
-                    filter.set_page(page + i as u64);
+            while page <= leaf_stop {
+                let word_idx = (page >> 6) as usize;
+                let bit_start = (page & 63) as usize;
+                let word_end = (((word_idx as u64) + 1) << 6) - 1;
+                let chunk_stop = leaf_stop.min(word_end);
+                let count = (chunk_stop - page) as usize + 1;
+                let base_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
+                let slice = &mut leaf[base_in_leaf..base_in_leaf + count];
+                let mut set_mask = 0u64;
+                for (i, c) in slice.iter_mut().enumerate() {
+                    if *c == 0 {
+                        set_mask |= 1u64 << (bit_start + i);
+                    }
+                    *c = c.saturating_add(1);
                 }
-                *c = c.saturating_add(1);
+                if set_mask != 0 {
+                    added_pages += filter.set_word_mask(word_idx, set_mask);
+                }
+                page = chunk_stop + 1;
             }
-            page = stop + 1;
         }
+        filter.add_active_pages(added_pages);
     }
 
     pub fn sub_range(&mut self, filter: &ActivePageFilter, first_page: u64, last_page: u64) {
         let end = last_page.min(NUM_PAGES - 1);
         let mut page = first_page;
+        let mut removed_pages = 0u64;
         while page <= end {
             let leaf_idx = (page >> Self::LEAF_BITS) as usize;
-            let start_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
             let leaf_end_page = ((leaf_idx as u64 + 1) << Self::LEAF_BITS) - 1;
-            let stop = end.min(leaf_end_page);
-            let count = (stop - page) as usize + 1;
+            let leaf_stop = end.min(leaf_end_page);
             if let Some(leaf) = self.leaves[leaf_idx].as_deref_mut() {
-                for i in 0..count {
-                    let c = &mut leaf[start_in_leaf + i];
-                    if *c > 0 {
-                        *c -= 1;
-                        if *c == 0 {
-                            filter.clear_page(page + i as u64);
+                while page <= leaf_stop {
+                    let word_idx = (page >> 6) as usize;
+                    let bit_start = (page & 63) as usize;
+                    let word_end = (((word_idx as u64) + 1) << 6) - 1;
+                    let chunk_stop = leaf_stop.min(word_end);
+                    let count = (chunk_stop - page) as usize + 1;
+                    let base_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
+                    let slice = &mut leaf[base_in_leaf..base_in_leaf + count];
+                    let mut clear_mask = 0u64;
+                    for (i, c) in slice.iter_mut().enumerate() {
+                        let v = *c;
+                        if v > 0 {
+                            let next = v - 1;
+                            *c = next;
+                            if next == 0 {
+                                clear_mask |= 1u64 << (bit_start + i);
+                            }
                         }
                     }
+                    if clear_mask != 0 {
+                        removed_pages += filter.clear_word_mask(word_idx, clear_mask);
+                    }
+                    page = chunk_stop + 1;
                 }
+            } else {
+                page = leaf_stop + 1;
             }
-            page = stop + 1;
         }
+        filter.sub_active_pages(removed_pages);
     }
 }
 
@@ -363,7 +419,7 @@ impl FastPageBitmap {
 
 #[cfg(test)]
 mod tests {
-    use super::ActivePageFilter;
+    use super::{ActivePageFilter, ActivePageRefCounts};
 
     #[test]
     fn active_page_filter_set_clear_and_range() {
@@ -381,5 +437,30 @@ mod tests {
         assert!(filter.any(65 << 12, 16));
         filter.clear_page(65);
         assert!(!filter.any(0, 1 << 20));
+    }
+
+    #[test]
+    fn active_page_ref_counts_word_batched_cross_leaf() {
+        let filter = ActivePageFilter::new();
+        let mut counts = ActivePageRefCounts::new();
+        // Spans 64-page word boundaries and 1024-page leaf boundary (61..=1090).
+        counts.add_range(&filter, 61, 1090);
+        // Overlapping inner range (120..=1030).
+        counts.add_range(&filter, 120, 1030);
+        assert!(!filter.any(60 << 12, 0x1000));
+        assert!(filter.any(61 << 12, 0x1000));
+        assert!(filter.any(1024 << 12, 0x1000));
+        assert!(filter.any(1090 << 12, 0x1000));
+        assert!(!filter.any(1091 << 12, 0x1000));
+        // Remove outer range: inner range must remain active while outer ends clear.
+        counts.sub_range(&filter, 61, 1090);
+        assert!(!filter.any(61 << 12, 59 << 12));
+        assert!(filter.any(120 << 12, 0x1000));
+        assert!(filter.any(1024 << 12, 0x1000));
+        assert!(filter.any(1030 << 12, 0x1000));
+        assert!(!filter.any(1031 << 12, 60 << 12));
+        // Remove inner range: every page must be inactive and active_pages == 0.
+        counts.sub_range(&filter, 120, 1030);
+        assert!(!filter.any(0, 2048 << 12));
     }
 }

@@ -4268,7 +4268,7 @@ impl BufferCache {
         }
         let collect = self.nx2_collect_list_copies;
         let mut list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
             let page_addr = page << nx2::NX2_WRITTEN_PAGE_BITS;
             let entry = list_pages.entry(page_addr).or_default();
@@ -4314,8 +4314,11 @@ impl BufferCache {
             // A copy recorded earlier in the open tick is read only once the tick is done, after
             // this one: copy into its buffer again.
             let open_copy = {
-                let list_pages =
-                    self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let list_pages = self
+                    .nx2_list_pages
+                    .pages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 list_pages
                     .get(&page)
                     .filter(|state| state.copy_tick == runtime.current_tick())
@@ -4338,7 +4341,7 @@ impl BufferCache {
             runtime.copy_buffer(staging.buffer, buffer.handle(), &[copy], false, false);
             recorded = true;
             let mut list_pages =
-                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = list_pages.entry(page).or_default();
             if let Some(old) = entry.copy.replace(staging)
                 && !reuses
@@ -4352,6 +4355,7 @@ impl BufferCache {
         }
         if recorded {
             runtime.post_copy_barrier();
+            self.nx2_list_pages.notify_waiters();
         }
         requests.clear();
         self.nx2_list_copy_requests = requests;
@@ -4363,6 +4367,63 @@ impl BufferCache {
             false
         });
         recorded
+    }
+
+    /// Takes the command-list page copies collected during an unlent compute dispatch on `GPUBack`
+    /// so `GPURender` records them immediately after the dispatch (`Nx2TakeUnlentListCopies`,
+    /// Lichii `buffer_cache.h:4956-5011`). Always clears `nx2_collect_list_copies`.
+    pub fn nx2_take_unlent_list_copies(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        out: &mut Vec<super::buffer_cache_base::Nx2UnlentListCopy>,
+    ) {
+        out.clear();
+        if self.nx2_list_copy_requests.is_empty() {
+            self.nx2_collect_list_copies = false;
+            return;
+        }
+        let mut requests = std::mem::take(&mut self.nx2_list_copy_requests);
+        requests.sort_by_key(|request| request.1);
+        for (i, &(buffer_id, page)) in requests.iter().enumerate() {
+            if requests.get(i + 1).is_some_and(|next| next.1 == page) {
+                continue;
+            }
+            let Some((begin, end)) = self.part_in_buffer(buffer_id, page, LIST_PAGE_SIZE) else {
+                continue;
+            };
+            let buffer = &mut self.slot_buffers[buffer_id];
+            let src = buffer.handle();
+            if src == ash::vk::Buffer::null() {
+                continue;
+            }
+            let src_offset = u64::from(buffer.offset(begin));
+            let size = (end - begin) as u32;
+            buffer.mark_usage(runtime, src_offset, u64::from(size));
+            let writes = {
+                let mut list_pages = self
+                    .nx2_list_pages
+                    .pages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = list_pages.get_mut(&page) {
+                    entry.pending_writes = entry.writes;
+                    entry.writes
+                } else {
+                    0
+                }
+            };
+            out.push(super::buffer_cache_base::Nx2UnlentListCopy {
+                src,
+                page,
+                src_offset,
+                page_offset: (begin - page) as u32,
+                size,
+                writes,
+            });
+        }
+        requests.clear();
+        self.nx2_list_copy_requests = requests;
+        self.nx2_collect_list_copies = false;
     }
 
     /// Reads a part of a command list page from its copy. With `pending_tick`, a copy the host GPU
@@ -4383,7 +4444,7 @@ impl BufferCache {
         }
         let (wait_tick, wait_writes) = {
             let list_pages =
-                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(entry) = list_pages.get(&page) else {
                 return Nx2ListRead::Unknown;
             };
@@ -4423,7 +4484,7 @@ impl BufferCache {
         // Submitted with the work that wrote the page (nx2_copy_list_pages's caller flushes).
         runtime.wait_submitted_tick(wait_tick);
         let list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = list_pages.get(&page) else {
             return Nx2ListRead::Unknown;
         };
@@ -4443,7 +4504,7 @@ impl BufferCache {
     /// page they begin.
     pub fn nx2_list_page_copy(&self, runtime: &Runtime<'_>, page: DAddr) -> Option<(u32, Vec<u8>)> {
         let list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = list_pages.get(&page)?;
         let copy = entry.copy.as_ref()?;
         if entry.copy_writes != entry.writes
@@ -4458,11 +4519,14 @@ impl BufferCache {
 
     /// The front flushed the page: guest memory holds it.
     pub fn nx2_note_list_synced(&mut self, page: DAddr) {
-        let mut list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = list_pages.entry(page).or_default();
-        entry.synced_writes = entry.writes;
-        nx2::nx2_set_command_list_page_synced(page, true);
+        {
+            let mut list_pages =
+                self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = list_pages.entry(page).or_default();
+            entry.synced_writes = entry.writes;
+            nx2::nx2_set_command_list_page_synced(page, true);
+        }
+        self.nx2_list_pages.notify_waiters();
     }
 
     /// Downloads the pages, and with them every page draws wrote that guest memory doesn't hold.
@@ -4472,7 +4536,7 @@ impl BufferCache {
         let mut drawn = Vec::new();
         {
             let list_pages =
-                self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for (page, entry) in list_pages.iter() {
                 if entry.draw_written && entry.synced_writes != entry.writes {
                     ranges.push((*page, LIST_PAGE_SIZE));
@@ -4481,16 +4545,19 @@ impl BufferCache {
             }
         }
         self.download_ranges_memory(runtime, &ranges);
-        let mut list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (page, writes) in drawn {
-            if let Some(entry) = list_pages.get_mut(&page)
-                && entry.writes == writes
-            {
-                entry.synced_writes = writes;
-                nx2::nx2_set_command_list_page_synced(page, true);
+        {
+            let mut list_pages =
+                self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (page, writes) in drawn {
+                if let Some(entry) = list_pages.get_mut(&page)
+                    && entry.writes == writes
+                {
+                    entry.synced_writes = writes;
+                    nx2::nx2_set_command_list_page_synced(page, true);
+                }
             }
         }
+        self.nx2_list_pages.notify_waiters();
     }
 
     /// Guest memory got a newer value on these pages: a copy taken before is not theirs any more.
@@ -4499,7 +4566,7 @@ impl BufferCache {
             return;
         }
         let mut list_pages =
-            self.nx2_list_pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.nx2_list_pages.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         nx2::nx2_for_each_command_list_page(device_addr, size, |page| {
             let page = page << nx2::NX2_WRITTEN_PAGE_BITS;
             nx2::nx2_note_command_list_page_write(page);

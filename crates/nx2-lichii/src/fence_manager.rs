@@ -20,7 +20,7 @@
 //! syncpoints are the front end's: its check of the number belongs there.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -82,7 +82,7 @@ fn is_gpu_level_high() -> bool {
 /// fence runs its operation at once, before the host GPU has run the work the report
 /// follows, and Ocarina of Time then reads a wrong report (white flashes on leaves and walls
 /// at low GPU accuracy).
-fn delay_by_setting() -> bool {
+pub(crate) fn delay_by_setting() -> bool {
     G_SIGNALING_QUERY_REPORT_FENCE.get()
         || match GPU_FENCE_BEHAVIOR {
             GpuFenceBehavior::Default => is_gpu_level_high(),
@@ -227,6 +227,15 @@ pub struct FenceManager {
     delayed_destruction_ring: DelayedDestructionRing<Fence, 8>,
     watcher: Arc<FenceWatcher>,
     release_thread: Option<JoinHandle<()>>,
+    /// Set by `GPURender` while playing a posted fence (`vk_rasterizer.cpp:2092`): `GPUBack`
+    /// already verified no buffer downloads are uncommitted or queued, so `GPURender` never
+    /// touches `BufferCache`.
+    pub(crate) skip_buffer_half: bool,
+    /// Lock-free count of fences currently in `fences` (read from `GPUBack` without draining).
+    pending_count: Arc<AtomicUsize>,
+    /// Lock-free count of fences in `fences` carrying `BUFFER_FLUSHES` (read from `GPUBack` and
+    /// `GPUFencingThread` to decide whether fence work can run on `GPURender`).
+    pending_buffer_flushes: Arc<AtomicUsize>,
 }
 
 impl FenceManager {
@@ -243,6 +252,9 @@ impl FenceManager {
             delayed_destruction_ring: DelayedDestructionRing::default(),
             watcher: Arc::new(FenceWatcher::new()),
             release_thread: None,
+            skip_buffer_half: false,
+            pending_count: Arc::new(AtomicUsize::new(0)),
+            pending_buffer_flushes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -330,10 +342,29 @@ impl FenceManager {
         self.delayed_destruction_ring.tick();
     }
 
-    /// Whether a fence was made whose operations did not run yet. Not in C++: see the top of this file.
+    /// Whether a fence was made whose operations did not run yet. Lock-free so `GPUBack` can
+    /// check without draining `GPURender`.
     #[must_use]
     pub fn has_pending_fences(&self) -> bool {
-        !self.fences.is_empty()
+        self.pending_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether any queued fence carries `BUFFER_FLUSHES` that require `BufferCache` on `GPUBack`.
+    #[must_use]
+    pub fn has_pending_buffer_flushes(&self) -> bool {
+        self.pending_buffer_flushes.load(Ordering::Acquire) != 0
+    }
+
+    /// Shared lock-free counter of queued fences (for `VulkanRenderer::has_pending_fences`).
+    #[must_use]
+    pub fn pending_count_flag(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending_count)
+    }
+
+    /// Shared lock-free counter of queued fences with `BUFFER_FLUSHES`.
+    #[must_use]
+    pub fn pending_buffer_flushes_flag(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.pending_buffer_flushes)
     }
 
     // Unlike other fences, this one doesn't
@@ -412,6 +443,10 @@ impl FenceManager {
         // Run after the fence is in the queue where C++ runs it before, under the lock: it gets the whole rasterizer here,
         // whose lists have to match.
         rasterizer.fence_manager.fences.push_back(new_fence);
+        rasterizer.fence_manager.pending_count.fetch_add(1, Ordering::Release);
+        if committed_flushes & BUFFER_FLUSHES != 0 {
+            rasterizer.fence_manager.pending_buffer_flushes.fetch_add(1, Ordering::Release);
+        }
         rasterizer.fence_manager.watcher.push(wait_tick);
         if let Some(mut func) = func {
             func(rasterizer);
@@ -555,8 +590,10 @@ impl FenceManager {
         for _ in batch.iter().filter(|released| released.flushes & TEXTURE_FLUSHES != 0) {
             textures!(rasterizer, pop_async_flushes());
         }
-        for _ in batch.iter().filter(|released| released.flushes & BUFFER_FLUSHES != 0) {
-            buffers!(rasterizer, pop_async_flushes());
+        if !rasterizer.fence_manager.skip_buffer_half {
+            for _ in batch.iter().filter(|released| released.flushes & BUFFER_FLUSHES != 0) {
+                buffers!(rasterizer, pop_async_flushes());
+            }
         }
         T_FINISHED_READS_ONLY.set(false);
         // Queries and operations keep their per-fence order.
@@ -577,11 +614,14 @@ impl FenceManager {
     }
 
     fn take_front(&mut self) -> Option<Released> {
-        Some(Released {
-            fence: self.fences.pop_front()?,
-            operations: self.pending_operations.pop_front()?,
-            flushes: self.pending_flushes.pop_front()?,
-        })
+        let fence = self.fences.pop_front()?;
+        let operations = self.pending_operations.pop_front()?;
+        let flushes = self.pending_flushes.pop_front()?;
+        self.pending_count.fetch_sub(1, Ordering::Release);
+        if flushes & BUFFER_FLUSHES != 0 {
+            self.pending_buffer_flushes.fetch_sub(1, Ordering::Release);
+        }
+        Some(Released { fence, operations, flushes })
     }
 
     /// Commits the texture and buffer caches' downloads for a new fence (the query cache's are
@@ -595,7 +635,9 @@ impl FenceManager {
             textures!(rasterizer, commit_async_flushes());
             flushes.committed |= TEXTURE_FLUSHES;
         }
-        if rasterizer.buffer_cache.has_uncommitted_flushes() {
+        if !rasterizer.fence_manager.skip_buffer_half
+            && rasterizer.buffer_cache.has_uncommitted_flushes()
+        {
             buffers!(rasterizer, commit_async_flushes());
             flushes.should_flush = true;
             flushes.committed |= BUFFER_FLUSHES;
@@ -608,7 +650,8 @@ impl FenceManager {
         Self::has_query_fence_work(rasterizer)
             || rasterizer.texture_cache.has_uncommitted_flushes()
             || rasterizer.texture_cache.has_async_flush_work()
-            || rasterizer.buffer_cache.has_uncommitted_flushes()
+            || (!rasterizer.fence_manager.skip_buffer_half
+                && rasterizer.buffer_cache.has_uncommitted_flushes())
     }
 
     /// With the GPU profile on: why fences are made rather than skipped, logged every 5 s.

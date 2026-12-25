@@ -159,6 +159,12 @@ impl Gpu {
         }
     }
 
+    /// Whether `gather()` would return any collected writes.
+    #[must_use]
+    pub fn has_pending_gather(&self) -> bool {
+        !self.writes().pending.is_empty()
+    }
+
     /// `GPUDirtyMemoryManager::Gather`: the collected writes. They stay pending until `applied`.
     #[must_use]
     pub fn gather(&self) -> Vec<(DAddr, u64)> {

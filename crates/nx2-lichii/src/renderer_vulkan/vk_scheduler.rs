@@ -1550,7 +1550,7 @@ pub struct Scheduler {
 
     last_flush: Option<Instant>,
     next_idle_gpu_check: Option<Instant>,
-    flush_pending: bool,
+    flush_pending: Arc<AtomicBool>,
     split_active: bool,
     /// `open_hoist_slot`'s slot, while `hoist` may still add to it (only the recording thread
     /// touches it: it is dropped before its chunk goes to the worker).
@@ -1625,7 +1625,7 @@ impl Scheduler {
             submit_mutex,
             last_flush: None,
             next_idle_gpu_check: None,
-            flush_pending: false,
+            flush_pending: Arc::new(AtomicBool::new(false)),
             split_active: false,
             hoist_slot: None,
             hoist_pass_serial: 0,
@@ -1762,7 +1762,7 @@ impl Scheduler {
         self.allocate_new_context();
         self.submitted_serial = self.record_serial;
         self.last_flush = Some(Instant::now());
-        self.flush_pending = false;
+        self.flush_pending.store(false, Ordering::Release);
         signal_value
     }
 
@@ -1792,8 +1792,14 @@ impl Scheduler {
 
     /// Whether a deferred submission is waiting to be flushed.
     #[must_use]
-    pub const fn has_flush_pending(&self) -> bool {
-        self.flush_pending
+    pub fn has_flush_pending(&self) -> bool {
+        self.flush_pending.load(Ordering::Acquire)
+    }
+
+    /// Shared handle to the deferred-flush flag for lock-free checks from `GPUBack` and front.
+    #[must_use]
+    pub fn flush_pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flush_pending)
     }
 
     /// On the split GPU thread, a fence or a command list copy submits only if the last
@@ -1817,21 +1823,21 @@ impl Scheduler {
         if !within_window {
             return false;
         }
-        self.flush_pending = true;
+        self.flush_pending.store(true, Ordering::Release);
         true
     }
 
     /// Submits deferred work (the split's back, from its idle hook).
     pub fn flush_deferred(&mut self, state_tracker: &mut StateTracker) {
         self.join_recorders();
-        if self.flush_pending {
+        if self.flush_pending.load(Ordering::Acquire) {
             self.flush(state_tracker);
         }
     }
 
     /// Submits deferred work only if the deferred batching window has elapsed.
     pub fn flush_deferred_if_due(&mut self, state_tracker: &mut StateTracker) {
-        if !self.flush_pending {
+        if !self.flush_pending.load(Ordering::Acquire) {
             return;
         }
         static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
@@ -1847,7 +1853,7 @@ impl Scheduler {
                 .is_none_or(|last| last.elapsed() >= Duration::from_micros(interval_us as u64));
         if due {
             self.join_recorders();
-            if self.flush_pending {
+            if self.flush_pending.load(Ordering::Acquire) {
                 self.flush(state_tracker);
             }
         }
@@ -1927,7 +1933,7 @@ impl Scheduler {
         self.allocate_new_context();
         self.submitted_serial = self.record_serial;
         self.last_flush = Some(Instant::now());
-        self.flush_pending = false;
+        self.flush_pending.store(false, Ordering::Release);
         if profile {
             G_PROFILE_FINISHES.fetch_add(1, Ordering::Relaxed);
             G_PROFILE_FINISH_NS.fetch_add(nx2_profile::now() - start, Ordering::Relaxed);

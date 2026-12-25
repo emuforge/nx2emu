@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ use nx2_mem::{PhysicalMemory, ReadBack};
 use nx2_types::{Clock, Fence, PAGE_SIZE, PAddr, Settings};
 
 use crate::buffer_cache::buffer_cache_base::{
-    Nx2ListRead, SharedListPages, try_read_list_copy_direct,
+    Nx2ListRead, SharedListPages, note_list_page_synced_direct, try_read_list_copy_direct,
+    try_read_list_page_direct,
 };
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::nx2::{
@@ -44,7 +45,7 @@ use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
 use crate::memory_manager::{MemoryManager, MemoryManagers};
-use crate::page_filter::ActivePageFilter;
+use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
 };
@@ -428,6 +429,14 @@ pub struct VulkanRenderer {
     inner: Arc<Mutex<Inner>>,
     guest: PhysicalMemory,
     device_memory: Arc<MaxwellDeviceMemoryManager>,
+    list_pages: SharedListPages,
+    master_semaphore: Weak<MasterSemaphore>,
+    pending_fences: Arc<AtomicUsize>,
+    pending_buffer_flushes: Arc<AtomicUsize>,
+    flush_pending: Arc<AtomicBool>,
+    urgent_flush: Arc<AtomicBool>,
+    image_page_filter: Arc<ActivePageFilter>,
+    query_page_filter: PageFilter,
 }
 
 impl VulkanRenderer {
@@ -470,6 +479,16 @@ impl VulkanRenderer {
             renderer.rasterizer.scheduler.worker_state().submit_watch(),
         ));
         let master = Arc::clone(renderer.rasterizer.scheduler.get_master_semaphore());
+        let list_pages = renderer.rasterizer.buffer_cache.shared_list_pages();
+        let master_weak = Arc::downgrade(&master);
+        let pending_fences = renderer.rasterizer.fence_manager.pending_count_flag();
+        let pending_buffer_flushes =
+            renderer.rasterizer.fence_manager.pending_buffer_flushes_flag();
+        let flush_pending = renderer.rasterizer.scheduler.flush_pending_flag();
+        let urgent_flush = renderer.rasterizer.urgent_flush_flag();
+        let image_page_filter =
+            Arc::clone(&renderer.rasterizer.texture_cache.gpu_modified_page_filter);
+        let query_page_filter = renderer.rasterizer.query_cache.page_filter.clone();
         let inner = Inner {
             renderer,
             managers: MemoryManagers::new(Arc::clone(&device_memory), sparse_regions),
@@ -488,6 +507,9 @@ impl VulkanRenderer {
             let wake_release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     let mut guard = lock(&inner);
+                    if guard.renderer.rasterizer.try_post_release_signaled_fences() {
+                        return;
+                    }
                     guard.renderer.rasterizer.drain_render_follower();
                     crate::fence_manager::FenceManager::flush_unsubmitted_and_release(
                         &mut guard.renderer.rasterizer,
@@ -500,7 +522,19 @@ impl VulkanRenderer {
                 .fence_manager
                 .start_release_thread(master, wake_release);
         }
-        Ok(Self { inner, guest, device_memory })
+        Ok(Self {
+            inner,
+            guest,
+            device_memory,
+            list_pages,
+            master_semaphore: master_weak,
+            pending_fences,
+            pending_buffer_flushes,
+            flush_pending,
+            urgent_flush,
+            image_page_filter,
+            query_page_filter,
+        })
     }
 
     /// The card's name with its driver.
@@ -722,6 +756,7 @@ struct CacheView {
     slots: Option<Arc<ListSlotHolds>>,
     list_pages: SharedListPages,
     master_semaphore: Weak<MasterSemaphore>,
+    urgent_flush: Arc<AtomicBool>,
 }
 
 impl View for CacheView {
@@ -735,6 +770,24 @@ impl View for CacheView {
 
     fn list_page_writes(&self, page: DAddr) -> u64 {
         nx2_command_list_page_writes(page).load(Ordering::Acquire)
+    }
+
+    fn mark_command_list_page(&self, addr: DAddr) {
+        nx2_mark_command_list_page(addr);
+    }
+
+    fn gpu_tick_status(&self, tick: u64) -> Option<(bool, bool)> {
+        let master = self.master_semaphore.upgrade()?;
+        if master.is_free(tick) {
+            return Some((true, true));
+        }
+        master.refresh();
+        let is_free = master.is_free(tick);
+        let is_submitted = tick < master.current_tick();
+        if !is_free && !is_submitted {
+            self.urgent_flush.store(true, Ordering::Release);
+        }
+        Some((is_free, is_submitted))
     }
 
     fn acquire_list_slot(&self) -> Option<u32> {
@@ -772,7 +825,9 @@ impl View for CacheView {
         past_sync: bool,
         pending_tick: Option<&mut u64>,
     ) -> Option<GpuWrittenList> {
+        nx2_mark_command_list_page(addr);
         let master_semaphore = self.master_semaphore.upgrade()?;
+        let request_flush = || self.urgent_flush.store(true, Ordering::Release);
         let read = try_read_list_copy_direct(
             &self.list_pages,
             &master_semaphore,
@@ -780,6 +835,7 @@ impl View for CacheView {
             out,
             past_sync,
             pending_tick,
+            Some(&request_flush),
         )?;
         Some(match read {
             Nx2ListRead::Copied => GpuWrittenList::Copied,
@@ -805,6 +861,7 @@ impl Renderer for VulkanRenderer {
             slots: has_slots.then(|| rasterizer.nx2_list_slot_holds()),
             list_pages: rasterizer.buffer_cache.shared_list_pages(),
             master_semaphore: Arc::downgrade(rasterizer.scheduler.get_master_semaphore()),
+            urgent_flush: rasterizer.urgent_flush_flag(),
         }))
     }
 
@@ -992,7 +1049,18 @@ impl Renderer for VulkanRenderer {
     }
 
     fn signal_fence(&mut self, func: FenceFunction) {
-        self.inner().renderer.rasterizer.signal_fence(operation(func));
+        let op = operation(func);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        match rasterizer.try_post_signal_fence(op) {
+            Ok(()) => {}
+            Err(op) => {
+                rasterizer.drain_render_follower();
+                rasterizer.note_cpu_writes();
+                rasterizer.signal_fence(op);
+                rasterizer.clear_query_sync_owed_if_empty();
+            }
+        }
     }
 
     fn sync_operation(&mut self, func: FenceFunction) {
@@ -1000,25 +1068,66 @@ impl Renderer for VulkanRenderer {
     }
 
     fn signal_sync_point(&mut self, func: FenceFunction) {
-        self.inner().renderer.rasterizer.signal_sync_point(operation(func));
+        let op = operation(func);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        match rasterizer.try_post_signal_fence(op) {
+            Ok(()) => {}
+            Err(op) => {
+                rasterizer.drain_render_follower();
+                rasterizer.note_cpu_writes();
+                rasterizer.signal_sync_point(op);
+                rasterizer.clear_query_sync_owed_if_empty();
+            }
+        }
     }
 
     fn signal_reference(&mut self) {
-        self.inner().renderer.rasterizer.signal_reference();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_signal_reference() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.signal_reference();
+        rasterizer.clear_query_sync_owed_if_empty();
     }
 
     fn release_fences(&mut self, force: bool) {
-        self.inner().renderer.rasterizer.release_fences(force);
+        if !force {
+            if self.pending_fences.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if self.pending_buffer_flushes.load(Ordering::Acquire) == 0
+                && lock(&self.inner).renderer.rasterizer.render_follower_active()
+            {
+                // SoftReleasesOnBack (Lichii `vk_rasterizer.cpp:5676`): GPUFencingThread posts
+                // ReleaseSignaledFences onto GPURender asynchronously, so GPUBack need not drain.
+                return;
+            }
+        }
+        let mut inner = self.inner();
+        let rasterizer = &mut inner.renderer.rasterizer;
+        rasterizer.release_fences(force);
+        rasterizer.clear_query_sync_owed_if_empty();
     }
 
     fn has_pending_fences(&self) -> bool {
-        let inner = lock(&self.inner);
-        inner.renderer.rasterizer.fence_manager.has_pending_fences()
-            || inner.renderer.rasterizer.scheduler.has_flush_pending()
+        self.pending_fences.load(Ordering::Acquire) != 0
+            || self.flush_pending.load(Ordering::Acquire)
     }
 
     fn kick_pending_fences(&mut self) {
-        self.inner().renderer.rasterizer.kick_pending_fences();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_kick_pending_fences() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.kick_pending_fences();
+        rasterizer.clear_query_sync_owed_if_empty();
     }
 
     fn set_split_active(&mut self, active: bool) {
@@ -1026,14 +1135,34 @@ impl Renderer for VulkanRenderer {
     }
 
     fn flush_deferred(&mut self) {
-        self.inner().renderer.rasterizer.flush_deferred();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_flush_deferred() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.flush_deferred();
     }
 
     fn flush_deferred_if_due(&mut self) {
-        self.inner().renderer.rasterizer.flush_deferred_if_due();
+        if !self.flush_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_flush_deferred_if_due() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.flush_deferred_if_due();
     }
 
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {
+        if addr == 0 || size == 0 || !self.query_page_filter.any(addr, size) {
+            return;
+        }
         self.inner().renderer.rasterizer.flush_query_results(addr, size);
     }
 
@@ -1091,12 +1220,32 @@ impl Renderer for VulkanRenderer {
         addr: DAddr,
         out: &mut [u8],
         past_sync: bool,
-        pending_tick: Option<&mut u64>,
+        mut pending_tick: Option<&mut u64>,
     ) -> GpuWrittenList {
         if !nx2_is_gpu_written(addr) {
             return GpuWrittenList::Synced;
         }
         nx2_mark_command_list_page(addr);
+        if let Some(master) = self.master_semaphore.upgrade() {
+            let request_flush = || self.urgent_flush.store(true, Ordering::Release);
+            if let Some(read) = try_read_list_copy_direct(
+                &self.list_pages,
+                &master,
+                addr,
+                out,
+                past_sync,
+                pending_tick.as_deref_mut(),
+                Some(&request_flush),
+            ) {
+                match read {
+                    Nx2ListRead::Copied => return GpuWrittenList::Copied,
+                    Nx2ListRead::Synced => return GpuWrittenList::Synced,
+                    Nx2ListRead::NeedsSync => return GpuWrittenList::NeedsSync,
+                    Nx2ListRead::Pending => return GpuWrittenList::Pending,
+                    Nx2ListRead::Unknown => {}
+                }
+            }
+        }
         self.inner().renderer.rasterizer.read_gpu_written_command_list(
             addr,
             out,
@@ -1106,15 +1255,26 @@ impl Renderer for VulkanRenderer {
     }
 
     fn gpu_written_command_list_page(&mut self, page: DAddr) -> Option<(u32, Vec<u8>)> {
-        self.inner().renderer.rasterizer.gpu_written_command_list_page(page)
+        let master = self.master_semaphore.upgrade()?;
+        try_read_list_page_direct(&self.list_pages, &master, page)
     }
 
     fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
-        self.inner().renderer.rasterizer.is_gpu_tick_done(tick)
+        let Some(master) = self.master_semaphore.upgrade() else {
+            return true;
+        };
+        if master.is_free(tick) {
+            return true;
+        }
+        if tick >= master.current_tick() {
+            self.flush_deferred();
+        }
+        master.refresh();
+        master.is_free(tick)
     }
 
     fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
-        self.inner().renderer.rasterizer.note_gpu_written_command_list_synced(page);
+        note_list_page_synced_direct(&self.list_pages, page);
     }
 
     fn flush_gpu_written_command_list_pages(&mut self, pages: &[DAddr]) {
@@ -1167,11 +1327,11 @@ impl Renderer for VulkanRenderer {
     }
 
     fn holds_queries(&mut self, addr: DAddr, size: u64) -> bool {
-        self.inner().renderer.rasterizer.holds_queries(addr, size)
+        self.query_page_filter.any(addr, size)
     }
 
     fn may_hold_images_or_reports(&mut self, addr: DAddr, size: u64) -> bool {
-        self.inner().renderer.rasterizer.may_hold_images_or_reports(addr, size)
+        self.image_page_filter.any(addr, size) || self.query_page_filter.any(addr, size)
     }
 
     /// For memory that was written by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).

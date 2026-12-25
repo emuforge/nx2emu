@@ -14,7 +14,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nx2_types::PAddr;
 
@@ -582,20 +584,62 @@ pub struct PendingReport {
 /// Command list page size (`1 << NX2_WRITTEN_PAGE_BITS`).
 pub const LIST_PAGE_SIZE: u64 = 1 << nx2::NX2_WRITTEN_PAGE_BITS;
 
-/// Thread-safe map of command-list page copies shared between `GPUBack` (`BufferCache`) and the
-/// front `graphics` thread (`CacheView::try_read_gpu_written_command_list`).
-pub(crate) type SharedListPages = Arc<Mutex<FastHashMap<DAddr, Nx2ListPage>>>;
+/// One command-list page copy captured on `GPUBack` for `GPURender` (`Nx2UnlentListCopy`,
+/// Lichii `buffer_cache_base.h:2002`).
+#[derive(Clone, Copy)]
+pub struct Nx2UnlentListCopy {
+    pub src: ash::vk::Buffer,
+    pub page: DAddr,
+    pub src_offset: u64,
+    pub page_offset: u32,
+    pub size: u32,
+    pub writes: u64,
+}
+
+/// Shared state for command-list page copies between `GPUBack` (`BufferCache`), `GPURender`
+/// (`play_unlent_list_copies`), and the front `graphics` thread (`CacheView`).
+pub(crate) struct SharedListPagesState {
+    pub(crate) pages: Mutex<FastHashMap<DAddr, Nx2ListPage>>,
+    pub(crate) cv: Condvar,
+    pub(crate) waiters: AtomicU32,
+}
+
+impl SharedListPagesState {
+    pub(crate) fn new() -> Self {
+        Self {
+            pages: Mutex::new(FastHashMap::default()),
+            cv: Condvar::new(),
+            waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn notify_waiters(&self) {
+        if self.waiters.load(Ordering::Acquire) != 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) != 0
+    }
+}
+
+/// Thread-safe handle to command-list page copies shared across `GPUBack`, `GPURender`, and front.
+pub(crate) type SharedListPages = Arc<SharedListPagesState>;
 
 /// Reads a completed command-list page copy directly on the front thread without waking `GPUBack`,
 /// matching Lichii `BufferCache::Nx2ReadListCopy`. Returns `None` only when a non-pending read
 /// must wait on `Scheduler` for an unsubmitted/in-flight copy.
 pub(crate) fn try_read_list_copy_direct(
-    pages: &SharedListPages,
+    state: &SharedListPages,
     master_semaphore: &MasterSemaphore,
     device_addr: DAddr,
     out: &mut [u8],
     past_sync: bool,
     pending_tick: Option<&mut u64>,
+    request_flush: Option<&dyn Fn()>,
 ) -> Option<Nx2ListRead> {
     let page = device_addr & !(LIST_PAGE_SIZE - 1);
     let offset = device_addr - page;
@@ -603,7 +647,42 @@ pub(crate) fn try_read_list_copy_direct(
     if end > LIST_PAGE_SIZE {
         return Some(Nx2ListRead::Unknown);
     }
-    let map = pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut map = state.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // If an unlent dispatch on GPUBack already queued a list copy for the latest write on
+    // GPURender (`pending_writes == writes`), wait briefly for GPURender to record the copy
+    // and publish `copy_tick` instead of falsely returning `Unknown` and draining the GPU.
+    let needs_render_publish = map.get(&page).is_some_and(|entry| {
+        entry.synced_writes != entry.writes
+            && entry.copy_writes != entry.writes
+            && entry.pending_writes == entry.writes
+    });
+    if needs_render_publish {
+        struct WaiterGuard<'a>(&'a AtomicU32);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        state.waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = WaiterGuard(&state.waiters);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while map.get(&page).is_some_and(|entry| {
+            entry.synced_writes != entry.writes
+                && entry.copy_writes != entry.writes
+                && entry.pending_writes == entry.writes
+        }) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(2));
+            let (guard, _) = state
+                .cv
+                .wait_timeout(map, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map = guard;
+        }
+    }
     let Some(entry) = map.get(&page) else {
         return Some(Nx2ListRead::Unknown);
     };
@@ -626,17 +705,55 @@ pub(crate) fn try_read_list_copy_direct(
         return Some(Nx2ListRead::Unknown);
     };
     if !master_semaphore.is_free(entry.copy_tick) {
-        if let Some(pending_tick) = pending_tick {
-            *pending_tick = entry.copy_tick;
-            return Some(Nx2ListRead::Pending);
-        }
         master_semaphore.refresh();
         if !master_semaphore.is_free(entry.copy_tick) {
+            if entry.copy_tick >= master_semaphore.current_tick()
+                && let Some(flush) = request_flush
+            {
+                flush();
+            }
+            if let Some(pending_tick) = pending_tick {
+                *pending_tick = entry.copy_tick;
+                return Some(Nx2ListRead::Pending);
+            }
             return None;
         }
     }
     out.copy_from_slice(&copy.mapped_span()[offset as usize..end as usize]);
     Some(Nx2ListRead::Copied)
+}
+
+/// Reads the current completed copy of a whole command-list page without locking the rasterizer.
+pub(crate) fn try_read_list_page_direct(
+    state: &SharedListPages,
+    master_semaphore: &MasterSemaphore,
+    page: DAddr,
+) -> Option<(u32, Vec<u8>)> {
+    let map = state.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.get(&page)?;
+    let copy = entry.copy.as_ref()?;
+    if entry.copy_writes != entry.writes || entry.synced_writes == entry.writes {
+        return None;
+    }
+    if !master_semaphore.is_free(entry.copy_tick) {
+        master_semaphore.refresh();
+        if !master_semaphore.is_free(entry.copy_tick) {
+            return None;
+        }
+    }
+    let part = entry.copy_begin as usize..entry.copy_end as usize;
+    Some((entry.copy_begin, copy.mapped_span()[part].to_vec()))
+}
+
+/// Marks a command-list page as synced in the shared map without locking the rasterizer.
+pub(crate) fn note_list_page_synced_direct(state: &SharedListPages, page: DAddr) {
+    {
+        let mut map = state.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(page).or_default();
+        entry.synced_writes = entry.writes;
+        nx2::nx2_set_command_list_page_synced(page, true);
+    }
+    state.notify_waiters();
 }
 
 impl BufferCache {
@@ -651,6 +768,8 @@ impl BufferCache {
 pub struct Nx2ListPage {
     /// GPU writes noted to the page
     pub writes: u64,
+    /// `writes` for which an unlent dispatch already queued a copy on `GPURender`
+    pub pending_writes: u64,
     /// `writes` when the copy was made: the copy is current while equal
     pub copy_writes: u64,
     /// GPU tick that completes the copy
@@ -673,6 +792,7 @@ impl Default for Nx2ListPage {
     fn default() -> Self {
         Self {
             writes: 0,
+            pending_writes: 0,
             copy_writes: 0,
             copy_tick: 0,
             synced_writes: !0,
@@ -1864,7 +1984,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         page_table: vec![BufferId::default(); PAGE_TABLE_SIZE].into_boxed_slice(),
         shader_read_pages: FastPageBitmap::new(),
         tmp_buffer: ScratchBuffer::new(0),
-        nx2_list_pages: Arc::new(Mutex::new(FastHashMap::default())),
+        nx2_list_pages: Arc::new(SharedListPagesState::new()),
         nx2_retired_list_copies: Vec::new(),
         nx2_list_copy_requests: Vec::new(),
         nx2_collect_list_copies: false,

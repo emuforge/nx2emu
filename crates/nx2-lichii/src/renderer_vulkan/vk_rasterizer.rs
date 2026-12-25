@@ -32,7 +32,7 @@ use nx2_gpu::{EngineState, SparseRegions};
 use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::buffer_cache::buffer_cache_base::BufferCache;
 use crate::buffer_cache::buffer_cache_base::{
-    Nx2ListRead, ObtainBufferOperation, ObtainBufferSynchronize,
+    Nx2ListRead, Nx2UnlentListCopy, ObtainBufferOperation, ObtainBufferSynchronize, SharedListPages,
 };
 use crate::buffer_cache::compute_write_grid::ComputeLaunch;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
@@ -1450,6 +1450,12 @@ pub struct RasterizerVulkan {
     /// 3rd GPU thread (`GPURender`) disjoint resources and SPSC follower host.
     unlend_capture: GuestDescriptorQueue,
     render_uniforms: Option<RenderUniformResolver>,
+    render_list_pages: SharedListPages,
+    render_retired_list_copies: Vec<(u64, StagingBufferRef)>,
+    render_flush_flags: Flags,
+    urgent_flush_requested: Arc<AtomicBool>,
+    posted_fence_playing: bool,
+    query_sync_owed: bool,
     active_render_view: Option<(i32, Box<Maxwell3D>)>,
     render_views: FastHashMap<i32, Box<Maxwell3D>>,
     render_kepler_dummy: Option<Box<KeplerCompute>>,
@@ -1524,6 +1530,12 @@ enum RenderPacketKind {
     Dispatch,
     FragmentBarrier,
     FlushCommands,
+    FlushDeferred,
+    FlushDeferredIfDue,
+    SignalFence,
+    SignalReference,
+    KickPendingFences,
+    ReleaseSignaledFences,
     TextureWrites,
     TickFrameRender,
     EndConditionalRendering,
@@ -1577,6 +1589,7 @@ struct UnlentDispatch {
     indirect_buffer: vk::Buffer,
     indirect_offset: vk::DeviceSize,
     written_storage_buffers: ComputeStorageWrites,
+    list_copies: Vec<Nx2UnlentListCopy>,
     half: ComputeBackHalf,
 }
 
@@ -1594,6 +1607,7 @@ impl Default for UnlentDispatch {
             indirect_buffer: vk::Buffer::null(),
             indirect_offset: 0,
             written_storage_buffers: ComputeStorageWrites::new(),
+            list_copies: Vec::new(),
             half: ComputeBackHalf::default(),
         }
     }
@@ -1611,6 +1625,7 @@ struct RenderSlot {
     clear: UnlentClear,
     dispatch: UnlentDispatch,
     texture_writes: Vec<(DAddr, u64)>,
+    fence_op: Option<Operation>,
 }
 
 struct RenderFollowerHost {
@@ -1914,6 +1929,7 @@ impl RasterizerVulkan {
         }
 
         let render_uniforms = buffer_cache_runtime.take_render_uniform_resolver();
+        let render_list_pages = buffer_cache.shared_list_pages();
         Self {
             gpu,
             device_memory,
@@ -2012,6 +2028,12 @@ impl RasterizerVulkan {
             skipped_draws_seen: HashSet::new(),
             unlend_capture,
             render_uniforms,
+            render_list_pages,
+            render_retired_list_copies: Vec::new(),
+            render_flush_flags: std::array::from_fn(|_| false),
+            urgent_flush_requested: Arc::new(AtomicBool::new(false)),
+            posted_fence_playing: false,
+            query_sync_owed: false,
             active_render_view: None,
             render_views: FastHashMap::default(),
             render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
@@ -2106,6 +2128,20 @@ impl RasterizerVulkan {
                 log_warning!("Failed to spawn GPURender thread: {error}");
             }
         }
+    }
+
+    /// Shared urgent-flush flag set by the front thread when a deferred list-copy tick is still
+    /// unsubmitted on `GPURender`.
+    #[must_use]
+    pub fn urgent_flush_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.urgent_flush_requested)
+    }
+
+    /// Whether the `"GPURender"` follower thread is currently active.
+    #[must_use]
+    #[inline]
+    pub fn render_follower_active(&self) -> bool {
+        self.render_follower.is_some()
     }
 
     /// Waits for `"GPURender"` to finish all in-flight unlent packets (fast atomic check when idle).
@@ -2377,6 +2413,63 @@ impl RasterizerVulkan {
         true
     }
 
+    /// Runs `f` on `"GPURender"` with a private `StateTracker` dirty-flag array so any
+    /// `scheduler.flush` never touches `GPUBack`'s `Maxwell3D.dirty.flags`, then propagates
+    /// invalidation flags to all cached render views if a submit occurred.
+    fn with_render_flush_flags(&mut self, f: impl FnOnce(&mut Self)) {
+        let tick_before = self.scheduler.current_tick();
+        self.render_flush_flags.fill(false);
+        // SAFETY: `self.render_flush_flags` is exclusively owned by `GPURender` while playing
+        // packets, and `_guard` restores the previous pointer before returning.
+        let prev_flags = unsafe { self.state_tracker.swap_flags(&mut self.render_flush_flags) };
+        let _guard = SwapFlagsGuard {
+            state_tracker: std::ptr::from_mut(&mut self.state_tracker),
+            prev: prev_flags,
+        };
+        f(self);
+        drop(_guard);
+        if self.scheduler.current_tick() != tick_before {
+            if let Some((_, view)) = &mut self.active_render_view {
+                for (dst, &src) in view.dirty.flags.iter_mut().zip(&self.render_flush_flags) {
+                    *dst |= src;
+                }
+            }
+            for view in self.render_views.values_mut() {
+                for (dst, &src) in view.dirty.flags.iter_mut().zip(&self.render_flush_flags) {
+                    *dst |= src;
+                }
+            }
+        }
+    }
+
+    fn flush_deferred_on_render(&mut self) {
+        if !self.scheduler.has_flush_pending() {
+            return;
+        }
+        self.with_render_flush_flags(|this| {
+            this.scheduler.flush_deferred(&mut this.state_tracker);
+        });
+    }
+
+    fn flush_deferred_if_due_on_render(&mut self) {
+        if !self.scheduler.has_flush_pending() {
+            return;
+        }
+        self.with_render_flush_flags(|this| {
+            this.scheduler.flush_deferred_if_due(&mut this.state_tracker);
+        });
+    }
+
+    fn run_posted_fence_on_render(&mut self, f: impl FnOnce(&mut Self)) {
+        self.with_render_flush_flags(|this| {
+            this.posted_fence_playing = true;
+            this.fence_manager.skip_buffer_half = true;
+            f(this);
+            this.fence_manager.skip_buffer_half = false;
+            this.posted_fence_playing = false;
+        });
+    }
+
     /// Dispatches one unlent packet on the `"GPURender"` thread.
     fn play_render_slot(&mut self, slot: &mut RenderSlot) {
         match slot.kind {
@@ -2386,6 +2479,32 @@ impl RasterizerVulkan {
             RenderPacketKind::Dispatch => self.play_unlent_dispatch(&mut slot.dispatch),
             RenderPacketKind::FragmentBarrier => self.scheduler.defer_fragment_barrier(),
             RenderPacketKind::FlushCommands => self.play_unlent_flush_commands(slot.channel_id),
+            RenderPacketKind::FlushDeferred => self.flush_deferred_on_render(),
+            RenderPacketKind::FlushDeferredIfDue => self.flush_deferred_if_due_on_render(),
+            RenderPacketKind::SignalFence => {
+                if let Some(op) = slot.fence_op.take() {
+                    self.run_posted_fence_on_render(|this| {
+                        nx2_fast_draw::note_sync();
+                        crate::fence_manager::FenceManager::signal_fence(this, op);
+                    });
+                }
+            }
+            RenderPacketKind::SignalReference => {
+                self.run_posted_fence_on_render(|this| {
+                    nx2_fast_draw::note_sync();
+                    crate::fence_manager::FenceManager::signal_reference(this);
+                });
+            }
+            RenderPacketKind::KickPendingFences => {
+                self.run_posted_fence_on_render(|this| {
+                    crate::fence_manager::FenceManager::kick_pending_fences(this);
+                });
+            }
+            RenderPacketKind::ReleaseSignaledFences => {
+                self.run_posted_fence_on_render(|this| {
+                    crate::fence_manager::FenceManager::flush_unsubmitted_and_release(this);
+                });
+            }
             RenderPacketKind::TextureWrites => {
                 for &(addr, size) in &slot.texture_writes {
                     textures_render!(self, write_memory(addr, size));
@@ -2397,6 +2516,134 @@ impl RasterizerVulkan {
             }
         }
         slot.kind = RenderPacketKind::Empty;
+        if self.urgent_flush_requested.swap(false, Ordering::AcqRel) {
+            self.flush_deferred_on_render();
+        }
+    }
+
+    /// Posts `flush_deferred` to `"GPURender"` without draining when the follower is active.
+    pub fn try_post_flush_deferred(&mut self) -> bool {
+        if self.render_follower.is_none() {
+            return false;
+        }
+        if !self.scheduler.has_flush_pending()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
+            return true;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::FlushDeferred;
+        });
+        true
+    }
+
+    /// Posts `flush_deferred_if_due` to `"GPURender"` without draining when the follower is active.
+    pub fn try_post_flush_deferred_if_due(&mut self) -> bool {
+        if self.render_follower.is_none() {
+            return false;
+        }
+        if !self.scheduler.has_flush_pending() {
+            return true;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::FlushDeferredIfDue;
+        });
+        true
+    }
+
+    /// Whether a fence op can be posted asynchronously to `"GPURender"` without draining
+    /// (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1979-2009`).
+    fn fence_postable(&mut self) -> bool {
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || crate::fence_manager::delay_by_setting()
+            || self.query_sync_owed
+            || self.buffer_cache.has_uncommitted_flushes()
+            || self.fence_manager.has_pending_buffer_flushes()
+        {
+            return false;
+        }
+        if !self.note_cpu_writes_unlent() || self.gpu.has_pending_gather() {
+            return false;
+        }
+        true
+    }
+
+    /// Posts `signal_fence` / `signal_sync_point` onto `"GPURender"` when `fence_postable()`.
+    pub fn try_post_signal_fence(&mut self, func: Operation) -> Result<(), Operation> {
+        if !self.fence_postable() {
+            return Err(func);
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        let mut func = Some(func);
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::SignalFence;
+            slot.fence_op = func.take();
+        });
+        Ok(())
+    }
+
+    /// Posts `signal_reference` onto `"GPURender"` when `fence_postable()`.
+    pub fn try_post_signal_reference(&mut self) -> bool {
+        if !self.fence_postable() {
+            return false;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::SignalReference;
+        });
+        true
+    }
+
+    /// Posts `kick_pending_fences` onto `"GPURender"` when `fence_postable()`.
+    pub fn try_post_kick_pending_fences(&mut self) -> bool {
+        if !self.fence_postable() {
+            return false;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::KickPendingFences;
+        });
+        true
+    }
+
+    /// Posts `flush_unsubmitted_and_release` onto `"GPURender"` (called by `GPUFencingThread`)
+    /// without draining `GPURender` whenever no queued fence carries `BUFFER_FLUSHES`.
+    pub fn try_post_release_signaled_fences(&mut self) -> bool {
+        if self.render_follower.is_none() || self.fence_manager.has_pending_buffer_flushes() {
+            return false;
+        }
+        if !self.fence_manager.has_pending_fences() && !self.scheduler.has_flush_pending() {
+            return true;
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::ReleaseSignaledFences;
+        });
+        true
+    }
+
+    /// Clears `query_sync_owed` after a lent fence drains pending query cache work.
+    pub fn clear_query_sync_owed_if_empty(&mut self) {
+        if self.query_sync_owed
+            && !self.query_cache.has_pending_fence_work(&mut self.query_cache_runtime)
+        {
+            self.query_sync_owed = false;
+        }
     }
 
     /// Posts `fragment_barrier` to `"GPURender"` when the follower is active.
@@ -3172,7 +3419,6 @@ impl RasterizerVulkan {
             || render_trace::enabled()
             || draw_reuse_probe_enabled()
             || crate::query_cache::frame_trace::enabled()
-            || self.buffer_cache.nx2_has_list_copy_requests()
             || self.buffer_cache.has_early_downloads()
             || !self.note_cpu_writes_unlent()
             || !self.try_unlend_flush_caching(channel)
@@ -3254,6 +3500,7 @@ impl RasterizerVulkan {
                     compute_pass_descriptor_queue: None,
                     descriptor_pool: None,
                 };
+                buffer_cache.nx2_collect_list_copies(true);
                 back_spec.configure_back(
                     channel.kepler_compute,
                     channel.gpu_memory,
@@ -3275,8 +3522,7 @@ impl RasterizerVulkan {
                     },
                 );
                 if let Some(slot) = list_slot {
-                    let (buffer, offset) =
-                        buffer_cache_runtime.nx2_slots().dispatch_arguments(slot);
+                    let (buffer, offset) = back_runtime.this.nx2_slots().dispatch_arguments(slot);
                     dispatch.indirect_buffer = buffer;
                     dispatch.indirect_offset = offset;
                 } else if let Some(addr) = indirect_address {
@@ -3289,6 +3535,8 @@ impl RasterizerVulkan {
                     dispatch.indirect_buffer = buffer_cache.get_buffer(buffer).handle();
                     dispatch.indirect_offset = u64::from(offset);
                 }
+                buffer_cache
+                    .nx2_take_unlent_list_copies(&mut back_runtime, &mut dispatch.list_copies);
             }
             let (commands, stamp) = buffer_cache_runtime.arena().close_collect();
             dispatch.half.commands = commands;
@@ -3420,9 +3668,122 @@ impl RasterizerVulkan {
             if prepared_storage {
                 self.scheduler.invalidate_state(&mut self.state_tracker);
             }
+            if !dispatch.list_copies.is_empty() {
+                self.play_unlent_list_copies(&dispatch.list_copies);
+            }
         }
         drop(_guard);
         self.put_render_view(dispatch.channel_id, view);
+    }
+
+    /// `BufferCache::Nx2PlayUnlentListCopies` + `BufferCacheRuntime::RecordListPageCopiesDirect`
+    /// (Lichii `buffer_cache.h:5015-5080`, `vk_buffer_cache.cpp:1290-1325`): runs on `"GPURender"`
+    /// directly after an unlent compute dispatch, touching only `staging_pool`, `scheduler`, and
+    /// the mutex-guarded `render_list_pages` (never `buffer_cache`).
+    fn play_unlent_list_copies(&mut self, requests: &[Nx2UnlentListCopy]) {
+        const LIST_PAGE_SIZE: usize = 1 << crate::buffer_cache::nx2::NX2_WRITTEN_PAGE_BITS;
+        if requests.is_empty() {
+            return;
+        }
+        let tick = self.scheduler.current_tick();
+        let mut batch: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> =
+            Vec::with_capacity(requests.len());
+        for req in requests {
+            let open_copy = {
+                let map = self
+                    .render_list_pages
+                    .pages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.get(&req.page)
+                    .filter(|state| state.copy_tick == tick)
+                    .and_then(|state| state.copy.clone())
+            };
+            let reuses = open_copy.is_some();
+            let staging = open_copy.unwrap_or_else(|| {
+                self.staging_pool.request_direct(
+                    &self.memory_allocator,
+                    LIST_PAGE_SIZE,
+                    MemoryUsage::Download,
+                    true,
+                )
+            });
+            if staging.buffer != vk::Buffer::null() {
+                batch.push((
+                    req.src,
+                    staging.buffer,
+                    vk::BufferCopy {
+                        src_offset: req.src_offset,
+                        dst_offset: staging.offset + u64::from(req.page_offset),
+                        size: u64::from(req.size),
+                    },
+                ));
+            }
+            let mut map = self
+                .render_list_pages
+                .pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.entry(req.page).or_default();
+            if let Some(old) = entry.copy.replace(staging)
+                && !reuses
+            {
+                self.render_retired_list_copies.push((entry.copy_tick, old));
+            }
+            entry.copy_writes = req.writes;
+            entry.copy_tick = tick;
+            entry.copy_begin = req.page_offset;
+            entry.copy_end = req.page_offset + req.size;
+        }
+        let recorded = !batch.is_empty();
+        if recorded {
+            let count = batch.len() as u64;
+            self.scheduler.request_outside_render_pass_operation_context();
+            self.scheduler.record(move |cmdbuf| {
+                let pre_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                let post_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::MEMORY_READ
+                            | vk::AccessFlags::MEMORY_WRITE
+                            | vk::AccessFlags::HOST_READ,
+                    );
+                cmdbuf.pipeline_barrier_memory(
+                    PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &pre_barrier,
+                );
+                for &(src, dst, region) in &batch {
+                    cmdbuf.copy_buffer(src, dst, &[region]);
+                }
+                cmdbuf.pipeline_barrier_memory(
+                    vk::PipelineStageFlags::TRANSFER,
+                    PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER | vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &post_barrier,
+                );
+            });
+            Scheduler::count_copy(count);
+        }
+        self.render_retired_list_copies.retain_mut(|(retired_tick, staging)| {
+            if !self.scheduler.is_free(*retired_tick) {
+                return true;
+            }
+            self.staging_pool.free_deferred(staging);
+            false
+        });
+        if recorded {
+            let has_waiters = self.render_list_pages.has_waiters();
+            if has_waiters || !self.scheduler.defer_flush() {
+                self.scheduler.flush(&mut self.state_tracker);
+            }
+            self.render_list_pages.notify_waiters();
+        }
     }
 
     /// The query cache, its runtime and what both reach, apart from each other.
@@ -6288,6 +6649,7 @@ impl RasterizerVulkan {
     }
 
     pub fn reset_counter(&mut self, maxwell3d: &Maxwell3D, query_type: QueryType) {
+        self.query_sync_owed = true;
         match query_type {
             QueryType::ZPassPixelCount64
             | QueryType::StreamingByteCount
@@ -6310,6 +6672,7 @@ impl RasterizerVulkan {
     ) {
         // Reports and semaphore releases reach guest memory the CPU may wait on.
         nx2_fast_draw::note_sync();
+        self.query_sync_owed = true;
         self.query_cache_runtime
             .segments()
             .set_transform_feedback_enabled(channel.maxwell3d.regs.transform_feedback_enabled != 0);
@@ -6872,6 +7235,9 @@ impl RasterizerVulkan {
 
     /// With `GPU::InvalidateGPUCache` and `ApplyCollectedWrites`, which it calls.
     pub fn invalidate_gpu_cache(&mut self) {
+        if self.posted_fence_playing {
+            return;
+        }
         self.note_cpu_writes();
         let writes = self.gpu.gather();
         if writes.is_empty() {

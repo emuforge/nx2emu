@@ -399,13 +399,15 @@ impl GarbageCollector {
         {
             return None;
         }
+        if !self.aggressive_mode
+            && !self.evict_old_costly
+            && (image.flags & ImageFlagBits::CostlyLoad).any()
+        {
+            return None;
+        }
         let must_download = TextureCache::is_downloadable(runtime, image)
             && (image.flags & ImageFlagBits::BadOverlap).none();
-        if (!self.aggressive_mode
-            && !self.evict_old_costly
-            && (image.flags & ImageFlagBits::CostlyLoad).any())
-            || (!self.high_priority_mode && must_download)
-        {
+        if !self.high_priority_mode && must_download {
             return None;
         }
         Some(must_download)
@@ -803,6 +805,7 @@ impl TextureCache {
             gpu_modified_page_filter: Arc::new(ActivePageFilter::new()),
             gpu_modified_page_counts: Default::default(),
             gpu_modified_ranges: Default::default(),
+            bad_overlap_ids: Default::default(),
             gc_deletes: 0,
             gc_costly_deletes: 0,
             gc_download_deletes: 0,
@@ -970,10 +973,19 @@ impl TextureCache {
         } else {
             pass.mode_age
         };
-        if pass.ticks_to_destroy > bad_overlap_age {
-            pass.evict_bad_overlaps = true;
-            pass.collect(self, runtime, bad_overlap_age);
-            pass.evict_bad_overlaps = false;
+        if pass.ticks_to_destroy > bad_overlap_age && !self.bad_overlap_ids.is_empty() {
+            self.bad_overlap_ids.retain(|&id, _| {
+                self.slot_images.contains(id) && {
+                    let img = &self.slot_images[id];
+                    (img.flags & ImageFlagBits::Registered).any()
+                        && (img.flags & ImageFlagBits::BadOverlap).any()
+                }
+            });
+            if !self.bad_overlap_ids.is_empty() {
+                pass.evict_bad_overlaps = true;
+                pass.collect(self, runtime, bad_overlap_age);
+                pass.evict_bad_overlaps = false;
+            }
         }
         const OLD_AGE: u64 = 1800;
         if pass.high_priority_mode && self.frame_tick > OLD_AGE {
@@ -984,6 +996,8 @@ impl TextureCache {
         // Retain regular live textures longer while device memory sits comfortably below the
         // expected threshold so turning the camera does not evict and re-upload active scene textures.
         // Transient BadOverlap render targets are still collected above at mode_age.
+        // Under comfortable VRAM headroom (age >= 900 frames / 15 s), scan every 8 frames so we
+        // do not re-walk thousands of retained CostlyLoad/GpuModified textures every 16 ms frame.
         if !out_of_memory
             && !at_critical
             && !pass.high_priority_mode
@@ -991,8 +1005,10 @@ impl TextureCache {
             && self.expected_memory != 0
             && self.total_used_memory < (self.expected_memory * 3) / 4
         {
-            let age = pass.ticks_to_destroy.max(900);
-            pass.collect(self, runtime, age);
+            if (self.frame_tick & 7) == 0 {
+                let age = pass.ticks_to_destroy.max(900);
+                pass.collect(self, runtime, age);
+            }
         } else {
             pass.collect(self, runtime, 0);
         }
@@ -6600,20 +6616,29 @@ impl TextureCache {
             new_image.flags |= ImageFlagBits::Alias;
         }
         for aliased_id in std::mem::take(&mut self.join_bad_overlap_ids) {
-            let (new_image, aliased) = self.slot_images.get_two_mut(new_image_id, aliased_id);
-            aliased.overlapping_images.push(new_image_id);
-            new_image.overlapping_images.push(aliased_id);
-            if aliased.info.resources.levels == 1
-                && aliased.info.block.depth == 0
-                && aliased.overlapping_images.len() > 1
-            {
-                aliased.flags |= ImageFlagBits::BadOverlap;
+            let (mark_aliased, mark_new) = {
+                let (new_image, aliased) = self.slot_images.get_two_mut(new_image_id, aliased_id);
+                aliased.overlapping_images.push(new_image_id);
+                new_image.overlapping_images.push(aliased_id);
+                let mark_aliased = aliased.info.resources.levels == 1
+                    && aliased.info.block.depth == 0
+                    && aliased.overlapping_images.len() > 1;
+                if mark_aliased {
+                    aliased.flags |= ImageFlagBits::BadOverlap;
+                }
+                let mark_new = new_image.info.resources.levels == 1
+                    && new_image.info.block.depth == 0
+                    && new_image.overlapping_images.len() > 1;
+                if mark_new {
+                    new_image.flags |= ImageFlagBits::BadOverlap;
+                }
+                (mark_aliased, mark_new)
+            };
+            if mark_aliased {
+                self.bad_overlap_ids.insert(aliased_id, ());
             }
-            if new_image.info.resources.levels == 1
-                && new_image.info.block.depth == 0
-                && new_image.overlapping_images.len() > 1
-            {
-                new_image.flags |= ImageFlagBits::BadOverlap;
+            if mark_new {
+                self.bad_overlap_ids.insert(new_image_id, ());
             }
         }
 
@@ -8093,29 +8118,34 @@ impl TextureCache {
             return;
         }
         let image = &self.slot_images[image_id];
-        let mut ranges = Vec::new();
         if (image.flags & ImageFlagBits::Sparse).none() {
             if image.cpu_addr < !(1u64 << 40) && image.guest_size_bytes > 0 {
                 let first = image.cpu_addr >> 12;
                 let last =
                     image.cpu_addr.wrapping_add(image.guest_size_bytes).wrapping_sub(1) >> 12;
-                ranges.push((first, last));
+                self.gpu_modified_page_counts.add_range(
+                    &self.gpu_modified_page_filter,
+                    first,
+                    last,
+                );
+                self.gpu_modified_ranges.insert(image_id, ModifiedRanges::One(first, last));
             }
+            return;
+        }
+        let segs: Vec<(DAddr, usize)> = if (image.flags & ImageFlagBits::Registered).any() {
+            self.sparse_map_ranges(image_id)
         } else {
-            let segs: Vec<(DAddr, usize)> = if (image.flags & ImageFlagBits::Registered).any() {
-                self.sparse_map_ranges(image_id)
-            } else {
-                self.sparse_segments(image_id)
-                    .into_iter()
-                    .map(|(_, cpu_addr, size)| (cpu_addr, size))
-                    .collect()
-            };
-            for (cpu_addr, size) in segs {
-                if size > 0 {
-                    let first = cpu_addr >> 12;
-                    let last = cpu_addr.wrapping_add(size as u64).wrapping_sub(1) >> 12;
-                    ranges.push((first, last));
-                }
+            self.sparse_segments(image_id)
+                .into_iter()
+                .map(|(_, cpu_addr, size)| (cpu_addr, size))
+                .collect()
+        };
+        let mut ranges = Vec::with_capacity(segs.len());
+        for (cpu_addr, size) in segs {
+            if size > 0 {
+                let first = cpu_addr >> 12;
+                let last = cpu_addr.wrapping_add(size as u64).wrapping_sub(1) >> 12;
+                ranges.push((first, last));
             }
         }
         if ranges.is_empty() {
@@ -8124,7 +8154,7 @@ impl TextureCache {
         for &(first, last) in &ranges {
             self.gpu_modified_page_counts.add_range(&self.gpu_modified_page_filter, first, last);
         }
-        self.gpu_modified_ranges.insert(image_id, ranges);
+        self.gpu_modified_ranges.insert(image_id, ModifiedRanges::Many(ranges));
     }
 
     /// Release 4 KiB device page refs when an image is downloaded, invalidated, or deleted.
@@ -8132,8 +8162,23 @@ impl TextureCache {
         let Some(ranges) = self.gpu_modified_ranges.remove(&image_id) else {
             return;
         };
-        for (first, last) in ranges {
-            self.gpu_modified_page_counts.sub_range(&self.gpu_modified_page_filter, first, last);
+        match ranges {
+            ModifiedRanges::One(first, last) => {
+                self.gpu_modified_page_counts.sub_range(
+                    &self.gpu_modified_page_filter,
+                    first,
+                    last,
+                );
+            }
+            ModifiedRanges::Many(ranges) => {
+                for (first, last) in ranges {
+                    self.gpu_modified_page_counts.sub_range(
+                        &self.gpu_modified_page_filter,
+                        first,
+                        last,
+                    );
+                }
+            }
         }
     }
 

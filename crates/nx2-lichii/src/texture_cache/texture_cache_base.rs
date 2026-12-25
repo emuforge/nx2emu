@@ -929,6 +929,12 @@ pub(super) struct JoinCopy {
     pub id: ImageId,
 }
 
+/// Compact storage for GPU-modified page ranges of an image (inline for 99%+ non-sparse images).
+pub(super) enum ModifiedRanges {
+    One(u64, u64),
+    Many(Vec<(u64, u64)>),
+}
+
 pub struct TextureCache {
     // ChannelSetupCaches
     pub(super) current_channel_id: usize,
@@ -945,7 +951,10 @@ pub struct TextureCache {
     /// Device pages currently covered by a GPU-modified image (used by the split front).
     pub gpu_modified_page_filter: Arc<ActivePageFilter>,
     pub(super) gpu_modified_page_counts: ActivePageRefCounts,
-    pub(super) gpu_modified_ranges: HashMap<ImageId, Vec<(u64, u64)>>,
+    pub(super) gpu_modified_ranges: FastHashMap<ImageId, ModifiedRanges>,
+    /// Tracks images currently marked `BadOverlap` so low-pressure GC skips the full LRU scan
+    /// when no bad-overlap images exist.
+    pub(super) bad_overlap_ids: FastHashMap<ImageId, ()>,
 
     // Periodic statistics (TickFrame).
     pub(super) gc_deletes: u64,
