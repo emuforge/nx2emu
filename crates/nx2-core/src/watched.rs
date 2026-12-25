@@ -243,6 +243,12 @@ impl Renderer for Watched {
     fn is_gpu_tick_done(&mut self, tick: u64) -> bool {
         self.renderer.is_gpu_tick_done(tick)
     }
+    fn set_split_active(&mut self, active: bool) {
+        self.renderer.set_split_active(active);
+    }
+    fn flush_deferred(&mut self) {
+        self.renderer.flush_deferred();
+    }
     fn note_gpu_written_command_list_synced(&mut self, page: DAddr) {
         self.renderer.note_gpu_written_command_list_synced(page);
     }

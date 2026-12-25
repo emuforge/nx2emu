@@ -1292,8 +1292,11 @@ impl Runtime<'_> {
         self.scheduler.wait(self.state_tracker, tick);
     }
 
-    /// Waits for a submitted tick without flushing.
+    /// Waits for a submitted tick (flushing first if its submission was deferred).
     pub fn wait_submitted_tick(&mut self, tick: u64) {
+        if !self.scheduler.is_submitted(tick) {
+            self.scheduler.flush(self.state_tracker);
+        }
         let master = self.scheduler.get_master_semaphore();
         if master.is_free(tick) {
             return;

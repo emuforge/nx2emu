@@ -4258,6 +4258,9 @@ impl RasterizerVulkan {
         if self.scheduler.is_free(tick) {
             return true;
         }
+        if !self.scheduler.is_submitted(tick) {
+            self.scheduler.flush_deferred(&mut self.state_tracker);
+        }
         self.scheduler.get_master_semaphore().refresh();
         self.scheduler.is_free(tick)
     }
@@ -4799,6 +4802,14 @@ impl RasterizerVulkan {
 
     pub fn kick_pending_fences(&mut self) {
         FenceManager::kick_pending_fences(self);
+    }
+
+    pub const fn set_split_active(&mut self, active: bool) {
+        self.scheduler.set_split_active(active);
+    }
+
+    pub fn flush_deferred(&mut self) {
+        self.scheduler.flush_deferred(&mut self.state_tracker);
     }
 
     pub fn flush_query_results(&mut self, addr: DAddr, size: u64) {

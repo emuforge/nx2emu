@@ -896,11 +896,21 @@ impl Renderer for VulkanRenderer {
     }
 
     fn has_pending_fences(&self) -> bool {
-        lock(&self.inner).renderer.rasterizer.fence_manager.has_pending_fences()
+        let inner = lock(&self.inner);
+        inner.renderer.rasterizer.fence_manager.has_pending_fences()
+            || inner.renderer.rasterizer.scheduler.has_flush_pending()
     }
 
     fn kick_pending_fences(&mut self) {
         self.inner().renderer.rasterizer.kick_pending_fences();
+    }
+
+    fn set_split_active(&mut self, active: bool) {
+        self.inner().renderer.rasterizer.set_split_active(active);
+    }
+
+    fn flush_deferred(&mut self) {
+        self.inner().renderer.rasterizer.flush_deferred();
     }
 
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {

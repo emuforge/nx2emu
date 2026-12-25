@@ -67,30 +67,47 @@ pub(crate) struct BackState {
 
 impl BackState {
     pub fn new(
-        gpu: Gpu,
+        mut gpu: Gpu,
         view: Arc<dyn View>,
         pages: ListPages,
         notes: Arc<Mutex<Notes>>,
         ending: Arc<AtomicBool>,
     ) -> Self {
+        gpu.shared.renderer.set_split_active(true);
         Self { gpu, current: 0, lists: Vec::new(), pages, view, notes, ending }
     }
 
     pub fn run(mut self, mut ring: Back<Self>) {
         loop {
-            let has_waits = !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
-            let start = Instant::now();
-            let next = ring.next(has_waits.then_some(LOOK_AGAIN));
-            let time = start.elapsed();
-            if time > Duration::from_micros(2) {
-                let what = match (ring.front_sleeps(), has_waits) {
-                    (true, true) => "both sleep, and the card has work somebody waits for",
-                    (true, false) => "both sleep",
-                    (false, true) => "the front works, and the card has work somebody waits for",
-                    (false, false) => "the front works",
-                };
-                self.notes.lock().unwrap_or_else(PoisonError::into_inner).waits.add(what, time);
-            }
+            let next = match ring.try_next() {
+                Some(next) => next,
+                None => {
+                    self.gpu.shared.renderer.flush_deferred();
+                    let has_waits =
+                        !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
+                    let start = Instant::now();
+                    let next = ring.next(has_waits.then_some(LOOK_AGAIN));
+                    let time = start.elapsed();
+                    if time > Duration::from_micros(2) {
+                        let what = match (ring.front_sleeps(), has_waits) {
+                            (true, true) => {
+                                "both sleep, and the card has work somebody waits for"
+                            }
+                            (true, false) => "both sleep",
+                            (false, true) => {
+                                "the front works, and the card has work somebody waits for"
+                            }
+                            (false, false) => "the front works",
+                        };
+                        self.notes
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .waits
+                            .add(what, time);
+                    }
+                    next
+                }
+            };
             match next {
                 Next::Batch(mut batch) => {
                     self.take(&mut batch);

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1490,6 +1490,7 @@ pub struct Scheduler {
     last_flush: Option<Instant>,
     next_idle_gpu_check: Option<Instant>,
     flush_pending: bool,
+    split_active: bool,
     /// `open_hoist_slot`'s slot, while `hoist` may still add to it (only the recording thread
     /// touches it: it is dropped before its chunk goes to the worker).
     hoist_slot: Option<HoistSlot>,
@@ -1564,6 +1565,7 @@ impl Scheduler {
             last_flush: None,
             next_idle_gpu_check: None,
             flush_pending: false,
+            split_active: false,
             hoist_slot: None,
             hoist_pass_serial: 0,
             hoist_record_serial: 0,
@@ -1721,13 +1723,40 @@ impl Scheduler {
         }
     }
 
+    /// Enables or disables deferred submission batching for the split GPU back thread.
+    pub const fn set_split_active(&mut self, active: bool) {
+        self.split_active = active;
+    }
+
+    /// Whether a deferred submission is waiting to be flushed.
+    #[must_use]
+    pub const fn has_flush_pending(&self) -> bool {
+        self.flush_pending
+    }
+
     /// On the split GPU thread, a fence or a command list copy submits only if the last
-    /// submission is older than a window; otherwise it goes with the next one. True when the flush was deferred.
-    ///
-    /// Without the split none is: `GpuSplit::Active()` is false in `vk_scheduler.cpp:261`.
+    /// submission is older than a window; otherwise it goes with the next one. True when the flush
+    /// was deferred.
     pub fn defer_flush(&mut self) -> bool {
         self.join_recorders();
-        false
+        static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
+            std::env::var("EDEN_NX2_FENCE_FLUSH_US")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(500)
+        });
+        let interval_us = *INTERVAL_US;
+        if interval_us <= 0 || !self.split_active {
+            return false;
+        }
+        let within_window = self
+            .last_flush
+            .is_some_and(|last| last.elapsed() < Duration::from_micros(interval_us as u64));
+        if !within_window {
+            return false;
+        }
+        self.flush_pending = true;
+        true
     }
 
     /// Submits deferred work (the split's back, from its idle hook).

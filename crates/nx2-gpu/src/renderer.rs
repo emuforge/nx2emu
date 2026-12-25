@@ -624,6 +624,13 @@ pub trait Renderer: Send {
     fn kick_pending_fences(&mut self) {
         self.release_fences(false);
     }
+    /// Tells the renderer whether the split GPU back thread owns command submission so it may batch
+    /// fence and list-copy submissions across a short window.
+    fn set_split_active(&mut self, active: bool) {
+        let _ = active;
+    }
+    /// Submits any Vulkan work whose submission was deferred while batching on the split back thread.
+    fn flush_deferred(&mut self) {}
     /// `FlushQueryResults`: reports of the range are written to guest memory.
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {
         self.flush_region(addr, size, CacheType::QUERY_CACHE);

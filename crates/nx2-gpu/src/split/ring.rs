@@ -282,6 +282,15 @@ impl<T> Back<T> {
         self.common.front_sleeps.load(Ordering::Relaxed)
     }
 
+    /// Returns a queued batch immediately without sleeping, or `None` if the channel is empty.
+    pub fn try_next(&mut self) -> Option<Next<T>> {
+        match self.batches.try_recv() {
+            Ok(batch) => Some(Next::Batch(batch)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Next::End),
+        }
+    }
+
     /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
     pub fn next(&mut self, wait: Option<Duration>) -> Next<T> {
         if let Ok(batch) = self.batches.try_recv() {

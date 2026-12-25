@@ -790,6 +790,18 @@ impl Queue {
         }
     }
 
+    pub(crate) fn set_split_active(&mut self, active: bool) {
+        if let Some(renderer) = self.here() {
+            renderer.set_split_active(active);
+        }
+    }
+
+    pub(crate) fn flush_deferred(&mut self) {
+        if let Some(renderer) = self.here() {
+            renderer.flush_deferred();
+        }
+    }
+
     pub(crate) fn flush_commands(&mut self) {
         passed_on!(self, renderer => renderer.flush_commands(), thread => {
             thread.push(Command::Submit);
