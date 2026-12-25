@@ -2812,8 +2812,11 @@ impl BufferCache {
         let size = binding.size.min(shader_size);
         let bytes = u64::from(size);
         let has_host_buffer = buffer_id != NULL_BUFFER_ID;
-        let needs_bindless_pad =
-            runtime.device.is_bindless_bda_supported() && has_host_buffer && size > 0 && size < shader_size;
+        let needs_bindless_pad = runtime.device.is_bindless_bda_supported()
+            && has_host_buffer
+            && shader_size < 0x1_0000
+            && size > 0
+            && size < shader_size;
         // Native programs keep tables next to their code in a 64 KiB bank read with indirect
         // offsets. Writes to that memory can go unnoticed by the memory tracker, leaving stale host
         // contents, so upload such a bank again once per frame.
@@ -3474,6 +3477,7 @@ impl BufferCache {
             let has_host_buffer = buffer_id != NULL_BUFFER_ID;
             let needs_bindless_pad = runtime.device.is_bindless_bda_supported()
                 && has_host_buffer
+                && shader_size < 0x1_0000
                 && size > 0
                 && size < shader_size;
             let offset =

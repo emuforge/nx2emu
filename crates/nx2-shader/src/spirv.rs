@@ -288,6 +288,8 @@ struct Writer<'a> {
     bindless_image_slots: BTreeMap<u16, Id>,
     /// Read-only (`NonWritable`) buffer block struct types, keyed by `(array_op, words)`.
     read_only_blocks: HashMap<(u16, Vec<u32>), Id>,
+    /// Bitmask of constant-buffer banks that have at least one dynamically indexed load.
+    dynamic_cb_banks: u32,
 }
 
 /// What the inputs and outputs that the state decides hold.
@@ -409,6 +411,17 @@ pub fn write(
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
 ) -> Result<Translation, Error> {
+    let mut dynamic_cb_banks = 0u32;
+    for block in &program.blocks {
+        for &value in &block.instructions {
+            if let Op::LoadConstant { bank } = program.op(value)
+                && !matches!(program.op(program.arguments(value)[0]), Op::Const(_))
+                && u32::from(bank) < 32
+            {
+                dynamic_cb_banks |= 1u32 << bank;
+            }
+        }
+    }
     let writer = Writer {
         program,
         pointers,
@@ -464,6 +477,7 @@ pub fn write(
         bindless_texture_slots: BTreeMap::new(),
         bindless_image_slots: BTreeMap::new(),
         read_only_blocks: HashMap::new(),
+        dynamic_cb_banks,
     };
     writer.module()
 }
@@ -2490,7 +2504,9 @@ impl Writer<'_> {
             writer.read(at, true)
         };
         let is_by_address = self.is_by_address();
-        if (known.is_some() && end <= WHOLE && self.host.bindless_bda)
+        let is_static_only_bank =
+            u32::from(bank) < 32 && (self.dynamic_cb_banks & (1u32 << bank)) == 0;
+        if (known.is_some() && end <= WHOLE && self.host.bindless_bda && is_static_only_bank)
             || ((end < WHOLE || most < WHOLE) && !is_by_address)
         {
             return read(self, row);

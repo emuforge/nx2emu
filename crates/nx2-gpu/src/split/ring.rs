@@ -220,6 +220,22 @@ impl<T> Front<T> {
         }
         self.publish();
         let common = &self.common;
+        // Brief user-space spin before parking avoids kernel futex sleep/wake latency (~15-30 us)
+        // when the back is just microseconds behind.
+        let spin_deadline = std::time::Instant::now() + Duration::from_micros(30);
+        loop {
+            for _ in 0..16 {
+                if common.consumed.load(Ordering::Acquire) >= position
+                    || common.is_gone.load(Ordering::Acquire)
+                {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            if std::time::Instant::now() >= spin_deadline {
+                break;
+            }
+        }
         let mut guard = common.lock.lock().unwrap_or_else(PoisonError::into_inner);
         common.target.store(position, Ordering::SeqCst);
         while common.consumed.load(Ordering::SeqCst) < position
@@ -297,8 +313,37 @@ impl<T> Back<T> {
             return Next::Batch(batch);
         }
         self.common.is_idle.store(true, Ordering::Relaxed);
+        // Spin briefly before parking in the kernel: when the front is actively producing batches,
+        // a 30 us spin avoids hundreds of thousands of futex sleep/wake syscalls per minute.
+        let spin_budget = match wait {
+            Some(limit) => limit.min(Duration::from_micros(30)),
+            None => Duration::from_micros(30),
+        };
+        let spin_start = std::time::Instant::now();
+        let spin_deadline = spin_start + spin_budget;
+        loop {
+            for _ in 0..16 {
+                match self.batches.try_recv() {
+                    Ok(batch) => {
+                        self.common.is_idle.store(false, Ordering::Relaxed);
+                        return Next::Batch(batch);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.common.is_idle.store(false, Ordering::Relaxed);
+                        return Next::End;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+            if std::time::Instant::now() >= spin_deadline {
+                break;
+            }
+        }
         let batch = match wait {
-            Some(time) => self.batches.recv_timeout(time),
+            Some(time) => match time.checked_sub(spin_start.elapsed()) {
+                Some(remaining) if !remaining.is_zero() => self.batches.recv_timeout(remaining),
+                _ => Err(RecvTimeoutError::Timeout),
+            },
             None => self.batches.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         self.common.is_idle.store(false, Ordering::Relaxed);
