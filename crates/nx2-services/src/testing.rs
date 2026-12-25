@@ -72,7 +72,7 @@ pub struct FakeKernel {
 
 impl FakeKernel {
     pub fn new() -> Self {
-        let physical = PhysicalMemory::new(1 << 20);
+        let physical = PhysicalMemory::new(32 << 20);
         let space = AddressSpace::new(physical, 39);
         let permission = Permission { read: true, write: true, execute: false };
         space.map(VAddr(AT), PAddr(0), 0x8000, permission).expect("the range is free");

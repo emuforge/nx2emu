@@ -26,6 +26,7 @@ mod channel;
 mod control;
 mod display;
 mod ectx;
+mod font_merge;
 mod framework;
 mod friends;
 mod fsp;
