@@ -7,6 +7,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, VAddr};
 use crate::page_filter::{ActivePageFilter, PageFilter};
@@ -60,6 +62,110 @@ impl Default for PendingPage {
     }
 }
 
+#[derive(Default)]
+struct PendingReportsState {
+    pending_reports: HashMap<DAddr, u32>,
+    pending_pages: HashMap<DAddr, PendingPage>,
+}
+
+/// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
+/// Lichii `query_cache_base.h:141-225`). An atomic total count makes the common empty case
+/// lock-free on `Front` and `GPUBack`.
+#[derive(Default)]
+pub struct PendingReports {
+    pending_total: AtomicUsize,
+    state: Mutex<PendingReportsState>,
+}
+
+impl PendingReports {
+    /// The pages and slots of 16 bytes that a report at `addr` reaches.
+    fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
+        let slot =
+            |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
+        let (first, second) = (slot(addr), slot(addr + 15));
+        [Some(first), (first != second).then_some(second)]
+    }
+
+    pub fn note_pending_report(&self, addr: DAddr) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = state.pending_reports.entry(addr).or_default();
+        *count += 1;
+        if *count == 1 {
+            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
+                let entry = state.pending_pages.entry(page).or_default();
+                entry.slot_counts[slot] += 1;
+                if entry.slot_counts[slot] == 1 {
+                    entry.mask[slot >> 6] |= 1 << (slot & 63);
+                }
+                entry.page_count += 1;
+            }
+            self.pending_total.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn note_report_landed(&self, addr: DAddr) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(count) = state.pending_reports.get_mut(&addr) else { return false };
+        *count -= 1;
+        if *count == 0 {
+            state.pending_reports.remove(&addr);
+            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
+                let Some(entry) = state.pending_pages.get_mut(&page) else { continue };
+                entry.slot_counts[slot] -= 1;
+                if entry.slot_counts[slot] == 0 {
+                    entry.mask[slot >> 6] &= !(1 << (slot & 63));
+                }
+                entry.page_count -= 1;
+                if entry.page_count == 0 {
+                    state.pending_pages.remove(&page);
+                }
+            }
+            self.pending_total.fetch_sub(1, Ordering::Release);
+        }
+        true
+    }
+
+    /// Any thread: whether a report whose value (and timestamp, 16 bytes) reaches into `[addr, addr + size)`
+    /// is still to land.
+    #[must_use]
+    pub fn has_pending_reports(&self, addr: DAddr, size: u64) -> bool {
+        if size == 0 || self.pending_total.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let end = addr + size;
+        let first_page = addr >> DEVICE_PAGEBITS;
+        let last_page = (end - 1) >> DEVICE_PAGEBITS;
+        let page_overlaps = |page: DAddr, entry: &PendingPage| {
+            let lo = if page == first_page { addr & DEVICE_PAGEMASK } else { 0 };
+            let hi = if page == last_page { (end - 1) & DEVICE_PAGEMASK } else { DEVICE_PAGEMASK };
+            let first_slot = lo >> 4;
+            let last_slot = hi >> 4;
+            let (fw, lw) = ((first_slot >> 6) as usize, (last_slot >> 6) as usize);
+            (fw..=lw).any(|w| {
+                let mut m = !0u64;
+                if w == fw {
+                    m &= !0 << (first_slot & 63);
+                }
+                if w == lw {
+                    m &= !0 >> (63 - (last_slot & 63));
+                }
+                entry.mask[w] & m != 0
+            })
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.pending_pages.is_empty() {
+            return false;
+        }
+        if last_page - first_page < state.pending_pages.len() as u64 {
+            return (first_page..=last_page)
+                .any(|p| state.pending_pages.get(&p).is_some_and(|entry| page_overlaps(p, entry)));
+        }
+        state.pending_pages.iter().any(|(&page, entry)| {
+            page >= first_page && page <= last_page && page_overlaps(page, entry)
+        })
+    }
+}
+
 type ContentCache = HashMap<u64, HashMap<u32, QueryLocation>>;
 
 pub struct QueryCacheBase {
@@ -67,12 +173,12 @@ pub struct QueryCacheBase {
     pub page_filter: PageFilter,
     /// Device pages currently holding at least one live cached query report.
     pub active_page_filter: ActivePageFilter,
+    /// Reports whose writes are still in flight (checked lock-free on `GPUBack`/`Front`).
+    pub pending_reports: Arc<PendingReports>,
 
     pub(super) cached_queries: ContentCache,
     /// Report base -> timestamp. Query slots can be reused before WFI, so keep values independent of streamer-local query IDs.
     pub(super) pending_timestamps: BTreeMap<DAddr, u64>,
-    pub(super) pending_reports: HashMap<DAddr, u32>,
-    pub(super) pending_pages: HashMap<DAddr, PendingPage>,
 
     // QueryCacheBaseImpl
     /// The runtime's streamers have the ids of their query types: `runtime.get_streamer_interface(..)` stands for the array of
@@ -166,89 +272,22 @@ impl QueryCacheBase {
         false
     }
 
-    /// The pages and slots of 16 bytes that a report at `addr` reaches.
-    fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
-        let slot =
-            |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
-        let (first, second) = (slot(addr), slot(addr + 15));
-        [Some(first), (first != second).then_some(second)]
-    }
-
     /// EDEN_NX2_RENDER_QUERY_FLUSH_E: a report whose value is still to land, from before it is
     /// recorded until its operation wrote or discarded it.
-    pub fn note_pending_report(&mut self, addr: DAddr) {
-        let count = self.pending_reports.entry(addr).or_default();
-        *count += 1;
-        if *count == 1 {
-            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
-                let entry = self.pending_pages.entry(page).or_default();
-                entry.slot_counts[slot] += 1;
-                if entry.slot_counts[slot] == 1 {
-                    entry.mask[slot >> 6] |= 1 << (slot & 63);
-                }
-                entry.page_count += 1;
-            }
-        }
+    pub fn note_pending_report(&self, addr: DAddr) {
+        self.pending_reports.note_pending_report(addr);
     }
 
     /// False when no report was pending there (must not happen).
-    pub fn note_report_landed(&mut self, addr: DAddr) -> bool {
-        let Some(count) = self.pending_reports.get_mut(&addr) else { return false };
-        *count -= 1;
-        if *count == 0 {
-            self.pending_reports.remove(&addr);
-            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
-                let Some(entry) = self.pending_pages.get_mut(&page) else { continue };
-                entry.slot_counts[slot] -= 1;
-                if entry.slot_counts[slot] == 0 {
-                    entry.mask[slot >> 6] &= !(1 << (slot & 63));
-                }
-                entry.page_count -= 1;
-                if entry.page_count == 0 {
-                    self.pending_pages.remove(&page);
-                }
-            }
-        }
-        true
+    pub fn note_report_landed(&self, addr: DAddr) -> bool {
+        self.pending_reports.note_report_landed(addr)
     }
 
     /// Any thread: whether a report whose value (and timestamp, 16 bytes) reaches into the range
     /// is still to land.
     #[must_use]
     pub fn has_pending_reports(&self, addr: DAddr, size: u64) -> bool {
-        if size == 0 || self.pending_reports.is_empty() {
-            return false;
-        }
-        let end = addr + size;
-        let first_page = addr >> DEVICE_PAGEBITS;
-        let last_page = (end - 1) >> DEVICE_PAGEBITS;
-        let page_overlaps = |page: DAddr, entry: &PendingPage| {
-            let lo = if page == first_page { addr & DEVICE_PAGEMASK } else { 0 };
-            let hi = if page == last_page { (end - 1) & DEVICE_PAGEMASK } else { DEVICE_PAGEMASK };
-            let first_slot = lo >> 4;
-            let last_slot = hi >> 4;
-            let (fw, lw) = ((first_slot >> 6) as usize, (last_slot >> 6) as usize);
-            (fw..=lw).any(|w| {
-                let mut m = !0u64;
-                if w == fw {
-                    m &= !0 << (first_slot & 63);
-                }
-                if w == lw {
-                    m &= !0 >> (63 - (last_slot & 63));
-                }
-                entry.mask[w] & m != 0
-            })
-        };
-        if self.pending_pages.is_empty() {
-            return false;
-        }
-        if last_page - first_page < self.pending_pages.len() as u64 {
-            return (first_page..=last_page)
-                .any(|p| self.pending_pages.get(&p).is_some_and(|entry| page_overlaps(p, entry)));
-        }
-        self.pending_pages.iter().any(|(&page, entry)| {
-            page >= first_page && page <= last_page && page_overlaps(page, entry)
-        })
+        self.pending_reports.has_pending_reports(addr, size)
     }
 
     /// Return true when a CPU region is modified from the GPU

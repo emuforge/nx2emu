@@ -1014,6 +1014,7 @@ pub struct PipelineCache {
     /// Single-entry cache for the active unlent graphics pipeline to skip per-draw HashMap
     /// lookups in `try_unlent_graphics_pipeline`.
     last_unlent_graphics: Option<(*mut GraphicsPipeline, Arc<GraphicsBackSpec>, u64)>,
+    last_unlent_key: Option<GraphicsPipelineCacheKey>,
     unlent_compute_by_key:
         FastHashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
@@ -1526,6 +1527,7 @@ impl PipelineCache {
             unlent_graphics_specs: FastHashMap::default(),
             unlent_graphics_caches: FastHashMap::default(),
             last_unlent_graphics: None,
+            last_unlent_key: None,
             unlent_compute_by_key: FastHashMap::default(),
             retired_compute_pipelines: VecDeque::new(),
             graphics_cache: HashMap::new(),
@@ -1940,6 +1942,14 @@ impl PipelineCache {
             self.vertex_input_lent |= self.mesh_vertex_inputs.lend(&mut self.graphics_key);
         }
         let key = self.graphics_key;
+        if self.last_unlent_key == Some(key)
+            && let Some((cached_ptr, spec, cached_frame)) = &self.last_unlent_graphics
+            && *cached_frame == frame_count
+            && spec.is_mesh_pipeline == mesh_draw
+        {
+            self.current_pipeline = Some(*cached_ptr);
+            return Some((*cached_ptr, Arc::clone(spec)));
+        }
         let (ptr, spec) = self.unlent_graphics_by_key.get(&key)?;
         if spec.is_mesh_pipeline != mesh_draw {
             return None;
@@ -1951,6 +1961,7 @@ impl PipelineCache {
             *last_used = frame_count;
         }
         self.last_unlent_graphics = Some((ptr, Arc::clone(&spec), frame_count));
+        self.last_unlent_key = Some(key);
         Some((ptr, spec))
     }
 
@@ -4003,6 +4014,7 @@ impl PipelineCache {
             if self.last_unlent_graphics.as_ref().is_some_and(|(p, _, _)| (*p as usize) == ptr_key)
             {
                 self.last_unlent_graphics = None;
+                self.last_unlent_key = None;
             }
             let hash = key.hash_value();
             if self.used_this_session.remove(&std::ptr::from_ref(&*pipeline)) {

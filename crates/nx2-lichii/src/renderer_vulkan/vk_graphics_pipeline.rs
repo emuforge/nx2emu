@@ -4553,9 +4553,11 @@ impl GraphicsPipeline {
                 if desc.count >= HANDLE_ARRAY_MIN_COUNT {
                     images.array_ranges.push((offset, desc.count));
                     images.range_in_set1.push(
-                        self.stage_separates[stage]
-                            && self.separate_set_layout != vk::DescriptorSetLayout::null()
-                            && is_separate_texture_array(desc),
+                        is_separate_texture_array(desc)
+                            && (self.shared.bindless.is_some()
+                                || (self.stage_separates[stage]
+                                    && self.separate_set_layout
+                                        != vk::DescriptorSetLayout::null())),
                     );
                 }
                 offset += desc.count;
@@ -5007,6 +5009,7 @@ impl GraphicsPipeline {
                     &mut rescaling,
                     &mut samplers_it,
                     &mut views_it,
+                    Some(&mut separate_refs),
                 );
             } else {
                 push_image_descriptors(
@@ -5522,6 +5525,7 @@ impl GraphicsPipeline {
                     &mut rescaling,
                     &mut samplers_it,
                     &mut views_it,
+                    Some(&mut separate_refs),
                 );
             } else {
                 push_image_descriptors(
@@ -5773,6 +5777,7 @@ impl GraphicsPipeline {
                         &mut rescaling,
                         &mut samplers_it,
                         &mut views_it,
+                        None,
                     );
                 } else {
                     push_image_descriptors(

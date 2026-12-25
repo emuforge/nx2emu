@@ -931,6 +931,8 @@ struct KeptBindlessArray {
     pairs: Vec<u64>,
     entries: Vec<DescriptorUpdateEntry>,
     kind: u64,
+    serial: u64,
+    last_draw: u64,
     removal_serial: u64,
     scale_epoch: u64,
     sampler_changes: u64,
@@ -943,7 +945,25 @@ struct KeptBindlessArray {
 struct KeptBindlessArrays {
     pairs: Vec<u64>,
     kept_arrays: HashMap<u64, KeptBindlessArray>,
+    kept_by_fill: HashMap<u64, (u64, u64)>,
     memo: Option<Box<BindlessSampledMemo>>,
+}
+
+#[inline]
+fn hash_u64_pairs(pairs: &[u64]) -> u64 {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u64` has no padding bytes and `pairs` is valid for `pairs.len() * 8` bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(pairs.as_ptr().cast::<u8>(), std::mem::size_of_val(pairs))
+        };
+        city_hash64(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bytes: Vec<u8> = pairs.iter().flat_map(|pair| pair.to_le_bytes()).collect();
+        city_hash64(&bytes)
+    }
 }
 
 thread_local! {
@@ -997,40 +1017,66 @@ fn push_array_bindless(
     rescaling_active: bool,
     samplers: &[SamplerId],
     views: &[ImageViewInOut],
+    mut separate: Option<&mut SeparateArrayRefs>,
 ) -> bool {
-    let KeptBindlessArrays { pairs, kept_arrays, memo } = kept_state;
+    static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
+    let KeptBindlessArrays { pairs, kept_arrays, kept_by_fill, memo } = kept_state;
     let kind = u64::from(desc.type_ as u32) << 2
         | u64::from(desc.is_depth)
         | if desc.handle_program != !0 { 2 } else { 0 };
+    let mut fill_key = 0;
+    if let Some(separate) = &mut separate
+        && let Some(key) = separate.keys.get(separate.next_key)
+    {
+        fill_key = *key;
+        separate.next_key += 1;
+    }
+    let fill_lookup = fill_key.wrapping_mul(GOLDEN) ^ kind;
     let removal_serial = texture_cache.image_view_removal_serial();
     let scale_epoch = texture_cache.scale_epoch();
     let sampler_table = texture_cache.graphics_sampler_table_key() as u64;
     let sampler_changes = texture_cache.graphics_sampler_table_changes();
-    pairs.clear();
-    pairs.extend(
-        views
-            .iter()
-            .zip(samplers)
-            .map(|(view, sampler)| u64::from(view.id.index) << 32 | u64::from(sampler.index)),
-    );
-    let bytes: Vec<u8> = pairs.iter().flat_map(|pair| pair.to_le_bytes()).collect();
-    let mut array_key = city_hash64(&bytes) ^ kind.wrapping_mul(GOLDEN);
-    while kept_arrays.get(&array_key).is_some_and(|kept| kept.kind != kind || kept.pairs != *pairs)
+    let fresh = |kept: &KeptBindlessArray| {
+        kept.valid
+            && kept.kind == kind
+            && kept.removal_serial == removal_serial
+            && kept.scale_epoch == scale_epoch
+            && kept.sampler_table == Some(sampler_table)
+            && kept.sampler_changes == sampler_changes
+    };
+    let mut array_key = 0;
+    let mut linked = false;
+    if fill_key != 0
+        && let Some((key, serial)) = kept_by_fill.get(&fill_lookup)
+        && let Some(kept) = kept_arrays.get(key)
+        && kept.serial == *serial
+        && fresh(kept)
     {
-        array_key = array_key.wrapping_add(1);
+        array_key = *key;
+        linked = true;
     }
+    if !linked {
+        pairs.clear();
+        pairs.extend(
+            views
+                .iter()
+                .zip(samplers)
+                .map(|(view, sampler)| u64::from(view.id.index) << 32 | u64::from(sampler.index)),
+        );
+        array_key = hash_u64_pairs(pairs) ^ kind.wrapping_mul(GOLDEN);
+        while kept_arrays
+            .get(&array_key)
+            .is_some_and(|kept| kept.kind != kind || kept.pairs != *pairs)
+        {
+            array_key = array_key.wrapping_add(1);
+        }
+    }
+    let draw = separate.as_ref().map_or(0, |separate| separate.draw);
     if kept_arrays.len() >= 64 && !kept_arrays.contains_key(&array_key) {
-        kept_arrays.clear();
+        kept_arrays.retain(|_, kept| draw != 0 && kept.last_draw == draw);
     }
     let kept = kept_arrays.entry(array_key).or_default();
-    let fresh = kept.valid
-        && kept.kind == kind
-        && kept.removal_serial == removal_serial
-        && kept.scale_epoch == scale_epoch
-        && kept.sampler_table == Some(sampler_table)
-        && kept.sampler_changes == sampler_changes
-        && kept.pairs == *pairs;
-    if !fresh {
+    if !linked && !(fresh(kept) && kept.pairs == *pairs) {
         let memo = memo.get_or_insert_default();
         memo.stamp = memo.stamp.wrapping_add(1);
         if memo.stamp == 0 {
@@ -1091,7 +1137,15 @@ fn push_array_bindless(
         kept.scale_epoch = texture_cache.scale_epoch();
         kept.sampler_table = Some(texture_cache.graphics_sampler_table_key() as u64);
         kept.sampler_changes = texture_cache.graphics_sampler_table_changes();
+        kept.serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         kept.valid = true;
+    }
+    kept.last_draw = draw;
+    if fill_key != 0 && !linked {
+        if kept_by_fill.len() >= 1024 {
+            kept_by_fill.clear();
+        }
+        kept_by_fill.insert(fill_lookup, (array_key, kept.serial));
     }
     guest_descriptor_queue.add_entries(&kept.entries);
     kept.rescaled
@@ -1110,6 +1164,7 @@ pub fn push_image_descriptors_bindless(
     rescaling: &mut RescalingPushConstant,
     samplers: &mut &[SamplerId],
     views: &mut &[ImageViewInOut],
+    mut separate: Option<&mut SeparateArrayRefs>,
 ) {
     let num_texture_buffers = num_descriptors(&info.texture_buffer_descriptors);
     let num_image_buffers = num_descriptors(&info.image_buffer_descriptors);
@@ -1132,6 +1187,7 @@ pub fn push_image_descriptors_bindless(
                     rescaling_active,
                     desc_samplers,
                     desc_views,
+                    separate.as_deref_mut(),
                 )
             });
             rescaling.push_texture(rescaled);
@@ -1325,8 +1381,7 @@ fn push_array(
                 .zip(samplers)
                 .map(|(view, sampler)| u64::from(view.id.index) << 32 | u64::from(sampler.index)),
         );
-        let bytes: Vec<u8> = pairs.iter().flat_map(|pair| pair.to_le_bytes()).collect();
-        array_key = city_hash64(&bytes) ^ kind.wrapping_mul(GOLDEN);
+        array_key = hash_u64_pairs(pairs) ^ kind.wrapping_mul(GOLDEN);
         while kept_arrays
             .get(&array_key)
             .is_some_and(|kept| kept.kind != kind || kept.pairs != *pairs)

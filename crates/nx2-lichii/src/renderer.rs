@@ -440,6 +440,7 @@ pub struct VulkanRenderer {
     urgent_flush: Arc<AtomicBool>,
     image_page_filter: Arc<ActivePageFilter>,
     query_page_filter: PageFilter,
+    pending_reports: Arc<crate::query_cache::query_cache_base::PendingReports>,
 }
 
 impl VulkanRenderer {
@@ -494,6 +495,7 @@ impl VulkanRenderer {
         let image_page_filter =
             Arc::clone(&renderer.rasterizer.texture_cache.gpu_modified_page_filter);
         let query_page_filter = renderer.rasterizer.query_cache.page_filter.clone();
+        let pending_reports = Arc::clone(&renderer.rasterizer.query_cache.pending_reports);
         let inner = Inner {
             renderer,
             managers: MemoryManagers::new(Arc::clone(&device_memory), sparse_regions),
@@ -560,6 +562,7 @@ impl VulkanRenderer {
             urgent_flush,
             image_page_filter,
             query_page_filter,
+            pending_reports,
         })
     }
 
@@ -1247,7 +1250,11 @@ impl Renderer for VulkanRenderer {
     }
 
     fn flush_query_results(&mut self, addr: DAddr, size: u64) {
-        if addr == 0 || size == 0 || !self.query_page_filter.any(addr, size) {
+        if addr == 0
+            || size == 0
+            || !self.query_page_filter.any(addr, size)
+            || !self.pending_reports.has_pending_reports(addr, size)
+        {
             return;
         }
         self.inner().renderer.rasterizer.flush_query_results(addr, size);
@@ -1259,19 +1266,53 @@ impl Renderer for VulkanRenderer {
 
     /// For memory that is read by its place, to which other device addresses can lead (`ApplyOpOnPAddr`).
     fn flush(&mut self, at: PAddr, size: u64) {
-        let rasterizer = &mut self.inner().renderer.rasterizer;
-        rasterizer.flush_region(at.0, size, CacheType::ALL);
-        for (address, size) in rasterizer.device_memory.ranges().device_ranges_of(at, size) {
-            rasterizer.flush_region(address, size, CacheType::ALL);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        let extra = rasterizer.device_memory.ranges().device_ranges_of(at, size);
+        let mut drained = false;
+        let mut flush_one = |rasterizer: &mut RasterizerVulkan, addr: DAddr, len: u64| {
+            if !drained && rasterizer.try_flush_region_unlent(addr, len, CacheType::ALL) {
+                return;
+            }
+            if !drained {
+                rasterizer.drain_render_follower();
+                rasterizer.note_cpu_writes();
+                drained = true;
+            }
+            rasterizer.flush_region(addr, len, CacheType::ALL);
+        };
+        flush_one(rasterizer, at.0, size);
+        for (address, len) in extra {
+            flush_one(rasterizer, address, len);
         }
     }
 
     fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
-        self.inner().renderer.rasterizer.flush_region(addr, size, which);
+        if addr == 0 || size == 0 {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_flush_region_unlent(addr, size, which) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.flush_region(addr, size, which);
     }
 
     fn flush_region_for_read(&mut self, addr: DAddr, size: u64) {
-        self.inner().renderer.rasterizer.flush_region_for_read(addr, size);
+        if addr == 0 || size == 0 {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_flush_region_unlent(addr, size, CacheType::ALL) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.flush_region_for_read(addr, size);
     }
 
     fn finish_read(&mut self, addr: DAddr, size: u64) {
@@ -1397,7 +1438,14 @@ impl Renderer for VulkanRenderer {
     }
 
     fn must_flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
-        self.inner().renderer.rasterizer.must_flush_region(addr, size, which)
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if let Some(result) = rasterizer.try_must_flush_region_unlent(addr, size, which) {
+            return result;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.must_flush_region(addr, size, which)
     }
 
     fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {
@@ -1410,6 +1458,13 @@ impl Renderer for VulkanRenderer {
     }
 
     fn has_pending_queries(&mut self, addr: DAddr, size: u64) -> bool {
+        if addr == 0
+            || size == 0
+            || !self.query_page_filter.any(addr, size)
+            || !self.pending_reports.has_pending_reports(addr, size)
+        {
+            return false;
+        }
         self.inner().renderer.rasterizer.has_pending_queries(addr, size)
     }
 

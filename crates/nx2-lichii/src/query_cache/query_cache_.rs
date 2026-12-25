@@ -246,10 +246,9 @@ impl QueryCacheBase {
         Self {
             page_filter: Default::default(),
             active_page_filter: Default::default(),
+            pending_reports: Default::default(),
             cached_queries: Default::default(),
             pending_timestamps: Default::default(),
-            pending_reports: Default::default(),
-            pending_pages: Default::default(),
             streamer_mask,
             flushes_pending: Default::default(),
             pending_unregister: Default::default(),
@@ -417,6 +416,8 @@ impl QueryCacheBase {
             query_location = QueryLocation::new(streamer_id, new_query_id);
         }
         let report_size = if has_timestamp { 16 } else { 4 };
+        // Track the report as pending from before it is queued until run_report finishes.
+        rasterizer.query_cache.note_pending_report(cpu_addr);
         // Written later: the buffer cache keeps GPU writes over it until then (NoteReportPending).
         let report_noted = rasterizer.note_report_pending(cpu_addr, report_size);
         let report_op = ReportOp {
@@ -995,6 +996,7 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
         }
     }
     cache.pending_unregister.push(op.location);
+    cache.note_report_landed(op_cpu_addr);
     if op.noted {
         rasterizer.finish_report(op_cpu_addr, if op.wide { 16 } else { 4 });
     }

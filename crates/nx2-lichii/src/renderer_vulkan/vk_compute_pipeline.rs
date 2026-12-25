@@ -1387,6 +1387,7 @@ impl ComputePipeline {
                     &mut rescaling,
                     &mut samplers_it,
                     &mut views_it,
+                    None,
                 );
                 for desc in &info.image_descriptors {
                     let mut is_rescaled = false;
@@ -1457,6 +1458,7 @@ impl ComputePipeline {
                 &mut rescaling,
                 &mut samplers_it,
                 &mut views_it,
+                None,
             );
         } else {
             push_image_descriptors(

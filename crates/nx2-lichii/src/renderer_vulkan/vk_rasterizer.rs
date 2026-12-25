@@ -535,7 +535,7 @@ macro_rules! pipelines {
 
 /// `submission_policy.h`
 pub mod submission_policy {
-    pub const DEFAULT_NATIVE_BUDGET: u32 = 256;
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 128;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action {
@@ -1403,6 +1403,9 @@ pub struct RasterizerVulkan {
     /// nx2_fast_draw::enabled and verify_enabled as the drawing thread last read them.
     fast_draw_on: bool,
     fast_draw_verify: bool,
+    /// Previous value of `nx2_fast_draw::G_ENABLED` saved when `start_render_follower` switched
+    /// to uniform-delta-only tracking (`gpu_split.cpp:419-420`).
+    fast_draw_restore: bool,
     /// EDEN_NX2_FAST_DRAW_VERIFY: this draw passed delta_still_holds, so update_vertex_input compares
     /// the vertex input recorded last with what the registers give now.
     verify_vertex_input: bool,
@@ -2169,6 +2172,7 @@ impl RasterizerVulkan {
             fast_draw_stats: FastDrawStats::new(0),
             fast_draw_on: false,
             fast_draw_verify: false,
+            fast_draw_restore: false,
             verify_vertex_input: false,
             far_plane_draw: false,
             vertex_input_cache: VertexInputCache::default(),
@@ -2324,6 +2328,12 @@ impl RasterizerVulkan {
             }
         }) {
             Ok(handle) => {
+                // Full fast draws stay off while unlent draws run on GPURender, while uniform
+                // delta tracking stays on for BufferCache::BeginGraphicsUniforms (Lichii
+                // `gpu_split.cpp:419-420`). Leaving G_ENABLED=true without note_handles_read()
+                // forced SeqCst fences on guest writes and broke UniformKeep on identical CB writes.
+                self.fast_draw_restore = nx2_fast_draw::G_ENABLED.swap(false, Ordering::Relaxed);
+                nx2_fast_draw::G_UNIFORM_DELTA.store(true, Ordering::Relaxed);
                 self.render_follower =
                     Some(RenderFollowerHost { sender, thread: Some(handle), wake });
             }
@@ -2380,6 +2390,13 @@ impl RasterizerVulkan {
         self.render_follower.is_some()
     }
 
+    /// Whether `"GPURender"` has unplayed packets in flight (`GpuSplit::Guarding`).
+    #[must_use]
+    #[inline]
+    pub fn render_follower_pending(&self) -> bool {
+        self.render_follower.as_ref().is_some_and(|host| host.sender.pending())
+    }
+
     /// Waits for `"GPURender"` to finish all in-flight unlent packets (fast atomic check when idle).
     #[inline]
     pub fn drain_render_follower(&mut self) {
@@ -2409,6 +2426,11 @@ impl RasterizerVulkan {
             if let Some(handle) = host.thread.take() {
                 let _ = handle.join();
             }
+            if self.fast_draw_restore {
+                nx2_fast_draw::G_ENABLED.store(true, Ordering::Relaxed);
+                self.fast_draw_restore = false;
+            }
+            nx2_fast_draw::G_UNIFORM_DELTA.store(false, Ordering::Relaxed);
         }
         self.active_render_view = None;
         self.render_views.clear();
@@ -2758,14 +2780,9 @@ impl RasterizerVulkan {
             self.flush_deferred_on_render();
             kick = true;
         } else if before_sleep {
-            // Flush immediately when fences or command-list copy waiters are pending (preventing
-            // "both sleep, and the card has work somebody waits for"), otherwise respect the 500 us
-            // coalescing window to avoid mid-frame micro-submissions.
-            if self.fence_manager.has_pending_fences() || self.render_list_pages.has_waiters() {
-                self.flush_deferred_on_render();
-            } else {
-                self.flush_deferred_if_due_on_render();
-            }
+            // Flush deferred submissions immediately before GPURender parks (Lichii
+            // `gpu_split.cpp:1914`), avoiding "both sleep, and the card has work somebody waits for".
+            self.flush_deferred_on_render();
             kick = true;
         }
         if kick
@@ -3113,6 +3130,7 @@ impl RasterizerVulkan {
             self.query_sync_owed.store(true, Ordering::Release);
         }
         self.query_cache.page_filter.mark(cpu_addr, 16);
+        self.query_cache.note_pending_report(cpu_addr);
         nx2_fast_draw::note_sync();
         let report = PostedQueryReport {
             gpu_addr,
@@ -5626,10 +5644,11 @@ impl RasterizerVulkan {
         let verify_kept = verify_views && delta_holds;
         self.verify_vertex_input = verify_kept;
         // Every draw keeps the uniform buffers no write reached since they were streamed.
-        if !self.fast_draw_on && nx2_fast_draw::uniform_delta_enabled() {
+        let uniform_delta_on = self.fast_draw_on || nx2_fast_draw::uniform_delta_enabled();
+        if !self.fast_draw_on && uniform_delta_on {
             nx2_fast_draw::take_delta(&mut self.taken_delta);
         }
-        let delta = (self.fast_draw_on && !self.uniform_writes_lost).then_some(&self.taken_delta);
+        let delta = (uniform_delta_on && !self.uniform_writes_lost).then_some(&self.taken_delta);
         self.buffer_cache.begin_graphics_uniforms(channel.gpu_memory, delta);
         self.uniform_writes_lost = false;
         self.taken_delta_unconsumed = false;
@@ -7705,6 +7724,74 @@ impl RasterizerVulkan {
 
 /// Guest memory: what is flushed and invalidated.
 impl RasterizerVulkan {
+    /// Answers `MustFlushRegion` on `GPUBack` without draining `"GPURender"` whenever the buffer
+    /// cache decides it or no unplayed packet / registered image can cover the range (`FlushesOnBack`,
+    /// Lichii `vk_rasterizer.cpp:4985-5005`).
+    pub fn try_must_flush_region_unlent(
+        &mut self,
+        addr: DAddr,
+        size: u64,
+        which: CacheType,
+    ) -> Option<bool> {
+        if self.render_follower.is_none() {
+            return None;
+        }
+        if which.has(CacheType::BUFFER_CACHE) {
+            if self.buffer_cache_runtime.nx2_owes(addr, size) {
+                return Some(true);
+            }
+            if nx2_may_be_gpu_written(addr, size)
+                && self.buffer_cache.is_region_gpu_modified(addr, size as usize)
+            {
+                return Some(true);
+            }
+        }
+        if !which.has(CacheType::TEXTURE_CACHE)
+            || (!self.render_follower_pending() && !self.texture_cache.page_filter.any(addr, size))
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Answers a clean `FlushRegion` on `GPUBack` without draining `"GPURender"` (`FlushesOnBack`,
+    /// Lichii `vk_rasterizer.cpp:4801-4837`). Returns `true` when nothing needs flushing.
+    pub fn try_flush_region_unlent(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
+        if addr == 0 || size == 0 {
+            return true;
+        }
+        if self.render_follower.is_none() {
+            return false;
+        }
+        if which.has(CacheType::TEXTURE_CACHE | CacheType::BUFFER_CACHE)
+            && !self.note_cpu_writes_unlent()
+        {
+            return false;
+        }
+        if which.has(CacheType::TEXTURE_CACHE)
+            && (self.render_follower_pending() || self.texture_cache.page_filter.any(addr, size))
+        {
+            return false;
+        }
+        if which.has(CacheType::BUFFER_CACHE) {
+            if self.buffer_cache_runtime.nx2_owes(addr, size) {
+                return false;
+            }
+            let begin = align_down(addr, DEVICE_PAGESIZE as usize);
+            let end = align_up(addr + size, DEVICE_PAGESIZE as usize);
+            if (self.buffer_cache.has_deferred_cpu_read_ranges()
+                || nx2_may_be_gpu_written(begin, end - begin))
+                && !self.buffer_cache.downloads_nothing(addr, size)
+            {
+                return false;
+            }
+        }
+        if which.has(CacheType::QUERY_CACHE) && self.query_cache.has_pending_reports(addr, size) {
+            return false;
+        }
+        true
+    }
+
     pub fn flush_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
         if addr == 0 || size == 0 {
             return;
