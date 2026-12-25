@@ -7770,13 +7770,7 @@ impl TextureCache {
             return;
         }
         for &(first, last) in &ranges {
-            for page in first..=last {
-                let count = self.gpu_modified_page_counts.entry(page).or_insert(0);
-                if *count == 0 {
-                    self.gpu_modified_page_filter.set_page(page);
-                }
-                *count += 1;
-            }
+            self.gpu_modified_page_counts.add_range(&self.gpu_modified_page_filter, first, last);
         }
         self.gpu_modified_ranges.insert(image_id, ranges);
     }
@@ -7787,18 +7781,7 @@ impl TextureCache {
             return;
         };
         for (first, last) in ranges {
-            for page in first..=last {
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.gpu_modified_page_counts.entry(page)
-                {
-                    let count = entry.get_mut();
-                    *count -= 1;
-                    if *count == 0 {
-                        entry.remove();
-                        self.gpu_modified_page_filter.clear_page(page);
-                    }
-                }
-            }
+            self.gpu_modified_page_counts.sub_range(&self.gpu_modified_page_filter, first, last);
         }
     }
 

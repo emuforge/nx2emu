@@ -536,7 +536,7 @@ impl BindlessDrawArgsRing {
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let Ok(buffer) = memory_allocator.create_buffer(&buffer_ci, MemoryUsage::Upload) else {
+        let Ok(buffer) = memory_allocator.create_buffer(&buffer_ci, MemoryUsage::Stream) else {
             return false;
         };
         if !buffer.is_host_visible() || !buffer.is_host_coherent() {
@@ -576,6 +576,71 @@ impl BindlessDrawArgsRing {
 
     pub fn touch_frame(&mut self, scheduler: &Scheduler) {
         self.frame_ticks[self.frame_index] = scheduler.current_tick();
+    }
+
+    /// Allocates `entries.len() * 16` bytes and packs `DescriptorUpdateEntry::bindless` rows
+    /// directly into host-coherent (VRAM BAR) memory, substituting `null_bda` for null buffer rows.
+    pub fn write_entries(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        entries: &[crate::renderer_vulkan::vk_update_descriptor::DescriptorUpdateEntry],
+        null_bda: vk::DeviceAddress,
+    ) -> Option<(vk::DeviceAddress, u64)> {
+        if !self.valid || entries.is_empty() {
+            return Some((0, self.generation));
+        }
+        let needed = (entries.len() * size_of::<[u32; 4]>()) as vk::DeviceSize;
+        if needed > self.chunk_capacity {
+            return None;
+        }
+        if self.frame_reused {
+            self.frame_reused = false;
+            scheduler.wait(state_tracker, self.frame_ticks[self.frame_index]);
+        }
+        if self.cursor + needed > self.chunk_capacity {
+            let next_chunk = self.chunk_cursor + 1;
+            let base = self.frame_index * self.max_chunks_per_frame;
+            if next_chunk < self.frame_chunk_counts[self.frame_index] {
+                self.chunk_cursor = next_chunk;
+                self.cursor = 0;
+            } else if next_chunk < self.max_chunks_per_frame
+                && self.create_chunk(memory_allocator, base + next_chunk)
+            {
+                self.frame_chunk_counts[self.frame_index] = next_chunk + 1;
+                self.chunk_cursor = next_chunk;
+                self.cursor = 0;
+            } else {
+                let next = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+                let tick = self.frame_ticks[next];
+                if tick >= scheduler.current_tick() {
+                    return None;
+                }
+                scheduler.wait(state_tracker, tick);
+                self.frame_index = next;
+                self.chunk_cursor = 0;
+                self.cursor = 0;
+                self.generation += 1;
+                self.frame_reused = false;
+            }
+        }
+        let slot_idx = self.frame_index * self.max_chunks_per_frame + self.chunk_cursor;
+        let offset = self.cursor;
+        self.cursor += needed;
+        self.frame_ticks[self.frame_index] = scheduler.current_tick();
+        let null_row = [null_bda as u32, (null_bda >> 32) as u32, 0, 0];
+        // SAFETY: `offset + needed <= chunk_capacity`, 16-byte aligned, and every entry is a
+        // `BindlessEntry` in bindless mode.
+        unsafe {
+            let mut dst = self.chunk_hosts[slot_idx].add(offset as usize).cast::<[u32; 4]>();
+            for entry in entries {
+                let row = entry.bindless.row;
+                dst.write(if row[3] != 0 { null_row } else { row });
+                dst = dst.add(1);
+            }
+        }
+        Some((self.chunk_addresses[slot_idx] + offset, self.generation))
     }
 
     /// Allocates `rows.len() * 16` bytes, copies `rows` into host-coherent GPU memory, and returns

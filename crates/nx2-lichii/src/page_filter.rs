@@ -182,6 +182,75 @@ impl ActivePageFilter {
     }
 }
 
+/// Two-level radix 4 KiB page refcount table (100% safe Rust, 128 KiB root + 2 KiB demand-allocated
+/// leaves per 4 MiB chunk) paired with [`ActivePageFilter`]. Eliminates per-page HashMap hashing
+/// when tracking/untracking multi-megabyte GPU-modified render targets.
+pub struct ActivePageRefCounts {
+    leaves: Vec<Option<Box<[u16; 1024]>>>,
+}
+
+impl Default for ActivePageRefCounts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivePageRefCounts {
+    const LEAF_BITS: u64 = 10;
+    const LEAF_SIZE: usize = 1 << Self::LEAF_BITS;
+    const NUM_LEAVES: usize = (NUM_PAGES as usize) >> Self::LEAF_BITS;
+
+    pub fn new() -> Self {
+        Self { leaves: vec![None; Self::NUM_LEAVES] }
+    }
+
+    pub fn add_range(&mut self, filter: &ActivePageFilter, first_page: u64, last_page: u64) {
+        let end = last_page.min(NUM_PAGES - 1);
+        let mut page = first_page;
+        while page <= end {
+            let leaf_idx = (page >> Self::LEAF_BITS) as usize;
+            let start_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
+            let leaf_end_page = ((leaf_idx as u64 + 1) << Self::LEAF_BITS) - 1;
+            let stop = end.min(leaf_end_page);
+            let count = (stop - page) as usize + 1;
+            let leaf =
+                self.leaves[leaf_idx].get_or_insert_with(|| Box::new([0u16; Self::LEAF_SIZE]));
+            for i in 0..count {
+                let c = &mut leaf[start_in_leaf + i];
+                if *c == 0 {
+                    filter.set_page(page + i as u64);
+                }
+                *c = c.saturating_add(1);
+            }
+            page = stop + 1;
+        }
+    }
+
+    pub fn sub_range(&mut self, filter: &ActivePageFilter, first_page: u64, last_page: u64) {
+        let end = last_page.min(NUM_PAGES - 1);
+        let mut page = first_page;
+        while page <= end {
+            let leaf_idx = (page >> Self::LEAF_BITS) as usize;
+            let start_in_leaf = (page & (Self::LEAF_SIZE as u64 - 1)) as usize;
+            let leaf_end_page = ((leaf_idx as u64 + 1) << Self::LEAF_BITS) - 1;
+            let stop = end.min(leaf_end_page);
+            let count = (stop - page) as usize + 1;
+            if let Some(leaf) = self.leaves[leaf_idx].as_deref_mut() {
+                for i in 0..count {
+                    let c = &mut leaf[start_in_leaf + i];
+                    if *c > 0 {
+                        *c -= 1;
+                        if *c == 0 {
+                            filter.clear_page(page + i as u64);
+                        }
+                    }
+                }
+            }
+            page = stop + 1;
+        }
+    }
+}
+
 /// Single-threaded non-atomic 4 KiB device page bitmap (2 MiB).
 pub struct FastPageBitmap {
     words: Box<[u64]>,

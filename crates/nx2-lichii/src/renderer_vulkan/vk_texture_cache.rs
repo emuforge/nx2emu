@@ -9079,8 +9079,26 @@ impl ImageView {
 
     /// O(1) cached global bindless sampled-image slot for `texture_type`, allocating and
     /// scheduling its 1-shot descriptor write on first use. Returns `(slot, vk_image_view)`.
+    #[inline(always)]
     #[must_use]
     pub fn bindless_sampled_slot(
+        &self,
+        texture_type: TextureType,
+        scheduler: &mut Scheduler,
+    ) -> (u32, vk::ImageView) {
+        let idx = texture_type as usize;
+        let slot = self.bindless_sampled_slots[idx].get();
+        if slot != 0
+            && let Some(existing) = self.image_views[idx].get()
+        {
+            return (slot, **existing);
+        }
+        self.bindless_sampled_slot_slow(texture_type, scheduler)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bindless_sampled_slot_slow(
         &self,
         texture_type: TextureType,
         scheduler: &mut Scheduler,
@@ -9714,8 +9732,27 @@ impl Sampler {
 
     /// O(1) cached global bindless sampler slot for `(image_view, is_depth)`, allocating and
     /// scheduling its 1-shot descriptor write on first use.
+    #[inline(always)]
     #[must_use]
     pub fn bindless_slot_for(
+        &mut self,
+        image_view: &ImageView,
+        is_depth: bool,
+        scheduler: &mut Scheduler,
+    ) -> u32 {
+        let low_check = image_view.sampler_variant_mask() | if is_depth { 0x00 } else { 0x40 };
+        if (self.variant_check_mask & low_check) == 0 {
+            let slot = self.variants[0].bindless_slot;
+            if slot != 0 {
+                return slot;
+            }
+        }
+        self.bindless_slot_for_slow(image_view, is_depth, scheduler)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bindless_slot_for_slow(
         &mut self,
         image_view: &ImageView,
         is_depth: bool,

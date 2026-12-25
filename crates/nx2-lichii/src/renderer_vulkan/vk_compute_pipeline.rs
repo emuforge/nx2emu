@@ -314,7 +314,6 @@ pub struct ComputePipeline {
     descriptor_buffer_layout: DescriptorBufferLayout,
     /// Whether the descriptor allocator's pools are for update-after-bind layouts, when the pipeline has an allocator
     allocator_update_after_bind: Option<bool>,
-    bindless_rows_scratch: Vec<[u32; 4]>,
     last_bindless_rows: Vec<[u32; 4]>,
     last_bindless_bda: vk::DeviceAddress,
     last_bindless_generation: u64,
@@ -591,7 +590,6 @@ impl ComputePipeline {
             uniform_buffer_sizes,
             descriptor_buffer_layout,
             allocator_update_after_bind,
-            bindless_rows_scratch: Vec::new(),
             last_bindless_rows: Vec::new(),
             last_bindless_bda: 0,
             last_bindless_generation: 0,
@@ -1210,35 +1208,33 @@ impl ComputePipeline {
         let mut descriptor_buffer_chunk = 0;
         let mut bindless_bda = 0;
         if shared.bindless.is_some() && self.num_descriptor_entries != 0 {
-            let null_bda = buffer_runtime!(context).null_buffer_address();
-            let null_row = [null_bda as u32, (null_bda >> 32) as u32, 0, 0];
-            self.bindless_rows_scratch.clear();
-            self.bindless_rows_scratch.reserve(self.num_descriptor_entries);
             // SAFETY: `update_count == num_descriptor_entries` was checked above.
             let entries = unsafe {
                 std::slice::from_raw_parts(descriptor_data.get(), self.num_descriptor_entries)
             };
-            for entry in entries {
-                // SAFETY: all entries in bindless mode are `BindlessEntry`.
-                let mut row = unsafe { entry.bindless.row };
-                if row[3] != 0 {
-                    row = null_row;
-                }
-                self.bindless_rows_scratch.push(row);
-            }
             let heap = context.bindless_heap.as_deref_mut().expect("bindless heap");
             let draw_args = heap.draw_args();
-            if self.last_bindless_generation == draw_args.current_generation()
-                && self.last_bindless_rows == self.bindless_rows_scratch
-            {
+            let reuse = self.last_bindless_generation == draw_args.current_generation()
+                && self.last_bindless_rows.len() == self.num_descriptor_entries
+                && self
+                    .last_bindless_rows
+                    .iter()
+                    .zip(entries)
+                    // SAFETY: all entries in bindless mode are `BindlessEntry`.
+                    .all(|(prev, cur)| *prev == unsafe { cur.bindless.row });
+            if reuse {
                 bindless_bda = self.last_bindless_bda;
                 draw_args.touch_frame(context.scheduler);
             } else {
-                let Some((bda, generation)) = draw_args.write_rows(
+                let null_bda = buffer_runtime!(context).null_buffer_address();
+                let draw_args =
+                    context.bindless_heap.as_deref_mut().expect("bindless heap").draw_args();
+                let Some((bda, generation)) = draw_args.write_entries(
                     context.memory_allocator,
                     context.scheduler,
                     context.state_tracker,
-                    &self.bindless_rows_scratch,
+                    entries,
+                    null_bda,
                 ) else {
                     log_debug!("Failed to reserve bindless draw-args memory, skipping dispatch");
                     return ConfigureResult::Failed;
@@ -1246,7 +1242,12 @@ impl ComputePipeline {
                 bindless_bda = bda;
                 self.last_bindless_bda = bda;
                 self.last_bindless_generation = generation;
-                self.last_bindless_rows.clone_from(&self.bindless_rows_scratch);
+                self.last_bindless_rows.clear();
+                self.last_bindless_rows.reserve(self.num_descriptor_entries);
+                for entry in entries {
+                    // SAFETY: all entries in bindless mode are `BindlessEntry`.
+                    self.last_bindless_rows.push(unsafe { entry.bindless.row });
+                }
             }
         } else if shared.uses_descriptor_buffer {
             let alloc = context.descriptor_buffer_ring.allocate(

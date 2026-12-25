@@ -2462,9 +2462,13 @@ impl Writer<'_> {
             return read(self, row);
         }
         let inside = if let Some(&words) = self.sizes_of.get(&variable) {
-            let two = self.number(2);
-            let at = self.on_ints(op::ShiftLeftLogical, &[row, two]);
-            let at = self.on_ints(op::BitwiseOr, &[at, word]);
+            let at = if let Some(offset) = known {
+                self.number(offset / 4)
+            } else {
+                let two = self.number(2);
+                let at = self.on_ints(op::ShiftLeftLogical, &[row, two]);
+                self.on_ints(op::BitwiseOr, &[at, word])
+            };
             self.on_truths(op::ULessThan, &[at, words])
         } else {
             // Behind the largest buffer there is nothing, and the array has no such rows.

@@ -1811,7 +1811,6 @@ pub struct GraphicsPipeline {
     last_descriptor_buffer_offset: vk::DeviceSize,
     last_descriptor_buffer_chunk: u32,
     last_descriptor_buffer_generation: u64,
-    bindless_rows_scratch: Vec<[u32; 4]>,
     last_bindless_rows: Vec<[u32; 4]>,
     last_bindless_bda: vk::DeviceAddress,
     last_bindless_generation: u64,
@@ -2269,7 +2268,6 @@ impl GraphicsPipeline {
             last_descriptor_buffer_offset: 0,
             last_descriptor_buffer_chunk: 0,
             last_descriptor_buffer_generation: 0,
-            bindless_rows_scratch: Vec::new(),
             last_bindless_rows: Vec::new(),
             last_bindless_bda: 0,
             last_bindless_generation: 0,
@@ -4675,35 +4673,33 @@ impl GraphicsPipeline {
         let mut descriptor_buffer_chunk = 0;
         let mut bindless_bda = 0;
         if shared.bindless.is_some() && num_entries != 0 {
-            let null_bda = buffer_runtime!(context).null_buffer_address();
-            let null_row = [null_bda as u32, (null_bda >> 32) as u32, 0, 0];
-            self.bindless_rows_scratch.clear();
-            self.bindless_rows_scratch.reserve(num_entries);
             // SAFETY: `update_count == num_entries` was checked above and every entry was written
             // via `add_bindless_row`.
             let entries =
                 unsafe { std::slice::from_raw_parts(descriptor_data.get(), num_entries) };
-            for entry in entries {
-                // SAFETY: all entries in bindless mode are `BindlessEntry`.
-                let mut row = unsafe { entry.bindless.row };
-                if row[3] != 0 {
-                    row = null_row;
-                }
-                self.bindless_rows_scratch.push(row);
-            }
             let heap = context.bindless_heap.as_deref_mut().expect("bindless heap");
             let draw_args = heap.draw_args();
-            if self.last_bindless_generation == draw_args.current_generation()
-                && self.last_bindless_rows == self.bindless_rows_scratch
-            {
+            let reuse = self.last_bindless_generation == draw_args.current_generation()
+                && self.last_bindless_rows.len() == num_entries
+                && self
+                    .last_bindless_rows
+                    .iter()
+                    .zip(entries)
+                    // SAFETY: all entries in bindless mode are `BindlessEntry`.
+                    .all(|(prev, cur)| *prev == unsafe { cur.bindless.row });
+            if reuse {
                 bindless_bda = self.last_bindless_bda;
                 draw_args.touch_frame(context.scheduler);
             } else {
-                let Some((bda, generation)) = draw_args.write_rows(
+                let null_bda = buffer_runtime!(context).null_buffer_address();
+                let draw_args =
+                    context.bindless_heap.as_deref_mut().expect("bindless heap").draw_args();
+                let Some((bda, generation)) = draw_args.write_entries(
                     context.memory_allocator,
                     context.scheduler,
                     context.state_tracker,
-                    &self.bindless_rows_scratch,
+                    entries,
+                    null_bda,
                 ) else {
                     log_debug!("Failed to reserve bindless draw-args memory, skipping draw");
                     return false;
@@ -4711,7 +4707,12 @@ impl GraphicsPipeline {
                 bindless_bda = bda;
                 self.last_bindless_bda = bda;
                 self.last_bindless_generation = generation;
-                self.last_bindless_rows.clone_from(&self.bindless_rows_scratch);
+                self.last_bindless_rows.clear();
+                self.last_bindless_rows.reserve(num_entries);
+                for entry in entries {
+                    // SAFETY: all entries in bindless mode are `BindlessEntry`.
+                    self.last_bindless_rows.push(unsafe { entry.bindless.row });
+                }
             }
         } else if shared.descriptor_set_layout != vk::DescriptorSetLayout::null()
             && shared.uses_descriptor_buffer
