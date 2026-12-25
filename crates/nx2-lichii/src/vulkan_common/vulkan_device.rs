@@ -3138,6 +3138,7 @@ impl DeviceInfo {
         let f = &self.features.features;
         let props = &self.properties.descriptor_indexing;
         on(self.features.buffer_device_address.buffer_device_address)
+            && on(self.features.robustness2.null_descriptor)
             && on(f.shader_sampled_image_array_dynamic_indexing)
             && on(f.shader_storage_image_array_dynamic_indexing)
             && on(di.descriptor_binding_sampled_image_update_after_bind)

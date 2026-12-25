@@ -26,6 +26,7 @@ use ash::vk;
 use self::vk_descriptor_buffer::DescriptorBufferRing;
 use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
+use crate::renderer_vulkan::vk_bindless::{BindlessHeap, BindlessRegistry};
 use crate::renderer_vulkan::vk_buffer_cache::{BufferCache, BufferCacheRuntime};
 use crate::renderer_vulkan::vk_descriptor_pool::{self, DescriptorPool, PipelineLayoutCache};
 use crate::renderer_vulkan::vk_rasterizer::ChannelInfo;
@@ -72,6 +73,7 @@ pub struct ConfigureContext<'a, 'c> {
     pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
     pub compute_pass_descriptor_queue: &'a mut ComputePassDescriptorQueue,
     pub descriptor_buffer_ring: &'a mut DescriptorBufferRing,
+    pub bindless_heap: Option<&'a mut BindlessHeap>,
     pub render_pass_cache: &'a mut RenderPassCache,
     pub channel: &'a mut ChannelInfo<'c>,
 }
@@ -899,6 +901,78 @@ const fn image_info(view: vk::ImageView, sampler: vk::Sampler) -> DescriptorUpda
             image_view: view,
             image_layout: vk::ImageLayout::GENERAL,
         },
+    }
+}
+
+/// Bindless-BDA counterpart of [`push_image_descriptors`]: pushes `[img_slot, samp_slot, 0, 0]`
+/// for sampled textures and `[storage_slot, 0, 0, 0]` for storage images into
+/// `guest_descriptor_queue`, caching bindless slots directly on `ImageView` and `Sampler`.
+#[expect(clippy::too_many_arguments)]
+pub fn push_image_descriptors_bindless(
+    texture_cache: &mut TextureCache,
+    scheduler: &mut Scheduler,
+    registry: &BindlessRegistry,
+    guest_descriptor_queue: &mut GuestDescriptorQueue,
+    info: &Info,
+    rescaling: &mut RescalingPushConstant,
+    samplers: &mut &[SamplerId],
+    views: &mut &[ImageViewInOut],
+) {
+    let num_texture_buffers = num_descriptors(&info.texture_buffer_descriptors);
+    let num_image_buffers = num_descriptors(&info.image_buffer_descriptors);
+    *views = &views[(num_texture_buffers + num_image_buffers) as usize..];
+    let rescaling_active = texture_cache.is_rescaling();
+    for desc in &info.texture_descriptors {
+        let count = desc.count as usize;
+        let (desc_views, rest_views) = views.split_at(count);
+        let (desc_samplers, rest_samplers) = samplers.split_at(count);
+        *views = rest_views;
+        *samplers = rest_samplers;
+        let mut is_rescaled = false;
+        for (view, sampler) in desc_views.iter().zip(desc_samplers) {
+            let mut image_view_id = view.id;
+            if desc.is_depth
+                && image_view_id != NULL_IMAGE_VIEW_ID
+                && is_uncomparable(
+                    texture_cache.get_image_view(image_view_id),
+                    desc.handle_program != !0,
+                )
+            {
+                image_view_id = NULL_IMAGE_VIEW_ID;
+            }
+            let image_view = &texture_cache.slot_image_views[image_view_id];
+            let (img_slot, vk_view) = image_view.bindless_sampled_slot(desc.type_, scheduler);
+            let samp_slot = texture_cache.slot_samplers[*sampler]
+                .bindless_slot_for(image_view, desc.is_depth, scheduler);
+            if rescaling_active {
+                is_rescaled |= texture_cache.is_rescaling_view(image_view);
+            }
+            guest_descriptor_queue.add_bindless_row([img_slot, samp_slot, 0, 0], vk_view);
+        }
+        rescaling.push_texture(is_rescaled);
+    }
+    for desc in &info.image_descriptors {
+        let mut is_rescaled = false;
+        for _ in 0..desc.count {
+            let image_view_id = views[0].id;
+            *views = &views[1..];
+            let vk_image_view = texture_cache.get_image_view_mut(image_view_id).storage_view(
+                desc.type_,
+                desc.format,
+                desc.is_byte_addressed,
+                desc.read_format,
+            );
+            if desc.is_written {
+                texture_cache.mark_storage_write(image_view_id);
+            }
+            let storage_slot = registry.get_or_register_storage_image(scheduler, vk_image_view);
+            guest_descriptor_queue.add_bindless_row([storage_slot, 0, 0, 0], vk_image_view);
+            if rescaling_active {
+                is_rescaled |=
+                    texture_cache.is_rescaling_view(texture_cache.get_image_view(image_view_id));
+            }
+        }
+        rescaling.push_image(is_rescaled);
     }
 }
 

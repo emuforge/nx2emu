@@ -89,6 +89,7 @@ use crate::renderer_vulkan::pipeline_helper::pipeline_build::{PipelineBuildQueue
 use crate::renderer_vulkan::pipeline_helper::pipeline_statistics::PipelineStatistics;
 use crate::renderer_vulkan::pipeline_helper::uses_separate_texture_arrays;
 use crate::renderer_vulkan::pipeline_helper::vk_descriptor_buffer::DescriptorBufferLimits;
+use crate::renderer_vulkan::vk_bindless::BindlessShared;
 use crate::renderer_vulkan::vk_buffer_cache::static_vertex_repack_enabled;
 use crate::renderer_vulkan::vk_compute_pipeline::{ComputePipeline, EmitModule};
 use crate::renderer_vulkan::vk_descriptor_pool::{DescriptorPool, PipelineLayoutCache};
@@ -855,6 +856,7 @@ struct Shared {
     /// made on workers, so theirs lies here. It outlives them, as the pool does in C++.
     layouts: PipelineLayoutCache,
     descriptor_buffer_ring: DescriptorBufferLimits,
+    bindless: Option<Arc<BindlessShared>>,
     render_pass_cache: RenderPassCache,
     /// Of the frontend in C++. No frontend reads it here.
     shader_notify: Arc<ShaderNotify>,
@@ -1066,7 +1068,7 @@ macro_rules! bound_memory {
 }
 
 /// `Shader::Profile` of the device, and whether translation may use its half floats
-fn make_profile(device: &Device) -> (Profile, bool) {
+fn make_profile(device: &Device, bindless_bda: bool) -> (Profile, bool) {
     let float_control = device.float_control_properties();
     let driver_id = device.get_driver_id();
     let subgroup_stages = device.get_subgroup_supported_stages();
@@ -1114,7 +1116,8 @@ fn make_profile(device: &Device) -> (Profile, bool) {
     let profile = Profile {
         supported_spirv: device.supported_spirv_version(),
         unified_descriptor_binding: true,
-        separate_texture_arrays: uses_separate_texture_arrays(device),
+        separate_texture_arrays: !bindless_bda && uses_separate_texture_arrays(device),
+        bindless_bda,
         support_descriptor_aliasing: device.is_descriptor_aliasing_supported(),
         support_int8: device.is_int8_supported(),
         support_uniform_and_storage_buffer_8bit: device
@@ -1393,6 +1396,7 @@ impl PipelineCache {
         _descriptor_pool: &mut DescriptorPool,
         _guest_descriptor_queue: &mut GuestDescriptorQueue,
         descriptor_buffer_ring: &mut DescriptorBufferRing,
+        bindless: Option<Arc<BindlessShared>>,
         render_pass_cache: &mut RenderPassCache,
         _buffer_cache: &mut BufferCache,
         _texture_cache: &mut TextureCache,
@@ -1417,7 +1421,7 @@ impl PipelineCache {
                 variable("__GL_SHADER_DISK_CACHE_SIZE")
             );
         }
-        let (profile, guest_float16) = make_profile(device);
+        let (profile, guest_float16) = make_profile(device, bindless.is_some());
         let host_info = make_host_info(device, &profile, guest_float16);
 
         if (device.get_max_vertex_input_attributes() as usize) < NUM_VERTEX_ATTRIBUTES {
@@ -1462,6 +1466,7 @@ impl PipelineCache {
             device: Arc::clone(device),
             layouts: PipelineLayoutCache::default(),
             descriptor_buffer_ring: DescriptorBufferLimits::new(device, descriptor_buffer_ring),
+            bindless,
             render_pass_cache: render_pass_cache.clone(),
             shader_notify: Arc::default(),
             fragment_library_workers,
@@ -3941,6 +3946,7 @@ impl PipelineCache {
             Some(&shared.shader_notify),
             &shared.layouts,
             shared.descriptor_buffer_ring,
+            shared.bindless.as_ref(),
             &shared.build_queue(true, bytes),
             shared.fragment_library_workers.as_ref(),
             libraries,
@@ -4539,6 +4545,7 @@ impl Shared {
             Some(&self.shader_notify),
             &self.layouts,
             self.descriptor_buffer_ring,
+            self.bindless.as_ref(),
             &self
                 .build_queue(build_in_parallel, if defer_emission { deferred_ir_bytes } else { 0 }),
             self.fragment_library_workers.as_ref(),
@@ -5639,6 +5646,7 @@ impl Shared {
                 binary_key,
                 &self.layouts,
                 self.descriptor_buffer_ring,
+                self.bindless.as_ref(),
                 build_queue,
                 statistics,
                 Some(&self.shader_notify),

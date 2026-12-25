@@ -1881,6 +1881,7 @@ pub struct TextureCacheRuntime {
     format_view_caps: HashMap<vk::Format, u8>,
     /// Which sparse regions there are, of the console. C++ has them once for the process.
     pub sparse_regions: Arc<SparseRegions>,
+    pub bindless_registry: Option<Arc<crate::renderer_vulkan::vk_bindless::BindlessRegistry>>,
 }
 
 /// The runtime with what it stores references to in C++, for the texture cache.
@@ -1945,6 +1946,7 @@ impl TextureCacheRuntime {
             transient_pools,
             format_view_caps: HashMap::new(),
             sparse_regions,
+            bindless_registry: None,
         };
         // Huge ASTC arrays always decode on the GPU (is_huge_astc_array), whatever the decode setting.
         if settings::values.accelerate_astc == AstcDecodeMode::Gpu
@@ -2051,6 +2053,13 @@ impl TextureCacheRuntime {
 
     fn transient_pools(&self) -> MutexGuard<'_, TransientPools> {
         self.transient_pools.lock().expect("transient_pool_mutex")
+    }
+
+    pub fn set_bindless_registry(
+        &mut self,
+        registry: Option<Arc<crate::renderer_vulkan::vk_bindless::BindlessRegistry>>,
+    ) {
+        self.bindless_registry = registry;
     }
 
     pub fn finish(&self, scheduler: &mut Scheduler, state_tracker: &mut StateTracker) {
@@ -4410,11 +4419,16 @@ impl TextureCacheRuntime {
                 snapshot.tick = scheduler.current_tick();
             }
         }
+        let bindless = self.bindless_registry.clone();
         self.color_feedback_snapshots.retain_mut(|snapshot| {
-            !(scheduler.is_free(snapshot.tick) && {
+            let keep = !(scheduler.is_free(snapshot.tick) && {
                 snapshot.unused_frames += 1;
                 snapshot.unused_frames > 60
-            })
+            });
+            if !keep && let Some(registry) = &bindless {
+                registry.retire_transient_image_view(*snapshot.view);
+            }
+            keep
         });
         self.end_depth_feedback();
         for snapshot in &mut self.depth_feedback_snapshots {
@@ -4423,17 +4437,27 @@ impl TextureCacheRuntime {
             }
         }
         self.depth_feedback_snapshots.retain_mut(|snapshot| {
-            !(scheduler.is_free(snapshot.tick) && {
+            let keep = !(scheduler.is_free(snapshot.tick) && {
                 snapshot.unused_frames += 1;
                 snapshot.unused_frames > 60
-            })
+            });
+            if !keep && let Some(registry) = &bindless {
+                for entry in &snapshot.views {
+                    registry.retire_transient_image_view(*entry.view);
+                }
+            }
+            keep
         });
         while self
             .pending_byte_addressed_shadows
             .front()
             .is_some_and(|pending| scheduler.is_free(pending.tick))
         {
-            self.pending_byte_addressed_shadows.pop_front();
+            if let Some(done) = self.pending_byte_addressed_shadows.pop_front()
+                && let Some(registry) = &bindless
+            {
+                registry.retire_transient_image_view(*done.view);
+            }
         }
         const MAX_UNUSED_SCRATCH_FRAMES: u32 = 60;
         let mut free_bytes = 0u64;
@@ -8418,6 +8442,8 @@ pub struct ImageView {
     pub base: ImageViewBase,
 
     device: Option<Arc<Device>>,
+    bindless_registry: Option<Arc<crate::renderer_vulkan::vk_bindless::BindlessRegistry>>,
+    bindless_sampled_slots: [Cell<u32>; NUM_TEXTURE_TYPES as usize],
 
     image_views: [OnceCell<vkw::ImageView>; NUM_TEXTURE_TYPES as usize],
     storage_views: Option<Box<StorageViews>>,
@@ -8473,6 +8499,8 @@ impl ImageView {
         Self {
             base,
             device,
+            bindless_registry: None,
+            bindless_sampled_slots: std::array::from_fn(|_| Cell::new(0)),
             image_views: Default::default(),
             storage_views: None,
             typeless_read_views: Vec::new(),
@@ -8517,6 +8545,7 @@ impl ImageView {
             ImageViewBase::new(info, &image.info, image_id, image.gpu_addr),
             Some(Arc::clone(&device_arc)),
         );
+        view.bindless_registry = runtime.bindless_registry.clone();
         view.image_handle = image.handle();
         view.samples = convert_sample_count(image.info.num_samples);
         if image.host_level_offset == 0 {
@@ -8647,6 +8676,7 @@ impl ImageView {
     ) -> Self {
         let device = Arc::clone(&runtime.device);
         let mut view = Self::empty(ImageViewBase::null(), Some(Arc::clone(&device)));
+        view.bindless_registry = runtime.bindless_registry.clone();
         view.init_sampler_variant_mask();
         if device.has_null_descriptor() {
             return view;
@@ -9047,6 +9077,31 @@ impl ImageView {
         self.create_lazy_view(texture_type)
     }
 
+    /// O(1) cached global bindless sampled-image slot for `texture_type`, allocating and
+    /// scheduling its 1-shot descriptor write on first use. Returns `(slot, vk_image_view)`.
+    #[must_use]
+    pub fn bindless_sampled_slot(
+        &self,
+        texture_type: TextureType,
+        scheduler: &mut Scheduler,
+    ) -> (u32, vk::ImageView) {
+        let idx = texture_type as usize;
+        let view = self.handle(texture_type);
+        if view == vk::ImageView::null() {
+            return (0, vk::ImageView::null());
+        }
+        let slot = self.bindless_sampled_slots[idx].get();
+        if slot != 0 {
+            return (slot, view);
+        }
+        let slot = self
+            .bindless_registry
+            .as_ref()
+            .map_or(0, |registry| registry.allocate_sampled_image(scheduler, view));
+        self.bindless_sampled_slots[idx].set(slot);
+        (slot, view)
+    }
+
     #[must_use]
     pub const fn image_handle(&self) -> vk::Image {
         self.image_handle
@@ -9287,6 +9342,40 @@ struct Variant {
     key: VariantKey,
     sampler: vkw::Sampler,
     binding: SamplerBinding,
+    bindless_slot: u32,
+}
+
+impl Drop for ImageView {
+    fn drop(&mut self) {
+        let Some(registry) = &self.bindless_registry else {
+            return;
+        };
+        for slot in &self.bindless_sampled_slots {
+            let s = slot.get();
+            if s != 0 {
+                registry.retire_sampled_image_slot(s);
+            }
+        }
+        if let Some(storage) = &self.storage_views {
+            for row in &storage.formats {
+                for view in row {
+                    if view.is_some() {
+                        registry.retire_transient_image_view(**view);
+                    }
+                }
+            }
+            for view in &storage.typeless {
+                if view.is_some() {
+                    registry.retire_transient_image_view(**view);
+                }
+            }
+        }
+        for view in &self.typeless_read_views {
+            if view.handle.is_some() {
+                registry.retire_transient_image_view(*view.handle);
+            }
+        }
+    }
 }
 
 const MAX_VARIANTS: usize = 32;
@@ -9301,6 +9390,7 @@ pub struct Sampler {
     variant_check_mask: u8,
 
     device_ptr: Arc<Device>,
+    bindless_registry: Option<Arc<crate::renderer_vulkan::vk_bindless::BindlessRegistry>>,
     descriptor: TSCEntry,
     base_ci: vk::SamplerCreateInfo<'static>,
     reduction_mode: vk::SamplerReductionMode,
@@ -9400,6 +9490,7 @@ impl Sampler {
             default_handle: vk::Sampler::null(),
             variant_check_mask: 0xff,
             device_ptr: device,
+            bindless_registry: runtime.bindless_registry.clone(),
             descriptor: *tsc,
             base_ci,
             reduction_mode,
@@ -9563,6 +9654,7 @@ impl Sampler {
                     custom_border,
                 },
             },
+            bindless_slot: 0,
         };
         match self.device_ptr.get_logical().create_sampler(&create_info) {
             Ok(sampler) => {
@@ -9618,6 +9710,57 @@ impl Sampler {
             handle = self.emplace(key, None);
         }
         handle
+    }
+
+    /// O(1) cached global bindless sampler slot for `(image_view, is_depth)`, allocating and
+    /// scheduling its 1-shot descriptor write on first use.
+    #[must_use]
+    pub fn bindless_slot_for(
+        &mut self,
+        image_view: &ImageView,
+        is_depth: bool,
+        scheduler: &mut Scheduler,
+    ) -> u32 {
+        let low_check = image_view.sampler_variant_mask() | if is_depth { 0x00 } else { 0x40 };
+        let idx = if (self.variant_check_mask & low_check) == 0 {
+            0
+        } else {
+            let mut key = self.make_key(image_view, is_depth);
+            if self.variants.len() >= MAX_VARIANTS {
+                key.srgb_border = false;
+                key.swizzle = Default::default();
+            }
+            if let Some(pos) = self.variants.iter().position(|v| v.key == key) {
+                pos
+            } else {
+                let _ = self.emplace(key, None);
+                self.variants.len() - 1
+            }
+        };
+        let slot = self.variants[idx].bindless_slot;
+        if slot != 0 {
+            return slot;
+        }
+        let handle = self.variants[idx].binding.handle;
+        let slot = self
+            .bindless_registry
+            .as_ref()
+            .map_or(0, |registry| registry.allocate_sampler(scheduler, handle));
+        self.variants[idx].bindless_slot = slot;
+        slot
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        let Some(registry) = &self.bindless_registry else {
+            return;
+        };
+        for variant in &self.variants {
+            if variant.bindless_slot != 0 {
+                registry.retire_sampler_slot(variant.bindless_slot);
+            }
+        }
     }
 }
 

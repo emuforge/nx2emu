@@ -62,8 +62,12 @@ use crate::renderer_vulkan::pipeline_helper::{
     ConfigureContext, DescriptorBufferLayout, DescriptorData, DescriptorLayoutBuilder,
     RenderAreaPushConstant, RescalingPushConstant, SeparateArray, SeparateArrayRefs,
     buffer_runtime, buffers, num_descriptor_entries, pixel_format_from_image_format,
-    push_constants_at, push_image_descriptors, stage_separates_texture_arrays, textures,
-    uses_separate_texture_arrays, write_descriptor_buffer,
+    push_constants_at, push_image_descriptors, push_image_descriptors_bindless,
+    stage_separates_texture_arrays, textures, uses_separate_texture_arrays,
+    write_descriptor_buffer,
+};
+use crate::renderer_vulkan::vk_bindless::{
+    BINDLESS_DRAW_TABLE_BDA_OFFSET, BINDLESS_RENDER_AREA_OFFSET, BindlessHeap, BindlessShared,
 };
 use crate::renderer_vulkan::vk_buffer_arena::VertexReads;
 use crate::renderer_vulkan::vk_buffer_arena::vertex_bind_tracker::vertex_buffers_read;
@@ -909,6 +913,7 @@ struct Shared {
     worker_only_build: bool,
     uses_push_descriptor: bool,
     uses_descriptor_buffer: bool,
+    bindless: Option<Arc<BindlessShared>>,
 
     mesh_emulation: Option<MeshEmulationSetup>,
     distribution_set_layout: vkw::DescriptorSetLayout,
@@ -1728,6 +1733,9 @@ struct PreparedBinding {
     render_area: RenderAreaPushConstant,
     descriptor_buffer_offset: vk::DeviceSize,
     descriptor_buffer_chunk: u32,
+    bindless_bda: vk::DeviceAddress,
+    bindless_bind_set: bool,
+    bindless_push_bda: bool,
     is_rescaling: bool,
     /// Set 1: the large texture arrays
     separate_set: Option<Arc<SeparateArraySet>>,
@@ -1803,6 +1811,10 @@ pub struct GraphicsPipeline {
     last_descriptor_buffer_offset: vk::DeviceSize,
     last_descriptor_buffer_chunk: u32,
     last_descriptor_buffer_generation: u64,
+    bindless_rows_scratch: Vec<[u32; 4]>,
+    last_bindless_rows: Vec<[u32; 4]>,
+    last_bindless_bda: vk::DeviceAddress,
+    last_bindless_generation: u64,
 
     mesh_chunks: MeshEmulationChunks,
     /// The draws a dispatch commits for its draw command where dispatches are not hoisted
@@ -1946,6 +1958,7 @@ impl GraphicsPipeline {
         shader_notify: Option<&Arc<ShaderNotify>>,
         layouts: &PipelineLayoutCache,
         descriptor_buffer_ring: DescriptorBufferLimits,
+        bindless: Option<&Arc<BindlessShared>>,
         build_queue: &PipelineBuildQueue,
         fragment_workers: Option<&Arc<ThreadWorker>>,
         library_cache: Option<&Arc<GraphicsPipelineLibraryCache>>,
@@ -2062,66 +2075,85 @@ impl GraphicsPipeline {
         }
         let any_texture_is_storage_ptr = texture_is_storage_ptr.contains(&true);
 
-        let builder = make_builder(device, &stage_infos, mesh_emulation.as_ref());
-        let separate_arrays = builder.separate_arrays().to_vec();
-        let mut stage_separates = [false; NUM_STAGES];
-        if !separate_arrays.is_empty() {
-            for array in &separate_arrays {
-                num_descriptor_entries_ -= array.count;
-            }
-            let separates = uses_separate_texture_arrays(device);
-            for (index, info) in stage_infos.iter().enumerate() {
-                stage_separates[index] = separates
-                    && stage_separates_texture_arrays(make_builder_stage_flag(
-                        info,
-                        index,
-                        mesh_emulation.is_some(),
-                    ));
-            }
-        }
-        // Mesh emulation binds one descriptor set to both the compute dispatch and the draw.
-        let uses_push_descriptor = mesh_emulation.is_none() && builder.can_use_push_descriptor();
-        // Descriptor buffers can't be mixed with set 1, a set.
-        let mut uses_descriptor_buffer = mesh_emulation.is_none()
-            && separate_arrays.is_empty()
-            && builder.can_use_descriptor_buffer()
-            && descriptor_buffer_ring.is_valid();
-        let mut layout =
-            builder.get_layouts(layouts, uses_push_descriptor, uses_descriptor_buffer)?;
-        let mut descriptor_buffer_layout = DescriptorBufferLayout::default();
-        if uses_descriptor_buffer {
-            descriptor_buffer_layout = builder.make_descriptor_buffer_layout(*layout.set);
-            if !descriptor_buffer_ring.can_allocate(descriptor_buffer_layout.size) {
-                log_warning!(
-                    "Graphics pipeline {:016X} needs {} descriptor bytes per draw, falling back to \
-                     sets",
-                    key.hash_value(),
-                    descriptor_buffer_layout.size
-                );
-                uses_descriptor_buffer = false;
-                descriptor_buffer_layout = DescriptorBufferLayout::default();
-                layout = builder.get_layouts(layouts, uses_push_descriptor, false)?;
-            }
-        }
-        let descriptor_set_layout = *layout.set;
-        let separate_set_layout = *layout.separate_set;
-        let pipeline_layout = *layout.pipeline;
+        let has_texel_buffers = stage_infos.iter().any(|info| {
+            !info.texture_buffer_descriptors.is_empty() || !info.image_buffer_descriptors.is_empty()
+        });
+        let bindless_shared =
+            bindless.filter(|_| mesh_emulation.is_none() && !has_texel_buffers).cloned();
 
+        let mut separate_arrays = Vec::new();
+        let mut stage_separates = [false; NUM_STAGES];
+        let mut uses_push_descriptor = false;
+        let mut uses_descriptor_buffer = false;
+        let mut descriptor_buffer_layout = DescriptorBufferLayout::default();
+        let descriptor_set_layout;
+        let separate_set_layout;
+        let pipeline_layout;
         let mut descriptor_update_template = vkw::DescriptorUpdateTemplate::default();
         let mut allocator_update_after_bind = None;
         let mut distribution_set_layout = vkw::DescriptorSetLayout::default();
         let mut distribution_layout = vkw::PipelineLayout::default();
-        if !uses_descriptor_buffer {
-            descriptor_update_template = builder.create_template(
-                descriptor_set_layout,
-                pipeline_layout,
-                uses_push_descriptor,
-            )?;
-            if !uses_push_descriptor {
-                allocator_update_after_bind = Some(builder.uses_update_after_bind_pool());
-                if mesh_emulation.as_ref().is_some_and(|mesh_emulation| mesh_emulation.has_task) {
-                    (distribution_set_layout, distribution_layout) =
-                        make_distribution_layouts(device)?;
+
+        if let Some(bindless) = &bindless_shared {
+            descriptor_set_layout = vk::DescriptorSetLayout::null();
+            separate_set_layout = vk::DescriptorSetLayout::null();
+            pipeline_layout = bindless.pipeline_layout();
+        } else {
+            let builder = make_builder(device, &stage_infos, mesh_emulation.as_ref());
+            separate_arrays = builder.separate_arrays().to_vec();
+            if !separate_arrays.is_empty() {
+                for array in &separate_arrays {
+                    num_descriptor_entries_ -= array.count;
+                }
+                let separates = uses_separate_texture_arrays(device);
+                for (index, info) in stage_infos.iter().enumerate() {
+                    stage_separates[index] = separates
+                        && stage_separates_texture_arrays(make_builder_stage_flag(
+                            info,
+                            index,
+                            mesh_emulation.is_some(),
+                        ));
+                }
+            }
+            // Mesh emulation binds one descriptor set to both the compute dispatch and the draw.
+            uses_push_descriptor = mesh_emulation.is_none() && builder.can_use_push_descriptor();
+            // Descriptor buffers can't be mixed with set 1, a set.
+            uses_descriptor_buffer = mesh_emulation.is_none()
+                && separate_arrays.is_empty()
+                && builder.can_use_descriptor_buffer()
+                && descriptor_buffer_ring.is_valid();
+            let mut layout =
+                builder.get_layouts(layouts, uses_push_descriptor, uses_descriptor_buffer)?;
+            if uses_descriptor_buffer {
+                descriptor_buffer_layout = builder.make_descriptor_buffer_layout(*layout.set);
+                if !descriptor_buffer_ring.can_allocate(descriptor_buffer_layout.size) {
+                    log_warning!(
+                        "Graphics pipeline {:016X} needs {} descriptor bytes per draw, falling \
+                         back to sets",
+                        key.hash_value(),
+                        descriptor_buffer_layout.size
+                    );
+                    uses_descriptor_buffer = false;
+                    descriptor_buffer_layout = DescriptorBufferLayout::default();
+                    layout = builder.get_layouts(layouts, uses_push_descriptor, false)?;
+                }
+            }
+            descriptor_set_layout = *layout.set;
+            separate_set_layout = *layout.separate_set;
+            pipeline_layout = *layout.pipeline;
+            if !uses_descriptor_buffer {
+                descriptor_update_template = builder.create_template(
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    uses_push_descriptor,
+                )?;
+                if !uses_push_descriptor {
+                    allocator_update_after_bind = Some(builder.uses_update_after_bind_pool());
+                    if mesh_emulation.as_ref().is_some_and(|mesh_emulation| mesh_emulation.has_task)
+                    {
+                        (distribution_set_layout, distribution_layout) =
+                            make_distribution_layouts(device)?;
+                    }
                 }
             }
         }
@@ -2144,6 +2176,7 @@ impl GraphicsPipeline {
             worker_only_build,
             uses_push_descriptor,
             uses_descriptor_buffer,
+            bindless: bindless_shared,
             mesh_emulation,
             distribution_set_layout,
             distribution_layout,
@@ -2236,6 +2269,10 @@ impl GraphicsPipeline {
             last_descriptor_buffer_offset: 0,
             last_descriptor_buffer_chunk: 0,
             last_descriptor_buffer_generation: 0,
+            bindless_rows_scratch: Vec::new(),
+            last_bindless_rows: Vec::new(),
+            last_bindless_bda: 0,
+            last_bindless_generation: 0,
             mesh_chunks: Vec::new(),
             mesh_draws: Arc::default(),
             pending_mesh_draws: None,
@@ -2880,6 +2917,7 @@ impl GraphicsPipeline {
         guest_descriptor_queue: &mut GuestDescriptorQueue,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         descriptor_buffer_ring: &mut DescriptorBufferRing,
+        bindless_heap: Option<&mut BindlessHeap>,
         render_pass_cache: &mut RenderPassCache,
         channel: &mut ChannelInfo<'_>,
         is_indexed: bool,
@@ -2899,6 +2937,7 @@ impl GraphicsPipeline {
                 guest_descriptor_queue,
                 compute_pass_descriptor_queue,
                 descriptor_buffer_ring,
+                bindless_heap,
                 render_pass_cache,
                 channel,
             },
@@ -2926,6 +2965,7 @@ impl GraphicsPipeline {
         guest_descriptor_queue: &mut GuestDescriptorQueue,
         compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         descriptor_buffer_ring: &mut DescriptorBufferRing,
+        bindless_heap: Option<&mut BindlessHeap>,
         render_pass_cache: &mut RenderPassCache,
         channel: &mut ChannelInfo<'_>,
         is_indexed: bool,
@@ -2945,6 +2985,7 @@ impl GraphicsPipeline {
                 guest_descriptor_queue,
                 compute_pass_descriptor_queue,
                 descriptor_buffer_ring,
+                bindless_heap,
                 render_pass_cache,
                 channel,
             },
@@ -2970,6 +3011,7 @@ impl GraphicsPipeline {
         _guest_descriptor_queue: &mut GuestDescriptorQueue,
         _compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
         _descriptor_buffer_ring: &mut DescriptorBufferRing,
+        _bindless_heap: Option<&mut BindlessHeap>,
         _render_pass_cache: &mut RenderPassCache,
         _channel: &mut ChannelInfo<'_>,
     ) {
@@ -3750,11 +3792,17 @@ impl GraphicsPipeline {
             update_graphics_buffers(&mut *context.channel.maxwell3d, gpu_memory, is_indexed, false)
         );
         buffers!(context, bind_host_geometry_buffers(&mut *context.channel.maxwell3d, is_indexed));
-        context.guest_descriptor_queue.acquire_descriptor_buffer(
-            context.scheduler,
-            self.shared.num_descriptor_entries,
-            self.shared.uses_descriptor_buffer,
-        );
+        if self.shared.bindless.is_some() {
+            context
+                .guest_descriptor_queue
+                .acquire_bindless_bda(context.scheduler, self.shared.num_descriptor_entries);
+        } else {
+            context.guest_descriptor_queue.acquire_descriptor_buffer(
+                context.scheduler,
+                self.shared.num_descriptor_entries,
+                self.shared.uses_descriptor_buffer,
+            );
+        }
         geometry_tick
     }
 
@@ -3857,15 +3905,30 @@ impl GraphicsPipeline {
             if stage == 4 {
                 fragment_entry = first_entry;
             }
-            push_image_descriptors(
-                context.texture_cache,
-                context.guest_descriptor_queue,
-                info,
-                &mut rescaling,
-                &mut samplers_it,
-                &mut views_it,
-                self.stage_separates[stage].then_some(&mut separate_refs),
-            );
+            if shared.bindless.is_some() {
+                let registry =
+                    Arc::clone(context.bindless_heap.as_ref().expect("bindless heap").registry());
+                push_image_descriptors_bindless(
+                    context.texture_cache,
+                    context.scheduler,
+                    &registry,
+                    context.guest_descriptor_queue,
+                    info,
+                    &mut rescaling,
+                    &mut samplers_it,
+                    &mut views_it,
+                );
+            } else {
+                push_image_descriptors(
+                    context.texture_cache,
+                    context.guest_descriptor_queue,
+                    info,
+                    &mut rescaling,
+                    &mut samplers_it,
+                    &mut views_it,
+                    self.stage_separates[stage].then_some(&mut separate_refs),
+                );
+            }
             if captured_delta {
                 self.keep_image_descriptors(context.guest_descriptor_queue, stage, first_entry);
             }
@@ -4085,15 +4148,31 @@ impl GraphicsPipeline {
                     .guest_descriptor_queue
                     .add_entries(&self.kept_image_entries[first..first + count]);
             } else {
-                push_image_descriptors(
-                    context.texture_cache,
-                    context.guest_descriptor_queue,
-                    info,
-                    &mut rescaling,
-                    &mut samplers_it,
-                    &mut views_it,
-                    self.stage_separates[stage].then_some(&mut separate_refs),
-                );
+                if shared.bindless.is_some() {
+                    let registry = Arc::clone(
+                        context.bindless_heap.as_ref().expect("bindless heap").registry(),
+                    );
+                    push_image_descriptors_bindless(
+                        context.texture_cache,
+                        context.scheduler,
+                        &registry,
+                        context.guest_descriptor_queue,
+                        info,
+                        &mut rescaling,
+                        &mut samplers_it,
+                        &mut views_it,
+                    );
+                } else {
+                    push_image_descriptors(
+                        context.texture_cache,
+                        context.guest_descriptor_queue,
+                        info,
+                        &mut rescaling,
+                        &mut samplers_it,
+                        &mut views_it,
+                        self.stage_separates[stage].then_some(&mut separate_refs),
+                    );
+                }
                 self.keep_image_descriptors(context.guest_descriptor_queue, stage, first_entry);
             }
             Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
@@ -4239,7 +4318,13 @@ impl GraphicsPipeline {
         }
         debug_assert!(entry < guest_descriptor_queue.update_count());
         // SAFETY: the entry is one of the batch, and push_image_descriptors added an image there.
-        unsafe { (*guest_descriptor_queue.update_data().add(entry)).image.image_view }
+        unsafe {
+            if self.shared.bindless.is_some() {
+                (*guest_descriptor_queue.update_data().add(entry)).bindless.view
+            } else {
+                (*guest_descriptor_queue.update_data().add(entry)).image.image_view
+            }
+        }
     }
 
     /// Set 1 with the snapshots in it. False when no set could be made.
@@ -4360,6 +4445,16 @@ impl GraphicsPipeline {
                     *resolved_depth_feedback = true;
                     if separate {
                         feedback.push((entry, snapshot));
+                    } else if self.shared.bindless.is_some() {
+                        let slot = context
+                            .bindless_heap
+                            .as_ref()
+                            .expect("bindless heap")
+                            .registry()
+                            .get_or_register_sampled_image(context.scheduler, snapshot);
+                        context
+                            .guest_descriptor_queue
+                            .replace_bindless_sampled_image(entry, slot, snapshot);
                     } else {
                         context.guest_descriptor_queue.replace_sampled_image(entry, snapshot);
                     }
@@ -4476,6 +4571,16 @@ impl GraphicsPipeline {
                 if snapshot != vk::ImageView::null() {
                     if separate {
                         feedback.push((entry, snapshot));
+                    } else if self.shared.bindless.is_some() {
+                        let slot = context
+                            .bindless_heap
+                            .as_ref()
+                            .expect("bindless heap")
+                            .registry()
+                            .get_or_register_sampled_image(context.scheduler, snapshot);
+                        context
+                            .guest_descriptor_queue
+                            .replace_bindless_sampled_image(entry, slot, snapshot);
                     } else {
                         context.guest_descriptor_queue.replace_sampled_image(entry, snapshot);
                     }
@@ -4568,7 +4673,47 @@ impl GraphicsPipeline {
 
         let mut descriptor_buffer_offset = 0;
         let mut descriptor_buffer_chunk = 0;
-        if shared.descriptor_set_layout != vk::DescriptorSetLayout::null()
+        let mut bindless_bda = 0;
+        if shared.bindless.is_some() && num_entries != 0 {
+            let null_bda = buffer_runtime!(context).null_buffer_address();
+            let null_row = [null_bda as u32, (null_bda >> 32) as u32, 0, 0];
+            self.bindless_rows_scratch.clear();
+            self.bindless_rows_scratch.reserve(num_entries);
+            // SAFETY: `update_count == num_entries` was checked above and every entry was written
+            // via `add_bindless_row`.
+            let entries =
+                unsafe { std::slice::from_raw_parts(descriptor_data.get(), num_entries) };
+            for entry in entries {
+                // SAFETY: all entries in bindless mode are `BindlessEntry`.
+                let mut row = unsafe { entry.bindless.row };
+                if row[3] != 0 {
+                    row = null_row;
+                }
+                self.bindless_rows_scratch.push(row);
+            }
+            let heap = context.bindless_heap.as_deref_mut().expect("bindless heap");
+            let draw_args = heap.draw_args();
+            if self.last_bindless_generation == draw_args.current_generation()
+                && self.last_bindless_rows == self.bindless_rows_scratch
+            {
+                bindless_bda = self.last_bindless_bda;
+                draw_args.touch_frame(context.scheduler);
+            } else {
+                let Some((bda, generation)) = draw_args.write_rows(
+                    context.memory_allocator,
+                    context.scheduler,
+                    context.state_tracker,
+                    &self.bindless_rows_scratch,
+                ) else {
+                    log_debug!("Failed to reserve bindless draw-args memory, skipping draw");
+                    return false;
+                };
+                bindless_bda = bda;
+                self.last_bindless_bda = bda;
+                self.last_bindless_generation = generation;
+                self.last_bindless_rows.clone_from(&self.bindless_rows_scratch);
+            }
+        } else if shared.descriptor_set_layout != vk::DescriptorSetLayout::null()
             && shared.uses_descriptor_buffer
         {
             let reuse_allocation = self.last_descriptor_buffer_generation
@@ -4635,6 +4780,9 @@ impl GraphicsPipeline {
             render_area: *render_area,
             descriptor_buffer_offset,
             descriptor_buffer_chunk,
+            bindless_bda,
+            bindless_bind_set: false,
+            bindless_push_bda: false,
             is_rescaling,
             separate_set: self.current_separate_set.take(),
         };
@@ -4726,7 +4874,7 @@ impl GraphicsPipeline {
     fn record_binding(
         &mut self,
         context: &mut ConfigureContext<'_, '_>,
-        binding: PreparedBinding,
+        mut binding: PreparedBinding,
         descriptor_data: DescriptorData,
     ) {
         let shared = Arc::clone(&self.shared);
@@ -4753,6 +4901,11 @@ impl GraphicsPipeline {
         let bind_descriptor_buffer = has_set
             && shared.uses_descriptor_buffer
             && scheduler.update_descriptor_buffer_chunk(binding.descriptor_buffer_chunk);
+        if shared.bindless.is_some() {
+            let (bind_set, push_bda) = scheduler.update_bindless_graphics(binding.bindless_bda);
+            binding.bindless_bind_set = bind_set;
+            binding.bindless_push_bda = push_bda;
+        }
 
         let mut update_descriptors = true;
         if has_set
@@ -4770,7 +4923,9 @@ impl GraphicsPipeline {
                 self.keep_payload(descriptor_data, count);
             }
         }
-        let push_stages = if is_mesh_emulation {
+        let push_stages = if let Some(bindless) = &shared.bindless {
+            bindless.push_stages()
+        } else if is_mesh_emulation {
             vk::ShaderStageFlags::ALL_GRAPHICS | vk::ShaderStageFlags::COMPUTE
         } else if self.is_mesh_pipeline() {
             vk::ShaderStageFlags::ALL_GRAPHICS
@@ -4779,7 +4934,8 @@ impl GraphicsPipeline {
         } else {
             vk::ShaderStageFlags::ALL_GRAPHICS
         };
-        let overwrites_offset_zero = binding.render_area.uses_render_area
+        let overwrites_offset_zero = (shared.bindless.is_none()
+            && binding.render_area.uses_render_area)
             || is_mesh_emulation
             || !self.is_built()
             || self.failed();
@@ -4867,12 +5023,29 @@ impl Shared {
                 .mesh_emulation
                 .as_ref()
                 .is_some_and(|mesh_emulation| mesh_emulation.primitive_id_base);
-            let offset = if primitive_id_base {
+            let offset = if self.bindless.is_some() {
+                BINDLESS_RENDER_AREA_OFFSET
+            } else if primitive_id_base {
                 MESH_EMULATION_RENDER_AREA_OFFSET
             } else {
                 RENDERAREA_LAYOUT_OFFSET
             };
             push_constants_at(cmdbuf, layout, push_stages, offset, &binding.render_area.words);
+        }
+        if let Some(bindless) = &self.bindless {
+            if binding.bindless_bind_set {
+                bindless.bind_graphics(cmdbuf);
+            }
+            if binding.bindless_push_bda {
+                push_constants_at(
+                    cmdbuf,
+                    layout,
+                    push_stages,
+                    BINDLESS_DRAW_TABLE_BDA_OFFSET,
+                    &binding.bindless_bda,
+                );
+            }
+            return;
         }
         if self.descriptor_set_layout == vk::DescriptorSetLayout::null() {
             return;

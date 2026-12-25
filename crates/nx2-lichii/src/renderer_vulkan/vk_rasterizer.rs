@@ -54,6 +54,7 @@ use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation, OperationList, RasterizerDownloadArea,
 };
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
+use crate::renderer_vulkan::vk_bindless::BindlessHeap;
 use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
 use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
@@ -492,6 +493,7 @@ macro_rules! pipelines {
             &mut $self.guest_descriptor_queue,
             &mut $self.compute_pass_descriptor_queue,
             &mut $self.descriptor_buffer_ring,
+            $self.bindless_heap.as_mut(),
             &mut $self.render_pass_cache,
             &mut with_queries!($self, $channel)
             $(, $argument)*
@@ -1303,6 +1305,7 @@ pub struct RasterizerVulkan {
     pub guest_descriptor_queue: GuestDescriptorQueue,
     pub compute_pass_descriptor_queue: ComputePassDescriptorQueue,
     pub descriptor_buffer_ring: DescriptorBufferRing,
+    pub bindless_heap: Option<BindlessHeap>,
     pub blit_image: BlitImageHelper,
     pub render_pass_cache: RenderPassCache,
 
@@ -1483,6 +1486,8 @@ impl RasterizerVulkan {
             false,
         );
         let mut descriptor_buffer_ring = DescriptorBufferRing::new(&device, &memory_allocator);
+        let bindless_heap =
+            BindlessHeap::new(&device, &memory_allocator, scheduler.get_master_semaphore());
         let mut blit_image =
             BlitImageHelper::new(&device, &mut scheduler, &mut state_tracker, &mut descriptor_pool);
         let mut render_pass_cache = RenderPassCache::new(&device);
@@ -1497,6 +1502,8 @@ impl RasterizerVulkan {
             &mut compute_pass_descriptor_queue,
             sparse_regions,
         );
+        texture_cache_runtime
+            .set_bindless_registry(bindless_heap.as_ref().map(|h| Arc::clone(h.registry())));
         let mut texture_cache = TextureCache::new(
             &mut vk_texture_cache::Runtime {
                 this: &mut texture_cache_runtime,
@@ -1559,6 +1566,7 @@ impl RasterizerVulkan {
             &mut descriptor_pool,
             &mut guest_descriptor_queue,
             &mut descriptor_buffer_ring,
+            bindless_heap.as_ref().map(|h| Arc::clone(h.shared())),
             &mut render_pass_cache,
             &mut buffer_cache,
             &mut texture_cache,
@@ -1625,6 +1633,7 @@ impl RasterizerVulkan {
             guest_descriptor_queue,
             compute_pass_descriptor_queue,
             descriptor_buffer_ring,
+            bindless_heap,
             blit_image,
             render_pass_cache,
             texture_cache_runtime,
@@ -4022,6 +4031,7 @@ impl RasterizerVulkan {
             &mut self.guest_descriptor_queue,
             &mut self.compute_pass_descriptor_queue,
             &mut self.descriptor_buffer_ring,
+            self.bindless_heap.as_mut(),
             &mut self.render_pass_cache,
             &mut with_queries!(self, channel),
             &mut self.pipeline_cache,
@@ -5120,6 +5130,9 @@ impl RasterizerVulkan {
         self.guest_descriptor_queue.tick_frame();
         self.compute_pass_descriptor_queue.tick_frame();
         self.descriptor_buffer_ring.tick_frame();
+        if let Some(bindless_heap) = &mut self.bindless_heap {
+            bindless_heap.tick_frame();
+        }
         self.fence_manager.tick_frame();
         self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
         textures!(self, tick_frame());
@@ -5350,7 +5363,12 @@ impl RasterizerVulkan {
         self.query_cache_runtime
             .segments()
             .set_transform_feedback_enabled(maxwell3d.regs.transform_feedback_enabled != 0);
-        if self.descriptor_buffer_ring.needs_submit(&self.scheduler) {
+        if self.descriptor_buffer_ring.needs_submit(&self.scheduler)
+            || self
+                .bindless_heap
+                .as_ref()
+                .is_some_and(|heap| heap.needs_submit(&self.scheduler))
+        {
             self.draw_counter = 0;
             self.scheduler.flush(&mut self.state_tracker);
             self.pending_native_work = true;

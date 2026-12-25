@@ -627,15 +627,15 @@ impl UpdateDescriptorQueue {
         size: vk::DeviceSize,
     ) {
         if self.use_bindless_bda {
-            let (address, range) = if base_address == 0 || size == vk::WHOLE_SIZE {
-                (0u64, 0u32)
+            let row = if base_address == 0 || size == vk::WHOLE_SIZE {
+                // Sentinel row[3] == 1 instructs row packing to substitute null_buffer_address with size 0.
+                [0, 0, 0, 1]
             } else {
-                (base_address + offset, size.min(u64::from(u32::MAX)) as u32)
+                let address = base_address + offset;
+                let range = size.min(u64::from(u32::MAX)) as u32;
+                [address as u32, (address >> 32) as u32, range, 0]
             };
-            self.add_bindless_row(
-                [address as u32, (address >> 32) as u32, range, 0],
-                vk::ImageView::null(),
-            );
+            self.add_bindless_row(row, vk::ImageView::null());
             return;
         }
         if !self.use_descriptor_buffer {
