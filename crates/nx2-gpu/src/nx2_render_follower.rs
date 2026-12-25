@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Default engine-side spin before parking (`30 us`).
 pub const DEFAULT_SPIN: Duration = Duration::from_micros(30);
-/// Default render-side spin before parking (`20 us`: covers burst draw gaps while parking cleanly
-/// during longer back-thread stalls without burning a core on idle spin).
-pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(20);
+/// Default render-side spin before parking (`40 us`, matching Lichii `kDefaultRenderSpinUs`).
+pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(40);
 /// Default ring slot count (power of two).
 pub const DEFAULT_SLOTS: usize = 1024;
 

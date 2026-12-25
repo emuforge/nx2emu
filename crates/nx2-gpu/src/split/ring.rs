@@ -70,8 +70,17 @@ pub(crate) enum Entry<T> {
         groups: Dirty,
     },
     /// Coalesced block of constant buffer data writes (`Kind::CbData`).
-    /// Words live in `Batch::cb_words[start..start+count]`.
-    CbData { base_offset: u32, start: u32, count: u16, draw_pending: bool },
+    /// Words live in `Batch::cb_words[start..start+count]`; `slot_mask` and `slot_last` record
+    /// which `const_buffer.buffer[0..16]` slots were written and the index of the last word for
+    /// each slot (matching Lichii `gpu_split.cpp:2456-2465`).
+    CbData {
+        base_offset: u32,
+        start: u32,
+        count: u16,
+        slot_mask: u16,
+        slot_last: [u8; 16],
+        draw_pending: bool,
+    },
     /// Fast constant buffer bind (`Kind::CbBind`).
     CbBind { stage: u8, raw_config: u32, draw_pending: bool },
     /// Coalesced `draw.begin(Subsequent)` instances (`Kind::AddInstances`).
@@ -185,6 +194,8 @@ struct Common<T> {
     fenced_landed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
     is_idle: CachePadded<AtomicBool>,
+    /// `back_quiet`: true when the back is idle and settled (flushes/fences/list reads ran).
+    back_quiet: CachePadded<AtomicBool>,
     /// The front sleeps until there is something to do (cache-line isolated from back flags).
     front_sleeps: CachePadded<AtomicBool>,
     /// The front end was dropped.
@@ -223,6 +234,7 @@ impl<T> Common<T> {
             consumed: CachePadded(AtomicU64::new(0)),
             fenced_landed: CachePadded(AtomicU64::new(0)),
             is_idle: CachePadded(AtomicBool::new(false)),
+            back_quiet: CachePadded(AtomicBool::new(true)),
             front_sleeps: CachePadded(AtomicBool::new(false)),
             front_gone: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
@@ -296,6 +308,12 @@ impl<T> Front<T> {
 
     pub fn set_sleeping(&self, is_asleep: bool) {
         self.common.front_sleeps.0.store(is_asleep, Ordering::Relaxed);
+    }
+
+    /// Whether the back is currently idle and settled (`back_quiet`).
+    #[inline]
+    pub fn is_back_quiet(&self) -> bool {
+        self.common.back_quiet.0.load(Ordering::Acquire)
     }
 
     /// How far the back is.
@@ -417,10 +435,13 @@ impl<T> Front<T> {
 
     /// Coalesced constant buffer data write (`GpuSplit::CbDataWrite`).
     #[inline]
-    pub fn cb_data_write(&mut self, base_offset: u32, word: u32, draw_pending: bool) {
+    pub fn cb_data_write(&mut self, slot: u8, base_offset: u32, word: u32, draw_pending: bool) {
+        let slot = (slot & 15) as usize;
         if let Some(Entry::CbData {
             base_offset: prev_offset,
             count,
+            slot_mask,
+            slot_last,
             draw_pending: prev_pending,
             ..
         }) = self.batch.entries.last_mut()
@@ -428,7 +449,10 @@ impl<T> Front<T> {
             && *prev_pending == draw_pending
             && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
         {
+            let word_idx = *count as u8;
             self.batch.cb_words.push(word);
+            *slot_mask |= 1u16 << slot;
+            slot_last[slot] = word_idx;
             *count += 1;
             self.position += 1;
             if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
@@ -438,16 +462,34 @@ impl<T> Front<T> {
         }
         let start = self.batch.cb_words.len() as u32;
         self.batch.cb_words.push(word);
-        self.push(Entry::CbData { base_offset, start, count: 1, draw_pending });
+        let mut slot_last = [0u8; 16];
+        slot_last[slot] = 0;
+        self.push(Entry::CbData {
+            base_offset,
+            start,
+            count: 1,
+            slot_mask: 1u16 << slot,
+            slot_last,
+            draw_pending,
+        });
     }
 
-    /// Coalesced slice of constant buffer data writes (`CbData` block).
+    /// Coalesced slice of constant buffer data writes (`CbData` block) for contiguous Increasing
+    /// `CONST_BUFFER_DATA` methods starting at `first_slot`.
     #[inline]
-    pub fn cb_data_words(&mut self, mut base_offset: u32, mut words: &[u32], draw_pending: bool) {
+    pub fn cb_data_words(
+        &mut self,
+        mut first_slot: u8,
+        mut base_offset: u32,
+        mut words: &[u32],
+        draw_pending: bool,
+    ) {
         while !words.is_empty() {
             if let Some(Entry::CbData {
                 base_offset: prev_offset,
                 count,
+                slot_mask,
+                slot_last,
                 draw_pending: prev_pending,
                 ..
             }) = self.batch.entries.last_mut()
@@ -456,9 +498,16 @@ impl<T> Front<T> {
                 && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
             {
                 let take = words.len().min((MAX_CB_BLOCK - *count) as usize);
+                let base_idx = *count;
                 self.batch.cb_words.extend_from_slice(&words[..take]);
+                for k in 0..take {
+                    let s = (usize::from(first_slot) + k) & 15;
+                    *slot_mask |= 1u16 << s;
+                    slot_last[s] = (base_idx as usize + k) as u8;
+                }
                 *count += take as u16;
                 self.position += take as u64;
+                first_slot = first_slot.wrapping_add(take as u8) & 15;
                 base_offset = base_offset.wrapping_add(take as u32 * 4);
                 words = &words[take..];
                 if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
@@ -469,13 +518,23 @@ impl<T> Front<T> {
             let take = words.len().min(MAX_CB_BLOCK as usize);
             let start = self.batch.cb_words.len() as u32;
             self.batch.cb_words.extend_from_slice(&words[..take]);
+            let mut slot_mask = 0u16;
+            let mut slot_last = [0u8; 16];
+            for k in 0..take {
+                let s = (usize::from(first_slot) + k) & 15;
+                slot_mask |= 1u16 << s;
+                slot_last[s] = k as u8;
+            }
             self.batch.entries.push(Entry::CbData {
                 base_offset,
                 start,
                 count: take as u16,
+                slot_mask,
+                slot_last,
                 draw_pending,
             });
             self.position += take as u64;
+            first_slot = first_slot.wrapping_add(take as u8) & 15;
             base_offset = base_offset.wrapping_add(take as u32 * 4);
             words = &words[take..];
             self.maybe_publish();
@@ -879,6 +938,12 @@ impl<T> Back<T> {
         self.common.wake_front();
     }
 
+    /// Updates `back_quiet` (`GpuSplit::back_quiet`).
+    #[inline]
+    pub fn set_quiet(&self, quiet: bool) {
+        self.common.back_quiet.0.store(quiet, Ordering::SeqCst);
+    }
+
     /// Marks all back fence operations up to the current `consumed` position as landed.
     #[inline]
     pub fn mark_fences_landed(&self) {
@@ -1001,8 +1066,8 @@ mod tests {
         let (mut front, thread) = start();
         front.state_write(10, 100, false, Dirty::ALL);
         front.state_write(11, 200, true, Dirty::TARGETS);
-        front.cb_data_write(0, 300, false);
-        front.cb_data_write(4, 400, false);
+        front.cb_data_write(0, 0, 300, false);
+        front.cb_data_write(1, 4, 400, false);
         front.cb_bind(0, 500, false);
         front.add_instances(4);
         front.add_instances(4);
@@ -1086,11 +1151,11 @@ mod tests {
     fn cb_data_words_coalesces_contiguous_slices_and_respects_publish_hold() {
         let (mut front, thread) = start();
         front.set_publish_hold(true);
-        front.cb_data_words(0, &[10, 20, 30, 40], false);
-        front.cb_data_words(16, &[50, 60], false);
+        front.cb_data_words(0, 0, &[10, 20, 30, 40], false);
+        front.cb_data_words(4, 16, &[50, 60], false);
         // More than MAX_CB_BLOCK words splits cleanly across blocks.
         let big: Vec<u32> = (100..400).collect();
-        front.cb_data_words(24, &big, false);
+        front.cb_data_words(6, 24, &big, false);
         front.set_publish_hold(false);
         front.publish();
         drop(front);

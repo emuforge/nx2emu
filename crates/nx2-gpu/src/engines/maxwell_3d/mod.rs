@@ -414,6 +414,19 @@ impl Context<'_> {
         if self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
             self.draw_deferred(true);
         }
+        let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+        if control == ShadowRamControl::Replay {
+            // Lichii `WriteStateRegisters` (`maxwell_3d.cpp:960-968`): Replay substitutes shadow
+            // values per register, so fall back to `CallMethod`.
+            for &entry in writes {
+                let method = (entry as u32 & 0xfff) as usize;
+                let value = (entry >> 32) as u32;
+                if method < NUM_REGS {
+                    self.maxwell_3d_call_method(method, value, true, &mut []);
+                }
+            }
+            return;
+        }
         if has_fast_draw_break && nx2_fast_draw::enabled() {
             nx2_fast_draw::break_(Reason::Register, first_break_method);
         }
@@ -421,10 +434,8 @@ impl Context<'_> {
         maxwell_3d.groups = maxwell_3d.groups | groups;
         let regs = maxwell_3d.regs.reg_array_fixed_mut();
         let shadow = maxwell_3d.shadow_state.reg_array_fixed_mut();
-        let track_shadow = matches!(
-            ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
-            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
-        );
+        let track_shadow =
+            matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
         let flags = &mut maxwell_3d.dirty.flags;
         match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
             (true, Some(rv)) if !rv.has_custom_key_mask() => {
@@ -437,8 +448,11 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
-                    regs[method] = value;
                     shadow[method] = value;
+                    if regs[method] == value {
+                        continue;
+                    }
+                    regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
                     rv.note_prepacked_into(
@@ -461,6 +475,9 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
+                    if regs[method] == value {
+                        continue;
+                    }
                     regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
@@ -484,8 +501,11 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
-                    regs[method] = value;
                     shadow[method] = value;
+                    if regs[method] == value {
+                        continue;
+                    }
+                    regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
                     rv.note_unchecked_into(method, &mut words_mask, &mut key);
@@ -502,6 +522,9 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
+                    if regs[method] == value {
+                        continue;
+                    }
                     regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
@@ -517,8 +540,11 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
-                    regs[method] = value;
                     shadow[method] = value;
+                    if regs[method] == value {
+                        continue;
+                    }
+                    regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
                 }
@@ -531,6 +557,9 @@ impl Context<'_> {
                         continue;
                     }
                     let value = (entry >> 32) as u32;
+                    if regs[method] == value {
+                        continue;
+                    }
                     regs[method] = value;
                     flags[((lo >> 16) & 0xff) as usize] = true;
                     flags[(lo >> 24) as usize] = true;
@@ -539,18 +568,45 @@ impl Context<'_> {
         }
     }
 
-    /// Coalesced back-side constant buffer block write (`WriteConstBufferBlock`).
+    /// Coalesced back-side constant buffer block write (`WriteConstBufferBlock`,
+    /// `maxwell_3d.cpp:1138-1163`).
     #[inline]
     pub(crate) fn maxwell_3d_write_cb_block(
         &mut self,
         base_offset: u32,
+        slot_mask: u16,
+        slot_last: [u8; 16],
         words: &[u32],
         draw_pending: bool,
     ) {
         if draw_pending && self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
             self.draw_deferred(true);
         }
-        self.channel.engines.maxwell_3d.regs.const_buffer.offset = base_offset;
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let track_shadow = matches!(
+            maxwell_3d.shadow_state.shadow_ram_control,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
+        let mut mask = slot_mask;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let word_idx = usize::from(slot_last[slot]);
+            if let Some(&val) = words.get(word_idx) {
+                let method = CONST_BUFFER_DATA + slot;
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = val;
+                if track_shadow {
+                    maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = val;
+                }
+                let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+                flags[usize::from(tables[0][method])] = true;
+                flags[usize::from(tables[1][method])] = true;
+                if let Some(rv) = &mut maxwell_3d.render_view_writes {
+                    rv.note(method as u32);
+                }
+            }
+        }
+        maxwell_3d.regs.const_buffer.offset = base_offset;
         self.process_cb_multi_data(words);
     }
 
@@ -902,7 +958,10 @@ impl Context<'_> {
             return; // slot field is 5 bits; the state array holds 18
         }
         let old = maxwell_3d.state.shader_stages[stage_index].const_buffers[slot];
-        if !maxwell_3d.is_new_bind(stage_index, slot, buffer, map_serial) {
+        // Lichii `maxwell_3d.cpp:1549`: include whether `render_view_writes` is active in the
+        // bind token so enabling GPURender view tracking mid-stream never skips `note_bind`.
+        let token = (map_serial << 1) | u64::from(maxwell_3d.render_view_writes.is_some());
+        if !maxwell_3d.is_new_bind(stage_index, slot, buffer, token) {
             return;
         }
         if old != buffer {

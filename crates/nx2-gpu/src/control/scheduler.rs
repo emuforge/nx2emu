@@ -116,6 +116,7 @@ impl Gpu {
 
     /// `ReleaseChannel`.
     pub(crate) fn close(&mut self, id: i32) {
+        self.shared.snapshot_copier.wait_all();
         if let Some(mut channel) = self.channels.remove(&id) {
             self.shared.semaphores.remove(id);
             if self.shared.split.is_some() {

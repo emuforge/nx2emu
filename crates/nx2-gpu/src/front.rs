@@ -412,6 +412,7 @@ enum Then {
 /// `DeviceMemoryManager::Unmap`: the caches over the range are invalidated while its memory is still there. What they hold
 /// of memory by other addresses stays.
 fn unmap_device(shared: &mut Shared, device: u64, size: u64) {
+    shared.snapshot_copier.wait_all();
     // A renderer with a thread of its own still has work that sees the memory.
     shared.catch_up();
     // Another one keeps what it has by places in memory, and these are none.
@@ -553,7 +554,7 @@ impl Worker {
                             || (matches!(channel.hold, Some(Hold::Memory { .. }))
                                 && channel.front.is_coming)
                     });
-                    if needs_gpu_flush {
+                    if needs_gpu_flush || !split.ring.is_back_quiet() {
                         split.ring.publish();
                         if !split.view.request_render_flush() {
                             split.ring.request_flush();

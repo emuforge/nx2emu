@@ -1,6 +1,6 @@
 //! Address spaces: from a graphics address to memory.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,8 +91,28 @@ fn next_id() -> u64 {
     LAST.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The mappings of one address space. They are kept as ranges, so the size of a page does not matter.
+/// Immutable point-in-time snapshot of a [`Space`]'s address ranges for background command-list
+/// snapshot copying (`SnapshotCopier`), avoiding cloning `log` or the 128 KiB `Near` cache.
 #[derive(Clone, Debug)]
+pub struct SpaceSnapshot {
+    ranges: BTreeMap<u64, Range>,
+}
+
+impl SpaceSnapshot {
+    /// Looks up `at` in the immutable interval map.
+    #[must_use]
+    pub fn find(&self, at: GpuVa) -> Option<Found> {
+        let (&start, &range) = self.ranges.range(..=at.0).next_back()?;
+        (range.end > at.0).then(|| Found {
+            target: range.target.map(|target| target + (at.0 - start)),
+            left: range.end - at.0,
+            kind: range.kind,
+        })
+    }
+}
+
+/// The mappings of one address space. They are kept as ranges, so the size of a page does not matter.
+#[derive(Debug)]
 pub struct Space {
     /// A copy has the same.
     id: u64,
@@ -103,6 +123,22 @@ pub struct Space {
     /// The last of them.
     log: Vec<Change>,
     near: Near,
+    /// Cached immutable snapshot of `ranges`, invalidated automatically when `changes` advances.
+    cached_snapshot: RefCell<Option<(u64, Arc<SpaceSnapshot>)>>,
+}
+
+impl Clone for Space {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            ranges: self.ranges.clone(),
+            syncpoints: self.syncpoints,
+            changes: self.changes,
+            log: self.log.clone(),
+            near: self.near.clone(),
+            cached_snapshot: RefCell::new(None),
+        }
+    }
 }
 
 impl Default for Space {
@@ -114,11 +150,26 @@ impl Default for Space {
             changes: 0,
             log: Vec::new(),
             near: Near::default(),
+            cached_snapshot: RefCell::new(None),
         }
     }
 }
 
 impl Space {
+    /// Returns a cheap `Arc` snapshot of this space's current mappings, rebuilding only when
+    /// mappings have changed since the last snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<SpaceSnapshot> {
+        let mut cache = self.cached_snapshot.borrow_mut();
+        if let Some((serial, snap)) = cache.as_ref()
+            && *serial == self.changes
+        {
+            return Arc::clone(snap);
+        }
+        let snap = Arc::new(SpaceSnapshot { ranges: self.ranges.clone() });
+        *cache = Some((self.changes, Arc::clone(&snap)));
+        snap
+    }
     /// Which space this is, or is a copy of.
     pub(crate) const fn id(&self) -> u64 {
         self.id
@@ -407,6 +458,62 @@ impl Memory {
                     (Some(device), place, bytes)
                 }
                 Some((None, left, _)) => (None, None, left),
+                None => {
+                    all = false;
+                    (None, None, 4096 - current.page_offset())
+                }
+            };
+            let count = usize::try_from(left).map_or(rest.len(), |left| left.min(rest.len()));
+            match place {
+                Some(place) => self.physical.copy_out(place, &mut rest[..count]),
+                None => {
+                    let handled = device_addr.is_some_and(|device| {
+                        self.ranges.read_kept(&self.physical, device, &mut rest[..count])
+                    });
+                    if !handled {
+                        rest[..count].fill(0);
+                    }
+                }
+            }
+            done += count;
+        }
+        all
+    }
+
+    /// Reads through an immutable [`SpaceSnapshot`] (and optional device [`SpaceSnapshot`]) on a
+    /// background worker thread (`SnapshotCopier`). Sparse parts give zero; returns `false` if any
+    /// byte is unmapped.
+    pub fn read_snapshot(
+        &self,
+        space: &SpaceSnapshot,
+        device_space: Option<&SpaceSnapshot>,
+        at: GpuVa,
+        out: &mut [u8],
+    ) -> bool {
+        let (mut done, mut all) = (0, true);
+        while done < out.len() {
+            let rest = &mut out[done..];
+            let size = rest.len() as u64;
+            let current = at.add(done as u64);
+            let found = space.find(current).and_then(|found| match found.target {
+                None => Some((None, found.left)),
+                Some(target) => {
+                    let (address, left) = match device_space {
+                        None => (target, found.left),
+                        Some(dev) => {
+                            let dev = dev.find(GpuVa(target))?;
+                            (dev.target?, dev.left.min(found.left))
+                        }
+                    };
+                    Some((Some(address), left.min(self.ranges.left(address)?)))
+                }
+            });
+            let (device_addr, place, left) = match found {
+                Some((Some(device), left)) => {
+                    let (place, bytes) = self.ranges.find(device, left.min(size));
+                    (Some(device), place, bytes)
+                }
+                Some((None, left)) => (None, None, left),
                 None => {
                     all = false;
                     (None, None, 4096 - current.page_offset())

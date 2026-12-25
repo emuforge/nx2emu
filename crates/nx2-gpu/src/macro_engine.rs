@@ -747,6 +747,30 @@ struct Host<'a, 'b> {
     context: &'a mut Context<'b>,
     class: Class,
     guard: Option<&'a mut BackMacroGuard>,
+    /// Batched consecutive `DATA_UPLOAD` words emitted by a compute macro on the split front
+    /// (Lichii `kepler_compute.cpp:3310-3331`).
+    compute_upload_batch: Vec<u32>,
+}
+
+impl Host<'_, '_> {
+    #[inline]
+    fn flush_compute_upload_batch(&mut self) {
+        if !self.compute_upload_batch.is_empty() {
+            let count = self.compute_upload_batch.len();
+            self.context.front_compute_words(
+                crate::engines::kepler_compute::DATA_UPLOAD,
+                &self.compute_upload_batch,
+                count,
+            );
+            self.compute_upload_batch.clear();
+        }
+    }
+}
+
+impl Drop for Host<'_, '_> {
+    fn drop(&mut self) {
+        self.flush_compute_upload_batch();
+    }
 }
 
 /// Specialized zero-branch macro host for split-front 3D execution (99% of macro calls).
@@ -854,7 +878,8 @@ impl Context<'_> {
                 let mut host = FrontThreedHost { context: self, unchanged: &UNCHANGED };
                 program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host)
             } else {
-                let mut host = Host { context: self, class, guard: None };
+                let mut host =
+                    Host { context: self, class, guard: None, compute_upload_batch: Vec::new() };
                 program.run_slice(LONGEST, start, parameters, scratch_fifo, data_ram, &mut host)
             };
             self.shared.macros[code].program = Some(program);
@@ -914,8 +939,9 @@ impl Context<'_> {
         let macros = &mut self.shared.macros[code];
         macros.prepare();
         let result = if let Some(program) = macros.program.take() {
-            let mut host = Host { context: self, class, guard };
+            let mut host = Host { context: self, class, guard, compute_upload_batch: Vec::new() };
             let result = program.run(LONGEST, start, parameters, data_ram, &mut host);
+            drop(host);
             self.shared.macros[code].program = Some(program);
             result
         } else {
@@ -923,9 +949,10 @@ impl Context<'_> {
             let mut words = std::mem::take(&mut macros.code);
             let mut memo = std::mem::take(&mut macros.memo);
             macros.later = Some(Vec::new());
-            let mut host = Host { context: self, class, guard };
+            let mut host = Host { context: self, class, guard, compute_upload_batch: Vec::new() };
             let result =
                 memo.run(LONGEST, generation, &mut words, start, parameters, data_ram, &mut host);
+            drop(host);
             let macros = &mut self.shared.macros[code];
             for (at, word) in macros.later.take().into_iter().flatten() {
                 words.set(at, word);
@@ -975,10 +1002,23 @@ impl Context<'_> {
         fifo: &mut Vec<u32>,
         data_ram: &mut [u32],
     ) {
-        let registers = self.channel.engines.registers(class);
-        let address = u64::from(registers[MEM_ADDRESS_A] & 0x1ff_ffff) << 32
-            | u64::from(registers[MEM_ADDRESS_B]);
-        let ram = registers[DATA_RAM_ADDRESS] as usize;
+        // Lichii `FrontDmaRead/Write/Reduction/Sync` (`maxwell_3d.cpp:3324, 3441, 3473, 3500`):
+        // sync back-owned DMA address/RAM registers before using them on the split front.
+        let (addr_hi, addr_lo, ram) = if self.is_front() && class == Class::Threed {
+            (
+                self.front_register(MEM_ADDRESS_A),
+                self.front_register(MEM_ADDRESS_B),
+                self.front_register(DATA_RAM_ADDRESS) as usize,
+            )
+        } else {
+            let registers = self.channel.engines.registers(class);
+            (
+                registers[MEM_ADDRESS_A],
+                registers[MEM_ADDRESS_B],
+                registers[DATA_RAM_ADDRESS] as usize,
+            )
+        };
+        let address = u64::from(addr_hi & 0x1ff_ffff) << 32 | u64::from(addr_lo);
         let taken = match method {
             DMA_WRITE => value.min(LARGEST_DMA) as usize,
             DMA_REDUCTION => 2,
@@ -1108,6 +1148,13 @@ impl mme::Host for Host<'_, '_> {
         self.context.shared.counts.macro_methods += 1;
         match self.class {
             Class::Compute => {
+                if self.context.is_front() && method == crate::engines::kepler_compute::DATA_UPLOAD
+                {
+                    self.context.channel.engines.kepler_compute.native_registers[method] = value;
+                    self.compute_upload_batch.push(value);
+                    return true;
+                }
+                self.flush_compute_upload_batch();
                 self.context.kepler_compute_call_method(method, value, true, data_ram);
             }
             _ if self.context.is_front() => {

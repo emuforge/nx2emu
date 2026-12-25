@@ -168,11 +168,13 @@ impl Context<'_> {
             return true;
         }
         if self.is_front() {
+            let mut valve = false;
             match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
             {
-                AcquireCheck::MetByQueued(_) => {
+                AcquireCheck::MetByQueued(release) => {
+                    // Lichii `puller.cpp:358`: sync only up to the release position itself.
                     if let Some(split) = &mut self.shared.split {
-                        split.writes.note_sync(split.ring.position());
+                        split.writes.note_sync(release);
                     }
                     return true;
                 }
@@ -181,48 +183,17 @@ impl Context<'_> {
                     if self.shared.semaphores.latched(owner) {
                         return true;
                     }
+                    // Lichii `puller.cpp:367-385`: poll without draining for 1 ms; once 1 ms
+                    // elapses, fall through to drain the split (1 ms safety valve) so work that
+                    // only a drain/idle hook finishes lands without waiting 2 s.
                     if acquire.last_drain.elapsed() < Duration::from_millis(1) {
                         return false;
                     }
-                    // The word is not GPU-cached and nothing queued meets it yet: kick deferred
-                    // work and pending fences asynchronously on the back without stalling the
-                    // front thread (matching `front_kick` on baseline).
-                    let now = Instant::now();
-                    if let Some(pending) = &mut self.channel.puller.pending_acquire {
-                        pending.last_drain = now;
-                        pending.last_fences = now;
-                    }
-                    self.front_kick_async();
-                    if self.shared.semaphores.latched(owner) {
-                        return true;
-                    }
-                    if !acquire.reported && acquire.since.elapsed() > Duration::from_secs(2) {
-                        let (current, met) = self.front_drain_and_check_semaphore(
-                            acquire.address,
-                            acquire.operation,
-                            acquire.value,
-                            Some(true),
-                        );
-                        if self.shared.semaphores.latched(owner) || met {
-                            return true;
-                        }
-                        if let Some(pending) = &mut self.channel.puller.pending_acquire {
-                            pending.reported = true;
-                        }
-                        let PendingAcquire { address, value, operation, .. } = acquire;
-                        log::error(format_args!(
-                            "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
-                        ));
-                    }
-                    return false;
+                    valve = true;
                 }
                 AcquireCheck::Drain => {
                     if self.shared.semaphores.latched(owner) {
                         return true;
-                    }
-                    // Respect the 1 ms safety valve for GPU-written / unsettled acquires.
-                    if acquire.last_drain.elapsed() < Duration::from_millis(1) {
-                        return false;
                     }
                 }
             }
@@ -235,14 +206,8 @@ impl Context<'_> {
                 acquire.address,
                 acquire.operation,
                 acquire.value,
-                kick.then_some(false),
+                kick.then_some(valve),
             );
-            // Reset the 1 ms valve from the end of the drain (matching Lichii `puller.cpp:447`)
-            // so a waiting GPU-written/unsettled acquire drains at most once per 1 ms instead of
-            // draining on every single poll iteration.
-            if let Some(pending) = &mut self.channel.puller.pending_acquire {
-                pending.last_drain = Instant::now();
-            }
             if self.shared.semaphores.latched(owner) || met {
                 return true;
             }
@@ -255,7 +220,8 @@ impl Context<'_> {
                     "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
                 ));
             }
-            if let Some(pending) = &mut self.channel.puller.pending_acquire {
+            if valve && let Some(pending) = &mut self.channel.puller.pending_acquire {
+                // Lichii `puller.cpp:447`: measure the next 1 ms valve from the end of the drain.
                 pending.last_drain = Instant::now();
             }
             return false;
@@ -383,7 +349,14 @@ impl Context<'_> {
                 && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
             {
                 registered = true;
-                if !self.shared.semaphores.add(owner, device, payload, operation) {
+                let seen = self.front_semaphore_word(address);
+                if !self.shared.semaphores.add_with_seen(
+                    owner,
+                    device,
+                    payload,
+                    operation,
+                    Some(seen),
+                ) {
                     log::error(format_args!(
                         "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
                     ));
@@ -391,12 +364,12 @@ impl Context<'_> {
             }
             let check = self.front_check_acquire(address, operation, payload, false);
             match check {
-                AcquireCheck::MetByQueued(_) => {
+                AcquireCheck::MetByQueued(release) => {
                     if registered {
                         self.shared.semaphores.remove(owner);
                     }
                     if let Some(split) = &mut self.shared.split {
-                        split.writes.note_sync(split.ring.position());
+                        split.writes.note_sync(release);
                     }
                     self.shared.note_fast_draw_sync();
                     return;
@@ -410,13 +383,19 @@ impl Context<'_> {
                 }
                 AcquireCheck::NotMet | AcquireCheck::Drain => {}
             }
-            if !registered
-                && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
-                && !self.shared.semaphores.add(owner, device, payload, operation)
-            {
-                log::error(format_args!(
-                    "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
-                ));
+            if !registered && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address) {
+                let seen = self.front_semaphore_word(address);
+                if !self.shared.semaphores.add_with_seen(
+                    owner,
+                    device,
+                    payload,
+                    operation,
+                    Some(seen),
+                ) {
+                    log::error(format_args!(
+                        "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
+                    ));
+                }
             }
             if check == AcquireCheck::Drain {
                 let (_, met) =
@@ -433,9 +412,9 @@ impl Context<'_> {
                 // Re-check after registering the waiter (closes the window between the first
                 // check and `semaphores.add` for monotonic acquires as well).
                 match self.front_check_acquire(address, operation, payload, false) {
-                    AcquireCheck::MetByQueued(_) => {
+                    AcquireCheck::MetByQueued(release) => {
                         if let Some(split) = &mut self.shared.split {
-                            split.writes.note_sync(split.ring.position());
+                            split.writes.note_sync(release);
                         }
                         self.shared.note_fast_draw_sync();
                         return self.shared.semaphores.remove(owner);
@@ -514,8 +493,7 @@ impl Context<'_> {
             return self.query(Class::Channel, address, QueryType::Payload, properties, payload, 0);
         }
         self.shared.counts.acquires += 1;
-        nx2_fast_draw::break_(Reason::Fence, 0);
-        let is_ready = |word: u32| match operation {
+        let is_ready = move |word: u32| match operation {
             0 => word == payload,
             2 => word >= payload,
             3 => word.wrapping_sub(payload).cast_signed() >= 0,
@@ -523,6 +501,33 @@ impl Context<'_> {
             5 => word & payload == 0,
             _ => true,
         };
+        if self.is_front() {
+            // Lichii `puller.cpp:761-795`: SEM_EXECUTE acquire drains the split, reads the word
+            // on the back, and releases fences if not met yet.
+            self.shared.break_fast_draw();
+            self.shared.note_fast_draw_sync();
+            let after = self.shared.split.as_deref().map_or(0, |s| s.ring.position());
+            if let Some(split) = self.shared.split.as_deref_mut() {
+                split.writes.note_sync(after);
+            }
+            let word = self
+                .on_back("a SEM_EXECUTE acquire", after, move |ctx| {
+                    let w = ctx.read_semaphore_word(address);
+                    if is_ready(w) {
+                        return w;
+                    }
+                    ctx.release_fences(true);
+                    ctx.read_semaphore_word(address)
+                })
+                .unwrap_or_else(|| self.front_semaphore_word(address));
+            if !is_ready(word) {
+                log::error(format_args!(
+                    "SEM_EXECUTE op {operation} at {address:#x}: {word:#x} vs {payload:#x} not met, continuing"
+                ));
+            }
+            return;
+        }
+        nx2_fast_draw::break_(Reason::Fence, 0);
         if is_ready(self.read_semaphore_word(address)) {
             return;
         }

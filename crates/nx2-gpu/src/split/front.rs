@@ -24,8 +24,8 @@ use super::{BackState, Landing, ListSlot, Split, Wrote};
 use crate::classes::Class;
 use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::draw_manager::{
-    DRAW_BEGIN, DRAW_END, INDEX_BUFFER_COUNT, INDEX_BUFFER_FIRST, VERTEX_BUFFER_COUNT,
-    VERTEX_BUFFER_FIRST,
+    DRAW_BEGIN, DRAW_END, INDEX_BUFFER_COUNT, INDEX_BUFFER_FIRST, INLINE_INDEX_2X16_EVEN,
+    INLINE_INDEX_4X8_INDEX0, VERTEX_BUFFER_COUNT, VERTEX_BUFFER_FIRST,
 };
 use crate::engines::engine_upload;
 use crate::engines::fermi_2d;
@@ -309,7 +309,7 @@ impl Context<'_> {
     }
 
     /// The back does `f` with this channel, behind what was sent before `after`, and the front waits for its answer.
-    pub(super) fn on_back<R: Send + 'static>(
+    pub(crate) fn on_back<R: Send + 'static>(
         &mut self,
         what: &'static str,
         after: u64,
@@ -534,7 +534,8 @@ impl Context<'_> {
                 let space = self.shared.spaces.get(&space_id);
                 let serial = space.map_or(0, |s| self.shared.memory.changes(s));
                 let Some(split) = self.shared.split.as_deref_mut() else { return };
-                split.ring.cb_data_write(base_offset, argument, draw_pending);
+                let slot = (method - CONST_BUFFER_DATA) as u8;
+                split.ring.cb_data_write(slot, base_offset, argument, draw_pending);
                 if page_off <= 0xffc
                     && cached.0 == space_id
                     && cached.1 == serial
@@ -744,7 +745,8 @@ impl Context<'_> {
                 let space = self.shared.spaces.get(&space_id);
                 let serial = space.map_or(0, |s| self.shared.memory.changes(s));
                 let Some(split) = self.shared.split.as_deref_mut() else { return };
-                split.ring.cb_data_write(base_offset, value, draw_pending);
+                let slot = (method - CONST_BUFFER_DATA) as u8;
+                split.ring.cb_data_write(slot, base_offset, value, draw_pending);
                 if page_off <= 0xffc
                     && cached.0 == space_id
                     && cached.1 == serial
@@ -811,6 +813,33 @@ impl Context<'_> {
                 }
             }
             reg_index::INLINE_DATA => wrote = Some(uploaded(regs.reg_array())),
+            maxwell_3d::RENDER_ENABLE_MODE => {
+                // Lichii `FrontNoteWrites` (`maxwell_3d.cpp:3297-3309`): conditional rendering
+                // reads from memory flush caches over the condition when active or when override
+                // may have been set by a back-executed macro.
+                let ov_back = front.is_back_owned(reg_index::RENDER_ENABLE_OVERRIDE);
+                let use_re = regs.render_enable_override
+                    == maxwell_3d::render_enable::Override::UseRenderEnable;
+                let reads_mem = matches!(
+                    regs.render_enable.mode,
+                    maxwell_3d::render_enable::Mode::Conditional
+                        | maxwell_3d::render_enable::Mode::IfEqual
+                        | maxwell_3d::render_enable::Mode::IfNotEqual
+                );
+                if (ov_back || use_re) && reads_mem {
+                    wrote = Some(Wrote::Caches);
+                }
+            }
+            reg_index::SYNC_INFO => {
+                let sync_point = regs.sync_info.sync_point();
+                halves!(self, split, memory);
+                let _ = memory;
+                split.ring.method(class, method, argument, is_last_call);
+                let pos = split.ring.position();
+                split.writes.note_shim_write(pos);
+                split.writes.note_syncpoint_increment(sync_point, pos);
+                return;
+            }
             _ if is_only_sent(method) => {}
             // Draws, and what the draw manager makes them of.
             _ => {
@@ -862,8 +891,9 @@ impl Context<'_> {
             const_buffer.offset = base_offset.wrapping_add(bytes);
             let draw_pending = self.channel.front.draw_pending;
             self.channel.front.in_instance_loop = false;
+            let first_slot = (start_method - CONST_BUFFER_DATA) as u8;
             halves!(self, split, memory);
-            split.ring.cb_data_words(base_offset, args, draw_pending);
+            split.ring.cb_data_words(first_slot, base_offset, args, draw_pending);
             split.note(memory, Wrote::At(addr, u64::from(bytes)));
             return;
         }
@@ -927,15 +957,49 @@ impl Context<'_> {
         pending: usize,
     ) -> bool {
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let control = maxwell_3d.shadow_state.shadow_ram_control;
+        let tracked =
+            matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
         let wrote = match method {
             CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END => {
+                if let Some(&last) = words.last() {
+                    if tracked {
+                        maxwell_3d.shadow_state.reg_array_mut()[method] = last;
+                    }
+                    maxwell_3d.regs.reg_array_mut()[method] = last;
+                }
                 let const_buffer = &mut maxwell_3d.regs.const_buffer;
                 let (offset, size) = (const_buffer.offset, words.len() as u32 * 4);
                 const_buffer.offset = offset.wrapping_add(size);
                 let size = size.min(const_buffer.size.saturating_sub(offset));
+                self.channel.front.in_instance_loop = false;
                 Wrote::At(const_buffer.address() + u64::from(offset), size.into())
             }
-            reg_index::INLINE_DATA => uploaded(maxwell_3d.regs.reg_array()),
+            reg_index::INLINE_DATA => {
+                if let Some(&last) = words.last() {
+                    if tracked {
+                        maxwell_3d.shadow_state.reg_array_mut()[method] = last;
+                    }
+                    maxwell_3d.regs.reg_array_mut()[method] = last;
+                }
+                self.channel.front.in_instance_loop = false;
+                uploaded(maxwell_3d.regs.reg_array())
+            }
+            reg_index::DRAW_INLINE_INDEX | INLINE_INDEX_2X16_EVEN | INLINE_INDEX_4X8_INDEX0
+                if control != ShadowRamControl::Replay =>
+            {
+                // Lichii `FrontCallMultiMethod` (`maxwell_3d.cpp:2652-2690`): batch inline index
+                // words into a single MultiMethod entry.
+                if let Some(&last) = words.last() {
+                    if tracked {
+                        maxwell_3d.shadow_state.reg_array_mut()[method] = last;
+                    }
+                    maxwell_3d.regs.reg_array_mut()[method] = last;
+                }
+                self.channel.front.draw_pending = true;
+                self.channel.front.in_instance_loop = false;
+                Wrote::Caches
+            }
             _ => return false,
         };
         self.send_words(Class::Threed, method, words, pending, wrote);
@@ -974,21 +1038,26 @@ impl Context<'_> {
         let is_same = std::mem::replace(&mut registers[method], argument) == argument;
         let wrote = match method {
             kepler_compute::REPORT_SEMAPHORE_D => {
-                let address =
-                    u64::from(registers[0x6c0] & 0x1ff_ffff) << 32 | u64::from(registers[0x6c1]);
-                let is_reduction = argument >> 3 & 1 != 0;
-                let is_short = is_reduction || argument >> 28 & 1 != 0;
-                let size = if is_short { 4 } else { 16 };
-                let payload = (!is_reduction).then_some(registers[0x6c2]);
-                let landing = if is_short { Landing::Fenced } else { Landing::Back };
-                Some(Wrote::Semaphore {
-                    at: address,
-                    size,
-                    payload,
-                    landing,
-                    at_least: false,
-                    mirror: false,
-                })
+                let operation = argument & 3;
+                if operation == 0 || operation == 2 {
+                    let address = u64::from(registers[0x6c0] & 0x1ff_ffff) << 32
+                        | u64::from(registers[0x6c1]);
+                    let is_reduction = argument >> 3 & 1 != 0;
+                    let is_short = is_reduction || argument >> 28 & 1 != 0;
+                    let size = if is_short { 4 } else { 16 };
+                    let payload = (!is_reduction).then_some(registers[0x6c2]);
+                    let landing = if is_short { Landing::Fenced } else { Landing::Back };
+                    Some(Wrote::Semaphore {
+                        at: address,
+                        size,
+                        payload,
+                        landing,
+                        at_least: false,
+                        mirror: false,
+                    })
+                } else {
+                    None
+                }
             }
             _ if is_launch(method, argument) => {
                 return self.front_launch(method, argument, is_last_call);
@@ -1085,8 +1154,16 @@ impl Context<'_> {
         if let Some(inline) = &inline {
             device = memory.gpu_to_cpu_address(inline.address);
             if !memory.is_fully_mapped_range(inline.address, 256) {
-                // The back does nothing with it either.
-                return split.ring.method(Class::Compute, method, argument, is_last_call);
+                split.ring.method(Class::Compute, method, argument, is_last_call);
+                // If a mapping change is still queued on the back, the address may become mapped
+                // by the time the back runs this inline QMD (Lichii `kepler_compute.cpp:3070`).
+                if !split.ring.ran(split.writes.last_mapping_change()) {
+                    let pos = split.ring.position();
+                    split.lose_launches();
+                    split.writes.note_anywhere(pos);
+                    split.writes.note_writer(pos);
+                }
+                return;
             }
         }
         split.maybe_take_over();
@@ -1234,6 +1311,7 @@ impl Context<'_> {
     pub(crate) fn front_puller(&mut self, method: usize, argument: u32) -> bool {
         let regs = &self.channel.engines.puller;
         let mut wrote = [None, None];
+        let mut mirror_direct_unknown: Option<(GPUVAddr, u64, Landing)> = None;
         match method {
             method::SEMAPHORE_ADDRESS_HIGH
             | method::SEMAPHORE_ADDRESS_LOW
@@ -1267,28 +1345,31 @@ impl Context<'_> {
                     at_least: false,
                     mirror: true,
                 });
+                if let Some(mirror_addr) = mirror {
+                    mirror_direct_unknown = Some((mirror_addr, size, landing));
+                }
             }
-            method::SEMAPHORE_RELEASE => {
+            method::SEMAPHORE_RELEASE if argument & 7 == 1 => {
                 let address = u64::from(regs[method::SEMAPHORE_ADDR_HI] & 0x1ff_ffff) << 32
                     | u64::from(regs[method::SEMAPHORE_ADDR_LO] & !3);
                 let payload = regs[method::SEMAPHORE_PAYLOAD_LO];
-                if argument & 7 == 1 {
-                    wrote[0] = Some(Wrote::Semaphore {
-                        at: address,
-                        size: 4,
-                        payload: Some(payload),
-                        landing: Landing::Fenced,
-                        at_least: false,
-                        mirror: false,
-                    });
-                }
+                wrote[0] = Some(Wrote::Semaphore {
+                    at: address,
+                    size: 4,
+                    payload: Some(payload),
+                    landing: Landing::Fenced,
+                    at_least: false,
+                    mirror: false,
+                });
             }
             _ => return false,
         }
+        let semaphores = &self.shared.semaphores;
         let space = self.shared.spaces.get(&self.channel.space);
         let memory = MemoryManager { space, memory: &self.shared.memory };
         if let Some(split) = self.shared.split.as_deref_mut() {
             split.ring.method(Class::Channel, method, argument, true);
+            let pos = split.ring.position();
             let mut should_publish = false;
             for wrote in wrote.into_iter().flatten() {
                 if matches!(wrote, Wrote::Semaphore { .. }) {
@@ -1296,12 +1377,46 @@ impl Context<'_> {
                 }
                 split.note(memory, wrote);
             }
-            if method == method::SYNCPOINT_OPERATION && argument & 1 != 0 {
-                split.writes.note_syncpoint_increment(argument >> 8, split.ring.position());
-                should_publish = true;
+            // Lichii `puller.cpp:593`: when a mirrored release writes into guest memory (not
+            // diverted), also note unknown direct writes so QMD reductions don't assume stale
+            // guest memory for their base until it lands.
+            if let Some((mirror_addr, size, landing)) = mirror_direct_unknown
+                && let Some(device) = memory.gpu_to_cpu_address(mirror_addr)
+                && !semaphores.diverts(device)
+            {
+                let ran = split.ring.last_run();
+                let fenced_landed = split.ring.fenced_landed();
+                split.writes.note_unknown_writes(
+                    device,
+                    size,
+                    pos,
+                    landing,
+                    false,
+                    (ran, fenced_landed),
+                );
             }
-            if method == method::SEMAPHORE_RELEASE && argument & 7 != 1 {
-                split.writes.note_sync(split.ring.position());
+            match method {
+                method::SYNCPOINT_OPERATION if argument & 1 == 0 => {
+                    // Lichii `puller.cpp:536`: syncpoint Acquire notes sync and fast-draw sync.
+                    split.writes.note_sync(pos);
+                    split.ring.fast_draw_sync();
+                }
+                method::SYNCPOINT_OPERATION => {
+                    // Lichii `puller.cpp:544`: syncpoint Increment updates shim and syncpoint table.
+                    split.writes.note_shim_write(pos);
+                    split.writes.note_syncpoint_increment(argument >> 8, pos);
+                    should_publish = true;
+                }
+                method::WAIT_FOR_IDLE => {
+                    // Lichii `puller.cpp:814-816`: WaitForIdle flushes caches and notes sync.
+                    split.writes.note_caches(pos);
+                    split.writes.note_sync(pos);
+                }
+                method::MEM_OP_B => {
+                    // Lichii `puller.cpp:829`: MemOpB invalidates GPU caches.
+                    split.writes.note_caches(pos);
+                }
+                _ => {}
             }
             if should_publish {
                 split.ring.publish();
@@ -1368,10 +1483,12 @@ impl Context<'_> {
         }
         let other_target = split.writes.other_target(device, 4);
         let queue_semaphore_page = self.shared.semaphores.in_semaphore_first_page(address);
+        // Lichii `gpu_split.cpp:891-893`: outside queue semaphore first pages, 3D shader stores
+        // (`last_any_write`) can also write the word through caches.
         let any_target = if queue_semaphore_page {
             other_target
         } else {
-            other_target.max(split.writes.writer_target(device, 4, ran)).min(split.ring.position())
+            other_target.max(split.writes.last_any_write()).min(split.ring.position())
         };
         let queued = Self::merged_queued_write(split, device);
         if let Some(q) = queued
@@ -1402,7 +1519,8 @@ impl Context<'_> {
                 };
                 return Err(SettledUnsettled::CacheOnly(cache_only));
             }
-            return Err(SettledUnsettled::Writes);
+            let unsettled_target = if other_unsettled && !gpu_written { other_target } else { 0 };
+            return Err(SettledUnsettled::Writes(unsettled_target));
         }
         if let Some(q) = queued {
             if q.fenced {
@@ -1418,7 +1536,7 @@ impl Context<'_> {
         self.read_block_unsafe(address, &mut word);
         let guest = u32::from_le_bytes(word);
         if is_placeholder(guest) {
-            return Err(SettledUnsettled::Writes);
+            return Err(SettledUnsettled::Writes(0));
         }
         Ok((self.shared.semaphores.read(device, guest).unwrap_or(guest), None))
     }
@@ -1522,6 +1640,34 @@ impl Context<'_> {
                 {
                     AcquireCheck::NotMet
                 }
+                Err(SettledUnsettled::Writes(unsettled_target)) if unsettled_target != 0 => {
+                    // Lichii `puller.cpp:200-220`: wait only for the unsettled write target on
+                    // GPUBack and re-check `settled_word_at` once without a full drain.
+                    if let Some(split) = self.shared.split() {
+                        let start = Instant::now();
+                        if split.ring.wait_until(unsettled_target) {
+                            split.waits.add("a semaphore write", start.elapsed());
+                        }
+                    }
+                    let gpu_written = self
+                        .shared
+                        .split
+                        .as_deref()
+                        .is_none_or(|split| split.view.may_be_gpu_written(device, 4));
+                    if !gpu_written
+                        && let Ok((word, release)) = self.settled_word_at(address, device)
+                    {
+                        return if matches(operation, value, word) {
+                            match release {
+                                Some(pos) => AcquireCheck::MetByQueued(pos),
+                                None => AcquireCheck::Met,
+                            }
+                        } else {
+                            AcquireCheck::NotMet
+                        };
+                    }
+                    AcquireCheck::Drain
+                }
                 Err(_) => {
                     // If the current word in memory does not match yet, waiting without draining
                     // never passes early: `semaphores.on_write` / CPU polling / the 1 ms valve
@@ -1588,22 +1734,6 @@ impl Context<'_> {
         }
     }
 
-    /// Asynchronously publishes pending split work and kicks deferred flushes / pending fences
-    /// without stalling the front thread (used by the 1 ms `NotMet` safety valve). Uses direct
-    /// `View::request_render_flush` (`GpuSplit::RequestIdleHook`) when `GPURender` is active.
-    pub(crate) fn front_kick_async(&mut self) {
-        if let Some(split) = self.shared.split() {
-            split.ring.publish();
-            let flushed_render = split.view.request_render_flush();
-            if !flushed_render {
-                split.ring.urge(0, |back| {
-                    back.gpu.shared.renderer.flush_deferred();
-                    back.gpu.shared.renderer.kick_pending_fences();
-                });
-            }
-        }
-    }
-
     /// Single-round-trip drain on the back thread: waits for queued work, reads the semaphore word
     /// (flushing caches if needed), optionally releases/kicks pending fences if still unmet, and
     /// returns `(word, met)`.
@@ -1651,9 +1781,15 @@ impl Context<'_> {
     /// `FrontDmaRead`: what a macro reads.
     pub(crate) fn front_read_for_macro(&mut self, source: GPUVAddr, count: usize) -> Vec<u32> {
         let size = count * 4;
+        let overlaps_shim = self
+            .shared
+            .spaces
+            .get(&self.channel.space)
+            .and_then(|s| s.syncpoints())
+            .is_some_and(|page| source < page.0 + 0x1000 && source + size as u64 > page.0);
         let runs = self.runs(source, size);
         let Some(split) = self.shared.split() else { return Vec::new() };
-        let mut target = 0;
+        let mut target = if overlaps_shim { split.writes.last_shim_write() } else { 0 };
         for (place, part) in runs.clone() {
             target = split.writes.target(place, part.len() as u64).max(target);
         }
@@ -1688,6 +1824,7 @@ impl Context<'_> {
         halves!(self, split, memory);
         split.defer(f);
         split.note(memory, Wrote::At(at, size as u64));
+        split.note_placed_writer(memory, at, size as u64);
     }
 
     /// Attempts to read a GPU-written command list directly on the front thread via
@@ -1962,7 +2099,7 @@ enum SettledUnsettled {
     Unknown,
     Elsewhere,
     Unnoted,
-    Writes,
+    Writes(u64),
     CacheOnly(Option<u32>),
     Fenced { ran: bool, position: u64, payload: Option<u32> },
 }

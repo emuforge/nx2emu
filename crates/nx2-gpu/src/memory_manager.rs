@@ -85,6 +85,9 @@ impl Shared {
     /// Changes an address space, and tells the renderer of it as `PageTableOp` and `Unmap` do. `false` when there is no such
     /// space.
     pub(crate) fn change_space(&mut self, number: u32, mapping: Mapping) -> bool {
+        // Lichii `gpu_thread.cpp:200`: wait for background snapshot copies before mutating
+        // mappings so no background job reads against an about-to-be-unmapped page.
+        self.snapshot_copier.wait_all();
         let Some(space) = self.spaces.get_mut(&number) else { return false };
         if let Some(split) = &mut self.split {
             // Defer the mapping change on the back (where `modify_gpu_memory` / `unmap_memory`

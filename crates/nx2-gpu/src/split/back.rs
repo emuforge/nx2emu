@@ -97,6 +97,7 @@ impl BackState {
                     } else {
                         self.gpu.shared.renderer.flush_deferred_if_due();
                     }
+                    ring.set_quiet(true);
                     let has_lists = !self.lists.is_empty();
                     let has_waits = has_lists || self.gpu.shared.renderer.has_pending_fences();
                     let wait = if has_lists {
@@ -129,6 +130,7 @@ impl BackState {
             };
             match next {
                 Next::Batch(mut batch) => {
+                    ring.set_quiet(false);
                     self.gpu.shared.renderer.begin_batch();
                     self.take(&mut batch, &ring);
                     self.gpu.shared.renderer.end_batch();
@@ -302,10 +304,23 @@ impl BackState {
                                 );
                                 u64::from(count)
                             }
-                            Entry::CbData { base_offset, start, count, draw_pending } => {
+                            Entry::CbData {
+                                base_offset,
+                                start,
+                                count,
+                                slot_mask,
+                                slot_last,
+                                draw_pending,
+                            } => {
                                 let slice =
                                     &cb_words[start as usize..start as usize + count as usize];
-                                context.maxwell_3d_write_cb_block(base_offset, slice, draw_pending);
+                                context.maxwell_3d_write_cb_block(
+                                    base_offset,
+                                    slot_mask,
+                                    slot_last,
+                                    slice,
+                                    draw_pending,
+                                );
                                 u64::from(count)
                             }
                             Entry::CbBind { stage, raw_config, draw_pending } => {
@@ -492,9 +507,15 @@ impl Context<'_> {
                     groups,
                 );
             }
-            Entry::CbData { base_offset, start, count, draw_pending } => {
+            Entry::CbData { base_offset, start, count, slot_mask, slot_last, draw_pending } => {
                 let slice = &cb_words[start as usize..start as usize + count as usize];
-                self.maxwell_3d_write_cb_block(base_offset, slice, draw_pending);
+                self.maxwell_3d_write_cb_block(
+                    base_offset,
+                    slot_mask,
+                    slot_last,
+                    slice,
+                    draw_pending,
+                );
             }
             Entry::CbBind { stage, raw_config, draw_pending } => {
                 self.maxwell_3d_bind_cb_fast(usize::from(stage), raw_config, draw_pending);

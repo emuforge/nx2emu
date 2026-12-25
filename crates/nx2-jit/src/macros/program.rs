@@ -548,11 +548,11 @@ impl Generator {
             self.store_number(field!(next_pc), pc + 1);
             self.store_byte(field!(cancel_end), 0);
         }
-        // Both operations read the registers before the first one writes its own.
+        // Both operations read the registers before the first one writes its own (or reads a
+        // register via op 22, matching Lichii `macro_turing_jit.h:429`).
         let is_early = is_active(0)
             && is_active(1)
-            && it.to[0] < 24
-            && (it.to[0] == it.a[1] || it.to[0] == it.b[1]);
+            && ((it.to[0] < 24 && (it.to[0] == it.a[1] || it.to[0] == it.b[1])) || it.op[0] == 22);
         if is_early {
             self.get(RAX, it, it.a[1], 1);
             self.store(field!(scratch_x), RAX);

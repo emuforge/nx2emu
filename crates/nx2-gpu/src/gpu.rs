@@ -15,7 +15,7 @@ use crate::behind::{self, Payload};
 use crate::classes::{Class, METHODS};
 pub use crate::control::channel_state::Channel;
 use crate::counters::Counters;
-use crate::dma_pusher::CommandList;
+use crate::dma_pusher::{CommandList, SnapshotCopier};
 use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::maxwell_3d::bind_stages;
 use crate::engines::puller::Subchannel;
@@ -327,6 +327,8 @@ pub struct Shared {
     pub(crate) dma_src_scratch: Vec<u8>,
     pub(crate) dma_dst_scratch: Vec<u8>,
     pub(crate) dma_mid_scratch: Vec<u8>,
+    /// Background command-list re-snapshot worker (`DmaPusher::SnapshotCopier`).
+    pub(crate) snapshot_copier: SnapshotCopier,
 }
 
 impl Shared {
@@ -716,6 +718,7 @@ impl Gpu {
             dma_src_scratch: Vec::new(),
             dma_dst_scratch: Vec::new(),
             dma_mid_scratch: Vec::new(),
+            snapshot_copier: SnapshotCopier::default(),
         };
         Self { shared, channels: BTreeMap::new() }
     }

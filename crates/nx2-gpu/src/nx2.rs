@@ -60,6 +60,7 @@ struct Slot {
     address: DAddr,
     value: u32,
     operation: u32,
+    seen: Option<u32>,
     latched: bool,
 }
 
@@ -200,13 +201,27 @@ impl Semaphores {
     /// `Nx2SemaphoreWaiters::Add`: `false`, and nothing is latched for `owner`, when [`MAX_WAITERS`] others wait already.
     #[must_use]
     pub fn add(&self, owner: i32, address: DAddr, value: u32, operation: u32) -> bool {
+        self.add_with_seen(owner, address, value, operation, None)
+    }
+
+    /// `Nx2SemaphoreWaiters::Add` with the initial guest memory word observed at suspend time so
+    /// [`Self::word_stored`] immediately detects any subsequent guest CPU store.
+    #[must_use]
+    pub(crate) fn add_with_seen(
+        &self,
+        owner: i32,
+        address: DAddr,
+        value: u32,
+        operation: u32,
+        seen: Option<u32>,
+    ) -> bool {
         let address = address & !3;
         let mut waiters = lock(&self.waiters);
         waiters.retain(|slot| slot.owner != owner);
         if waiters.len() >= MAX_WAITERS {
             return false;
         }
-        waiters.push(Slot { owner, address, value, operation, latched: false });
+        waiters.push(Slot { owner, address, value, operation, seen, latched: false });
         true
     }
 
@@ -227,26 +242,28 @@ impl Semaphores {
         !lock(&self.waiters).is_empty()
     }
 
-    /// `Nx2SemaphoreWaiters::WordStored`: checks whether guest memory at any watched waiter's
-    /// device word now satisfies its acquire condition (used by the GPU front's 2 us polling loop).
-    /// Latches every matching waiter so a transient guest CPU store cannot be missed before the
-    /// channel resumes.
+    /// `Nx2SemaphoreWaiters::WordStored` (`nx2.h:655-672`): checks whether guest memory at any
+    /// watched waiter's device word changed since it was added or last checked. Does NOT latch
+    /// waiters (only GPU writes via `on_write` latch, so stale guest memory behind a GPU-written
+    /// or queued semaphore can never cause a premature resume).
     #[must_use]
     pub fn word_stored(&self, memory: &DeviceMemory) -> bool {
         let mut waiters = lock(&self.waiters);
-        let mut matched = false;
+        let mut stored = false;
         for slot in waiters.iter_mut() {
-            if slot.latched {
-                matched = true;
-                continue;
-            }
-            let guest: u32 = memory.read_in_page(slot.address);
-            if matches(slot.operation, slot.value, guest) {
-                slot.latched = true;
-                matched = true;
+            let current: u32 = memory.read_in_page(slot.address);
+            match slot.seen {
+                Some(prev) if prev != current => {
+                    slot.seen = Some(current);
+                    stored = true;
+                }
+                None => {
+                    slot.seen = Some(current);
+                }
+                Some(_) => {}
             }
         }
-        matched
+        stored
     }
 
     /// Whether any waiter is already latched and ready to resume immediately.
@@ -331,6 +348,7 @@ impl Semaphores {
     /// The card writes a value of at least `value` once it has done the work so far. A channel that waits for no more than
     /// that goes on: its work comes behind the release for the card, too.
     pub(crate) fn promise(&self, device_address: DAddr, value: u32) {
+        let device_address = device_address & !3;
         let mut promises = lock(&self.promises);
         let promise = promises.entry(device_address).or_default();
         *promise = (value, promise.1 + 1);
@@ -340,7 +358,7 @@ impl Semaphores {
 
     /// The last value that is promised for a word and not in memory yet.
     pub(crate) fn promised(&self, device_address: DAddr) -> Option<u32> {
-        lock(&self.promises).get(&device_address).map(|&(value, _)| value)
+        lock(&self.promises).get(&(device_address & !3)).map(|&(value, _)| value)
     }
 
     /// Who [`Self::wake`] calls.
@@ -465,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn word_stored_latches_transient_guest_write() {
+    fn word_stored_detects_guest_change_without_falsely_latching() {
         use crate::device_ranges::DeviceRanges;
         use nx2_mem::PhysicalMemory;
         use nx2_types::PAddr;
@@ -474,18 +492,18 @@ mod tests {
         let ranges = Arc::new(DeviceRanges::new(memory.size()));
         let device_memory = DeviceMemory { physical: memory.clone(), ranges };
         let semaphores = Semaphores::default();
-        assert!(semaphores.add(6, 0x100, 0x4a4, ACQUIRE_EQUAL));
         memory.write(PAddr(0x100), 0x4a3u32);
+        assert!(semaphores.add_with_seen(6, 0x100, 0x4a4, ACQUIRE_EQUAL, Some(0x4a3)));
         assert!(!semaphores.word_stored(&device_memory));
         assert!(!semaphores.any_latched());
 
-        // Transient guest CPU write of 0x4a4 observed by word_stored must latch the waiter even
-        // if guest memory advances to 0x4a5 immediately afterward.
+        // Guest CPU store changes the word: word_stored wakes front without falsely latching.
         memory.write(PAddr(0x100), 0x4a4u32);
         assert!(semaphores.word_stored(&device_memory));
-        memory.write(PAddr(0x100), 0x4a5u32);
-        assert!(semaphores.latched(6));
-        assert!(semaphores.any_latched());
+        assert!(!semaphores.latched(6));
+        assert!(!semaphores.any_latched());
+        // Unchanged word does not re-trigger.
+        assert!(!semaphores.word_stored(&device_memory));
     }
 
     #[test]

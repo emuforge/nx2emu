@@ -350,7 +350,8 @@ impl Split {
             Wrote::Semaphore { at, size, payload, landing, at_least, mirror } => {
                 let ran = self.ring.last_run();
                 let fenced_landed = self.ring.fenced_landed();
-                if let Some(device) = memory.gpu_to_cpu_address(at) {
+                let single_page = at.is_multiple_of(4) && (at & 0xfff) + size <= 0x1000;
+                if single_page && let Some(device) = memory.gpu_to_cpu_address(at) {
                     let write = SemaphoreWrite {
                         position,
                         payload: payload.unwrap_or(0),
@@ -388,9 +389,11 @@ impl Split {
                         );
                     }
                 } else {
+                    // Unaligned, page-crossing, or unmapped semaphore release falls back to
+                    // `NoteWrite` so `other_target` sees it too (Lichii `gpu_split.cpp:1105-1127`).
                     let writes = &mut self.writes;
-                    memory.for_each_submapped_device_range(at, size as usize, |place, size| {
-                        writes.note_semaphore_range(place, size as u64, position);
+                    memory.for_each_submapped_device_range(at, size as usize, |place, len| {
+                        writes.note(place, len as u64, position);
                     });
                 }
             }

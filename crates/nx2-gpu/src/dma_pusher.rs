@@ -9,10 +9,12 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
-use nx2_types::Fence;
+use nx2_types::{Fence, GpuVa};
 
 use crate::classes::Class;
 use crate::engines::puller::Subchannel;
@@ -22,6 +24,7 @@ use crate::log;
 use crate::memory_manager::{GPUVAddr, MemoryManager};
 use crate::nx2_fast_draw::{self, Reason};
 use crate::pushbuffer::Entry;
+use crate::space::{Memory, SpaceSnapshot};
 use crate::split::FrontList;
 
 /// Bounded bucketed recycle pool for command-list snapshot buffers (`CommandWordsPool`), avoiding
@@ -87,6 +90,164 @@ mod words_pool {
     }
 }
 
+/// Result of a background `SnapshotCopier` re-snapshot job.
+struct SnapshotResult {
+    words: Vec<u32>,
+    deferred: Vec<u32>,
+}
+
+struct SnapshotJob {
+    memory: Memory,
+    space: Arc<SpaceSnapshot>,
+    device_space: Option<Arc<SpaceSnapshot>>,
+    entries: Vec<Entry>,
+    offsets: Vec<u32>,
+    words: Vec<u32>,
+    first_entry: usize,
+    reply: Sender<SnapshotResult>,
+}
+
+/// Capacity of `SnapshotCopier`'s job ring (matches Lichii `dma_pusher.h:291`).
+const SNAPSHOT_COPIER_CAPACITY: usize = 256;
+
+struct SnapshotQueue {
+    jobs: VecDeque<SnapshotJob>,
+    stop: bool,
+}
+
+struct SnapshotInner {
+    queue: Mutex<SnapshotQueue>,
+    has_work: Condvar,
+    in_flight: AtomicUsize,
+    idle_lock: Mutex<()>,
+    idle_cv: Condvar,
+}
+
+impl SnapshotJob {
+    fn execute(mut self) {
+        let mut deferred = Vec::new();
+        for at in self.first_entry..self.offsets.len() {
+            let (Some(entry), Some(&offset)) = (self.entries.get(at), self.offsets.get(at)) else {
+                continue;
+            };
+            let (offset, size) = (offset as usize, entry.size() as usize);
+            let is_copied = match self.words.get_mut(offset..offset + size) {
+                Some([]) => true,
+                Some(to) => self.memory.read_snapshot(
+                    &self.space,
+                    self.device_space.as_deref(),
+                    GpuVa(entry.address()),
+                    bytemuck::cast_slice_mut(to),
+                ),
+                None => false,
+            };
+            if !is_copied {
+                deferred.push(at as u32);
+            }
+        }
+        let _ = self.reply.send(SnapshotResult { words: self.words, deferred });
+    }
+}
+
+/// Background command-list re-snapshot worker (`DmaPusher::SnapshotCopier`, `dma_pusher.h:284`).
+/// Lazily spawns the `"GPUSnapshot"` thread on first offloaded job and joins it cleanly on drop.
+#[derive(Default)]
+pub(crate) struct SnapshotCopier {
+    inner: Option<(Arc<SnapshotInner>, JoinHandle<()>)>,
+}
+
+impl SnapshotCopier {
+    fn ensure_started(&mut self) -> &Arc<SnapshotInner> {
+        let (inner, _) = self.inner.get_or_insert_with(|| {
+            let inner = Arc::new(SnapshotInner {
+                queue: Mutex::new(SnapshotQueue { jobs: VecDeque::with_capacity(64), stop: false }),
+                has_work: Condvar::new(),
+                in_flight: AtomicUsize::new(0),
+                idle_lock: Mutex::new(()),
+                idle_cv: Condvar::new(),
+            });
+            let worker = Arc::clone(&inner);
+            let handle = std::thread::Builder::new()
+                .name("GPUSnapshot".to_owned())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut q = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            while q.jobs.is_empty() && !q.stop {
+                                q = worker.has_work.wait(q).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            if let Some(job) = q.jobs.pop_front() {
+                                job
+                            } else {
+                                return;
+                            }
+                        };
+                        job.execute();
+                        if worker.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let _g =
+                                worker.idle_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            worker.idle_cv.notify_all();
+                        }
+                    }
+                })
+                .expect("the system can start the GPUSnapshot thread");
+            (inner, handle)
+        });
+        inner
+    }
+
+    /// Offloads a command-list re-snapshot job to the background thread. If the 256-entry ring is
+    /// full, runs the copy synchronously on the caller thread (matching Lichii `dma_pusher.cpp:210`).
+    fn submit(&mut self, job: SnapshotJob) {
+        let inner = self.ensure_started();
+        let mut q = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.jobs.len() >= SNAPSHOT_COPIER_CAPACITY {
+            drop(q);
+            job.execute();
+            return;
+        }
+        inner.in_flight.fetch_add(1, Ordering::AcqRel);
+        q.jobs.push_back(job);
+        drop(q);
+        inner.has_work.notify_one();
+    }
+
+    /// `WaitForSnapshotCopies` (`dma_pusher.cpp:265`): blocks until all offloaded snapshot jobs
+    /// have completed (called before mapping changes, sparse remaps, channel close, and shutdown).
+    pub(crate) fn wait_all(&self) {
+        let Some((inner, _)) = &self.inner else { return };
+        if inner.in_flight.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = inner.idle_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while inner.in_flight.load(Ordering::Acquire) != 0 {
+            g = inner.idle_cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for SnapshotCopier {
+    fn drop(&mut self) {
+        if let Some((inner, handle)) = self.inner.take() {
+            {
+                let mut q = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                q.stop = true;
+            }
+            inner.has_work.notify_all();
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Handle for an in-flight background snapshot job on a [`CommandList`].
+pub(crate) struct SnapshotHandle(Receiver<SnapshotResult>);
+
+impl std::fmt::Debug for SnapshotHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnapshotHandle(..)")
+    }
+}
+
 /// `CommandList`: what was handed in together.
 #[derive(Debug, Default)]
 pub(crate) struct CommandList {
@@ -100,12 +261,27 @@ pub(crate) struct CommandList {
     pub deferred_entries: Vec<u32>,
     /// [`DmaPusher::suspensions`] when the words were copied.
     pub snapshot_suspensions: u64,
+    /// In-flight background `SnapshotCopier` refresh job, if any (`WaitForCopyJob`).
+    pub snapshot_job: Option<SnapshotHandle>,
     /// The list starts when all of these are reached.
     pub wait: Vec<Fence>,
     /// Syncpoints that go up once it is done, and by how much (`BuildIncrementCountCommandList`).
     pub raise: Vec<(u32, u32)>,
     /// Its number among all work.
     pub number: u64,
+}
+
+impl CommandList {
+    /// `WaitForCopyJob` (`dma_pusher.cpp:250`): waits for any offloaded background snapshot job
+    /// on this list and restores its refreshed words and deferred entries.
+    pub(crate) fn wait_for_copy_job(&mut self) {
+        if let Some(SnapshotHandle(rx)) = self.snapshot_job.take()
+            && let Ok(res) = rx.recv()
+        {
+            self.submitted_words = res.words;
+            self.deferred_entries = res.deferred;
+        }
+    }
 }
 
 /// `DmaPusher::DmaState`, without `dma_get` and `dma_word_offset`: only traces and the macros of the first Switch ask where a
@@ -390,6 +566,7 @@ impl Context<'_> {
         let (subindex, resume_offset) =
             (pusher.dma_pushbuffer_subindex, pusher.command_resume_offset);
         let Some(command_list) = pusher.dma_pushbuffer.front_mut() else { return false };
+        command_list.wait_for_copy_job();
         if subindex == 0 && resume_offset == 0 {
             self.shared.counts.submits += 1;
         }
@@ -469,7 +646,8 @@ impl Context<'_> {
     fn pop_list(&mut self) {
         let pusher = &mut self.channel.dma_pusher;
         pusher.dma_pushbuffer_subindex = 0;
-        let Some(list) = pusher.dma_pushbuffer.pop_front() else { return };
+        let Some(mut list) = pusher.dma_pushbuffer.pop_front() else { return };
+        list.wait_for_copy_job();
         words_pool::recycle(list.submitted_words);
         if !list.raise.is_empty() {
             self.wait_for_idle();
@@ -479,7 +657,10 @@ impl Context<'_> {
         }
     }
 
-    /// The words of all queued lists are read from memory again: they can change while a channel waits.
+    /// The words of all queued lists are read from memory again: they can change while a channel
+    /// waits (`RefreshSnapshot` + `SnapshotCopier`, `dma_pusher.cpp:477-520`). The resumed front
+    /// list refreshes synchronously so execution resumes immediately, while any queued lists
+    /// behind it are offloaded to the `"GPUSnapshot"` background thread.
     fn refresh_snapshots(&mut self, now: u64) {
         // Publish what the front sent before copying snapshots so the back keeps working meanwhile
         // (`dma_pusher.cpp:477`).
@@ -493,13 +674,51 @@ impl Context<'_> {
             pusher.newer = self.shared.renderer.newer();
         }
         let mut lists = std::mem::take(&mut pusher.dma_pushbuffer);
-        let memory = self.gpu_memory();
-        let mut first_entry = subindex + usize::from(resume_offset != 0);
-        for list in &mut lists {
-            if !list.submitted_offsets.is_empty() {
-                refresh_snapshot(memory, list, now, first_entry);
+        let first_entry = subindex + usize::from(resume_offset != 0);
+        // Refresh the resumed front list synchronously on the GPU front thread.
+        if let Some(front_list) = lists.front_mut() {
+            front_list.wait_for_copy_job();
+            if !front_list.submitted_offsets.is_empty() {
+                let memory = self.gpu_memory();
+                refresh_snapshot(memory, front_list, now, first_entry);
             }
-            first_entry = 0;
+        }
+        // Offload queued lists behind the front list to `SnapshotCopier` using a cheap O(1)
+        // `Arc<SpaceSnapshot>` clone.
+        if lists.len() > 1 {
+            let space_snap =
+                self.shared.spaces.get(&self.channel.space).map(crate::space::Space::snapshot);
+            let dev_snap = self.shared.memory.device.as_ref().map(crate::space::Space::snapshot);
+            if let Some(space_snap) = space_snap {
+                for list in lists.iter_mut().skip(1) {
+                    list.wait_for_copy_job();
+                    if list.submitted_offsets.is_empty() {
+                        continue;
+                    }
+                    list.snapshot_suspensions = now;
+                    let words = std::mem::take(&mut list.submitted_words);
+                    let (reply, rx) = channel();
+                    self.shared.snapshot_copier.submit(SnapshotJob {
+                        memory: self.shared.memory.clone(),
+                        space: Arc::clone(&space_snap),
+                        device_space: dev_snap.clone(),
+                        entries: list.command_lists.clone(),
+                        offsets: list.submitted_offsets.clone(),
+                        words,
+                        first_entry: 0,
+                        reply,
+                    });
+                    list.snapshot_job = Some(SnapshotHandle(rx));
+                }
+            } else {
+                let memory = self.gpu_memory();
+                for list in lists.iter_mut().skip(1) {
+                    list.wait_for_copy_job();
+                    if !list.submitted_offsets.is_empty() {
+                        refresh_snapshot(memory, list, now, 0);
+                    }
+                }
+            }
         }
         self.channel.dma_pusher.dma_pushbuffer = lists;
     }
@@ -1053,5 +1272,47 @@ mod tests {
         assert_eq!(bound[0], Subchannel::Engine(Class::Threed));
         assert_eq!(bound[4], Subchannel::Engine(Class::Copy));
         assert_eq!(bound[5], Subchannel::Unbound);
+    }
+
+    #[test]
+    fn snapshot_copier_refreshes_queued_lists_in_background() {
+        use nx2_mem::PhysicalMemory;
+        use nx2_types::PAddr;
+
+        let physical = PhysicalMemory::new(0x1_0000);
+        let memory = Memory::new(physical.clone());
+        let mut space = crate::space::Space::default();
+        space.map(GpuVa(0x10_0000), 0, 0x1_0000, 0);
+        // Write initial command words, take a submitted snapshot, then overwrite guest memory.
+        for (i, w) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333].iter().enumerate() {
+            physical.write(PAddr(0x100 + i as u64 * 4), *w);
+        }
+        let entry = (3u64 << 42) | 0x10_0100;
+        let mm = MemoryManager { space: Some(&space), memory: &memory };
+        let mut list = CommandList::submitted(mm, &[entry], 0);
+        assert_eq!(list.submitted_words, [0x1111_1111, 0x2222_2222, 0x3333_3333]);
+
+        // Overwrite guest memory while suspended, then refresh via `SnapshotCopier`.
+        for (i, w) in [0xaaaa_aaaau32, 0xbbbb_bbbb, 0xcccc_cccc].iter().enumerate() {
+            physical.write(PAddr(0x100 + i as u64 * 4), *w);
+        }
+        let mut copier = SnapshotCopier::default();
+        let words = std::mem::take(&mut list.submitted_words);
+        let (reply, rx) = channel();
+        copier.submit(SnapshotJob {
+            memory: memory.clone(),
+            space: space.snapshot(),
+            device_space: None,
+            entries: list.command_lists.clone(),
+            offsets: list.submitted_offsets.clone(),
+            words,
+            first_entry: 0,
+            reply,
+        });
+        list.snapshot_job = Some(SnapshotHandle(rx));
+        copier.wait_all();
+        list.wait_for_copy_job();
+        assert_eq!(list.submitted_words, [0xaaaa_aaaa, 0xbbbb_bbbb, 0xcccc_cccc]);
+        assert!(list.deferred_entries.is_empty());
     }
 }
