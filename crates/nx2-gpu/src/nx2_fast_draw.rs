@@ -198,8 +198,8 @@ pub fn note_handles_read() {
 /// Whether memory still holds what the last full resolve read, apart from writes the delta
 /// recorded, wherever writes notify.
 #[must_use]
+#[inline]
 pub fn handle_memory_unchanged() -> bool {
-    fence(Ordering::Acquire);
     G_CHANGES_LANDING.load(Ordering::Acquire) == 0
         && !G_MEMORY_CHANGED.load(Ordering::Relaxed)
         && G_SYNC_SERIAL.load(Ordering::Relaxed) == G_HANDLES_SYNC_SERIAL.get()
@@ -401,12 +401,30 @@ impl Delta {
     }
 }
 
-/// Moves the delta into `out` and clears it.
+/// Moves the delta into `out` and clears it, copying only the active write ranges (matching
+/// Lichii `TakeDelta` in `nx2_fast_draw.h:366-380` instead of memcpy/memset of all 544 bytes).
 #[inline]
 pub fn take_delta(out: &mut Delta) {
     G_THREAD_DELTA.with_borrow_mut(|state| {
-        *out = state.delta;
-        state.delta = Delta::ZERO;
+        let delta = &mut state.delta;
+        out.binds = delta.binds;
+        let nw = delta.num_writes as usize;
+        out.num_writes = delta.num_writes;
+        if nw != 0 {
+            out.write_begin[..nw].copy_from_slice(&delta.write_begin[..nw]);
+            out.write_end[..nw].copy_from_slice(&delta.write_end[..nw]);
+        }
+        let ndw = delta.num_device_writes as usize;
+        out.num_device_writes = delta.num_device_writes;
+        if ndw != 0 {
+            out.device_begin[..ndw].copy_from_slice(&delta.device_begin[..ndw]);
+            out.device_end[..ndw].copy_from_slice(&delta.device_end[..ndw]);
+        }
+        out.no_uniform_keeps = delta.no_uniform_keeps;
+        delta.binds = [0; 5];
+        delta.num_writes = 0;
+        delta.num_device_writes = 0;
+        delta.no_uniform_keeps = false;
     });
 }
 

@@ -16,15 +16,16 @@ use crate::classes::Class;
 use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
-/// `PublishEvery`: entries that go over together while the back has something to do.
-const TOGETHER: usize = 128;
+/// `PublishEvery`: entries that go over together while the back has something to do (matches
+/// Lichii `GpuSplit::PublishEvery = 64` for low semaphore/list sync latency).
+const TOGETHER: usize = 64;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 512;
+const STATE_WRITES_PUBLISH: usize = 256;
 /// Max CB words per batch before publishing.
-const CB_WORDS_PUBLISH: usize = 512;
-/// Power-of-two number of batch slots in the SPSC ring (1024 slots x 128..512 entries gives
+const CB_WORDS_PUBLISH: usize = 256;
+/// Power-of-two number of batch slots in the SPSC ring (1024 slots x 64..256 entries gives
 /// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
 /// matching Lichii's 8 MiB ring).
 const RING_SLOTS: usize = 1024;

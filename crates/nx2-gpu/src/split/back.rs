@@ -18,8 +18,11 @@ use crate::memory_manager::{DAddr, GPUVAddr};
 use crate::nx2_fast_draw::{self, Reason};
 use crate::renderer::View;
 
-/// How long the back sleeps at most while the card has work that somebody waits for: only asking tells that it is done.
+/// How long the back sleeps at most while a deferred command list read awaits a GPU tick.
 const LOOK_AGAIN: Duration = Duration::from_micros(50);
+/// How long the back sleeps at most when only pending fences remain (GPUFencingThread wakes
+/// GPURender on completion, so 50 us polling is unnecessary).
+const FENCE_LOOK_AGAIN: Duration = Duration::from_micros(250);
 
 /// The words of a list, once they are known. `None` in it is that the copy from when the list was handed in is right.
 pub(crate) type ListSlot = Arc<Mutex<Option<Option<ListWords>>>>;
@@ -80,19 +83,31 @@ impl BackState {
 
     pub fn run(mut self, mut ring: Back<Self>) {
         nx2_types::affinity::pin_gpu_back();
+        let mut batches_since_tell: u32 = 0;
         loop {
             let next = match ring.try_next() {
                 Some(next) => next,
                 None => {
+                    if batches_since_tell != 0 {
+                        self.tell();
+                        batches_since_tell = 0;
+                    }
                     if !self.lists.is_empty() || ring.take_flush_request() {
                         self.gpu.shared.renderer.flush_deferred();
                     } else {
                         self.gpu.shared.renderer.flush_deferred_if_due();
                     }
-                    let has_waits =
-                        !self.lists.is_empty() || self.gpu.shared.renderer.has_pending_fences();
+                    let has_lists = !self.lists.is_empty();
+                    let has_waits = has_lists || self.gpu.shared.renderer.has_pending_fences();
+                    let wait = if has_lists {
+                        Some(LOOK_AGAIN)
+                    } else if has_waits {
+                        Some(FENCE_LOOK_AGAIN)
+                    } else {
+                        None
+                    };
                     let start = Instant::now();
-                    let next = ring.next(has_waits.then_some(LOOK_AGAIN));
+                    let next = ring.next(wait);
                     let time = start.elapsed();
                     if time > Duration::from_micros(2) {
                         let what = match (ring.front_sleeps(), has_waits) {
@@ -121,24 +136,33 @@ impl BackState {
                     if ring.take_flush_request() {
                         self.gpu.shared.renderer.flush_deferred();
                     }
+                    batches_since_tell += 1;
                 }
                 Next::Nothing => {
                     let _ = ring.take_flush_request();
                     self.gpu.shared.renderer.flush_deferred();
                 }
-                Next::End => break,
+                Next::End => {
+                    self.tell();
+                    break;
+                }
             }
             for call in ring.urgent() {
                 call(&mut self);
             }
             if self.gpu.shared.renderer.has_pending_fences() {
                 self.gpu.shared.renderer.release_fences(false);
-            }
-            if !self.gpu.shared.renderer.has_pending_fences() {
+                if !self.gpu.shared.renderer.has_pending_fences() {
+                    ring.mark_fences_landed();
+                }
+            } else {
                 ring.mark_fences_landed();
             }
             self.read_lists();
-            self.tell();
+            if batches_since_tell >= 256 {
+                self.tell();
+                batches_since_tell = 0;
+            }
         }
     }
 
@@ -198,7 +222,7 @@ impl BackState {
                     if ring.waiting_target() <= pos {
                         ring.notify_mid_batch(pos);
                         last_progress = pos;
-                    } else if pos - last_progress >= 256 {
+                    } else if pos - last_progress >= 64 {
                         ring.publish_progress(pos);
                         last_progress = pos;
                     }
@@ -252,7 +276,7 @@ impl BackState {
                         if ring.waiting_target() <= pos {
                             ring.notify_mid_batch(pos);
                             last_progress = pos;
-                        } else if pos - last_progress >= 256 {
+                        } else if pos - last_progress >= 64 {
                             ring.publish_progress(pos);
                             last_progress = pos;
                         }
@@ -264,7 +288,7 @@ impl BackState {
             if ring.waiting_target() <= pos {
                 ring.notify_mid_batch(pos);
                 last_progress = pos;
-            } else if pos - last_progress >= 256 {
+            } else if pos - last_progress >= 64 {
                 ring.publish_progress(pos);
                 last_progress = pos;
             }

@@ -503,6 +503,55 @@ impl Context<'_> {
                 _ => {}
             }
         }
+        // Ultra-fast path for `CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END` writes emitted by macros
+        // or single-word DMA (`maxwell_3d.cpp:2772-2790`).
+        if (flags & FLAG_CB_DATA) != 0 && !has_back_owned {
+            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+            if control != ShadowRamControl::Replay {
+                let tracked =
+                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                maxwell_3d.regs.reg_array_mut()[method] = argument;
+                if tracked {
+                    maxwell_3d.shadow_state.reg_array_mut()[method] = argument;
+                }
+                let const_buffer = &mut maxwell_3d.regs.const_buffer;
+                let base_offset = const_buffer.offset;
+                let addr = const_buffer.address() + u64::from(base_offset);
+                const_buffer.offset = base_offset.wrapping_add(4);
+                let front = &mut self.channel.front;
+                front.in_instance_loop = false;
+                let draw_pending = front.draw_pending;
+                let space_id = self.channel.space;
+                let page = addr & !0xfff;
+                let page_off = addr & 0xfff;
+                let cached = front.last_cb_page;
+                let space = self.shared.spaces.get(&space_id);
+                let serial = space.map_or(0, |s| self.shared.memory.changes(s));
+                let Some(split) = self.shared.split.as_deref_mut() else { return };
+                split.ring.cb_data_write(base_offset, argument, draw_pending);
+                if page_off <= 0xffc
+                    && cached.0 == space_id
+                    && cached.1 == serial
+                    && cached.2 == page
+                {
+                    let pos = split.ring.position();
+                    split.writes.note(cached.3 + page_off, 4, pos);
+                } else {
+                    let memory = MemoryManager { space, memory: &self.shared.memory };
+                    if page_off <= 0xffc
+                        && let Some(device) = memory.gpu_to_cpu_address(page)
+                    {
+                        front.last_cb_page = (space_id, serial, page, device);
+                        let pos = split.ring.position();
+                        split.writes.note(device + page_off, 4, pos);
+                    } else {
+                        split.note(memory, Wrote::At(addr, 4));
+                    }
+                }
+                return;
+            }
+        }
         self.front_threed_slow(method, argument, is_last_call, flags, has_back_owned);
     }
 
@@ -556,55 +605,6 @@ impl Context<'_> {
                     return;
                 }
                 _ => {}
-            }
-        }
-        // Ultra-fast path for `CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END` writes emitted by macros
-        // or single-word DMA (`maxwell_3d.cpp:2772-2790`).
-        if (flags & FLAG_CB_DATA) != 0 && !has_back_owned {
-            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
-            if control != ShadowRamControl::Replay {
-                let tracked =
-                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
-                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-                maxwell_3d.regs.reg_array_mut()[method] = argument;
-                if tracked {
-                    maxwell_3d.shadow_state.reg_array_mut()[method] = argument;
-                }
-                let const_buffer = &mut maxwell_3d.regs.const_buffer;
-                let base_offset = const_buffer.offset;
-                let addr = const_buffer.address() + u64::from(base_offset);
-                const_buffer.offset = base_offset.wrapping_add(4);
-                let front = &mut self.channel.front;
-                front.in_instance_loop = false;
-                let draw_pending = front.draw_pending;
-                let space_id = self.channel.space;
-                let page = addr & !0xfff;
-                let page_off = addr & 0xfff;
-                let cached = front.last_cb_page;
-                let space = self.shared.spaces.get(&space_id);
-                let serial = space.map_or(0, |s| self.shared.memory.changes(s));
-                let Some(split) = self.shared.split.as_deref_mut() else { return };
-                split.ring.cb_data_write(base_offset, argument, draw_pending);
-                if page_off <= 0xffc
-                    && cached.0 == space_id
-                    && cached.1 == serial
-                    && cached.2 == page
-                {
-                    let pos = split.ring.position();
-                    split.writes.note(cached.3 + page_off, 4, pos);
-                } else {
-                    let memory = MemoryManager { space, memory: &self.shared.memory };
-                    if page_off <= 0xffc
-                        && let Some(device) = memory.gpu_to_cpu_address(page)
-                    {
-                        front.last_cb_page = (space_id, serial, page, device);
-                        let pos = split.ring.position();
-                        split.writes.note(device + page_off, 4, pos);
-                    } else {
-                        split.note(memory, Wrote::At(addr, 4));
-                    }
-                }
-                return;
             }
         }
         let bind_stage = if (flags & FLAG_BIND_GROUP) != 0 { bind_group(method) } else { None };
@@ -1277,12 +1277,22 @@ impl Context<'_> {
         let memory = MemoryManager { space, memory: &self.shared.memory };
         if let Some(split) = self.shared.split.as_deref_mut() {
             split.ring.method(Class::Channel, method, argument, true);
-            wrote.into_iter().flatten().for_each(|wrote| split.note(memory, wrote));
+            let mut should_publish = false;
+            for wrote in wrote.into_iter().flatten() {
+                if matches!(wrote, Wrote::Semaphore { .. }) {
+                    should_publish = true;
+                }
+                split.note(memory, wrote);
+            }
             if method == method::SYNCPOINT_OPERATION && argument & 1 != 0 {
                 split.writes.note_syncpoint_increment(argument >> 8, split.ring.position());
+                should_publish = true;
             }
             if method == method::SEMAPHORE_RELEASE && argument & 7 != 1 {
                 split.writes.note_sync(split.ring.position());
+            }
+            if should_publish {
+                split.ring.publish();
             }
         }
         true
