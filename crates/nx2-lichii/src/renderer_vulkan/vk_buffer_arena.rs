@@ -1199,6 +1199,11 @@ impl BufferArena {
     }
 
     #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
     pub const fn is_collecting(&self) -> bool {
         self.collecting.is_some()
     }

@@ -85,6 +85,18 @@ impl PhysicalMemory {
         self.0.shared.matches(address.0, data)
     }
 
+    /// Direct host pointer into guest main memory for `[address .. address + size]`, or `None` if
+    /// out of bounds.
+    ///
+    /// The pointer stays valid for as long as this `PhysicalMemory` is alive. Callers must never
+    /// create Rust slice references (`&[u8]` / `&mut [u8]`) to guest memory because guest CPU
+    /// threads may write concurrently; read only via raw/SIMD/assembly loads.
+    #[inline(always)]
+    #[must_use]
+    pub fn direct_ptr(&self, address: PAddr, size: usize) -> Option<*const u8> {
+        self.0.shared.direct_ptr(address.0, size)
+    }
+
     /// Reads one value.
     #[inline]
     #[must_use]

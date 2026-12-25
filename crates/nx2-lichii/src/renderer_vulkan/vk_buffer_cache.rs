@@ -1245,9 +1245,23 @@ impl RenderUniformResolver {
                         );
                         continue;
                     }
-                    // Safe fallback if the previous allocation rotated out.
+                    // Safe fallback if the previous allocation rotated out: snapshot into CPU
+                    // memory first (never read back from write-combined staging BAR `span`).
                     let real_addr = u.device_addr
                         & crate::buffer_cache::uniform_stream_reuse::DEFERRED_ADDR_MASK;
+                    if let Some(direct) = device_memory.get_direct_ptr(real_addr, bytes) {
+                        // SAFETY: `direct` is valid for `bytes` in guest RAM and `slot.bytes`
+                        // holds at least `REUSE_MAX_BYTES >= bytes`.
+                        unsafe {
+                            crate::buffer_cache::uniform_stream_reuse::small_bytes_copy(
+                                slot.bytes.as_mut_ptr(),
+                                direct,
+                                bytes,
+                            );
+                        }
+                    } else {
+                        device_memory.read_block_unsafe(real_addr, &mut slot.bytes[..bytes]);
+                    }
                     let (ref_, span) = Self::alloc_and_write(
                         pool,
                         memory_allocator,
@@ -1256,11 +1270,10 @@ impl RenderUniformResolver {
                         use_descriptor_buffer,
                         use_bindless_bda,
                     );
-                    device_memory.read_block_unsafe(real_addr, &mut span[..bytes]);
+                    span[..bytes].copy_from_slice(&slot.bytes[..bytes]);
                     if bound_size > u.size {
                         span[bytes..].fill(0);
                     }
-                    slot.bytes[..bytes].copy_from_slice(&span[..bytes]);
                     slot.ref_ = ref_;
                     slot.tick = master.current_tick();
                     slot.device_addr = real_addr;
@@ -1713,6 +1726,12 @@ impl BufferCacheRuntime {
     #[must_use]
     pub fn nx2_slots(&mut self) -> &mut Nx2ListSlots {
         &mut self.nx2_list_slots
+    }
+
+    /// Disjoint mutable access to `nx2_list_slots` and `arena` (for `PostedOp::ListWords`).
+    #[must_use]
+    pub fn nx2_slots_and_arena(&mut self) -> (&mut Nx2ListSlots, &mut BufferArena) {
+        (&mut self.nx2_list_slots, &mut self.arena)
     }
 
     #[must_use]
@@ -2656,6 +2675,7 @@ impl Runtime<'_> {
             return Vec::new();
         }
         self.this.nx2_list_slots.land_range(
+            &self.this.arena,
             self.scheduler.as_deref_mut().expect("scheduler"),
             self.state_tracker.as_deref_mut().expect("state_tracker"),
             device_addr,

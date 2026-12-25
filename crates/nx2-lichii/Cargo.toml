@@ -12,7 +12,7 @@ publish.workspace = true
 nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-gpu = { path = "../nx2-gpu" }
-nx2-shader = { path = "../nx2-shader" }
+nx2-shader-lichii = { path = "../nx2-shader-lichii" }
 ash = "0.38.0"
 
 [lints]

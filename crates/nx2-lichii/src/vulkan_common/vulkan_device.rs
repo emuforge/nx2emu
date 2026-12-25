@@ -1206,6 +1206,7 @@ impl Device {
 
     /// Logs what VK_EXT_device_fault reports about a device loss.
     pub fn report_device_fault(&self) {
+        const MAX_FAULT_RECORDS: usize = 256;
         let dld = self.logical.dispatch();
         let Some(get_device_fault_info) = dld
             .vk_get_device_fault_info_ext
@@ -1223,29 +1224,45 @@ impl Device {
             log_error!("Device fault info: query failed ({})", result.as_raw());
             return;
         }
-        let mut addresses =
-            vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
-        let mut vendor_infos =
-            vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        let address_count = (counts.address_info_count as usize).min(MAX_FAULT_RECORDS);
+        let vendor_count = (counts.vendor_info_count as usize).min(MAX_FAULT_RECORDS);
+        counts.address_info_count = address_count as u32;
+        counts.vendor_info_count = vendor_count as u32;
         counts.vendor_binary_size = 0;
+        let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); address_count];
+        let mut vendor_infos = vec![vk::DeviceFaultVendorInfoEXT::default(); vendor_count];
+        // Pass explicit null pointers when a list is empty: Rust's `Vec::new().as_mut_ptr()` is
+        // a non-null dangling pointer (`0x8`), which crashes NVIDIA's `libnvidia-glcore.so` when
+        // `vkGetDeviceFaultInfoEXT` inspects non-null array pointers.
         let mut info = vk::DeviceFaultInfoEXT {
-            p_address_infos: addresses.as_mut_ptr(),
-            p_vendor_infos: vendor_infos.as_mut_ptr(),
+            p_address_infos: if addresses.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                addresses.as_mut_ptr()
+            },
+            p_vendor_infos: if vendor_infos.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                vendor_infos.as_mut_ptr()
+            },
+            p_vendor_binary_data: std::ptr::null_mut(),
             ..Default::default()
         };
-        // SAFETY: both lists are as long as the counts say.
+        // SAFETY: `counts` matches the allocated buffer lengths (or 0 with null pointers).
         let result = unsafe { get_device_fault_info(dld.device.handle(), &mut counts, &mut info) };
         if result != vk::Result::SUCCESS && result != vk::Result::INCOMPLETE {
             log_error!("Device fault info: query failed ({})", result.as_raw());
             return;
         }
+        let reported_addresses = (counts.address_info_count as usize).min(addresses.len());
+        let reported_vendors = (counts.vendor_info_count as usize).min(vendor_infos.len());
         log_error!(
             "Device fault: {} ({} addresses, {} vendor records)",
             info.description_as_c_str().unwrap_or_default().to_string_lossy(),
-            counts.address_info_count,
-            counts.vendor_info_count
+            reported_addresses,
+            reported_vendors
         );
-        for (i, address) in addresses.iter().take(counts.address_info_count as usize).enumerate() {
+        for (i, address) in addresses.iter().take(reported_addresses).enumerate() {
             type Type = vk::DeviceFaultAddressTypeEXT;
             let kind = match address.address_type {
                 Type::NONE => "none",
@@ -1265,7 +1282,7 @@ impl Device {
                 lower + precision
             );
         }
-        for (i, vendor) in vendor_infos.iter().take(counts.vendor_info_count as usize).enumerate() {
+        for (i, vendor) in vendor_infos.iter().take(reported_vendors).enumerate() {
             log_error!(
                 "Device fault vendor record {i}: {} (code {:#x}, data {:#x})",
                 vendor.description_as_c_str().unwrap_or_default().to_string_lossy(),
@@ -3208,37 +3225,11 @@ impl DeviceInfo {
         &self.properties.descriptor_indexing
     }
 
-    /// True when the device supports unified PhysicalStorageBuffer BDA + global bindless
-    /// descriptor indexing (Set 0: samplers, sampled images, storage images) and `NX2_BINDLESS_BDA`
-    /// has not disabled it.
-    pub fn is_bindless_bda_supported(&self) -> bool {
-        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            !std::env::var("NX2_BINDLESS_BDA")
-                .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
-        });
-        if !*ENABLED || self.instance_version < vk::API_VERSION_1_2 {
-            return false;
-        }
-        let di = &self.features.descriptor_indexing;
-        let f = &self.features.features;
-        let props = &self.properties.descriptor_indexing;
-        let ok = on(self.features.buffer_device_address.buffer_device_address)
-            && on(f.shader_sampled_image_array_dynamic_indexing)
-            && on(f.shader_storage_image_array_dynamic_indexing)
-            && on(di.shader_sampled_image_array_non_uniform_indexing)
-            && on(di.shader_storage_image_array_non_uniform_indexing)
-            && on(di.descriptor_binding_sampled_image_update_after_bind)
-            && on(di.descriptor_binding_storage_image_update_after_bind)
-            && on(di.descriptor_binding_partially_bound)
-            && on(di.descriptor_binding_update_unused_while_pending)
-            && on(di.runtime_descriptor_array)
-            && props.max_descriptor_set_update_after_bind_samplers >= 1024
-            && props.max_per_stage_descriptor_update_after_bind_samplers >= 1024
-            && props.max_descriptor_set_update_after_bind_sampled_images >= 16384
-            && props.max_per_stage_descriptor_update_after_bind_sampled_images >= 16384
-            && props.max_descriptor_set_update_after_bind_storage_images >= 4096
-            && props.max_per_stage_descriptor_update_after_bind_storage_images >= 4096;
-        ok
+    /// Lichii runs its native `VK_EXT_descriptor_buffer` + Set 1 separate arrays + `Bindings`
+    /// Vulkan binding ABI rather than the custom `NX2_BINDLESS_BDA` detour.
+    #[must_use]
+    pub const fn is_bindless_bda_supported(&self) -> bool {
+        false
     }
 
     pub fn descriptor_buffer_properties(

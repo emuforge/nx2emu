@@ -36,3 +36,43 @@ pub use types::{Atomic, Fault, FaultKind, MapError, Permission, ReadBack, Region
 
 /// Plain data that can be copied from and to guest memory.
 pub use bytemuck::Pod;
+
+/// Marks a Linux mmap region as excluded from core dumps (`MADV_DONTDUMP`), so a multi-gigabyte
+/// guest RAM reservation never stalls shutdown or crashes writing a multi-gigabyte core file.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn mark_dontdump(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `ptr` and `len` describe a live virtual address range mapped by this process.
+    // `MADV_DONTDUMP` is purely an advisory kernel flag affecting core-dump inclusion and does
+    // not alter memory contents or validity; errors (e.g. unsupported kernel) are harmless.
+    let _ = unsafe { libc::madvise(ptr.cast(), len, libc::MADV_DONTDUMP) };
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod dontdump_tests {
+    use super::mark_dontdump;
+
+    #[test]
+    fn mark_dontdump_handles_null_and_mapped_pages() {
+        mark_dontdump(std::ptr::null_mut(), 0);
+        mark_dontdump(std::ptr::null_mut(), 4096);
+        let len = 4096;
+        // SAFETY: Anonymous private mapping of one page, unmapped immediately after testing.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        mark_dontdump(ptr.cast(), len);
+        // SAFETY: `ptr` and `len` came directly from the `mmap` call above.
+        assert_eq!(unsafe { libc::munmap(ptr, len) }, 0);
+    }
+}

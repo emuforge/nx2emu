@@ -69,11 +69,9 @@ impl FileLock {
 
 // The Vulkan disk cache holds guest environments (the guest code and the values its translation
 // read), not SPIR-V: whatever is built from it is translated and emitted by the running build, so
-// an emitter change needs no new version. Bump the version when the record layout changes.
-//
-// The code in a record is the console's own here and Maxwell code in Lichii, so its versions (54, 53 and 52) are not
-// this crate's, and there is no older version to start from.
-pub const VULKAN_PIPELINE_CACHE_VERSION: u32 = 1;
+// an emitter change needs no new version. Bump the version when the record layout or lowered code
+// representation changes (v2 uses Lichii's 1:1 lowered Maxwell code and SPIR-V ABI).
+pub const VULKAN_PIPELINE_CACHE_VERSION: u32 = 2;
 
 /// Older Vulkan cache versions with this version's record layout, newest first. A build that
 /// finds no cache of its own version starts from the newest of these on disk.

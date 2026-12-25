@@ -37,9 +37,10 @@ use nx2_gpu::engines::maxwell_3d::{
 };
 
 use self::capture::{
-    CaptureResult, Instruction, LoweredNativeCode, NativeLoweringInputs, ProgramCaptureState,
-    code_bytes, make_lowered_native_code, native_shader_hash, native_trap_offsets,
-    verify_trap_guards,
+    CaptureResult, INSTRUCTION_SIZE, Instruction, LoweredNativeCode, NativeLoweringInputs,
+    ProgramCaptureState, code_bytes, has_native_address_map, instruction_from_bytes,
+    lower_native_program, make_lowered_native_code, native_program_address, native_shader_hash,
+    native_trap_offsets, verify_trap_guards,
 };
 use self::cityhash::city_hash64;
 use self::gpu_memory::MemoryManager;
@@ -260,6 +261,12 @@ pub trait Environment {
     fn code(&self) -> &[u64];
 
     fn read_instruction(&mut self, address: u32) -> ShaderResult<u64>;
+
+    /// Translates a native Ampere branch target byte offset into its lowered Maxwell code offset
+    /// via the appended native address map (Lichii `Environment::TranslateProgramAddress`).
+    fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
+        Ok(address)
+    }
 
     /// A Switch 2 native program. Its storage buffer pointers are raw 8-byte arguments in constant
     /// buffers, without the NVN descriptor layout.
@@ -488,12 +495,12 @@ impl<'a> NativeInstructionReader<'a> {
             return None;
         }
         let at = (address - self.page_begin) as usize;
-        let bytes = self.page[at..at + Instruction::SIZE].try_into().expect("an instruction");
-        Some(Instruction::from_bytes(bytes))
+        let bytes = self.page[at..at + INSTRUCTION_SIZE].try_into().expect("an instruction");
+        Some(instruction_from_bytes(&bytes))
     }
 
     fn holds(&self, address: GPUVAddr) -> bool {
-        address >= self.page_begin && address + Instruction::SIZE as u64 <= self.page_end
+        address >= self.page_begin && address + INSTRUCTION_SIZE as u64 <= self.page_end
     }
 
     /// Loads from `address` up to the next page boundary; loads nothing if that range is not
@@ -503,7 +510,7 @@ impl<'a> NativeInstructionReader<'a> {
         let length = next_page - address;
         self.page_begin = address;
         self.page_end = address;
-        if length >= Instruction::SIZE as u64
+        if length >= INSTRUCTION_SIZE as u64
             && self.gpu_memory.is_fully_mapped_range(address, length as usize)
         {
             self.gpu_memory.read_block(address, &mut self.page[..length as usize]);
@@ -630,6 +637,24 @@ impl GenericEnvironment {
             return Ok(self.code[(address - self.cached_lowest) as usize / INST_SIZE]);
         }
         Err(runtime_error!("Lowered native instruction address out of range: {address:#x}"))
+    }
+
+    fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
+        if let Some(translated) = native_program_address(&self.code, address) {
+            return Ok(translated);
+        }
+        if self.native_source_size != 0 || has_native_address_map(&self.code) {
+            return Err(runtime_error!("Invalid native indirect branch address {address:#x}"));
+        }
+        Ok(address)
+    }
+
+    fn is_native_program(&self) -> bool {
+        self.native_source_size != 0 || has_native_address_map(&self.code)
+    }
+
+    fn has_native_instructions(&self) -> bool {
+        self.native_source_size != 0 || has_native_address_map(&self.code)
     }
 
     /// False when a native program's lowering named the bound buffer's bank (initialize_native_code).
@@ -906,12 +931,12 @@ impl GenericEnvironment {
         let mut capture = ProgramCaptureState::default();
         let mut reader = NativeInstructionReader::new(self.memory());
         for index in 0..ProgramCaptureState::MAXIMUM_INSTRUCTIONS {
-            let address = native_code_address + u64::from(index) * Instruction::SIZE as u64;
+            let address = native_code_address + u64::from(index) * INSTRUCTION_SIZE as u64;
             let instruction = match reader.try_read(address) {
                 Some(instruction) => instruction,
                 None => {
                     // Not inside a fully mapped page: check and read this one instruction on its own.
-                    if !reader.gpu_memory.is_fully_mapped_range(address, Instruction::SIZE) {
+                    if !reader.gpu_memory.is_fully_mapped_range(address, INSTRUCTION_SIZE) {
                         // The program may end before a branch target past its last EXIT (the capture
                         // can't tell); stop at the mapping's end and let the lowering judge what was
                         // captured.
@@ -922,9 +947,9 @@ impl GenericEnvironment {
                             "Unmapped native shader instruction at {address:#x}"
                         ));
                     }
-                    let mut bytes = [0; Instruction::SIZE];
+                    let mut bytes = [0; INSTRUCTION_SIZE];
                     reader.gpu_memory.read_block(address, &mut bytes);
-                    Instruction::from_bytes(&bytes)
+                    instruction_from_bytes(&bytes)
                 }
             };
             native.push(instruction);
@@ -948,7 +973,7 @@ impl GenericEnvironment {
         let stage = self.base.stage;
         let verified_traps = native_trap_offsets(&native);
         let trap_count =
-            verified_traps.last().map_or(0, |last| *last as usize / Instruction::SIZE + 1);
+            verified_traps.last().map_or(0, |last| *last as usize / INSTRUCTION_SIZE + 1);
         if trap_count != 0
             && (stage != Stage::Compute
                 || !verify_trap_guards(&native[..trap_count], read_trap_guard_constant))
@@ -970,10 +995,25 @@ impl GenericEnvironment {
             ))
         });
         let lookup_end = Instant::now();
-        let result = found.code.clone().unwrap_or_else(|| {
-            let header = &sph.raw[..source_header_size as usize / 4];
-            Arc::new(make_lowered_native_code(&native, header, &verified_traps))
-        });
+        let result = if let Some(cached) = found.code.clone() {
+            cached
+        } else {
+            let lowered = lower_native_program(&native, &inputs);
+            if !lowered.is_ok() {
+                return Err(runtime_error!(
+                    "Native shader lowering failed at {native_code_address:#x} +{:#x}: {}",
+                    lowered.error_offset,
+                    lowered.error
+                ));
+            }
+            Arc::new(make_lowered_native_code(
+                &native,
+                &sph,
+                source_header_size,
+                &verified_traps,
+                &lowered,
+            ))
+        };
         if let Some(cache) = cache_v2 {
             let lowering = if found.code.is_some() { Duration::ZERO } else { lookup_end.elapsed() };
             let lookup = lookup_end - capture_begin;
@@ -1018,6 +1058,15 @@ macro_rules! impl_generic_environment {
         }
         fn read_instruction(&mut self, address: u32) -> ShaderResult<u64> {
             self.generic.read_instruction(address)
+        }
+        fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
+            self.generic.translate_program_address(address)
+        }
+        fn is_native_program(&self) -> bool {
+            self.generic.is_native_program()
+        }
+        fn has_native_instructions(&self) -> bool {
+            self.generic.has_native_instructions()
         }
         fn texture_bound_buffer(&self) -> u32 {
             self.generic.texture_bound
@@ -1580,8 +1629,9 @@ impl ComputeEnvironment {
                 read_native_guard_constant(kepler_compute, gpu_memory, bank, offset)
             },
         )?;
-        // The code has no header before it, where Lichii's lowering puts one.
-        generic.base.start_address = 0;
+        // Match Lichii ComputeEnvironment: lowered native code begins with the 80-byte Maxwell SPH.
+        generic.base.start_address =
+            nx2_shader_lichii::program_header::ProgramHeader::SIZE_BYTES as u32;
         Ok(Self { generic, kepler_compute })
     }
 
@@ -1971,6 +2021,24 @@ impl Environment for FileEnvironment {
             return Err(ShaderError::Logic(format!("Out of bounds address {address}")));
         }
         Ok(self.code[(address - self.read_lowest) as usize / INST_SIZE])
+    }
+
+    fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
+        if let Some(translated) = native_program_address(&self.code, address) {
+            return Ok(translated);
+        }
+        if has_native_address_map(&self.code) {
+            return Err(runtime_error!("Invalid native indirect branch address {address:#x}"));
+        }
+        Ok(address)
+    }
+
+    fn is_native_program(&self) -> bool {
+        has_native_address_map(&self.code)
+    }
+
+    fn has_native_instructions(&self) -> bool {
+        has_native_address_map(&self.code)
     }
 
     /// Recorded constant buffer value at `cbuf_index`/`cbuf_offset`. Without a record, the guess when

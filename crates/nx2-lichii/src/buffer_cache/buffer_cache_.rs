@@ -32,7 +32,7 @@ use super::uniform_cache_history::advance_uniform_cache_history;
 use super::uniform_stream_reuse::{
     DeferredStreamUniform, MAX_BOUND_BYTES, MAX_BYTES as REUSE_MAX_BYTES,
     bind_small_uniform_reusing, kept_uniform_holds, kept_uniform_matches, rebind_kept_uniform,
-    stream_uniform_slot_alive, uniform_stream_reuse_enabled,
+    small_bytes_copy, stream_uniform_slot_alive, uniform_stream_reuse_enabled,
 };
 use crate::cache_types::{DAddr, DEVICE_PAGEMASK, DEVICE_PAGESIZE, GPUVAddr};
 use crate::dirty_flags;
@@ -799,20 +799,178 @@ impl BufferCache {
         G_READ_DOWNLOADS.fetch_add(1, Ordering::Release);
     }
 
+    /// Resolves a pending unlent read download once `GPURender` has published its staging buffer
+    /// and GPU tick (`BufferCache::ResolvePendingReadDownload`, Lichii `buffer_cache.h`).
+    fn resolve_pending_read_download(download: &mut ReadDownload) -> bool {
+        let Some(pending) = &download.pending else {
+            return true;
+        };
+        let tick = pending.tick.load(Ordering::Acquire);
+        if tick == 0 {
+            return false;
+        }
+        if let Some(staging) =
+            pending.staging.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            download.staging = staging;
+            // Adjust dst_offset by the staging buffer's base offset once staging is assigned.
+            if download.staging.offset != 0 {
+                for copy in &mut download.copies {
+                    copy.dst_offset += download.staging.offset;
+                }
+            }
+        }
+        download.tick = tick;
+        download.pending = None;
+        true
+    }
+
+    /// Prepares an unlent read/early download on `GPUBack` without touching `Scheduler` or
+    /// `StagingBufferPool` (`BufferCache::PrepareUnlentDownloadRanges`, Lichii `buffer_cache.h:1045-1135`).
+    fn prepare_unlent_download_ranges(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        ranges: &[(DAddr, u64)],
+        early: bool,
+        extra: &[(DAddr, u64)],
+    ) -> Nx2UnlentReadDownload {
+        let mut out = Nx2UnlentReadDownload { early, ..Nx2UnlentReadDownload::default() };
+        let mut copies = Vec::new();
+        let mut total_size_bytes = 0u64;
+        for &(range_addr, range_size) in ranges {
+            self.record_read_range(
+                &mut copies,
+                &mut total_size_bytes,
+                range_addr,
+                range_size,
+                false,
+            );
+        }
+        if copies.is_empty() {
+            return out;
+        }
+        let mut download =
+            ReadDownload { early, first_extra_copy: copies.len(), ..ReadDownload::default() };
+        for &(range_addr, range_size) in extra {
+            if range_size != 0 {
+                self.record_read_range(
+                    &mut copies,
+                    &mut total_size_bytes,
+                    range_addr,
+                    range_size,
+                    true,
+                );
+            }
+        }
+        for entry in &copies {
+            download.add_copy_range(entry.begin, entry.copy.size as u64, entry.speculative);
+        }
+        out.copies.reserve(copies.len());
+        for entry in &copies {
+            let buffer = &mut self.slot_buffers[entry.buffer_id];
+            buffer.mark_usage(runtime, entry.copy.src_offset, entry.copy.size as u64);
+            download.copies.push(BufferCopy {
+                src_offset: buffer.cpu_addr() + entry.copy.src_offset,
+                dst_offset: entry.copy.dst_offset,
+                size: entry.copy.size,
+            });
+            out.copies.push(Nx2UnlentReadCopy { src: buffer.handle(), region: entry.copy });
+        }
+        let pending = Arc::new(Nx2PendingReadTick::default());
+        out.total_size_bytes = total_size_bytes;
+        out.pending = Some(Arc::clone(&pending));
+        download.pending = Some(pending);
+        if early {
+            self.pending_early_downloads += 1;
+            self.early_bytes_this_frame += total_size_bytes;
+        }
+        self.read_downloads.push_back(download);
+        G_READ_DOWNLOADS.fetch_add(1, Ordering::Release);
+        out
+    }
+
+    /// Prepares a buffer-only CPU readback on `GPUBack` for `GPURender` (`PrepareUnlentReadDownload`,
+    /// Lichii `buffer_cache.h:1138-1164`).
+    pub fn prepare_unlent_read_download(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        device_addr: DAddr,
+        size: u64,
+    ) -> Nx2UnlentReadDownload {
+        self.write_completed_read_downloads(runtime);
+        let mut ranges = Vec::with_capacity(1 + self.early_pages.len());
+        ranges.push((device_addr, size));
+        for page in self.early_pages.drain(..) {
+            ranges.push((page, DEVICE_PAGESIZE));
+        }
+        if self.download_cpu_read_ranges {
+            self.download_cpu_read_ranges = false;
+            let cpu_ranges = self.cpu_read_ranges.ranges();
+            for (lower, upper) in cpu_ranges {
+                for (start, end) in self.gpu_modified_ranges.ranges_in(lower, upper - lower) {
+                    ranges.push((start, end - start));
+                }
+            }
+        }
+        let extra = self.adjacent_read_ranges(device_addr, size);
+        self.prepare_unlent_download_ranges(runtime, &ranges, false, &extra)
+    }
+
+    /// Prepares queued speculative early downloads on `GPUBack` for an unlent compute dispatch
+    /// (`PrepareUnlentEarlyDownload`, Lichii `buffer_cache.h:1166-1185`).
+    pub fn prepare_unlent_early_download(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+    ) -> Nx2UnlentReadDownload {
+        if self.early_pages.is_empty() {
+            return Nx2UnlentReadDownload::default();
+        }
+        let pages: Vec<(DAddr, u64)> =
+            self.early_pages.drain(..).map(|page| (page, DEVICE_PAGESIZE)).collect();
+        if self.pending_early_downloads >= MAX_PENDING_EARLY_DOWNLOADS
+            || self.early_bytes_this_frame >= EARLY_BYTES_PER_FRAME
+        {
+            return Nx2UnlentReadDownload::default();
+        }
+        self.prepare_unlent_download_ranges(runtime, &pages, true, &[])
+    }
+
     /// The tick of the newest read download over the range: those before it are written first. None is left out but the
     /// unfinished ones where only finished ones count.
     pub fn read_download_tick(
-        &self,
+        &mut self,
         runtime: &Runtime<'_>,
         device_addr: DAddr,
         size: u64,
     ) -> Option<u64> {
         let finished_only = T_FINISHED_READS_ONLY.get();
-        let download = self.read_downloads.iter().rfind(|download| {
-            download.write_ranges.intersects(device_addr, size)
-                && (!finished_only || runtime.is_free(download.tick))
-        })?;
-        Some(download.tick)
+        let mut tick = None;
+        for download in &mut self.read_downloads {
+            if !download.write_ranges.intersects(device_addr, size) {
+                continue;
+            }
+            if !Self::resolve_pending_read_download(download) {
+                if finished_only {
+                    continue;
+                }
+                if let Some(pending) = download.pending.clone() {
+                    let resolved = pending.wait_tick();
+                    Self::resolve_pending_read_download(download);
+                    if resolved != u64::MAX {
+                        tick = Some(resolved);
+                    }
+                }
+                continue;
+            }
+            if download.tick == u64::MAX {
+                continue;
+            }
+            if finished_only && !runtime.is_free(download.tick) {
+                continue;
+            }
+            tick = Some(download.tick);
+        }
+        tick
     }
 
     /// Writes the `download_memory_for_read` copies over [device_addr, device_addr + size), and
@@ -825,9 +983,48 @@ impl BufferCache {
         device_addr: DAddr,
         size: u64,
     ) -> Option<u64> {
-        let tick = self.read_download_tick(runtime, device_addr, size)?;
+        let finished_only = T_FINISHED_READS_ONLY.get();
+        let mut tick = 0u64;
+        let mut has_tick = false;
+        let mut pending_wait: Option<Arc<Nx2PendingReadTick>> = None;
+        for download in &mut self.read_downloads {
+            if !download.write_ranges.intersects(device_addr, size) {
+                continue;
+            }
+            if !Self::resolve_pending_read_download(download) {
+                if finished_only {
+                    continue;
+                }
+                pending_wait = download.pending.clone();
+                has_tick = false;
+                continue;
+            }
+            if download.tick == u64::MAX {
+                continue;
+            }
+            if finished_only && !runtime.is_free(download.tick) {
+                continue;
+            }
+            pending_wait = None;
+            tick = download.tick;
+            has_tick = true;
+        }
+        if !has_tick && pending_wait.is_none() {
+            return None;
+        }
         let mut waited = 0;
-        if !runtime.is_free(tick) {
+        if let Some(pending) = pending_wait {
+            let wait_start = Instant::now();
+            let resolved = pending.wait_tick();
+            if resolved != 0 && resolved != u64::MAX && !runtime.is_free(resolved) {
+                runtime.wait_for_host_read(resolved);
+            }
+            waited = (wait_start.elapsed().as_nanos() as u64).max(1);
+            if resolved == 0 || resolved == u64::MAX {
+                return Some(waited);
+            }
+            tick = resolved;
+        } else if !runtime.is_free(tick) {
             let wait_start = Instant::now();
             runtime.wait_for_host_read(tick);
             waited = (wait_start.elapsed().as_nanos() as u64).max(1);
@@ -870,11 +1067,15 @@ impl BufferCache {
         device_addr: DAddr,
         size: u64,
     ) -> bool {
-        let tick = self
-            .read_downloads
-            .iter()
-            .rfind(|download| download.write_ranges.intersects(device_addr, size))
-            .map(|download| download.tick);
+        let mut tick = None;
+        for download in &mut self.read_downloads {
+            if download.write_ranges.intersects(device_addr, size)
+                && Self::resolve_pending_read_download(download)
+                && download.tick != u64::MAX
+            {
+                tick = Some(download.tick);
+            }
+        }
         let Some(tick) = tick.filter(|tick| runtime.is_free_now(*tick)) else {
             return false;
         };
@@ -895,9 +1096,19 @@ impl BufferCache {
         if self.pending_early_downloads == 0 {
             return;
         }
-        let Some(front_tick) = self.read_downloads.front().map(|download| download.tick) else {
-            return;
+        let front_tick = {
+            let Some(front) = self.read_downloads.front_mut() else {
+                return;
+            };
+            if !Self::resolve_pending_read_download(front) {
+                return;
+            }
+            front.tick
         };
+        if front_tick == u64::MAX {
+            self.write_completed_read_downloads(runtime);
+            return;
+        }
         let done = if dispatch {
             runtime.is_free(front_tick) || {
                 self.early_dispatch_checks = self.early_dispatch_checks.wrapping_add(1);
@@ -1030,8 +1241,18 @@ impl BufferCache {
     /// Writes the read downloads up to `tick` to guest memory, oldest first (the host GPU past
     /// `tick`).
     pub fn write_read_downloads(&mut self, _runtime: &mut Runtime<'_>, tick: u64) {
-        let completed =
-            self.read_downloads.iter().take_while(|download| download.tick <= tick).count();
+        for download in &mut self.read_downloads {
+            if !Self::resolve_pending_read_download(download) {
+                break;
+            }
+        }
+        let completed = self
+            .read_downloads
+            .iter()
+            .take_while(|download| {
+                download.pending.is_none() && (download.tick == u64::MAX || download.tick <= tick)
+            })
+            .count();
         // Drop bytes from earlier completed downloads that a later completed download in the same
         // batch immediately overwrites; clean_ranges stay intact.
         for i in 0..completed.saturating_sub(1) {
@@ -1040,7 +1261,8 @@ impl BufferCache {
                     break;
                 }
                 let (earlier, later) = (&self.read_downloads[i], &self.read_downloads[j]);
-                if later.write_ranges.empty()
+                if later.tick == u64::MAX
+                    || later.write_ranges.empty()
                     || later.min_addr >= earlier.max_end
                     || later.max_end <= earlier.min_addr
                 {
@@ -1052,8 +1274,17 @@ impl BufferCache {
                 }
             }
         }
-        while self.read_downloads.front().is_some_and(|download| download.tick <= tick) {
+        while self.read_downloads.front().is_some_and(|download| {
+            download.pending.is_none() && (download.tick == u64::MAX || download.tick <= tick)
+        }) {
             let mut download = self.read_downloads.pop_front().expect("there is one");
+            if download.tick == u64::MAX {
+                if download.early {
+                    self.pending_early_downloads -= 1;
+                }
+                G_READ_DOWNLOADS.fetch_sub(1, Ordering::Release);
+                continue;
+            }
             // Guest memory this writes. The guest CPU writes collected from now on store their
             // bytes once this download is in guest memory.
             let mut landing_begin = !0;
@@ -1145,14 +1376,25 @@ impl BufferCache {
 
     /// `write_read_downloads` for those the host GPU has completed: nothing waits.
     fn write_completed_read_downloads(&mut self, runtime: &mut Runtime<'_>) {
-        let max_free_tick = self
-            .read_downloads
-            .iter()
-            .map(|download| download.tick)
-            .take_while(|tick| runtime.is_free(*tick))
-            .last();
+        let mut max_free_tick: Option<u64> = None;
+        let mut has_cancelled = false;
+        for download in &mut self.read_downloads {
+            if !Self::resolve_pending_read_download(download) {
+                break;
+            }
+            if download.tick == u64::MAX {
+                has_cancelled = true;
+                continue;
+            }
+            if !runtime.is_free(download.tick) {
+                break;
+            }
+            max_free_tick = Some(download.tick);
+        }
         if let Some(tick) = max_free_tick {
             self.write_read_downloads(runtime, tick);
+        } else if has_cancelled {
+            self.write_read_downloads(runtime, 0);
         }
     }
 
@@ -2848,18 +3090,15 @@ impl BufferCache {
         deferred_out: &mut Vec<DeferredStreamUniform>,
     ) {
         const MAX_DEFERRED_LARGE: u32 = 16384;
-        let channel_state = &channel!(self);
-        let mask = channel_state.enabled_uniform_buffer_masks[stage];
+        let channel_id = self.current_channel_id;
+        let mask = self.channel_storage[channel_id].enabled_uniform_buffer_masks[stage];
         if mask == 0 {
             return;
         }
-        let stage_ubos = channel_state.uniform_buffers[stage];
-        let stage_sizes =
-            channel_state.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage];
-        let skip_limit = channel_state.uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
+        let skip_limit =
+            self.channel_storage[channel_id].uniform_buffer_skip_cache_size.min(REUSE_MAX_BYTES);
         let has_owed = self.nx2_has_owed(runtime);
         let native_tiling = gpu_memory.uses_native_tiling();
-        let is_bindless = runtime.device.is_bindless_bda_supported();
         let reuse_enabled = uniform_stream_reuse_enabled();
         let uniform_alignment = runtime.get_uniform_buffer_alignment();
         let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
@@ -2869,22 +3108,22 @@ impl BufferCache {
         let mut cache_hits = 0u32;
         let mut shots = 0u32;
         let mut cached_dev_page = u64::MAX;
-        let mut cached_paddr = nx2_types::PAddr(0);
+        let mut cached_page_ptr: *const u8 = std::ptr::null();
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
-                let binding = stage_ubos[slot];
-                let shader_size = stage_sizes[slot];
+                let (binding, shader_size) = {
+                    let cs = &self.channel_storage[channel_id];
+                    (
+                        cs.uniform_buffers[stage][slot],
+                        cs.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage]
+                            [slot],
+                    )
+                };
                 let size = binding.size.min(shader_size);
                 let device_addr = binding.device_addr;
                 let bytes = u64::from(size);
                 let has_host_buffer = binding.buffer_id != NULL_BUFFER_ID;
-                let needs_bindless_pad = is_bindless
-                    && has_host_buffer
-                    && shader_size < 0x1_0000
-                    && size > 0
-                    && size < shader_size;
-                let bound_size = if needs_bindless_pad { shader_size } else { size };
                 // Fast keep path: when nothing since the previous draw modified this slot's
                 // binding or guest bytes, rebind GPURender's existing StreamUniformRef without
                 // reading guest memory or copying through RenderInlineRing.
@@ -2893,7 +3132,7 @@ impl BufferCache {
                     && shader_size != 0x1_0000
                     && ((self.uniform_keep.deferred_clean[stage] >> index) & 1) != 0
                     && self.uniform_keep.ranges[stage][slot] == (device_addr, size)
-                    && self.uniform_keep.deferred_bound_sizes[stage][slot] == bound_size
+                    && self.uniform_keep.deferred_bound_sizes[stage][slot] == size
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
                     shots += 1;
@@ -2901,13 +3140,13 @@ impl BufferCache {
                     self.touch_buffer_once(&mut touch, binding.buffer_id);
                     self.uniform_touches[stage][slot] = touch;
                     deferred_mask |= 1u32 << index;
-                    last_bound_size = bound_size;
+                    last_bound_size = size;
                     let entry_index = runtime.reserve_deferred_uniform_entry();
                     deferred_out.push(DeferredStreamUniform {
                         device_addr: super::uniform_stream_reuse::DEFERRED_KEEP_BIT
                             | (device_addr & super::uniform_stream_reuse::DEFERRED_ADDR_MASK),
                         size,
-                        bound_size,
+                        bound_size: size,
                         entry_index,
                         stage: stage as u8,
                         slot: index as u8,
@@ -2920,7 +3159,6 @@ impl BufferCache {
                 // and zero GPURender staging copy.
                 if has_host_buffer
                     && size > skip_limit
-                    && !needs_bindless_pad
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
                     let is_native_bank = shader_size == 0x1_0000 && native_tiling;
@@ -2956,19 +3194,16 @@ impl BufferCache {
                         }
                     }
                 }
-                // Small / CPU-modified / bindless-padded UBOs stream into `RenderInlineRing` so
-                // `GPURender` performs reuse + staging allocation off `GPUBack`. Native 64 KiB
-                // banks larger than `skip_limit` fall through once per frame to populate
-                // `uniform_bind_memo` with `native_checked = true`, avoiding per-draw multi-page
-                // inline copies.
+                // Small / CPU-modified UBOs stream into `RenderInlineRing` so `GPURender` performs
+                // reuse + staging allocation off `GPUBack`. Native 64 KiB banks larger than
+                // `skip_limit` fall through once per frame to populate `uniform_bind_memo` with
+                // `native_checked = true`, avoiding per-draw multi-page inline copies.
                 let is_large_native = shader_size == 0x1_0000 && native_tiling && size > skip_limit;
                 if has_host_buffer
                     && size > 0
                     && size <= MAX_DEFERRED_LARGE
                     && !is_large_native
-                    && (!needs_bindless_pad || bound_size <= MAX_BOUND_BYTES)
-                    && (needs_bindless_pad
-                        || size <= skip_limit
+                    && (size <= skip_limit
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes))
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
@@ -2981,28 +3216,38 @@ impl BufferCache {
                             let page_off = device_addr & DEVICE_PAGEMASK;
                             if page_off + bytes <= DEVICE_PAGESIZE {
                                 let dev_page = device_addr & !DEVICE_PAGEMASK;
-                                let paddr = if dev_page == cached_dev_page {
-                                    Some(nx2_types::PAddr(cached_paddr.0 + page_off))
-                                } else if let Some(page_paddr) =
-                                    self.device_memory.get_pointer(dev_page)
-                                    && self
-                                        .device_memory
-                                        .physical()
-                                        .contains(page_paddr, DEVICE_PAGESIZE)
+                                let ptr = if dev_page == cached_dev_page
+                                    && !cached_page_ptr.is_null()
+                                {
+                                    // SAFETY: `cached_page_ptr` is a full 4 KiB page and
+                                    // `page_off + bytes <= DEVICE_PAGESIZE`.
+                                    Some(unsafe { cached_page_ptr.add(page_off as usize) })
+                                } else if let Some(page_ptr) =
+                                    self.device_memory.get_direct_page_ptr(dev_page)
                                 {
                                     cached_dev_page = dev_page;
-                                    cached_paddr = page_paddr;
-                                    Some(nx2_types::PAddr(page_paddr.0 + page_off))
+                                    cached_page_ptr = page_ptr;
+                                    // SAFETY: `page_ptr` is a full 4 KiB page and
+                                    // `page_off + bytes <= DEVICE_PAGESIZE`.
+                                    Some(unsafe { page_ptr.add(page_off as usize) })
                                 } else {
-                                    self.device_memory.get_pointer(device_addr).filter(|&p| {
-                                        self.device_memory.physical().contains(p, bytes)
-                                    })
+                                    self.device_memory.get_direct_ptr(device_addr, size as usize)
                                 };
-                                if let Some(paddr) = paddr {
-                                    self.device_memory.physical().copy_out(paddr, dst);
+                                if let Some(src) = ptr {
+                                    // SAFETY: `src` is valid for `size` bytes in guest RAM and
+                                    // `dst` is `size` bytes inside `RenderInlineRing`.
+                                    unsafe {
+                                        small_bytes_copy(dst.as_mut_ptr(), src, size as usize)
+                                    };
                                 } else {
                                     self.device_memory.read_block_unsafe(device_addr, dst);
                                 }
+                            } else if let Some(src) =
+                                self.device_memory.get_direct_ptr(device_addr, size as usize)
+                            {
+                                // SAFETY: `src` is valid for `size` contiguous bytes in guest RAM
+                                // and `dst` is `size` bytes inside `RenderInlineRing`.
+                                unsafe { small_bytes_copy(dst.as_mut_ptr(), src, size as usize) };
                             } else {
                                 self.device_memory.read_block_unsafe(device_addr, dst);
                             }
@@ -3012,11 +3257,11 @@ impl BufferCache {
                             self.touch_buffer_once(&mut touch, binding.buffer_id);
                             self.uniform_touches[stage][slot] = touch;
                             deferred_mask |= 1u32 << index;
-                            last_bound_size = bound_size;
+                            last_bound_size = size;
                             if reuse_enabled && size <= REUSE_MAX_BYTES && shader_size != 0x1_0000 {
                                 self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
                                 self.uniform_keep.ranges[stage][slot] = (device_addr, size);
-                                self.uniform_keep.deferred_bound_sizes[stage][slot] = bound_size;
+                                self.uniform_keep.deferred_bound_sizes[stage][slot] = size;
                             } else {
                                 self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                             }
@@ -3025,7 +3270,7 @@ impl BufferCache {
                                 device_addr: super::uniform_stream_reuse::DEFERRED_INLINE_BIT
                                     | u64::from(ring_off),
                                 size,
-                                bound_size,
+                                bound_size: size,
                                 entry_index,
                                 stage: stage as u8,
                                 slot: index as u8,
@@ -3038,7 +3283,7 @@ impl BufferCache {
             self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
             self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
         }
-        let channel_state = &mut channel!(self);
+        let channel_state = &mut self.channel_storage[channel_id];
         if deferred_mask != 0 {
             self.uniform_keep.clean[stage] &= !deferred_mask;
             channel_state.fast_bound_uniform_buffers[stage] |= 1;
@@ -3340,7 +3585,13 @@ impl BufferCache {
         reader: OwedReader,
     ) {
         let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, size);
-        self.device_memory.read_block_unsafe(device_addr, &mut span[..size as usize]);
+        let len = size as usize;
+        if let Some(direct) = self.device_memory.get_direct_ptr(device_addr, len) {
+            // SAFETY: `direct` is valid for `len` bytes in guest RAM and `span` holds `len` bytes.
+            unsafe { small_bytes_copy(span.as_mut_ptr(), direct, len) };
+        } else {
+            self.device_memory.read_block_unsafe(device_addr, &mut span[..len]);
+        }
         let stream = runtime.last_stream_uniform_ref();
         runtime.nx2_patch_owed(
             &self.device_memory,
@@ -3819,15 +4070,12 @@ impl BufferCache {
                     && let Some(out) = deferred_out.as_deref_mut()
                     && let Some((dst, ring_off)) = runtime.alloc_render_inline(size)
                 {
-                    let page_off = device_addr & DEVICE_PAGEMASK;
-                    if page_off + bytes <= DEVICE_PAGESIZE {
-                        if let Some(paddr) = self.device_memory.get_pointer(device_addr)
-                            && self.device_memory.physical().contains(paddr, bytes)
-                        {
-                            self.device_memory.physical().copy_out(paddr, dst);
-                        } else {
-                            self.device_memory.read_block_unsafe(device_addr, dst);
-                        }
+                    if let Some(direct) =
+                        self.device_memory.get_direct_ptr(device_addr, size as usize)
+                    {
+                        // SAFETY: `direct` is valid for `size` bytes in guest RAM and `dst` is
+                        // `size` bytes inside `RenderInlineRing`.
+                        unsafe { small_bytes_copy(dst.as_mut_ptr(), direct, size as usize) };
                     } else {
                         self.device_memory.read_block_unsafe(device_addr, dst);
                     }

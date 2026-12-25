@@ -32,8 +32,10 @@ use nx2_gpu::{EngineState, SparseRegions};
 use crate::buffer_cache::buffer_cache_base::Binding;
 use crate::buffer_cache::buffer_cache_base::BufferCache;
 use crate::buffer_cache::buffer_cache_base::{
-    Nx2ListRead, Nx2UnlentListCopy, ObtainBufferOperation, ObtainBufferSynchronize, SharedListPages,
+    Nx2ListRead, Nx2UnlentListCopy, Nx2UnlentReadDownload, ObtainBufferOperation,
+    ObtainBufferSynchronize, SharedListPages,
 };
+use crate::buffer_cache::command_arena::CommandArena;
 use crate::buffer_cache::compute_write_grid::ComputeLaunch;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::buffer_cache::indirect_buffer::obtain_indirect_buffer;
@@ -176,7 +178,9 @@ impl CachesFlush<'_, '_> {
         addr: DAddr,
         size: usize,
     ) {
-        let landed = self.buffer_cache_runtime.nx2_slots().land_range(
+        let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+        let landed = slots.land_range(
+            arena,
             &mut *runtime.scheduler,
             &mut *runtime.state_tracker,
             addr,
@@ -1467,8 +1471,10 @@ pub struct RasterizerVulkan {
     render_wake_lock: Arc<Mutex<()>>,
     posted_fence_playing: bool,
     query_sync_owed: Arc<AtomicBool>,
-    active_render_view: Option<(i32, Box<Maxwell3D>)>,
-    render_views: FastHashMap<i32, Box<Maxwell3D>>,
+    active_render_view: Option<(i32, Box<Maxwell3D>, u64)>,
+    render_views: FastHashMap<i32, (Box<Maxwell3D>, u64)>,
+    render_view_checkout_epoch: u64,
+    render_back_invalidation_pending: bool,
     render_kepler_dummy: Option<Box<KeplerCompute>>,
     null_buffer_address: vk::DeviceAddress,
     render_follower: Option<RenderFollowerHost>,
@@ -1665,8 +1671,33 @@ enum RenderPacketKind {
     SignalReference,
     TextureWrites,
     InvalidateRanges,
+    InlineUpload,
+    ListWords,
+    UnlentReadDownload,
     TickFrameRender,
     EndConditionalRendering,
+}
+
+#[derive(Default)]
+struct PostedInlineUpload {
+    commands: CommandArena,
+    stamp: u64,
+    addr: DAddr,
+    size: u64,
+    query: bool,
+    uploaded: bool,
+}
+
+#[derive(Default)]
+struct PostedListWords {
+    commands: CommandArena,
+    stamp: u64,
+}
+
+struct PostedReadDownload {
+    addr: DAddr,
+    size: u64,
+    download: Nx2UnlentReadDownload,
 }
 
 #[derive(Clone, Copy)]
@@ -1757,6 +1788,7 @@ struct UnlentDispatch {
     indirect_offset: vk::DeviceSize,
     written_storage_buffers: ComputeStorageWrites,
     list_copies: Vec<Nx2UnlentListCopy>,
+    early_download: Option<Nx2UnlentReadDownload>,
     half: ComputeBackHalf,
 }
 
@@ -1775,6 +1807,7 @@ impl Default for UnlentDispatch {
             indirect_offset: 0,
             written_storage_buffers: ComputeStorageWrites::new(),
             list_copies: Vec::new(),
+            early_download: None,
             half: ComputeBackHalf::default(),
         }
     }
@@ -1796,6 +1829,9 @@ struct RenderSlot {
     texture_writes: Vec<(DAddr, u64)>,
     inval_textures: bool,
     inval_queries: bool,
+    inline_upload: PostedInlineUpload,
+    list_words: PostedListWords,
+    unlent_read_download: Option<PostedReadDownload>,
     query_report: PostedQueryReport,
     fence_op: Option<Operation>,
 }
@@ -2213,6 +2249,8 @@ impl RasterizerVulkan {
             query_sync_owed: Arc::new(AtomicBool::new(false)),
             active_render_view: None,
             render_views: FastHashMap::default(),
+            render_view_checkout_epoch: 0,
+            render_back_invalidation_pending: false,
             render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
             null_buffer_address: 0,
             render_follower: None,
@@ -2415,6 +2453,9 @@ impl RasterizerVulkan {
                 let _ = self.state_tracker.swap_flags(&mut *flags);
             }
             self.state_tracker.invalidate_state();
+            self.render_back_invalidation_pending = false;
+        } else if std::mem::take(&mut self.render_back_invalidation_pending) {
+            self.state_tracker.invalidate_command_buffer_state();
         }
     }
 
@@ -2438,23 +2479,73 @@ impl RasterizerVulkan {
 
     #[inline]
     fn take_render_view(&mut self, channel_id: i32) -> Box<Maxwell3D> {
-        if let Some((active_id, view)) = self.active_render_view.take() {
+        let current_epoch = self.scheduler.recording_epoch();
+        self.render_view_checkout_epoch = current_epoch;
+        let taken = if let Some((active_id, view, epoch)) = self.active_render_view.take() {
             if active_id == channel_id {
-                return view;
+                Some((view, epoch))
+            } else {
+                self.render_views.insert(active_id, (view, epoch));
+                self.render_views.remove(&channel_id)
             }
-            self.render_views.insert(active_id, view);
+        } else {
+            self.render_views.remove(&channel_id)
+        };
+        match taken {
+            Some((mut view, epoch)) => {
+                if epoch != current_epoch {
+                    self.state_tracker.apply_command_buffer_invalidation(&mut view.dirty.flags);
+                }
+                view
+            }
+            None => {
+                let mut view = Box::new(Maxwell3D::default());
+                view.dirty.flags.fill(true);
+                view
+            }
         }
-        self.render_views.remove(&channel_id).unwrap_or_else(|| {
+    }
+
+    #[inline]
+    fn take_render_view_with_packet(
+        &mut self,
+        channel_id: i32,
+        view_packet: &nx2_render_view::Packet,
+    ) -> Box<Maxwell3D> {
+        let current_epoch = self.scheduler.recording_epoch();
+        self.render_view_checkout_epoch = current_epoch;
+        let taken = if let Some((active_id, view, epoch)) = self.active_render_view.take() {
+            if active_id == channel_id {
+                Some((view, epoch))
+            } else {
+                self.render_views.insert(active_id, (view, epoch));
+                self.render_views.remove(&channel_id)
+            }
+        } else {
+            self.render_views.remove(&channel_id)
+        };
+        let (mut view, epoch) = taken.unwrap_or_else(|| {
             let mut view = Box::new(Maxwell3D::default());
             view.dirty.flags.fill(true);
-            view
-        })
+            (view, u64::MAX)
+        });
+        nx2_render_view::apply(&mut view, view_packet);
+        if epoch != current_epoch {
+            self.state_tracker.apply_command_buffer_invalidation(&mut view.dirty.flags);
+        }
+        view
     }
 
     #[inline]
     fn put_render_view(&mut self, channel_id: i32, view: Box<Maxwell3D>) {
-        if let Some((old_id, old_view)) = self.active_render_view.replace((channel_id, view)) {
-            self.render_views.insert(old_id, old_view);
+        let epoch = self.scheduler.recording_epoch();
+        if epoch != self.render_view_checkout_epoch {
+            self.render_back_invalidation_pending = true;
+        }
+        if let Some((old_id, old_view, old_epoch)) =
+            self.active_render_view.replace((channel_id, view, epoch))
+        {
+            self.render_views.insert(old_id, (old_view, old_epoch));
         }
     }
 
@@ -2470,19 +2561,23 @@ impl RasterizerVulkan {
     /// Synchronizes `GPURender`'s cached `Maxwell3D` dirty flags back into `GPUBack`'s engine
     /// after draining `GPURender` so a lent draw/clear/channel-bind sees every submit invalidation.
     fn sync_render_view_into_engine(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
-        let view = if let Some((active_id, view)) = self.active_render_view.take() {
+        let current_epoch = self.scheduler.recording_epoch();
+        let taken = if let Some((active_id, view, epoch)) = self.active_render_view.take() {
             if active_id == channel_id {
-                Some(view)
+                Some((view, epoch))
             } else {
-                self.render_views.insert(active_id, view);
+                self.render_views.insert(active_id, (view, epoch));
                 self.render_views.remove(&channel_id)
             }
         } else {
             self.render_views.remove(&channel_id)
         };
-        if let Some(view) = view {
+        if let Some((view, epoch)) = taken {
             for (dst, src) in maxwell3d.dirty.flags.iter_mut().zip(&view.dirty.flags) {
                 *dst |= *src;
+            }
+            if epoch != current_epoch {
+                self.state_tracker.apply_command_buffer_invalidation(&mut maxwell3d.dirty.flags);
             }
             maxwell3d.render_view_writes = None;
         }
@@ -2707,10 +2802,12 @@ impl RasterizerVulkan {
     }
 
     /// Runs `f` on `"GPURender"` with a private `StateTracker` dirty-flag array so any
-    /// `scheduler.flush` never touches `GPUBack`'s `Maxwell3D.dirty.flags`, then propagates
-    /// invalidation flags to all cached render views if a submit occurred.
+    /// `scheduler.flush` or `scheduler.invalidate_state` never touches `GPUBack`'s
+    /// `Maxwell3D.dirty.flags`, then propagates invalidation flags to all cached render views
+    /// and marks `GPUBack` for invalidation on drain.
     fn with_render_flush_flags(&mut self, f: impl FnOnce(&mut Self)) {
         let tick_before = self.scheduler.current_tick();
+        let epoch_before = self.scheduler.recording_epoch();
         self.render_flush_flags.fill(false);
         // SAFETY: `self.render_flush_flags` is exclusively owned by `GPURender` while playing
         // packets, and `_guard` restores the previous pointer before returning.
@@ -2721,16 +2818,21 @@ impl RasterizerVulkan {
         };
         f(self);
         drop(_guard);
-        if self.scheduler.current_tick() != tick_before {
-            if let Some((_, view)) = &mut self.active_render_view {
+        if self.scheduler.current_tick() != tick_before
+            || self.scheduler.recording_epoch() != epoch_before
+        {
+            self.render_back_invalidation_pending = true;
+            if let Some((_, view, epoch)) = &mut self.active_render_view {
                 for (dst, &src) in view.dirty.flags.iter_mut().zip(&self.render_flush_flags) {
                     *dst |= src;
                 }
+                *epoch = u64::MAX;
             }
-            for view in self.render_views.values_mut() {
+            for (view, epoch) in self.render_views.values_mut() {
                 for (dst, &src) in view.dirty.flags.iter_mut().zip(&self.render_flush_flags) {
                     *dst |= src;
                 }
+                *epoch = u64::MAX;
             }
         }
     }
@@ -2868,24 +2970,79 @@ impl RasterizerVulkan {
                 });
             }
             RenderPacketKind::TextureWrites => {
-                for &(addr, size) in &slot.texture_writes {
-                    textures_render!(self, write_memory(addr, size));
-                }
+                let writes = std::mem::take(&mut slot.texture_writes);
+                self.with_render_flush_flags(|this| {
+                    for &(addr, size) in &writes {
+                        textures_render!(this, write_memory(addr, size));
+                    }
+                });
+                slot.texture_writes = writes;
             }
             RenderPacketKind::InvalidateRanges => {
-                if slot.inval_textures {
-                    for &(addr, size) in &slot.texture_writes {
-                        textures_render!(self, write_memory(addr, size));
+                let writes = std::mem::take(&mut slot.texture_writes);
+                let inval_textures = slot.inval_textures;
+                let inval_queries = slot.inval_queries;
+                self.with_render_flush_flags(|this| {
+                    if inval_textures {
+                        for &(addr, size) in &writes {
+                            textures_render!(this, write_memory(addr, size));
+                        }
                     }
+                    if inval_queries {
+                        for &(addr, size) in &writes {
+                            this.query_cache.invalidate_region(
+                                &mut this.query_cache_runtime,
+                                addr,
+                                size as usize,
+                            );
+                        }
+                    }
+                });
+                slot.texture_writes = writes;
+            }
+            RenderPacketKind::InlineUpload => {
+                let inline = &mut slot.inline_upload;
+                if !inline.commands.empty() {
+                    self.scheduler.play_collected_arena(&inline.commands, inline.stamp, 0);
+                    inline.commands.clear();
                 }
-                if slot.inval_queries {
-                    for &(addr, size) in &slot.texture_writes {
-                        self.query_cache.invalidate_region(
-                            &mut self.query_cache_runtime,
-                            addr,
-                            size as usize,
-                        );
-                    }
+                let query = inline.query;
+                let uploaded = inline.uploaded;
+                let addr = inline.addr;
+                let size = inline.size;
+                if query || uploaded {
+                    self.with_render_flush_flags(|this| {
+                        if query {
+                            this.query_cache.invalidate_region(
+                                &mut this.query_cache_runtime,
+                                addr,
+                                size as usize,
+                            );
+                        }
+                        if uploaded {
+                            textures_render!(this, write_memory(addr, size));
+                        }
+                    });
+                }
+            }
+            RenderPacketKind::ListWords => {
+                let list_words = &mut slot.list_words;
+                if !list_words.commands.empty() {
+                    self.scheduler.play_collected_arena(&list_words.commands, list_words.stamp, 0);
+                    list_words.commands.clear();
+                }
+            }
+            RenderPacketKind::UnlentReadDownload => {
+                if let Some(read) = slot.unlent_read_download.take() {
+                    self.with_render_flush_flags(|this| {
+                        if this.texture_cache.page_filter.any(read.addr, read.size) {
+                            textures_render!(this, download_memory(read.addr, read.size));
+                        }
+                        this.play_unlent_read_download(read.download);
+                        if this.query_cache.page_filter.any(read.addr, read.size) {
+                            this.flush_queries(read.addr, read.size);
+                        }
+                    });
                 }
             }
             RenderPacketKind::TickFrameRender => self.tick_frame_render(),
@@ -3435,47 +3592,107 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Handles a deferred inline write directly on `GPUBack` when it touches no shader, query,
-    /// or GPU-modified buffer page.
+    /// Lichii `RasterizerVulkan::PostInlineToMemory` (`vk_rasterizer.cpp:6900-6950`): writes guest
+    /// memory on `GPUBack`, runs `BufferCache::inline_memory` into a collected `CommandArena` when
+    /// touching GPU-modified buffer data, and posts `PostedOp::Inline` (`InlineUpload`) onto
+    /// `GPURender` without draining.
     pub fn try_unlend_inline_to_device_memory(&mut self, cpu_addr: DAddr, memory: &[u8]) -> bool {
-        if !inline_defers() {
+        if self.render_follower.is_none() || !inline_defers() {
             return false;
         }
         let copy_size = memory.len() as u64;
         if self.pipeline_cache.page_filter.any(cpu_addr, copy_size) {
             return false;
         }
+        self.device_memory.write_block_unsafe(cpu_addr, memory);
         let page_begin = align_down(cpu_addr, DEVICE_PAGESIZE as usize);
         let page_end = align_up(cpu_addr + copy_size, DEVICE_PAGESIZE as usize);
         let page_len = page_end - page_begin;
-        if nx2_may_be_gpu_written(page_begin, page_len)
-            && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
-        {
+        let query = self.query_cache.page_filter.any(cpu_addr, copy_size);
+        let may_upload = nx2_may_be_gpu_written(page_begin, page_len)
+            && self.buffer_cache.is_region_registered(cpu_addr, memory.len())
+            && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize);
+        let mut uploaded = false;
+        let mut commands = CommandArena::default();
+        let mut stamp = 0u64;
+        if may_upload {
+            if !self.buffer_cache_runtime.arena().is_enabled()
+                || self.buffer_cache_runtime.arena().is_collecting()
+            {
+                // Revert to lent inline buffer upload only when BufferArena is unavailable.
+                // Guest bytes are already written; inline_buffer_half is idempotent on guest RAM.
+                return false;
+            }
+            if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+                self.scheduler.flush_pending_arena();
+            }
+            self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
+            self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+            {
+                let Self {
+                    buffer_cache,
+                    buffer_cache_runtime,
+                    memory_allocator,
+                    unlend_capture,
+                    ..
+                } = self;
+                let mut back_runtime = vk_buffer_cache::Runtime {
+                    this: buffer_cache_runtime,
+                    memory_allocator,
+                    scheduler: None,
+                    state_tracker: None,
+                    staging_pool: None,
+                    guest_descriptor_queue: unlend_capture,
+                    compute_pass_descriptor_queue: None,
+                    descriptor_pool: None,
+                };
+                uploaded =
+                    buffer_cache.inline_memory(&mut back_runtime, cpu_addr, memory.len(), memory);
+            }
+            let (collected, closed_stamp) = self.buffer_cache_runtime.arena().close_collect();
+            commands = collected;
+            stamp = closed_stamp;
+        } else {
+            self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
+        }
+        if !uploaded {
+            match self.accumulated_invalidations.last_mut() {
+                Some((begin, size)) if *begin + *size as u64 == cpu_addr => *size += memory.len(),
+                _ => self.accumulated_invalidations.push((cpu_addr, memory.len())),
+            }
+        }
+        if commands.empty() && !query && !uploaded {
+            return true;
+        }
+        if !self.render_flush_active.load(Ordering::Relaxed) {
+            self.render_flush_active.store(true, Ordering::Release);
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        let mut commands = Some(commands);
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::InlineUpload;
+            slot.inline_upload = PostedInlineUpload {
+                commands: commands.take().unwrap_or_default(),
+                stamp,
+                addr: cpu_addr,
+                size: copy_size,
+                query,
+                uploaded,
+            };
+        });
+        true
+    }
+
+    /// Non-draining `InvalidateGPUCache` (`vk_rasterizer.cpp:5440`): applies clean CPU writes on
+    /// `GPUBack` and posts texture-page writes asynchronously when no shader or GPU-modified buffer
+    /// page is touched.
+    pub fn try_unlend_invalidate_gpu_cache(&mut self) -> bool {
+        if self.render_follower.is_none() {
             return false;
         }
-        self.device_memory.write_block_unsafe(cpu_addr, memory);
-        self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
-        if self.query_cache.page_filter.any(cpu_addr, copy_size)
-            && let Some(host) = self.render_follower.as_mut()
-        {
-            if !self.render_flush_active.load(Ordering::Relaxed) {
-                self.render_flush_active.store(true, Ordering::Release);
-            }
-            self.unlend_sequence += 1;
-            let seq = self.unlend_sequence;
-            host.sender.emplace(seq, |slot| {
-                slot.kind = RenderPacketKind::InvalidateRanges;
-                slot.inval_textures = false;
-                slot.inval_queries = true;
-                slot.texture_writes.clear();
-                slot.texture_writes.push((cpu_addr, copy_size));
-            });
-        }
-        match self.accumulated_invalidations.last_mut() {
-            Some((begin, size)) if *begin + *size as u64 == cpu_addr => *size += memory.len(),
-            _ => self.accumulated_invalidations.push((cpu_addr, memory.len())),
-        }
-        true
+        self.note_cpu_writes_unlent() && !self.gpu.has_pending_gather()
     }
 
     /// `accelerate_inline_to_memory` without draining `GPURender` for deferred buffer-only writes.
@@ -3880,8 +4097,7 @@ impl RasterizerVulkan {
             }
             return;
         };
-        let mut view = self.take_render_view(draw.channel_id);
-        nx2_render_view::apply(&mut view, view_packet);
+        let mut view = self.take_render_view_with_packet(draw.channel_id, view_packet);
         // SAFETY: `view` lives until the end of this function, and `guard` restores the previous
         // `dirty.flags` pointer on every exit path before `view` is put back.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
@@ -4162,8 +4378,7 @@ impl RasterizerVulkan {
         let Some(gpu_memory) = clear.gpu_memory.as_deref() else {
             return;
         };
-        let mut view = self.take_render_view(clear.channel_id);
-        nx2_render_view::apply(&mut view, view_packet);
+        let mut view = self.take_render_view_with_packet(clear.channel_id, view_packet);
         // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
         let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
         let _guard = SwapFlagsGuard {
@@ -4201,7 +4416,6 @@ impl RasterizerVulkan {
             || render_trace::enabled()
             || draw_reuse_probe_enabled()
             || crate::query_cache::frame_trace::enabled()
-            || self.buffer_cache.has_early_downloads()
             || !self.note_cpu_writes_unlent()
             || !self.try_unlend_flush_caching(channel)
         {
@@ -4320,6 +4534,16 @@ impl RasterizerVulkan {
                     dispatch.indirect_buffer = buffer_cache.get_buffer(buffer).handle();
                     dispatch.indirect_offset = u64::from(offset);
                 }
+                // Lichii `vk_rasterizer.cpp:3873-3886`: prepare speculative early downloads on
+                // GPUBack so GPURender plays them right behind the dispatch without lending or
+                // dropping early downloads.
+                dispatch.early_download = if buffer_cache.has_early_downloads() {
+                    let early = buffer_cache.prepare_unlent_early_download(&mut back_runtime);
+                    (!early.copies.is_empty()).then_some(early)
+                } else {
+                    None
+                };
+                buffer_cache.note_work_recorded(&mut back_runtime, false);
                 buffer_cache
                     .nx2_take_unlent_list_copies(&mut back_runtime, &mut dispatch.list_copies);
             }
@@ -4453,12 +4677,91 @@ impl RasterizerVulkan {
             if prepared_storage {
                 self.scheduler.invalidate_state(&mut self.state_tracker);
             }
+            if let Some(early) = dispatch.early_download.take() {
+                self.play_unlent_read_download(early);
+            }
             if !dispatch.list_copies.is_empty() {
                 self.play_unlent_list_copies(&dispatch.list_copies);
             }
         }
         drop(_guard);
         self.put_render_view(dispatch.channel_id, view);
+    }
+
+    /// `BufferCache::PlayUnlentReadDownload` (Lichii `buffer_cache.h:1188-1230`): runs on
+    /// `"GPURender"`, allocating download staging directly from `staging_pool`, recording copy +
+    /// host-read barrier directly on `scheduler`, and publishing `(staging, tick)` to `pending`.
+    fn play_unlent_read_download(&mut self, download: Nx2UnlentReadDownload) {
+        let Some(pending) = download.pending else {
+            return;
+        };
+        if download.copies.is_empty() || download.total_size_bytes == 0 {
+            pending.cancel();
+            return;
+        }
+        let staging = self.staging_pool.request_direct(
+            &self.memory_allocator,
+            download.total_size_bytes as usize,
+            MemoryUsage::Download,
+            true,
+        );
+        let mut batch: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)> =
+            Vec::with_capacity(download.copies.len());
+        for copy in &download.copies {
+            if copy.src == vk::Buffer::null() || staging.buffer == vk::Buffer::null() {
+                continue;
+            }
+            batch.push((
+                copy.src,
+                staging.buffer,
+                vk::BufferCopy {
+                    src_offset: copy.region.src_offset,
+                    dst_offset: copy.region.dst_offset + staging.offset,
+                    size: copy.region.size as u64,
+                },
+            ));
+        }
+        if !batch.is_empty() {
+            Scheduler::count_copy(batch.len() as u64);
+            self.scheduler.request_outside_render_pass_operation_context();
+            self.scheduler.record(move |cmdbuf| {
+                let read_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                cmdbuf.pipeline_barrier_memory(
+                    crate::vulkan_common::vulkan_wrapper::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &read_barrier,
+                );
+                for &(src, dst, region) in &batch {
+                    cmdbuf.copy_buffer(src, dst, &[region]);
+                }
+                let host_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                cmdbuf.pipeline_barrier_memory(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &host_barrier,
+                );
+            });
+        }
+        let mut tick = 0u64;
+        self.with_render_flush_flags(|this| {
+            if download.early {
+                let current = this.scheduler.current_tick();
+                if !this.scheduler.defer_flush() {
+                    tick = this.scheduler.flush(&mut this.state_tracker);
+                } else {
+                    tick = current;
+                }
+            } else {
+                tick = this.scheduler.flush(&mut this.state_tracker);
+            }
+        });
+        pending.complete(staging, tick);
     }
 
     /// `BufferCache::Nx2PlayUnlentListCopies` + `BufferCacheRuntime::RecordListPageCopiesDirect`
@@ -7607,6 +7910,137 @@ impl RasterizerVulkan {
         self.buffer_cache_runtime.nx2_slots().release(slot);
     }
 
+    /// `RasterizerVulkan::ListWordsOnBack` (`vk_rasterizer.cpp:4677-4689`).
+    fn list_words_on_back(&mut self) -> bool {
+        self.render_follower.is_some()
+            && self.bound_channel_id >= 0
+            && self.buffer_cache_runtime.arena().is_enabled()
+            && !self.buffer_cache_runtime.arena().is_collecting()
+            && self.buffer_cache_runtime.nx2_slots().ready()
+    }
+
+    fn post_list_words(&mut self, commands: CommandArena, stamp: u64) {
+        if commands.empty() {
+            return;
+        }
+        if !self.render_flush_active.load(Ordering::Relaxed) {
+            self.render_flush_active.store(true, Ordering::Release);
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        let mut commands = Some(commands);
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::ListWords;
+            slot.list_words =
+                PostedListWords { commands: commands.take().unwrap_or_default(), stamp };
+        });
+    }
+
+    /// Posts `Nx2SnapshotListWords` onto `"GPURender"` (`PostedOp::ListWords`, Lichii
+    /// `vk_rasterizer.cpp:4709-4735`) without draining.
+    pub fn try_post_nx2_snapshot_list_words(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        device_addr: DAddr,
+        count: u32,
+        slot: u32,
+    ) -> bool {
+        if !self.list_words_on_back()
+            || !self.note_cpu_writes_unlent()
+            || !self.try_unlend_flush_caching(channel)
+        {
+            return false;
+        }
+        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            self.scheduler.flush_pending_arena();
+        }
+        let is_wide = self.takes_wide_grids();
+        let bytes = count * 4;
+        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        {
+            let Self {
+                buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, ..
+            } = self;
+            let mut back_runtime = vk_buffer_cache::Runtime {
+                this: buffer_cache_runtime,
+                memory_allocator,
+                scheduler: None,
+                state_tracker: None,
+                staging_pool: None,
+                guest_descriptor_queue: unlend_capture,
+                compute_pass_descriptor_queue: None,
+                descriptor_pool: None,
+            };
+            let (buffer, offset) = buffer_cache.obtain_cpu_buffer(
+                &mut back_runtime,
+                device_addr,
+                bytes,
+                ObtainBufferSynchronize::FullSynchronize,
+                ObtainBufferOperation::DoNothing,
+            );
+            buffer_cache.slot_buffers[buffer].mark_usage(
+                &mut back_runtime,
+                u64::from(offset),
+                u64::from(bytes),
+            );
+            let handle = buffer_cache.get_buffer(buffer).handle();
+            let (slots, arena) = back_runtime.this.nx2_slots_and_arena();
+            slots.snapshot(
+                memory_allocator,
+                arena,
+                None,
+                handle,
+                u64::from(offset),
+                count,
+                slot,
+                is_wide,
+            );
+        }
+        let (commands, stamp) = self.buffer_cache_runtime.arena().close_collect();
+        self.post_list_words(commands, stamp);
+        true
+    }
+
+    /// Posts `Nx2NoteOwedListWord` onto `"GPURender"` (`PostedOp::ListWords`, Lichii
+    /// `vk_rasterizer.cpp:4737-4763`) without draining.
+    pub fn try_post_nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) -> bool {
+        if !self.list_words_on_back() {
+            return false;
+        }
+        let landed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.land_done(arena)
+        };
+        if !landed.is_empty() {
+            for (address, placeholder, real) in landed {
+                if !land_owed_word(&self.device_memory, address, placeholder, real) {
+                    continue;
+                }
+                if !self.try_unlend_invalidate_cached_writes(&[(address, 4)], false, false) {
+                    self.drain_render_follower();
+                    self.note_cpu_writes();
+                    self.invalidate_inline_data(&[(address, 4)]);
+                }
+            }
+        }
+        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            self.scheduler.flush_pending_arena();
+        }
+        let guest_word = self.device_memory.read_u32(device_addr);
+        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let owed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.note_owed(&self.memory_allocator, arena, None, device_addr, value, guest_word)
+        };
+        let (commands, stamp) = self.buffer_cache_runtime.arena().close_collect();
+        if owed {
+            self.device_memory.arm_read_traps(device_addr, 4);
+        }
+        self.post_list_words(commands, stamp);
+        true
+    }
+
     pub fn nx2_snapshot_list_words(
         &mut self,
         channel: &mut ChannelInfo<'_>,
@@ -7636,10 +8070,11 @@ impl RasterizerVulkan {
         );
         let handle = self.buffer_cache.get_buffer(buffer).handle();
         let is_wide = self.takes_wide_grids();
-        self.buffer_cache_runtime.nx2_slots().snapshot(
+        let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+        slots.snapshot(
             &self.memory_allocator,
-            &mut self.scheduler,
-            &mut self.state_tracker,
+            arena,
+            Some(&mut self.scheduler),
             handle,
             u64::from(offset),
             count,
@@ -7649,20 +8084,25 @@ impl RasterizerVulkan {
     }
 
     pub fn nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) {
-        for (address, value, real) in
-            self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler)
-        {
+        let landed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.land_done(arena)
+        };
+        for (address, value, real) in landed {
             self.nx2_land_owed_word(address, value, real);
         }
         let guest_word = self.device_memory.read_u32(device_addr);
-        let owed = self.buffer_cache_runtime.nx2_slots().note_owed(
-            &self.memory_allocator,
-            &mut self.scheduler,
-            &mut self.state_tracker,
-            device_addr,
-            value,
-            guest_word,
-        );
+        let owed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.note_owed(
+                &self.memory_allocator,
+                arena,
+                Some(&mut self.scheduler),
+                device_addr,
+                value,
+                guest_word,
+            )
+        };
         if owed {
             // A guest CPU read of the word before it lands takes the trap, and get_flush_area lands it.
             self.device_memory.arm_read_traps(device_addr, 4);
@@ -7690,7 +8130,9 @@ impl RasterizerVulkan {
 
     /// `Nx2ListSlots::LandRange` with that callback.
     fn nx2_land_range(&mut self, addr: DAddr, size: u64, reader: OwedReader) {
-        let landed = self.buffer_cache_runtime.nx2_slots().land_range(
+        let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+        let landed = slots.land_range(
+            arena,
             &mut self.scheduler,
             &mut self.state_tracker,
             addr,
@@ -7821,6 +8263,56 @@ impl RasterizerVulkan {
         if queries!(self, None, flush_region(addr, size as usize)) {
             self.release_fences(true);
         }
+    }
+
+    /// Posts a buffer-only `FlushRegionForRead` onto `"GPURender"` (`vk_rasterizer.cpp:4895-4920`)
+    /// so guest CPU readbacks do not park `GPUBack` on `GPURender`.
+    pub fn try_post_flush_region_for_read(&mut self, addr: DAddr, size: u64) -> bool {
+        if addr == 0 || size == 0 {
+            return true;
+        }
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || self.buffer_cache_runtime.nx2_owes(addr, size)
+            || self.texture_cache.page_filter.any(addr, size)
+            || self.query_cache.page_filter.any(addr, size)
+        {
+            return false;
+        }
+        if !self.note_cpu_writes_unlent() || self.gpu.has_pending_gather() {
+            return false;
+        }
+        let unlent = {
+            let Self {
+                buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, ..
+            } = self;
+            let mut back_runtime = vk_buffer_cache::Runtime {
+                this: buffer_cache_runtime,
+                memory_allocator,
+                scheduler: None,
+                state_tracker: None,
+                staging_pool: None,
+                guest_descriptor_queue: unlend_capture,
+                compute_pass_descriptor_queue: None,
+                descriptor_pool: None,
+            };
+            buffer_cache.prepare_unlent_read_download(&mut back_runtime, addr, size)
+        };
+        if !unlent.copies.is_empty() {
+            if !self.render_flush_active.load(Ordering::Relaxed) {
+                self.render_flush_active.store(true, Ordering::Release);
+            }
+            self.unlend_sequence += 1;
+            let seq = self.unlend_sequence;
+            let host = self.render_follower.as_mut().expect("render_follower checked");
+            let mut read = Some(PostedReadDownload { addr, size, download: unlent });
+            host.sender.emplace(seq, |slot| {
+                slot.kind = RenderPacketKind::UnlentReadDownload;
+                slot.unlent_read_download = read.take();
+            });
+            return true;
+        }
+        !self.render_follower_pending()
     }
 
     pub fn flush_region_for_read(&mut self, addr: DAddr, size: u64) {
@@ -8544,7 +9036,10 @@ impl RasterizerVulkan {
     }
 
     fn tick_frame_back_light(&mut self) {
-        let landed = self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler);
+        let landed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.land_done(arena)
+        };
         if !landed.is_empty() {
             self.drain_render_follower();
             for (address, value, real) in landed {
@@ -8556,9 +9051,11 @@ impl RasterizerVulkan {
     }
 
     fn tick_frame_back_full(&mut self) {
-        for (address, value, real) in
-            self.buffer_cache_runtime.nx2_slots().land_done(&self.scheduler)
-        {
+        let landed = {
+            let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
+            slots.land_done(arena)
+        };
+        for (address, value, real) in landed {
             self.nx2_land_owed_word(address, value, real);
         }
         if self.fast_draw_on {
@@ -10225,7 +10722,7 @@ impl RasterizerVulkan {
             self.pending_channel_flags = std::ptr::null_mut();
         }
         self.drain_render_follower();
-        if self.active_render_view.as_ref().is_some_and(|(id, _)| *id == channel_id) {
+        if self.active_render_view.as_ref().is_some_and(|(id, _, _)| *id == channel_id) {
             self.active_render_view = None;
         }
         self.render_views.remove(&channel_id);

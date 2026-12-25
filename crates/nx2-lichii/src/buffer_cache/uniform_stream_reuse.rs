@@ -1,15 +1,14 @@
 //! `video_core/buffer_cache/uniform_stream_reuse` (.h) of Lichii.
 //!
-//! Each slot caches the physical page translation (`cached_host_serial`, `cached_page`,
-//! `cached_paddr`) so single-page uniform binds compare directly against guest `PhysicalMemory`
-//! (`matches()`) without copying into `scratch` or re-walking `DeviceRanges`.
+//! Each slot caches the direct host pointer to its 4 KiB guest page (`cached_host_serial`,
+//! `cached_page`, `cached_page_ptr`) so single-page and contiguous two-page uniform binds compare
+//! and copy directly from host-mapped guest RAM without copying into `scratch` or re-walking
+//! `DeviceRanges`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::OnceLock;
-
-use nx2_types::PAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::{Runtime, StreamUniformRef};
@@ -33,7 +32,7 @@ pub struct DeferredStreamUniform {
     pub device_addr: u64,
     /// Guest payload byte count.
     pub size: u32,
-    /// Host allocation size (`>= size`; equals `shader_size` when bindless zero-padded).
+    /// Host allocation size (`>= size`).
     pub bound_size: u32,
     /// Index in `BackHalf::entries` reserved for this uniform buffer descriptor.
     pub entry_index: u16,
@@ -41,18 +40,30 @@ pub struct DeferredStreamUniform {
     pub slot: u8,
 }
 
+static REUSE_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_uniform_stream_reuse() -> bool {
+    let enabled = !std::env::var("EDEN_NX2_UBOREUSE").is_ok_and(|value| value.starts_with('0'));
+    REUSE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
+}
+
 /// EDEN_NX2_UBOREUSE=0 turns the reuse off (every small uniform buffer is copied, as before).
+#[inline(always)]
 #[must_use]
 pub fn uniform_stream_reuse_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("EDEN_NX2_UBOREUSE").is_ok_and(|value| value.starts_with('0'))
-    })
+    match REUSE_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_uniform_stream_reuse(),
+    }
 }
 
 /// `BufferCache`'s DEFAULT_SKIP_CACHE_SIZE
 pub const MAX_BYTES: u32 = 4096;
-/// Maximum padded host allocation size supported by bindless-BDA zero-padding reuse.
+/// Maximum padded host allocation size supported by stream uniform reuse.
 pub const MAX_BOUND_BYTES: u32 = 0x1_0000;
 pub const NUM_STAGES: usize = 5;
 /// Maxwell constant buffers per stage
@@ -71,11 +82,11 @@ pub struct Slot {
     pub device_addr: u64,
     pub cached_host_serial: u64,
     pub cached_page: u64,
-    pub cached_paddr: PAddr,
-    pub has_cached_page: bool,
+    /// Direct host pointer to the start of `cached_page` in guest `PhysicalMemory`, or null.
+    pub cached_page_ptr: *const u8,
     /// 0: nothing streamed yet (guest byte count)
     pub size: u32,
-    /// Host stream allocation size (`>= size`; equals `shader_size` when bindless zero-padded)
+    /// Host stream allocation size (`>= size`)
     pub bound_size: u32,
     /// Binds in a row whose bytes differed from the slot's last
     pub misses: u16,
@@ -84,6 +95,10 @@ pub struct Slot {
     pub direct_cap: u16,
     pub bytes: Box<[u8]>,
 }
+
+// SAFETY: `cached_page_ptr` points into the immutable host mapping of `PhysicalMemory`, which
+// outlives `BufferCache` and is never moved across threads independently of `PhysicalMemory`.
+unsafe impl Send for Slot {}
 
 pub struct UniformStreamReuse {
     pub slots: Vec<[Slot; NUM_SLOTS]>,
@@ -99,8 +114,7 @@ impl Default for UniformStreamReuse {
             device_addr: 0,
             cached_host_serial: 0,
             cached_page: 0,
-            cached_paddr: PAddr(0),
-            has_cached_page: false,
+            cached_page_ptr: std::ptr::null(),
             size: 0,
             bound_size: 0,
             misses: 0,
@@ -123,10 +137,165 @@ impl UniformStreamReuse {
             slot.tick = 0;
             slot.cached_host_serial = 0;
             slot.cached_page = 0;
-            slot.has_cached_page = false;
+            slot.cached_page_ptr = std::ptr::null();
             slot.misses = 0;
             slot.direct = 0;
             slot.direct_cap = DIRECT_BINDS;
+        }
+    }
+}
+
+/// Lichii `uniform_reuse_detail::SmallBytesEqual` (`uniform_stream_reuse.h:131-189`).
+///
+/// Compares `size` bytes at `a` (host buffer) and `b` (direct guest RAM pointer) using unaligned
+/// SIMD/raw loads without materializing a Rust slice reference to guest memory.
+///
+/// # Safety
+/// Both `a` and `b` must be readable for `size` bytes.
+#[inline]
+pub unsafe fn small_bytes_equal(a: *const u8, b: *const u8, size: usize) -> bool {
+    if size >= 8 {
+        // SAFETY: `size >= 8`, so 8 bytes are readable at `a` and `b`.
+        let (x0, y0) =
+            unsafe { (a.cast::<u64>().read_unaligned(), b.cast::<u64>().read_unaligned()) };
+        if x0 != y0 {
+            return false;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+        };
+        if size >= 32 {
+            let mut off = 0usize;
+            while off + 32 < size {
+                // SAFETY: `off + 32 < size`, so `[off..off + 32)` is in bounds for `a` and `b`.
+                let mask = unsafe {
+                    let va0 = _mm_loadu_si128(a.add(off).cast::<__m128i>());
+                    let vb0 = _mm_loadu_si128(b.add(off).cast::<__m128i>());
+                    let va1 = _mm_loadu_si128(a.add(off + 16).cast::<__m128i>());
+                    let vb1 = _mm_loadu_si128(b.add(off + 16).cast::<__m128i>());
+                    let eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+                    _mm_movemask_epi8(eq)
+                };
+                if mask != 0xFFFF {
+                    return false;
+                }
+                off += 32;
+            }
+            // SAFETY: `size >= 32`, so the trailing 32 bytes are in bounds for `a` and `b`.
+            let mask = unsafe {
+                let va0 = _mm_loadu_si128(a.add(size - 32).cast::<__m128i>());
+                let vb0 = _mm_loadu_si128(b.add(size - 32).cast::<__m128i>());
+                let va1 = _mm_loadu_si128(a.add(size - 16).cast::<__m128i>());
+                let vb1 = _mm_loadu_si128(b.add(size - 16).cast::<__m128i>());
+                let eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+                _mm_movemask_epi8(eq)
+            };
+            return mask == 0xFFFF;
+        }
+        if size >= 16 {
+            // SAFETY: `size >= 16`, so leading and trailing 16-byte chunks are in bounds.
+            let mask = unsafe {
+                let va0 = _mm_loadu_si128(a.cast::<__m128i>());
+                let vb0 = _mm_loadu_si128(b.cast::<__m128i>());
+                let va1 = _mm_loadu_si128(a.add(size - 16).cast::<__m128i>());
+                let vb1 = _mm_loadu_si128(b.add(size - 16).cast::<__m128i>());
+                let eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+                _mm_movemask_epi8(eq)
+            };
+            return mask == 0xFFFF;
+        }
+    }
+    if size >= 8 {
+        // SAFETY: `size >= 8`, so the trailing 8 bytes are in bounds.
+        let (x1, y1) = unsafe {
+            (
+                a.add(size - 8).cast::<u64>().read_unaligned(),
+                b.add(size - 8).cast::<u64>().read_unaligned(),
+            )
+        };
+        return x1 == y1;
+    }
+    for i in 0..size {
+        // SAFETY: `i < size`.
+        if unsafe { *a.add(i) != *b.add(i) } {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lichii `uniform_reuse_detail::SmallBytesCopy` (`uniform_stream_reuse.h:191-237`).
+///
+/// Copies `size` bytes from `src` (direct guest RAM pointer) into `dst` (host/staging buffer)
+/// using unaligned SIMD/raw operations without materializing a Rust slice reference to guest memory.
+///
+/// # Safety
+/// `src` must be readable for `size` bytes, `dst` must be writable for `size` bytes, and the
+/// ranges must not overlap.
+#[inline]
+pub unsafe fn small_bytes_copy(dst: *mut u8, src: *const u8, size: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
+        if size >= 32 {
+            let mut off = 0usize;
+            while off + 32 < size {
+                // SAFETY: `off + 32 < size`, so `[off..off + 32)` is in bounds for `src` and `dst`.
+                unsafe {
+                    let v0 = _mm_loadu_si128(src.add(off).cast::<__m128i>());
+                    let v1 = _mm_loadu_si128(src.add(off + 16).cast::<__m128i>());
+                    _mm_storeu_si128(dst.add(off).cast::<__m128i>(), v0);
+                    _mm_storeu_si128(dst.add(off + 16).cast::<__m128i>(), v1);
+                }
+                off += 32;
+            }
+            // SAFETY: `size >= 32`, so the trailing 32 bytes are in bounds.
+            unsafe {
+                let v0 = _mm_loadu_si128(src.add(size - 32).cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src.add(size - 16).cast::<__m128i>());
+                _mm_storeu_si128(dst.add(size - 32).cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.add(size - 16).cast::<__m128i>(), v1);
+            }
+            return;
+        }
+        if size >= 16 {
+            // SAFETY: `size >= 16`, so leading and trailing 16-byte chunks are in bounds.
+            unsafe {
+                let v0 = _mm_loadu_si128(src.cast::<__m128i>());
+                let v1 = _mm_loadu_si128(src.add(size - 16).cast::<__m128i>());
+                _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+                _mm_storeu_si128(dst.add(size - 16).cast::<__m128i>(), v1);
+            }
+            return;
+        }
+    }
+    if size >= 8 {
+        // SAFETY: `size >= 8`, so leading and trailing 8-byte words are in bounds.
+        unsafe {
+            let a = src.cast::<u64>().read_unaligned();
+            let b = src.add(size - 8).cast::<u64>().read_unaligned();
+            dst.cast::<u64>().write_unaligned(a);
+            dst.add(size - 8).cast::<u64>().write_unaligned(b);
+        }
+        return;
+    }
+    if size >= 4 {
+        // SAFETY: `size >= 4`, so leading and trailing 4-byte words are in bounds.
+        unsafe {
+            let a = src.cast::<u32>().read_unaligned();
+            let b = src.add(size - 4).cast::<u32>().read_unaligned();
+            dst.cast::<u32>().write_unaligned(a);
+            dst.add(size - 4).cast::<u32>().write_unaligned(b);
+        }
+        return;
+    }
+    for i in 0..size {
+        // SAFETY: `i < size`.
+        unsafe {
+            *dst.add(i) = *src.add(i);
         }
     }
 }
@@ -142,57 +311,49 @@ const fn qualifies(stage: usize, index: u32, size: u32, bound_size: u32) -> bool
 
 pub const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bool {
     if bound_size > size {
-        // Bindless zero-padded bind: bytes `[size..bound_size]` must be guaranteed zero, so the
-        // previous allocation must have written exactly `size` guest bytes and zero-padded at
-        // least up to `bound_size`.
         slot.size == size && slot.bound_size >= bound_size
     } else {
         slot.size >= size && slot.bound_size >= bound_size
     }
 }
 
-/// Resolves `device_addr..device_addr+size` to a contiguous physical address in `PhysicalMemory`,
-/// using the per-slot 4 KiB page cache when the translation generation and page match.
-#[inline]
-fn resolve_direct_paddr(
+/// Resolves `device_addr..device_addr+size` to a direct host pointer in `PhysicalMemory`,
+/// using the per-slot 4 KiB page pointer cache (`cached_host_serial`, `cached_page`,
+/// `cached_page_ptr`) matching Lichii `BindUniformSlotReusing` (`uniform_stream_reuse.h:254-267`).
+#[inline(always)]
+fn resolve_direct_ptr(
     slot: &mut Slot,
     device_memory: &MaxwellDeviceMemoryManager,
     device_addr: u64,
     size: u32,
-) -> Option<PAddr> {
+) -> *const u8 {
     const PAGE_SIZE: u64 = 0x1000;
     let page_off = device_addr & (PAGE_SIZE - 1);
     let page = device_addr & !(PAGE_SIZE - 1);
     let host_serial = device_memory.translation_generation();
+    if host_serial != 0
+        && page_off + u64::from(size) <= PAGE_SIZE
+        && slot.cached_host_serial == host_serial
+        && slot.cached_page == page
+        && !slot.cached_page_ptr.is_null()
+    {
+        // SAFETY: `cached_page_ptr` points to the start of a valid 4 KiB page and
+        // `page_off + size <= PAGE_SIZE`.
+        return unsafe { slot.cached_page_ptr.add(page_off as usize) };
+    }
     if page_off + u64::from(size) <= PAGE_SIZE {
-        if slot.has_cached_page
-            && slot.cached_host_serial == host_serial
-            && slot.cached_page == page
-        {
-            return Some(PAddr(slot.cached_paddr.0 + page_off));
+        if let Some(page_ptr) = device_memory.get_direct_page_ptr(page) {
+            if host_serial != 0 {
+                slot.cached_host_serial = host_serial;
+                slot.cached_page = page;
+                slot.cached_page_ptr = page_ptr;
+            }
+            // SAFETY: `page_ptr` covers a full 4 KiB page and `page_off + size <= PAGE_SIZE`.
+            return unsafe { page_ptr.add(page_off as usize) };
         }
-        if let Some(paddr) = device_memory.get_pointer(page)
-            && device_memory.physical().contains(paddr, PAGE_SIZE)
-        {
-            slot.cached_host_serial = host_serial;
-            slot.cached_page = page;
-            slot.cached_paddr = paddr;
-            slot.has_cached_page = true;
-            return Some(PAddr(paddr.0 + page_off));
-        }
-        return None;
+        return std::ptr::null();
     }
-    if let Some(p0) = device_memory.get_pointer(device_addr) {
-        let first_chunk = PAGE_SIZE - page_off;
-        if u64::from(size) - first_chunk <= PAGE_SIZE
-            && device_memory.get_pointer(device_addr + first_chunk)
-                == Some(PAddr(p0.0 + first_chunk))
-            && device_memory.physical().contains(p0, u64::from(size))
-        {
-            return Some(p0);
-        }
-    }
-    None
+    device_memory.get_direct_ptr(device_addr, size as usize).unwrap_or(std::ptr::null())
 }
 
 #[must_use]
@@ -220,9 +381,8 @@ fn note_miss(slot: &mut Slot, enter_direct: bool) {
 
 /// Binds the small uniform buffer at `device_addr` for (stage, cbuf `index`) through the stream
 /// buffer, reusing the slot's previous allocation when the bytes and the command buffer are the
-/// same. When `bound_size > size` (bindless-BDA padding), allocates `bound_size` bytes and
-/// zero-fills `[size..bound_size]`, keeping reuse and uniform-keep working. Returns false (nothing
-/// bound) when the buffer does not qualify, so the caller binds it the classic way.
+/// same. Returns false (nothing bound) when the buffer does not qualify, so the caller binds it
+/// the classic way.
 #[expect(clippy::too_many_arguments)]
 #[must_use]
 pub fn bind_small_uniform_reusing(
@@ -246,15 +406,17 @@ pub fn bind_small_uniform_reusing(
     }
     let slot = &mut reuse.slots[stage][index as usize];
     let bytes = size as usize;
-    let direct_paddr = resolve_direct_paddr(slot, device_memory, device_addr, size);
+    let direct_ptr = resolve_direct_ptr(slot, device_memory, device_addr, size);
     if slot.direct != 0 {
         // Keeps use the allocation, not its CPU copy. The next comparison and the verifier still
         // need the previous bind's bytes. Never read back from the mapped memory.
         slot.direct -= 1;
         let snapshot = slot.direct == 0 || verify_keeps;
         if snapshot {
-            if let Some(paddr) = direct_paddr {
-                device_memory.physical().copy_out(paddr, &mut slot.bytes[..bytes]);
+            if !direct_ptr.is_null() {
+                // SAFETY: `direct_ptr` is valid for `bytes` in guest RAM and `slot.bytes` is at
+                // least `MAX_BYTES >= bytes`.
+                unsafe { small_bytes_copy(slot.bytes.as_mut_ptr(), direct_ptr, bytes) };
             } else {
                 device_memory.read_block_unsafe(device_addr, &mut slot.bytes[..bytes]);
             }
@@ -263,10 +425,12 @@ pub fn bind_small_uniform_reusing(
         slot.size = size;
         slot.bound_size = bound_size;
         let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, bound_size);
-        if snapshot {
-            span[..bytes].copy_from_slice(&slot.bytes[..bytes]);
-        } else if let Some(paddr) = direct_paddr {
-            device_memory.physical().copy_out(paddr, &mut span[..bytes]);
+        if !direct_ptr.is_null() {
+            // SAFETY: `direct_ptr` is valid for `bytes` and `span` has `bound_size >= bytes`.
+            unsafe { small_bytes_copy(span.as_mut_ptr(), direct_ptr, bytes) };
+        } else if snapshot {
+            // SAFETY: `slot.bytes` and `span` do not overlap and both hold at least `bytes`.
+            unsafe { small_bytes_copy(span.as_mut_ptr(), slot.bytes.as_ptr(), bytes) };
         } else {
             device_memory.read_block_unsafe(device_addr, &mut span[..bytes]);
         }
@@ -278,9 +442,10 @@ pub fn bind_small_uniform_reusing(
         return true;
     }
 
-    if let Some(paddr) = direct_paddr {
+    if !direct_ptr.is_null() {
+        // SAFETY: `direct_ptr` and `slot.bytes` are valid for `bytes`.
         let same_bytes = slot_size_compatible(slot, size, bound_size)
-            && device_memory.physical().matches(paddr, &slot.bytes[..bytes]);
+            && unsafe { small_bytes_equal(slot.bytes.as_ptr(), direct_ptr, bytes) };
         if same_bytes && stream_uniform_slot_alive(runtime, &slot.ref_, slot.tick) {
             slot.misses = 0;
             slot.direct_cap = DIRECT_BINDS;
@@ -291,16 +456,14 @@ pub fn bind_small_uniform_reusing(
             runtime.rebind_stream_uniform(&slot.ref_, bound_size);
             return true;
         }
-        let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, bound_size);
         let enter_direct = !same_bytes && !verify_keeps && slot.misses + 1 >= MISS_STREAK;
-        if same_bytes {
-            span[..bytes].copy_from_slice(&slot.bytes[..bytes]);
-        } else if !enter_direct {
-            device_memory.physical().copy_out(paddr, &mut slot.bytes[..bytes]);
-            span[..bytes].copy_from_slice(&slot.bytes[..bytes]);
-        } else {
-            device_memory.physical().copy_out(paddr, &mut span[..bytes]);
+        if !same_bytes && !enter_direct {
+            // SAFETY: `direct_ptr` is valid for `bytes` and `slot.bytes` holds at least `bytes`.
+            unsafe { small_bytes_copy(slot.bytes.as_mut_ptr(), direct_ptr, bytes) };
         }
+        let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, bound_size);
+        // SAFETY: `direct_ptr` is valid for `bytes` and `span` holds `bound_size >= bytes`.
+        unsafe { small_bytes_copy(span.as_mut_ptr(), direct_ptr, bytes) };
         if bound_size > size {
             span[bytes..].fill(0);
         }
@@ -417,6 +580,10 @@ pub fn kept_uniform_holds(
         return false;
     }
     let bytes = size as usize;
+    if let Some(direct) = device_memory.get_direct_ptr(device_addr, bytes) {
+        // SAFETY: `direct` and `slot.bytes` are valid for `bytes`.
+        return unsafe { small_bytes_equal(slot.bytes.as_ptr(), direct, bytes) };
+    }
     device_memory.read_block_unsafe(device_addr, &mut reuse.scratch[..bytes]);
     slot.bytes[..bytes] == reuse.scratch[..bytes]
 }

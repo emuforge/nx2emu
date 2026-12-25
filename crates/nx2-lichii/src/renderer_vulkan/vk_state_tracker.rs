@@ -389,6 +389,17 @@ impl StateTracker {
         self.stencil_reset = true;
     }
 
+    /// Applies command-buffer invalidation flags directly to a cached `GPURender` shadow view
+    /// whose `recording_epoch` predates a `GPUBack` submit/state-invalidation (such as `composite`
+    /// or a lent blit/clear).
+    pub fn apply_command_buffer_invalidation(&mut self, flags: &mut Flags) {
+        for (flag, invalid) in flags.iter_mut().zip(self.invalidation_flags) {
+            *flag |= invalid;
+        }
+        self.current_topology = INVALID_TOPOLOGY;
+        self.stencil_reset = true;
+    }
+
     pub fn invalidate_input_state(&mut self) {
         let flags = self.flags();
         flags[Dirty::VertexInput as usize] = true;

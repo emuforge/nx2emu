@@ -18,10 +18,10 @@ use super::records::{
 use crate::shader_environment::capture::LoweredNativeCode;
 use crate::shader_environment::log::log_info;
 
-/// The log of a title, in its shader cache directory
-pub const FILE_NAME: &str = "nx2-cache.v2.bin";
+/// The log of a title, in its shader cache directory (v3 uses Lichii 1:1 lowered Maxwell + SPIR-V).
+pub const FILE_NAME: &str = "nx2-cache.v3.bin";
 /// What the driver compiled for that title's pipelines, beside it (driver_blobs)
-pub const DRIVER_FILE_NAME: &str = "nx2-cache.v2.driver.bin";
+pub const DRIVER_FILE_NAME: &str = "nx2-cache.v3.driver.bin";
 
 /// What the log held for a program the shader cache captured
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

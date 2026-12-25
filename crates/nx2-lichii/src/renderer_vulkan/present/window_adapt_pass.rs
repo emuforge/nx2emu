@@ -163,6 +163,7 @@ impl WindowAdaptPass {
 
             cmdbuf.end_render_pass();
         });
+        rasterizer.scheduler.invalidate_state(&mut rasterizer.state_tracker);
     }
 
     #[must_use]

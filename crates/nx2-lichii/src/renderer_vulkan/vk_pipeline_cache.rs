@@ -154,8 +154,8 @@ use crate::shader_environment::shader_info::{
 };
 use crate::shader_environment::translate::{
     Program, convert_legacy_to_generic, emit_mesh_emulation_distribution,
-    emit_mesh_emulation_vertex, emit_spirv, generate_geometry_passthrough, has_broken_pattern,
-    has_local_memory_accesses, limit_pipeline_sampled_texture_arrays,
+    emit_mesh_emulation_vertex, emit_spirv, emit_spirv_mut, generate_geometry_passthrough,
+    has_broken_pattern, has_local_memory_accesses, limit_pipeline_sampled_texture_arrays,
     limit_shared_stage_sampled_texture_arrays, merge_dual_vertex_programs,
     shared_memory_bounds_pass, translate_program, trim_geometry_passthrough,
 };
@@ -711,9 +711,14 @@ fn emit_pipeline_shader(
     emit_spirv(profile, runtime_info, program, binding)
 }
 
-/// `EmitComputeShader`. `EmitDeferredComputeShader` only adds the flag of the cooperative matrices.
-fn emit_compute_shader(profile: &Profile, program: &Program) -> ShaderResult<Vec<u32>> {
-    emit_pipeline_shader(profile, &RuntimeInfo::default(), program, &mut Bindings::default())
+/// `EmitComputeShader`. Updates `program.info.uses_cooperative_matrix` 1:1 with Lichii.
+fn emit_compute_shader(profile: &Profile, program: &mut Program) -> ShaderResult<Vec<u32>> {
+    let mut binding = Bindings::default();
+    if profile.select_global_memory_buffer && program.stage == Stage::Compute {
+        let routed_profile = Profile { route_single_candidates: true, ..profile.clone() };
+        return emit_spirv_mut(&routed_profile, &RuntimeInfo::default(), program, &mut binding);
+    }
+    emit_spirv_mut(profile, &RuntimeInfo::default(), program, &mut binding)
 }
 
 /// `FitsStorageBufferSetLimit` (mesh_fallback_limits.h)
@@ -743,7 +748,7 @@ fn make_compute_module(
 fn emit_compute_module(
     device: &Device,
     profile: &Profile,
-    program: &Program,
+    program: &mut Program,
     shader_hash: u64,
     kept_spirv: &mut Vec<u8>,
 ) -> ShaderResult<vkw::ShaderModule> {
@@ -4590,13 +4595,13 @@ impl Shared {
             } else if let Some(found) = &found[index] {
                 programs[index] = found.program.clone();
             } else {
-                let (program, reads) = match translated[index].take() {
+                let (mut program, reads) = match translated[index].take() {
                     Some(result) => result?,
                     None => translate_stage_direct(env, records[index], host_info)?,
                 };
                 programs[index] = if uses_vertex_a && index == 1 {
                     // VertexB path when VertexA is present.
-                    merge_dual_vertex_programs(&programs[0], &program, host_info)?
+                    merge_dual_vertex_programs(&mut programs[0], &mut program, env, host_info)?
                 } else {
                     program
                 };
@@ -4656,9 +4661,13 @@ impl Shared {
                 }
             }
             if !textures_fit {
-                stages(&programs, &|stages| {
-                    limit_pipeline_sampled_texture_arrays(stages, host_info).map(|()| true)
-                })?;
+                let mut active: Vec<&mut Program> = programs
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|&(index, _)| index >= first_program && is_stage(index))
+                    .map(|(_, prog)| prog)
+                    .collect();
+                limit_pipeline_sampled_texture_arrays(&mut active, host_info)?;
             }
         }
         // Mesh emulation without VK_EXT_mesh_shader (prototype): a mesh program, after an optional
@@ -4666,8 +4675,12 @@ impl Shared {
         let mut mesh_emulation = None;
         if mesh_unsupported {
             report_unsupported_mesh_pipeline(key, &programs);
-            mesh_emulation =
-                self.set_up_mesh_emulation(key, hash, &programs, layer_source_program.is_some())?;
+            mesh_emulation = self.set_up_mesh_emulation(
+                key,
+                hash,
+                &mut programs,
+                layer_source_program.is_some(),
+            )?;
             if mesh_emulation.is_none() {
                 return Ok(None);
             }
@@ -4744,14 +4757,15 @@ impl Shared {
             }
 
             if programs[index].is_geometry_passthrough
-                && previous_stage.is_some()
+                && let Some(prev) = previous_stage
                 && !host_info.support_geometry_shader_passthrough
             {
                 // Emulated passthrough: only the previous stage's outputs can pass through. Copying all
                 // 32 generics exceeds AMD's 128 output components, and amdvlk fail-fasts instead of
                 // returning an error. The previous stage's legacy outputs are generics by now, so the
                 // ones they were mapped to are kept.
-                trim_geometry_passthrough(&programs[index])?;
+                let prev_stores = programs[prev].info.stores.clone();
+                trim_geometry_passthrough(&mut programs[index], &prev_stores)?;
             }
             let mut runtime_info = make_runtime_info(
                 &programs,
@@ -4800,7 +4814,15 @@ impl Shared {
                         runtime_info.mesh_task_payload_stride = mesh.payload_stride;
                     }
                     if stage == Stage::Mesh {
-                        mesh.vertex_spirv = emit_mesh_emulation_vertex(&programs[index].mesh)?;
+                        mesh.vertex_spirv = emit_mesh_emulation_vertex(
+                            &pipeline_profile,
+                            &programs[index].mesh,
+                            mesh.output_binding,
+                            if mesh.has_task { mesh.args_binding } else { !0 },
+                            runtime_info.convert_depth_mode && !pipeline_profile.support_native_ndc,
+                            runtime_info.fixed_state_point_size.unwrap_or(1.0),
+                            mesh.primitive_id_location,
+                        )?;
                     }
                 }
                 if stage == Stage::Fragment {
@@ -4809,7 +4831,7 @@ impl Shared {
                     runtime_info.mesh_primitive_id_base = mesh.primitive_id_base;
                 }
             }
-            convert_legacy_to_generic(&programs[index], &runtime_info);
+            convert_legacy_to_generic(&mut programs[index], &runtime_info);
             if index == GEOMETRY_PROGRAM {
                 let (before, pixel) = programs.split_at_mut(PIXEL_PROGRAM);
                 prune_unread_geometry_outputs(
@@ -4942,7 +4964,7 @@ impl Shared {
         &self,
         key: &GraphicsPipelineCacheKey,
         hash: u64,
-        programs: &[Program; MAX_SHADER_PROGRAM],
+        programs: &mut [Program; MAX_SHADER_PROGRAM],
         has_layer_source: bool,
     ) -> ShaderResult<Option<MeshEmulationSetup>> {
         let host_info = &self.host_info;
@@ -4999,10 +5021,11 @@ impl Shared {
         if vertex_generics & primitive_generics != 0 {
             primitive_reason = Some("a generic written both per vertex and per primitive");
         }
-        let pixel = (key.unique_hashes[PIXEL_PROGRAM] != 0).then(|| &programs[PIXEL_PROGRAM].info);
-        let reads_primitive_id = pixel.filter(|pixel| pixel.loads.get(Attribute::PrimitiveId));
+        let reads_primitive_id = key.unique_hashes[PIXEL_PROGRAM] != 0
+            && programs[PIXEL_PROGRAM].info.loads.get(Attribute::PrimitiveId);
         let mut primitive_id_location = !0;
-        if writes_primitive_id && let Some(pixel) = reads_primitive_id {
+        if writes_primitive_id && reads_primitive_id {
+            let pixel = &programs[PIXEL_PROGRAM].info;
             let used = vertex_generics | primitive_generics;
             let free = (0..NUM_GENERICS).find(|index| {
                 !pixel.loads.legacy() && used >> index & 1 == 0 && !pixel.loads.generic(*index)
@@ -5019,12 +5042,22 @@ impl Shared {
         // Task and mesh share the compute stage, including the fallback's storage buffers.
         // Shrink their arrays before counting resources and assigning auxiliary bindings.
         let auxiliary_buffers = if has_task { 4 } else { 1 };
-        let compute_programs = [&programs[mesh_index], &programs[1]];
-        limit_shared_stage_sampled_texture_arrays(
-            &compute_programs[..if has_task { 2 } else { 1 }],
-            host_info,
-            auxiliary_buffers,
-        )?;
+        if has_task {
+            let (left, right) = programs.split_at_mut(mesh_index);
+            let mut compute_programs = [&mut right[0], &mut left[1]];
+            limit_shared_stage_sampled_texture_arrays(
+                &mut compute_programs,
+                host_info,
+                auxiliary_buffers,
+            )?;
+        } else {
+            let mut compute_programs = [&mut programs[mesh_index]];
+            limit_shared_stage_sampled_texture_arrays(
+                &mut compute_programs,
+                host_info,
+                auxiliary_buffers,
+            )?;
+        }
         // Descriptor arrays occupy one binding, just as in DefineTextures and the layout builder.
         let mut output_binding = 0;
         let mut compute_storage_buffers = auxiliary_buffers;
@@ -5068,11 +5101,12 @@ impl Shared {
             );
             return Ok(None);
         }
+        let mesh = &programs[mesh_index].mesh;
         let output_binding = output_binding as u32;
         let mut setup = MeshEmulationSetup {
             output_binding,
             primitive_id_location,
-            primitive_id_base: !has_task && !writes_primitive_id && reads_primitive_id.is_some(),
+            primitive_id_base: !has_task && !writes_primitive_id && reads_primitive_id,
             block_words: mesh_emulation_block_words(mesh),
             max_primitives: mesh.max_primitives,
             primitive_vertices: mesh.primitive_vertices(),
@@ -5096,7 +5130,7 @@ impl Shared {
             setup.distribution_spirv = emit_mesh_emulation_distribution(&distribution_profile)?;
         }
         let position_x = Attribute::PositionX.0 as u32;
-        for (line, attribute) in mesh.vertex_lines.iter().enumerate() {
+        for (line, attribute) in programs[mesh_index].mesh.vertex_lines.iter().enumerate() {
             if (position_x..position_x + 4).contains(attribute) {
                 setup.position_lines[(attribute - position_x) as usize] = line as u32;
             }
@@ -5104,6 +5138,7 @@ impl Shared {
         static EMULATED: AtomicU32 = AtomicU32::new(0);
         let count = EMULATED.fetch_add(1, Ordering::Relaxed) + 1;
         if count <= 64 {
+            let mesh = &programs[mesh_index].mesh;
             // The addresses that the mesh program reads of its input are not here: they need its IR.
             log_info!(
                 "Mesh emulation #{count}: pipeline {hash:016x}, {} vertices x {} lines, {} \
@@ -5946,7 +5981,7 @@ impl Shared {
 
         log_debug!("{hash:#016x}");
 
-        let depends_on_local_memory_layout = has_local_memory_accesses(env);
+        let depends_on_local_memory_layout = has_local_memory_accesses(env)?;
         if defer_local_memory && depends_on_local_memory_layout {
             return Ok(ComputePipelineCacheEntry {
                 depends_on_local_memory_layout: true,
@@ -5989,7 +6024,7 @@ impl Shared {
                 program.shared_memory_size / 1024,
                 max_shared_memory / 1024
             );
-            shared_memory_bounds_pass(&program, max_shared_memory)?;
+            shared_memory_bounds_pass(&mut program, max_shared_memory)?;
             program.shared_memory_size = max_shared_memory;
         }
         let caches = self.driver_caches();
@@ -6022,28 +6057,19 @@ impl Shared {
         let ir_bytes = if emit_on_worker { program.ir_bytes() } else { 0 };
         let ir_reservation = emit_on_worker.then(|| self.queued_ir.try_reserve(ir_bytes)).flatten();
         let pipeline = if let Some(reservation) = ir_reservation {
-            let mut info = program.info.clone();
-            info.uses_cooperative_matrix =
-                crate::shader_environment::translate::uses_cooperative_matrix(
-                    &compute_profile,
-                    &program,
-                );
+            let info = program.info.clone();
             let shared = Arc::clone(self);
             let emit: EmitModule = Box::new(move |kept_spirv, uses_cooperative_matrix| {
                 let _reservation = reservation;
                 let begin = Instant::now();
-                *uses_cooperative_matrix =
-                    crate::shader_environment::translate::uses_cooperative_matrix(
-                        &compute_profile,
-                        &program,
-                    );
                 let module = emit_compute_module(
                     &shared.device,
                     &compute_profile,
-                    &program,
+                    &mut program,
                     shader_hash,
                     kept_spirv,
                 )?;
+                *uses_cooperative_matrix = program.info.uses_cooperative_matrix;
                 drop(program);
                 add_runtime_spirv_time(2, begin);
                 Ok(module)
@@ -6057,20 +6083,15 @@ impl Shared {
             )?
         } else {
             let mut kept_spirv = Vec::new();
-            let uses_coop = crate::shader_environment::translate::uses_cooperative_matrix(
-                &compute_profile,
-                &program,
-            );
             let module = emit_compute_module(
                 device,
                 &compute_profile,
-                &program,
+                &mut program,
                 shader_hash,
                 &mut kept_spirv,
             )?;
             // The driver may compile on this thread, and the program goes before that.
-            let Program { mut info, body, .. } = program;
-            info.uses_cooperative_matrix = uses_coop;
+            let Program { info, body, .. } = program;
             drop(body);
             new_pipeline(&self.build_queue(build_in_parallel, 0), info, module, kept_spirv, None)?
         };

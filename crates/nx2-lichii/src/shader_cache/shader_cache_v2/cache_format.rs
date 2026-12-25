@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::shader_environment::cityhash::city_hash64_with_seed;
 
 pub const FILE_MAGIC: [u8; 8] = *b"NXSHCACH";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const FILE_HEADER_SIZE: u32 = 32;
 pub const RECORD_MAGIC: u32 = 0x5243_584C;
 pub const RECORD_HEADER_SIZE: u32 = 24;

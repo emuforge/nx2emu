@@ -68,6 +68,39 @@ impl MaxwellDeviceMemoryManager {
         self.memory.ranges.place(address)
     }
 
+    /// Direct host pointer to a 4 KiB page of guest memory for per-slot page pointer caching
+    /// (matching Lichii `DeviceMemoryManager::GetPointer<u8>`).
+    #[inline(always)]
+    #[must_use]
+    pub fn get_direct_page_ptr(&self, page_addr: DAddr) -> Option<*const u8> {
+        let paddr = self.memory.ranges.place(page_addr)?;
+        self.memory.physical.direct_ptr(paddr, DEVICE_PAGESIZE as usize)
+    }
+
+    /// Lichii `DirectUniformPointer` (`uniform_stream_reuse.h:111-129`): returns a direct host
+    /// pointer when `[address .. address + size)` lies in one 4 KiB page or two physically
+    /// contiguous 4 KiB pages of guest main memory, avoiding per-bind page-table walks and copies.
+    #[inline(always)]
+    #[must_use]
+    pub fn get_direct_ptr(&self, address: DAddr, size: usize) -> Option<*const u8> {
+        if size == 0 {
+            return None;
+        }
+        let page_off = address & (DEVICE_PAGESIZE - 1);
+        if page_off + size as u64 <= DEVICE_PAGESIZE {
+            let paddr = self.memory.ranges.place(address)?;
+            return self.memory.physical.direct_ptr(paddr, size);
+        }
+        let p0 = self.memory.ranges.place(address)?;
+        let first_chunk = DEVICE_PAGESIZE - page_off;
+        if size as u64 - first_chunk <= DEVICE_PAGESIZE
+            && self.memory.ranges.place(address + first_chunk) == Some(PAddr(p0.0 + first_chunk))
+        {
+            return self.memory.physical.direct_ptr(p0, size);
+        }
+        None
+    }
+
     /// `TranslationGeneration`: changes whenever other memory is behind device addresses.
     #[inline]
     #[must_use]

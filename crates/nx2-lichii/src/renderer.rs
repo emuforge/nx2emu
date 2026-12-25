@@ -1205,9 +1205,6 @@ impl Renderer for VulkanRenderer {
     }
 
     fn kick_pending_fences(&mut self) {
-        let mut inner = lock(&self.inner);
-        let rasterizer = &mut inner.renderer.rasterizer;
-        rasterizer.drain_render_follower();
         if self.pending_fences.load(Ordering::Acquire) == 0
             && !self.flush_pending.load(Ordering::Acquire)
             && self.uncommitted_ops.load(Ordering::Acquire) == 0
@@ -1215,6 +1212,15 @@ impl Renderer for VulkanRenderer {
         {
             return;
         }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if self.pending_buffer_flushes.load(Ordering::Acquire) == 0
+            && !self.query_sync_owed.load(Ordering::Acquire)
+            && rasterizer.try_post_flush_deferred()
+        {
+            return;
+        }
+        rasterizer.drain_render_follower();
         rasterizer.note_cpu_writes();
         rasterizer.kick_pending_fences();
         rasterizer.clear_query_sync_owed_if_empty();
@@ -1307,7 +1313,9 @@ impl Renderer for VulkanRenderer {
         }
         let mut inner = lock(&self.inner);
         let rasterizer = &mut inner.renderer.rasterizer;
-        if rasterizer.try_flush_region_unlent(addr, size, CacheType::ALL) {
+        if rasterizer.try_flush_region_unlent(addr, size, CacheType::ALL)
+            || rasterizer.try_post_flush_region_for_read(addr, size)
+        {
             return;
         }
         rasterizer.drain_render_follower();
@@ -1420,13 +1428,30 @@ impl Renderer for VulkanRenderer {
         count: u32,
         slot: u32,
     ) {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
+            if inner.renderer.rasterizer.try_post_nx2_snapshot_list_words(
+                channel,
+                device_addr,
+                count,
+                slot,
+            ) {
+                return;
+            }
+            inner.renderer.rasterizer.drain_render_follower();
+            inner.renderer.rasterizer.note_cpu_writes();
             inner.renderer.rasterizer.nx2_snapshot_list_words(channel, device_addr, count, slot);
         });
     }
 
     fn nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) {
-        self.inner().renderer.rasterizer.nx2_note_owed_list_word(device_addr, value);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_post_nx2_note_owed_list_word(device_addr, value) {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.nx2_note_owed_list_word(device_addr, value);
     }
 
     fn nx2_note_inline_qmd_grid(&mut self, device_addr: DAddr, x: u32, y: u32, z: u32) {
@@ -1590,7 +1615,14 @@ impl Renderer for VulkanRenderer {
     }
 
     fn invalidate_gpu_cache(&mut self) {
-        self.inner().renderer.rasterizer.invalidate_gpu_cache();
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if rasterizer.try_unlend_invalidate_gpu_cache() {
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.invalidate_gpu_cache();
     }
 
     fn unmap_memory(&mut self, addr: DAddr, size: u64) {

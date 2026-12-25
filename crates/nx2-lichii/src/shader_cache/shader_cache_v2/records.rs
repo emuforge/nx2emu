@@ -9,19 +9,18 @@ use super::cache_format::hash64;
 use super::payload_io::{PayloadReader, PayloadWriter};
 use crate::shader_environment::ProgramHeader;
 use crate::shader_environment::capture::{
-    CaptureResult, Instruction, LoweredNativeCode, NativeLoweringInputs, ProgramCaptureState,
-    loads_program_counter, make_lowered_native_code, native_program_key, native_shader_hash,
-    native_trap_offsets,
+    CaptureResult, INSTRUCTION_SIZE, Instruction, LoweredNativeCode, NativeLoweringInputs,
+    ProgramCaptureState, loads_program_counter, lower_native_program, make_lowered_native_code,
+    native_program_key, native_shader_hash, native_trap_offsets,
 };
-use crate::shader_environment::shader_info::Stage;
+use crate::shader_environment::shader_info::{Stage, stage_from_index};
 
 const PROGRAM_PAYLOAD_VERSION: u32 = 1;
 
-/// In Lichii a hash of the build's lowering sources. Nothing is lowered here, so it stands for the
-/// layout of [`LoweredNativeCode`]: code with another stamp may be laid out otherwise.
+/// Identifies this build's Ampere-to-Maxwell lowering ABI so older records are relowered cleanly.
 #[must_use]
 pub fn lowering_stamp() -> u64 {
-    1
+    2
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,12 +158,28 @@ pub fn make_program_record(
     }
 }
 
-/// Lowers a recorded program again with this build's lowering, without guest memory. Lichii's can
-/// fail; laying a program out can't.
+/// Lowers a recorded program again with this build's Ampere-to-Maxwell lowering, without guest
+/// memory. Returns `None` if lowering fails.
 #[must_use]
 pub fn relower_program(record: &ProgramRecord) -> Option<LoweredNativeCode> {
-    let header = &record.sph.raw[..record.header_size as usize / 4];
-    Some(make_lowered_native_code(&record.native, header, &native_trap_offsets(&record.native)))
+    let stage = stage_from_index(record.stage as usize);
+    let inputs = NativeLoweringInputs {
+        geometry: record.geometry,
+        stage,
+        native_code_address: record.native_code_address,
+    };
+    let lowered = lower_native_program(&record.native, &inputs);
+    if !lowered.is_ok() {
+        return None;
+    }
+    let verified_traps = native_trap_offsets(&record.native);
+    Some(make_lowered_native_code(
+        &record.native,
+        &record.sph,
+        record.header_size,
+        &verified_traps,
+        &lowered,
+    ))
 }
 
 /// The record of a program lowered again by this build (relower_program), with its stamp. None
@@ -206,7 +221,7 @@ pub fn relower_program_record(record: &ProgramRecord) -> Option<ProgramRecord> {
 #[must_use]
 pub fn take_program_code(record: &mut ProgramRecord) -> Arc<LoweredNativeCode> {
     let trap_count =
-        record.verified_traps.last().map_or(0, |last| *last as usize / Instruction::SIZE + 1);
+        record.verified_traps.last().map_or(0, |last| *last as usize / INSTRUCTION_SIZE + 1);
     Arc::new(LoweredNativeCode {
         native_program_key: native_program_key(&record.native),
         code: std::mem::take(&mut record.lowered_code),

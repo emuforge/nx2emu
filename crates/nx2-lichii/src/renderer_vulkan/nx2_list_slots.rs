@@ -18,6 +18,7 @@ use crate::buffer_cache::nx2_list_indirect::{
 };
 use crate::buffer_cache::nx2_owed_words::{OwedReader, OwedWords, Word};
 use crate::cache_types::DAddr;
+use crate::renderer_vulkan::vk_buffer_arena::{Barrier, BufferArena, CopyMode};
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
@@ -214,12 +215,14 @@ impl Nx2ListSlots {
     }
 
     /// Records the copy of the `count` words at `src_offset` of `src` (the list's host buffer, the
-    /// copy's use of the words marked) into `slot`.
+    /// copy's use of the words marked) into `slot`. When `arena.is_collecting()` is true, records
+    /// into the active `CommandArena` without touching `scheduler`.
+    #[expect(clippy::too_many_arguments)]
     pub fn snapshot(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &mut Scheduler,
-        _state_tracker: &mut StateTracker,
+        arena: &mut BufferArena,
+        mut scheduler: Option<&mut Scheduler>,
         src: vk::Buffer,
         src_offset: u64,
         count: u32,
@@ -229,7 +232,11 @@ impl Nx2ListSlots {
         if src == vk::Buffer::null() || slot >= SLOT_COUNT || count == 0 || count > SLOT_WORDS {
             return;
         }
-        self.prepare(memory_allocator, scheduler);
+        if !arena.is_collecting() {
+            self.prepare(memory_allocator, scheduler.as_deref_mut().expect("scheduler"));
+        } else if self.buffer.is_null() {
+            return;
+        }
         let base = u64::from(slot) * u64::from(SLOT_BYTES);
         let dispatch = base + u64::from(DISPATCH_OFFSET);
         self.copies.clear();
@@ -242,16 +249,19 @@ impl Nx2ListSlots {
             self.copies.push(buffer_copy(src_offset + 4, dispatch + 4, 2));
             self.copies.push(buffer_copy(src_offset + 8, dispatch + 8, 2));
         }
-        record_copies(scheduler, src, *self.buffer, &self.copies);
+        arena.outside_render_pass(scheduler.as_deref_mut(), None);
+        arena.copy(scheduler, src, *self.buffer, &self.copies, CopyMode::Plain, true);
     }
 
     /// The word at `device_addr` was just written `value` (a placeholder) by an inline upload;
-    /// `guest_word` is what guest memory holds there now. Whether it is owed now.
+    /// `guest_word` is what guest memory holds there now. Whether it is owed now. When
+    /// `arena.is_collecting()` is true, records into the active `CommandArena` without touching
+    /// `scheduler`.
     pub fn note_owed(
         &mut self,
         memory_allocator: &MemoryAllocator,
-        scheduler: &mut Scheduler,
-        _state_tracker: &mut StateTracker,
+        arena: &mut BufferArena,
+        mut scheduler: Option<&mut Scheduler>,
         device_addr: DAddr,
         value: u32,
         guest_word: u32,
@@ -266,14 +276,18 @@ impl Nx2ListSlots {
         let slot = placeholder_slot(value);
         let word = placeholder_word(value);
         self.holds.add(slot);
-        // The slot word's host copy, which land_taken reads once this tick ran. The slot stays held
-        // while the word is owed, so no later snapshot changes it before then.
-        self.prepare(memory_allocator, scheduler);
-        if self.landing.is_null() {
-            self.landing = create_download_buffer(
-                memory_allocator,
-                u64::from(SLOT_COUNT) * u64::from(SLOT_WORD_BYTES),
-            );
+        // The slot word's host copy, which land_taken reads once this stamp/tick ran. The slot stays
+        // held while the word is owed, so no later snapshot changes it before then.
+        if !arena.is_collecting() {
+            self.prepare(memory_allocator, scheduler.as_deref_mut().expect("scheduler"));
+            if self.landing.is_null() {
+                self.landing = create_download_buffer(
+                    memory_allocator,
+                    u64::from(SLOT_COUNT) * u64::from(SLOT_WORD_BYTES),
+                );
+            }
+        } else if !self.ready() {
+            return false;
         }
         let word_offset = u64::from(word) * 4;
         let copy = buffer_copy(
@@ -281,9 +295,17 @@ impl Nx2ListSlots {
             u64::from(slot) * u64::from(SLOT_WORD_BYTES) + word_offset,
             4,
         );
-        record_copies(scheduler, *self.buffer, *self.landing, &[copy]);
-        record_host_barrier(scheduler);
-        self.owed.note(device_addr, value, scheduler.current_tick());
+        arena.outside_render_pass(scheduler.as_deref_mut(), None);
+        arena.copy(
+            scheduler.as_deref_mut(),
+            *self.buffer,
+            *self.landing,
+            &[copy],
+            CopyMode::Plain,
+            true,
+        );
+        arena.copy_barrier(scheduler, Barrier::HostRead);
+        self.owed.note(device_addr, value, arena.now());
         true
     }
 
@@ -412,11 +434,11 @@ impl Nx2ListSlots {
     /// The C++ calls `land` here. It reaches back into the buffer cache, which these slots are a
     /// part of, so the words to land are returned and the caller lands them in order.
     #[must_use]
-    pub fn land_done(&mut self, scheduler: &Scheduler) -> Vec<(DAddr, u32, u32)> {
+    pub fn land_done(&mut self, arena: &BufferArena) -> Vec<(DAddr, u32, u32)> {
         if self.owed.empty() {
             return Vec::new();
         }
-        self.take_done(scheduler);
+        self.take_done(arena);
         self.land_taken()
     }
 
@@ -425,6 +447,7 @@ impl Nx2ListSlots {
     #[must_use]
     pub fn land_range(
         &mut self,
+        arena: &BufferArena,
         scheduler: &mut Scheduler,
         state_tracker: &mut StateTracker,
         device_addr: DAddr,
@@ -436,7 +459,7 @@ impl Nx2ListSlots {
         if self.taken.is_empty() {
             return Vec::new();
         }
-        self.wait_for_taken(scheduler, state_tracker);
+        self.wait_for_taken(arena, scheduler, state_tracker);
         self.land_taken()
     }
 
@@ -527,15 +550,26 @@ impl Nx2ListSlots {
         });
     }
 
-    /// Takes the owed words whose tick the host GPU ran into `taken`.
-    fn take_done(&mut self, scheduler: &Scheduler) {
+    /// Takes the owed words whose arena stamp / tick the host GPU ran into `taken`.
+    fn take_done(&mut self, arena: &BufferArena) {
         self.taken.clear();
-        self.owed.take_done(|tick| scheduler.is_free(tick), &mut self.taken);
+        self.owed.take_done(|stamp| arena.is_free(stamp), &mut self.taken);
     }
 
-    /// Waits for the host GPU to run the ticks of `taken`.
-    fn wait_for_taken(&mut self, scheduler: &mut Scheduler, state_tracker: &mut StateTracker) {
-        let tick = self.taken.iter().map(|word| word.tick).max().unwrap_or(0);
+    /// Waits for the host GPU to run the arena stamps / ticks of `taken`.
+    fn wait_for_taken(
+        &mut self,
+        arena: &BufferArena,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+    ) {
+        scheduler.join_recorders();
+        let tick = self
+            .taken
+            .iter()
+            .map(|word| arena.tick_of(word.tick).unwrap_or_else(|| scheduler.current_tick()))
+            .max()
+            .unwrap_or(0);
         scheduler.wait(state_tracker, tick);
     }
 

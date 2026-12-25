@@ -47,6 +47,7 @@ fn mmap(at: *mut u8, size: u64, protection: i32, flags: i32, file: i32, offset: 
         "the host cannot map {size:#x} bytes: {}",
         std::io::Error::last_os_error()
     );
+    crate::mark_dontdump(base.cast(), size as usize);
     base.cast()
 }
 
@@ -88,6 +89,20 @@ impl Shared {
         assert!(inside, "{offset:#x} is outside of memory");
         // SAFETY: it was just checked that it is inside of the mapping.
         unsafe { self.base.add(offset as usize) }
+    }
+
+    /// Direct host pointer into guest main memory for `[offset .. offset + size]`, or `None` if
+    /// out of bounds.
+    ///
+    /// The pointer stays valid for the lifetime of this mapping. Callers must never materialize a
+    /// Rust slice reference (`&[u8]` / `&mut [u8]`) to guest memory because guest CPU threads may
+    /// write concurrently; access it only through raw/SIMD/assembly loads.
+    #[inline(always)]
+    pub fn direct_ptr(&self, offset: u64, size: usize) -> Option<*const u8> {
+        offset.checked_add(size as u64).filter(|&end| end <= self.size).map(|_| {
+            // SAFETY: `offset + size <= self.size`, so the range lies inside the single mapping.
+            unsafe { self.base.add(offset as usize).cast_const() }
+        })
     }
 
     #[inline(always)]

@@ -149,6 +149,9 @@ impl Environment for Recorder<'_> {
     fn read_instruction(&mut self, address: u32) -> ShaderResult<u64> {
         self.inner.read_instruction(address)
     }
+    fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
+        self.inner.translate_program_address(address)
+    }
     fn is_native_program(&self) -> bool {
         self.inner.is_native_program()
     }

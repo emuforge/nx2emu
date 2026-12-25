@@ -2,7 +2,7 @@
 //! `storage_write_extent.h`, `runtime_info.h`, `profile.h`, `host_translate_info.h`, `stage.h`, `backend/bindings.h`, the
 //! constants of `backend/spirv/emit_spirv.h`, and `video_core/shader_handle_program.h`.
 //!
-//! The recompiler itself is `crates/nx2-shader`; `super::translate` fills these types from what it returns.
+//! The recompiler itself is `crates/nx2-shader-lichii`; `super::translate` bridges these types to it.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -812,7 +812,7 @@ impl Info {
     pub const MAX_INDIRECT_CBUFS: usize = 14;
     pub const MAX_CBUFS: usize = 18;
     /// Native (Switch 2) programs take their storage buffers from raw pointers, as many as they
-    /// read: Ocarina of Time's foliage culling binds 37 for its lists and per-type instance tables.
+    /// read: complex foliage/instance culling pipelines can bind more than 32 storage buffers.
     pub const MAX_SSBOS: usize = 64;
 }
 
@@ -824,8 +824,8 @@ pub fn num_descriptors<D: Descriptor>(descriptors: &[D]) -> u32 {
 /// Vulkan graphics programs (Profile::separate_texture_arrays) keep sampled texture arrays of
 /// this size in descriptor set 1, numbered from 0 in program order across the stages, apart from
 /// every other binding in set 0. A large array is usually a title's whole texture table, the same
-/// for many draws (Kirby Air Riders binds four 1,024-element tables to most draws): its set is
-/// written once and bound again instead of being written into every draw's set.
+/// for many draws: its set is written once and bound again instead of being written into every
+/// draw's set.
 pub const SEPARATE_TEXTURE_ARRAY_MIN: u32 = 64;
 pub const SEPARATE_TEXTURE_ARRAY_MAX: u32 = 4096;
 
@@ -1791,8 +1791,8 @@ pub fn evaluate_texture_handles_cached<'a>(
     let mut words = [(0u32, 0u32, 0u32); 16];
     let mut num_words = 0;
     let mut bases = [0; Info::MAX_SSBOS];
-    // One bit per binding read so far: native programs bind up to MAX_SSBOS storage buffers
-    // (Ocarina of Time binds 37), so the mask needs all 64 bits.
+    // One bit per binding read so far: native programs bind up to MAX_SSBOS storage buffers,
+    // so the mask needs all 64 bits.
     const { assert!(Info::MAX_SSBOS <= 64) };
     let mut known_bases = 0u64;
     let mut read_cbuf = |index: u32, offset: u32| -> u32 {

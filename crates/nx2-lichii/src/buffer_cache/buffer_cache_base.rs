@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -513,12 +513,84 @@ impl Default for UniformKeep {
     }
 }
 
+/// Shared completion state between `GPUBack` (`ReadDownload`) and `GPURender`
+/// (`play_unlent_read_download`) for an unlent read/early download whose staging copy and submit
+/// run asynchronously on `GPURender` (Lichii `Nx2PendingReadTick`).
+pub struct Nx2PendingReadTick {
+    pub tick: AtomicU64,
+    pub staging: Mutex<Option<StagingBufferRef>>,
+    pub cv: Condvar,
+}
+
+impl Default for Nx2PendingReadTick {
+    fn default() -> Self {
+        Self { tick: AtomicU64::new(0), staging: Mutex::new(None), cv: Condvar::new() }
+    }
+}
+
+impl Nx2PendingReadTick {
+    /// Publishes the staging buffer and GPU tick from `GPURender` and wakes any waiter.
+    pub fn complete(&self, staging: StagingBufferRef, tick: u64) {
+        {
+            let mut guard = self.staging.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(staging);
+            self.tick.store(tick, Ordering::Release);
+        }
+        self.cv.notify_all();
+    }
+
+    /// Marks the pending download cancelled (e.g. empty copy batch) and wakes any waiter.
+    pub fn cancel(&self) {
+        {
+            let _guard = self.staging.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.tick.store(u64::MAX, Ordering::Release);
+        }
+        self.cv.notify_all();
+    }
+
+    /// Blocks until `GPURender` publishes a non-zero tick.
+    #[must_use]
+    pub fn wait_tick(&self) -> u64 {
+        let tick = self.tick.load(Ordering::Acquire);
+        if tick != 0 {
+            return tick;
+        }
+        let mut guard = self.staging.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let tick = self.tick.load(Ordering::Acquire);
+            if tick != 0 {
+                return tick;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// One source buffer copy inside an unlent read/early download (Lichii `Nx2UnlentReadCopy`).
+#[derive(Clone, Copy)]
+pub struct Nx2UnlentReadCopy {
+    pub src: ash::vk::Buffer,
+    pub region: BufferCopy,
+}
+
+/// Read/early download prepared on `GPUBack` for asynchronous staging + recording on `GPURender`
+/// (Lichii `Nx2UnlentReadDownload`).
+#[derive(Default)]
+pub struct Nx2UnlentReadDownload {
+    pub copies: Vec<Nx2UnlentReadCopy>,
+    pub total_size_bytes: u64,
+    pub early: bool,
+    pub pending: Option<Arc<Nx2PendingReadTick>>,
+}
+
 /// A DownloadMemoryForRead: its copies, and what is left of them to do once the host GPU has run
 /// them.
 pub struct ReadDownload {
     /// The submission with the copies
     pub tick: u64,
     pub staging: StagingBufferRef,
+    /// Pending unlent download state until `GPURender` allocates staging and publishes its tick.
+    pub pending: Option<Arc<Nx2PendingReadTick>>,
     /// `src_offset`: the device address copied; `dst_offset`: where it is in `staging`.
     pub copies: Vec<BufferCopy>,
     /// Still to write to guest memory: a newer value there (ClearDownload) takes its bytes out. A
@@ -541,6 +613,7 @@ impl Default for ReadDownload {
         Self {
             tick: 0,
             staging: StagingBufferRef::default(),
+            pending: None,
             copies: Vec::new(),
             write_ranges: RangeSet::default(),
             clean_ranges: RangeSet::default(),
