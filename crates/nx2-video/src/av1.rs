@@ -7,12 +7,14 @@ use rav1d::{
     Settings,
 };
 
-use crate::{Decoder, Picture};
+use crate::{Decoder, Picture, interleave_uv_row};
 
 /// The most samples allowed in one frame, matching VP9's highest level.
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
-/// Multi-threaded tile/row decode with single-frame delay so each temporal unit outputs promptly.
-const THREADS: u32 = 4;
+/// Upper bound on worker threads to avoid cross-CCD lock contention and oversubscribing guest cores.
+const MAX_THREADS: u32 = 6;
+/// Frame-level thread pipeline depth so multiple frames decode concurrently without stalling.
+const MAX_FRAME_DELAY: u32 = 4;
 
 pub(crate) struct Av1 {
     /// None after a panic or open failure, until the next reset.
@@ -21,10 +23,13 @@ pub(crate) struct Av1 {
 
 impl Av1 {
     pub fn new() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|n| (n.get() as u32).clamp(1, MAX_THREADS))
+            .unwrap_or(4);
         let mut settings = Settings::new();
         settings.set_logging(false);
-        settings.set_n_threads(THREADS);
-        settings.set_max_frame_delay(1);
+        settings.set_n_threads(threads);
+        settings.set_max_frame_delay(threads.min(MAX_FRAME_DELAY));
         settings.set_frame_size_limit(MAX_LUMA_SAMPLES);
         Self { inner: Inner::with_settings(&settings).ok() }
     }
@@ -38,13 +43,15 @@ impl Av1 {
         Ok(result)
     }
 
-    fn collect_ready(inner: &mut Inner, out: &mut Vec<Picture>) -> Result<(), String> {
-        loop {
-            match inner.get_picture() {
-                Ok(pic) => out.push(convert_picture(&pic)?),
-                Err(Rav1dError::TryAgain) => return Ok(()),
-                Err(err) => return Err(err.to_string()),
+    /// Pulls at most one ready picture without forcing `rav1d` into frame-pipeline drain mode.
+    fn take_one(inner: &mut Inner, out: &mut Vec<Picture>) -> Result<(), String> {
+        match inner.get_picture() {
+            Ok(pic) => {
+                out.push(convert_picture(&pic)?);
+                Ok(())
             }
+            Err(Rav1dError::TryAgain) => Ok(()),
+            Err(err) => Err(err.to_string()),
         }
     }
 }
@@ -61,11 +68,11 @@ impl Decoder for Av1 {
             loop {
                 match pending {
                     Ok(()) => {
-                        Self::collect_ready(inner, &mut pictures)?;
+                        Self::take_one(inner, &mut pictures)?;
                         return Ok(pictures);
                     }
                     Err(Rav1dError::TryAgain) => {
-                        Self::collect_ready(inner, &mut pictures)?;
+                        Self::take_one(inner, &mut pictures)?;
                         spins += 1;
                         if spins > 64 {
                             return Err("AV1 decoder did not consume packet".into());
@@ -81,8 +88,24 @@ impl Decoder for Av1 {
     fn drain(&mut self) -> Result<Vec<Picture>, String> {
         self.guard(|inner| {
             let mut pictures = Vec::new();
-            Self::collect_ready(inner, &mut pictures)?;
-            Ok(pictures)
+            // If `send_data` cleared rav1d's internal drain flag, the first `get_picture` sets
+            // it and may return `TryAgain`; a second call then enters drain mode for delayed frames.
+            let mut saw_try_again = false;
+            loop {
+                match inner.get_picture() {
+                    Ok(pic) => {
+                        pictures.push(convert_picture(&pic)?);
+                        saw_try_again = false;
+                    }
+                    Err(Rav1dError::TryAgain) => {
+                        if saw_try_again {
+                            return Ok(pictures);
+                        }
+                        saw_try_again = true;
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
         })?
     }
 
@@ -117,76 +140,107 @@ fn convert_picture(pic: &RawPicture) -> Result<Picture, String> {
     let y_stride = pic.stride(PlanarImageComponent::Y) as usize;
     let mut luma = Vec::with_capacity(w * h);
     if shift == 0 {
-        for row in 0..h {
-            let start = row * y_stride;
-            luma.extend_from_slice(&y_plane[start..start + w]);
+        if y_stride == w {
+            luma.extend_from_slice(&y_plane[..w * h]);
+        } else {
+            for row in 0..h {
+                let start = row * y_stride;
+                luma.extend_from_slice(&y_plane[start..start + w]);
+            }
         }
     } else {
-        for row in 0..h {
+        luma.resize(w * h, 0);
+        for (row, dst) in luma.chunks_exact_mut(w).enumerate() {
             let start = row * y_stride;
-            for col in 0..w {
-                luma.push(sample_u8(y_plane, start, col, shift));
+            let src = &y_plane[start..start + w * 2];
+            for (d, pair) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                let sample = u16::from_le_bytes(*pair);
+                *d = (sample >> shift).min(255) as u8;
             }
         }
     }
 
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
-    let mut color = Vec::with_capacity(cw * 2 * ch);
-    match pic.pixel_layout() {
-        PixelLayout::I400 => {
-            color.resize(cw * 2 * ch, 128);
-        }
+    let color = match pic.pixel_layout() {
+        PixelLayout::I400 => vec![128u8; cw * 2 * ch],
         PixelLayout::I420 => {
             let u_plane = pic.plane(PlanarImageComponent::U);
             let v_plane = pic.plane(PlanarImageComponent::V);
             let c_stride = pic.stride(PlanarImageComponent::U) as usize;
+            let mut color = vec![0u8; cw * 2 * ch];
             if shift == 0 {
-                for row in 0..ch {
+                for (row, dst) in color.chunks_exact_mut(cw * 2).enumerate() {
                     let start = row * c_stride;
-                    for col in 0..cw {
-                        color.push(u_plane[start + col]);
-                        color.push(v_plane[start + col]);
-                    }
+                    interleave_uv_row(
+                        &u_plane[start..start + cw],
+                        &v_plane[start..start + cw],
+                        dst,
+                    );
                 }
             } else {
-                for row in 0..ch {
+                for (row, dst) in color.chunks_exact_mut(cw * 2).enumerate() {
                     let start = row * c_stride;
-                    for col in 0..cw {
-                        color.push(sample_u8(u_plane, start, col, shift));
-                        color.push(sample_u8(v_plane, start, col, shift));
+                    let u_src = &u_plane[start..start + cw * 2];
+                    let v_src = &v_plane[start..start + cw * 2];
+                    for ((d, up), vp) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(u_src.as_chunks::<2>().0)
+                        .zip(v_src.as_chunks::<2>().0)
+                    {
+                        d[0] = (u16::from_le_bytes(*up) >> shift).min(255) as u8;
+                        d[1] = (u16::from_le_bytes(*vp) >> shift).min(255) as u8;
                     }
                 }
             }
+            color
         }
         PixelLayout::I422 => {
             let u_plane = pic.plane(PlanarImageComponent::U);
             let v_plane = pic.plane(PlanarImageComponent::V);
             let c_stride = pic.stride(PlanarImageComponent::U) as usize;
-            for row in 0..ch {
-                let src_row = (row * 2).min(h.saturating_sub(1));
-                let start = src_row * c_stride;
-                for col in 0..cw {
-                    color.push(sample_u8(u_plane, start, col, shift));
-                    color.push(sample_u8(v_plane, start, col, shift));
+            let mut color = vec![0u8; cw * 2 * ch];
+            if shift == 0 {
+                for (row, dst) in color.chunks_exact_mut(cw * 2).enumerate() {
+                    let src_row = (row * 2).min(h.saturating_sub(1));
+                    let start = src_row * c_stride;
+                    interleave_uv_row(
+                        &u_plane[start..start + cw],
+                        &v_plane[start..start + cw],
+                        dst,
+                    );
+                }
+            } else {
+                for (row, dst) in color.chunks_exact_mut(cw * 2).enumerate() {
+                    let src_row = (row * 2).min(h.saturating_sub(1));
+                    let start = src_row * c_stride;
+                    for (col, d) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        d[0] = sample_u8(u_plane, start, col, shift);
+                        d[1] = sample_u8(v_plane, start, col, shift);
+                    }
                 }
             }
+            color
         }
         PixelLayout::I444 => {
             let u_plane = pic.plane(PlanarImageComponent::U);
             let v_plane = pic.plane(PlanarImageComponent::V);
             let c_stride = pic.stride(PlanarImageComponent::U) as usize;
-            for row in 0..ch {
+            let mut color = vec![0u8; cw * 2 * ch];
+            for (row, dst) in color.chunks_exact_mut(cw * 2).enumerate() {
                 let src_row = (row * 2).min(h.saturating_sub(1));
                 let start = src_row * c_stride;
-                for col in 0..cw {
+                for (col, d) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let src_col = (col * 2).min(w.saturating_sub(1));
-                    color.push(sample_u8(u_plane, start, src_col, shift));
-                    color.push(sample_u8(v_plane, start, src_col, shift));
+                    d[0] = sample_u8(u_plane, start, src_col, shift);
+                    d[1] = sample_u8(v_plane, start, src_col, shift);
                 }
             }
+            color
         }
-    }
+    };
 
     Ok(Picture { width, height, luma, color })
 }
@@ -204,5 +258,17 @@ mod tests {
         assert!(decoder.decode(&[0x12, 0x00]).is_err_and(|why| why.contains("earlier")));
         decoder.reset();
         assert_eq!(decoder.guard(|_| 1), Ok(1));
+    }
+
+    #[test]
+    fn interleave_uv_row_matches_scalar_across_aligned_and_odd_widths() {
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 49] {
+            let u: Vec<u8> = (0..len).map(|i| (i * 3 + 1) as u8).collect();
+            let v: Vec<u8> = (0..len).map(|i| (i * 5 + 2) as u8).collect();
+            let mut got = vec![0u8; len * 2];
+            interleave_uv_row(&u, &v, &mut got);
+            let expected: Vec<u8> = u.iter().zip(&v).flat_map(|(&a, &b)| [a, b]).collect();
+            assert_eq!(got, expected, "width {len}");
+        }
     }
 }

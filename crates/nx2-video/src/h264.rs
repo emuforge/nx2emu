@@ -35,7 +35,9 @@ impl Decoder for H264 {
         Ok(frame
             .into_iter()
             .map(|frame| {
-                let color = frame.u.iter().zip(&frame.v).flat_map(|(&u, &v)| [u, v]).collect();
+                let len = frame.u.len().min(frame.v.len());
+                let mut color = vec![0u8; len * 2];
+                crate::interleave_uv_row(&frame.u[..len], &frame.v[..len], &mut color);
                 Picture {
                     width: frame.width as u32,
                     height: frame.height as u32,
@@ -50,7 +52,9 @@ impl Decoder for H264 {
         self.guard(|inner| {
             let mut out = Vec::new();
             while let Some(frame) = inner.flush() {
-                let color = frame.u.iter().zip(&frame.v).flat_map(|(&u, &v)| [u, v]).collect();
+                let len = frame.u.len().min(frame.v.len());
+                let mut color = vec![0u8; len * 2];
+                crate::interleave_uv_row(&frame.u[..len], &frame.v[..len], &mut color);
                 out.push(Picture {
                     width: frame.width as u32,
                     height: frame.height as u32,

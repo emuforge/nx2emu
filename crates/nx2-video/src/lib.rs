@@ -67,6 +67,28 @@ impl Decoder for Blank {
     fn reset(&mut self) {}
 }
 
+/// Interleaves planar `u` and `v` 8-bit chroma rows into packed NV12 `dst` (`[u0, v0, u1, v1, ...]`).
+///
+/// Chunked in 16-sample blocks so LLVM auto-vectorizes the interleave without bounds checks.
+pub(crate) fn interleave_uv_row(u: &[u8], v: &[u8], dst: &mut [u8]) {
+    let len = u.len().min(v.len());
+    debug_assert_eq!(dst.len(), len * 2);
+    let (u_chunks, u_rem) = u[..len].as_chunks::<16>();
+    let (v_chunks, v_rem) = v[..len].as_chunks::<16>();
+    let (d_chunks, d_rem) = dst[..len * 2].as_chunks_mut::<32>();
+    for ((uc, vc), dc) in u_chunks.iter().zip(v_chunks).zip(d_chunks) {
+        for i in 0..16 {
+            dc[i * 2] = uc[i];
+            dc[i * 2 + 1] = vc[i];
+        }
+    }
+    let (d_pairs, _) = d_rem.as_chunks_mut::<2>();
+    for ((&ub, &vb), dp) in u_rem.iter().zip(v_rem).zip(d_pairs) {
+        dp[0] = ub;
+        dp[1] = vb;
+    }
+}
+
 /// Makes a decoder for a format with a name such as `video/vp9` or `video/av1`, using `width` and `height` for any
 /// fallback frame size when non-zero.
 #[must_use]
