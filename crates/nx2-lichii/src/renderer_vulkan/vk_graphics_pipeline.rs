@@ -681,7 +681,7 @@ fn num_attachments(state: &FixedPipelineState) -> usize {
         .map_or(0, |index| index + 1)
 }
 
-/// The stages and kinds of descriptors that a pipeline's draws have. C++ makes a `ConfigureImpl` for each.
+/// The stages and kinds of descriptors that a pipeline's draws have.
 #[derive(Clone, Copy)]
 struct Spec {
     enabled_stages: [bool; NUM_STAGES],
@@ -691,47 +691,28 @@ struct Spec {
     has_images: bool,
 }
 
-const SIMPLE_VERTEX_SPEC: Spec = Spec {
-    enabled_stages: [true, false, false, false, false],
-    has_storage_buffers: false,
-    has_texture_buffers: false,
-    has_image_buffers: false,
-    has_images: false,
-};
-const SIMPLE_VERTEX_FRAGMENT_SPEC: Spec =
-    Spec { enabled_stages: [true, false, false, false, true], ..SIMPLE_VERTEX_SPEC };
-const SIMPLE_STORAGE_SPEC: Spec = Spec { has_storage_buffers: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
-const SIMPLE_IMAGE_SPEC: Spec = Spec { has_images: true, ..SIMPLE_VERTEX_FRAGMENT_SPEC };
-const DEFAULT_SPEC: Spec = Spec {
-    enabled_stages: [true; NUM_STAGES],
-    has_storage_buffers: true,
-    has_texture_buffers: true,
-    has_image_buffers: true,
-    has_images: true,
-};
-
 impl Spec {
-    /// `Passes`
-    fn passes(&self, stages: &[bool; NUM_STAGES], stage_infos: &[Info; NUM_STAGES]) -> bool {
-        for (stage, info) in stage_infos.iter().enumerate() {
-            if (!self.enabled_stages[stage] && stages[stage])
-                || (!self.has_storage_buffers && !info.storage_buffers_descriptors.is_empty())
-                || (!self.has_texture_buffers && !info.texture_buffer_descriptors.is_empty())
-                || (!self.has_image_buffers && !info.image_buffer_descriptors.is_empty())
-                || (!self.has_images && !info.image_descriptors.is_empty())
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// `ConfigureFunc`
+    /// Builds the exact per-pipeline capability mask from present stages and their shader infos
+    /// (avoiding a coarse fallback that spuriously sets `has_texture_buffers` / `has_image_buffers`
+    /// on multi-stage or task+mesh pipelines).
     fn find(stages: &[bool; NUM_STAGES], infos: &[Info; NUM_STAGES]) -> Self {
-        [SIMPLE_VERTEX_SPEC, SIMPLE_VERTEX_FRAGMENT_SPEC, SIMPLE_STORAGE_SPEC, SIMPLE_IMAGE_SPEC]
-            .into_iter()
-            .find(|spec| spec.passes(stages, infos))
-            .unwrap_or(DEFAULT_SPEC)
+        let mut spec = Self {
+            enabled_stages: *stages,
+            has_storage_buffers: false,
+            has_texture_buffers: false,
+            has_image_buffers: false,
+            has_images: false,
+        };
+        for (stage, info) in infos.iter().enumerate() {
+            if !stages[stage] {
+                continue;
+            }
+            spec.has_storage_buffers |= !info.storage_buffers_descriptors.is_empty();
+            spec.has_texture_buffers |= !info.texture_buffer_descriptors.is_empty();
+            spec.has_image_buffers |= !info.image_buffer_descriptors.is_empty();
+            spec.has_images |= !info.image_descriptors.is_empty();
+        }
+        spec
     }
 
     fn stages(&self) -> impl Iterator<Item = usize> + use<> {
@@ -3729,6 +3710,7 @@ impl GraphicsPipeline {
         !self.spec.has_texture_buffers
             && !self.spec.has_image_buffers
             && self.shared.mesh_emulation.is_none()
+            && !self.failed()
     }
 
     /// Immutable back-half descriptor/buffer metadata for `GPUBack::configure_back`.
