@@ -1501,6 +1501,40 @@ impl Lift {
                 let value = self.emit(Op::Or, &[high, low]);
                 self.write(instruction, &[value])?;
             }
+            Code::F2ip => {
+                refuse(instruction.named(Field::Type) != Some("U8"))?;
+                let c_zero = matches!(
+                    instruction.source(Field::C).map(|source| source.value),
+                    Some(isa::Value::Register(255))
+                );
+                refuse(!c_zero)?;
+                let to = Self::rounding(instruction);
+                let zero = self.number(0);
+                let max_u8 = self.number(255.0_f32.to_bits());
+                let to_u8 = |this: &mut Self, x: Value| {
+                    let ordered = this.emit(Op::FloatEqual { flush }, &[x, x]);
+                    let clean = this.emit(Op::Select, &[ordered, x, zero]);
+                    let clamped = this.emit(Op::FloatMax { flush }, &[clean, zero]);
+                    let clamped = this.emit(Op::FloatMin { flush }, &[clamped, max_u8]);
+                    let whole = this.emit(Op::FloatRound { to, flush }, &[clamped]);
+                    this.emit(Op::ToInteger { signed: false }, &[whole])
+                };
+                let b = self.float(instruction, Field::B)?;
+                let low = to_u8(self, b);
+                let a_zero = matches!(
+                    instruction.source(Field::A).map(|source| source.value),
+                    Some(isa::Value::Register(255))
+                );
+                let value = if a_zero {
+                    low
+                } else {
+                    let a = self.float(instruction, Field::A)?;
+                    let high = to_u8(self, a);
+                    let high = self.with(Op::ShiftLeft, high, 8);
+                    self.emit(Op::Or, &[high, low])
+                };
+                self.write(instruction, &[value])?;
+            }
             Code::Hadd2 | Code::Hmul2 | Code::Hfma2 | Code::Hmnmx2 => self.halves(instruction)?,
             Code::Hset2 => self.set_halves(instruction)?,
             Code::Hsetp2 => self.compare_halves(instruction)?,

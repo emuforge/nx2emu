@@ -124,6 +124,35 @@ pub enum Sampling {
     },
 }
 
+/// A draw-time stack-machine program (matching `shader_info::HandleOp`) computing a texture or
+/// image handle from constant buffer and storage buffer words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleProgram {
+    /// Encoded `HandleOp` words; `HandleOp::Storage` operands are placeholder indices into
+    /// `storage_refs` until patched to final canonical SSBO descriptor indices.
+    pub code: Vec<u32>,
+    /// Storage buffer pointers referenced by `HandleOp::Storage` instructions in `code`.
+    pub storage_refs: Vec<crate::pointers::Pointer>,
+}
+
+/// A texture/image handle whose expression could not be resolved directly to a constant buffer
+/// during lifting and will be compiled into a [`HandleProgram`] after pointer analysis.
+#[derive(Clone, Debug)]
+pub struct DeferredHandle {
+    /// Whether this handle is for a storage image (`true`) or a sampled texture (`false`).
+    pub is_image: bool,
+    /// Slot index in [`Program::images`] or [`Program::textures`].
+    pub slot: u16,
+    /// IR value producing the texture/image handle.
+    pub handle: Value,
+    /// Predicate guard under which the texture/image instruction executes.
+    pub guard: Value,
+    /// Byte offset of the instruction in guest shader code.
+    pub offset: u32,
+    /// Disassembled instruction label for diagnostics.
+    pub label: String,
+}
+
 /// A texture that a program uses, by the place of its handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Texture {
@@ -139,6 +168,9 @@ pub struct Texture {
     pub depth: bool,
     /// Whether it is multisampled (`TLD.MS`).
     pub ms: bool,
+    /// Index into [`Program::handle_programs`] when the handle is computed at draw time, or
+    /// `u32::MAX` for a direct constant-buffer handle.
+    pub handle_program: u32,
 }
 
 /// Where memory is.
@@ -614,6 +646,10 @@ pub struct Program {
     pub textures: Vec<Texture>,
     /// The images that its loads and stores name by number.
     pub images: Vec<Texture>,
+    /// Draw-time handle programs referenced by `Texture::handle_program`.
+    pub handle_programs: Vec<HandleProgram>,
+    /// Unresolved non-cbuf texture/image handles awaiting [`crate::handles::compile`].
+    pub deferred_handles: Vec<DeferredHandle>,
     /// Whether any global memory instruction had a strong memory order qualifier.
     pub coherent_global: bool,
     /// Whether any image instruction had a strong memory order qualifier.
@@ -935,6 +971,10 @@ impl Program {
                 .filter(|value| instructions[value.index()].op.has_effect());
             work.extend(stores);
         }
+        for deferred in &self.deferred_handles {
+            work.push(deferred.handle);
+            work.push(deferred.guard);
+        }
         while let Some(value) = work.pop() {
             if !std::mem::replace(&mut used[value.index()], true) {
                 work.extend(self.arguments(value));
@@ -947,7 +987,16 @@ impl Program {
 
     /// Takes out phis that only ever have one value, folds constants, and removes unused instructions.
     pub(crate) fn clean(&mut self) {
-        self.collapse_and_fold(&mut []);
+        let mut tracked = Vec::with_capacity(self.deferred_handles.len() * 2);
+        for d in &self.deferred_handles {
+            tracked.push(d.handle);
+            tracked.push(d.guard);
+        }
+        self.collapse_and_fold(&mut tracked);
+        for (i, d) in self.deferred_handles.iter_mut().enumerate() {
+            d.handle = tracked[i * 2];
+            d.guard = tracked[i * 2 + 1];
+        }
         self.eliminate_dead_code();
     }
 

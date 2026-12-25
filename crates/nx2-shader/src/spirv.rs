@@ -247,6 +247,8 @@ struct Writer<'a> {
     /// The table with the buffers' addresses, for programs that have no descriptors, and each buffer's size in words.
     table: Option<Id>,
     sizes_of: HashMap<Id, Id>,
+    /// The raw `uvec2` address words `(lo, hi)` of each buffer read by address (for branchless BDA routing).
+    address_words_of: HashMap<Id, [Id; 2]>,
     /// What stands before the program's first block, and where.
     early: Vec<u32>,
     early_at: usize,
@@ -295,6 +297,9 @@ struct Writer<'a> {
     /// Indirect byte offset for each resource (1:1 with `self.resources`; `u32::MAX` unless an
     /// indirect `StorageBuffer`).
     resource_indirect_offsets: Vec<u32>,
+    /// Handle program index for each resource (1:1 with `self.resources`; `u32::MAX` unless a
+    /// computed-handle `Texture` or `Image`).
+    resource_handle_programs: Vec<u32>,
     /// Global bindless sampler runtime array variable at `(Set 0, Binding 0)`.
     bindless_samplers: Option<Id>,
     /// Global bindless sampled-image runtime arrays at `(Set 0, Binding 1)`, keyed by `OpTypeImage` id.
@@ -430,27 +435,46 @@ fn simple_atomic(atomic: Atomic) -> u16 {
     }
 }
 
+/// Return tuple of `summarize` and `write`: `(translation, resource_indirect_offsets,
+/// resource_handle_programs, resolved_handle_programs)`.
+pub type SpirvOutput = (Translation, Vec<u32>, Vec<u32>, Vec<Vec<u32>>);
+
 /// Canonical ordering shared by `summarize`, `patch_bindless_rows`, and `translate::collect_descriptors`.
 fn resource_sort_key(
     resource: &Resource,
     indirect_offset: u32,
+    handle_program: u32,
 ) -> (u8, u32, u32, bool, u32, Option<TextureKind>, bool, bool) {
     match *resource {
         Resource::ConstantBuffer { bank, .. } => (0, bank, 0, false, 0, None, false, false),
         Resource::StorageBuffer { bank, offset, .. } => {
             (1, bank, offset, indirect_offset != u32::MAX, indirect_offset, None, false, false)
         }
-        Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
-            (2, bank, offset, false, 0, Some(TextureKind::Buffer), false, false)
-        }
-        Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => {
-            (3, bank, offset, false, 0, Some(TextureKind::Buffer), false, false)
-        }
+        Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => (
+            2,
+            bank,
+            offset,
+            handle_program != u32::MAX,
+            handle_program,
+            Some(TextureKind::Buffer),
+            false,
+            false,
+        ),
+        Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => (
+            3,
+            bank,
+            offset,
+            handle_program != u32::MAX,
+            handle_program,
+            Some(TextureKind::Buffer),
+            false,
+            false,
+        ),
         Resource::Texture { bank, offset, kind, depth, ms, .. } => {
-            (4, bank, offset, false, 0, Some(kind), depth, ms)
+            (4, bank, offset, handle_program != u32::MAX, handle_program, Some(kind), depth, ms)
         }
         Resource::Image { bank, offset, kind, .. } => {
-            (5, bank, offset, false, 0, Some(kind), false, false)
+            (5, bank, offset, handle_program != u32::MAX, handle_program, Some(kind), false, false)
         }
     }
 }
@@ -463,7 +487,7 @@ pub fn summarize(
     kinds: &Kinds,
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
-) -> Result<(Translation, Vec<u32>), Error> {
+) -> Result<SpirvOutput, Error> {
     let is_mesh = matches!(stage, Stage::Task | Stage::Mesh);
     let samples = !program.textures.is_empty() || !program.images.is_empty();
     if !host.bindless_bda && (host.meshes_by_address && is_mesh) && samples {
@@ -617,14 +641,34 @@ pub fn summarize(
         reads_rescaling = true;
     }
 
-    let mut keyed_resources: Vec<(Resource, u32)> = Vec::new();
-    for (bank, size) in cbuf_sizes {
-        keyed_resources.push((Resource::ConstantBuffer { bank: bank.into(), size }, u32::MAX));
+    // Ensure every storage buffer referenced by a draw-time handle program is declared.
+    for hp in &program.handle_programs {
+        for &ptr in &hp.storage_refs {
+            ssbos.entry(ptr).or_insert(false);
+            if ptr.is_indirect() {
+                ssbos.entry(ptr.holder()).or_insert(false);
+            }
+            note_cbuf(ptr.bank, Some(ptr.offset));
+            note_cbuf(ptr.bank, Some(ptr.offset + 4));
+        }
     }
-    for (ptr, written) in ssbos {
+
+    let mut keyed_resources: Vec<(Resource, u32, u32)> = Vec::new();
+    for (bank, size) in cbuf_sizes {
+        keyed_resources.push((
+            Resource::ConstantBuffer { bank: bank.into(), size },
+            u32::MAX,
+            u32::MAX,
+        ));
+    }
+    let mut sorted_ssbos: Vec<Pointer> = ssbos.keys().copied().collect();
+    sorted_ssbos.sort_unstable_by_key(|p| (p.bank, p.offset, p.is_indirect(), p.indirect_offset));
+    for &ptr in &sorted_ssbos {
+        let written = ssbos[&ptr];
         keyed_resources.push((
             Resource::StorageBuffer { bank: ptr.bank.into(), offset: ptr.offset, written },
             ptr.indirect_offset,
+            u32::MAX,
         ));
     }
     for number in used_textures {
@@ -639,6 +683,7 @@ pub fn summarize(
                 ms: t.ms,
             },
             u32::MAX,
+            t.handle_program,
         ));
     }
     for (number, written) in used_images {
@@ -652,11 +697,23 @@ pub fn summarize(
                 written,
             },
             u32::MAX,
+            img.handle_program,
         ));
     }
-    keyed_resources.sort_unstable_by_key(|&(ref res, ind)| resource_sort_key(res, ind));
-    let (resources, resource_indirect_offsets): (Vec<Resource>, Vec<u32>) =
-        keyed_resources.into_iter().unzip();
+    keyed_resources.sort_unstable_by_key(|&(ref res, ind, hp)| resource_sort_key(res, ind, hp));
+    let mut resources = Vec::with_capacity(keyed_resources.len());
+    let mut resource_indirect_offsets = Vec::with_capacity(keyed_resources.len());
+    let mut resource_handle_programs = Vec::with_capacity(keyed_resources.len());
+    for (res, ind, hp) in keyed_resources {
+        resources.push(res);
+        resource_indirect_offsets.push(ind);
+        resource_handle_programs.push(hp);
+    }
+    let resolved_handle_programs: Vec<Vec<u32>> = program
+        .handle_programs
+        .iter()
+        .map(|hp| crate::handles::patch_storage_bindings(hp, &sorted_ssbos))
+        .collect();
     let coherent_global = device_fences || program.coherent_global;
     let coherent_image = program.coherent_image;
     let has_f16_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: false, .. })));
@@ -704,6 +761,8 @@ pub fn summarize(
             uses_cooperative_matrix,
         },
         resource_indirect_offsets,
+        resource_handle_programs,
+        resolved_handle_programs,
     ))
 }
 
@@ -716,7 +775,7 @@ pub fn write(
     kinds: &Kinds,
     (sizes, layout): (ComputeSizes, Layout),
     host: &HostProfile,
-) -> Result<(Translation, Vec<u32>), Error> {
+) -> Result<SpirvOutput, Error> {
     let writer = Writer {
         program,
         pointers,
@@ -742,6 +801,7 @@ pub fn write(
         buffers: BTreeMap::new(),
         table: None,
         sizes_of: HashMap::new(),
+        address_words_of: HashMap::new(),
         early: Vec::new(),
         early_at: 0,
         variables: BTreeMap::new(),
@@ -770,6 +830,7 @@ pub fn write(
         unified_pushed: None,
         bindless_row_consts: Vec::new(),
         resource_indirect_offsets: Vec::new(),
+        resource_handle_programs: Vec::new(),
         bindless_samplers: None,
         bindless_sampled_images: BTreeMap::new(),
         bindless_storage_images: BTreeMap::new(),
@@ -924,7 +985,7 @@ impl Writer<'_> {
         variable
     }
 
-    fn module(mut self) -> Result<(Translation, Vec<u32>), Error> {
+    fn module(mut self) -> Result<SpirvOutput, Error> {
         let samples = !self.program.textures.is_empty() || !self.program.images.is_empty();
         if !self.host.bindless_bda && self.is_by_address() && samples {
             let text = "the host's task and mesh programs have no textures";
@@ -1019,6 +1080,22 @@ impl Writer<'_> {
             unstructured_blocks = self.program.blocks.len() as u32;
             self.dispatch()?;
         }
+        // Ensure every storage buffer (and its pointer constant buffer) referenced by a draw-time
+        // handle program is declared, matching `summarize` even if dead-code elimination removed
+        // the shader's own load.
+        let handle_ptrs: Vec<Pointer> = self
+            .program
+            .handle_programs
+            .iter()
+            .flat_map(|hp| hp.storage_refs.iter().copied())
+            .collect();
+        for ptr in handle_ptrs {
+            self.storage_var(ptr, false);
+            if ptr.is_indirect() {
+                self.storage_var(ptr.holder(), false);
+            }
+            self.ensure_constant_bank(ptr.bank, (ptr.offset & !3).saturating_add(8));
+        }
         self.plain(op::FunctionEnd, &[]);
         let early = std::mem::take(&mut self.early);
         self.code.splice(self.early_at..self.early_at, early);
@@ -1099,6 +1176,25 @@ impl Writer<'_> {
         }
         let first_row = self.is_by_address().then(|| self.first_row());
         let uses_cooperative_matrix = self.native_coop_matrix;
+        let mut sorted_ssbos: Vec<Pointer> = self
+            .resources
+            .iter()
+            .zip(&self.resource_indirect_offsets)
+            .filter_map(|(r, &ind)| match *r {
+                Resource::StorageBuffer { bank, offset, .. } => {
+                    Some(Pointer { bank: bank as u8, offset, indirect_offset: ind })
+                }
+                _ => None,
+            })
+            .collect();
+        sorted_ssbos
+            .sort_unstable_by_key(|p| (p.bank, p.offset, p.is_indirect(), p.indirect_offset));
+        let resolved_handle_programs: Vec<Vec<u32>> = self
+            .program
+            .handle_programs
+            .iter()
+            .map(|hp| crate::handles::patch_storage_bindings(hp, &sorted_ssbos))
+            .collect();
         Ok((
             Translation {
                 spirv,
@@ -1117,6 +1213,8 @@ impl Writer<'_> {
                 uses_cooperative_matrix,
             },
             self.resource_indirect_offsets,
+            self.resource_handle_programs,
+            resolved_handle_programs,
         ))
     }
 
@@ -2291,7 +2389,7 @@ impl Writer<'_> {
 
     /// A texture with its sampler, and the types of both and of the image alone.
     fn load_texture(&mut self, number: u16) -> (Id, Id) {
-        let Texture { bank, offset, kind, texel, depth, ms } =
+        let Texture { bank, offset, kind, texel, depth, ms, handle_program } =
             self.program.textures[usize::from(number)];
         let of = self.kind(texel);
         let dimension = match kind {
@@ -2308,7 +2406,7 @@ impl Writer<'_> {
             let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
                 let (bank, offset) = (bank.into(), offset.into());
                 let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
-                let variable = self.bind(0, image, resource);
+                let variable = self.bind_with_meta(0, image, resource, u32::MAX, handle_program);
                 self.textures.insert(number, variable);
                 variable
             });
@@ -2321,7 +2419,7 @@ impl Writer<'_> {
                 self.bindless_texture_slots.get(&number).copied().unwrap_or_else(|| {
                     let (bank, offset) = (bank.into(), offset.into());
                     let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
-                    let row = self.load_draw_row(resource);
+                    let row = self.load_draw_row_with_meta(resource, u32::MAX, handle_program);
                     std::mem::swap(&mut self.code, &mut self.early);
                     let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
                     let samp_slot = self.on_ints(op::CompositeExtract, &[row, 1]);
@@ -2344,7 +2442,7 @@ impl Writer<'_> {
         let variable = self.textures.get(&number).copied().unwrap_or_else(|| {
             let (bank, offset) = (bank.into(), offset.into());
             let resource = Resource::Texture { bank, offset, count: 1, kind, depth, ms };
-            let variable = self.bind(0, sampled, resource);
+            let variable = self.bind_with_meta(0, sampled, resource, u32::MAX, handle_program);
             self.textures.insert(number, variable);
             variable
         });
@@ -2533,7 +2631,8 @@ impl Writer<'_> {
 
     /// An image, the type of its components, and the place that the first arguments give.
     fn image(&mut self, number: u16, x: &[Id], is_read: bool) -> (Id, Id, Id) {
-        let Texture { bank, offset, kind, texel, .. } = self.program.images[usize::from(number)];
+        let Texture { bank, offset, kind, texel, handle_program, .. } =
+            self.program.images[usize::from(number)];
         let of = self.kind(texel);
         let (axes, is_array) = kind.axes();
         let dimension = match kind {
@@ -2568,7 +2667,7 @@ impl Writer<'_> {
             let img_slot = self.bindless_image_slots.get(&number).copied().unwrap_or_else(|| {
                 let (bank, offset) = (bank.into(), offset.into());
                 let resource = Resource::Image { bank, offset, count: 1, kind, written };
-                let row = self.load_draw_row(resource);
+                let row = self.load_draw_row_with_meta(resource, u32::MAX, handle_program);
                 std::mem::swap(&mut self.code, &mut self.early);
                 let img_slot = self.on_ints(op::CompositeExtract, &[row, 0]);
                 std::mem::swap(&mut self.code, &mut self.early);
@@ -2584,7 +2683,7 @@ impl Writer<'_> {
             self.images.get(&number).copied().unwrap_or_else(|| {
                 let (bank, offset) = (bank.into(), offset.into());
                 let resource = Resource::Image { bank, offset, count: 1, kind, written };
-                let variable = self.bind(0, image, resource);
+                let variable = self.bind_with_meta(0, image, resource, u32::MAX, handle_program);
                 self.images.insert(number, variable);
                 variable
             })
@@ -3035,9 +3134,14 @@ impl Writer<'_> {
     fn patch_bindless_rows(&mut self) {
         debug_assert_eq!(self.bindless_row_consts.len(), self.resources.len());
         debug_assert_eq!(self.resource_indirect_offsets.len(), self.resources.len());
+        debug_assert_eq!(self.resource_handle_programs.len(), self.resources.len());
         let mut order: Vec<usize> = (0..self.resources.len()).collect();
         order.sort_unstable_by_key(|&idx| {
-            resource_sort_key(&self.resources[idx], self.resource_indirect_offsets[idx])
+            resource_sort_key(
+                &self.resources[idx],
+                self.resource_indirect_offsets[idx],
+                self.resource_handle_programs[idx],
+            )
         });
         let mut row = self.host.bindless_first_row;
         for idx in order {
@@ -3088,11 +3192,12 @@ impl Writer<'_> {
     }
 
     /// Loads one 16-byte `uvec4` row from the draw table in `self.early` and registers `resource`.
-    fn load_draw_row(&mut self, resource: Resource) -> Id {
-        self.load_draw_row_with_indirect(resource, u32::MAX)
-    }
-
-    fn load_draw_row_with_indirect(&mut self, resource: Resource, indirect_offset: u32) -> Id {
+    fn load_draw_row_with_meta(
+        &mut self,
+        resource: Resource,
+        indirect_offset: u32,
+        handle_program: u32,
+    ) -> Id {
         const ALIGNED: u32 = 2;
         std::mem::swap(&mut self.code, &mut self.early);
         let int = self.int();
@@ -3109,22 +3214,32 @@ impl Writer<'_> {
         let row = self.emit(op::Load, four, &[row, ALIGNED, 16]);
         self.resources.push(resource);
         self.resource_indirect_offsets.push(indirect_offset);
+        self.resource_handle_programs.push(handle_program);
         std::mem::swap(&mut self.code, &mut self.early);
         row
     }
 
     /// Where the next resource's address is, read before the program's first block: a pointer to `kind`.
-    fn find(&mut self, kind: Id, resource: Resource, indirect_offset: u32) -> Id {
-        let row = self.load_draw_row_with_indirect(resource, indirect_offset);
+    fn find(
+        &mut self,
+        kind: Id,
+        resource: Resource,
+        indirect_offset: u32,
+        handle_program: u32,
+    ) -> Id {
+        let row = self.load_draw_row_with_meta(resource, indirect_offset, handle_program);
         std::mem::swap(&mut self.code, &mut self.early);
         let int = self.int();
         let pair = self.global(op::TypeVector, &[int, 2]);
+        let addr_lo = self.on_ints(op::CompositeExtract, &[row, 0]);
+        let addr_hi = self.on_ints(op::CompositeExtract, &[row, 1]);
         let address = self.emit(op::VectorShuffle, pair, &[row, row, 0, 1]);
         let kind = self.pointer(BY_ADDRESS, kind);
         let address = self.emit(op::Bitcast, kind, &[address]);
         let (bytes, two) = (self.on_ints(op::CompositeExtract, &[row, 2]), self.number(2));
         let words = self.on_ints(op::ShiftRightLogical, &[bytes, two]);
         self.sizes_of.insert(address, words);
+        self.address_words_of.insert(address, [addr_lo, addr_hi]);
         std::mem::swap(&mut self.code, &mut self.early);
         address
     }
@@ -3138,18 +3253,19 @@ impl Writer<'_> {
 
     /// A variable for the next resource, with its descriptor set and binding.
     fn bind(&mut self, class: u32, kind: Id, resource: Resource) -> Id {
-        self.bind_with_indirect(class, kind, resource, u32::MAX)
+        self.bind_with_meta(class, kind, resource, u32::MAX, u32::MAX)
     }
 
-    fn bind_with_indirect(
+    fn bind_with_meta(
         &mut self,
         class: u32,
         kind: Id,
         resource: Resource,
         indirect_offset: u32,
+        handle_program: u32,
     ) -> Id {
         if self.is_by_address() {
-            return self.find(kind, resource, indirect_offset);
+            return self.find(kind, resource, indirect_offset, handle_program);
         }
         let kind = self.pointer(class, kind);
         let variable = self.id();
@@ -3159,6 +3275,7 @@ impl Writer<'_> {
         put(&mut self.decorations, op::Decorate, &[variable, 33, binding]);
         self.resources.push(resource);
         self.resource_indirect_offsets.push(indirect_offset);
+        self.resource_handle_programs.push(handle_program);
         self.others.push(variable);
         variable
     }
@@ -3203,15 +3320,8 @@ impl Writer<'_> {
         block
     }
 
-    /// A word of a constant buffer, by its row of four words and its place there. `known` is the offset, where it is a number.
-    /// `most` is as large as the offset can be.
-    fn load_constant(
-        &mut self,
-        bank: u8,
-        row: Id,
-        word: Id,
-        (known, most): (Option<u32>, u32),
-    ) -> Id {
+    /// Ensures constant buffer `bank` is bound and tracks at least `end` bytes used.
+    fn ensure_constant_bank(&mut self, bank: u8, end: u32) -> Id {
         const WHOLE: u32 = 0x1_0000;
         let int = self.int();
         let vector = self.global(op::TypeVector, &[int, 4]);
@@ -3229,7 +3339,6 @@ impl Writer<'_> {
             self.banks.insert(bank, variable);
             variable
         };
-        let end = known.map_or(WHOLE, |offset| (offset & !3).saturating_add(4));
         for resource in &mut self.resources {
             if let Resource::ConstantBuffer { bank: of, size } = resource
                 && *of == u32::from(bank)
@@ -3237,6 +3346,22 @@ impl Writer<'_> {
                 *size = (*size).max(end.min(WHOLE));
             }
         }
+        variable
+    }
+
+    /// A word of a constant buffer, by its row of four words and its place there. `known` is the offset, where it is a number.
+    /// `most` is as large as the offset can be.
+    fn load_constant(
+        &mut self,
+        bank: u8,
+        row: Id,
+        word: Id,
+        (known, most): (Option<u32>, u32),
+    ) -> Id {
+        const WHOLE: u32 = 0x1_0000;
+        let int = self.int();
+        let end = known.map_or(WHOLE, |offset| (offset & !3).saturating_add(4));
+        let variable = self.ensure_constant_bank(bank, end);
         let class = if self.is_by_address() { BY_ADDRESS } else { UNIFORM };
         let kind = self.pointer(class, int);
         let zero = self.number(0);
@@ -3287,7 +3412,7 @@ impl Writer<'_> {
                 written: false,
             };
             let variable =
-                self.bind_with_indirect(STORAGE, block, resource, pointer.indirect_offset);
+                self.bind_with_meta(STORAGE, block, resource, pointer.indirect_offset, u32::MAX);
             self.buffers.insert(pointer, variable);
             variable
         };
@@ -3458,7 +3583,12 @@ impl Writer<'_> {
         }
     }
 
-    /// Runs `body` against the first matching storage buffer in `routes` (multi-pointer `Select`/`Phi`).
+    /// Runs `body` against the first matching storage buffer in `routes` (multi-pointer `Select`/`Phi`
+    /// or dynamically-indexed pointer tables).
+    ///
+    /// In `PhysicalStorageBuffer` (BDA) mode, selects the matching buffer address and offset with
+    /// flat `OpSelect` instructions and emits a single guarded access (avoiding deeply nested
+    /// `SelectionMerge` chains that stall/hang NVIDIA's SPIR-V compiler).
     fn route_global(
         &mut self,
         routes: &[Pointer],
@@ -3469,6 +3599,46 @@ impl Writer<'_> {
         mut body: impl FnMut(&mut Self, [Id; 3]) -> Id,
     ) -> Id {
         let (int, zero) = (self.int(), self.number(0));
+        if self.is_by_address() {
+            let truth = self.truth();
+            let mut hit_any = self.global(op::ConstantFalse, &[truth]);
+            let mut best_lo = zero;
+            let mut best_hi = zero;
+            let mut best_word = zero;
+            let mut best_byte = zero;
+            for &pointer in routes {
+                let ([buffer, word, byte], high_ok) =
+                    self.part_for(pointer, address[0], address[1], written);
+                let in_bounds = self.buffer_in_bounds(buffer, word, high_ok, true);
+                let not_hit = self.on_truths(op::LogicalNot, &[hit_any]);
+                let take = self.on_truths(op::LogicalAnd, &[not_hit, in_bounds]);
+                let [buf_lo, buf_hi] = self.address_words_of[&buffer];
+                best_lo = self.on_ints(op::Select, &[take, buf_lo, best_lo]);
+                best_hi = self.on_ints(op::Select, &[take, buf_hi, best_hi]);
+                best_word = self.on_ints(op::Select, &[take, word, best_word]);
+                best_byte = self.on_ints(op::Select, &[take, byte, best_byte]);
+                hit_any = self.on_truths(op::LogicalOr, &[hit_any, in_bounds]);
+            }
+            let run_when = self.on_truths(op::LogicalAnd, &[when, hit_any]);
+            let (before, then, merge) = (self.label, self.id(), self.id());
+            self.plain(op::SelectionMerge, &[merge, 0]);
+            self.plain(op::BranchConditional, &[run_when, then, merge]);
+            self.start(then);
+            let pair = self.global(op::TypeVector, &[int, 2]);
+            let addr_pair = self.emit(op::CompositeConstruct, pair, &[best_lo, best_hi]);
+            let block = self.buffer_type(int, op::TypeRuntimeArray, 4, &[]);
+            let ptr_ty = self.pointer(BY_ADDRESS, block);
+            let chosen = self.emit(op::Bitcast, ptr_ty, &[addr_pair]);
+            let result = body(self, [chosen, best_word, best_byte]);
+            let end = self.label;
+            self.branch(merge);
+            self.start(merge);
+            return if has_result {
+                self.emit(op::Phi, int, &[zero, before, result, end])
+            } else {
+                0
+            };
+        }
         let (before, then, merge) = (self.label, self.id(), self.id());
         self.plain(op::SelectionMerge, &[merge, 0]);
         self.plain(op::BranchConditional, &[when, then, merge]);

@@ -80,12 +80,18 @@ fn unpack_ptp_offsets(packed0: u32, packed1: u32) -> [[i8; 2]; 4] {
 
 /// Returns whether `guard` implies `cond == want`.
 fn guard_implies(program: &crate::ir::Program, guard: Value, cond: Value, want: bool) -> bool {
-    if want && guard == cond {
-        return true;
-    }
-    if !want
-        && ((program.op(guard) == Op::Not && program.arguments(guard)[0] == cond)
-            || (program.op(cond) == Op::Not && program.arguments(cond)[0] == guard))
+    if want {
+        if guard == cond {
+            return true;
+        }
+        if program.op(guard) == Op::Invert
+            && program.op(cond) == Op::Invert
+            && program.arguments(guard)[0] == program.arguments(cond)[0]
+        {
+            return true;
+        }
+    } else if (program.op(guard) == Op::Invert && program.arguments(guard)[0] == cond)
+        || (program.op(cond) == Op::Invert && program.arguments(cond)[0] == guard)
     {
         return true;
     }
@@ -100,7 +106,7 @@ fn guard_implies(program: &crate::ir::Program, guard: Value, cond: Value, want: 
 /// Unwraps predicated `Op::Select` values whose condition is implied by the instruction's `guard`.
 fn resolve_under_guard(program: &crate::ir::Program, mut value: Value, guard: Value) -> Value {
     for _ in 0..16 {
-        if program.op(value) == Op::Select {
+        if matches!(program.op(value), Op::Select | Op::SelectBool) {
             let args = program.arguments(value);
             if guard_implies(program, guard, args[0], true) {
                 value = args[1];
@@ -711,6 +717,7 @@ impl Lift {
                 texel: if depth { TexelKind::Float } else { TexelKind::Uint },
                 depth,
                 ms,
+                handle_program: u32::MAX,
             };
             let slot = self.program.textures.len() as u16;
             self.program.textures.push(placeholder);
@@ -766,6 +773,7 @@ impl Lift {
                 texel: TexelKind::Uint,
                 depth: false,
                 ms: false,
+                handle_program: u32::MAX,
             };
             let slot = self.program.images.len() as u16;
             self.program.images.push(placeholder);
@@ -798,7 +806,7 @@ impl Lift {
                 "the shader reads a texture at {at:#x}, and c[{bank:#x}][{offset:#x}] has none"
             )));
         };
-        Ok(Texture { bank, offset, kind, texel, depth: false, ms: false })
+        Ok(Texture { bank, offset, kind, texel, depth: false, ms: false, handle_program: u32::MAX })
     }
 
     /// Runs phi collapse and constant folding, then resolves any deferred texture/image handles
@@ -839,16 +847,43 @@ impl Lift {
             let guard = tracked[cursor + 1];
             cursor += 2;
             let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle, guard) else {
-                return Err(Error::Other(format!(
-                    "the handle of {} at {:#x} does not come straight from a constant buffer",
-                    item.instruction, item.offset
-                )));
+                let Some(kind) = item.inst_kind else {
+                    return Err(Error::Other(format!(
+                        "the handle of {} at {:#x} does not come straight from a constant buffer",
+                        item.instruction, item.offset
+                    )));
+                };
+                self.program.textures[usize::from(item.slot)] = Texture {
+                    bank: 0,
+                    offset: 0,
+                    kind,
+                    texel: TexelKind::Float,
+                    depth: item.depth,
+                    ms: item.ms,
+                    handle_program: u32::MAX,
+                };
+                self.program.deferred_handles.push(crate::ir::DeferredHandle {
+                    is_image: false,
+                    slot: item.slot,
+                    handle,
+                    guard,
+                    offset: item.offset,
+                    label: item.instruction.to_string(),
+                });
+                continue;
             };
             let resolved = self.lookup_texture(item.offset, bank, cbuf_offset, environment)?;
             let kind = resolved_texture_kind(item.inst_kind, resolved.kind, item.is_texel);
             let texel = if item.depth { TexelKind::Float } else { resolved.texel };
-            let final_tex =
-                Texture { bank, offset: cbuf_offset, kind, texel, depth: item.depth, ms: item.ms };
+            let final_tex = Texture {
+                bank,
+                offset: cbuf_offset,
+                kind,
+                texel,
+                depth: item.depth,
+                ms: item.ms,
+                handle_program: u32::MAX,
+            };
             for (val, component) in item.query_components {
                 let place = query_place(kind, component)
                     .ok_or_else(|| unsupported(item.offset, &item.instruction))?;
@@ -874,10 +909,24 @@ impl Lift {
             let guard = tracked[cursor + 1];
             cursor += 2;
             let Some((bank, cbuf_offset)) = trace_cbuf_handle(&self.program, handle, guard) else {
-                return Err(Error::Other(format!(
-                    "the handle of {} at {:#x} does not come straight from a constant buffer",
-                    item.instruction, item.offset
-                )));
+                self.program.images[usize::from(item.slot)] = Texture {
+                    bank: 0,
+                    offset: 0,
+                    kind: item.inst_kind,
+                    texel: TexelKind::Uint,
+                    depth: false,
+                    ms: false,
+                    handle_program: u32::MAX,
+                };
+                self.program.deferred_handles.push(crate::ir::DeferredHandle {
+                    is_image: true,
+                    slot: item.slot,
+                    handle,
+                    guard,
+                    offset: item.offset,
+                    label: item.instruction.to_string(),
+                });
+                continue;
             };
             let resolved = self.lookup_texture(item.offset, bank, cbuf_offset, environment)?;
             if item.for_atomic && resolved.texel == TexelKind::Float {
@@ -890,6 +939,7 @@ impl Lift {
                 texel: resolved.texel,
                 depth: false,
                 ms: false,
+                handle_program: u32::MAX,
             };
             let earlier = self.program.images[..usize::from(item.slot)]
                 .iter()

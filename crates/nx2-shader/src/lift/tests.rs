@@ -1119,3 +1119,225 @@ fn predicated_tld4_ptp_indexed_ipa_and_indirect_ssbo_validate() {
         assert_eq!(sum_ssbos, vec![(0, 0x60, u32::MAX, false), (0, 0x60, 0x8, true)]);
     }
 }
+
+#[test]
+fn handle_programs_and_dynamic_pointer_tables() {
+    struct Env {
+        header: [u32; 32],
+        code: Vec<u128>,
+    }
+    impl Env {
+        fn new(asm: &str, header18: u32) -> Self {
+            let mut header = [0; 32];
+            header[18] = header18;
+            let code = asm
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| assemble(line).unwrap_or_else(|e| panic!("{line}: {e}")).bits())
+                .collect();
+            Self { header, code }
+        }
+    }
+    impl Environment for Env {
+        fn header(&self) -> &[u32; 32] {
+            &self.header
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, _: u32, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
+            Some((TextureKind::D2, TexelKind::Float))
+        }
+        fn is_pointer(&mut self, bank: u32, offset: u32) -> bool {
+            (bank == 2 && offset == 0x10)
+                || (bank == 4 && matches!(offset, 0xe0 | 0xf0 | 0x100))
+                || (bank == 0 && offset == 0x10)
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [64, 1, 1], shared: 0, local: 0 }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            [0; 3]
+        }
+    }
+
+    // 1. Handle program compiled from an SSBO-loaded texture handle (LDG -> R2UR -> TEX.SCR).
+    let hp_asm = "
+        ULDC.B64 UR8, c[0x2][0x10]
+        LDG.A64.UR64.B32 R4, PT, RZ, UR8, 0x20, PT
+        R2UR UR4, PT, R4
+        MOV R6, 0x3f000000, lanes=0xf
+        MOV R7, 0x3f000000, lanes=0xf
+        TEX.SCR.2D.LZ R0, R2, PT, R6, RZ, UR4, mask=0xf
+        EXIT PT
+    ";
+    let mut env = Env::new(hp_asm, 0xf);
+    for (name, host) in [
+        ("hp_ssbo_std", HostProfile { storage_alignment: 16, ..HostProfile::default() }),
+        (
+            "hp_ssbo_bda",
+            HostProfile { bindless_bda: true, storage_alignment: 16, ..HostProfile::default() },
+        ),
+    ] {
+        let prep = crate::prepare(Stage::Fragment, &mut env, &host).unwrap();
+        let sum = prep.summary_detailed(&mut env, &host).unwrap();
+        let em = prep.emit_detailed(0, &mut env, &host).unwrap();
+        assert_eq!(sum.handle_programs.len(), 1);
+        assert_eq!(sum.handle_programs, em.handle_programs);
+        assert_eq!(sum.translation.resources.len(), em.translation.resources.len());
+        assert!(sum.resource_handle_programs.contains(&0));
+        validate_spirv(name, &em.translation.spirv);
+    }
+
+    // 2. Dynamic c[4][0xe0 + idx * 16] pointer table routed via branchless BDA OpSelect / std if-else.
+    let dyn_asm = "
+        S2R R0, 0x0
+        ULDC.B32 UR5, c[0x0][0x20]
+        USHF.L.U32 UR4, UR5, 0x4, URZ
+        ULDC.B64 UR6, UR4, c[0x4][0xe0]
+        LDG.A64.UR64.B32 R2, PT, RZ, UR6, 0x0, PT
+        STG.UR64.B32 RZ, UR6, 0x4, R2
+        EXIT PT
+    ";
+    let mut env = Env::new(dyn_asm, 0);
+    for (name, host) in [
+        ("dyn_ptr_table_std", HostProfile { storage_alignment: 16, ..HostProfile::default() }),
+        (
+            "dyn_ptr_table_bda",
+            HostProfile { bindless_bda: true, storage_alignment: 16, ..HostProfile::default() },
+        ),
+    ] {
+        let prep = crate::prepare(Stage::Compute, &mut env, &host).unwrap();
+        let sum = prep.summary_detailed(&mut env, &host).unwrap();
+        let em = prep.emit_detailed(0, &mut env, &host).unwrap();
+        let ssbo_offsets: Vec<_> = sum
+            .translation
+            .resources
+            .iter()
+            .filter_map(|r| match *r {
+                Resource::StorageBuffer { bank: 4, offset, .. } => Some(offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ssbo_offsets, vec![0xe0, 0xf0, 0x100]);
+        assert_eq!(sum.translation.resources.len(), em.translation.resources.len());
+        validate_spirv(name, &em.translation.spirv);
+    }
+
+    // 3. Separate @!P1 instructions with non-deduplicated Op::Invert guards on TLD4.SCR.2D.PTP.R.
+    let inv_guard_asm = "
+        ISETP.U32.AND.NE P1, PT, R0, RZ, PT, PT
+        @!P1 IMAD.U32 R16, PT, RZ, RZ, 0xfffeffff, !PT
+        MOV R8, 0x1, lanes=0xf
+        @!P1 IMAD.U32 R17, PT, RZ, RZ, 0xfffcfffd, !PT
+        @!P1 TLD4.SCR.2D.PTP.R R24, R14, PT, R6, R16, c[0x0][0x1f0], mask=0xf
+        ULDC.B64 UR4, c[0x0][0x10]
+        STG.UR64.B32 RZ, UR4, 0x0, R24
+        EXIT PT
+    ";
+    let mut env = Env::new(inv_guard_asm, 0);
+    for (name, host) in [
+        ("tld4_ptp_inv_guard_std", HostProfile::default()),
+        ("tld4_ptp_inv_guard_bda", HostProfile { bindless_bda: true, ..HostProfile::default() }),
+    ] {
+        let tr = translate(Stage::Compute, 0, &mut env, &host).unwrap();
+        validate_spirv(name, &tr.spirv);
+    }
+
+    // 4. F2IP.U8 (packed float-to-u8 with RN and TRUNC rounding, clamping, NaN -> 0, single/pair).
+    let f2ip_bits: [u128; 3] = [
+        0x000f_c400_0000_04ff_0000_0027_2829_7243,
+        0x000f_e400_0000_c4ff_0000_0009_ff09_7243,
+        0x000f_e200_0000_c4ff_0000_0016_ffdf_7243,
+    ];
+    for bits in f2ip_bits {
+        let inst = crate::isa::decode(bits).unwrap();
+        assert_eq!(inst.op(), crate::isa::Op::F2ip);
+    }
+    let f2ip_asm = "
+        ULDC.B64 UR4, c[0x0][0x10]
+        LDG.A64.UR64.B32 R10, PT, RZ, UR4, 0x0, PT
+        LDG.A64.UR64.B32 R11, PT, RZ, UR4, 0x4, PT
+        F2IP.U8 R12, R10, R11, RZ
+        F2IP.U8.RZ R13, RZ, R10, RZ
+        STG.UR64.B32 RZ, UR4, 0x8, R12
+        STG.UR64.B32 RZ, UR4, 0xc, R13
+        EXIT PT
+    ";
+    let mut env = Env::new(f2ip_asm, 0);
+    for (name, host) in [
+        ("f2ip_u8_std", HostProfile::default()),
+        ("f2ip_u8_bda", HostProfile { bindless_bda: true, ..HostProfile::default() }),
+    ] {
+        let tr = translate(Stage::Compute, 0, &mut env, &host).unwrap();
+        validate_spirv(name, &tr.spirv);
+    }
+
+    // Evaluate F2IP.U8 semantics on normal, negative, overflow, and NaN inputs.
+    struct F2ipMem {
+        code: Vec<u128>,
+        words: [u32; 4],
+    }
+    impl Environment for F2ipMem {
+        fn header(&self) -> &[u32; 32] {
+            &[0; 32]
+        }
+        fn instruction(&mut self, offset: u32) -> Option<u128> {
+            self.code.get(offset as usize / 16).copied()
+        }
+        fn constant(&mut self, _: u32, offset: u32) -> Option<u32> {
+            Some(if offset == 0x10 { 0x1000 } else { 0 })
+        }
+        fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
+            None
+        }
+        fn is_pointer(&mut self, _: u32, offset: u32) -> bool {
+            offset == 0x10
+        }
+        fn compute(&self) -> ComputeSizes {
+            ComputeSizes { workgroup: [1, 1, 1], shared: 0, local: 0 }
+        }
+        fn mesh(&self) -> [u32; 3] {
+            [0; 3]
+        }
+    }
+    impl Memory for F2ipMem {
+        fn constant(&mut self, bank: u8, offset: u32) -> u32 {
+            Environment::constant(self, bank.into(), offset).unwrap()
+        }
+        fn load(&mut self, address: u64, _: u8) -> Option<u32> {
+            let idx = ((address - 0x1000) / 4) as usize;
+            self.words.get(idx).copied()
+        }
+        fn store(&mut self, address: u64, _: u8, value: u32) -> bool {
+            let idx = ((address - 0x1000) / 4) as usize;
+            if let Some(slot) = self.words.get_mut(idx) {
+                *slot = value;
+                return true;
+            }
+            false
+        }
+    }
+    let f2ip_code: Vec<u128> = f2ip_asm
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| assemble(line).unwrap_or_else(|e| panic!("{line}: {e}")).bits())
+        .collect();
+    for (a, b, exp_pair, exp_trunc) in [
+        (100.6_f32, 200.4_f32, (101 << 8) | 200, 100),
+        (-5.0_f32, 300.0_f32, 255, 0),
+        (f32::NAN, 12.5_f32, 12, 0),
+        (255.9_f32, f32::NAN, 255 << 8, 255),
+    ] {
+        let mut mem = F2ipMem { code: f2ip_code.clone(), words: [a.to_bits(), b.to_bits(), 0, 0] };
+        let program = lift(Stage::Compute, &mut mem, true).unwrap();
+        run(&program, &[Place::default()], &mut mem, &mut Words::new(), 1000).unwrap();
+        assert_eq!(mem.words[2], exp_pair, "F2IP.U8({a}, {b})");
+        assert_eq!(mem.words[3], exp_trunc, "F2IP.U8.RZ({a})");
+    }
+}

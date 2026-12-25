@@ -10,7 +10,7 @@
 //! What the pipelines read and nx2-shader does not give:
 //! - Tessellation and geometry programs are refused by it.
 //! - `Info`: `interpolation` and the system values come from the program's header. `loads_indexed_attributes`,
-//!   `position_on_far_plane`, `binds_unmapped_pointer_word`, `handle_programs`, secondary handles, `indirect_offset`,
+//!   `position_on_far_plane`, `binds_unmapped_pointer_word`, secondary handles,
 //!   `is_bindless_cbuf`, `write_extent`, `is_multisample`, `demoted_conditional_barrier`, `orders_warp_shared_memory` and
 //!   the coherent flags keep their defaults. An image always counts as read.
 //! - `RuntimeInfo`: see [`unsupported_runtime_info`], which says so in the log when a pipeline needs one of them.
@@ -70,6 +70,7 @@ pub struct Body {
     constants: BTreeMap<(u32, u32), Option<u32>>,
     textures: BTreeMap<u32, Option<(TextureKind, TexelKind)>>,
     pointers: BTreeMap<(u32, u32), bool>,
+    indirect_pointers: BTreeMap<(u32, u32, u32), bool>,
     null_pointers: BTreeMap<(u32, u32), bool>,
     compute: ComputeSizes,
     mesh: [u32; 3],
@@ -93,6 +94,7 @@ impl Program {
             + body.constants.len() * size_of::<((u32, u32), Option<u32>)>()
             + body.textures.len() * size_of::<(u32, Option<(TextureKind, TexelKind)>)>()
             + body.pointers.len() * size_of::<((u32, u32), bool)>()
+            + body.indirect_pointers.len() * size_of::<((u32, u32, u32), bool)>()
             + body.null_pointers.len() * size_of::<((u32, u32), bool)>();
         (size_of::<Body>() + bytes * 2) as u64
     }
@@ -293,6 +295,16 @@ impl nx2_shader::Environment for Recording<'_> {
         answer
     }
 
+    fn is_indirect_pointer(&mut self, bank: u32, offset: u32, indirect: u32) -> bool {
+        if let Some(answer) = self.body.indirect_pointers.get(&(bank, offset, indirect)) {
+            return *answer;
+        }
+        let read = self.env.is_cbuf_indirect_storage_buffer_pointer(bank, offset, indirect);
+        let answer = self.keep(read).unwrap_or(false);
+        self.body.indirect_pointers.insert((bank, offset, indirect), answer);
+        answer
+    }
+
     fn is_null_pointer(&mut self, bank: u32, offset: u32) -> bool {
         if let Some(answer) = self.body.null_pointers.get(&(bank, offset)) {
             return *answer;
@@ -374,6 +386,11 @@ impl nx2_shader::Environment for Replaying<'_> {
         let body = self.body;
         let what = || format!("pointer c[{bank}][{offset:#x}]");
         self.recorded(body.pointers.get(&(bank, offset)), what).unwrap_or(false)
+    }
+    fn is_indirect_pointer(&mut self, bank: u32, offset: u32, indirect: u32) -> bool {
+        let body = self.body;
+        let what = || format!("indirect pointer c[{bank}][{offset:#x}]+{indirect:#x}");
+        self.recorded(body.indirect_pointers.get(&(bank, offset, indirect)), what).unwrap_or(false)
     }
     fn is_null_pointer(&mut self, bank: u32, offset: u32) -> bool {
         let body = self.body;
@@ -603,6 +620,8 @@ fn gather_info_from_header(sph: &ProgramHeader, stage: Stage, info: &mut Info) {
 fn collect_descriptors(
     resources: &[Resource],
     indirect_offsets: &[u32],
+    resource_handle_programs: &[u32],
+    handle_programs: &[Vec<u32>],
     body: &Body,
     info: &mut Info,
 ) -> ShaderResult<Vec<(DescriptorKind, usize)>> {
@@ -612,41 +631,45 @@ fn collect_descriptors(
         let texture = handle.and_then(|handle| body.textures.get(&handle).copied().flatten());
         texture.is_some_and(|(_, texels)| texels != TexelKind::Float)
     };
+    info.handle_programs = handle_programs.to_vec();
     let mut banks: Vec<(u32, u32)> = Vec::new();
     let mut ssbos: Vec<(u32, u32, u32, bool)> = Vec::new();
-    let mut tex_bufs: Vec<(u32, u32, u32)> = Vec::new();
-    let mut textures: Vec<(u32, u32, TextureKind, bool, bool, u32)> = Vec::new();
-    let mut img_bufs: Vec<(u32, u32, u32, bool)> = Vec::new();
-    let mut images: Vec<(u32, u32, TextureKind, u32, bool)> = Vec::new();
+    let mut tex_bufs: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut textures: Vec<(u32, u32, u32, TextureKind, bool, bool, u32)> = Vec::new();
+    let mut img_bufs: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+    let mut images: Vec<(u32, u32, u32, TextureKind, u32, bool)> = Vec::new();
     for (idx, &resource) in resources.iter().enumerate() {
         let ind = indirect_offsets.get(idx).copied().unwrap_or(u32::MAX);
+        let hp = resource_handle_programs.get(idx).copied().unwrap_or(u32::MAX);
         match resource {
             Resource::ConstantBuffer { bank, size } => banks.push((bank, size)),
             Resource::StorageBuffer { bank, offset, written } => {
                 ssbos.push((bank, offset, ind, written))
             }
             Resource::Texture { bank, offset, count, kind: TextureKind::Buffer, .. } => {
-                tex_bufs.push((bank, offset, count))
+                tex_bufs.push((bank, offset, hp, count))
             }
             Resource::Texture { bank, offset, count, kind, depth, ms } => {
-                textures.push((bank, offset, kind, depth, ms, count))
+                textures.push((bank, offset, hp, kind, depth, ms, count))
             }
             Resource::Image { bank, offset, count, kind: TextureKind::Buffer, written } => {
-                img_bufs.push((bank, offset, count, written))
+                img_bufs.push((bank, offset, hp, count, written))
             }
             Resource::Image { bank, offset, count, kind, written } => {
-                images.push((bank, offset, kind, count, written))
+                images.push((bank, offset, hp, kind, count, written))
             }
         }
     }
     banks.sort_unstable();
     ssbos.sort_unstable_by_key(|&(bank, offset, ind, _)| (bank, offset, ind != u32::MAX, ind));
-    tex_bufs.sort_unstable_by_key(|&(bank, offset, _)| (bank, offset));
-    textures.sort_unstable_by_key(|&(bank, offset, kind, depth, ms, _)| {
-        (bank, offset, kind, depth, ms)
+    tex_bufs.sort_unstable_by_key(|&(bank, offset, hp, _)| (bank, offset, hp != u32::MAX, hp));
+    textures.sort_unstable_by_key(|&(bank, offset, hp, kind, depth, ms, _)| {
+        (bank, offset, hp != u32::MAX, hp, kind, depth, ms)
     });
-    img_bufs.sort_unstable_by_key(|&(bank, offset, _, _)| (bank, offset));
-    images.sort_unstable_by_key(|&(bank, offset, kind, _, _)| (bank, offset, kind));
+    img_bufs.sort_unstable_by_key(|&(bank, offset, hp, _, _)| (bank, offset, hp != u32::MAX, hp));
+    images.sort_unstable_by_key(|&(bank, offset, hp, kind, _, _)| {
+        (bank, offset, hp != u32::MAX, hp, kind)
+    });
 
     for &(bank, size) in &banks {
         if bank as usize >= Info::MAX_CBUFS {
@@ -672,49 +695,53 @@ fn collect_descriptors(
             ..StorageBufferDescriptor::default()
         });
     }
-    for &(bank, offset, count) in &tex_bufs {
+    for &(bank, offset, hp, count) in &tex_bufs {
         info.texture_buffer_descriptors.push(TextureBufferDescriptor {
             cbuf_index: bank,
             cbuf_offset: offset,
+            handle_program: hp,
             count,
             size_shift: DESCRIPTOR_SIZE_SHIFT,
             ..TextureBufferDescriptor::default()
         });
     }
-    for &(bank, offset, kind, depth, ms, count) in &textures {
+    for &(bank, offset, hp, kind, depth, ms, count) in &textures {
         info.texture_descriptors.push(TextureDescriptor {
             type_: texture_type(kind),
             is_depth: depth,
             is_multisample: ms,
-            is_integer: !depth && texels(bank, offset),
+            is_integer: !depth && hp == u32::MAX && texels(bank, offset),
             cbuf_index: bank,
             cbuf_offset: offset,
+            handle_program: hp,
             count,
             size_shift: DESCRIPTOR_SIZE_SHIFT,
             is_descriptor_array: count > 1,
             ..TextureDescriptor::default()
         });
     }
-    for &(bank, offset, count, written) in &img_bufs {
+    for &(bank, offset, hp, count, written) in &img_bufs {
         info.image_buffer_descriptors.push(ImageBufferDescriptor {
             is_written: written,
             is_read: true,
-            is_integer: texels(bank, offset),
+            is_integer: hp != u32::MAX || texels(bank, offset),
             cbuf_index: bank,
             cbuf_offset: offset,
+            handle_program: hp,
             count,
             size_shift: DESCRIPTOR_SIZE_SHIFT,
             ..ImageBufferDescriptor::default()
         });
     }
-    for &(bank, offset, kind, count, written) in &images {
+    for &(bank, offset, hp, kind, count, written) in &images {
         info.image_descriptors.push(ImageDescriptor {
             type_: texture_type(kind),
             is_written: written,
             is_read: true,
-            is_integer: texels(bank, offset),
+            is_integer: hp != u32::MAX || texels(bank, offset),
             cbuf_index: bank,
             cbuf_offset: offset,
+            handle_program: hp,
             count,
             size_shift: DESCRIPTOR_SIZE_SHIFT,
             ..ImageDescriptor::default()
@@ -724,6 +751,7 @@ fn collect_descriptors(
     let mut places = Vec::with_capacity(resources.len());
     for (idx, &resource) in resources.iter().enumerate() {
         let ind = indirect_offsets.get(idx).copied().unwrap_or(u32::MAX);
+        let hp = resource_handle_programs.get(idx).copied().unwrap_or(u32::MAX);
         places.push(match resource {
             Resource::ConstantBuffer { bank, .. } => {
                 let index = banks.iter().position(|&(other, _)| other == bank);
@@ -734,22 +762,25 @@ fn collect_descriptors(
                 (DescriptorKind::StorageBuffer, index.expect("an ssbo of the list"))
             }
             Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
-                let index = tex_bufs.iter().position(|&(b, o, _)| (b, o) == (bank, offset));
+                let index =
+                    tex_bufs.iter().position(|&(b, o, h, _)| (b, o, h) == (bank, offset, hp));
                 (DescriptorKind::TextureBuffer, index.expect("a texel buffer of the list"))
             }
             Resource::Texture { bank, offset, kind, depth, ms, .. } => {
-                let index = textures.iter().position(|&(b, o, k, d, m, _)| {
-                    (b, o, k, d, m) == (bank, offset, kind, depth, ms)
+                let index = textures.iter().position(|&(b, o, h, k, d, m, _)| {
+                    (b, o, h, k, d, m) == (bank, offset, hp, kind, depth, ms)
                 });
                 (DescriptorKind::Texture, index.expect("a texture of the list"))
             }
             Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => {
-                let index = img_bufs.iter().position(|&(b, o, _, _)| (b, o) == (bank, offset));
+                let index =
+                    img_bufs.iter().position(|&(b, o, h, _, _)| (b, o, h) == (bank, offset, hp));
                 (DescriptorKind::ImageBuffer, index.expect("an image buffer of the list"))
             }
             Resource::Image { bank, offset, kind, .. } => {
-                let index =
-                    images.iter().position(|&(b, o, k, _, _)| (b, o, k) == (bank, offset, kind));
+                let index = images
+                    .iter()
+                    .position(|&(b, o, h, k, _, _)| (b, o, h, k) == (bank, offset, hp, kind));
                 (DescriptorKind::Image, index.expect("an image of the list"))
             }
         });
@@ -842,8 +873,15 @@ pub fn translate_program(
         }
     }
 
-    let (DetailedTranslation { translation, resource_indirect_offsets }, body) =
-        run(env, host_info)?;
+    let (
+        DetailedTranslation {
+            translation,
+            resource_indirect_offsets,
+            resource_handle_programs,
+            handle_programs,
+        },
+        body,
+    ) = run(env, host_info)?;
     let is_in_pixels = body.is_in_pixels;
     let info = &mut program.info;
     info.nvn_buffer_base = match stage {
@@ -893,7 +931,14 @@ pub fn translate_program(
             info.stores.set(Attribute(u64::from(*line)), true);
         }
     }
-    collect_descriptors(&translation.resources, &resource_indirect_offsets, &body, info)?;
+    collect_descriptors(
+        &translation.resources,
+        &resource_indirect_offsets,
+        &resource_handle_programs,
+        &handle_programs,
+        &body,
+        info,
+    )?;
     limit_sampled_texture_arrays(info, host_info)?;
     program.body = Some(Arc::new(body));
     Ok(program)
@@ -1186,6 +1231,8 @@ pub fn emit_spirv(
         nx2_shader::translate(nx2_stage(program.stage), 0, &mut replaying, &host).map(
             |translation| DetailedTranslation {
                 resource_indirect_offsets: vec![u32::MAX; translation.resources.len()],
+                resource_handle_programs: vec![u32::MAX; translation.resources.len()],
+                handle_programs: Vec::new(),
                 translation,
             },
         )
@@ -1196,9 +1243,18 @@ pub fn emit_spirv(
     let DetailedTranslation {
         translation: Translation { mut spirv, resources, .. },
         resource_indirect_offsets,
+        resource_handle_programs,
+        handle_programs,
     } = result.map_err(convert_error)?;
     let mut info = Info::default();
-    let places = collect_descriptors(&resources, &resource_indirect_offsets, body, &mut info)?;
+    let places = collect_descriptors(
+        &resources,
+        &resource_indirect_offsets,
+        &resource_handle_programs,
+        &handle_programs,
+        body,
+        &mut info,
+    )?;
     let numbers = number_bindings(profile, program.stage, &info, &places, bindings);
     if !profile.bindless_bda {
         patch_bindings(&mut spirv, &numbers);
@@ -1287,5 +1343,121 @@ fn patch_bindings(spirv: &mut [u32], numbers: &[(u32, u32)]) {
         let (set, binding) = numbers[spirv[word] as usize];
         spirv[word] = binding;
         spirv[set_words[&variable]] = set;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader_environment::shader_info::{
+        CbufBinding, evaluate_texture_handle_cached, storage_buffer_base,
+    };
+    use std::cell::RefCell;
+
+    #[test]
+    fn handle_program_evaluates_with_unaligned_ssbo_base() {
+        // Synthetic fragment shader:
+        //   ULDC.B64 UR8, c[0x2][0x10]
+        //   LDG.A64.UR64.B32 R4, PT, RZ, UR8, 0x20, PT
+        //   R2UR UR4, R4
+        //   MOV R6, 0x3f000000, lanes=0xf
+        //   MOV R7, 0x3f000000, lanes=0xf
+        //   TEX.SCR.2D.LZ R0, R2, PT, R6, RZ, UR4, mask=0xf
+        //   EXIT PT
+        let asm = [
+            "ULDC.B64 UR8, c[0x2][0x10]",
+            "LDG.A64.UR64.B32 R4, PT, RZ, UR8, 0x20, PT",
+            "R2UR UR4, PT, R4",
+            "MOV R6, 0x3f000000, lanes=0xf",
+            "MOV R7, 0x3f000000, lanes=0xf",
+            "TEX.SCR.2D.LZ R0, R2, PT, R6, RZ, UR4, mask=0xf",
+            "EXIT PT",
+        ];
+        let code: Vec<u128> =
+            asm.iter().map(|line| nx2_shader::isa::assemble(line).unwrap().bits()).collect();
+
+        struct Env {
+            header: [u32; 32],
+            code: Vec<u128>,
+        }
+        impl nx2_shader::Environment for Env {
+            fn header(&self) -> &[u32; 32] {
+                &self.header
+            }
+            fn instruction(&mut self, offset: u32) -> Option<u128> {
+                self.code.get(offset as usize / 16).copied()
+            }
+            fn constant(&mut self, _: u32, _: u32) -> Option<u32> {
+                Some(0)
+            }
+            fn texture(&mut self, _: u32) -> Option<(TextureKind, TexelKind)> {
+                Some((TextureKind::D2, TexelKind::Float))
+            }
+            fn is_pointer(&mut self, bank: u32, offset: u32) -> bool {
+                bank == 2 && offset == 0x10
+            }
+            fn compute(&self) -> ComputeSizes {
+                ComputeSizes::default()
+            }
+            fn mesh(&self) -> [u32; 3] {
+                [0; 3]
+            }
+        }
+
+        let mut header = [0; 32];
+        header[18] = 0xf;
+        let mut env = Env { header, code };
+        let host = HostProfile { storage_alignment: 16, ..HostProfile::default() };
+        let prep = nx2_shader::prepare(nx2_shader::Stage::Fragment, &mut env, &host).unwrap();
+        let detailed = prep.summary_detailed(&mut env, &host).unwrap();
+
+        let body = Body::default();
+        let mut info = Info::default();
+        collect_descriptors(
+            &detailed.translation.resources,
+            &detailed.resource_indirect_offsets,
+            &detailed.resource_handle_programs,
+            &detailed.handle_programs,
+            &body,
+            &mut info,
+        )
+        .unwrap();
+
+        assert_eq!(info.handle_programs.len(), 1);
+        assert_eq!(info.texture_descriptors.len(), 1);
+        assert_eq!(info.texture_descriptors[0].handle_program, 0);
+        assert_eq!(info.storage_buffers_descriptors.len(), 1);
+
+        // Unaligned 64-bit SSBO pointer 0x1000_0008 with storage_alignment = 16;
+        // guest texture handle lives at 0x1000_0008 + 0x20 = 0x1000_0028.
+        let ssbo_ptr: u64 = 0x0000_0001_0000_0008;
+        let expected_handle: u32 = 0x0012_3456;
+        let mut cbuf2 = [0u8; 64];
+        cbuf2[0x10..0x18].copy_from_slice(&ssbo_ptr.to_le_bytes());
+
+        let mut cbuf_address = |index: u32| -> CbufBinding<'_> {
+            if index == 2 {
+                CbufBinding { address: 0x2000, size: cbuf2.len() as u32, inline_data: Some(&cbuf2) }
+            } else {
+                CbufBinding::default()
+            }
+        };
+        let mut read_u32_fn =
+            |addr: u64| -> u32 { if addr == ssbo_ptr + 0x20 { expected_handle } else { 0 } };
+        let mut read_u64_fn = |_addr: u64| -> u64 { 0 };
+        let base0 = storage_buffer_base(&info, 0, &mut read_u64_fn, &mut cbuf_address, 16);
+        assert_eq!(base0, 0x0000_0001_0000_0000);
+
+        let read_u32_cell = RefCell::new(&mut read_u32_fn as &mut dyn FnMut(u64) -> u32);
+        let mut storage_base = |binding: u32| if binding == 0 { base0 } else { 0 };
+        let evaluated = evaluate_texture_handle_cached(
+            &info,
+            info.texture_descriptors[0].handle_program,
+            &mut cbuf_address,
+            &read_u32_cell,
+            &mut storage_base,
+            0,
+        );
+        assert_eq!(evaluated, expected_handle);
     }
 }

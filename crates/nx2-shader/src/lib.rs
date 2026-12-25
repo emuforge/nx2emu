@@ -6,6 +6,7 @@
 
 mod denormals;
 pub mod eval;
+mod handles;
 pub mod ir;
 pub mod isa;
 pub mod lift;
@@ -116,6 +117,11 @@ pub trait Environment {
     }
     /// Whether the 8 bytes at this place of a constant buffer are a graphics address that is mapped.
     fn is_pointer(&mut self, bank: u32, offset: u32) -> bool;
+    /// Whether the 8 bytes at `indirect` inside the storage buffer pointed to by `(bank, offset)`
+    /// are a mapped graphics address.
+    fn is_indirect_pointer(&mut self, bank: u32, offset: u32, _indirect: u32) -> bool {
+        self.is_pointer(bank, offset)
+    }
     /// Whether the 8 bytes at this place of a constant buffer are currently null and should be bound as a
     /// fallback storage buffer when no mapped pointer reaches a global access.
     fn is_null_pointer(&mut self, _bank: u32, _offset: u32) -> bool {
@@ -395,7 +401,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A translation together with per-resource metadata needed by `nx2-lichii` (such as indirect
-/// storage buffer offsets) without changing [`Translation`] or [`Resource`].
+/// storage buffer offsets and draw-time texture handle programs) without changing [`Translation`]
+/// or [`Resource`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DetailedTranslation {
     /// The translated program and its resources.
@@ -403,6 +410,12 @@ pub struct DetailedTranslation {
     /// Indirect byte offset for each entry in `translation.resources` (`u32::MAX` unless an
     /// indirect `Resource::StorageBuffer`).
     pub resource_indirect_offsets: Vec<u32>,
+    /// Index into `handle_programs` for each entry in `translation.resources` (`u32::MAX` unless
+    /// a computed-handle `Resource::Texture` or `Resource::Image`).
+    pub resource_handle_programs: Vec<u32>,
+    /// Draw-time handle evaluation programs (`shader_info::HandleOp` bytecodes with final
+    /// canonical SSBO binding indices).
+    pub handle_programs: Vec<Vec<u32>>,
 }
 
 /// A lifted and pointer-resolved program, ready to be summarized or emitted to SPIR-V for any
@@ -427,7 +440,7 @@ impl Prepared {
         Ok(self.emit_detailed(set, environment, host)?.translation)
     }
 
-    /// Emits SPIR-V together with indirect storage-buffer offsets (1:1 with `translation.resources`).
+    /// Emits SPIR-V together with indirect storage-buffer offsets and handle programs (1:1 with `translation.resources`).
     pub fn emit_detailed(
         &self,
         set: u32,
@@ -435,16 +448,22 @@ impl Prepared {
         host: &HostProfile,
     ) -> Result<DetailedTranslation, Error> {
         let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
-        let (translation, resource_indirect_offsets) = spirv::write(
-            &self.program,
-            &self.pointers,
-            self.stage,
-            set,
-            &kinds,
-            (self.sizes, self.layout.clone()),
-            host,
-        )?;
-        Ok(DetailedTranslation { translation, resource_indirect_offsets })
+        let (translation, resource_indirect_offsets, resource_handle_programs, handle_programs) =
+            spirv::write(
+                &self.program,
+                &self.pointers,
+                self.stage,
+                set,
+                &kinds,
+                (self.sizes, self.layout.clone()),
+                host,
+            )?;
+        Ok(DetailedTranslation {
+            translation,
+            resource_indirect_offsets,
+            resource_handle_programs,
+            handle_programs,
+        })
     }
 
     /// Whether this prepared program will emit native `SPV_KHR_cooperative_matrix` when the host
@@ -484,22 +503,28 @@ impl Prepared {
         Ok(self.summary_detailed(environment, host)?.translation)
     }
 
-    /// Computes metadata together with indirect storage-buffer offsets (1:1 with `translation.resources`).
+    /// Computes metadata together with indirect storage-buffer offsets and handle programs (1:1 with `translation.resources`).
     pub fn summary_detailed(
         &self,
         environment: &mut dyn Environment,
         host: &HostProfile,
     ) -> Result<DetailedTranslation, Error> {
         let kinds = spirv::Kinds::of(self.stage, &self.program, environment);
-        let (translation, resource_indirect_offsets) = spirv::summarize(
-            &self.program,
-            &self.pointers,
-            self.stage,
-            &kinds,
-            (self.sizes, self.layout.clone()),
-            host,
-        )?;
-        Ok(DetailedTranslation { translation, resource_indirect_offsets })
+        let (translation, resource_indirect_offsets, resource_handle_programs, handle_programs) =
+            spirv::summarize(
+                &self.program,
+                &self.pointers,
+                self.stage,
+                &kinds,
+                (self.sizes, self.layout.clone()),
+                host,
+            )?;
+        Ok(DetailedTranslation {
+            translation,
+            resource_indirect_offsets,
+            resource_handle_programs,
+            handle_programs,
+        })
     }
 }
 
@@ -513,8 +538,9 @@ pub fn prepare(
     {
         return Err(Error::Other(format!("{stage:?} shaders cannot be translated yet")));
     }
-    let program = lift::lift(stage, environment, host.exact_floats)?;
+    let mut program = lift::lift(stage, environment, host.exact_floats)?;
     let pointers = pointers::find(&program, environment)?;
+    handles::compile(&mut program, &pointers, host.storage_alignment)?;
     let layout = spirv::Layout::of(stage, environment)?;
     let sizes = environment.compute();
     Ok(Prepared { stage, program, pointers, layout, sizes })

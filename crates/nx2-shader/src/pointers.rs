@@ -34,52 +34,192 @@ impl Pointer {
     }
 }
 
-/// Follows a global load's address back to a direct constant-buffer pointer plus a constant
-/// non-negative 8-byte-aligned displacement, returning `(holder_bank, holder_offset, disp)`.
-fn indirect_holder(program: &Program, mut value: Value) -> Option<(u8, u32, u32)> {
-    let mut disp: u32 = 0;
-    for _ in 0..16 {
+/// Collects `(first_offset, stride)` candidates for a dynamically-indexed constant buffer offset
+/// (matching Lichii's `CollectPointerSlots`). `stride == 0` denotes a single static offset.
+fn collect_pointer_slots(
+    program: &Program,
+    value: Value,
+    out: &mut Vec<(u32, u32)>,
+    visited: &mut Vec<Value>,
+) {
+    if visited.len() >= 32 || visited.contains(&value) || out.len() >= 8 {
+        return;
+    }
+    visited.push(value);
+    let args = program.arguments(value);
+    match program.op(value) {
+        Op::Const(c) => {
+            if !out.contains(&(c, 0)) {
+                out.push((c, 0));
+            }
+        }
+        Op::Shuffle => collect_pointer_slots(program, args[0], out, visited),
+        Op::ShiftLeft => {
+            if let Some(shift) = program.constant(args[1])
+                && (3..=12).contains(&shift)
+            {
+                let stride = 1_u32 << shift;
+                if !out.contains(&(0, stride)) {
+                    out.push((0, stride));
+                }
+            }
+        }
+        Op::Mul => {
+            let stride = program.constant(args[0]).or_else(|| program.constant(args[1]));
+            if let Some(stride) = stride
+                && (8..=4096).contains(&stride)
+                && stride.is_multiple_of(8)
+                && !out.contains(&(0, stride))
+            {
+                out.push((0, stride));
+            }
+        }
+        Op::Add => {
+            if let Some(c) = program.constant(args[0]) {
+                let mut inner = Vec::new();
+                collect_pointer_slots(program, args[1], &mut inner, visited);
+                for (first, stride) in inner {
+                    let shifted = first.wrapping_add(c);
+                    if !out.contains(&(shifted, stride)) {
+                        out.push((shifted, stride));
+                    }
+                }
+            } else if let Some(c) = program.constant(args[1]) {
+                let mut inner = Vec::new();
+                collect_pointer_slots(program, args[0], &mut inner, visited);
+                for (first, stride) in inner {
+                    let shifted = first.wrapping_add(c);
+                    if !out.contains(&(shifted, stride)) {
+                        out.push((shifted, stride));
+                    }
+                }
+            }
+        }
+        Op::Select => {
+            collect_pointer_slots(program, args[1], out, visited);
+            collect_pointer_slots(program, args[2], out, visited);
+        }
+        Op::Phi { .. } => {
+            for &arg in args {
+                collect_pointer_slots(program, arg, out, visited);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Follows a global load's address back to direct constant-buffer pointer(s) plus a constant
+/// non-negative 8-byte-aligned displacement, returning `(holder_bank, holder_offset, disp, dynamic)`
+/// entries. Handles static pointers, `Select`/`Phi` merges, and dynamically-indexed constant buffer
+/// pointer tables (`LDC.B64`).
+fn indirect_holders(program: &Program, start: Value) -> Vec<(u8, u32, u32, bool)> {
+    const MAX_TABLE_SLOTS: u32 = 16;
+    let mut out = Vec::new();
+    let mut queue = vec![(start, 0_u32)];
+    let mut visited = vec![(start, 0_u32)];
+    let mut next = 0;
+    while let Some(&(value, disp)) = queue.get(next) {
+        next += 1;
+        if next > 64 {
+            break;
+        }
         let args = program.arguments(value);
         match program.op(value) {
-            Op::Shuffle => value = args[0],
+            Op::Shuffle => {
+                let item = (args[0], disp);
+                if !visited.contains(&item) {
+                    visited.push(item);
+                    queue.push(item);
+                }
+            }
             Op::Add => {
-                if let Some(c) = program.constant(args[0]) {
-                    disp = disp.wrapping_add(c);
-                    value = args[1];
+                let next_item = if let Some(c) = program.constant(args[0]) {
+                    Some((args[1], disp.wrapping_add(c)))
                 } else {
-                    let c = program.constant(args[1])?;
-                    disp = disp.wrapping_add(c);
-                    value = args[0];
+                    program.constant(args[1]).map(|c| (args[0], disp.wrapping_add(c)))
+                };
+                if let Some(item) = next_item
+                    && !visited.contains(&item)
+                {
+                    visited.push(item);
+                    queue.push(item);
                 }
             }
             Op::Sub => {
-                let c = program.constant(args[1])?;
-                disp = disp.wrapping_sub(c);
-                value = args[0];
+                if let Some(c) = program.constant(args[1]) {
+                    let item = (args[0], disp.wrapping_sub(c));
+                    if !visited.contains(&item) {
+                        visited.push(item);
+                        queue.push(item);
+                    }
+                }
+            }
+            Op::Select => {
+                for &arm in &args[1..] {
+                    let item = (arm, disp);
+                    if !visited.contains(&item) {
+                        visited.push(item);
+                        queue.push(item);
+                    }
+                }
+            }
+            Op::Phi { .. } => {
+                for &arm in args {
+                    let item = (arm, disp);
+                    if !visited.contains(&item) {
+                        visited.push(item);
+                        queue.push(item);
+                    }
+                }
             }
             Op::LoadConstant { bank } => {
-                let offset = program.constant(args[0])?;
-                let aligned = offset & !3;
-                if aligned.is_multiple_of(8) && (disp as i32) >= 0 && disp.is_multiple_of(8) {
-                    return Some((bank, aligned, disp));
+                if (disp as i32) < 0 || !disp.is_multiple_of(8) {
+                    continue;
                 }
-                return None;
+                if let Some(offset) = program.constant(args[0]) {
+                    let aligned = offset & !3;
+                    if aligned.is_multiple_of(8)
+                        && !out.iter().any(|&(b, o, d, _)| (b, o, d) == (bank, aligned, disp))
+                    {
+                        out.push((bank, aligned, disp, false));
+                    }
+                    continue;
+                }
+                let mut slots = Vec::new();
+                collect_pointer_slots(program, args[0], &mut slots, &mut Vec::new());
+                for (first, stride) in slots {
+                    let count = if stride != 0 { MAX_TABLE_SLOTS } else { 1 };
+                    for slot in 0..count {
+                        let Some(off) = first.checked_add(slot * stride) else { break };
+                        if off >= 0x1_0000 {
+                            break;
+                        }
+                        if off.is_multiple_of(8)
+                            && !out.iter().any(|&(b, o, d, _)| (b, o, d) == (bank, off, disp))
+                        {
+                            out.push((bank, off, disp, stride != 0));
+                        }
+                    }
+                }
             }
-            _ => return None,
+            _ => {}
         }
     }
-    None
+    out
 }
 
 /// The pointer(s) for each value that is the low word of a global address in use.
-/// Multiple pointers arise from `Select`/`Phi` across different buffers and are routed at runtime.
+/// Multiple pointers arise from `Select`/`Phi` or dynamically-indexed pointer tables and are
+/// routed at runtime.
 pub fn find(
     program: &Program,
     environment: &mut dyn Environment,
 ) -> Result<BTreeMap<Value, Vec<Pointer>>, Error> {
-    const MAX_ROUTES: usize = 8;
+    const MAX_ROUTES: usize = 64;
+    const MAX_TABLE_SLOTS: u32 = 16;
     let mut found = BTreeMap::new();
     let mut known: BTreeMap<(u8, u32), bool> = BTreeMap::new();
+    let mut known_indirect: BTreeMap<(u8, u32, u32), bool> = BTreeMap::new();
     for block in &program.blocks {
         for &access in &block.instructions {
             let global = match program.op(access) {
@@ -123,22 +263,62 @@ pub fn find(
                                     candidates.push(pointer);
                                 }
                             }
+                        } else {
+                            let mut slots = Vec::new();
+                            collect_pointer_slots(
+                                program,
+                                arguments[0],
+                                &mut slots,
+                                &mut Vec::new(),
+                            );
+                            for (first, stride) in slots {
+                                let count = if stride != 0 { MAX_TABLE_SLOTS } else { 1 };
+                                for slot in 0..count {
+                                    let Some(off) = first.checked_add(slot * stride) else {
+                                        break;
+                                    };
+                                    if off >= 0x1_0000 {
+                                        break;
+                                    }
+                                    if !off.is_multiple_of(8) {
+                                        continue;
+                                    }
+                                    let key = (bank, off);
+                                    let is_pointer = *known.entry(key).or_insert_with(|| {
+                                        environment.is_pointer(bank.into(), off)
+                                    });
+                                    let pointer = Pointer::direct(bank, off);
+                                    if is_pointer {
+                                        if !bases.contains(&pointer) {
+                                            bases.push(pointer);
+                                        }
+                                    } else if !candidates.contains(&pointer) {
+                                        candidates.push(pointer);
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
                     Op::Load { space: Space::Global, bytes: 4, .. } => {
-                        if let Some((bank, aligned, disp)) = indirect_holder(program, arguments[0])
+                        for (bank, aligned, disp, dynamic) in
+                            indirect_holders(program, arguments[0])
                         {
-                            let key = (bank, aligned);
-                            let is_pointer = *known
-                                .entry(key)
-                                .or_insert_with(|| environment.is_pointer(bank.into(), aligned));
+                            let is_pointer = if dynamic {
+                                *known_indirect.entry((bank, aligned, disp)).or_insert_with(|| {
+                                    environment.is_indirect_pointer(bank.into(), aligned, disp)
+                                })
+                            } else {
+                                *known
+                                    .entry((bank, aligned))
+                                    .or_insert_with(|| environment.is_pointer(bank.into(), aligned))
+                            };
                             let pointer = Pointer::indirect(bank, aligned, disp);
                             if is_pointer {
                                 if !bases.contains(&pointer) {
                                     bases.push(pointer);
                                 }
-                            } else if !candidates.contains(&pointer) {
+                            } else if !dynamic && !candidates.contains(&pointer) {
                                 candidates.push(pointer);
                             }
                         }
