@@ -50,7 +50,6 @@ pub(crate) enum Entry<T> {
     StateBlock {
         start: u32,
         count: u16,
-        dirty_bits: [u64; 4],
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
@@ -315,19 +314,12 @@ impl<T> Front<T> {
         &mut self,
         method: usize,
         value: u32,
-        dirty0: u8,
-        dirty1: u8,
         breaks_fast_draw: bool,
         groups: Dirty,
     ) {
         let packed = (method as u64) | (u64::from(value) << 32);
-        let d0_word = (dirty0 >> 6) as usize;
-        let d0_bit = 1_u64 << (dirty0 & 63);
-        let d1_word = (dirty1 >> 6) as usize;
-        let d1_bit = 1_u64 << (dirty1 & 63);
         if let Some(Entry::StateBlock {
             count,
-            dirty_bits,
             has_fast_draw_break,
             first_break_method,
             groups: block_groups,
@@ -337,8 +329,6 @@ impl<T> Front<T> {
         {
             self.batch.state_writes.push(packed);
             *count += 1;
-            dirty_bits[d0_word] |= d0_bit;
-            dirty_bits[d1_word] |= d1_bit;
             *block_groups = *block_groups | groups;
             if breaks_fast_draw && !*has_fast_draw_break {
                 *has_fast_draw_break = true;
@@ -350,13 +340,9 @@ impl<T> Front<T> {
         }
         let start = self.batch.state_writes.len() as u32;
         self.batch.state_writes.push(packed);
-        let mut dirty_bits = [0_u64; 4];
-        dirty_bits[d0_word] |= d0_bit;
-        dirty_bits[d1_word] |= d1_bit;
         self.push(Entry::StateBlock {
             start,
             count: 1,
-            dirty_bits,
             has_fast_draw_break: breaks_fast_draw,
             first_break_method: if breaks_fast_draw { method as u32 } else { 0 },
             groups,
@@ -808,8 +794,8 @@ mod tests {
     #[test]
     fn coalesced_state_cb_and_instances_preserve_order_and_values() {
         let (mut front, thread) = start();
-        front.state_write(10, 100, 1, 2, false, Dirty::ALL);
-        front.state_write(11, 200, 3, 0, true, Dirty::TARGETS);
+        front.state_write(10, 100, false, Dirty::ALL);
+        front.state_write(11, 200, true, Dirty::TARGETS);
         front.cb_data_write(0, 300, false);
         front.cb_data_write(4, 400, false);
         front.cb_bind(0, 500, false);

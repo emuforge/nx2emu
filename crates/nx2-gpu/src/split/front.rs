@@ -349,13 +349,11 @@ impl Context<'_> {
                 return self.named(class, method);
             }
             front.in_instance_loop = false;
-            let dirty0 = maxwell_3d.dirty.tables[0][method];
-            let dirty1 = maxwell_3d.dirty.tables[1][method];
             let breaks_fast_draw = !fast_draw::is_fast_draw_parameter(method);
             let groups = self.shared.groups[method];
             self.named(class, method);
             if let Some(split) = self.shared.split() {
-                split.ring.state_write(method, value, dirty0, dirty1, breaks_fast_draw, groups);
+                split.ring.state_write(method, value, breaks_fast_draw, groups);
             }
             return;
         }

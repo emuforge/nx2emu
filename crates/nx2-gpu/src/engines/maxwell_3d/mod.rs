@@ -404,7 +404,6 @@ impl Context<'_> {
     pub(crate) fn maxwell_3d_store_state_registers(
         &mut self,
         writes: &[u64],
-        dirty_bits: [u64; 4],
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
@@ -423,6 +422,9 @@ impl Context<'_> {
             ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
+        let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+        let t0 = &tables[0];
+        let t1 = &tables[1];
         for &entry in writes {
             let method = (entry as u32) as usize;
             let value = (entry >> 32) as u32;
@@ -430,15 +432,8 @@ impl Context<'_> {
             if track_shadow {
                 shadow[method] = value;
             }
-        }
-        let flags = &mut maxwell_3d.dirty.flags;
-        for (word_idx, mut bits) in dirty_bits.into_iter().enumerate() {
-            let base = word_idx * 64;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                flags[base + bit] = true;
-            }
+            flags[usize::from(t0[method])] = true;
+            flags[usize::from(t1[method])] = true;
         }
         if let Some(rv) = &mut maxwell_3d.render_view_writes {
             rv.note_batch(writes);

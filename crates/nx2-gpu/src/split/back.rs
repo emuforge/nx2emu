@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::Notes;
 use super::ring::{Back, Batch, Entry, Next};
 use crate::classes::Class;
-use crate::engines::maxwell_3d::PrimitiveTopology;
+use crate::engines::maxwell_3d::{DirtyState, PrimitiveTopology};
 use crate::gpu::{Context, Gpu};
 use crate::gpu_written_lists::ListWords;
 use crate::memory_manager::{DAddr, GPUVAddr};
@@ -304,18 +304,10 @@ impl Context<'_> {
             Entry::Method { class, method, argument, is_last_call } => {
                 self.do_method(class, method.into(), argument, is_last_call);
             }
-            Entry::StateBlock {
-                start,
-                count,
-                dirty_bits,
-                has_fast_draw_break,
-                first_break_method,
-                groups,
-            } => {
+            Entry::StateBlock { start, count, has_fast_draw_break, first_break_method, groups } => {
                 let slice = &state_writes[start as usize..start as usize + count as usize];
                 self.maxwell_3d_store_state_registers(
                     slice,
-                    dirty_bits,
                     has_fast_draw_break,
                     first_break_method,
                     groups,
@@ -332,6 +324,13 @@ impl Context<'_> {
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                 maxwell_3d.regs.draw.begin =
                     (maxwell_3d.regs.draw.begin & !0xffff) | (topology & 0xffff) | (1 << 26);
+                let draw_begin = crate::engines::draw_manager::DRAW_BEGIN;
+                let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+                flags[usize::from(tables[0][draw_begin])] = true;
+                flags[usize::from(tables[1][draw_begin])] = true;
+                if let Some(rv) = &mut maxwell_3d.render_view_writes {
+                    rv.note(draw_begin as u32);
+                }
                 maxwell_3d.draw_manager.add_deferred_instances(PrimitiveTopology(topology), count);
             }
             Entry::EndOfMacro => self.draw_deferred(false),
