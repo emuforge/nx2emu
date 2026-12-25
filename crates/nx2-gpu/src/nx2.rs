@@ -12,7 +12,7 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::device_ranges::DeviceMemory;
@@ -77,7 +77,6 @@ struct Slot {
 /// progress, so its waits end before the work they wait for has run. Mirrored releases into
 /// those words go to a table instead, and only GPU acquires read it. Words only the mirror
 /// writes keep getting guest memory writes. Keyed by device word address.
-#[derive(Default)]
 pub struct Semaphores {
     /// Where regions start.
     regions: Mutex<HashSet<GPUVAddr>>,
@@ -90,6 +89,23 @@ pub struct Semaphores {
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// It was woken, and did not look yet.
     is_woken: AtomicBool,
+    /// Earliest host GPU tick a front channel is waiting for (`Nx2PendingWake::wanted_tick`), or
+    /// `u64::MAX` when no channel waits on a GPU tick.
+    wanted_gpu_tick: AtomicU64,
+}
+
+impl Default for Semaphores {
+    fn default() -> Self {
+        Self {
+            regions: Mutex::default(),
+            shadow: Mutex::default(),
+            waiters: Mutex::default(),
+            promises: Mutex::default(),
+            waker: Mutex::default(),
+            is_woken: AtomicBool::new(false),
+            wanted_gpu_tick: AtomicU64::new(u64::MAX),
+        }
+    }
 }
 
 fn lock<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -237,6 +253,47 @@ impl Semaphores {
     #[must_use]
     pub fn any_latched(&self) -> bool {
         lock(&self.waiters).iter().any(|slot| slot.latched)
+    }
+
+    /// `Nx2PendingWake::WaitForGpuTick`: registers `tick` as the earliest host GPU tick a front
+    /// channel is waiting for so [`Self::on_gpu_tick`] wakes the front thread immediately.
+    #[inline]
+    pub fn wait_for_gpu_tick(&self, tick: u64) {
+        let mut wanted = self.wanted_gpu_tick.load(Ordering::SeqCst);
+        while tick < wanted {
+            match self.wanted_gpu_tick.compare_exchange_weak(
+                wanted,
+                tick,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(cur) => wanted = cur,
+            }
+        }
+    }
+
+    /// `Nx2PendingWake::OnGpuTick`: called by the renderer's `MasterSemaphore` when the host GPU
+    /// advances past `tick`; wakes the front thread immediately if any channel was waiting for
+    /// `<= tick`.
+    #[inline]
+    pub fn on_gpu_tick(&self, tick: u64) {
+        fence(Ordering::SeqCst);
+        let mut wanted = self.wanted_gpu_tick.load(Ordering::SeqCst);
+        while tick >= wanted {
+            match self.wanted_gpu_tick.compare_exchange_weak(
+                wanted,
+                u64::MAX,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.wake();
+                    return;
+                }
+                Err(cur) => wanted = cur,
+            }
+        }
     }
 
     /// `Nx2SemaphoreWaiters::OnWrite`: a GPU write of `value` to the word at `device_address`.
@@ -429,5 +486,24 @@ mod tests {
         memory.write(PAddr(0x100), 0x4a5u32);
         assert!(semaphores.latched(6));
         assert!(semaphores.any_latched());
+    }
+
+    #[test]
+    fn on_gpu_tick_wakes_front_when_tick_reaches_wanted() {
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wakes_cb = wakes.clone();
+        let semaphores = Semaphores::default();
+        semaphores.set_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        semaphores.wait_for_gpu_tick(10);
+        semaphores.wait_for_gpu_tick(7);
+        semaphores.on_gpu_tick(6);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        semaphores.on_gpu_tick(7);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        // Already cleared after waking.
+        semaphores.on_gpu_tick(20);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
     }
 }

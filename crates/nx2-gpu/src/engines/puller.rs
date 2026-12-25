@@ -237,6 +237,12 @@ impl Context<'_> {
                 acquire.value,
                 kick.then_some(false),
             );
+            // Reset the 1 ms valve from the end of the drain (matching Lichii `puller.cpp:447`)
+            // so a waiting GPU-written/unsettled acquire drains at most once per 1 ms instead of
+            // draining on every single poll iteration.
+            if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                pending.last_drain = Instant::now();
+            }
             if self.shared.semaphores.latched(owner) || met {
                 return true;
             }

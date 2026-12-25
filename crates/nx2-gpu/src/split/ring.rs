@@ -874,19 +874,21 @@ impl<T> Back<T> {
     /// Marks all back fence operations up to the current `consumed` position as landed.
     #[inline]
     pub fn mark_fences_landed(&self) {
-        let consumed = self.common.consumed.0.load(Ordering::Acquire);
-        self.common.fenced_landed.0.fetch_max(consumed, Ordering::Release);
+        let consumed = self.common.consumed.0.load(Ordering::Relaxed);
+        if consumed > self.common.fenced_landed.0.load(Ordering::Relaxed) {
+            self.common.fenced_landed.0.store(consumed, Ordering::Release);
+        }
     }
 
     /// Gives a batch back whose entries are all done.
     pub fn done(&mut self, mut batch: Batch<T>) {
         let end = batch.end;
-        self.common.consumed.0.store(end, Ordering::SeqCst);
         batch.clear();
         let idx = (self.free_write_seq as usize) & RING_MASK;
         *self.common.free_slots[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
         self.free_write_seq += 1;
-        self.common.free_head.0.store(self.free_write_seq, Ordering::SeqCst);
+        self.common.free_head.0.store(self.free_write_seq, Ordering::Release);
+        self.common.consumed.0.store(end, Ordering::SeqCst);
         if self.common.target.0.load(Ordering::SeqCst) <= end
             || self.common.front_wake.sleeping.load(Ordering::SeqCst)
         {

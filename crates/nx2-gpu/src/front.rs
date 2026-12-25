@@ -547,6 +547,19 @@ impl Worker {
                 if !self.has_held() {
                     continue;
                 }
+                if !last_was_timeout && let Some(split) = self.gpu.shared.split.as_deref_mut() {
+                    let needs_gpu_flush = self.gpu.channels.values().any(|channel| {
+                        matches!(channel.hold, Some(Hold::List { .. }))
+                            || (matches!(channel.hold, Some(Hold::Memory { .. }))
+                                && channel.front.is_coming)
+                    });
+                    if needs_gpu_flush {
+                        split.ring.publish();
+                        if !split.view.request_render_flush() {
+                            split.ring.request_flush();
+                        }
+                    }
+                }
                 let after = self.look_again().unwrap_or(POLL_SLOW);
                 let start = Instant::now();
                 self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
@@ -648,9 +661,14 @@ impl Worker {
                     if let Some(Hold::List { tick }) = channel.hold
                         && channel.front.list.is_none()
                     {
+                        self.gpu.shared.semaphores.wait_for_gpu_tick(tick);
                         match split.view.gpu_tick_status(tick) {
                             Some((true, _)) | None => return Err(RecvTimeoutError::Timeout),
-                            Some((false, false)) => split.ring.request_flush(),
+                            Some((false, false)) => {
+                                if !split.view.request_render_flush() {
+                                    split.ring.request_flush();
+                                }
+                            }
                             Some((false, true)) => {}
                         }
                     }

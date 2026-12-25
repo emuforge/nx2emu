@@ -320,7 +320,6 @@ impl Context<'_> {
         }
         if let Some(split) = self.shared.split.as_deref_mut() {
             split.defer(|context| {
-                nx2_fast_draw::break_unsplit(Reason::Call);
                 context.shared.renderer.flush_commands();
                 context.release_fences(false);
             });

@@ -50,13 +50,14 @@ impl Context<'_> {
         if self.channel.front.list.is_some() {
             return self.has_front_list();
         }
+        self.shared.semaphores.wait_for_gpu_tick(tick);
         let Some(split) = self.shared.split.as_deref_mut() else {
             return true;
         };
         match split.view.gpu_tick_status(tick) {
             Some((true, _)) => true,
             Some((false, submitted)) => {
-                if !submitted {
+                if !submitted && !split.view.request_render_flush() {
                     split.ring.request_flush();
                 }
                 false

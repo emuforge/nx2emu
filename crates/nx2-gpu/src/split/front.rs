@@ -1421,9 +1421,15 @@ impl Context<'_> {
         resumed_poll: bool,
     ) -> AcquireCheck {
         if let Some(sp_id) = self.syncpoint_shim_id(address) {
-            let Some(split) = self.shared.split.as_deref() else { return AcquireCheck::Drain };
-            if !split.writes.syncpoint_increment_landed(sp_id, split.ring.last_run()) {
+            let Some(split) = self.shared.split.as_deref_mut() else { return AcquireCheck::Drain };
+            let Some(sp_pos) = split.writes.syncpoint_write_position(sp_id) else {
                 return AcquireCheck::Drain;
+            };
+            if sp_pos > split.ring.last_run() {
+                let start = Instant::now();
+                if split.ring.wait_until(sp_pos) {
+                    split.waits.add("a syncpoint increment", start.elapsed());
+                }
             }
             let mut word = [0; 4];
             self.read_block_unsafe(address, &mut word);
@@ -1570,15 +1576,19 @@ impl Context<'_> {
         }
     }
 
-    /// Asynchronously publishes pending split work and kicks deferred flushes / pending fences on
-    /// the back thread without stalling the front thread (used by the 1 ms `NotMet` safety valve).
+    /// Asynchronously publishes pending split work and kicks deferred flushes / pending fences
+    /// without stalling the front thread (used by the 1 ms `NotMet` safety valve). Uses direct
+    /// `View::request_render_flush` (`GpuSplit::RequestIdleHook`) when `GPURender` is active.
     pub(crate) fn front_kick_async(&mut self) {
         if let Some(split) = self.shared.split() {
             split.ring.publish();
-            split.ring.urge(0, |back| {
-                back.gpu.shared.renderer.flush_deferred();
-                back.gpu.shared.renderer.kick_pending_fences();
-            });
+            let flushed_render = split.view.request_render_flush();
+            if !flushed_render {
+                split.ring.urge(0, |back| {
+                    back.gpu.shared.renderer.flush_deferred();
+                    back.gpu.shared.renderer.kick_pending_fences();
+                });
+            }
         }
     }
 
@@ -1717,6 +1727,7 @@ impl Context<'_> {
                     where_at = retry;
                 }
                 if where_at == GpuWrittenList::Pending {
+                    self.shared.semaphores.wait_for_gpu_tick(tick);
                     match split.view.gpu_tick_status(tick) {
                         Some((true, _)) => {
                             let Some(retry) = split.view.try_read_gpu_written_command_list(
@@ -1730,7 +1741,7 @@ impl Context<'_> {
                             where_at = retry;
                         }
                         Some((false, submitted)) => {
-                            if !submitted {
+                            if !submitted && !split.view.request_render_flush() {
                                 split.ring.request_flush();
                             }
                             return FrontReadList::Pending(tick);

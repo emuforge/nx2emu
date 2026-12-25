@@ -431,11 +431,18 @@ pub trait View: Send + Sync {
     }
     /// Queries a host GPU timeline tick directly on the front thread (`IsGpuTickDone`, Lichii
     /// `vk_rasterizer.cpp:4636-4646`). Returns `Some((is_free, is_submitted))`, or `None` if
-    /// unsupported. When `!is_submitted`, the front asks the back to flush deferred work via
-    /// `ring.request_flush()` instead of sending `urge(back.read_list)`.
+    /// unsupported. When `!is_submitted`, the front asks `GPURender` to flush deferred work via
+    /// [`Self::request_render_flush`] (falling back to `ring.request_flush()`).
     fn gpu_tick_status(&self, tick: u64) -> Option<(bool, bool)> {
         let _ = tick;
         None
+    }
+    /// Directly asks `GPURender` to flush deferred Vulkan work (`GpuSplit::RequestIdleHook` with
+    /// `render_flush_active`, Lichii `gpu_split.h:979-985`), waking `GPURender` without hopping
+    /// through `GPUBack`. Returns `true` if `GPURender` is active and accepted the request, or
+    /// `false` to fall back to waking `GPUBack`.
+    fn request_render_flush(&self) -> bool {
+        false
     }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {

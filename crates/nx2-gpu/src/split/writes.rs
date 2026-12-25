@@ -243,6 +243,12 @@ impl Writes {
         self.syncpoint_writes.get(id as usize).is_some_and(|&pos| ran >= pos)
     }
 
+    /// Ring position of the latest queued increment for syncpoint `id`.
+    #[inline]
+    pub fn syncpoint_write_position(&self, id: u32) -> Option<u64> {
+        self.syncpoint_writes.get(id as usize).copied()
+    }
+
     /// `NoteWriter`: compute work or a copy, which can write command lists.
     pub fn note_writer(&mut self, position: u64) {
         self.writer = self.writer.max(position);

@@ -226,8 +226,8 @@ impl BackState {
                         ring.publish_progress(pos);
                         last_progress = pos;
                     }
-                    // Single-match inner loop over channel-scoped entries (avoids re-matching
-                    // the discriminant 3x per entry and keeps `Context` live across bursts).
+                    // Single-match inner loop over channel-scoped entries (eliminates double enum
+                    // dispatch into `do_entry` and keeps `Context` live across bursts).
                     for next in entries.by_ref() {
                         let next_step = next.positions();
                         match next {
@@ -262,15 +262,67 @@ impl BackState {
                             Entry::ReleaseListSlot(slot) => {
                                 context.shared.renderer.nx2_release_list_slot(slot);
                             }
-                            other => {
-                                context.do_entry(
-                                    &other,
-                                    &mut words,
-                                    state_writes,
-                                    cb_words,
-                                    is_ending,
+                            Entry::Multi { class, method, count, pending } => {
+                                let (these, rest) = words.split_at(count as usize);
+                                words = rest;
+                                if !is_ending {
+                                    context.do_multi_method(
+                                        class,
+                                        method.into(),
+                                        these,
+                                        pending as usize,
+                                    );
+                                }
+                            }
+                            _ if is_ending => {}
+                            Entry::StateBlock {
+                                start,
+                                count,
+                                has_fast_draw_break,
+                                first_break_method,
+                                groups,
+                            } => {
+                                let slice =
+                                    &state_writes[start as usize..start as usize + count as usize];
+                                context.maxwell_3d_store_state_registers(
+                                    slice,
+                                    has_fast_draw_break,
+                                    first_break_method,
+                                    groups,
                                 );
                             }
+                            Entry::CbData { base_offset, start, count, draw_pending } => {
+                                let slice =
+                                    &cb_words[start as usize..start as usize + count as usize];
+                                context.maxwell_3d_write_cb_block(base_offset, slice, draw_pending);
+                            }
+                            Entry::CbBind { stage, raw_config, draw_pending } => {
+                                context.maxwell_3d_bind_cb_fast(
+                                    usize::from(stage),
+                                    raw_config,
+                                    draw_pending,
+                                );
+                            }
+                            Entry::Method { class, method, argument, is_last_call } => {
+                                context.do_method(class, method.into(), argument, is_last_call);
+                            }
+                            Entry::AddInstances { count, topology } => {
+                                let maxwell_3d = &mut context.channel.engines.maxwell_3d;
+                                maxwell_3d.regs.draw.begin = (maxwell_3d.regs.draw.begin & !0xffff)
+                                    | (topology & 0xffff)
+                                    | (1 << 26);
+                                let draw_begin = crate::engines::draw_manager::DRAW_BEGIN;
+                                let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
+                                flags[usize::from(tables[0][draw_begin])] = true;
+                                flags[usize::from(tables[1][draw_begin])] = true;
+                                if let Some(rv) = &mut maxwell_3d.render_view_writes {
+                                    rv.note(draw_begin as u32);
+                                }
+                                maxwell_3d
+                                    .draw_manager
+                                    .add_deferred_instances(PrimitiveTopology(topology), count);
+                            }
+                            Entry::EndOfMacro => context.draw_deferred(false),
                         }
                         pos += next_step;
                         if ring.waiting_target() <= pos {
