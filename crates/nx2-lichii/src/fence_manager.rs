@@ -63,8 +63,17 @@ enum GpuFenceBehavior {
 }
 /// `settings.h:631`
 const GPU_FENCE_BEHAVIOR: GpuFenceBehavior = GpuFenceBehavior::Default;
-/// `Settings::IsGPULevelHigh()` with `gpu_accuracy` (settings.h:609) at its default
-const IS_GPU_LEVEL_HIGH: bool = true;
+/// `Settings::IsGPULevelHigh()`: Normal by default so truly empty sync fences can be skipped
+/// without stalling on a Vulkan submission; set `EDEN_NX2_GPU_LEVEL_HIGH=1` to force every fence
+/// to wait on the host GPU. Query report fences (`G_SIGNALING_QUERY_REPORT_FENCE`) and forced
+/// waits (`wait_pending_fences(true)`) are always delayed regardless of this setting.
+fn is_gpu_level_high() -> bool {
+    static HIGH: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("EDEN_NX2_GPU_LEVEL_HIGH")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
+    });
+    *HIGH
+}
 
 /// Whether a fence runs its operation only once the host GPU has passed it.
 ///
@@ -75,7 +84,7 @@ const IS_GPU_LEVEL_HIGH: bool = true;
 fn delay_by_setting() -> bool {
     G_SIGNALING_QUERY_REPORT_FENCE.get()
         || match GPU_FENCE_BEHAVIOR {
-            GpuFenceBehavior::Default => IS_GPU_LEVEL_HIGH,
+            GpuFenceBehavior::Default => is_gpu_level_high(),
             GpuFenceBehavior::Balanced | GpuFenceBehavior::Accurate => true,
             GpuFenceBehavior::Immediate => false,
         }

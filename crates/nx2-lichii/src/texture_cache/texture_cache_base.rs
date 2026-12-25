@@ -26,7 +26,7 @@ use crate::common::thread_worker::ThreadWorker;
 use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::fermi_2d;
 use crate::memory_manager::MemoryManager;
-use crate::page_filter::PageFilter;
+use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::renderer_vulkan::vk_texture_cache::{
     AsyncBuffer, Framebuffer, Image, ImageAlloc, ImageView, Runtime, Sampler, TextureCacheParams,
@@ -941,6 +941,10 @@ pub struct TextureCache {
 
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
     pub page_filter: Arc<PageFilter>,
+    /// Device pages currently covered by a GPU-modified image (used by the split front).
+    pub gpu_modified_page_filter: Arc<ActivePageFilter>,
+    pub(super) gpu_modified_page_counts: HashMap<u64, u32>,
+    pub(super) gpu_modified_ranges: HashMap<ImageId, Vec<(u64, u64)>>,
 
     // Periodic statistics (TickFrame).
     pub(super) gc_deletes: u64,

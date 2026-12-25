@@ -314,13 +314,39 @@ unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
 /// # Safety
 /// `count` words can be read at `from` and written at `to`.
 #[inline(always)]
-unsafe fn copy_words(from: *const u8, to: *mut u8, count: usize) {
-    if count > 16 {
+unsafe fn copy_words(mut from: *const u8, mut to: *mut u8, mut count: usize) {
+    if count > 128 {
         // SAFETY: the caller's. It copies word by word, and the direction flag is clear.
         unsafe {
             asm!("rep movsq", inout("rcx") count => _, inout("rsi") from => _, inout("rdi") to => _, options(nostack, preserves_flags));
         }
         return;
+    }
+    while count >= 4 {
+        // SAFETY: the caller's. Four independent aligned 64-bit loads/stores keep strict
+        // architectural 8-byte atomicity while avoiding rep movsq startup latency on small/medium copies.
+        unsafe {
+            asm!(
+                "mov {a}, [{from}]",
+                "mov {b}, [{from} + 8]",
+                "mov {c}, [{from} + 16]",
+                "mov {d}, [{from} + 24]",
+                "mov [{to}], {a}",
+                "mov [{to} + 8], {b}",
+                "mov [{to} + 16], {c}",
+                "mov [{to} + 24], {d}",
+                a = out(reg) _,
+                b = out(reg) _,
+                c = out(reg) _,
+                d = out(reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        count -= 4;
     }
     for n in 0..count {
         // SAFETY: the caller's.

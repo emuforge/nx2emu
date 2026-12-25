@@ -245,6 +245,7 @@ impl QueryCacheBase {
         }
         Self {
             page_filter: Default::default(),
+            active_page_filter: Default::default(),
             cached_queries: Default::default(),
             pending_timestamps: Default::default(),
             pending_reports: Default::default(),
@@ -448,6 +449,7 @@ impl QueryCacheBase {
             cache.pending_timestamps.entry(cpu_addr).or_insert(report_timestamp);
         }
         let sub_container = cache.cached_queries.entry(cont_addr).or_default();
+        cache.active_page_filter.set_page(cont_addr);
         if let Some(old) = sub_container.insert(base, query_location) {
             Self::obtain_query(runtime, old, |old_query| {
                 old_query.flags |= QueryFlagBits::IS_REWRITTEN;
@@ -539,6 +541,10 @@ impl QueryCacheBase {
                 && contents.get(&base) == Some(&loc)
             {
                 contents.remove(&base);
+                if contents.is_empty() {
+                    self.cached_queries.remove(&cont_addr);
+                    self.active_page_filter.clear_page(cont_addr);
+                }
             }
             self.unregister_scratch[streamer_id].push(query_id);
         }

@@ -107,6 +107,81 @@ impl PageFilter {
     }
 }
 
+/// Clearable 4 KiB device page bitmap shared between the renderer thread (writer) and the
+/// split front thread (lock-free reader). Tracks only pages that currently hold live data
+/// (e.g. GPU-modified images or cached query reports) so reused command-list pages do not
+/// trigger false front-to-back stalls.
+#[derive(Clone)]
+pub struct ActivePageFilter {
+    words: Arc<[AtomicU64]>,
+    active_pages: Arc<AtomicU64>,
+}
+
+impl Default for ActivePageFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivePageFilter {
+    pub fn new() -> Self {
+        Self {
+            words: (0..NUM_WORDS).map(|_| AtomicU64::new(0)).collect(),
+            active_pages: Arc::default(),
+        }
+    }
+
+    /// Marks one 4 KiB device page index (`address >> 12`) as active.
+    pub fn set_page(&self, page: u64) {
+        if page >= NUM_PAGES {
+            return;
+        }
+        let bit = 1u64 << (page & 63);
+        let prev = self.words[(page >> 6) as usize].fetch_or(bit, Ordering::Release);
+        if prev & bit == 0 {
+            self.active_pages.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Clears one 4 KiB device page index (`address >> 12`).
+    pub fn clear_page(&self, page: u64) {
+        if page >= NUM_PAGES {
+            return;
+        }
+        let bit = 1u64 << (page & 63);
+        let prev = self.words[(page >> 6) as usize].fetch_and(!bit, Ordering::Release);
+        if prev & bit != 0 {
+            self.active_pages.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Whether any active page overlaps `[address, address + size)`.
+    pub fn any(&self, address: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let first = address >> PAGE_BITS;
+        let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
+        if last >= NUM_PAGES {
+            return true;
+        }
+        if self.active_pages.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut page = first;
+        while page <= last {
+            let bit = page & 63;
+            let count = (64 - bit).min(last - page + 1);
+            if self.words[(page >> 6) as usize].load(Ordering::Acquire) & mask_of(bit, count) != 0
+            {
+                return true;
+            }
+            page += count;
+        }
+        false
+    }
+}
+
 /// Single-threaded non-atomic 4 KiB device page bitmap (2 MiB).
 pub struct FastPageBitmap {
     words: Box<[u64]>,
@@ -215,5 +290,28 @@ impl FastPageBitmap {
             page += count;
         }
         added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActivePageFilter;
+
+    #[test]
+    fn active_page_filter_set_clear_and_range() {
+        let filter = ActivePageFilter::new();
+        assert!(!filter.any(0x1000, 0x4000));
+        filter.set_page(2);
+        assert!(!filter.any(0x1000, 0x1000));
+        assert!(filter.any(0x2000, 0x100));
+        assert!(filter.any(0x1f00, 0x200));
+        assert!(!filter.any(0x3000, 0x1000));
+        filter.set_page(65);
+        assert!(filter.any(65 << 12, 16));
+        filter.clear_page(2);
+        assert!(!filter.any(0x2000, 0x100));
+        assert!(filter.any(65 << 12, 16));
+        filter.clear_page(65);
+        assert!(!filter.any(0, 1 << 20));
     }
 }

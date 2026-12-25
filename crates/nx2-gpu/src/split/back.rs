@@ -143,15 +143,15 @@ impl BackState {
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
-                    let mut next = Some(first);
-                    while let Some(entry) = next {
-                        context.do_entry(&entry, &mut words, is_ending);
-                        let is_method =
-                            |entry: &Entry<_>| !matches!(entry, Entry::Call(_) | Entry::Channel(_));
-                        next = match entries.as_slice().first().is_some_and(is_method) {
-                            true => entries.next(),
-                            false => None,
-                        };
+                    context.do_entry(&first, &mut words, is_ending);
+                    while entries
+                        .as_slice()
+                        .first()
+                        .is_some_and(|e| !matches!(e, Entry::Call(_) | Entry::Channel(_)))
+                    {
+                        if let Some(next) = entries.next() {
+                            context.do_entry(&next, &mut words, is_ending);
+                        }
                     }
                 }
             }

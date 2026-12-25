@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, VAddr};
-use crate::page_filter::PageFilter;
+use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::query_cache::query_base::QueryBase;
 use crate::query_cache::query_cache_::MAX_QUERY_TYPES;
 use crate::query_cache::types::QueryType;
@@ -65,6 +65,8 @@ type ContentCache = HashMap<u64, HashMap<u32, QueryLocation>>;
 pub struct QueryCacheBase {
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
     pub page_filter: PageFilter,
+    /// Device pages currently holding at least one live cached query report.
+    pub active_page_filter: ActivePageFilter,
 
     pub(super) cached_queries: ContentCache,
     /// Report base -> timestamp. Query slots can be reused before WFI, so keep values independent of streamer-local query IDs.
@@ -307,6 +309,10 @@ impl QueryCacheBase {
                 }
                 if REMOVE_FROM_CACHE {
                     contents.remove(&offset);
+                    if contents.is_empty() {
+                        self.cached_queries.remove(&page);
+                        self.active_page_filter.clear_page(page);
+                    }
                 }
             }
             return;
@@ -331,6 +337,10 @@ impl QueryCacheBase {
                 contents.retain(|&offset, &mut location| {
                     !overlaps(runtime, page_start + u64::from(offset), location)
                 });
+                if contents.is_empty() {
+                    self.cached_queries.remove(&page);
+                    self.active_page_filter.clear_page(page);
+                }
             }
         }
     }

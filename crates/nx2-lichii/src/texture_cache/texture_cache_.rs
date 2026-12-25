@@ -35,7 +35,7 @@ use crate::kepler_compute::KeplerCompute;
 use crate::maxwell_3d::{Maxwell3D, SamplerBinding, window_origin};
 use crate::maxwell_dma as dma;
 use crate::memory_manager::MemoryManager;
-use crate::page_filter::PageFilter;
+use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::renderer_vulkan::vk_texture_cache::{
     BufferType, Image, ImageAlloc, ImageView, Runtime, Sampler,
@@ -764,6 +764,9 @@ impl TextureCache {
             active_channel_ids: Vec::new(),
             address_spaces: Default::default(),
             page_filter: Arc::new(PageFilter::new()),
+            gpu_modified_page_filter: Arc::new(ActivePageFilter::new()),
+            gpu_modified_page_counts: Default::default(),
+            gpu_modified_ranges: Default::default(),
             gc_deletes: 0,
             gc_costly_deletes: 0,
             gc_download_deletes: 0,
@@ -3788,6 +3791,7 @@ impl TextureCache {
             let (cpu_addr, size) = (image.cpu_addr, image.guest_size_bytes);
             self.forget_read_traps(cpu_addr, size);
         }
+        self.untrack_gpu_modified_image(image_id);
     }
 
     /// Writes the images to guest memory, oldest contents first, waiting for the GPU once per
@@ -6376,6 +6380,7 @@ impl TextureCache {
             }
             if (self.slot_images[copy_object.id].flags & ImageFlagBits::GpuModified).any() {
                 self.slot_images[new_image_id].flags |= ImageFlagBits::GpuModified;
+                self.track_gpu_modified_image(new_image_id);
                 self.arm_image_read_traps(new_image_id);
                 let overlap = &self.slot_images[copy_object.id];
                 let new_image = &self.slot_images[new_image_id];
@@ -7347,6 +7352,7 @@ impl TextureCache {
         image_id: ImageId,
         immediate_delete: bool,
     ) {
+        self.untrack_gpu_modified_image(image_id);
         self.image_structure_serial += 1;
         self.images_deleted += 1;
         self.churn.deleted += 1;
@@ -7729,6 +7735,73 @@ impl TextureCache {
         }
     }
 
+    /// Track 4 KiB device pages covered by a currently GPU-modified image in the active bitmap.
+    fn track_gpu_modified_image(&mut self, image_id: ImageId) {
+        if self.gpu_modified_ranges.contains_key(&image_id) {
+            return;
+        }
+        let image = &self.slot_images[image_id];
+        let mut ranges = Vec::new();
+        if (image.flags & ImageFlagBits::Sparse).none() {
+            if image.cpu_addr < !(1u64 << 40) && image.guest_size_bytes > 0 {
+                let first = image.cpu_addr >> 12;
+                let last =
+                    image.cpu_addr.wrapping_add(image.guest_size_bytes).wrapping_sub(1) >> 12;
+                ranges.push((first, last));
+            }
+        } else {
+            let segs: Vec<(DAddr, usize)> = if (image.flags & ImageFlagBits::Registered).any() {
+                self.sparse_map_ranges(image_id)
+            } else {
+                self.sparse_segments(image_id)
+                    .into_iter()
+                    .map(|(_, cpu_addr, size)| (cpu_addr, size))
+                    .collect()
+            };
+            for (cpu_addr, size) in segs {
+                if size > 0 {
+                    let first = cpu_addr >> 12;
+                    let last = cpu_addr.wrapping_add(size as u64).wrapping_sub(1) >> 12;
+                    ranges.push((first, last));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        for &(first, last) in &ranges {
+            for page in first..=last {
+                let count = self.gpu_modified_page_counts.entry(page).or_insert(0);
+                if *count == 0 {
+                    self.gpu_modified_page_filter.set_page(page);
+                }
+                *count += 1;
+            }
+        }
+        self.gpu_modified_ranges.insert(image_id, ranges);
+    }
+
+    /// Release 4 KiB device page refs when an image is downloaded, invalidated, or deleted.
+    fn untrack_gpu_modified_image(&mut self, image_id: ImageId) {
+        let Some(ranges) = self.gpu_modified_ranges.remove(&image_id) else {
+            return;
+        };
+        for (first, last) in ranges {
+            for page in first..=last {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.gpu_modified_page_counts.entry(page)
+                {
+                    let count = entry.get_mut();
+                    *count -= 1;
+                    if *count == 0 {
+                        entry.remove();
+                        self.gpu_modified_page_filter.clear_page(page);
+                    }
+                }
+            }
+        }
+    }
+
     /// Mark an image as modified from the GPU
     ///
     /// The end of the C++ function drops the GOB order views of hinted textures in single titles
@@ -7741,7 +7814,9 @@ impl TextureCache {
         image.cpu_replaced_layers.clear();
         image.cpu_replaced_ranges.clear();
         image.storage_written_levels = 0;
-        if !was_modified || image.info.forced_flushed {
+        let forced_flushed = image.info.forced_flushed;
+        self.track_gpu_modified_image(image_id);
+        if !was_modified || forced_flushed {
             self.arm_image_read_traps(image_id);
         }
         self.modification_tick += 1;
@@ -7794,6 +7869,7 @@ impl TextureCache {
         image.storage_written_levels = 0;
         if any_modified {
             image.flags |= ImageFlagBits::GpuModified;
+            self.track_gpu_modified_image(image_id);
             self.arm_image_read_traps(image_id);
         }
         aliased_images.sort_by_key(|aliased| self.slot_images[aliased.id].modification_tick);
@@ -7837,7 +7913,9 @@ impl TextureCache {
         if invalidate {
             let image = &mut self.slot_images[image_id];
             image.flags &= !(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
-            if (image.flags & ImageFlagBits::Tracked).none() {
+            let needs_track = (image.flags & ImageFlagBits::Tracked).none();
+            self.untrack_gpu_modified_image(image_id);
+            if needs_track {
                 self.track_image(image_id);
             }
         } else {

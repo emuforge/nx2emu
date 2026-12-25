@@ -41,7 +41,7 @@ use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
 use crate::memory_manager::MemoryManagers;
-use crate::page_filter::PageFilter;
+use crate::page_filter::ActivePageFilter;
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
 };
@@ -653,8 +653,8 @@ const fn is_indexed(kind: DrawKind) -> bool {
 
 /// The pages of the caches, for the front of the split graphics thread.
 struct CacheView {
-    images: Arc<PageFilter>,
-    reports: PageFilter,
+    images: Arc<ActivePageFilter>,
+    reports: ActivePageFilter,
     slots: Option<Arc<ListSlotHolds>>,
 }
 
@@ -709,8 +709,8 @@ impl Renderer for VulkanRenderer {
         let rasterizer = &mut lock(&self.inner).renderer.rasterizer;
         let has_slots = rasterizer.nx2_list_slots_supported();
         Some(Arc::new(CacheView {
-            images: rasterizer.texture_cache.page_filter.clone(),
-            reports: rasterizer.query_cache.page_filter.clone(),
+            images: rasterizer.texture_cache.gpu_modified_page_filter.clone(),
+            reports: rasterizer.query_cache.active_page_filter.clone(),
             slots: has_slots.then(|| rasterizer.nx2_list_slot_holds()),
         }))
     }
