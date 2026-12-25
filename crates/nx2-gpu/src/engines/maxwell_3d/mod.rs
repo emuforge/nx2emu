@@ -417,23 +417,27 @@ impl Context<'_> {
         }
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         maxwell_3d.groups = maxwell_3d.groups | groups;
-        let regs = maxwell_3d.regs.reg_array_mut();
-        let shadow = maxwell_3d.shadow_state.reg_array_mut();
+        let regs = maxwell_3d.regs.reg_array_fixed_mut();
+        let shadow = maxwell_3d.shadow_state.reg_array_fixed_mut();
         let track_shadow = matches!(
             ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
         let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-        let t0 = &tables[0];
-        let t1 = &tables[1];
+        let t0: &[u8; NUM_REGS] = &tables[0];
+        let t1: &[u8; NUM_REGS] = &tables[1];
         // Fuse register store, dirty flag raises, and `render_view_writes` tracking in a single
-        // pass with hoisted `track_shadow` (matching Lichii `maxwell_3d.cpp:912-999`).
+        // pass with hoisted `track_shadow` and a single `< NUM_REGS` guard per entry so LLVM
+        // proves all 7 fixed-array accesses in bounds (matching Lichii `maxwell_3d.cpp:912-999`).
         match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
             (true, Some(rv)) => {
                 let mut words_mask = rv.dirty_words_mask();
                 let mut key = rv.key_dirty();
                 for &entry in writes {
                     let method = (entry as u32) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
@@ -446,6 +450,9 @@ impl Context<'_> {
             (true, None) => {
                 for &entry in writes {
                     let method = (entry as u32) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
@@ -458,6 +465,9 @@ impl Context<'_> {
                 let mut key = rv.key_dirty();
                 for &entry in writes {
                     let method = (entry as u32) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     flags[usize::from(t0[method])] = true;
@@ -469,6 +479,9 @@ impl Context<'_> {
             (false, None) => {
                 for &entry in writes {
                     let method = (entry as u32) as usize;
+                    if method >= NUM_REGS {
+                        continue;
+                    }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     flags[usize::from(t0[method])] = true;

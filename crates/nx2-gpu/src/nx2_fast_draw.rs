@@ -408,14 +408,14 @@ pub fn take_delta(out: &mut Delta) {
     G_THREAD_DELTA.with_borrow_mut(|state| {
         let delta = &mut state.delta;
         out.binds = delta.binds;
-        let nw = delta.num_writes as usize;
-        out.num_writes = delta.num_writes;
+        let nw = (delta.num_writes as usize).min(Delta::MAX_WRITES);
+        out.num_writes = nw as u32;
         if nw != 0 {
             out.write_begin[..nw].copy_from_slice(&delta.write_begin[..nw]);
             out.write_end[..nw].copy_from_slice(&delta.write_end[..nw]);
         }
-        let ndw = delta.num_device_writes as usize;
-        out.num_device_writes = delta.num_device_writes;
+        let ndw = (delta.num_device_writes as usize).min(Delta::MAX_WRITES);
+        out.num_device_writes = ndw as u32;
         if ndw != 0 {
             out.device_begin[..ndw].copy_from_slice(&delta.device_begin[..ndw]);
             out.device_end[..ndw].copy_from_slice(&delta.device_end[..ndw]);
@@ -444,7 +444,7 @@ fn append_range(
     begin: u64,
     end: u64,
 ) -> bool {
-    let used = *count as usize;
+    let used = (*count as usize).min(Delta::MAX_WRITES);
     if used > 0 {
         // Fast path: sequential constant-buffer writes almost always extend the newest entry.
         let last = used - 1;

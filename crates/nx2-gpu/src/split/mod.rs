@@ -152,11 +152,13 @@ impl Split {
             .name("draws".to_owned())
             .spawn(move || state.run(back))
             .expect("the system can start a thread");
+        let mut launches = Launches::default();
+        launches.take_over(crate::native_qmd::NativeQmdScheduler::default());
         Ok(Self {
             ring,
             _thread: Joined(Some(thread)),
             writes: Writes::default(),
-            launches: Launches::default(),
+            launches,
             view,
             pages,
             notes,

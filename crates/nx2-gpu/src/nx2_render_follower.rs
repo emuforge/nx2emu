@@ -124,13 +124,9 @@ struct Shared<P, L> {
     slots: Box<[Mutex<Slot<P, L>>]>,
     /// Ring position of packet `n` at `n & mask`: lock-free read by [`Sender::floor`] / [`Receiver::floor`].
     positions: Box<[AtomicU64]>,
-    /// Producer-side published write count (slots).
+    /// Producer-side published slot / packet count (`write == pushed`).
     sent: CachePadded<AtomicU64>,
-    /// Producer-side published packet count (for `floor()`).
-    sent_packets: CachePadded<AtomicU64>,
-    /// Consumer-side freed slot count.
-    freed: CachePadded<AtomicU64>,
-    /// Consumer-side completed packet number.
+    /// Consumer-side completed & freed packet count (`read_at == played`).
     played: CachePadded<AtomicU64>,
     /// Wake signal for GPURender (either internal or bound externally).
     r_wake: Arc<WakeSignal>,
@@ -142,9 +138,9 @@ impl<P, L> Shared<P, L> {
     #[inline]
     fn floor(&self) -> u64 {
         let done = self.played.0.load(Ordering::Acquire);
-        let count = self.sent_packets.0.load(Ordering::Acquire);
+        let count = self.sent.0.load(Ordering::Acquire);
         if done < count {
-            self.positions[((done + 1) as usize) & self.mask].load(Ordering::Acquire)
+            self.positions[((done + 1) as usize) & self.mask].load(Ordering::Relaxed)
         } else {
             u64::MAX
         }
@@ -221,8 +217,6 @@ pub fn follower<P: Default + Send, L: Send>(config: Config) -> (Sender<P, L>, Re
         slots,
         positions,
         sent: CachePadded(AtomicU64::new(0)),
-        sent_packets: CachePadded(AtomicU64::new(0)),
-        freed: CachePadded(AtomicU64::new(0)),
         played: CachePadded(AtomicU64::new(0)),
         r_wake,
         e_wake: WakeSignal::new(),
@@ -408,7 +402,7 @@ impl<P, L> Sender<P, L> {
             let capacity = shared.capacity as u64;
             let mut freed_cache = self.freed_cache;
             let wait_result = self.engine_wait(|| {
-                freed_cache = shared.freed.0.load(Ordering::Acquire);
+                freed_cache = shared.played.0.load(Ordering::Acquire);
                 write - freed_cache < capacity
             });
             self.freed_cache = freed_cache;
@@ -424,7 +418,7 @@ impl<P, L> Sender<P, L> {
     fn commit(&mut self, number: u64, position: u64) {
         self.pushed = number;
         self.shared.positions[(number as usize) & self.shared.mask]
-            .store(position, Ordering::Release);
+            .store(position, Ordering::Relaxed);
         self.write += 1;
         if (number & 63) == 0 {
             let depth = number - self.shared.played.0.load(Ordering::Relaxed);
@@ -432,8 +426,8 @@ impl<P, L> Sender<P, L> {
                 self.max_depth = depth;
             }
         }
-        // Position before count: `floor()` reads it after an Acquire of `sent_packets`.
-        self.shared.sent_packets.0.store(number, Ordering::Release);
+        // Position stored above becomes visible via `sent`'s SeqCst release; `floor()` reads
+        // `positions` after an Acquire load of `sent`.
         self.shared.sent.0.store(self.write, Ordering::SeqCst);
         self.shared.wake_render();
     }
@@ -491,7 +485,6 @@ impl<P, L> Receiver<P, L> {
                 (kind, number)
             };
             self.read_at += 1;
-            self.shared.freed.0.store(self.read_at, Ordering::Release);
             self.shared.played.0.store(number, Ordering::SeqCst);
             self.shared.wake_engine();
             return kind;

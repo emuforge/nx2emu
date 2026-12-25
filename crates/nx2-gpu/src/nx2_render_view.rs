@@ -320,9 +320,12 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
             flags[i] = (flags[i] & !FORWARDED[i]) | packet.raised[i];
         }
     } else {
-        let dst = view.regs.reg_array_mut();
+        let dst = view.regs.reg_array_fixed_mut();
         for pair in &packet.words {
-            dst[pair.index as usize] = pair.value;
+            let idx = pair.index as usize;
+            if idx < NUM_REGS {
+                dst[idx] = pair.value;
+            }
         }
         let flags = &mut view.dirty.flags;
         let raised = &packet.raised;
@@ -428,18 +431,20 @@ impl Writes {
     }
 
     /// Inline single-register accumulation for fused state-register write loops
-    /// (`Nx2RenderView::Writes::NoteUncheckedInto`).
+    /// (`Nx2RenderView::Writes::NoteUncheckedInto`). Guarded by `< NUM_REGS` so LLVM eliminates
+    /// bounds checks on `WATCH_MASK`, `self.dirty`, and `self.key_mask`.
     #[inline]
     pub fn note_unchecked_into(&mut self, index: usize, words_mask: &mut u64, key: &mut u64) {
-        if index < NUM_REGS {
-            let word = index >> 6;
-            let bit = 1_u64 << (index & 63);
-            let masked = WATCH_MASK[word] & bit;
-            if masked != 0 {
-                self.dirty[word] |= masked;
-                *words_mask |= 1_u64 << word;
-                *key |= self.key_mask[word] & bit;
-            }
+        if index >= NUM_REGS {
+            return;
+        }
+        let word = index >> 6;
+        let bit = 1_u64 << (index & 63);
+        let masked = WATCH_MASK[word] & bit;
+        if masked != 0 {
+            self.dirty[word] |= masked;
+            *words_mask |= 1_u64 << word;
+            *key |= self.key_mask[word] & bit;
         }
     }
 
@@ -491,12 +496,13 @@ impl Writes {
     }
 
     /// Packs into an existing `packet` (reusing its backing allocations).
+    #[inline]
     pub fn pack_into(&mut self, engine: &Maxwell3D, events: bool, packet: &mut Packet) {
         packet.reset_for_pack();
         let src_flags = &engine.dirty.flags;
         let values = values_of(engine);
         packet.draw = draw_of(engine);
-        let reg_array = engine.regs.reg_array();
+        let reg_array = engine.regs.reg_array_fixed();
         if !self.seeded {
             self.seeded = true;
             let mut now = [false; 256];
@@ -511,7 +517,9 @@ impl Writes {
                 }
             }
             packet.raised = now;
-            packet.diff = None;
+            if packet.diff.is_some() {
+                packet.diff = None;
+            }
             packet.values = values;
             packet.has_values = true;
             self.key_words_written = true;
@@ -541,44 +549,23 @@ impl Writes {
         self.key_words_written |= key_dirty != 0;
         self.key_dirty = 0;
         if wm_all != 0 {
-            if (wm_all & (wm_all - 1)) == 0 {
-                // Single dirty word fast path (most common draw delta).
-                let word = wm_all.trailing_zeros() as usize;
+            let mut wm = wm_all;
+            while wm != 0 {
+                let word = wm.trailing_zeros() as usize;
+                if word >= MASK_WORDS {
+                    break;
+                }
+                wm &= wm - 1;
                 let mut bits = std::mem::replace(&mut self.dirty[word], 0);
-                packet.words.reserve(bits.count_ones() as usize);
                 let reg_base = (word * 64) as u32;
                 while bits != 0 {
                     let index = reg_base + bits.trailing_zeros();
                     bits &= bits - 1;
                     packet.words.push(RegPair { index, value: reg_array[index as usize] });
                 }
-            } else {
-                let mut total = 0usize;
-                let mut wm = wm_all;
-                while wm != 0 {
-                    let word = wm.trailing_zeros() as usize;
-                    wm &= wm - 1;
-                    total += self.dirty[word].count_ones() as usize;
-                }
-                packet.words.reserve(total);
-                let mut wm = wm_all;
-                while wm != 0 {
-                    let word = wm.trailing_zeros() as usize;
-                    wm &= wm - 1;
-                    let mut bits = std::mem::replace(&mut self.dirty[word], 0);
-                    let reg_base = (word * 64) as u32;
-                    while bits != 0 {
-                        let index = reg_base + bits.trailing_zeros();
-                        bits &= bits - 1;
-                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
-                    }
-                }
             }
         }
-        let bind_or = self.binds[0] | self.binds[1];
-        if bind_or != 0 {
-            let total = (self.binds[0].count_ones() + self.binds[1].count_ones()) as usize;
-            packet.binds.reserve(total);
+        if (self.binds[0] | self.binds[1]) != 0 {
             for (word, bits_ref) in self.binds.iter_mut().enumerate() {
                 let mut bits = std::mem::replace(bits_ref, 0);
                 while bits != 0 {
@@ -602,7 +589,9 @@ impl Writes {
             // Unlend fast path: copy `src_flags` directly into `packet.raised` (single 256-byte
             // SIMD memcpy) and clear the 34 non-forwarded entries, without touching `consumed` or
             // `cleared`.
-            packet.diff = None;
+            if packet.diff.is_some() {
+                packet.diff = None;
+            }
             packet.raised.copy_from_slice(src_flags);
             packet.raised[dirty_flags::NullEntry as usize] = false;
             packet.raised[dirty_flags::IndexBuffer as usize] = false;

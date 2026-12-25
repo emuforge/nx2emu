@@ -462,6 +462,9 @@ impl Context<'_> {
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     #[inline]
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
+        if method >= NUM_REGS {
+            return;
+        }
         let flags = self.shared.front_threed_flags[method];
         let has_back_owned = self.channel.front.has_any_back_owned();
         // Ultra-fast path for known non-executable 3D state writes in Track / TrackWithFilter /
@@ -471,8 +474,8 @@ impl Context<'_> {
             let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
                 ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
-                    let reg_slot = &mut maxwell_3d.regs.reg_array_mut()[method];
-                    let sh_slot = &mut maxwell_3d.shadow_state.reg_array_mut()[method];
+                    let reg_slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[method];
+                    let sh_slot = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()[method];
                     if *reg_slot == argument && *sh_slot == argument {
                         return;
                     }
@@ -487,7 +490,7 @@ impl Context<'_> {
                     return;
                 }
                 ShadowRamControl::Passthrough => {
-                    let slot = &mut maxwell_3d.regs.reg_array_mut()[method];
+                    let slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[method];
                     if *slot == argument {
                         return;
                     }
@@ -511,9 +514,9 @@ impl Context<'_> {
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-                maxwell_3d.regs.reg_array_mut()[method] = argument;
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
                 if tracked {
-                    maxwell_3d.shadow_state.reg_array_mut()[method] = argument;
+                    maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;
                 }
                 let const_buffer = &mut maxwell_3d.regs.const_buffer;
                 let base_offset = const_buffer.offset;
@@ -1713,7 +1716,7 @@ impl Context<'_> {
                     let sync_target = split.writes.sync_position().min(split.ring.position());
                     let start = Instant::now();
                     if split.ring.wait_until(sync_target) {
-                        split.waits.add("a list, until the back is there", start.elapsed());
+                        split.waits.add("a list, until the back is there (sync)", start.elapsed());
                     }
                     past_sync = true;
                     let Some(retry) = split.view.try_read_gpu_written_command_list(
@@ -1834,7 +1837,7 @@ impl Context<'_> {
         if !is_newer && !ran {
             let start = Instant::now();
             if split.ring.wait_until(target) {
-                split.waits.add("a list, until the back is there", start.elapsed());
+                split.waits.add("a list, until the back is there (writers)", start.elapsed());
             }
             is_written = false;
             is_newer = false;
@@ -1894,7 +1897,7 @@ impl Context<'_> {
             if copy_target > split.ring.last_run() {
                 let start = Instant::now();
                 if split.ring.wait_until(copy_target) {
-                    split.waits.add("a list, until the back is there", start.elapsed());
+                    split.waits.add("a list, until the back is there (copies)", start.elapsed());
                 }
             }
             if let Some(words) =

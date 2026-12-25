@@ -38,6 +38,7 @@ struct Key {
 /// `BoundConstantBuffer`
 #[derive(Clone, Copy, Debug)]
 struct Slot {
+    valid: bool,
     key: Key,
     /// `None`: the general path writes its data.
     device: Option<DAddr>,
@@ -46,11 +47,27 @@ struct Slot {
     cached_place: Option<PAddr>,
 }
 
+impl Slot {
+    const EMPTY: Self = Self {
+        valid: false,
+        key: Key { address: 0, size: 0, space: 0, host_serial: 0, headers: None },
+        device: None,
+        cached_page: DAddr::MAX,
+        cached_place: None,
+    };
+}
+
 /// The constant buffers that were last translated.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct BoundConstantBuffers {
-    slots: [Option<Slot>; SLOTS],
+    slots: [Slot; SLOTS],
     next: usize,
+}
+
+impl Default for BoundConstantBuffers {
+    fn default() -> Self {
+        Self { slots: [Slot::EMPTY; SLOTS], next: 0 }
+    }
 }
 
 impl BoundConstantBuffers {
@@ -58,25 +75,21 @@ impl BoundConstantBuffers {
     #[inline]
     fn get(&mut self, key: Key, translate: impl FnOnce() -> Option<DAddr>) -> &mut Slot {
         // Fast path: slot 0 hit (~90%+ of consecutive constant buffer writes).
-        if self.slots[0].as_ref().is_some_and(|slot| slot.key == key) {
-            return self.slots[0].as_mut().expect("checked");
+        if self.slots[0].valid && self.slots[0].key == key {
+            return &mut self.slots[0];
         }
-        let n = (1..SLOTS)
-            .find(|&i| self.slots[i].as_ref().is_some_and(|slot| slot.key == key))
-            .map(|i| {
+        for i in 1..SLOTS {
+            if self.slots[i].valid && self.slots[i].key == key {
                 self.slots.swap(0, i);
-                0
-            })
-            .unwrap_or_else(|| {
-                self.next = self.next.wrapping_add(1);
-                let idx = self.next % SLOTS;
-                self.slots[idx] = None;
-                idx
-            });
-        self.slots[n].get_or_insert_with(|| {
-            let device = translate();
-            Slot { key, device, cached_page: DAddr::MAX, cached_place: None }
-        })
+                return &mut self.slots[0];
+            }
+        }
+        self.next = self.next.wrapping_add(1);
+        let idx = self.next & (SLOTS - 1);
+        let device = translate();
+        self.slots[idx] =
+            Slot { valid: true, key, device, cached_page: DAddr::MAX, cached_place: None };
+        &mut self.slots[idx]
     }
 }
 
@@ -176,7 +189,9 @@ impl Context<'_> {
         let cached_unchanged = matches
             && !renderer.may_be_gpu_written(device, size as u64)
             && renderer.is_range_cached(device, size);
-        if !(cached_unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
+        let skip_delta =
+            cached_unchanged && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
+        if !skip_delta {
             nx2_fast_draw::note_constant_and_device_data_with(
                 full_fast_draw,
                 begin,

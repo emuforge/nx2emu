@@ -666,12 +666,14 @@ impl Queue {
     }
 
     /// [`Renderer::is_rasterizer`].
+    #[inline]
     pub(crate) const fn is_rasterizer(&self) -> bool {
         self.2
     }
 
     /// The renderer when it is called directly. One that has a thread is not a rasterizer, and what only those are asked has
     /// the answer of the default bodies of [`Renderer`] then.
+    #[inline]
     fn here(&mut self) -> Option<&mut dyn Renderer> {
         match &mut self.0 {
             Way::Direct(renderer, _) => Some(renderer.as_mut()),
@@ -861,6 +863,7 @@ impl Queue {
         }
     }
 
+    #[inline]
     pub(crate) fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
         match &self.0 {
             Way::Direct(renderer, _) => renderer.read_downloads_may_cover(addr, size),
@@ -868,6 +871,7 @@ impl Queue {
         }
     }
 
+    #[inline]
     pub(crate) fn is_range_cached(&self, addr: DAddr, size: usize) -> bool {
         match &self.0 {
             Way::Direct(renderer, _) => renderer.is_range_cached(addr, size),
@@ -918,6 +922,7 @@ impl Queue {
         }
     }
 
+    #[inline]
     pub(crate) fn may_be_gpu_written(&mut self, addr: DAddr, size: u64) -> bool {
         self.here().is_none_or(|renderer| renderer.may_be_gpu_written(addr, size))
     }

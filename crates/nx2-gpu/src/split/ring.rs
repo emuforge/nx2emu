@@ -34,8 +34,9 @@ const RING_MASK: usize = RING_SLOTS - 1;
 const INITIAL_FREE_BATCHES: usize = 64;
 /// Max registers coalesced into one `StateBlock` entry (matches Lichii's 128-reg block).
 const MAX_STATE_BLOCK: u16 = 128;
-/// Max words coalesced into one `CbData` entry (matches Lichii's 64-word block).
-const MAX_CB_BLOCK: u16 = 64;
+/// Max words coalesced into one `CbData` entry (matches `CB_WORDS_PUBLISH` so up to 1 KiB
+/// constant uploads stay in a single `write_bound_constant_buffer` call).
+const MAX_CB_BLOCK: u16 = 256;
 /// Spin budget before parking in the kernel.
 const SPIN_BUDGET: Duration = Duration::from_micros(15);
 /// Fast spin iterations before calling `Instant::now()` (avoids vDSO calls on sub-us waits).
@@ -181,8 +182,8 @@ struct Common<T> {
     fenced_landed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
     is_idle: CachePadded<AtomicBool>,
-    /// The front sleeps until there is something to do.
-    front_sleeps: AtomicBool,
+    /// The front sleeps until there is something to do (cache-line isolated from back flags).
+    front_sleeps: CachePadded<AtomicBool>,
     /// The front end was dropped.
     front_gone: AtomicBool,
     /// The back's thread has ended.
@@ -219,7 +220,7 @@ impl<T> Common<T> {
             consumed: CachePadded(AtomicU64::new(0)),
             fenced_landed: CachePadded(AtomicU64::new(0)),
             is_idle: CachePadded(AtomicBool::new(false)),
-            front_sleeps: AtomicBool::new(false),
+            front_sleeps: CachePadded(AtomicBool::new(false)),
             front_gone: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
             target: CachePadded(AtomicU64::new(u64::MAX)),
@@ -291,7 +292,7 @@ impl<T> Front<T> {
     }
 
     pub fn set_sleeping(&self, is_asleep: bool) {
-        self.common.front_sleeps.store(is_asleep, Ordering::Relaxed);
+        self.common.front_sleeps.0.store(is_asleep, Ordering::Relaxed);
     }
 
     /// How far the back is.
@@ -723,7 +724,7 @@ pub(crate) enum Next<T> {
 
 impl<T> Back<T> {
     pub fn front_sleeps(&self) -> bool {
-        self.common.front_sleeps.load(Ordering::Relaxed)
+        self.common.front_sleeps.0.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -832,7 +833,7 @@ impl<T> Back<T> {
 
     /// The urgent calls whose position is reached.
     pub fn urgent(&mut self) -> Vec<Call<T>> {
-        if !self.common.has_urgent.load(Ordering::SeqCst) {
+        if !self.common.has_urgent.load(Ordering::Acquire) {
             return Vec::new();
         }
         let consumed = self.common.consumed.0.load(Ordering::Relaxed);
@@ -1081,13 +1082,13 @@ mod tests {
         front.cb_data_words(0, &[10, 20, 30, 40], false);
         front.cb_data_words(16, &[50, 60], false);
         // More than MAX_CB_BLOCK words splits cleanly across blocks.
-        let big: Vec<u32> = (100..180).collect();
+        let big: Vec<u32> = (100..400).collect();
         front.cb_data_words(24, &big, false);
         front.set_publish_hold(false);
         front.publish();
         drop(front);
         let mut expected = vec![10, 20, 30, 40, 50, 60];
-        expected.extend(100..180);
+        expected.extend(100..400);
         assert_eq!(thread.join().unwrap(), expected);
     }
 

@@ -227,13 +227,12 @@ impl BackState {
                         last_progress = pos;
                     }
                     // Single-match inner loop over channel-scoped entries (eliminates double enum
-                    // dispatch into `do_entry` and keeps `Context` live across bursts).
+                    // dispatch into `do_entry` and `positions()`, keeping `Context` live across bursts).
                     for next in entries.by_ref() {
-                        let next_step = next.positions();
-                        match next {
+                        let next_step = match next {
                             Entry::Call(f) => {
                                 f(self);
-                                pos += next_step;
+                                pos += 1;
                                 if ring.waiting_target() <= pos {
                                     ring.notify_mid_batch(pos);
                                     last_progress = pos;
@@ -243,7 +242,7 @@ impl BackState {
                             Entry::Channel(id) => {
                                 self.current = id;
                                 self.context(|context| context.bind_channel());
-                                pos += next_step;
+                                pos += 1;
                                 if ring.waiting_target() <= pos {
                                     ring.notify_mid_batch(pos);
                                     last_progress = pos;
@@ -252,15 +251,19 @@ impl BackState {
                             }
                             Entry::FastDrawBreak => {
                                 nx2_fast_draw::break_unsplit(Reason::Call);
+                                1
                             }
                             Entry::FastDrawSync => {
                                 nx2_fast_draw::note_sync();
+                                1
                             }
                             Entry::NoteOwedListWord { device, value } => {
                                 context.shared.renderer.nx2_note_owed_list_word(device, value);
+                                1
                             }
                             Entry::ReleaseListSlot(slot) => {
                                 context.shared.renderer.nx2_release_list_slot(slot);
+                                1
                             }
                             Entry::Multi { class, method, count, pending } => {
                                 let (these, rest) = words.split_at(count as usize);
@@ -273,8 +276,15 @@ impl BackState {
                                         pending as usize,
                                     );
                                 }
+                                1
                             }
-                            _ if is_ending => {}
+                            Entry::StateBlock { count, .. } | Entry::CbData { count, .. }
+                                if is_ending =>
+                            {
+                                u64::from(count)
+                            }
+                            Entry::AddInstances { count, .. } if is_ending => u64::from(count),
+                            _ if is_ending => 1,
                             Entry::StateBlock {
                                 start,
                                 count,
@@ -290,11 +300,13 @@ impl BackState {
                                     first_break_method,
                                     groups,
                                 );
+                                u64::from(count)
                             }
                             Entry::CbData { base_offset, start, count, draw_pending } => {
                                 let slice =
                                     &cb_words[start as usize..start as usize + count as usize];
                                 context.maxwell_3d_write_cb_block(base_offset, slice, draw_pending);
+                                u64::from(count)
                             }
                             Entry::CbBind { stage, raw_config, draw_pending } => {
                                 context.maxwell_3d_bind_cb_fast(
@@ -302,9 +314,11 @@ impl BackState {
                                     raw_config,
                                     draw_pending,
                                 );
+                                1
                             }
                             Entry::Method { class, method, argument, is_last_call } => {
                                 context.do_method(class, method.into(), argument, is_last_call);
+                                1
                             }
                             Entry::AddInstances { count, topology } => {
                                 let maxwell_3d = &mut context.channel.engines.maxwell_3d;
@@ -321,9 +335,13 @@ impl BackState {
                                 maxwell_3d
                                     .draw_manager
                                     .add_deferred_instances(PrimitiveTopology(topology), count);
+                                u64::from(count)
                             }
-                            Entry::EndOfMacro => context.draw_deferred(false),
-                        }
+                            Entry::EndOfMacro => {
+                                context.draw_deferred(false);
+                                1
+                            }
+                        };
                         pos += next_step;
                         if ring.waiting_target() <= pos {
                             ring.notify_mid_batch(pos);

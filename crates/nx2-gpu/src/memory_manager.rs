@@ -210,6 +210,7 @@ impl Caching {
     }
 
     /// `RecordConstantBufferWrite`: for the next `FlushCaching`, joined with the write before when they touch.
+    #[inline]
     pub fn record_constant_buffer_write(&mut self, at: DAddr, size: usize) {
         if let Some((last, last_size)) = self.constant_buffer_writes.last_mut() {
             let (last_end, end) = (*last + *last_size as u64, at + size as u64);

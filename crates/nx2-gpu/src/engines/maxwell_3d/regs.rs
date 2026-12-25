@@ -5090,12 +5090,24 @@ impl VertexStream {
 
 impl Regs {
     /// `reg_array`.
+    #[inline]
     pub fn reg_array(&self) -> &[u32] {
-        bytemuck::cast_slice(bytemuck::bytes_of(self))
+        self.reg_array_fixed()
+    }
+    /// Fixed-size register array view (eliminates slice bounds checks in safe code).
+    #[inline]
+    pub fn reg_array_fixed(&self) -> &[u32; NUM_REGS] {
+        bytemuck::cast_ref(self)
     }
     /// The same, to write them.
+    #[inline]
     pub fn reg_array_mut(&mut self) -> &mut [u32] {
-        bytemuck::cast_slice_mut(bytemuck::bytes_of_mut(self))
+        self.reg_array_fixed_mut()
+    }
+    /// Fixed-size mutable register array view (eliminates slice bounds checks in safe code).
+    #[inline]
+    pub fn reg_array_fixed_mut(&mut self) -> &mut [u32; NUM_REGS] {
+        bytemuck::cast_mut(self)
     }
     pub fn is_shader_config_enabled(&self, index: usize) -> bool {
         // The VertexB is always enabled.
