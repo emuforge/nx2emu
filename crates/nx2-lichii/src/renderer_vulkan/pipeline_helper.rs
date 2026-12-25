@@ -941,7 +941,12 @@ pub fn push_image_descriptors_bindless(
                 image_view_id = NULL_IMAGE_VIEW_ID;
             }
             let image_view = &texture_cache.slot_image_views[image_view_id];
-            let (img_slot, vk_view) = image_view.bindless_sampled_slot(desc.type_, scheduler);
+            let (mut img_slot, mut vk_view) =
+                image_view.bindless_sampled_slot(desc.type_, scheduler);
+            if vk_view == vk::ImageView::null() {
+                (img_slot, vk_view) = texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID]
+                    .bindless_sampled_slot(desc.type_, scheduler);
+            }
             let samp_slot = texture_cache.slot_samplers[*sampler]
                 .bindless_slot_for(image_view, desc.is_depth, scheduler);
             if rescaling_active {
@@ -956,12 +961,20 @@ pub fn push_image_descriptors_bindless(
         for _ in 0..desc.count {
             let image_view_id = views[0].id;
             *views = &views[1..];
-            let vk_image_view = texture_cache.get_image_view_mut(image_view_id).storage_view(
+            let mut vk_image_view = texture_cache.get_image_view_mut(image_view_id).storage_view(
                 desc.type_,
                 desc.format,
                 desc.is_byte_addressed,
                 desc.read_format,
             );
+            if vk_image_view == vk::ImageView::null() {
+                vk_image_view = texture_cache.get_image_view_mut(NULL_IMAGE_VIEW_ID).storage_view(
+                    desc.type_,
+                    desc.format,
+                    false,
+                    None,
+                );
+            }
             if desc.is_written {
                 texture_cache.mark_storage_write(image_view_id);
             }

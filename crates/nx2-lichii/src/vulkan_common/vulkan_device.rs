@@ -1065,7 +1065,7 @@ impl Device {
         }
         let allocator = Arc::new(vma::Allocator::new(&vma::AllocatorCreateInfo {
             memory_budget: info.extensions.memory_budget,
-            buffer_device_address: info.extensions.buffer_device_address,
+            buffer_device_address: on(info.features.buffer_device_address.buffer_device_address),
             // 16 MiB blocks on discrete GPUs too: with 256 MiB ones, Switch 2 titles' mix of texture sizes left ~38% of the image
             // blocks empty (2 GB of an 8 GB card in title 1), which the texture cache counted as used and kept evicting textures
             // for. With 64 MiB ones textures created and deleted by the thousand still left ~1.7 GB of holes after ten minutes,
@@ -3128,17 +3128,13 @@ impl DeviceInfo {
             !std::env::var("NX2_BINDLESS_BDA")
                 .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("false"))
         });
-        if !*ENABLED || !self.extensions.buffer_device_address {
-            return false;
-        }
-        if self.instance_version < vk::API_VERSION_1_2 {
+        if !*ENABLED || self.instance_version < vk::API_VERSION_1_2 {
             return false;
         }
         let di = &self.features.descriptor_indexing;
         let f = &self.features.features;
         let props = &self.properties.descriptor_indexing;
-        on(self.features.buffer_device_address.buffer_device_address)
-            && on(self.features.robustness2.null_descriptor)
+        let ok = on(self.features.buffer_device_address.buffer_device_address)
             && on(f.shader_sampled_image_array_dynamic_indexing)
             && on(f.shader_storage_image_array_dynamic_indexing)
             && on(di.descriptor_binding_sampled_image_update_after_bind)
@@ -3151,7 +3147,8 @@ impl DeviceInfo {
             && props.max_descriptor_set_update_after_bind_sampled_images >= 16384
             && props.max_per_stage_descriptor_update_after_bind_sampled_images >= 16384
             && props.max_descriptor_set_update_after_bind_storage_images >= 4096
-            && props.max_per_stage_descriptor_update_after_bind_storage_images >= 4096
+            && props.max_per_stage_descriptor_update_after_bind_storage_images >= 4096;
+        ok
     }
 
     pub fn descriptor_buffer_properties(
@@ -3676,6 +3673,7 @@ feature_accessors! {
     supports_stippled_rectangular_lines => line_rasterization.stippled_rectangular_lines;
     supports_alpha_to_one => features.alpha_to_one;
     is_descriptor_binding_partially_bound_supported => descriptor_indexing.descriptor_binding_partially_bound;
+    is_buffer_device_address_supported => buffer_device_address.buffer_device_address;
     has_null_descriptor => robustness2.null_descriptor;
     has_exact_depth_bias_control => depth_bias_control.depth_bias_exact;
 }
@@ -3693,7 +3691,6 @@ macro_rules! extension_accessors {
 
 extension_accessors! {
     is_ext_descriptor_buffer_supported => descriptor_buffer;
-    is_buffer_device_address_supported => buffer_device_address;
     is_nv_viewport_swizzle_supported => viewport_swizzle;
     is_nv_viewport_array2_supported => viewport_array2;
     is_nv_geometry_shader_passthrough_supported => geometry_shader_passthrough;

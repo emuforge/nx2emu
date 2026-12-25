@@ -751,33 +751,40 @@ impl BindlessHeap {
             })
             .ok()?;
 
-        // Initialize slot 0 of all three bindings synchronously so slot 0 is always a valid
-        // descriptor for every sampler, sampled image, and storage image type.
+        // Initialize slot 0 of Binding 0 with the fallback sampler. When `nullDescriptor` is
+        // supported, also write `vk::ImageView::null()` to slot 0 of Bindings 1 and 2; otherwise
+        // `PARTIALLY_BOUND` leaves slot 0 unwritten and `NULL_IMAGE_VIEW_ID` supplies real typed
+        // null views.
         let null_samp_info = [vk::DescriptorImageInfo::default().sampler(*null_sampler)];
         let null_img_info = [vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::null())
             .image_layout(vk::ImageLayout::GENERAL)];
-        let init_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(BINDING_SAMPLER)
-                .dst_array_element(0)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&null_samp_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(BINDING_SAMPLED_IMAGE)
-                .dst_array_element(0)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&null_img_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(BINDING_STORAGE_IMAGE)
-                .dst_array_element(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&null_img_info),
-        ];
-        logical.update_descriptor_sets(&init_writes, &[]);
+        let samp_write = vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(BINDING_SAMPLER)
+            .dst_array_element(0)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&null_samp_info);
+        if device.has_null_descriptor() {
+            let init_writes = [
+                samp_write,
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(BINDING_SAMPLED_IMAGE)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&null_img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(BINDING_STORAGE_IMAGE)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&null_img_info),
+            ];
+            logical.update_descriptor_sets(&init_writes, &[]);
+        } else {
+            logical.update_descriptor_sets(&[samp_write], &[]);
+        }
 
         if device.names_objects() {
             set_layout.set_object_name_ext("Global bindless set layout");
