@@ -1375,6 +1375,7 @@ pub struct Profile {
     pub has_broken_mesh_user_sgprs: bool,
     pub min_ssbo_alignment: u64,
     pub max_user_clip_distances: u32,
+    pub support_cooperative_hmma: bool,
 }
 
 impl Default for Profile {
@@ -1457,6 +1458,7 @@ impl Default for Profile {
             has_broken_mesh_user_sgprs: false,
             min_ssbo_alignment: 0,
             max_user_clip_distances: 0,
+            support_cooperative_hmma: false,
         }
     }
 }

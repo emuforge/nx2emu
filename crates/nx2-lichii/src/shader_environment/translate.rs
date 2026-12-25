@@ -481,7 +481,7 @@ fn host_profile(profile: &Profile, support_float16: bool, bindings: &Bindings) -
         meshes_by_address: false,
         bindless_bda: profile.bindless_bda,
         bindless_first_row: bindings.unified,
-        cooperative_matrix: None,
+        cooperative_matrix: profile.support_cooperative_hmma.then_some([16, 8, 16]),
         rescaling: rescaling(bindings.texture_scaling_index, bindings.image_scaling_index),
         push_constants_at: 0,
         demote_to_helper: profile.support_demote_to_helper_invocation,
@@ -596,8 +596,10 @@ fn gather_info_from_header(sph: &ProgramHeader, stage: Stage, info: &mut Info) {
     }
 }
 
-/// Lichii's descriptors from the resources of a translation, in the order of its lists. The second
-/// value has, for each resource, its place in Lichii's order: the kind's list and the index there.
+/// Lichii's descriptors from the resources of a translation, in canonical sorted order per kind
+/// (matching `nx2_shader::Prepared::summary` and `patch_bindless_rows` regardless of instruction
+/// encounter order). The second value has, for each resource in `resources`, its place in Lichii's
+/// order: the kind's list and the index there.
 fn collect_descriptors(
     resources: &[Resource],
     body: &Body,
@@ -609,96 +611,142 @@ fn collect_descriptors(
         let texture = handle.and_then(|handle| body.textures.get(&handle).copied().flatten());
         texture.is_some_and(|(_, texels)| texels != TexelKind::Float)
     };
-    let mut banks: Vec<(u32, u32)> = resources
-        .iter()
-        .filter_map(|resource| match *resource {
-            Resource::ConstantBuffer { bank, size } => Some((bank, size)),
-            _ => None,
-        })
-        .collect();
+    let mut banks: Vec<(u32, u32)> = Vec::new();
+    let mut ssbos: Vec<(u32, u32, bool)> = Vec::new();
+    let mut tex_bufs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut textures: Vec<(u32, u32, TextureKind, bool, bool, u32)> = Vec::new();
+    let mut img_bufs: Vec<(u32, u32, u32, bool)> = Vec::new();
+    let mut images: Vec<(u32, u32, TextureKind, u32, bool)> = Vec::new();
+    for &resource in resources {
+        match resource {
+            Resource::ConstantBuffer { bank, size } => banks.push((bank, size)),
+            Resource::StorageBuffer { bank, offset, written } => {
+                ssbos.push((bank, offset, written))
+            }
+            Resource::Texture { bank, offset, count, kind: TextureKind::Buffer, .. } => {
+                tex_bufs.push((bank, offset, count))
+            }
+            Resource::Texture { bank, offset, count, kind, depth, ms } => {
+                textures.push((bank, offset, kind, depth, ms, count))
+            }
+            Resource::Image { bank, offset, count, kind: TextureKind::Buffer, written } => {
+                img_bufs.push((bank, offset, count, written))
+            }
+            Resource::Image { bank, offset, count, kind, written } => {
+                images.push((bank, offset, kind, count, written))
+            }
+        }
+    }
     banks.sort_unstable();
-    for (bank, size) in &banks {
-        if *bank as usize >= Info::MAX_CBUFS {
+    ssbos.sort_unstable_by_key(|&(bank, offset, _)| (bank, offset));
+    tex_bufs.sort_unstable_by_key(|&(bank, offset, _)| (bank, offset));
+    textures.sort_unstable_by_key(|&(bank, offset, kind, depth, ms, _)| {
+        (bank, offset, kind, depth, ms)
+    });
+    img_bufs.sort_unstable_by_key(|&(bank, offset, _, _)| (bank, offset));
+    images.sort_unstable_by_key(|&(bank, offset, kind, _, _)| (bank, offset, kind));
+
+    for &(bank, size) in &banks {
+        if bank as usize >= Info::MAX_CBUFS {
             return Err(ShaderError::NotImplemented(format!("Constant buffer {bank}")));
         }
         info.constant_buffer_mask |= 1 << bank;
-        info.constant_buffer_used_sizes[*bank as usize] = size.next_multiple_of(16).min(0x1_0000);
-        info.constant_buffer_descriptors.push(ConstantBufferDescriptor { index: *bank, count: 1 });
+        info.constant_buffer_used_sizes[bank as usize] = size.next_multiple_of(16).min(0x1_0000);
+        info.constant_buffer_descriptors.push(ConstantBufferDescriptor { index: bank, count: 1 });
     }
+    if ssbos.len() > Info::MAX_SSBOS {
+        return Err(ShaderError::NotImplemented(format!(
+            "Storage buffer count exceeds MAX_SSBOS ({})",
+            Info::MAX_SSBOS
+        )));
+    }
+    for &(bank, offset, written) in &ssbos {
+        info.storage_buffers_descriptors.push(StorageBufferDescriptor {
+            cbuf_index: bank,
+            cbuf_offset: offset,
+            count: 1,
+            is_written: written,
+            ..StorageBufferDescriptor::default()
+        });
+    }
+    for &(bank, offset, count) in &tex_bufs {
+        info.texture_buffer_descriptors.push(TextureBufferDescriptor {
+            cbuf_index: bank,
+            cbuf_offset: offset,
+            count,
+            size_shift: DESCRIPTOR_SIZE_SHIFT,
+            ..TextureBufferDescriptor::default()
+        });
+    }
+    for &(bank, offset, kind, depth, ms, count) in &textures {
+        info.texture_descriptors.push(TextureDescriptor {
+            type_: texture_type(kind),
+            is_depth: depth,
+            is_multisample: ms,
+            is_integer: !depth && texels(bank, offset),
+            cbuf_index: bank,
+            cbuf_offset: offset,
+            count,
+            size_shift: DESCRIPTOR_SIZE_SHIFT,
+            is_descriptor_array: count > 1,
+            ..TextureDescriptor::default()
+        });
+    }
+    for &(bank, offset, count, written) in &img_bufs {
+        info.image_buffer_descriptors.push(ImageBufferDescriptor {
+            is_written: written,
+            is_read: true,
+            is_integer: texels(bank, offset),
+            cbuf_index: bank,
+            cbuf_offset: offset,
+            count,
+            size_shift: DESCRIPTOR_SIZE_SHIFT,
+            ..ImageBufferDescriptor::default()
+        });
+    }
+    for &(bank, offset, kind, count, written) in &images {
+        info.image_descriptors.push(ImageDescriptor {
+            type_: texture_type(kind),
+            is_written: written,
+            is_read: true,
+            is_integer: texels(bank, offset),
+            cbuf_index: bank,
+            cbuf_offset: offset,
+            count,
+            size_shift: DESCRIPTOR_SIZE_SHIFT,
+            ..ImageDescriptor::default()
+        });
+    }
+
     let mut places = Vec::with_capacity(resources.len());
-    for resource in resources {
-        places.push(match *resource {
+    for &resource in resources {
+        places.push(match resource {
             Resource::ConstantBuffer { bank, .. } => {
-                let index = banks.iter().position(|(other, _)| *other == bank);
+                let index = banks.iter().position(|&(other, _)| other == bank);
                 (DescriptorKind::ConstantBuffer, index.expect("a bank of the list"))
             }
-            Resource::StorageBuffer { bank, offset, written } => {
-                if info.storage_buffers_descriptors.len() >= Info::MAX_SSBOS {
-                    return Err(ShaderError::NotImplemented(format!(
-                        "Storage buffer count exceeds MAX_SSBOS ({})",
-                        Info::MAX_SSBOS
-                    )));
-                }
-                info.storage_buffers_descriptors.push(StorageBufferDescriptor {
-                    cbuf_index: bank,
-                    cbuf_offset: offset,
-                    count: 1,
-                    is_written: written,
-                    ..StorageBufferDescriptor::default()
-                });
-                (DescriptorKind::StorageBuffer, info.storage_buffers_descriptors.len() - 1)
+            Resource::StorageBuffer { bank, offset, .. } => {
+                let index = ssbos.iter().position(|&(b, o, _)| (b, o) == (bank, offset));
+                (DescriptorKind::StorageBuffer, index.expect("an ssbo of the list"))
             }
-            Resource::Texture { bank, offset, count, kind: TextureKind::Buffer, .. } => {
-                info.texture_buffer_descriptors.push(TextureBufferDescriptor {
-                    cbuf_index: bank,
-                    cbuf_offset: offset,
-                    count,
-                    size_shift: DESCRIPTOR_SIZE_SHIFT,
-                    ..TextureBufferDescriptor::default()
-                });
-                (DescriptorKind::TextureBuffer, info.texture_buffer_descriptors.len() - 1)
+            Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
+                let index = tex_bufs.iter().position(|&(b, o, _)| (b, o) == (bank, offset));
+                (DescriptorKind::TextureBuffer, index.expect("a texel buffer of the list"))
             }
-            Resource::Texture { bank, offset, count, kind, depth, ms } => {
-                info.texture_descriptors.push(TextureDescriptor {
-                    type_: texture_type(kind),
-                    is_depth: depth,
-                    is_multisample: ms,
-                    is_integer: !depth && texels(bank, offset),
-                    cbuf_index: bank,
-                    cbuf_offset: offset,
-                    count,
-                    size_shift: DESCRIPTOR_SIZE_SHIFT,
-                    is_descriptor_array: count > 1,
-                    ..TextureDescriptor::default()
+            Resource::Texture { bank, offset, kind, depth, ms, .. } => {
+                let index = textures.iter().position(|&(b, o, k, d, m, _)| {
+                    (b, o, k, d, m) == (bank, offset, kind, depth, ms)
                 });
-                (DescriptorKind::Texture, info.texture_descriptors.len() - 1)
+                (DescriptorKind::Texture, index.expect("a texture of the list"))
             }
-            Resource::Image { bank, offset, count, kind: TextureKind::Buffer, written } => {
-                info.image_buffer_descriptors.push(ImageBufferDescriptor {
-                    is_written: written,
-                    is_read: true,
-                    is_integer: texels(bank, offset),
-                    cbuf_index: bank,
-                    cbuf_offset: offset,
-                    count,
-                    size_shift: DESCRIPTOR_SIZE_SHIFT,
-                    ..ImageBufferDescriptor::default()
-                });
-                (DescriptorKind::ImageBuffer, info.image_buffer_descriptors.len() - 1)
+            Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => {
+                let index = img_bufs.iter().position(|&(b, o, _, _)| (b, o) == (bank, offset));
+                (DescriptorKind::ImageBuffer, index.expect("an image buffer of the list"))
             }
-            Resource::Image { bank, offset, count, kind, written } => {
-                info.image_descriptors.push(ImageDescriptor {
-                    type_: texture_type(kind),
-                    is_written: written,
-                    is_read: true,
-                    is_integer: texels(bank, offset),
-                    cbuf_index: bank,
-                    cbuf_offset: offset,
-                    count,
-                    size_shift: DESCRIPTOR_SIZE_SHIFT,
-                    ..ImageDescriptor::default()
-                });
-                (DescriptorKind::Image, info.image_descriptors.len() - 1)
+            Resource::Image { bank, offset, kind, .. } => {
+                let index =
+                    images.iter().position(|&(b, o, k, _, _)| (b, o, k) == (bank, offset, kind));
+                (DescriptorKind::Image, index.expect("an image of the list"))
             }
         });
     }
@@ -1101,6 +1149,18 @@ fn warn_unsupported_runtime_info(profile: &Profile, runtime_info: &RuntimeInfo, 
             log_warning!("A pipeline needs {what}, which nx2-shader does not have");
         }
     }
+}
+
+/// Whether emitting `program` with `profile` will use native `SPV_KHR_cooperative_matrix`
+/// (requiring `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`).
+#[must_use]
+pub fn uses_cooperative_matrix(profile: &Profile, program: &Program) -> bool {
+    profile.support_cooperative_hmma
+        && program
+            .body
+            .as_deref()
+            .and_then(|body| body.prepared.as_ref())
+            .is_some_and(Prepared::can_use_cooperative_matrix)
 }
 
 /// `EmitSPIRV`

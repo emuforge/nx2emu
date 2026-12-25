@@ -427,6 +427,24 @@ fn simple_atomic(atomic: Atomic) -> u16 {
     }
 }
 
+/// Canonical ordering shared by `summarize`, `patch_bindless_rows`, and `translate::collect_descriptors`.
+fn resource_sort_key(resource: &Resource) -> (u8, u32, u32, Option<TextureKind>, bool, bool) {
+    match *resource {
+        Resource::ConstantBuffer { bank, .. } => (0, bank, 0, None, false, false),
+        Resource::StorageBuffer { bank, offset, .. } => (1, bank, offset, None, false, false),
+        Resource::Texture { bank, offset, kind: TextureKind::Buffer, .. } => {
+            (2, bank, offset, Some(TextureKind::Buffer), false, false)
+        }
+        Resource::Image { bank, offset, kind: TextureKind::Buffer, .. } => {
+            (3, bank, offset, Some(TextureKind::Buffer), false, false)
+        }
+        Resource::Texture { bank, offset, kind, depth, ms, .. } => {
+            (4, bank, offset, Some(kind), depth, ms)
+        }
+        Resource::Image { bank, offset, kind, .. } => (5, bank, offset, Some(kind), false, false),
+    }
+}
+
 /// Summarizes a program's resources and metadata without emitting SPIR-V instructions.
 pub fn summarize(
     program: &Program,
@@ -457,7 +475,7 @@ pub fn summarize(
     let counts_lanes =
         ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
     let needs_subgroup32 = counts_lanes && !stays_in_fours(program);
-    let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
+    let device_fences = ops(Box::new(|op| matches!(op, Op::Fence { workgroup: false })));
     if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
         return Err(Error::Other("the program looks into a convergence barrier".into()));
     }
@@ -614,8 +632,9 @@ pub fn summarize(
             written,
         });
     }
-    let coherent_global = fences || program.coherent_global;
-    let coherent_image = fences || program.coherent_image;
+    resources.sort_unstable_by_key(resource_sort_key);
+    let coherent_global = device_fences || program.coherent_global;
+    let coherent_image = program.coherent_image;
     let has_f16_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: false, .. })));
     let has_f32_hmma = ops(Box::new(|op| matches!(op, Op::Hmma { f32_acc: true, .. })));
     let uses_cooperative_matrix = host.cooperative_matrix == Some([16, 8, 16])
@@ -907,7 +926,7 @@ impl Writer<'_> {
         let counts_lanes =
             ops(Box::new(|op| op.counts_lanes() && !(is_mesh && op == Op::Input(Input::Lane))));
         let needs_subgroup32 = counts_lanes && !stays_in_fours(self.program);
-        let fences = ops(Box::new(|op| matches!(op, Op::Barrier | Op::Meet | Op::Fence { .. })));
+        let device_fences = ops(Box::new(|op| matches!(op, Op::Fence { workgroup: false })));
         if ops(Box::new(|op| op == Op::Input(Input::Convergence))) {
             let text = "the program looks into a convergence barrier";
             return Err(Error::Other(text.into()));
@@ -938,8 +957,8 @@ impl Writer<'_> {
                 }
             }
         }
-        let coherent_global = fences || self.program.coherent_global;
-        let coherent_image = fences || self.program.coherent_image;
+        let coherent_global = device_fences || self.program.coherent_global;
+        let coherent_image = self.program.coherent_image;
         self.native_coop_matrix = self.uses_native_coop_matrix(coherent_global, coherent_image);
         let depth = ops(Box::new(|op| op == Op::Export(Output::Depth)));
         self.declare(&flushes, [counts_lanes, demotes, quads, depth, instances, queries]);
@@ -1070,9 +1089,14 @@ impl Writer<'_> {
         })
     }
 
+    /// Barrier memory semantics; adds `MakeAvailable | MakeVisible` under the Vulkan memory model.
+    fn barrier_semantics(&mut self, base: u32) -> Id {
+        self.number(if self.native_coop_matrix { base | 0x6000 } else { base })
+    }
+
     /// Waits for the whole workgroup. Acquires and releases, for buffers, shared memory, and images.
     fn wait(&mut self) {
-        let (workgroup, how) = (self.number(2), self.number(0x948));
+        let (workgroup, how) = (self.number(2), self.barrier_semantics(0x948));
         self.plain(op::ControlBarrier, &[workgroup, workgroup, how]);
     }
 
@@ -1887,7 +1911,7 @@ impl Writer<'_> {
                 let has_workgroup =
                     matches!(self.stage, Stage::Compute | Stage::Task | Stage::Mesh);
                 let scope = self.number(if workgroup && has_workgroup { 2 } else { 1 });
-                let how = self.number(if has_workgroup { 0x948 } else { 0x848 });
+                let how = self.barrier_semantics(if has_workgroup { 0x948 } else { 0x848 });
                 self.plain(op::MemoryBarrier, &[scope, how]);
                 0
             }
@@ -2974,30 +2998,21 @@ impl Writer<'_> {
     }
 
     /// Patches each resource's row-index `OpConstant` to match Lichii's canonical descriptor order:
-    /// ConstantBuffers (sorted by bank), StorageBuffers, Textures, Images, offset by `bindless_first_row`.
+    /// ConstantBuffers (by bank), StorageBuffers (by bank, offset), TextureBuffers, ImageBuffers,
+    /// Textures (by bank, offset, kind, depth, ms), Images (by bank, offset, kind), offset by
+    /// `bindless_first_row`.
     fn patch_bindless_rows(&mut self) {
         debug_assert_eq!(self.bindless_row_consts.len(), self.resources.len());
-        let mut cbs: Vec<(u32, usize)> = Vec::new();
-        let mut ssbos: Vec<usize> = Vec::new();
-        let mut textures: Vec<usize> = Vec::new();
-        let mut images: Vec<usize> = Vec::new();
-        for (idx, resource) in self.resources.iter().enumerate() {
-            match *resource {
-                Resource::ConstantBuffer { bank, .. } => cbs.push((bank, idx)),
-                Resource::StorageBuffer { .. } => ssbos.push(idx),
-                Resource::Texture { .. } => textures.push(idx),
-                Resource::Image { .. } => images.push(idx),
-            }
-        }
-        cbs.sort_unstable_by_key(|&(bank, _)| bank);
+        let mut order: Vec<usize> = (0..self.resources.len()).collect();
+        order.sort_unstable_by_key(|&idx| resource_sort_key(&self.resources[idx]));
         let mut row = self.host.bindless_first_row;
-        for (_, idx) in cbs {
+        for idx in order {
             self.globals[self.bindless_row_consts[idx]] = row;
-            row += 1;
-        }
-        for idx in ssbos.into_iter().chain(textures).chain(images) {
-            self.globals[self.bindless_row_consts[idx]] = row;
-            row += 1;
+            let count = match self.resources[idx] {
+                Resource::Texture { count, .. } | Resource::Image { count, .. } => count,
+                Resource::ConstantBuffer { .. } | Resource::StorageBuffer { .. } => 1,
+            };
+            row += count;
         }
     }
 
@@ -3418,7 +3433,14 @@ impl Writer<'_> {
         global: Option<[Id; 3]>,
     ) -> Id {
         let (at, by) = self.word_at(space, low, global);
-        let mut loaded = self.read(at, space == Space::Global);
+        let mut loaded = if space == Space::Shared && self.native_coop_matrix {
+            let int = self.int();
+            let scope = self.number(2);
+            // MakePointerVisible (0x10) | NonPrivatePointer (0x20) at Workgroup scope.
+            self.emit(op::Load, int, &[at, 0x30, scope])
+        } else {
+            self.read(at, space == Space::Global)
+        };
         if bytes < 4 {
             let rest = self.number(32 - 8 * u32::from(bytes));
             loaded = self.on_ints(op::ShiftRightLogical, &[loaded, by]);
@@ -3460,6 +3482,10 @@ impl Writer<'_> {
         let (at, by) = self.word_at(space, low, global);
         if bytes == 4 && space == Space::Global && self.is_by_address() {
             self.plain(op::Store, &[at, val, 2, 4]);
+        } else if bytes == 4 && space == Space::Shared && self.native_coop_matrix {
+            let scope = self.number(2);
+            // MakePointerAvailable (0x08) | NonPrivatePointer (0x20) at Workgroup scope.
+            self.plain(op::Store, &[at, val, 0x28, scope]);
         } else if bytes == 4 {
             self.plain(op::Store, &[at, val]);
         } else {

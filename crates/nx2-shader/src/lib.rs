@@ -38,7 +38,7 @@ pub enum Stage {
 pub const SOURCES: &str = env!("NX2_SHADER_SOURCES");
 
 /// What kind of texture a handle names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[expect(missing_docs, reason = "the names say it")]
 pub enum TextureKind {
     D1,
@@ -423,6 +423,33 @@ impl Prepared {
             (self.sizes, self.layout.clone()),
             host,
         )
+    }
+
+    /// Whether this prepared program will emit native `SPV_KHR_cooperative_matrix` when the host
+    /// advertises `cooperative_matrix: Some([16, 8, 16])`.
+    #[must_use]
+    pub fn can_use_cooperative_matrix(&self) -> bool {
+        if self.stage != Stage::Compute
+            || self.sizes.workgroup[0] == 0
+            || !self.sizes.workgroup[0].is_multiple_of(32)
+            || self.program.coherent_global
+            || self.program.coherent_image
+        {
+            return false;
+        }
+        let mut has_f16 = false;
+        let mut has_f32 = false;
+        for block in &self.program.blocks {
+            for &v in &block.instructions {
+                match self.program.op(v) {
+                    ir::Op::Fence { workgroup: false } => return false,
+                    ir::Op::Hmma { f32_acc: false, .. } => has_f16 = true,
+                    ir::Op::Hmma { f32_acc: true, .. } => has_f32 = true,
+                    _ => {}
+                }
+            }
+        }
+        has_f16 && !has_f32
     }
 
     /// Computes metadata (`resources`, `inputs`, `outputs`, `needs_subgroup32`, etc.) without

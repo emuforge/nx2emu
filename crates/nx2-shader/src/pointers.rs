@@ -43,7 +43,7 @@ pub fn find(
                 let arguments = program.arguments(value);
                 let ways = match program.op(value) {
                     Op::Add | Op::Phi { .. } => arguments,
-                    Op::Sub | Op::Shuffle | Op::ShiftLeft => &arguments[..1],
+                    Op::Sub | Op::Shuffle => &arguments[..1],
                     Op::Select => &arguments[1..],
                     Op::LoadConstant { bank } => {
                         if let Op::Const(offset) = program.op(arguments[0]) {

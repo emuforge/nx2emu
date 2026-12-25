@@ -944,27 +944,67 @@ fn tensor_ldsm_movm_hmma_eval_and_spirv_validate() {
     assert!(!sw_tr.uses_cooperative_matrix);
     validate_spirv("hmma_software_compute", &sw_tr.spirv);
 
-    // Validate native SPV_KHR_cooperative_matrix SPIR-V (no barriers so coherent=false).
-    let coop_asm = format!(
-        "ULDC.B64 UR4, c[0x0][0x10]
-         MOV R4, {one_pair:#x}, lanes=0xf
-         MOV R5, {one_pair:#x}, lanes=0xf
-         MOV R6, {one_pair:#x}, lanes=0xf
-         MOV R7, {one_pair:#x}, lanes=0xf
-         MOV R8, {two_pair:#x}, lanes=0xf
-         MOV R9, {two_pair:#x}, lanes=0xf
-         MOV R10, {half_pair:#x}, lanes=0xf
-         MOV R11, {half_pair:#x}, lanes=0xf
-         HMMA.M16N8K16.TO_F16.F16 R12, R4, R8, R10
-         S2R R0, 0x0
-         SHF.L.U32 R15, R0, 0x3, RZ
-         STG.UR64.B32 R15, UR4, 0x400, R12
-         STG.UR64.B32 R15, UR4, 0x404, R13
-         EXIT PT"
-    );
-    let mut coop_world = TensorWorld::new(&coop_asm);
+    // Validate native SPV_KHR_cooperative_matrix SPIR-V on the FULL DLSS pattern
+    // (LDGSTS + DEPBAR + BAR.SYNC + LDSM + HMMA + MOVM + STG) under both SSBO and bindless_bda!
     let coop_host = HostProfile { cooperative_matrix: Some([16, 8, 16]), ..HostProfile::default() };
-    let coop_tr = translate(Stage::Compute, 0, &mut coop_world, &coop_host).unwrap();
+    let coop_tr = translate(Stage::Compute, 0, &mut world, &coop_host).unwrap();
     assert!(coop_tr.uses_cooperative_matrix);
-    validate_spirv("hmma_cooperative_matrix_compute", &coop_tr.spirv);
+    validate_spirv("hmma_cooperative_matrix_dlss_ssbo", &coop_tr.spirv);
+
+    let coop_bda_host = HostProfile {
+        bindless_bda: true,
+        cooperative_matrix: Some([16, 8, 16]),
+        ..HostProfile::default()
+    };
+    let coop_bda_tr = translate(Stage::Compute, 0, &mut world, &coop_bda_host).unwrap();
+    assert!(coop_bda_tr.uses_cooperative_matrix);
+    validate_spirv("hmma_cooperative_matrix_dlss_bda", &coop_bda_tr.spirv);
+}
+
+#[test]
+fn bindless_bda_sorts_out_of_order_ssbos_to_match_summary() {
+    // Access SSBO at c[0][0x18] BEFORE SSBO at c[0][0x10]. Both summary() and bindless_bda
+    // patch_bindless_rows() must assign canonical sorted rows: CB(0)=row 0, SSBO(0,0x10)=row 1,
+    // SSBO(0,0x18)=row 2.
+    let asm = "
+        ULDC.B64 UR4, c[0x0][0x18]
+        ULDC.B64 UR6, c[0x0][0x10]
+        LDG.UR64.B32 R2, PT, RZ, UR4, 0x0, PT
+        STG.UR64.B32 RZ, UR6, 0x0, R2
+        EXIT PT
+    ";
+    let mut world = World::new(asm);
+    let host = HostProfile { bindless_bda: true, bindless_first_row: 10, ..HostProfile::default() };
+    let prep = crate::prepare(Stage::Compute, &mut world, &host).unwrap();
+    let sum = prep.summary(&mut world, &host).unwrap();
+    let em = prep.emit(0, &mut world, &host).unwrap();
+    validate_spirv("out_of_order_ssbos_bda", &em.spirv);
+
+    // summary() lists SSBOs in canonical (bank, offset) order: 0x10 before 0x18.
+    let sum_ssbos: Vec<_> = sum
+        .resources
+        .iter()
+        .filter_map(|r| match *r {
+            Resource::StorageBuffer { bank, offset, .. } => Some((bank, offset)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sum_ssbos, vec![(0, 0x10), (0, 0x18)]);
+
+    // In emitted SPIR-V, the first OpConstant row placeholder after CB(0) (which is for SSBO 0x18,
+    // encountered first) must be patched to row 12 (10 + 2), and SSBO 0x10 to row 11 (10 + 1).
+    let mut row_consts = Vec::new();
+    let mut at = 5;
+    while at < em.spirv.len() {
+        let code = em.spirv[at] & 0xffff;
+        let len = (em.spirv[at] >> 16) as usize;
+        if code == 54 || len == 0 {
+            break;
+        }
+        if code == 43 && len == 4 && (10..=12).contains(&em.spirv[at + 3]) {
+            row_consts.push(em.spirv[at + 3]);
+        }
+        at += len;
+    }
+    assert_eq!(row_consts, vec![10, 12, 11]);
 }
